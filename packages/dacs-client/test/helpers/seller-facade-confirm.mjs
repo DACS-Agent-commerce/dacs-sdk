@@ -29,7 +29,7 @@ export function signedTransaction(wallet, payload) {
 }
 
 /** Returns an own Listing storage CREATE for the seller composition `w`, signed by `wallet`. */
-export function listingCreate(w, wallet) {
+export function listingCreate(w, wallet, referenceBlock) {
   const artifact = fixtureListing(wallet, { now: w.clock.now() });
   artifact.seller.publicEndpoint = 'https://seller.example.invalid/agent';
   // Re-sign the fixture after changing its endpoint to the reserved test domain.
@@ -39,6 +39,7 @@ export function listingCreate(w, wallet) {
   const tx = buildStorageProgramCreatePayload({ from: wallet.address, storageAddress: deriveStorageAddress(wallet.address, programName, 1, ''), programName, logicalAddress, signedListing: artifact, nonce: 1, timestamp: w.clock.now() });
   const f = w.session.transport;
   Object.assign(tx.content, { network: f.pins.network, chainIdentity: f.pins.chainIdentity });
+  if (referenceBlock !== undefined) tx.content.reference_block = referenceBlock;
   Object.assign(tx.content.data[1].metadata, { artifactKind: 'Listing', contentHash: contentHash(artifact), networkBinding: f.transportBinding,
     artifactBinding: { version: '1', policy: api.DEVNET_DEMO_ARTIFACT_POLICY, authority: f.demoArtifactPublication.authority, artifactKind: 'Listing', jobId: `listing:${artifact.listingId}`, logicalAddress, writer: wallet.claim } });
   return signedTransaction(wallet, tx);
@@ -56,10 +57,11 @@ export async function confirmThroughFacade(w, wallet, tx) {
 }
 
 /** Retains `tx` in `w`'s journal as an accepted storage CREATE whose next try is due, the state the transport's recovery starts from. */
-export async function retainAcceptedCreate(w, wallet, tx) {
+export async function retainAcceptedCreate(w, wallet, tx, lastAt = 0) {
   const { pins } = w.session.transport;
   const row = { hash: tx.hash, nonce: tx.content.nonce, stage: 'broadcast-accepted', signedTransaction: tx, networkBinding: await w.session.transport.observeBinding(),
-    storageWriteSubmission: 'accepted', storageWriteSubmissionProfile: STORAGE_WRITE_SUBMISSION_PROFILE, storageWriteGas: null, storageWriteTries: { count: 0, lastAt: 0 } };
+    storageWriteSubmission: 'accepted', storageWriteSubmissionProfile: STORAGE_WRITE_SUBMISSION_PROFILE, storageWriteGas: null, storageWriteTries: { count: 0, lastAt } };
+  if (tx.content.reference_block !== undefined) row.storageWriteReferenceBlock = tx.content.reference_block;
   const lane = `devnet/native-wallet/${JSON.stringify([pins.network, pins.chainIdentity, wallet.address])}`;
   await w.journal().put(lane, row);
   await w.journal().put('devnet/native-transfer/' + tx.hash, row);

@@ -160,15 +160,17 @@ test('adoptWalletAuthorization accepts chain-bound signatures under an active do
   );
 });
 
-test('adoptWalletAuthorization accepts bare hashes under an inactive domain or default and refuses chain-bound or forged domains', async (t) => {
+test('adoptWalletAuthorization accepts bare hashes under an inactive domain and refuses chain-bound, forged or unnamed domains', async (t) => {
   const inactive = sigDomain.signatureDomainFromNetworkInfo(inactiveInfo());
 
   const { adapter: a1, plan: p1, walletRecordFor: rec1 } = await setupHandoff(t);
-  const defaultAdopted = await a1.adoptWalletAuthorization({
-    planId: p1.planId,
-    walletRecord: rec1((hash) => hash),
-  });
-  assert.equal(defaultAdopted.stage, 'authorization-issued');
+  await assert.rejects(
+    a1.adoptWalletAuthorization({
+      planId: p1.planId,
+      walletRecord: rec1((hash) => hash),
+    }),
+    { code: 'authorization-required' },
+  );
 
   const { adapter: a2, plan: p2, walletRecordFor: rec2 } = await setupHandoff(t);
   const inactiveAdopted = await a2.adoptWalletAuthorization({
@@ -357,7 +359,7 @@ test('bridge refuses wallet record whose kept signatureDomain disagrees with its
   }
 });
 
-test('bridge adopts wallet record without signatureDomain member on an inactive network', async (t) => {
+test('bridge holds a wallet record missing its signatureDomain on an inactive network', async (t) => {
   const w = await finalizedWorld(t);
   const counts = await buildCountingSigns(t, w);
   attachDomainNode(w, inactiveInfo());
@@ -373,11 +375,16 @@ test('bridge adopts wallet record without signatureDomain member on an inactive 
   await w.journal.put(key, withoutDomain);
 
   const resumed = await makeBridge(w).resume(input);
-  assert.equal(resumed.status, 'native-read-visible', JSON.stringify(resumed));
+  assert.equal(resumed.status, 'rejected', JSON.stringify(resumed));
+  assert.equal(resumed.code, 'authorization-required');
+  assert.match(resumed.reason, /no signature domain.*remains held/);
+  assert.equal((await planOf(w, input)).stage, 'handoff-issued');
+  assert.deepEqual(await w.journal.get(key), withoutDomain);
   assert.equal(counts.inSign, 1, 'no second signature');
   assert.equal(w.node.broadcasts.length, 1, 'no second broadcast');
 
   const secondInput = await agreementInput(w, SECOND_JOB);
-  const second = await makeBridge(w).anchor(secondInput);
-  assert.equal(second.status, 'native-read-visible', JSON.stringify(second));
+  await assert.rejects(makeBridge(w).anchor(secondInput), { code: 'wallet-fenced' });
+  assert.equal(counts.inSign, 1);
+  assert.equal(w.node.broadcasts.length, 1);
 });

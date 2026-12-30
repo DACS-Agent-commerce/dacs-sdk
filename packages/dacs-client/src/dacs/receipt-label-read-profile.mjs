@@ -1,9 +1,4 @@
-// A test-only read profile for buyer chain readers. A seller test world writes its
-// Deliverable through a fixture adapter whose receipts carry fixture labels, while
-// the buyer's own chain read gives the live ones. A reader that test code marks
-// accepts exactly that pair, with every other receipt field equal. No factory
-// option, setting or package export marks a reader, so every production reader
-// compares receipts exactly.
+// Only a marked test reader may accept seller fixture labels alongside the buyer's live labels.
 
 /** The labels a seller fixture adapter's receipt carries. */
 export const FIXTURE_RECEIPT_LABELS = Object.freeze({ substrate: 'demos-sr2-simulated-fixture', finalityProfile: 'simulated-fixture-inclusion-only', state: 'included' });

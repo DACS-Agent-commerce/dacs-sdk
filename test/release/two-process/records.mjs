@@ -36,7 +36,6 @@ export const FULL_CASES = Object.freeze({ "two-process.test.mjs": Object.freeze(
   "connection-change-held": "a payment whose connection changes right after its signature is held and never sent",
   "connection-change-fenced": "a change of the connection waits for the fence of a signed payment, which is sent once, and the restarted buyer completes the purchase",
 }) });
-/** The cases a Node version other than the release's own registers. */
 
 export const refuse = (code, detail) => { throw Object.assign(new Error(code + (detail === undefined ? "" : ": " + detail)), { code, detail }); };
 /** Whether the process `pid` still exists. */
@@ -130,5 +129,5 @@ export function fixtureRecords({ runId, sourceCommit, fresh, chainIdentity, regi
     nodeRecordSha256: digestOf(JSON.stringify({ chainIdentity, fixtureNode: true })) };
   const record = (kind, members) => ({ id: kind + ":" + runId, kind, status: cause === null ? "passed" : "failed", authority: AUTHORITY, bindings,
     evidence: evidence.toSorted((a, b) => a.name < b.name ? -1 : 1), cause: cause?.slice(0, CAUSE_LIMIT) ?? null, ...members });
-  return [record("two-process-run", { scope: scopeOf(registered), skipped: 0 }), record("empty-directory-install", { nodeVersions: [NODE20, "v" + nodeVersion].sort() })];
+  return [record("two-process-run", { scope: scopeOf(registered), skipped: 0, seller: "fixture-seller", sellerOrigin: "https://seller.invalid", jobId: "fixture-job", driverSha256: digestOf("fixture-driver") }), record("empty-directory-install", { nodeVersions: [NODE20, "v" + nodeVersion].sort() })];
 }

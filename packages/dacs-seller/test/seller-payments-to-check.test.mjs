@@ -6,8 +6,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
+import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
+import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 
 const { nativePaymentWorld } = await import('./helpers/native-payment-wire-fixture.mjs');
+const { assertUnsigned, expiryWorld, SESSION_MS } = await import('./helpers/payment-expiry-world.mjs');
 const { PAYMENTS_PER_ORDER, PAYMENTS_TO_CHECK_DIRECTORY, parsePaymentsToCheck, recordPaymentToCheck, removePaymentsToCheck } = await import('../src/dacs/payments-to-check.mjs');
 const { DURABLE_SYNC, replaceFile } = await import('../src/devnet-demo/durable-file.mjs');
 
@@ -104,10 +107,17 @@ const stderrLines = (t) => {
   return lines;
 };
 
+// The buyer signs the number in both amount fields. Read the node's text counts and filled edit hash.
+function numericPayment(w, p, amount) {
+  const txHash = w.node.pay({ from: w.buyerKey.address, to: p.payout.payeeAddress, amountOs: amount });
+  w.node.script.transferRead = (hash, record) => hash === txHash && record
+    ? nodeTransactionAnswer(record, { status: record.status, blockNumber: record.blockNumber }) : record;
+  return txHash;
+}
+
 for (const [unit, amount] of [['DEM', 2], ['OS', 2_000_000_000]]) {
-  test(`a payment whose send gives a number that names the price in ${unit} settles nothing and is recorded until the same transfer reads with a readable amount`, async (t) => {
-    const w = await nativePaymentWorld(t, { priceDem: '2' }), p = await w.purchase(), txHash = p.pay();
-    showAmounts(w, amount, amount);
+  test(`a payment whose send gives a number that names the price in ${unit} settles nothing and stays on the review list after a different payment settles`, async (t) => {
+    const w = await nativePaymentWorld(t, { priceDem: '2' }), p = await w.purchase(), txHash = numericPayment(w, p, amount);
     isUnknown(await p.send(txHash, { lapse: false }));
     nothingDone(w, p);
     const [kept] = recordsIn(directoryOf(w));
@@ -118,12 +128,50 @@ for (const [unit, amount] of [['DEM', 2], ['OS', 2_000_000_000]]) {
     await w.restart();
     assert.deepEqual(recordsIn(directoryOf(w)), [kept], 'a restart keeps the record');
 
-    showAmounts(w, p.amountOs, p.amountOs);
+    const settled = await p.send(p.pay());
+    assert.deepEqual([settled.status, settled.body.status], [200, 'payment-evidenced'], settled.text);
+    assert.deepEqual(settlementRows(w), [{ job: p.jobId }]);
+    assert.equal(w.evidenceCreates(p), 1);
+    assert.deepEqual(recordsIn(directoryOf(w)), [kept], 'a different verified payment leaves the first transfer for review');
+  });
+}
+
+for (const [title, two] of [
+  ['an unreadable transfer leaves the review list when the same transfer is verified', false],
+  ['verifying one of two transfers keeps the other on the review list with its code and times across a restart', true],
+]) {
+  test(title, async (t) => {
+    // The send is signed. Make only the first observation unreadable so the retry verifies the original transfer.
+    let unreadable = true;
+    const w = await nativePaymentWorld(t, { afterPaymentObservation({ observation }) {
+      if (!unreadable) return;
+      for (const key of Object.keys(observation)) if (key !== 'payer' && key !== 'payee') delete observation[key];
+      Object.assign(observation, { status: 'unavailable', code: 'amount-unreadable', reason: 'TEST unreadable amount' });
+    } });
+    const p = await w.purchase(), txHash = p.pay();
+    const records = () => recordsIn(directoryOf(w)).map(({ record }) => record);
+    isUnknown(await p.send(txHash, { lapse: false }));
+    unreadable = false;
+    const first = { txHash, code: CODE, firstSeenAt: w.clock(), lastSeenAt: w.clock() };
+    const kept = [];
+    if (two) {
+      const other = w.node.pay({ from: w.buyerKey.address, to: p.payout.payeeAddress, amountOs: String(BigInt(p.amountOs) + 1n) });
+      const answer = await p.send(other);
+      const code = 'payment-amount-mismatch';
+      assert.deepEqual([answer.status, answer.body.status, answer.body.reason], [200, 'rejected', code], answer.text);
+      kept.push({ txHash: other, code, firstSeenAt: w.clock(), lastSeenAt: w.clock() });
+    }
+    nothingDone(w, p);
+    assert.deepEqual(records(), [{ jobId: p.jobId, payments: [first, ...kept] }]);
+
     const settled = await p.send(txHash);
     assert.deepEqual([settled.status, settled.body.status], [200, 'payment-evidenced'], settled.text);
     assert.deepEqual(settlementRows(w), [{ job: p.jobId }]);
     assert.equal(w.evidenceCreates(p), 1);
-    assert.deepEqual(recordsIn(directoryOf(w)), [], 'the verified payment removed the record');
+    const remaining = two ? [{ jobId: p.jobId, payments: kept }] : [];
+    assert.deepEqual(records(), remaining);
+    await w.restart();
+    assert.deepEqual(records(), remaining);
   });
 }
 
@@ -153,9 +201,8 @@ test('a read of the transfer that fails is answered with its own reason and is n
 });
 
 test('a record that cannot be saved is reported and changes neither the answer nor the later settlement', async (t) => {
-  const lines = stderrLines(t), w = await nativePaymentWorld(t, { priceDem: '2' }), p = await w.purchase(), txHash = p.pay();
+  const lines = stderrLines(t), w = await nativePaymentWorld(t, { priceDem: '2' }), p = await w.purchase(), txHash = numericPayment(w, p, 2);
   writeFileSync(directoryOf(w), 'TEST not a directory');
-  showAmounts(w, 2, 2);
   isUnknown(await p.send(txHash, { lapse: false }));
   nothingDone(w, p);
   assert.deepEqual(lines, [`seller-payments: ${JSON.stringify({ code: 'seller_payment_record_failed', jobId: p.jobId, fsCode: 'ENOTDIR' })}\n`]);
@@ -166,8 +213,7 @@ test('a record that cannot be saved is reported and changes neither the answer n
   const path = join(directoryOf(w), readdirSync(directoryOf(w))[0]);
   rmSync(path);
   mkdirSync(path);
-  showAmounts(w, p.amountOs, p.amountOs);
-  assert.equal((await p.send(txHash)).body.status, 'payment-evidenced');
+  assert.equal((await p.send(p.pay())).body.status, 'payment-evidenced');
   assert.equal(w.evidenceCreates(p), 1);
   assert.equal(lines.length, 2);
   assert.match(lines[1], /"code":"seller_payment_record_failed"/);
@@ -184,4 +230,170 @@ test('a record left beside a saved checkpoint, as a stop before its removal leav
   assert.equal((await p.send(txHash)).body.status, 'payment-evidenced');
   assert.deepEqual(recordsIn(directoryOf(w)), []);
   assert.equal(w.evidenceCreates(p), 1);
+});
+
+test('a transfer that can be this seller\'s money is rejected and stays on the review list, and one to someone else is not listed', async t => {
+  const { DELEGATION_MS } = await import('./helpers/native-payment-wire-fixture.mjs');
+  const { testWallet } = await import('./helpers/protocol-fixture.mjs');
+  const { nativePaymentContent, signedTransaction } = await import('../../../test/helpers/node-transaction-answer.mjs');
+  const w = await nativePaymentWorld(t), expected = [];
+  const stranger = testWallet(23), from = w.buyerKey.address;
+  const transfer = (p, change) => w.node.pay({ from, to: p.payout.payeeAddress, amountOs: p.amountOs, ...change });
+  const secondWallet = p => {
+    const signed = signedTransaction(nativePaymentContent({ from: stranger.address, to: p.payout.payeeAddress, amount: p.amountOs, nonce: 1, timestamp: w.clock() }),
+      message => `0x${stranger.signBytes(Buffer.from(message)).toString('hex')}`);
+    w.node.apply(signed);
+    return signed.hash;
+  };
+  const rejected = async (p, txHash, reason, listed = true) => {
+    const answer = await p.send(txHash);
+    assert.deepEqual([answer.status, answer.body.status, answer.body.reason], [200, 'rejected', reason], answer.text);
+    if (listed) expected.push([p.jobId, txHash, reason]);
+    const kept = recordsIn(directoryOf(w)).flatMap(({ record }) => record.payments.map(({ txHash: hash, code }) => [record.jobId, hash, code]));
+    assert.deepEqual(kept.sort(), [...expected].sort());
+  };
+  const early = await w.purchase({ commit: false }), earlyTransfer = transfer(early);
+  w.advance(5_000);
+  assert.equal((await early.commit()).body.status, 'committed');
+  await rejected(early, earlyTransfer, 'payment-before-finalized-commitment');
+  const p = await w.purchase();
+  await rejected(p, transfer(p, { to: stranger.address }), 'demos-transfer-payee-mismatch', false);
+  await rejected(p, transfer(p, { amountOs: String(BigInt(p.amountOs) + 1n) }), 'payment-amount-mismatch');
+  await rejected(p, secondWallet(p), 'demos-transfer-party-or-identity-mismatch');
+  w.advance(DELEGATION_MS + 60_000);
+  await rejected(p, transfer(p), 'payment-after-deadline');
+  assert.deepEqual(settlementRows(w), []);
+});
+
+test('a late report of a transfer included after the session\'s end is refused and stays on the review list', async t => {
+  const { seamedSellerHost } = await import('./helpers/delegated-custody-fixture.mjs');
+  const { NATIVE_PAYMENT_EVIDENCE } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
+  const { T0, DELEGATION_MS } = await import('./helpers/native-payment-wire-fixture.mjs');
+  let agent;
+  const host = await seamedSellerHost(t, { handlerOptions: (current, options) => { agent = current; return options; } });
+  const w = await nativePaymentWorld(t, { startHost: host.startSellerHost }), p = await w.purchase();
+  w.advance(DELEGATION_MS + 5_000);
+  const txHash = p.pay();
+  await assert.rejects(agent.submitLatePayment({ jobId: p.jobId, payerPayingKey: w.buyerKey.claim, txHash, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE,
+    includedBefore: T0 + DELEGATION_MS, claimable: () => true }), { code: 'late_payment_after_end' });
+  assert.deepEqual(recordsIn(directoryOf(w)).map(({ record }) => [record.jobId, record.payments.map((entry) => [entry.txHash, entry.code])]),
+    [[p.jobId, [[txHash, 'late_payment_after_end']]]]);
+  nothingDone(w, p);
+  // The unpaid check asks for the entry itself, and learns when a full list does not name a transfer.
+  for (let index = 1; index < PAYMENTS_PER_ORDER; index++) assert.equal(await agent.keepPaymentToCheck({ jobId: p.jobId, txHash: hashAt(index), code: 'payment-amount-mismatch' }), true);
+  assert.equal(await agent.keepPaymentToCheck({ jobId: p.jobId, txHash: hashAt(1), code: 'payment-amount-mismatch' }), true);
+  assert.equal(await agent.keepPaymentToCheck({ jobId: p.jobId, txHash: hashAt(99), code: 'payment-amount-mismatch' }), false);
+});
+
+test('a hash-only payment included at activation stays on the review list across a restart', async t => {
+  const w = await nativePaymentWorld(t), p = await w.purchase(), txHash = p.pay();
+  const activationHeight = w.node.inclusion(txHash).blockNumber;
+  w.node.script.networkInfo = { chainId: 7, forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight } } };
+  const code = 'demos-hash-only-signature';
+  for (const lapse of [false, true]) {
+    const answer = await p.send(txHash, { lapse });
+    assert.deepEqual([answer.status, answer.body.status, answer.body.reason], [200, 'indeterminate', code]);
+    nothingDone(w, p);
+    const [{ record }] = recordsIn(directoryOf(w));
+    assert.deepEqual([record.jobId, record.payments.map(row => [row.txHash, row.code])], [p.jobId, [[txHash, code]]]);
+    if (!lapse) {
+      await w.restart();
+      assert.deepEqual(recordsIn(directoryOf(w)).map(row => row.record), [record]);
+    }
+  }
+});
+
+function expireForReview(w) {
+  const activationHeight = w.native.node.inclusion(w.body.txHash).blockNumber;
+  w.native.node.script.networkInfo = { chainId: 7, forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight } } };
+  w.advance(SESSION_MS);
+}
+
+test('a late hash-only read that times out records no payment', async t => {
+  let checked = false;
+  const w = await expiryWorld(t, { onAgent(agent) {
+    const submit = agent.submitLatePayment;
+    agent.submitLatePayment = input => submit({ ...input, claimable: () => { checked = true; return false; } });
+  } });
+  expireForReview(w);
+  const before = w.effects();
+  const answer = await w.pay('timed-out');
+  assert.equal(checked, true);
+  assertUnsigned(answer, 408, 'seller_session_capability_expired', answer.text);
+  assert.deepEqual(w.effects(), before);
+  assert.deepEqual(recordsIn(directoryOf(w.native)), []);
+});
+
+test('a late hash-only report of another order’s settlement leaves both orders unchanged', async t => {
+  const w = await expiryWorld(t), other = await w.session();
+  for (const route of [DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments]) {
+    const sent = await w.command(other, { route, requestId: `TEST-other-${route.split('/').pop()}`, payload: await w.payload(other, route) });
+    assert.equal(sent.status, 200, sent.text);
+  }
+  const paid = await w.pay('first');
+  assert.equal(paid.status, 200, paid.text);
+  assert.deepEqual(settlementRows(w.native), [{ job: w.s.jobId }]);
+  expireForReview(w);
+  const before = w.effects();
+  const answer = await w.command(other, { route: DACS_SELLER_HTTP_PATHS.payments, requestId: 'TEST-other-payment', payload: { ...w.body, jobId: other.jobId } });
+  assertUnsigned(answer, 408, 'seller_session_capability_expired', answer.text);
+  assert.deepEqual(settlementRows(w.native), [{ job: w.s.jobId }]);
+  assert.deepEqual(w.effects(), before);
+  assert.deepEqual(recordsIn(directoryOf(w.native)), []);
+});
+
+test('an expired capability leaves a hash-only report unsigned and on the order’s review list', async t => {
+  const w = await expiryWorld(t), held = w.holdObservation();
+  let observed = false;
+  held.reached.then(() => { observed = true; });
+  held.release();
+  expireForReview(w);
+  assert.ok(w.native.clock() >= w.s.delegation.payload.expiresAt);
+  const before = [w.effects(), w.counts.delegatedSignatures, w.counts.journalRows, w.native.counts.responseSignatures];
+  const answer = await w.pay('review');
+  assertUnsigned(answer, 503, 'operation_uncertain', answer.text);
+  assert.equal(observed, true);
+  assert.deepEqual([w.effects(), w.counts.delegatedSignatures, w.counts.journalRows, w.native.counts.responseSignatures], before);
+  assert.deepEqual(settlementRows(w.native), []);
+  const [{ record }] = recordsIn(directoryOf(w.native));
+  assert.deepEqual([record.jobId, record.payments.map(row => [row.txHash, row.code])], [w.s.jobId, [[w.body.txHash, 'demos-hash-only-signature']]]);
+});
+
+test('a late report of an unreadable payment records one payment to check and settles nothing', async (t) => {
+  const { seamedSellerHost } = await import('./helpers/delegated-custody-fixture.mjs');
+  const { NATIVE_PAYMENT_EVIDENCE } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
+  const { T0, DELEGATION_MS } = await import('./helpers/native-payment-wire-fixture.mjs');
+  let agent;
+  const host = await seamedSellerHost(t, { handlerOptions: (current, options) => { agent = current; return options; } });
+  const w = await nativePaymentWorld(t, { priceDem: '2', startHost: host.startSellerHost }), p = await w.purchase(), txHash = numericPayment(w, p, 2);
+  w.advance(DELEGATION_MS + 1);
+  const input = { jobId: p.jobId, payerPayingKey: w.buyerKey.claim, txHash, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE,
+    includedBefore: T0 + DELEGATION_MS, claimable: () => true };
+  for (let i = 0; i < 2; i++) await assert.rejects(agent.submitLatePayment(input), { code: 'late_payment_unproven' });
+  assert.deepEqual(recordsIn(directoryOf(w)).map(({ record }) => [record.jobId, record.payments.map((entry) => [entry.txHash, entry.code])]),
+    [[p.jobId, [[txHash, CODE]]]]);
+  nothingDone(w, p);
+});
+
+test('a late report of an unreadable payment checks the wait window and other-order claims before recording anything', async (t) => {
+  const { seamedSellerHost } = await import('./helpers/delegated-custody-fixture.mjs');
+  const { NATIVE_PAYMENT_EVIDENCE } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
+  const { T0, DELEGATION_MS } = await import('./helpers/native-payment-wire-fixture.mjs');
+  let agent;
+  const host = await seamedSellerHost(t, { handlerOptions: (current, options) => { agent = current; return options; } });
+  const w = await nativePaymentWorld(t, { priceDem: '2', startHost: host.startSellerHost });
+  const first = await w.purchase(), second = await w.purchase(), txHash = first.pay();
+  assert.equal((await first.send(txHash)).body.status, 'payment-evidenced');
+  const claimed = numericPayment(w, first, 2);
+  assert.equal(await w.keepPaymentClaim(first, claimed), true);
+  w.advance(DELEGATION_MS + 1);
+  const unreadable = numericPayment(w, second, 2);
+  const closed = { jobId: second.jobId, payerPayingKey: w.buyerKey.claim, txHash: unreadable, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE,
+    includedBefore: T0 + DELEGATION_MS, claimable: () => false };
+  await assert.rejects(agent.submitLatePayment(closed), { code: 'late_payment_read_timeout' });
+  const other = { jobId: second.jobId, payerPayingKey: w.buyerKey.claim, txHash, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE,
+    includedBefore: T0 + DELEGATION_MS, claimable: () => true };
+  await assert.rejects(agent.submitLatePayment(other), { code: 'late_payment_other_order' });
+  await assert.rejects(agent.submitLatePayment({ ...other, txHash: claimed }), { code: 'late_payment_other_order' });
+  assert.deepEqual(recordsIn(directoryOf(w)), []);
 });

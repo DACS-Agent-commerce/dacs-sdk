@@ -1,3 +1,4 @@
+import { BARE_HASH_DOMAIN } from '../src/dacs/transaction-signature-domain.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -11,7 +12,7 @@ const { createDemosSr2WalletBridge } = await import('../src/dacs/demos-sr2-walle
 const { nativeAgreementPaymentConfig } = await import('../src/dacs/native-agreement-payment-consumer.mjs');
 const { createWalletLaneView, walletLane, walletLaneKey, openDurableWalletJournal, DurableWalletJournalError } = journalEntry;
 const laneInput = { network: 'testnet', chainIdentity: '1'.repeat(64), address: '0x' + '2'.repeat(64) };
-const started = { stage: 'broadcast-started', nonce: 1, hash: '3'.repeat(64), signedTransaction: { hash: '3'.repeat(64) } };
+const started = { stage: 'broadcast-started', signatureDomain: BARE_HASH_DOMAIN, nonce: 1, hash: '3'.repeat(64), signedTransaction: { hash: '3'.repeat(64) } };
 const accepted = { ...started, stage: 'broadcast-accepted' };
 
 function durableWorld(t, options = {}) {
@@ -53,11 +54,13 @@ test("the public wallet-lane view reads the record the client's wallet wrote thr
   assert.equal(w.node.broadcasts.length, 1);
   const lane = sessionLane(w), key = walletLaneKey(lane);
   const records = (await w.journal.entries()).filter(([key]) => key.startsWith('sr2/wallet/'));
-  assert.equal(records.length, 1);
-  assert.equal(records[0][0], key);
+  const call = walletLaneKey(JSON.stringify([...JSON.parse(lane), raw.transaction.content.to]));
+  assert.equal(records.length, 2);
+  assert.deepEqual(records.map(([name]) => name).sort(), [key, call].sort());
+  assert.equal((await w.journal.get(call)).stage, 'key-called');
   assert.equal(await w.journal.get(lane), undefined);
   const record = await createWalletLaneView({ journal: w.journal }).get(lane);
-  assert.deepEqual(record, records[0][1]);
+  assert.deepEqual(record, records.find(([name]) => name === key)[1]);
   assert.equal(record.stage, 'sr2-readback-pending');
   assert.equal(record.hash, record.signedTransaction.hash);
 });
@@ -153,7 +156,7 @@ test("the native payment lane read accepts only this purchase's wallet lane stri
   const w = await finalizedWorld(t); await w.build();
   const capability = w.session.transport, lane = sessionLane(w);
   const config = nativeAgreementPaymentConfig(capability, { walletConfig: { rpcUrl: capability.pins.endpoint, sourceCapability: capability, journal: w.journal },
-    sellerSr2Commitment: { publicProjection: true }, coordinates: { unresolvedForSender: () => [] }, fetchImpl: w.node.fetch, now: w.clock.now });
+    sellerSr2Commitment: { publicProjection: true }, ops: { history: () => [] }, coordinates: { unresolvedForSender: () => [] }, fetchImpl: w.node.fetch, now: w.clock.now });
   const op = { id: 'TEST-purchase', terms: { network: w.session.wallet.getWriteProfile().network, buyer: { wallet: w.session.wallet.getPublicAccount().address },
     domain: { mode: 'public-chain-read', chainIdentity: capability.pins.chainIdentity }, protocol: { transportBinding: capability.transportBinding } } };
   for (const wrong of [walletLane({ ...laneInput, address: '0x' + '5'.repeat(64) }), [lane]]) {
@@ -162,6 +165,16 @@ test("the native payment lane read accepts only this purchase's wallet lane stri
   await w.journal.put(walletLaneKey(lane), started);
   await assert.rejects(config.readLane(op, lane), { code: 'wallet_fenced' });
   await config.withPaymentLane(op, () => assert.deepEqual(w.journal.inspectLocks().map(lock => lock.key), [walletLaneKey(lane)]));
+});
+
+test('the native payment needs the purchase history as it needs the coordinates', async t => {
+  const w = await finalizedWorld(t); await w.build();
+  const capability = w.session.transport, given = { walletConfig: { rpcUrl: capability.pins.endpoint, sourceCapability: capability, journal: w.journal },
+    sellerSr2Commitment: { publicProjection: true }, ops: { history: () => [] }, coordinates: { unresolvedForSender: () => [] }, fetchImpl: w.node.fetch, now: w.clock.now };
+  assert.ok(nativeAgreementPaymentConfig(capability, given));
+  for (const missing of ['ops', 'coordinates']) {
+    assert.throws(() => nativeAgreementPaymentConfig(capability, { ...given, [missing]: undefined }), { name: 'TypeError', message: /durable coordinates and the purchase history$/ });
+  }
 });
 
 test('journal errors pass through the view with their original identity', async () => {

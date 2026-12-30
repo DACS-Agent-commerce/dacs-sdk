@@ -90,13 +90,14 @@ test("a derived Agreement deadline earlier than the delegation's expiry is refus
   await assert.rejects(p.call('agreementPlan', { signature }), code('seller_delegation_invalid'));
   assert.equal(w.stored(p.id).state.protocol.planned, undefined);
 });
-test('an expiry policy that is absent, throwing, non-integer, non-finite, not after notBefore or more than 24 h after it refuses the begin request before a wallet message is returned, and exactly 24 h is accepted', async (t) => {
+test('an expiry policy that is absent, throwing, non-integer, non-finite, not after notBefore or more than 24 h after it refuses the begin request before a wallet message is returned, exactly 24 h is accepted, and an earlier end of the approval is taken instead', async (t) => {
   const w = await world(t);
   const { createSourceDemoSellerTransport } = await import('../src/dacs/source-demo-seller-transport.mjs');
   assert.throws(() => createSourceDemoSellerTransport({ authority: 'TEST-wire', endpointProofFor: () => w.endpointProof }), TypeError);
   const begin = (p) => p.service.sessionBeginRequest(p.get(), w.buyer.address);
+  const configureTerms = (terms) => { terms.approvalExpiresAt = new Date(T0 + 2 * 86400000).toISOString(); };
   for (const value of [null, {}, { expiresAt: 1.2 }, { expiresAt: Infinity }, { expiresAt: T0 - 30000 }, { expiresAt: T0 - 30000 + 86400001 }, 'throw']) {
-    const p = await purchase(t, w, { begun: false, policy: () => {
+    const p = await purchase(t, w, { begun: false, configureTerms, policy: () => {
         if (value === 'throw')
           throw Error('TEST-policy');
         return value;
@@ -104,9 +105,12 @@ test('an expiry policy that is absent, throwing, non-integer, non-finite, not af
     await assert.rejects(begin(p), value === 'throw' ? /TEST-policy/ : code('seller_delegation_invalid'));
     assert.equal(p.get().state.protocol.sessionBegin, undefined);
   }
-  const p = await purchase(t, w, { begun: false, policy: () => ({ expiresAt: T0 - 30000 + 86400000 }) });
+  const p = await purchase(t, w, { begun: false, configureTerms, policy: () => ({ expiresAt: T0 - 30000 + 86400000 }) });
   assert.equal(typeof (await begin(p)).message, 'string');
   assert.equal(p.get().state.protocol.sessionBegin.scope.expiresAt, T0 - 30000 + 86400000);
+  const capped = await purchase(t, w, { begun: false, policy: () => ({ expiresAt: T0 - 30000 + 86400001 }) });
+  await begin(capped);
+  assert.equal(capped.get().state.protocol.sessionBegin.scope.expiresAt, Date.parse(capped.get().terms.approvalExpiresAt));
 });
 test("with an authority reader that answers late, identityRequest resolves to a wallet message holding bytes, never a nested Promise, and only after the binding check", async (t) => {
   const w = await world(t), p = await purchase(t, w);

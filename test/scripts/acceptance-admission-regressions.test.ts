@@ -167,7 +167,32 @@ describe("recording a disposition", () => {
   });
 });
 
+describe("an unreadable acceptance summary", () => {
+  const cases: [string, string | null][] = [["malformed JSON", '{"schema":\n100%'], ["a missing file", null]];
+  it.each(cases)("exits 3 with a message for %s", (_label, bytes) => {
+    const path = join(scratch(), "summary.json");
+    if (bytes !== null) writeFileSync(path, bytes);
+    for (const mode of [[], ["--record"], ["--audit-drift"]]) {
+      const result = cli(...mode, path);
+      expect(result.status, mode.join()).toBe(3);
+      expect(result.stderr).toMatch(/^cannot read the acceptance summary .*\n$/);
+      expect(result.stdout).toMatch(mode[0] === "--audit-drift" ? /^::warning title=Registry audit advisory drift::cannot read [^\n%]*\n$/
+        : /^::error title=Registry\/container acceptance functional failure::cannot read [^\n%]*\n$/);
+    }
+    expect(existsSync(path)).toBe(bytes !== null);
+  });
+});
+
 describe("policy findings CLI", () => {
+  it.each(["missing", "a file"])("refuses an evidence directory that is %s, and leaves no report", kind => {
+    const root = scratch(), input = join(root, "evidence"), output = join(root, "policy.json");
+    if (kind === "a file") writeFileSync(input, "evidence");
+    writeFileSync(output, "earlier report");
+    const result = cli("--policy-findings", input, output);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(`the evidence directory does not exist or is not a directory: ${input}`);
+    expect(existsSync(output)).toBe(false);
+  });
   it("invalidates saved findings after a failed repeat", () => {
     const root = scratch(), output = join(root, "policy.json");
     expect(cli("--policy-findings", root, output).status).toBe(0);

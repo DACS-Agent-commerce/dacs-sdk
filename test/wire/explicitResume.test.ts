@@ -298,14 +298,15 @@ it("a scope missing a member is refused and leaves the proof unused", async () =
   const signed = await signWith(f, f.payload);
   const ledger = wire.createExplicitResumeLedger();
   const complete = { ...f.scope(), ledger };
-  const incomplete: Array<[string, unknown]> = [
+  const incomplete: Array<[string, unknown, string?]> = [
     ["binding", { ...complete, binding: undefined }],
+    ["local", { ...complete, local: undefined }, "tp1_local_binding_invalid"],
     ["request", { ...complete, request: undefined }],
     ["time", { ...complete, time: undefined }],
     ["ledger", { ...complete, ledger: undefined }],
     ["ledger claim", { ...complete, ledger: {} }],
   ];
-  for (const [, scope] of incomplete) await refused(() => wire.verifyExplicitCreateResume(signed, scope as wire.ExplicitResumeScope), "wire_input_invalid");
+  for (const [, scope, code = "wire_input_invalid"] of incomplete) await refused(() => wire.verifyExplicitCreateResume(signed, scope as wire.ExplicitResumeScope), code);
   expect(await wire.verifyExplicitCreateResume(signed, complete)).toEqual(f.payload);
 });
 
@@ -352,4 +353,46 @@ it("two verifications of one proof at once: exactly one succeeds and the other i
   expect(verified.map((r) => r.value)).toEqual([f.payload]);
   expect(refusedAsUsed).toHaveLength(1);
   expect(refusedAsUsed[0]?.reason).toMatchObject({ code: "explicit_resume_used" });
+});
+
+it("explicit resume headers enforce the combining-mark limit before normalization and accept seller-shaped values", async () => {
+  const f = await fixture();
+  const marks = (count: number) => `a${"\u0315".repeat(count)}`;
+  const ledger = wire.createExplicitResumeLedger();
+  const sellerLane = `devnet/native-wallet/${JSON.stringify(["demos-testnet", "b".repeat(64), `0x${"c".repeat(64)}`])}`;
+  const validCases = [
+    { operationId: `demo/artifact/${"a".repeat(64)}`, lane: sellerLane },
+    { operationId: `demo/replacement/${"d".repeat(64)}`, lane: sellerLane },
+    { operationId: marks(30), lane: marks(30) },
+  ];
+  for (const fields of validCases) {
+    const payload = { ...f.payload, ...fields, nonce: Buffer.alloc(16, validCases.indexOf(fields) + 20).toString("base64url") };
+    expect(await wire.verifyExplicitCreateResume(header(payload), { ...f.scope(), ledger })).toEqual(payload);
+  }
+  const over = marks(31);
+  for (const fields of [{ operationId: over }, { lane: over }]) {
+    const overHeader = header({ ...f.payload, ...fields });
+    const scope = { ...f.scope(), ledger };
+    const original = String.prototype.normalize;
+    const calls: string[] = [];
+    String.prototype.normalize = function (this: string, form?: string) {
+      calls.push(String(this));
+      return original.call(this, form);
+    };
+    try {
+      // A missing header exercises the same request and binding checks before header admission.
+      await expect(wire.verifyExplicitCreateResume(null, scope)).rejects.toMatchObject({ code: "explicit_resume_invalid", status: 401 });
+      const scopeCalls = calls.splice(0);
+      await expect(wire.verifyExplicitCreateResume(overHeader, scope)).rejects.toMatchObject({
+        code: "explicit_resume_invalid",
+        status: 401,
+        cause: { code: "canonical.combining_mark_limit" },
+      });
+      expect(calls).toEqual(scopeCalls);
+      expect(calls).not.toContain(over);
+    } finally {
+      String.prototype.normalize = original;
+    }
+  }
+  expect(await wire.verifyExplicitCreateResume(header(f.payload), { ...f.scope(), ledger })).toEqual(f.payload);
 });

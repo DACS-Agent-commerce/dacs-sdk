@@ -129,7 +129,7 @@ it("gives a real Agent's queued request its full socket deadline", async () => {
   const blocker = request(options); blocker.on("response", reply => reply.resume()); await once(blocker, "socket");
   const queued = transport.request(options);
   const completed = new Promise<Buffer>((resolve, reject) => { queued.on("error", reject); queued.on("response", async reply => {
-    const chunks: Buffer[] = []; for await (const chunk of reply) chunks.push(chunk); resolve(Buffer.concat(chunks));
+    try { const chunks: Buffer[] = []; for await (const chunk of reply) chunks.push(chunk); resolve(Buffer.concat(chunks)); } catch (error) { reject(error); }
   }); });
   queued.end();
   try {
@@ -237,6 +237,23 @@ it.each(["bounded-command.mjs", "bounded-build.mjs"])("executes %s through a sym
       writeFileSync(join(root, "Dockerfile"), "FROM node:20 AS build\nRUN npm ci\n"); writeFileSync(join(root, ".dockerignore"), "**\n");
       expect(spawnSync(process.execPath, [path, root]).status).toBe(0); expect(existsSync(join(root, "Dockerfile.acceptance"))).toBe(true);
     }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+it.each([
+  ["no arguments", []],
+  ["no command", ["5", "1"]],
+  ["a deadline that is not a number", ["soon", "1", "touch"]],
+  ["a zero deadline", ["0", "1", "touch"]],
+  ["an attempt count over the limit", ["5", "4", "touch"]],
+])("bounded-command prints only its usage and runs nothing with %s", (_label, args) => {
+  const root = mkdtempSync(join(tmpdir(), "dacs-cli-usage-"));
+  try {
+    const marker = join(root, "marker");
+    const result = spawnSync(process.execPath, ["scripts/bounded-command.mjs", ...args, ...(args.length === 3 ? [marker] : [])], { encoding: "utf8" });
+    expect(result.stderr).toBe("usage: bounded-command.mjs <total-seconds> <attempts> <command> [args...]\n");
+    expect(result.status).toBe(2);
+    expect(existsSync(marker)).toBe(false);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

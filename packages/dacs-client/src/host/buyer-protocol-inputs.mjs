@@ -63,7 +63,7 @@ function accessFor(boundAddress) {
   return Object.freeze({
     assertWallet(wallet) {
       if (wallet !== boundAddress) {
-        throw new OperationError('buyer_access_closed', 'this buyer accepts only its own opened wallet; nothing was signed or sent');
+        throw new OperationError('buyer_access_closed', 'this buyer accepts only its own opened wallet; this step signed and sent nothing');
       }
     },
   });

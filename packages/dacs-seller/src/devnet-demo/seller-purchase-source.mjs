@@ -4,7 +4,7 @@ import { selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
 import { authorityLabelOf, DEVNET_AGREEMENT_SOURCE, DEVNET_DELIVERY_POLICY, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES, DEVNET_SETTLEMENT_POLICY,
   demosNetworkBindingId } from '@kynesyslabs/dacs-client/node-wallet';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
-import { deepFreeze } from '../dacs/seller-challenge-ledger.mjs';
+import { deepFreeze } from '../util/plain-values.mjs';
 
 const demOs=(value)=>typeof value==='string'&&/^(0|[1-9][0-9]*)(\.[0-9]{1,9})?$/.test(value)?BigInt(value.split('.')[0])*1_000_000_000n+BigInt((value.split('.')[1]??'').padEnd(9,'0')):null;
 

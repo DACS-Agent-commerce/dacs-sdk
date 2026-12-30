@@ -8,6 +8,7 @@
 // anchored it. The Listing revocation check is the port's own, except that its answer for a missing marker reads as an active
 // Listing: the port's check answers only revoked or unavailable, because the scripted node proves no marker absent. And the
 // port's demo artifact publication also declares SettlementEvidence, so the seller publishes its delivery evidence.
+import { nativeSendEdits } from '../../../../test/helpers/node-transaction-answer.mjs';
 import assert from 'node:assert/strict';
 import { createPublicKey, verify } from 'node:crypto';
 import { join } from 'node:path';
@@ -64,12 +65,12 @@ const HOLD_ENDINGS = Object.freeze(['broadcast', 'refusal']);
 const CLAIM_PREFIX = 'did:demos:agent:';
 
 // The seller's signed Listing over `signer` (`{ claim, signBytes }`), sized for the report `produce` makes.
-function sellerListing(signer, produce) {
+function sellerListing(signer, produce, deadlineSecAfterCommit, priceDem = PRICE_DEM) {
   const signWallet = (message) => `0x${signer.signBytes(Buffer.from(message)).toString('hex')}`;
   const unsigned = buildUnsignedIdentityBundle({ address: addressForClaim(signer.claim), presentedAt: T0 - PRESENTATION_LEAD_MS, sessionSeed: 'seller-session-host-world' });
   const draft = buildListingDraft({ identityBundle: attachIdentityPresentation(unsigned, signWallet(unsigned.message)), displayName: 'Session host seller',
     publicEndpoint: FIXTURE_ENDPOINT, listingId: 'seller-session-host-world', listingVersion: 1, title: 'Session host report',
-    description: 'A paid report from the seller session host world.', category: 'services.market-report', tags: ['session'], priceDem: PRICE_DEM, notBefore: T0 - LISTING_LEAD_MS });
+    description: 'A paid report from the seller session host world.', category: 'services.market-report', tags: ['session'], priceDem, deadlineSecAfterCommit, notBefore: T0 - LISTING_LEAD_MS });
   delete draft.offering.deliverable.schemaUrl;
   const listingRef = { listingId: draft.listingId, version: draft.listingVersion, contentHash: contentHash(draft) };
   const sample = produce({ agreement: { jobId: '0'.repeat(26), listingRef }, listing: draft, settlementId: `demos:${'0'.repeat(64)}` });
@@ -131,6 +132,12 @@ const mapValues = (object, change) => Object.fromEntries(Object.entries(object).
 function paymentFixture(saved = null) {
   const transfers = new Map(saved?.transfers ?? []), blocks = new Map(saved?.blocks ?? []);
   const callOf = (row) => row.body?.params?.[0] ?? {};
+  // The node's other blocks and these name each other's hashes.
+  let blockHash;
+  const joinBlocks = (node) => {
+    const others = node.blockHash;
+    node.blockHash = blockHash = (number) => (blocks.has(number) ? sha256Hex(`TEST-payment-block:${number}`) : others(number));
+  };
   const isPaymentRead = (row) => {
     const { message, data } = callOf(row);
     return message === 'getBlockByNumber' ? blocks.has(data?.blockNumber) : TRANSFER_READS.has(message) && transfers.has(data?.hash);
@@ -139,8 +146,8 @@ function paymentFixture(saved = null) {
     const { message, data } = callOf(row);
     if (message === 'getBlockByNumber') {
       const block = blocks.get(data?.blockNumber);
-      return block && jsonResponse(ok({ number: block.number, status: 'confirmed', hash: sha256Hex(`TEST-payment-block:${block.number}`),
-        content: { timestamp: block.includedAt / 1000, previousHash: 'b'.repeat(64), ordered_transactions: [block.txHash] }, validation_data: { simulated: true } }));
+      return block && jsonResponse(ok({ number: block.number, status: 'confirmed', hash: blockHash(block.number),
+        content: { timestamp: block.includedAt / 1000, previousHash: blockHash(block.number - 1), ordered_transactions: [block.txHash] }, validation_data: { simulated: true } }));
     }
     const transfer = TRANSFER_READS.has(message) ? transfers.get(data?.hash) : undefined;
     if (!transfer) return undefined;
@@ -150,13 +157,14 @@ function paymentFixture(saved = null) {
   const include = ({ payee, amountOs, includedAt }) => {
     const blockNumber = FIRST_PAYMENT_BLOCK + blocks.size;
     const content = { type: 'native', from: buyer.address, from_ed25519_address: buyer.address, to: payee, amount: amountOs,
-      data: ['native', { nativeOperation: 'send', args: [payee, amountOs] }], nonce: transfers.size + 1, timestamp: includedAt };
+      data: ['native', { nativeOperation: 'send', args: [payee, amountOs] }], nonce: transfers.size + 1, timestamp: includedAt,
+      gcr_edits: nativeSendEdits({ payer: buyer.address, payee, amount: amountOs }) };
     const txHash = sha256Hex(JSON.stringify(content));
-    transfers.set(txHash, { hash: txHash, content, signature: { type: 'ed25519', data: 'TEST-buyer-transfer' }, status: 'confirmed', blockNumber });
+    transfers.set(txHash, { hash: txHash, content, signature: { type: 'ed25519', data: buyer.signBytes(Buffer.from(txHash)).toString('hex') }, status: 'confirmed', blockNumber });
     blocks.set(blockNumber, { number: blockNumber, includedAt, txHash });
     return txHash;
   };
-  return { isPaymentRead, answer, include, saved: () => ({ transfers: [...transfers], blocks: [...blocks] }) };
+  return { isPaymentRead, answer, include, joinBlocks, saved: () => ({ transfers: [...transfers], blocks: [...blocks] }) };
 }
 
 // Records each request of `node` before the hooks it replaces see it: `{ readIndex, message, kept, txHash, logicalAddress, row }`, where
@@ -614,7 +622,12 @@ function withSessionHook(capabilities, hook) {
  * factory once the port and the Vet store are open and registered, just before the context provider is made. `afterFinalize(input,
  * members)`, when given, makes the factory leave the six session capabilities (`members`) out of its result and pass an
  * afterFinalize hook that resolves what this function returns for the host's hook input. `resumeDeliverableCreate`, when given,
- * goes to the host in the factory's result, and so do `contextSessionState` and `newOrdersUntil`. `producedText()` is the report text at each call. The host's own errors pass through unchanged.
+ * goes to the host in the factory's result, and so does `contextSessionState`. The fixture takes new orders for a week from T0.
+ * An explicit `newOrdersUntil: undefined` omits the field. The host reads a supplied getter directly.
+ * `producedText()` is the report text at each call. The host's own errors pass through unchanged.
+ * `keyed(built)` gives each host's capabilities their seller key object; without it they keep the roles of this package's key.
+ * `rowBuyers` (claims enrolled beside the test buyer's) opens buyer access to every buyer and reads each job's buyer from its admission
+ * row through the host's lease, as the CLI's composition does; without it every job's buyer is the test buyer.
  * `onLease({ lease, startAnother })` is awaited first inside the factory, before the port opens, and
  * `onPortOpen({ lease, port, startAnother, listing, buyerAccess, signer })` right after the port is open and registered (`publications`, when given,
  * replace the port's publications; the world then leaves `nativeDemDelivery` to its `afterFinalize`). `startAnother()` starts one more host
@@ -624,9 +637,12 @@ function withSessionHook(capabilities, hook) {
  * (failing the test when a CREATE released with a refusal was sent), closes the host and the node watch, and then holds the
  * client's purchases again.
  */
-export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), endpoint = ENDPOINT, readDeploymentEvidence, trace = true, afterPaymentObservation = null,
-  receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, movingPortClock = false, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority(), paid = paidState(), vetResume = false,
-  beforeProvider = null, afterFinalize = null, resumeDeliverableCreate = undefined, contextSessionState = undefined, newOrdersUntil = undefined, onLease = null, onPortOpen = null, publications = undefined, producedText = () => 'A report bought from the seller session host world.' } = {}) {
+export async function createSellerSessionHostWorld(t, settings = {}) {
+  const { startHost = startSellerHost, keyed = (built) => built, now = () => T0, node = replayNode(), endpoint = ENDPOINT, readDeploymentEvidence, trace = true, afterPaymentObservation = null,
+    receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, movingPortClock = false, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority(), paid = paidState(), vetResume = false,
+    deadlineSecAfterCommit, beforeProvider = null, afterFinalize = null, resumeDeliverableCreate = undefined, contextSessionState = undefined, rowBuyers = null, onLease = null, onPortOpen = null, publications = undefined,
+    producedText = () => 'A report bought from the seller session host world.' } = settings;
+  const orderLimit = Object.getOwnPropertyDescriptor(settings, 'newOrdersUntil') ?? { value: T0 + 7 * 86_400_000, enumerable: true };
   const publishTrace = trace === true ? createPublishTrace() : trace;
   let host = null, port = null, opens = 0, others = [], holds = null, addresses = null, replies = null, unwatch = () => {}, unregisterPayments = () => {}, closing = null;
   // The port and the Vet store belong to the host's lease: the host closes them, also after a start that failed.
@@ -647,10 +663,13 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   addresses = observeAddresses(node, payments.isPaymentRead);
   replies = replyChain(node);
   replies.add(payments.answer);
+  payments.joinBlocks(node);
   node.blockOf = blockAfterPayments;
-  const participantImplementations = enrollment([buyer.claim]);
-  let buyerWithdrawn = false;
-  const buyerAccess = createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: buyer.claim, buyerForJob: () => (buyerWithdrawn ? null : buyer.address) });
+  const participantImplementations = enrollment([buyer.claim, ...rowBuyers ?? []]);
+  let buyerWithdrawn = false, currentLease = null;
+  const buyerAccess = rowBuyers === null
+    ? createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: buyer.claim, buyerForJob: () => (buyerWithdrawn ? null : buyer.address) })
+    : createOperatorBuyerAccess({ openBuyerAccess: true, buyerForJob: (jobId) => currentLease?.admissionBuyerForJob(jobId) ?? null, buyerLookupReady: () => currentLease?.admissionBuyerLookupReady() === true });
   const chosen = approval?.(dataDirectory) ?? { approve: sellerApproval(), approvalMode: 'policy' };
   const portNow = now();
   const options = await portOptions(node, async () => keyRecordBytes(), { endpoint, approve: publishTrace.approval(chosen.approve), approvalMode: chosen.approvalMode, clock: movingPortClock ? { now } : { now: () => portNow }, readDeploymentEvidence,
@@ -658,10 +677,11 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   const { signer } = options;
   const sign = publishTrace.wrapSigner(signer.sign), effectRole = { claim: signer.claim, sign }, integritySigner = integrityRoleOf(effectRole);
   const deliverableProducer = createDevnetPurchasedReportProducer({ producer: signer.claim, produce: () => producedText() });
-  const listing = sellerListing(signer, deliverableProducer);
+  const listing = sellerListing(signer, deliverableProducer, deadlineSecAfterCommit, settings.priceDem);
   // Runs once the host holds the state lock. The port and the Vet store open here and are registered with the lease. Until the
   // factory returns the port, the registered fallback closes it; from the return on the host owns it, and the fallback does nothing.
   const buildCapabilities = async (lease) => {
+    currentLease = lease;
     await onLease?.({ lease, startAnother });
     // Every start after the first reopens the journals the first one made.
     const opened = createSellerWalletSession(opens++ === 0 ? options : { ...options, journalMode: 'open' });
@@ -680,15 +700,17 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
       const demDeliveryContext = createDemDeliveryContext({ authority: CONTEXT_AUTHORITY, vetMode: provider.vetMode, resolveBuyer: provider.resolveBuyer, resolveSeller: provider.resolveSeller,
         release: provider.release, recoverBuyer: provider.recoverBuyer, resumableBuyer: provider.resumableBuyer, bindRetainedScope: provider.bindRetainedScope,
         ...(vetResume ? { withheldVet: provider.withheldVet, resumeWithheldVet: vetResume === true ? provider.resumeWithheldVet : vetResume(provider) } : {}) });
-      const capabilities = { walletSession: opened, artifactAnchor: opened.artifactAnchor, listing, listener: proxyListener(),
+      const capabilities = keyed({ walletSession: opened, artifactAnchor: opened.artifactAnchor, listing, listener: proxyListener(),
         signer: { ...effectRole, integritySigner, readOnlyAnswerSigner: readOnlyRoleOf(effectRole) },
         buyerAccess, agreementAnchor: agreementReadback(anchored), deliverableProducer, demDeliveryContext, deliveryEvidenceEnabled: true,
         // With `publications` given the world's caller builds nativeDemDelivery in afterFinalize: a bound anchor authority needs a token.
         nativeDemDelivery: publications === undefined ? createDevnetDemoDeliveryCapability({ authority: opened.artifactAnchor.authority, anchor: opened.artifactAnchor, deliveryEvidenceEnabled: true }) : undefined,
         railAuthority, sessionAdmission: listingAdmissionOver(opened, now), participantImplementations, readCommitmentReceipt: opened.readCommitmentReceipt,
-        receiptFeeCeilings, afterPaymentObservation, now, ...(resumeDeliverableCreate === undefined ? {} : { resumeDeliverableCreate }), ...(contextSessionState === undefined ? {} : { contextSessionState }), ...(newOrdersUntil === undefined ? {} : { newOrdersUntil }) };
+        receiptFeeCeilings, afterPaymentObservation, now, ...(resumeDeliverableCreate === undefined ? {} : { resumeDeliverableCreate }), ...(contextSessionState === undefined ? {} : { contextSessionState }) });
+      const result = afterFinalize === null ? capabilities : withSessionHook(capabilities, afterFinalize);
+      if (orderLimit.get || orderLimit.value !== undefined) Object.defineProperty(result, 'newOrdersUntil', orderLimit);
       handedOff = true;
-      return afterFinalize === null ? capabilities : withSessionHook(capabilities, afterFinalize);
+      return result;
     } catch (error) {
       // A failed close is the registered fallback's to report; the construction error stays the start's.
       await closePort().catch(() => {});
@@ -700,7 +722,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
     others.push(another);
     return another;
   };
-  host = await startSellerHost({ dataDirectory, buildCapabilities });
+  host = await startHost({ dataDirectory, buildCapabilities });
   holds = authorityHolds({ addresses, trace: publishTrace, replies });
   const driverInputs = { host, listing, signer, now, port, anchored, payments, addresses, evidence: paid.evidence };
   // The buyer's jobs; renewBuyer() starts them again, with a fresh discovery proof, once the test clock has moved on.

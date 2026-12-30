@@ -8,15 +8,20 @@ import { assertTp1Binding, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { activeRig, rememberNetwork, selectedNodeEndpoint, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
 import { isTp1AuthorityLabel } from '../dacs/tp1-authority-label.mjs';
 import { assertPurchaseActionsAdmitted } from '../dacs/action-admission.mjs';
-import { authorityLabel, isTp1AuthorityToken, registerTp1Token } from '../dacs/tp1-authority-token.mjs';
+import { authorityLabel, isTp1AuthorityToken, registerTp1Token, tp1AdmissionOf } from '../dacs/tp1-authority-token.mjs';
 import { AUTHORITY_READ_DEADLINE_MS, POSITIVE_OS_AMOUNT, admitPublicFactory, notAdmittedError, purchaseActionsAdmitted } from '../public-admission.mjs';
+import { OperationError } from '../client-errors.mjs';
+import { checkBuyerSignature, paymentAgreement } from './buyer-signature.mjs';
+import { keyCallLane } from './wallet-lane.mjs';
 import { claimForAddress } from '../signatures.mjs';
 import { observeWithDeadline, OutboundError, settleOnAbort } from '../util/http.mjs';
 import { NODE_WALLET_NETWORK, approvedSourcePolicy, checkConstruction, fail, readExpectedPins } from './approved-record-pins.mjs';
-import { createAuthorityReader } from './authority-reader.mjs';
-import { registerWalletBinding } from './journal-identity.mjs';
+import { claimAnsweredDuring, createAuthorityReader } from './authority-reader.mjs';
+import { registerWalletBinding, tieWalletBinding } from './journal-identity.mjs';
 import { createDevnetAgreementTransport, createDevnetDeliveryTransport, createDevnetDemoTransport } from './devnet-native-transport.mjs';
 import { createHeldTransportFacade } from './held-transport-facade.mjs';
+import { duringPayment, paymentKeyCall } from './payment-key.mjs';
+import { directKeyCall, noteSigningReadFailure, withOpenCreate } from './key-calls.mjs';
 import { markNotSent } from './not-sent-refusal.mjs';
 import { finalizeEffectBoundary } from './shared-wallet-effect-boundary.mjs';
 import { createReopenGrants } from './withheld-reopen-grants.mjs';
@@ -35,11 +40,12 @@ import { createDevnetAgreementWalletTransport, createRigAgreementWalletTransport
 // A comparison value inside the descriptor only: `_doPost` checks the URL it is given equals the
 // descriptor's `rpcUrl` and never fetches it, and `bindingRelay` replaces the binding fetches.
 const NODE_WALLET_RELAY_ORIGIN = 'https://node-wallet.invalid';
-const TRANSPORT_AUTHORITY = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/;
+const TRANSPORT_AUTHORITY = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/, BUYER_CLAIM = /^did:demos:agent:[0-9a-f]{64}$/;
 const PASSIVE_METHODS = ['getPublicAccount', 'getWriteProfile', 'isLocked', 'lock'];
 const PAYMENT_EVIDENCE_APPROVAL_MEMBERS = ['prepare', 'open', 'reopen', 'confirm', 'settle'];
 const RPC_FAILED = 'node_wallet_rpc_failed';
 const RPC_INVALID = 'node_wallet_rpc_invalid';
+const STAGE_BEFORE_TAKE = 'before_take';
 const STAGE_NOT_DISPATCHED = 'not_dispatched';
 const STAGE_DISPATCHED_NO_ACK = 'dispatched_no_ack';
 const OS_AMOUNT = /^(?:0|[1-9][0-9]*)$/;
@@ -130,7 +136,7 @@ function readCanonicalRoot(endpoint, chainIdentity) {
  * `canonicalNodeEndpoint` refuses under it (a canonical root over https, or over plain http only when it is the approved TP-1 chain identity)
  * or an authority that is not a plain token. An owner over plain http serves reads only (the observer and the authority capability):
  * the sessions below refuse it with transport_mismatch before any key or signature. `endpoint` must be one node: several nodes behind one
- * address can be at different blocks, and a payer nonce read from one that is behind can end a failed payment whose nonce was used. After `close()`,
+ * address can be at different blocks, and their answers together are not one proof about a signed write. After `close()`,
  * `currentLocal`, `getContext`, `fetchImpl` and `acquireConnectionFence` throw transport_closed and queued waiters are rejected.
  */
 export function createNodeTransportOwner({ endpoint, transportAuthority, fetchImpl = globalThis.fetch, chainIdentity } = {}) {
@@ -192,22 +198,32 @@ export function tp1AuthorityLabel(binding) {
 export async function admitTp1Authority({ binding, currentLocal } = {}) {
   if (!binding || typeof currentLocal !== 'function') fail('tp1_binding_required');
   const local = currentLocal();
-  await withinAuthorityDeadline(({ signal }) => settleOnAbort(assertTp1Binding(binding, local), signal));
+  const claim = await claimAnsweredDuring(() => withinAuthorityDeadline(({ signal }) => settleOnAbort(assertTp1Binding(binding, local), signal)));
   if (canonicalize(currentLocal()) !== canonicalize(local)) fail('tp1_local_binding_changed');
   const token = Object.freeze({ label: tp1AuthorityLabel(binding) });
-  registerTp1Token(token, { binding, assertAdmitted: assertPurchaseActionsAdmitted });
+  registerTp1Token(token, { binding, assertAdmitted: assertPurchaseActionsAdmitted, claim });
   return token;
 }
 
 /**
- * Resolves a frozen `{observer, source, currentLocal}` for a read-only qualification read over `owner`, an open owner from
- * `createNodeTransportOwner`, once `admitTp1Authority` admits `binding` on its connection. `observer` is
- * `createNodeObserver({owner, clock, reviewedNodeReplies: true})`, which reads the node's replies under the same Node2 policy as the binding,
- * `currentLocal` is `owner.currentLocal`, and `source` is a frozen declaration of the three publications, each `{authority}` with the
- * admitted token's TP-1 label, registered for `isQualificationObserverSource`. The token goes to no effect capability, and nothing here loads
- * a key, opens a wallet or journal, takes a lock or sends a write, so it works while purchase actions are held. Rejects transport_mismatch
- * for any other owner, transport_closed, and admitTp1Authority's refusals (tp1_binding_required, the wire's binding codes,
- * tp1_local_binding_changed, tp1_authority_timeout with cause); a refused construction registers nothing.
+ * Ties a host session's admitted `binding` to its open durable `journal` and its `buyer` claim, so that a later run over the same journal can go on with
+ * the purchases it starts. Synchronous; reads, signs and sends nothing. `owner` is the object `createNodeTransportOwner` returned and `authority` the token
+ * `admitTp1Authority` gave for `binding`. Returns a frozen `{release()}`, the only way to end the tie. The codes of its refusals are in the README ("Host purchase sessions").
+ */
+export function tieBuyerJournal({ owner, authority, binding, journal, buyer } = {}) {
+  if (!transportOwners.has(owner)) fail('buyer_tie_owner_unknown');
+  let local; try { local = owner.currentLocal(); } catch (cause) { fail('buyer_tie_owner_closed', cause); }
+  const admission = tp1AdmissionOf(authority);
+  if (!admission || admission.binding !== binding) fail('buyer_tie_binding_unadmitted');
+  if (canonicalize(binding.local) !== canonicalize(local)) fail('buyer_tie_connection_mismatch');
+  if (typeof buyer !== 'string' || !BUYER_CLAIM.test(buyer) || (admission.claim !== undefined && admission.claim !== buyer)) fail('buyer_tie_buyer_mismatch');
+  const tie = tieWalletBinding({ owner, binding, journal, buyer });
+  return typeof tie === 'string' ? fail(tie) : tie;
+}
+
+/**
+ * Returns the owner's read-only observer, registered publication source and currentLocal after TP-1 admission.
+ * A refused binding registers nothing. This works while purchase actions are held and needs no wallet or journal.
  */
 export async function createQualificationObserverSource({ owner, binding, clock } = {}) {
   if (!transportOwners.has(owner)) fail('transport_mismatch');
@@ -262,7 +278,9 @@ function checkFinalContent({ transaction, finalContent, signatureDomain }, messa
 
 const refuseGate = (code, message, cause) => new EmbeddedWalletError(code, message, cause === undefined ? {} : { cause });
 // A host step's own error keeps its code and becomes the cause; the session's sign catch then passes it on instead of sdk_error.
-const gateRefusal = error => (error instanceof EmbeddedWalletError ? error
+const gateRefusal = error => (error?.code === 'paid_approval_used' ? refuseGate(error.code, 'The outcome is open. Check the original purchase before any further action.', error)
+  : error instanceof EmbeddedWalletError ? error
+  : error instanceof OperationError && error.code === 'payment_time_too_short' ? refuseGate(error.code, error.message, error)
   : refuseGate(typeof error?.code === 'string' ? error.code : 'effect_gate_refused', 'the effect gate refused; nothing was signed or sent', error));
 const assertSynchronousCheck = result => {
   if (typeof result?.then !== 'function') return;
@@ -281,20 +299,11 @@ const executeStageOf = body => {
 };
 
 /**
- * The composition's one effect gate: `{effectPass, runInEffectPass, pass, currentPassRequestRefusal}`. A pass may carry `onRequestRefusal(error)`, which the
- * wallet's `request` awaits with the original error of a failed answer made in that pass, before it returns that answer; `currentPassRequestRefusal()` reads it
- * for the current pass. `pass({phase, signal, checkContent}, inner)` finds the current pass and, after
- * SDK preparation, awaits `qualify`, the pass's refreshAuthority, at the signature of a paid write or a payment evidence its height read (`signing`), and finalStop on the pass's remaining deadline. Then, in the same synchronous run, it
- * checks the hold, the connection, the lease, the pass's synchronous checks and (when given) the final content against the fee ceiling, and invokes
- * `inner()`. A synchronous check takes `{phase}`, and at the signature also the `nonce` and `referenceBlock` of the transaction the key is asked for (`askedTransaction`, read in this same run, in which `checkContent` then compares the whole content with the message). Any refusal throws before `inner`; the host's local admission refusal alone is marked not sent (markNotSent), so the boundary and
- * the transport record that stage withheld, and every other refusal keeps the unknown record. With no pass the awaits are skipped, and `passRequired` (the seller's composition and the keystore
- * entry's) refuses that case `effect_pass_required`.
- * A pass may carry a `context` made by `passContext`: `runInEffectPass` runs its work in that context, which is where the native transport reads the
- * job class and the pass's current-authorization check, and the gate's synchronous run asks the same check last. With `jobContextRequired` (the seller's
- * composition only) a pass needs a job context; otherwise a pass with no context runs as a plain pass. Any other context, and one `passContext` did not make,
- * is refused `effect_pass_invalid`. `admitLocal()`, the seller host's local admission, runs last in the synchronous run, before `inner()`.
+ * The pass bounds the authority, retained Agreement, height and final stop reads. After the last wait the gate
+ * checks the fence, context, content, fees and buyer approval, then calls the key or transport synchronously.
+ * A storage journal write repeats every synchronous check. Only local admission can mark a refusal not sent.
  */
-function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, jobContextRequired, admitLocal }) {
+function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, jobContextRequired, buyer, paymentSource, admitLocal }) {
   const scope = new AsyncLocalStorage(), passes = new WeakMap(), network = rememberNetwork(), rigSelection = selectedRig();
   const liveFence = fence => { try { return liveLeases.has(fence) && fence.context === owner.getContext(); } catch { return false; } };
   const effectPass = options => {
@@ -309,11 +318,18 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
     passes.set(handle, Object.freeze({ fence, deadline, refreshAuthority, finalStop, synchronousChecks: Object.freeze(checks), feeCeilingOs, context, onRequestRefusal }));
     return handle;
   };
-  // The current pass's request-refusal callback, or null: outside a pass, for a pass without one, and for a pass that is not
-  // registered here or whose fence is no longer live (that request was already refused, and its answer is returned unchanged).
-  const currentPassRequestRefusal = () => {
+  // The pass sees the same private cause as the session, including failures before provider dispatch.
+  async function reportRefusal(answer, earlyFailure) {
+    if (earlyFailure) recordCause(answer, new NodeRpcFailure(earlyFailure, STAGE_BEFORE_TAKE));
+    const cause = internalCauseOf(answer), current = passes.get(scope.getStore());
+    const onRefusal = current?.onRequestRefusal;
+    if (cause !== undefined && onRefusal && liveFence(current.fence)) await onRefusal(cause);
+    return answer;
+  }
+  // Admission and journal waits can consume a live pass before either paid request is taken.
+  const takeRefusal = () => {
     const current = passes.get(scope.getStore());
-    return current && liveFence(current.fence) ? current.onRequestRefusal : null;
+    if (current && !(clock.now() < current.deadline)) return { code: 'tp1_authority_timeout', message: 'the effect pass deadline passed' };
   };
   const runInEffectPass = (handle, work) => {
     if (typeof work !== 'function') fail('invalid_params');
@@ -331,15 +347,18 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
     return result;
   }
   // Returns the connection generation `qualify` observed, or undefined when none is installed, and the chain height read for a signature that names one.
-  async function awaitSteps(pass, { phase, signal, signing }) {
+  async function awaitSteps(pass, { phase, signal, signing, content }) {
     const run = (step, timeoutCode) => awaitStep(step, { deadline: pass.deadline, phase, signal, timeoutCode });
     const generation = qualify ? await run(qualify, 'deployment_unqualified') : undefined;
     await run(pass.refreshAuthority, 'tp1_authority_timeout');
+    const payment = buyer && phase === 'sign' && content.type === 'native'
+      ? await run(() => paymentAgreement(buyer, content), 'approval_unreadable') : null;
     const head = signing && await run(() => signing.readHead(), 'upstream_unavailable');
     await run(pass.finalStop, 'stop_check_timeout');
-    return { generation, head };
+    return { generation, head, ...payment };
   }
-  function admitSynchronously(pass, { generation, head }, { phase, askedTransaction, checkContent }) {
+  function admitSynchronously(pass, observed, { phase, askedTransaction, checkContent, content }) {
+    const { generation, head } = observed;
     network.assertWrite();
     if (!purchaseActionsAdmitted()) throw notAdmittedError();
     const local = owner.currentLocal();
@@ -351,6 +370,7 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
     // An approved paid write names its pass ceiling; any other pass ceiling, higher or lower, is refused.
     if (debit?.requiredCeilingOs !== undefined && debit.requiredCeilingOs !== pass?.feeCeilingOs) throw refuseGate('paid_approval_mismatch', 'the effect pass fee ceiling is not the approved one; nothing was signed');
     if (pass && debit) assertFeeWithinCeiling(debit, pass.feeCeilingOs);
+    if (buyer && phase === 'sign') checkBuyerSignature(buyer, content, observed, clock);
     // Only the host's own refusal is marked not sent; every other gate refusal keeps the record it had without the host.
     try { admitLocal(); } catch (error) { throw markNotSent(error); }
   }
@@ -359,21 +379,34 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
       const handle = scope.getStore(), current = passes.get(handle);
       if (handle === undefined && passRequired) throw refuseGate('effect_pass_required', 'an effect pass is required; nothing was signed or sent');
       if (handle !== undefined && !(current && liveFence(current.fence))) throw refuseGate('effect_pass_invalid', 'the effect pass is not registered to this composition or its fence is no longer live');
-      const observed = current ? await awaitSteps(current, request) : {};
-      admitSynchronously(current, observed, request);
-      const { signing, content } = request;
-      if (signing?.saveKeyCall && content.type === 'storageProgram') {
-        // The write is an await, so every synchronous check runs again after it, now with the pass's deadline.
-        try {
-          await signing.saveKeyCall(content);
+      let observed = current ? await awaitSteps(current, request) : {};
+      if (!current && buyer && request.phase === 'sign' && request.content.type === 'native') {
+        observed = await paymentAgreement(buyer, request.content);
+      }
+      if (observed.readStop) {
+        const deadline = current?.deadline ?? clock.now() + AUTHORITY_READ_DEADLINE_MS;
+        observed.plainStop = await awaitStep(observed.readStop, { deadline, phase: request.phase, signal: request.signal, timeoutCode: 'stop_check_timeout' });
+      }
+      const { signing, content } = request, direct = request.phase === 'sign' && !signing && directKeyCall(content, () => admitSynchronously(current, observed, request));
+      const payment = request.phase === 'sign' && content.type === 'native';
+      const check = () => admitSynchronously(current, observed, request);
+      if (!direct && !payment) check();
+      if (payment || direct || (signing?.saveKeyCall && content.type === 'storageProgram')) {
+        const start = keyStarts => {
           if (current && clock.now() > current.deadline) throw refuseGate('stop_check_timeout', 'the effect pass deadline passed');
           admitSynchronously(current, observed, request);
-        } catch (error) { await signing.abandon(content); throw error; }
+          return { result: trackNetworkWrite(network, rigSelection, () => { keyStarts?.(); return inner(); }) };
+        };
+        if (payment) return (await paymentKeyCall(paymentSource, content, check, start, observed)).result;
+        try {
+          if (!direct) await signing.saveKeyCall(content);
+          return (await (direct ? direct(start) : signing.withKeyCall(content, start))).result;
+        } catch (error) { await signing?.abandon(content); throw error; }
       }
     } catch (error) { throw gateRefusal(error); }
     return trackNetworkWrite(network, rigSelection, () => inner());
   }
-  return { effectPass, runInEffectPass, pass, currentPassRequestRefusal, admitLocal, admitWrite: network.assertWrite };
+  return { effectPass, runInEffectPass, pass, takeRefusal, reportRefusal, admitLocal, admitWrite: network.assertWrite };
 }
 
 // Each wrapper `guardedCrypto` made, mapped to the SDK crypto it wraps.
@@ -444,12 +477,7 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
       return signOnce(untouched);
     }
 
-    /**
-     * Signs like the SDK. Only the session's own RPC authentication passes `raw`; a call without it is a general signing request, which
-     * rejects `payload_mismatch` before any signature when the message has the shape of a transaction hash. A general signature is an
-     * effect of its own (an identity presentation, a delegation, an Agreement or its anchor authorization): it is made and released
-     * through the effect boundary, which records it and refuses without a signature when a stop, a re-hold or a reconnect came first.
-     */
+    // Only RPC authentication passes raw. General messages reject transaction hashes and sign through the effect boundary.
     async signMessage(message, options) {
       gate.admitWrite();
       if (options?.raw === true) return super.signMessage(message, options);
@@ -490,7 +518,18 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
           stamped.signature = (await this.signMessage(authHash, { raw: true })).data;
         }
         const sent = read ? { method: 'nodeCall', params: [{ message: read.message, data: read.data }] } : request;
-        const data = await attempts.run(attempt, () => transport.rpc(sent, stamped));
+        const message = sent.method === 'nodeCall' && sent.params?.[0]?.message;
+        let data;
+        try { data = await attempts.run(attempt, () => transport.rpc(sent, stamped)); }
+        finally {
+          const value = data?.result === 200 ? data.response : null;
+          // Check readability only. A different valid domain can fail the latch or approval without a failed read.
+          const active = value?.forks?.signatureDomain?.activated;
+          if ((message === 'getNetworkInfo' && (value?.forks?.osDenomination?.activated !== true || typeof active !== 'boolean'
+              || (active && (!Number.isSafeInteger(value.chainId) || value.chainId < 0))))
+            || (message === 'getNetworkParameters' && (typeof value?.networkFee !== 'number' || typeof value?.rpcFee !== 'number'))
+            || (['getAddressNonce', 'getLastBlockNumber'].includes(message) && (!Number.isSafeInteger(value) || value < 0))) noteSigningReadFailure();
+        }
         // The SDK unwraps nodeCall replies to data.response, losing the status before the final height check.
         if (request.method === 'nodeCall' && request.params?.[0]?.message === 'getLastBlockNumber' && data?.result !== 200) fail(RPC_INVALID);
         return (domains.after(this, request, data), { data });
@@ -537,29 +576,15 @@ function createBindingRelay(transport) {
 }
 
 /**
- * Returns a Promise for `{wallet, walletFactory({anchorJournal}), internalCauseOf(envelope), effectPass(pass), runInEffectPass(handle, work), effectBoundary, transport, withheldReopen, close()}`.
- * `withheldReopen` is `{register(scope), reopen({capability, signRpc}), eligibility(scope)}`, plus `registerListingSignedHeld(scope)` on a seller composition only, for the trusted composition only: `register({operationId, lane, hash, operationClass, currentAuthorization})`
- * returns a one-use capability for the retained native transaction `hash` of that operation on wallet lane `lane` (`reopen_scope_invalid` for a malformed scope), and
- * `reopen` sends that transaction once, when its whole dispatch history shows no possible transmission (otherwise `outcome_unknown`; `reopen_capability_invalid` for an
- * unknown or used capability). `registerListingSignedHeld(scope)` returns the one capability whose `reopen` also sends a Listing CREATE the client held right after
- * its signature: only when its history is exactly that held pass and no row names it; the member exists on seller compositions only. A seller composition runs `reopen` inside its effect pass. `eligibility({operationId, lane, hash})` resolves the classification that
- * `reopen` reads first, a frozen `{status, message, cause?}` with status `never-transmitted`, `earlier-possible` or `unavailable` (`cause` keeps a history read error);
- * it never returns the transaction, writes nothing and takes no lock, and rejects as `reopen` does (`reopen_scope_invalid`, `pin_version_retired`).
- * `effectBoundary` is the client's effect boundary, built here from `stopped` and `feeCeilingOs` and held by the native transport; `transport` is the held facade of
- * `createHeldTransportFacade`.
- * `effectPass` and `runInEffectPass` are the effect gate's host contract (see `createEffectGate`); a buyer may sign and send without a pass, except in the
- * session `openKeystoreWalletSession` composes. `wallet.request` is wrapped by the admission wrapper and the four
- * passive methods keep their signatures. `walletFactory` is synchronous and returns another view of the same wallet that records anchors in the
- * selected caller-owned journal. `internalCauseOf` returns the error a failed request's envelope was closed over (its `cause` chain holds the original
- * failure, which the public envelope never carries), or undefined. Before the SDK's inner transaction signature the session checks that the signed message
- * is the transaction hash, that the hash is the SHA-256 of the content and that the finalized content is exactly the approved send; otherwise the request
- * fails `payload_mismatch` (with paid approvals, `paid_approval_mismatch` when only the signature form differs) and nothing is signed. A general `sign` request for a transaction-hash-shaped message (bare or signatureDomain-prefixed
- * SHA-256 hex) also fails `payload_mismatch`, because that signature would be a valid transaction signature. `close()` locks the wallet and closes its transport; the host closes its owner and journal.
- * Options: `{admission, owner, journal, key, approve, clock, stopped, feeCeilingOs}`; `stopped()` is the host's stop check and `feeCeilingOs` its fee ceiling
- * (a positive decimal OS amount), both required with no default; `key` is the UTF-8 mnemonic as a Uint8Array, and it and every copy of it are zero-filled
- * on every outcome. Rejects with TypeError(admission_required | admission_input_untrusted | a missing or malformed `stopped` or `feeCeilingOs`), OperationError(runtime_unsupported | invalid_mnemonic | invalid_params (any `qualify`) |
- * node_wallet_sdk_unreviewed | node_wallet_sdk_preloaded | node_wallet_sdk_unguarded (the SDK's crypto cannot be put behind the effect gate) | transport errors),
- * or the SDK session's own refusal.
+ * Creates the Node wallet, walletFactory, transport, effect boundary, effect pass and withheld reopen methods.
+ * A buyer can sign without a pass except in the keystore composition. A view can select its own anchor journal.
+ * The gate checks the transaction hash, signed content and signature domain at the key. General signing refuses
+ * transaction hashes. `internalCauseOf` returns the original failure behind a wallet answer, when available.
+ * Requires admission, owner, journal, key, approve, stopped and feeCeilingOs. A payment to the retained Agreement payee
+ * also requires a synchronous purchases.findByJobId(jobId). For an issued native payment, compose createProtocolPurchases
+ * with live ops and coordinates on this journal or another open handle of the same file in this process.
+ * The caller owns the owner and journal.
+ * The key buffer is cleared on every outcome. `close()` locks the wallet and closes its transport.
  */
 export function createNodeWalletSession(options = {}) {
   return buildNodeComposition(options, false);
@@ -618,15 +643,9 @@ export function createNodeSellerComposition(options = {}) {
 }
 
 /**
- * Returns a Promise for the buyer's Node wallet composition: what `createNodeWalletSession` returns plus `binding` (the wire's
- * `Tp1Binding`) and `effectBoundary`. It is built in stages from an unopened `owner`: the authority capability, the production
- * authority reader (see `createAuthorityReader`), `await bindTp1Profile` (its first act is the reader's connection read), the effect
- * boundary over that binding, then the session itself. Nothing effect-capable exists before the last stage. Requires `identityRecord`,
- * `listings`, `purchases`, `participantImplementations`, `stopped`, `feeCeilingOs`, `journal`, `key` and the other options of
- * `createNodeWalletSession` except `admission`, which the composition makes. `stopped` and `feeCeilingOs` are taken at the last stage, after
- * the binding is read, and the session finalizes the boundary from them (see `createNodeWalletSession`). It always zero-fills `key`. Rejects
- * with the failing stage's own error (TypeError for a missing input, the wire's tp1_* refusal with the reader's cause, a transport error, or
- * the session's); a failed stage leaves no composition. The host's `owner` and `journal` stay open.
+ * Builds the buyer's Node wallet from the owner, authority reader inputs, journal and session options.
+ * Resolves to the session with its TP-1 binding and effect boundary. A failed stage leaves no composition.
+ * The caller owns the transport and journal. The key buffer is cleared on every outcome.
  */
 export function composeNodeWalletSession(options) {
   return composeStages(options, false);
@@ -636,21 +655,11 @@ export function composeNodeWalletSession(options) {
 const composeBuyerWithRequiredPass = options => composeStages(options, true);
 
 /**
- * Returns a Promise for the composition of `composeNodeWalletSession`, built from the recovery phrase in the plugin's version-1 keystore file
- * (`{version: 1, kdf: 'scrypt', kdfparams: {N, r: 8, p: 1, salt}, cipher: 'aes-256-gcm', iv, tag, ciphertext}`, base64 members, read only).
- * Options: `keystorePath` (absolute), `passphrase`, `expectedAddress` (the Demos address the host bound) and the options of
- * `composeNodeWalletSession` except `key`. Every transaction signature and every confirmTx and broadcastTx body of the session needs a
- * current effect pass (`effect_pass_required`); a plain `passContext()` pass is enough, and no option turns the rule off. Before the file is
- * opened it rejects TypeError naming a bad option (including `key`, `passRequired`, `jobContextRequired` and `requirePass`),
- * OperationError(runtime_unsupported) and the stop codes (writes_stopped | stop_check_failed | stop_check_invalid; `stopped()` must answer a boolean
- * synchronously); then OperationError(keystore_unreadable | keystore_unlock_failed | invalid_mnemonic), a composition stage's own error, or
- * keystore_address_mismatch after the composition is closed. It writes and caches nothing, and zero-fills every phrase copy it makes.
- * With `deliverySource`, the wallet and the buyer share a delivery transport. Supply the approved Node2 source options
- * and the settlementPublication and deliveryPublication policies without authority. The session admits its binding for
- * both policies and returns that token as `deliveryAuthority`. A different source policy or invalid declaration rejects.
- * The composition and each `walletFactory` view also have `preparePaidWrite(request, {feeCeilingOs})` and `authorizePaidWrite(prepared, approvedContent)`
- * of `createPaidApproval` (`paid-approval.mjs`): a `wallet.request` for `sendTransaction` needs that view's one-use permit as `{paidApproval: permit}`
- * (otherwise `paid_approval_required`, with nothing signed or sent), and the host's `approve` is not asked for it.
+ * Opens the composition of `composeNodeWalletSession` with `keystorePath`, `passphrase` and `expectedAddress` instead of `key`.
+ * The opener checks options, runtime and the synchronous stop before reading the keystore and closes a mismatched account.
+ * With `deliverySource`, the shared delivery transport uses the admitted source policies and returns `deliveryAuthority`.
+ * Every transaction signature and execute body needs a pass. A paid write needs its own view's one-use permit from
+ * `preparePaidWrite` and `authorizePaidWrite`. Before signing, the buyer checks its stop and the saved status and deadlines of any matching purchase synchronously.
  */
 export const openKeystoreWalletSession = createKeystoreWalletOpener({ compose: composeBuyerWithRequiredPass });
 
@@ -661,7 +670,7 @@ async function composeStages({ owner, journal, key, identityRecord, listings, pu
     const readAuthority = createAuthorityReader({ authority, identityRecord, claim: authority.claim, listings, purchases, participantImplementations });
     if (!activeRig() && new URL(owner.currentLocal().endpoint).protocol !== 'https:') fail('transport_mismatch'); // a plain-http reply carries no authentication
     const binding = await bindTp1Profile({ record: identityRecord, local: owner.currentLocal(), readAuthority });
-    const composition = await buildNodeComposition({ ...session, owner, journal, key, admission: { binding, currentLocal: owner.currentLocal } }, false, requirePass);
+    const composition = await buildNodeComposition({ ...session, owner, journal, key, purchases, admission: { binding, currentLocal: owner.currentLocal } }, false, requirePass);
     try { walletClaim = claimForAddress(composition.wallet.getPublicAccount().address); }
     catch (error) { await composition.close(); throw error; }
     registerWalletBinding(binding, journal, walletClaim);
@@ -691,7 +700,7 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     const effectBoundary = finalizeEffectBoundary({ owner, journal, admission, stopped, feeCeilingOs, assertLocalEffectAdmission });
     const attempts = new AsyncLocalStorage(), selectedJournal = new AsyncLocalStorage();
     const gate = createEffectGate({ owner, expectedLocal: admission.binding.local, clock, qualify, passRequired: seller || requirePass, jobContextRequired: seller,
-      admitLocal: assertLocalEffectAdmission });
+      paymentSource: { journal, pins: expected }, buyer: seller ? null : { purchases: options.purchases, journal, pins: expected, stopped, requirePass }, admitLocal: assertLocalEffectAdmission });
     // A confirmTx or broadcastTx body is gated and the real fetch runs synchronously after the gate. A refused body is not dispatched, although
     // this attempt's earlier reads (the nonce check) were; an effect body this attempt already sent stays dispatched.
     // A caller's `finalCheck` runs in the gate's last synchronous run for that body, right before the real fetch. Every other request
@@ -724,11 +733,13 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     const transactionTransport = activeRig()
       ? await createRigAgreementWalletTransport(transport.profile(NODE_WALLET_RELAY_ORIGIN), { relayOrigin: NODE_WALLET_RELAY_ORIGIN })
       : createDevnetAgreementWalletTransport(transport.profile(NODE_WALLET_RELAY_ORIGIN), { relayOrigin: NODE_WALLET_RELAY_ORIGIN });
-    const anchorJournal = Object.fromEntries(['get', 'put', 'withWalletLock'].map(name => [name, (...args) => (selectedJournal.getStore() ?? journal)[name](...args)]));
+    const selected = () => selectedJournal.getStore() ?? journal;
+    const anchorJournal = { get: key => selected().get(key), withWalletLock: (key, work) => selected().withWalletLock(key, work),
+      put: (key, row) => withOpenCreate(keyCallLane.store(selected(), journal), transport.pins, row?.signedTransaction, () => selected().put(key, row)) };
     // The keystore's paid writes are checked against the host's one-use approval at the wallet's approval step and before the inner signature.
-    const requestLimit = createRequestFeeLimit({ EmbeddedWalletError });
+    const requestLimit = createRequestFeeLimit({ EmbeddedWalletError, transport });
     // `paidApproval` is made after the class that asks it, so each member looks it up when it is called.
-    const paidSigning = requirePass ? Object.freeze(Object.fromEntries(['readHead', 'checkContent', 'saveKeyCall', 'keyCallStarts', 'abandon', 'maySignAgain'].map(name => [name, (...args) => paidApproval.paidSigning[name](...args)]))) : null;
+    const paidSigning = requirePass ? Object.freeze(Object.fromEntries(['readHead', 'checkContent', 'saveKeyCall', 'withKeyCall', 'keyCallStarts', 'abandon', 'maySignAgain'].map(name => [name, (...args) => paidApproval.paidSigning[name](...args)]))) : null;
     const paidChecks = requirePass ? { paidApprovalCheck: (callback, networkInfo) => paidApproval.approvalCheck(callback, networkInfo), keyCallStarts: content => paidApproval.keyCallStarts(content), refuseForm: cause => paidApproval.refuseForm(cause) } : { approvedContent: requestLimit.signedContentCheck };
     const NodeDemos = nodeDemosClass(Demos, { transport, rpcUrl: transactionTransport.rpcUrl, stamps, attempts, gate, boundary: effectBoundary, pinVersion: expected.pinVersion, approvedContent: paidChecks.approvedContent, keyCallStarts: paidChecks.keyCallStarts, refuseForm: paidChecks.refuseForm, paidSigning });
     session = createSdkWalletSession({ DemosCtor: NodeDemos, approve, isDacsProof, paidApprovalCheck: paidChecks.paidApprovalCheck, transactionTransport,
@@ -736,19 +747,17 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     const mnemonic = decodeMnemonic(keyCopy);
     await session.importMnemonic(mnemonic);
     // Routing identity outlives signing custody, which passive wallet.lock() clears.
-    if (seller) sellerAddress = session.getPublicAccount().address;
-    paidApproval = requirePass ? createPaidApproval({ session, transport, transactionTransport, relayOrigin: NODE_WALLET_RELAY_ORIGIN, feeCeilingOs, clock, journal: anchorJournal, projectPaidWrite, EmbeddedWalletError }) : null;
+    const walletAddress = session.getPublicAccount().address;
+    if (seller) sellerAddress = walletAddress;
+    paidApproval = requirePass ? createPaidApproval({ session, gate, transport, transactionTransport, relayOrigin: NODE_WALLET_RELAY_ORIGIN, feeCeilingOs, clock, journal: anchorJournal, projectPaidWrite, EmbeddedWalletError }) : null;
     const walletFactory = ({ anchorJournal: selected = journal } = {}) => admitPublicFactory(() => {
       // A failed answer's original error goes to the current pass's request-refusal callback, which is awaited before the answer is returned.
       const send = async request => {
         network.assertSame();
-        const answer = await selectedJournal.run(selected, () => session.request(request));
-        const cause = internalCauseOf(answer);
-        const onRefusal = cause === undefined ? null : gate.currentPassRequestRefusal();
-        if (onRefusal !== null) await onRefusal(cause);
-        return answer;
+        const answer = await duringPayment(transport, options.purchases, request, () => selectedJournal.run(selected, () => session.request(request)), recordCause, requirePass ? gate.takeRefusal : undefined);
+        return gate.reportRefusal(answer);
       };
-      return { ...(paidApproval ? paidApproval.viewFor(selected, send) : requestLimit.viewFor(send)), ...Object.fromEntries(PASSIVE_METHODS.map(name => [name, (...args) => session[name](...args)])) };
+      return { ...(paidApproval ? paidApproval.viewFor(selected, send) : requestLimit.viewFor(send, selected, walletAddress)), ...Object.fromEntries(PASSIVE_METHODS.map(name => [name, (...args) => session[name](...args)])) };
     }, { passive: PASSIVE_METHODS, purchase: true })({ admission });
     const reservations = seller ? createSignerReservations({ journal, pins: expected, openApproval: requestText => paymentEvidenceApproval.open(requestText),
       settleApproval: (ledgerId, outcome, reason, requestText) => paymentEvidenceApproval.settle({ ledgerId, requestText }, outcome, reason) }) : null;
@@ -761,7 +770,7 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     }
     paymentEvidenceAdapter = seller ? createHeldAdapter(admission, createPaymentEvidenceCreateAdapter({ reservations, approval: paymentEvidenceApproval,
       demos: evidenceDemos, observer, journal, pins: expected, transportBinding: transport.transportBinding, clock, rpcUrl: transactionTransport.rpcUrl, isWalletLocked: () => session.isLocked(),
-      owner, fetchImpl, stamps, stopped, recordCause, readQualifiedBuild, readHead: () => readSigningHead(transport), approvalTimer: () => startApprovalTimer(clock) })) : null;
+      owner, fetchImpl, stamps, stopped, recordCause, readQualifiedBuild, readHead: () => readSigningHead(transport), approvalTimer: () => startApprovalTimer(clock) }, transport)) : null;
     const wallet = walletFactory();
     network.assertSame();
     const composition = Object.freeze({ wallet, walletFactory, ...(paidApproval ? { preparePaidWrite: (...args) => wallet.preparePaidWrite(...args), authorizePaidWrite: (...args) => wallet.authorizePaidWrite(...args) } : {}), internalCauseOf, effectPass: gate.effectPass, runInEffectPass: gate.runInEffectPass, effectBoundary,

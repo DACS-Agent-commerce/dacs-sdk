@@ -83,3 +83,12 @@ test('inside both purchase factories no hold check stands without the host stop 
   assert.equal(guarded(scan('createSellerSessionCommandClient({\n assertNotStopped: requestRecords.assertNotStopped })')), true);
   assert.equal(guarded(scan('createSellerSessionCommandClient({\n endpoint })')), false);
 });
+
+test('a session refusal carrying an HTTP status stays a seller refusal for every host stop code', () => {
+  for (const code of HOST_STOP_CODES) {
+    assert.equal(isHostStopRefusal(new OperationError(code, 'seller refusal', { status: 403 })), false, code);
+    for (const status of [undefined, '403', 403.5]) {
+      assert.equal(isHostStopRefusal(new OperationError(code, 'host refusal', { status })), true, code);
+    }
+  }
+});

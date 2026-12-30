@@ -65,16 +65,23 @@ function testSources(directory = testDirectory) {
   return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
     const path = join(directory, entry.name);
     if (entry.isDirectory()) return testSources(path);
-    return entry.name.endsWith('.mjs') && path !== thisFile ? [{ file: relative(testDirectory, path), lines: readFileSync(path, 'utf8').split('\n') }] : [];
+    return entry.name.endsWith('.mjs') && path !== thisFile ? [{ file: relative(testDirectory, path), text: readFileSync(path, 'utf8') }] : [];
   });
 }
 const ENGINE_FLOOR_GAPS = [
-  { gap: 'db.isTransaction', pattern: /\.isTransaction\b/, instead: 'inTransaction() from helpers/sqlite-engine-floor.mjs, or the TEMP-table marker inside a statement guard' },
-  { gap: 'an FTS5 or RTREE table spelled out in SQL', pattern: /USING\s+(?:fts5|rtree)\b/i, instead: 'a plain table, or hasSqliteModule() with a skip' },
+  { gap: 'db.isTransaction', pattern: /\.isTransaction\b/g, instead: 'inTransaction() from helpers/sqlite-engine-floor.mjs, or the TEMP-table marker inside a statement guard' },
+  { gap: 'an FTS5 or RTREE table spelled out in SQL', pattern: /USING\s+(?:fts5|rtree)\b/gi, instead: 'a plain table, or hasSqliteModule() with a skip' },
 ];
+// The line each match starts on. The whole text is matched, so a clause split over lines is found.
+const matchingLines = (text, pattern) => [...text.matchAll(pattern)].map(({ index }) => text.slice(0, index).split('\n').length);
 for (const { gap, pattern, instead } of ENGINE_FLOOR_GAPS) {
   test(`no client test relies on ${gap}, which the engine floors lack`, () => {
-    const offenders = testSources().flatMap(({ file, lines }) => lines.flatMap((line, index) => pattern.test(line) ? [`${file}:${index + 1}`] : []));
+    const offenders = testSources().flatMap(({ file, text }) => matchingLines(text, pattern).map(line => `${file}:${line}`));
     assert.deepEqual(offenders, [], `use ${instead}`);
   });
 }
+test('the scan finds a virtual table clause on one line or split over two, and names the line it starts on', () => {
+  const { pattern } = ENGINE_FLOOR_GAPS.find(({ gap }) => gap.includes('FTS5'));
+  assert.deepEqual(matchingLines('CREATE TABLE a (b);\nCREATE VIRTUAL TABLE c USING fts5(d);\nCREATE VIRTUAL TABLE e USING\n  rtree(f, g, h);', pattern), [2, 3]);
+  assert.deepEqual(matchingLines('CREATE TABLE a (b);', pattern), []);
+});

@@ -35,7 +35,7 @@ export function purchaseCommitment(operation) {
 export const sellerCommitmentWitness = (commitment) => createHash('sha256').update(canonicalize(commitment)).digest('hex');
 
 const held = () => new OperationError('native_payment_lane_held', 'a normal approved, one-time native handoff is required; CREATE authority is not payment authority');
-const unverified = (what, options) => new OperationError('native_payment_lane_unverified', `the retained native payment proof does not hold (${what}); it was not refreshed and nothing was signed or sent`, undefined, options);
+const unverified = (what, options) => new OperationError('native_payment_lane_unverified', `the retained native payment proof does not hold (${what}); it was not refreshed. This payment was already handed out and may have been sent: do not pay again`, undefined, options);
 const MAX_DATE_MS = 8_640_000_000_000_000;
 const NUMERIC_TEXT = /^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\s*$/;
 const text = (value) => typeof value === 'string' && value.length > 0;
@@ -66,7 +66,7 @@ function retainedCreate(operation) {
 }
 
 // The approved handoff: coordinates match the terms and the handoff event, which was saved after the verified commitment.
-function assertHandoff(operation, coords, handoff) {
+export function assertHandoff(operation, coords, handoff) {
   const t = operation.terms, p = operation.state.protocol, d = handoff?.data, commitment = p.commitment;
   if (!d) throw unverified('handoff event');
   if (!text(commitment?.signer) || !text(commitment.contentHash) || !commitmentTimeValid(commitment.committedAt)
@@ -103,7 +103,7 @@ export function readRetainedNativeLaneProof({ approvalFor, ops, coordinates, ass
   const create = retainedCreate(operation);
   assertHandoff(operation, coords, handoff);
   if (!issuance || issuance.seq <= handoff.seq || issuance.data.createHash !== create.hash || issuance.data.createNonce !== create.nonce) throw unverified('guard issuance event');
-  return { operation, create, snapshot: canonicalize({ operation, approval, coords, handoff, issuance }) };
+  return { operation, create, snapshot: canonicalize({ operation, approval, coords, history }) };
 }
 
 /** Reads the proof again with `read()` and throws native_payment_lane_unverified, with any refusal as its cause, unless every row and event is unchanged since `before`. */

@@ -399,6 +399,29 @@ probe('README delegated approval reader: each answer over the saved row, the ses
   assert.throws(() => client.createPurchaseService({ db, ops, store, admission, purposes: { APPROVE_PURCHASE: 'TEST-APPROVE' }, config: {}, stopped: () => false, feeCeilingOs: '1', chain: { getTransactionFees() {} } }),
     { code: 'schema_migration_required' });
 });
+probe('README completed purchase reports the current purchase and the orders awaiting review before signing',
+  ['open_paid_order', 'details.openPaidOrders', 'details.operationId'], async () => {
+  assert.match(contract, /`driveCompletedPublicPurchase`.*`open_paid_order`.*`details\.openPaidOrders`.*`details\.operationId`/);
+  const sellerOrigin = 'https://seller.example.invalid', accountId = 'TEST-buyer';
+  const listing = { listingId: 'TEST-listing', version: 1, contentHash: HASH, seller: 'TEST-seller', endpoint: sellerOrigin, provenance: { verified: true } };
+  const chain = { network: 'testnet', pinnedIdentity: IDENTITY };
+  const operation = { id: 'TEST-current', accountId, status: 'awaiting_approval', state: {},
+    terms: { listing, seller: { claim: listing.seller }, buyer: { wallet: PAYER }, network: chain.network, domain: { chainIdentity: IDENTITY },
+      protocol: { profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', agreementContext: 'dacs-chatgpt-plugin/operator-agreement-context/v1' } } };
+  const openPaidOrders = [{ operationId: 'TEST-earlier', payment: 'paid' }];
+  const unexpected = () => assert.fail('review precedes signing and payment');
+  const purchaseService = new Proxy({ prepare: () => ({ operation, openPaidOrders }), portalOperation: () => operation },
+    { get: (service, key) => service[key] ?? unexpected });
+  await assert.rejects(client.driveCompletedPublicPurchase({ sellerOrigin, accountId, listing, chain, purchaseService,
+    protocolPurchases: { agreementContextCapabilityAvailable: true, observeReportedPayment: unexpected },
+    wallet: { getPublicAccount: () => ({ address: PAYER }), request: unexpected }, handoffTokenFor: () => 'TEST', authorizePaidSend: unexpected,
+  }), error => {
+    assert.equal(error.code, 'open_paid_order');
+    assert.deepEqual(error.details, { operationId: operation.id, openPaidOrders });
+    return true;
+  });
+});
+
 probe('README buyer host inputs: option refusals in order, approve, the local readers, the session policy and the fixed values',
   ['createBuyerHostInputs({db, ops, selection: {listingId}, publicOrigin, feeCeilingOs, stopped, approval, enrollment})', 'approve(request)', 'approval(request)', 'approval',
     'stopped()', 'true', 'sign', 'listings.isRegistered(sellerClaim)', 'purchases.findByJobId(jobId)', 'ops.get', 'participantImplementations.entriesFor(claim)', 'enrollment',
@@ -567,7 +590,7 @@ probe('README approval channel: one child at a time, only the answer true approv
 test('README public contract has no private or coverage claims and closes every inline identifier', () => {
   // The word, not a method name that contains it (readRetainedNativePaymentLane).
   assert.doesNotMatch(contract, /\bretained\b|SIGKILL|\bCI\b|test.coverage|tests cover|tests also|fixture records/i);
-  assert.equal(section('Validation').trim(), 'Run `npm test --workspace @kynesyslabs/dacs-client` after building the SDK.');
+  assert.equal(section('Validation').trim(), 'In a checkout of the SDK repository, run `npm test --workspace @kynesyslabs/dacs-client` after building the SDK. The published package contains no tests.');
   for (const [, id] of contract.matchAll(/(?<!`)`([^`\n]+)`(?!`)/g)) {
     assert.ok(Object.hasOwn(client, id) || covered.has(id) || id === 'npm test --workspace @kynesyslabs/dacs-client', id);
   }

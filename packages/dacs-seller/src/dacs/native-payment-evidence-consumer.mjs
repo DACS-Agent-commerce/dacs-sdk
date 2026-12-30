@@ -10,6 +10,7 @@ import { canonicalize, contentHash, createPayDemSellerObserver, paymentEvidenceA
 import { demosAddressFromClaim, normalizeDemosNativeAddress } from '@kynesyslabs/dacs/rails';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, DEMOS_SR2_REPLY_BYTES } from './demos-sr2-adapter.mjs';
 import { agreementTerms, ed25519Deps } from './purchase-protocol.mjs';
+import { requestChainCheck } from './request-chain-check.mjs';
 import { isDevnetSettlementTransport } from './devnet-source.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 
@@ -113,10 +114,10 @@ export function createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability =
     if (!source && response.headers.get('x-dacs-simulation') !== 'fixture') throw new Error('native evidence requires the owned simulation marker');
     return response;
   };
-  const sourceReader = source ? sourceCapability.chainReader() : null;
+  const sourceReader = source ? sourceCapability.chainReader({ chainCheck: requestChainCheck }) : null;
   const observer = source ? { observeDemosTransfer: (hash) => sourceReader.observeTransfer(hash) } : createPayDemSellerObserver({ rpc: rpc.href, fetchImpl: fixtureFetch });
   const memory = createInMemoryDemosSr2Journal();
-  const adapter = createDemosSr2Adapter({ rpcUrl: rpc.href, sourceCapability, binding, observeIdentity, now, fetchImpl: fixtureFetch, signatureChainId,
+  const adapter = createDemosSr2Adapter({ rpcUrl: rpc.href, sourceCapability, binding, observeIdentity, now, fetchImpl: fixtureFetch, signatureChainId, chainCheck: requestChainCheck,
     journal: { ...memory, put: async () => { throw new Error('native evidence reader cannot write'); } } });
   async function journalKeeps(projection, scope, answerProjectionOnly) {
     if (!readSignedProjection || answerProjectionOnly) return false;
@@ -166,10 +167,11 @@ export function createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability =
         if (!observedTransferMatches(observed, { txHash, terms, committedAt }) || observed.blockNumber !== blockNumber || record.artifact.observedAt !== observed.includedAt
             || record.artifact.settlementFinality.finalityObservedAt !== observed.includedAt) return { disposition: 'indeterminate', reason: 'native-evidence-observed-tuple-time-or-commitment-mismatch' };
         if (!projection) return { disposition:'indeterminate',nativeReadStatus:'public-projection-missing',reason:'original-public-signed-create-projection-unavailable' };
-        return { disposition: 'present', artifact: record.artifact, ref: { anchor: { kind: 'storage-program', locator: address }, contentHash: contentHash(record.artifact) }, receipt: record.receipt,
+        return { disposition: 'present', artifact: record.artifact, ref: { anchor: { kind: 'storage-program', locator: address }, contentHash: contentHash(record.artifact) }, receipt: retainedReceipt ?? record.receipt,
           signedProjection: JSON.parse(JSON.stringify(projection)),
           evidenceMode: source ? 'explicit-pinned-source; one-node-included-view; not-independent-finality' : 'simulated-fixture; one-node-included-view; not-independent-finality' };
       } catch (error) { return { disposition: 'indeterminate', nativeReadStatus: error.code ?? 'error',
+        ...(error.observation === 'name-index-miss' && error.connectionId ? { connectionId: error.connectionId } : {}),
         ...(error.code ? { code:error.code } : {}), ...(['name-index-miss','native-address-miss'].includes(error.observation)?{nativeObservation:error.observation}:{}), reason: String(error.message).slice(0,240) }; }
     } });
   capabilities.add(capability);

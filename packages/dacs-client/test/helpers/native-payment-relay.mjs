@@ -3,6 +3,7 @@
 // needs `pinVersion: BOUND_PIN_VERSION`, so both sides name one pin version. No network, chain or funds.
 import { BOUND_PIN_VERSION, writingBoundary } from './transport-boundary.mjs'; // first: it installs the purchase-admission hook
 import { createHash } from 'node:crypto';
+import { walletPaymentContent } from './signed-transfer.mjs';
 import { networkInfo } from './network-info.mjs';
 import { IDENTITY, NOW } from './passive-native-world.mjs';
 import { createDevnetAgreementTransport } from '../../src/wallet/devnet-native-transport.mjs';
@@ -13,17 +14,17 @@ export { BOUND_PIN_VERSION, NOW };
 const NODE_DEADLINE_MS = 200;
 const HEADER_SETS = 6;
 const PINS = { network: 'testnet', chainIdentity: IDENTITY, pinVersion: BOUND_PIN_VERSION, endpoint: 'https://rpc.invalid/', transportAuthority: 'TEST-owner' };
-const CONTEXT = { network: PINS.network, endpoint: PINS.endpoint, transportAuthority: PINS.transportAuthority, connectionId: 'TEST-relay' };
 const sha = (value) => createHash('sha256').update(value).digest('hex');
 let stamps = 0; // each RPC authentication is accepted once, so every one gets its own timestamp
 
 // The connection fence: one holder at a time, in arrival order.
-function relayOwner() {
+function relayOwner(connectionId = 'TEST-relay') {
+  const context = { network: PINS.network, endpoint: PINS.endpoint, transportAuthority: PINS.transportAuthority, connectionId };
   const waiting = [];
   let held = false;
   const grant = () => { if (!held && waiting.length) { held = true; waiting.shift()(); } };
-  return { getContext: async () => ({ ...CONTEXT }), acquireConnectionFence: () => new Promise((resolve) => {
-    waiting.push(() => resolve({ context: { ...CONTEXT }, release() { held = false; grant(); } }));
+  return { getContext: async () => ({ ...context }), acquireConnectionFence: () => new Promise((resolve) => {
+    waiting.push(() => resolve({ context: { ...context }, release() { held = false; grant(); } }));
     grant();
   }) };
 }
@@ -39,8 +40,8 @@ const neverAnswered = (signal) => new Promise((_resolve, reject) => {
  * or `silent`), `stopped()` the host's stop, and `onWrite(key, value)` runs after each durable write. Returns the `transport` and the hashes
  * the node received, as `confirms` and `broadcasts`.
  */
-export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, confirm = 'accept', stopped = () => false, onWrite = () => {}, reopenGrants = null } = {}) {
-  const confirms = [], broadcasts = [], owner = relayOwner();
+export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, confirm = 'accept', stopped = () => false, onWrite = () => {}, broadcastReply, readNode, connectionId, reopenGrants = null } = {}) {
+  const confirms = [], broadcasts = [], owner = relayOwner(connectionId);
   const reads = { getBlockByNumber: ({ blockNumber }) => (blockNumber === 0 ? { number: 0, status: 'confirmed', hash: IDENTITY, content: {} }
     : { number: blockNumber, status: 'confirmed', hash: 'b'.repeat(64), content: { ordered_transactions: [] } }),
   getNetworkInfo: () => networkInfo(), getAddressNonce: () => nonce() };
@@ -50,16 +51,26 @@ export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, co
     if (call.extra === 'confirmTx') {
       confirms.push(call.data.hash);
       if (confirm === 'silent') return neverAnswered(signal);
-      return answer({ data: { valid: confirm === 'accept', gas_operation: null, transaction: call.data } });
+      return answer({ data: { valid: confirm === 'accept', reference_block: call.data.content.reference_block, gas_operation: null, transaction: call.data } });
     }
     if (call.extra === 'broadcastTx') {
       const txHash = call.data.response.data.transaction.hash;
       broadcasts.push(txHash);
+      if (broadcastReply) return broadcastReply(txHash);
       return new Response(JSON.stringify({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: txHash, disposition: 'mempool' } }), { headers: { 'content-type': 'application/json' } });
+    }
+    if (readNode) {
+      const reply = await readNode(call.message, call.data);
+      if (reply) return reply;
     }
     return answer(reads[call.message](call.data));
   };
   const view = { ...journal, put: async (key, value) => { await journal.put(key, value); onWrite(key, value); },
+    ...(journal.putPaymentPair && { async putPaymentPair(lane, key, value, expected) {
+      await journal.putPaymentPair(lane, key, value, expected);
+      onWrite(key, value);
+      onWrite(lane, value);
+    } }),
     appendUnderLock: async (lane, key, value) => { await journal.appendUnderLock(lane, key, value); onWrite(key, value); } };
   const transport = createDevnetAgreementTransport({ expected: PINS, journal: view, fetchImpl, now, timeoutMs: NODE_DEADLINE_MS, inclusionWaitMs: 0, inclusionPollMs: 1,
     stamps: { next: () => now() + stamps++ }, reopenGrants, boundary: writingBoundary({ owner, journal: view, stopped: async () => stopped() }), transportOwner: owner });
@@ -69,13 +80,10 @@ export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, co
 /** The purchase's prepared payment signed by its wallet: the transaction, the transfer a lease names, and the RPC headers of a few requests. `change` replaces members of the signed content. */
 export async function signPayment(w, purchase, { clock = NOW, change = {} } = {}) {
   const { from: address, target, amountOs, expectedNonce, payload } = w.coordinates.get(purchase.operationId);
-  const edit = (type, operation, account, amount) => ({ type, operation, isRollback: false, account, txhash: '', amount });
-  const content = { ...structuredClone(payload.content), from_ed25519_address: address,
-    transaction_fee: { network_fee: '1000000000', rpc_fee: '1000000000', additional_fee: '0', rpc_address: null },
-    gcr_edits: [edit('balance', 'remove', address, amountOs), edit('balance', 'add', target, amountOs), edit('nonce', 'add', address, 1)], ...change };
+  const content = { ...walletPaymentContent(payload.content), ...change };
   const hash = sha(JSON.stringify(content)), signed = (message) => w.wallet.signHex(message).slice(2), identity = `ed25519:${address}`;
   const headers = Array.from({ length: HEADER_SETS }, () => { const timestamp = String(clock + stamps++); return { identity, timestamp, signature: signed(sha(`${identity}:${timestamp}`)) }; });
-  return { address, hash, headers, tx: { content, signature: { type: 'ed25519', data: signed(hash) }, hash, status: '', blockNumber: null },
+  return { address, hash, headers, tx: { content, signature: { type: 'ed25519', data: w.wallet.signHex(hash) }, hash, status: '', blockNumber: null },
     transfer: { nonce: expectedNonce, to: target, amountOs, payloadDigest: await nativePayloadDigest(payload.content) } };
 }
 

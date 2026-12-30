@@ -3,7 +3,7 @@
 // qualification manifest for it. Every manifest returned has passed the real validator. Digests are computed here, never
 // written as literals.
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalize, sha256Hex } from "../../../src/canonical/index.js";
 import { packTarball, sri } from "../npm-archive-fixtures.js";
@@ -158,7 +158,7 @@ function resultRecord(kind: string, bindings: JsonObject, dependencyGraphs: Reco
   if (TEST_RUN_KINDS.includes(kind)) {
     record.testRun = { suiteSha256: seededHex(`TEST-suite ${id}`), reportSha256: seededHex(`TEST-report ${id}`), requiredChecks: 3, passedRequired: 3 };
   }
-  if (kind === "two-process-run") Object.assign(record, { scope: "full", skipped: 0 });
+  if (kind === "two-process-run") Object.assign(record, { scope: "full", skipped: 0, seller: "TEST-seller", sellerOrigin: "https://seller.test", jobId: "TEST-job", driverSha256: sha256Hex(readFileSync(new URL("../../../scripts/qualification-client-driver.mjs", import.meta.url))) });
   if (kind === "empty-directory-install") record.nodeVersions = ["v22.22.2", "v24.15.0"];
   return record;
 }

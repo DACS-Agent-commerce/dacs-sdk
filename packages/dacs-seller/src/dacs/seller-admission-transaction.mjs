@@ -10,6 +10,7 @@ import { boundedCall, isBoundedCallTimeout } from './bounded-call.mjs';
 import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
 import { SellerTransportError, pinValid, sellerStoreInternals } from './seller-transport-auth.mjs';
 import { SESSION_CHALLENGE_LIFETIME_MS } from './session-admission.mjs';
+import { isRecord } from '../util/plain-values.mjs';
 
 const ACQUIRE_TIMEOUT_MS = 10_000, POLICY_HOLD_WRITES = 2;
 const LIVE_STATES = ['intent', 'admitted', 'running'], HASH = /^[0-9a-f]{64}$/;
@@ -44,7 +45,6 @@ const ALLOCATION_CLEANUP = new Map([['success', 'context-slot'], ['vet-non-pass'
 
 const isHash = (value) => typeof value === 'string' && HASH.test(value);
 const isUint = (value) => Number.isSafeInteger(value) && value >= 0;
-const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const fail = (code, status = 409, cause) => { throw new SellerTransportError(code, status, cause === undefined ? undefined : { cause }); };
 // An error that names its own refusal (a seller or wire error: a code and an HTTP error status) keeps it; any other local error is an uncertain operation.
 const isRefusal = (error) => typeof error?.code === 'string' && Number.isInteger(error.status) && error.status >= 400 && error.status <= 599;
@@ -87,6 +87,18 @@ export function admissionRecordReader(store) {
     if (row === null) return null;
     return Object.freeze({ jobId: row.jobId, buyer: row.buyer, seller: row.seller, listingPin: Object.freeze(row.listingPin), contextScopeHash: row.contextScopeHash,
       nonce: row.nonce, presentationHash: row.presentationHash, state: row.state, rev: row.rev, admittedAt: row.admittedAt, contextOutcome: row.contextOutcome });
+  };
+}
+/**
+ * A read-only reader of what the Vet cleanup reader checks of a row of `store`: `(jobId) => { jobId, seller, state, vetAddresses, failedStart } | null`,
+ * as the row is at each call, null for a job with no row or an id that is not a canonical job id. Throws as admissionRecordReader does.
+ */
+export function admissionVetRowReader(store) {
+  const { db } = sellerStoreInternals(store);
+  return (jobId) => {
+    const row = isCanonicalJobId(jobId) ? readAdmissionRow(db, jobId) : null;
+    return row === null ? null : { jobId: row.jobId, seller: row.seller, state: row.state, vetAddresses: row.vetAddresses,
+      failedStart: row.compensation?.cause?.code === TRIGGER_CODES.a };
   };
 }
 // The presenter of a retained bundle text, only when the text is the very presentation that was attempted.
@@ -154,7 +166,7 @@ function contextOutcomeClass(row, outcome) {
  * Throws TypeError for an unusable option; operations reject with a SellerTransportError (guard errors keep their own class) that keeps its cause.
  */
 export function createContextAdmissionTransaction({ store, policy, capacity, effectEvidence, inspectContextOutcome, completeWire, now, ready, stopped, deadlines }) {
-  const { db, transaction, challenges, admissionCounts, limits, reserveAdmissionWithin, retireSlotsWithin } = sellerStoreInternals(store);
+  const { db, transaction, challenges, admissionCounts, limits, reserveAdmissionWithin, retireSlotsWithin, retireSlots, neverPaid } = sellerStoreInternals(store);
   if (![policy?.reserve, policy?.release, effectEvidence, inspectContextOutcome, completeWire, now, ready, stopped].every((port) => typeof port === 'function')
     || !Number.isSafeInteger(deadlines?.policyMs) || deadlines.policyMs <= 0 || !ownsPurchaseCapacity(store, capacity)) {
     throw new TypeError('admission needs the store, its purchase capacity, policy, evidence, completion, clock, readiness, stop and deadline ports');
@@ -492,6 +504,9 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
   }
   // A transition to a closed state, with the allocation's cleanup in the same transaction.
   function closeWithin(row, patch) {
+    // Every fence needs fresh payment evidence here, after the last await. A successful context keeps the order open.
+    if (row.state === 'compensating' && patch.contextOutcome !== 'success'
+      && !neverPaid(row.jobId, row.seller)) fail('context_compensation_undetermined', 503);
     const closed = update(row, patch);
     cleanAllocationWithin(closed);
     return closed;
@@ -649,7 +664,7 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
       if (readStopPredicate(stopped).stopped) break;
       try { await sweepRow(jobId, startup); } catch (fault) { faults.push(fault); }
     }
-    const time = now(); if (Number.isSafeInteger(time) && time >= 0) transaction(() => retireSlotsWithin(time));
+    const time = now(); if (Number.isSafeInteger(time) && time >= 0) retireSlots(time);
     if (faults.length > 0) throw new AggregateError(faults, 'the sweep could not record the state of every row it visited');
   }
   // Not behind the kit operation guard: the sweep starts no effect, and with the guard off it only finishes the cleanup of rows that exist.
@@ -680,7 +695,8 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
   function fitsNewPurchase() {
     const fits = capacity.fitsNewPurchase();
     if (fits || db.inTransaction) return fits;
-    return transaction(() => { retireSlotsWithin(clock(), undefined, { capacity: true, jobs: [] }); return capacity.fitsNewPurchase(); });
+    retireSlots(clock(), undefined, { capacity: true, jobs: [] });
+    return capacity.fitsNewPurchase();
   }
 
   const api = Object.freeze({ begin, reserveContext, runningCheck, jobEffectMutex, compensate, sweep, cleanupPending, readinessCleanupPending, fitsNewPurchase, admissionRecord,

@@ -10,7 +10,7 @@ import Database from 'better-sqlite3';
 import { activeRig, readEvidence } from '@kynesyslabs/dacs/rig';
 import { JOURNAL_ACCOUNTING_FILE } from '../dacs/journal-accounting-file.mjs';
 import { admissionCleanupRead } from '../dacs/seller-admission-transaction.mjs';
-import { deepFreeze } from '../dacs/seller-challenge-ledger.mjs';
+import { deepFreeze } from '../util/plain-values.mjs';
 import { SLOT_UNITS, unspent } from '../dacs/seller-purchase-capacity.mjs';
 import { DEFAULT_NONCE_WINDOW_MS, retainedReservationRead } from '../dacs/seller-transport-auth.mjs';
 import { isPrivateDirectory } from '../private-directory.mjs';

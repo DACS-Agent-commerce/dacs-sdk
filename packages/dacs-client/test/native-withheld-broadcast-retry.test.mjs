@@ -10,6 +10,7 @@ import { LANE_PREFIX, nativeWorld as world } from './helpers/native-effect-world
 
 // Loaded after the admission hook, which the world above installs.
 const { findIssuedNativeTransfer } = await import('../src/devnet-demo/issued-readback.mjs');
+const { nativePayloadDigest } = await import('../src/wallet/payload-helpers.mjs');
 const { createReopenGrants } = await import('../src/wallet/withheld-reopen-grants.mjs');
 
 const states = records => records.map(record => record.state);
@@ -38,7 +39,7 @@ test('a stop that turns true after the lane and intent writes and before the las
   w.stopped = false;
   const read = await w.transport().binding({ phase: 'readback', address: w.address, hash: tx.hash });
   assert.equal(read.disposition, 'failed');
-  assert.equal(read.resolved, true);
+  assert.equal(read.resolved, false);
   assert.equal((await retry(w, tx)).result, 200);
   assert.equal(w.node.confirms, 1, 'the node is asked to confirm the bytes once');
   assert.deepEqual(w.node.broadcasts, [tx.hash]);
@@ -96,28 +97,79 @@ test('a withheld transfer is found by the payment lookup, and one the source kee
   assert.deepEqual(w.node.broadcasts, []);
 });
 
-for (const [writes, cut] of [
-  ['the lane row',(key, value) => value.stage === 'failed' && key.startsWith(LANE_PREFIX)],
-  ['both rows', (key, value) => value.stage === 'failed'],
-]) {
-  test(`the payment lookup keeps a withheld transfer issued when the write that finishes ${writes} failed`, async t => {
-    const { w, tx } = await withheldWorld(t, cut);
+test('the payment lookup holds an interrupted lane update until readback repairs it', async t => {
+  const { w, tx } = await withheldWorld(t, (key, value) => value.stage === 'failed' && key.startsWith(LANE_PREFIX));
+  const { nonce, to, amount } = tx.content;
+  const transfer = { nonce, to, amountOs: amount, payloadDigest: await nativePayloadDigest(tx.content) };
+  const sign = t.mock.method(w, 'signedTransfer'), signRpc = t.mock.method(w, 'signRpc');
+  const snapshot = async () => JSON.stringify(await w.journalEntries());
+  const before = await snapshot();
+  w.stopped = false;
+  const split = async () => {
+    assert.deepEqual((await nativeRows(w)).map(([stage]) => stage).sort(), ['broadcast-started', 'failed']);
+    assert.equal(await snapshot(), before);
+    // The lookup reports the failed intent. The lane still holds the interrupted broadcast.
+    assert.deepEqual(await lookup(w, tx), { status: 'issued', hash: tx.hash, signedTransaction: tx, journalStage: 'failed' });
+    assert.equal(await snapshot(), before);
+    const { binding, pending } = await w.transport().binding({ phase: 'bind', address: w.address });
+    assert.deepEqual(pending, { hash: tx.hash, nonce, stage: 'broadcast-started' });
+    await assert.rejects(w.signature(binding, w.address, transfer), { code: 'outcome_unknown' });
+    assert.equal(await snapshot(), before);
+    assert.deepEqual([sign.mock.callCount(), signRpc.mock.callCount(), w.node.confirms], [0, 0, 1]);
     assert.deepEqual(w.node.broadcasts, []);
-    assert.equal((await lookup(w, tx)).status, 'issued');
-    await w.restart({});
-    assert.equal((await lookup(w, tx)).status, 'issued');
-  });
-}
+  };
+  await split();
+  await w.restart({});
+  await split();
+  const read = await w.transport().binding({ phase: 'readback', address: w.address, hash: tx.hash });
+  assert.equal(read.disposition, 'failed');
+  assert.equal(read.resolved, false);
+  assert.deepEqual(await nativeRows(w), [['failed', tx.hash], ['failed', tx.hash]]);
+  assert.equal((await lookup(w, tx)).status, 'issued');
+  await w.restart({});
+  assert.equal((await lookup(w, tx)).status, 'issued');
+  assert.deepEqual(w.node.broadcasts, []);
+});
+
+test('the payment lookup keeps a withheld transfer issued when the write that finishes both rows failed', async t => {
+  const { w, tx } = await withheldWorld(t, (key, value) => value.stage === 'failed');
+  assert.deepEqual(w.node.broadcasts, []);
+  assert.equal((await lookup(w, tx)).status, 'issued');
+  await w.restart({});
+  assert.equal((await lookup(w, tx)).status, 'issued');
+});
 
 test('the payment lookup refuses a withheld transfer whose later send stopped between its lane row and its intent row', async t => {
-  let resending = false;
-  const { w, tx } = await withheldWorld(t, (key, value) => resending && key.startsWith('devnet/native-transfer/') && value.stage === 'broadcast-started');
+  let resending = false, legacy;
+  const { w, tx } = await withheldWorld(t, (key, value) => {
+    if (resending && key.startsWith('devnet/native-transfer/') && value.stage === 'broadcast-started') legacy = value;
+    return Boolean(legacy);
+  });
   w.stopped = false;
   resending = true;
   await assert.rejects(retry(w, tx));
+  assert.deepEqual(await nativeRows(w), [['failed', tx.hash], ['failed', tx.hash]]);
+  await w.plant((await w.records(tx))[0].lane, legacy);
   assert.deepEqual((await nativeRows(w)).map(([stage]) => stage).sort(), ['broadcast-started', 'failed']);
   assert.deepEqual(w.node.broadcasts, []);
   await assert.rejects(lookup(w, tx), { code: 'payment_recovery_uncertain' });
+});
+
+test('a stale broadcast claim is refused when the clock steps back from the confirmed payment lease expiry', async t => {
+  const w = world(t, { bound: await bindFixture(), agreement: true });
+  const now = t.mock.fn(Date.now);
+  w.open({}, { now });
+  const previous = await w.lease();
+  await w.release(previous.leaseId);
+  const tx = w.signedTransfer(1), { nonce, to, amount } = tx.content;
+  const transfer = { nonce, to, amountOs: amount, payloadDigest: await nativePayloadDigest(tx.content) };
+  const lease = await w.signature(await w.bind(), w.address, transfer);
+  await w.confirm(tx);
+  now.mock.mockImplementation(() => lease.expiresAt - 1);
+  now.mock.mockImplementationOnce(() => lease.expiresAt);
+  await assert.rejects(w.prepareBroadcast(previous.leaseId, tx.hash), { code: 'network_binding_required' });
+  assert.equal((await w.prepareBroadcast(lease.leaseId, tx.hash)).leaseId, lease.leaseId);
+  assert.deepEqual(w.node.broadcasts, []);
 });
 
 test('after an acknowledged confirmation, a broadcast refused because its lease expired leaves the payment payable: the same bytes go out once through a new lease', async t => {

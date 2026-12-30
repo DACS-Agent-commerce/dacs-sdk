@@ -260,6 +260,12 @@ test('a payment answers the suspension only for the route\'s own withheld CREATE
     const answer = await rows.payment.afterEffect(hookCtx, outcome);
     assert.deepEqual([answer.status, answer.resumeScope, JSON.parse(answer.text).cause], [503, scope, 'explicit_resume_required']);
   }
+  // The job's prepared CREATE carries a scope only with the explicit resume refusal.
+  const prepared = createEffectCommandRows({ agent: { ...agent,
+    paymentWithheldNeverInvoked: (jobId, includePrepared) => jobId === hookCtx.jobId && includePrepared === true }, publicSignedCreates: null });
+  const stopped = await prepared.payment.afterEffect(hookCtx, withheld);
+  assert.deepEqual([stopped.status, stopped.resumeScope, JSON.parse(stopped.text).cause], [503, scope, 'explicit_resume_required']);
+  for (const outcome of [uncertain, pending]) assert.deepEqual(await prepared.payment.afterEffect(hookCtx, outcome), outcome);
   // An answer for a claim the seller does not retain, or for a CREATE that may already have been broadcast, is kept as written,
   // withheld refusal included.
   const otherClaim = createEffectCommandRows({ agent: { ...agent, retainsPaymentClaim: () => false }, publicSignedCreates: null });

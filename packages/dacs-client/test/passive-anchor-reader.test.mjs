@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
+import { withTransaction } from '../src/dacs/transfer-record.mjs';
 import { agreementCreateWorld } from './helpers/agreement-create-world.mjs';
 import { loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
 import { nodeTransactionAnswer, unprovedReferenceBlocks } from '../../../test/helpers/node-transaction-answer.mjs';
@@ -90,10 +91,15 @@ const journalAs = (w, change) => { w.rows = (rows) => rows.flatMap(([key, value]
 const planAs = (w, edit) => journalAs(w, (key, plan) => { if (isPlan(key)) { edit(plan); return [[key, plan]]; } return undefined; });
 // The history row of the signed bytes `text`, in the form of the wallet's own `record`.
 const historyRow = (record, text) => [`eb/${encodeURIComponent(record.lane)}/${sha(text)}/p1/signed`, { ...record, artifactHash: sha(text), bytes: Buffer.from(text).toString('base64') }];
-// Another CREATE than the one sent: signed, in the wallet's history instead of it, and included by the node.
+// Another CREATE than the one sent: signed, in the wallet's history instead of it, and included by the node. Each record of the wallet's
+// pass names the artifact, so the ones after the signed bytes follow it.
 function signedInstead(w, options, plan = () => {}) {
-  const other = w.signCreate(w.sent.content, options);
-  journalAs(w, (key, value) => { if (isPlan(key)) { plan(value); return [[key, value]]; } return isSigned(key) ? [historyRow(value, JSON.stringify(other))] : undefined; });
+  const other = w.signCreate(w.sent.content, options), text = JSON.stringify(other);
+  journalAs(w, (key, value) => {
+    if (isPlan(key)) { plan(value); return [[key, value]]; }
+    if (isSigned(key)) return [historyRow(value, text)];
+    return key.startsWith('eb/') ? [[key.replace(value.artifactHash, sha(text)), { ...value, artifactHash: sha(text) }]] : undefined;
+  });
   w.node.created = [other];
   return other;
 }
@@ -184,13 +190,15 @@ test('a saved commitment by another signer makes the anchor unavailable', async 
 });
 
 test('the anchor is bound to the claimed request', async () => {
-  const w = await stoppedAt();
+  // Before the plan is adopted, only the claim's request hash tells the claimed CREATE from another one that fits a changed plan.
+  const w = await stoppedAt('broadcast');
   signedInstead(w, { change: later }, (plan) => later(plan.payload.content));
-  assert.deepEqual(await over(w, () => editRow(w, ({ protocol }) => { delete protocol.agreement; })), unavailable(w));
+  assert.deepEqual(await ask(w), unavailable(w));
 });
 
 test('the anchor is bound to the exact signed CREATE', async () => {
-  const w = await stoppedAt(), unread = (change) => over(w, () => { editRow(w, ({ protocol }) => { delete protocol.agreement; }); change?.(); });
+  // Before the plan is adopted, only the wallet's history names the signed bytes.
+  const w = await stoppedAt('broadcast'), unread = (change) => over(w, () => { editRow(w, ({ protocol }) => { delete protocol.agreement; }); change?.(); });
   journalAs(w, (key, value) => (isSigned(key) ? [[key, { ...value, bytes: Buffer.from(` ${Buffer.from(value.bytes, 'base64')}`).toString('base64') }]] : undefined));
   assert.deepEqual(await unread(), unavailable(w), 'one more space under the old hash');
   signedInstead(w, { change: later });
@@ -207,10 +215,15 @@ test('the anchor is bound to the exact signed CREATE', async () => {
   w.rows = undefined; w.node.created = [w.sent];
   assert.deepEqual(await unread(() => editClaim(w, (claim) => { const copy = { ...claim }; delete copy.feeCeilingOs; return copy; })), unavailable(w), 'a claim without a limit');
   assert.deepEqual(await unread(), verified(w));
+  // An adopted plan holds its own signed CREATE, so another one within the limit is refused too.
+  await stoppedAt();
+  signedInstead(w, { change: (content) => { content.transaction_fee.network_fee = '2'; } });
+  assert.deepEqual(await unread(), unavailable(w), 'another CREATE than the adopted one');
 });
 
 test('the anchor is bound to its signer', async () => {
-  const w = await stoppedAt(), other = signedInstead(w, { by: w.seller });
+  // An adopted plan holds its own signature and would refuse this one too, so the process stops before that.
+  const w = await stoppedAt('broadcast'), other = signedInstead(w, { by: w.seller });
   assert.equal(other.hash, w.sent.hash);
   assert.deepEqual(await ask(w), unavailable(w));
 });
@@ -291,6 +304,9 @@ test('unreadable or conflicting records are unavailable', async () => {
   for (const [name, change] of Object.entries(changes)) assert.deepEqual(await over(w, change), name === 'nothing' ? verified(w) : unavailable(w), name);
   const saved = await stoppedAt();
   assert.deepEqual(await over(saved, () => editRow(saved, ({ protocol }) => { protocol.agreement.anchorReceipt.transactionRef.value = 'd'.repeat(64); })), unavailable(saved), 'a saved Agreement of another transaction');
+  // This plan still holds the included CREATE, so only its stage is wrong.
+  planAs(saved, (plan) => { plan.stage = 'denied-unsigned'; });
+  assert.deepEqual(await ask(saved), unavailable(saved), 'an adopted plan at a retired stage');
 });
 
 test('an abort, a deadline, a hold and a changed row are unavailable', async () => {
@@ -471,10 +487,12 @@ test('the payment stage answers as before beside a claimed anchor', async () => 
   const paid = 'a'.repeat(64), taker = '9'.repeat(64), { chain } = w.options, calls = [], wallet = w.buyer.address, payee = w.seller.address, amountOs = '1000000000';
   w.coordinates.save({ operationId: w.id, kind: 'native-dem-transfer', network: 'testnet', from: wallet, nonceFence: 7, expectedNonce: 8, target: payee, amountOs, payload: {} });
   w.coordinates.reportHash(w.id, paid);
-  const transfer = (hash, to) => ({ seen: { status: 'included', txHash: hash, payer: wallet, payee: to, amountOs, blockNumber: 9, sourceDisposition: 'included' },
+  const transfer = (hash, to) => ({ seen: { status: 'included', execution: 'executed', nonce: 8, txHash: hash, payer: wallet, payee: to, amountOs, blockNumber: 9, sourceDisposition: 'included' },
     body: { hash, status: 'confirmed', blockNumber: 9, content: { type: 'native', from: wallet, from_ed25519_address: wallet, to, amount: amountOs, nonce: 8 } } });
   let chainHas = {};
-  const reads = { networkIdentity: chain.networkIdentity, observePassiveTransfer: async (hash) => chainHas[hash]?.seen ?? { status: 'not-found' }, getTransaction: async (hash) => chainHas[hash]?.body ?? null,
+  // Like the source reader, one observation reads the transaction once and keeps that body with its answer.
+  const observe = async (hash) => (chainHas[hash] ? withTransaction({ ...chainHas[hash].seen }, await chain.getTransaction(hash)) : { status: 'not-found' });
+  const reads = { networkIdentity: chain.networkIdentity, observePassiveTransfer: observe, getTransaction: async (hash) => chainHas[hash]?.body ?? null,
     getAddressNonce: async () => 8, findTransferAtNonce: async () => (chainHas[taker] ? { status: 'found', hash: taker } : { status: 'not-found' }) };
   for (const [name, read] of Object.entries(reads)) chain[name] = (...args) => { calls.push(name); return read(...args); };
   const protocol = bindHostStop({ ...w.protocol, readClaimedCreate: () => assert.fail('the payment stage never reads the anchor') }, w.options.stopped);
@@ -488,8 +506,8 @@ test('the payment stage answers as before beside a claimed anchor', async () => 
     return seen;
   };
   const beside = await answers();
-  assert.deepEqual(beside.map(([{ status }]) => status), ['verified', 'unused', 'unavailable']);
-  assert.deepEqual(beside[0], [{ status: 'verified', stage: 'payment', operationId: w.id, evidence: { txHash: paid, nonce: 8, chainIdentity: IDENTITY } }, ['networkIdentity', 'observePassiveTransfer', 'getTransaction']]);
+  assert.deepEqual(beside.map(([{ status }]) => status), ['verified', 'unavailable', 'unavailable']);
+  assert.deepEqual(beside[0], [{ status: 'verified', stage: 'payment', operationId: w.id, evidence: { txHash: paid, nonce: 8, chainIdentity: IDENTITY } }, ['networkIdentity', 'observePassiveTransfer', 'getTransaction', 'getTransaction']]);
   w.db.prepare('DELETE FROM operation_events WHERE operation_id = ? AND type = ?').run(w.id, CLAIMED);
   editRow(w, ({ protocol: saved }) => { for (const name of ['walletAnchor', 'walletAnchorClaimed', 'agreement']) delete saved[name]; });
   assert.deepEqual(await answers(), beside);

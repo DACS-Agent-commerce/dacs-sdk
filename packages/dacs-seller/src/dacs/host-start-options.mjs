@@ -53,12 +53,13 @@ export function admitStartOptions(options) {
 }
 
 /**
- * Checks the names in the capability factory's result and returns the result itself, unchanged. `productionPort` says whether its
- * `walletSession` is the production port, which builds the payment-evidence pair itself; with any other port the result needs both.
+ * Checks the names in the capability factory's result. The production wallet session (`productionPort`) builds the payment-evidence
+ * pair itself. For this port return the validated `{ newOrdersUntil }` in epoch milliseconds, required even with `afterFinalize`.
+ * For other ports require both payment-evidence members and return the factory's result unchanged.
  * With an `afterFinalize` hook the session capabilities (see admitFinalizedCapabilities) come from the hook's result, so the
  * factory's result neither needs nor may carry them.
  * Throws a TypeError when the result is not an object, carries `dataDirectory`, has a name the host does not take, has an
- * `afterFinalize` that is not a function or a session capability beside it, or lacks a required capability.
+ * `afterFinalize` that is not a function or a session capability beside it, lacks a required capability or gives an invalid production order limit.
  */
 export function admitCapabilityNames(capabilities, { productionPort }) {
   if (!isPlainObject(capabilities)) throw new TypeError('buildCapabilities must resolve the host capabilities object');
@@ -72,17 +73,25 @@ export function admitCapabilityNames(capabilities, { productionPort }) {
   if (beside.length) throw new TypeError(`with afterFinalize, ${beside.join(', ')} must come from the hook's result, not the capability factory's`);
   const missing = [...REQUIRED, ...(productionPort ? [] : PAYMENT_EVIDENCE_PAIR)].filter((key) => !fromHook.includes(key) && capabilities[key] == null);
   if (missing.length) throw new TypeError(`the seller host requires ${missing.join(', ')}`);
+  if (productionPort) {
+    const { newOrdersUntil } = capabilities;
+    if (newOrdersUntil === undefined) throw new TypeError('the production walletSession requires newOrdersUntil in epoch milliseconds from buildCapabilities. '
+      + 'The raw JSON envelope has record.payload.observedAt. Use evidence.observedAt from the verified payload returned by verifyDeploymentRecord '
+      + 'or the verified readDeploymentEvidence reader. The CLI uses its internal lastNewOrderAt. Compute Math.max(0, evidence.observedAt + 30 * 86_400_000 '
+      + '- 26 * 3_600_000 - listing.terms.deadlineSecAfterCommit * 1000).');
+    return { newOrdersUntil: newOrdersUntilOption(newOrdersUntil) };
+  }
   return capabilities;
 }
 
 /**
- * Returns the last time (ms) at which the host takes a new purchase: `value`, or Infinity when the factory's result names none.
+ * Returns the earlier of the factory's last order time (ms) and the deployment limit, when given.
  * Throws a TypeError for anything but a non-negative safe integer.
  */
-export function newOrdersUntilOption(value) {
-  if (value === undefined) return Infinity;
+export function newOrdersUntilOption(value, limit = Infinity) {
+  if (value === undefined) return limit;
   if (!Number.isSafeInteger(value) || value < 0) throw new TypeError('newOrdersUntil must be a time in epoch milliseconds');
-  return value;
+  return Math.min(value, limit);
 }
 
 /**

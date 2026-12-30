@@ -32,6 +32,12 @@ export const DACS_WALLET_SPEND_TESTNET_MAXIMUM_ANCESTRY_DEPTH = 4_096;
  * declares. On Base Sepolia's 2-second blocks this is about two minutes.
  */
 export const DACS_WALLET_SPEND_TESTNET_RELEASE_FINALITY_BLOCKS = 64;
+/**
+ * A retry can reuse checked blocks while they are still kept. The two walks
+ * together can exceed this limit. If the first-kept links are evicted, a retry
+ * may repeat the full walk.
+ */
+export const DACS_WALLET_SPEND_TESTNET_VERIFIED_BLOCK_LIMIT = DACS_WALLET_SPEND_TESTNET_MAXIMUM_ANCESTRY_DEPTH + 128;
 
 /** What the chain shows for one hold's authorization. */
 export type DacsWalletSpendTestnetChainVerdictV1 =
@@ -62,6 +68,17 @@ class ChainCheckStop extends Error {
 const stopWith = (verdict: DacsWalletSpendTestnetChainVerdictV1, reasonCode = VERDICT_CODES[verdict]): never => {
   throw new ChainCheckStop(reasonCode, verdict);
 };
+
+/** The RPC reader may wrap a deadline failure while checking the chain id. */
+function deadlineExceeded(error: unknown): boolean {
+  const seen = new Set<Error>();
+  while (error instanceof Error && !seen.has(error)) {
+    if (error.message === "wallet-spend-evm-rpc-deadline-exceeded") return true;
+    seen.add(error);
+    error = error.cause;
+  }
+  return false;
+}
 
 /** The stored hold an absence claim is checked against, as the core supplies it. */
 type StoredHold = Parameters<WalletSpendAuthorityDependenciesV1["authenticateRecovery"]>[2];
@@ -127,6 +144,8 @@ export function createDacsWalletSpendTestnetRecoveryV1(input: Readonly<{
   const asset = policy.assets[0]?.asset;
   const walletTopic = topicOf(policy.wallet.toLowerCase());
   const reported = new Set<string>();
+  /** Blocks read by hash whose hash and height matched, oldest first. */
+  const verifiedBlocks = new Map<string, Readonly<DacsWalletSpendEvmBlockLinkV1>>();
 
   /** Reports a hold the rule keeps refusing, once per hold and reason. */
   function reportForOperator(reservationId: string, reasonCode: string, transactionHash?: string): void {
@@ -164,31 +183,81 @@ export function createDacsWalletSpendTestnetRecoveryV1(input: Readonly<{
     };
   }
 
-  /** The parent walk: follows `parentHash` from a block read by hash down to `toNumber`. */
-  async function descend(start: Readonly<DacsWalletSpendEvmBlockLinkV1>, toNumber: number) {
-    let block = start;
-    while (block.number > toNumber) {
-      const parent = await reader.readBlockByHash(block.parentHash);
-      if (parent.number !== block.number - 1) stopWith("unavailable", ANCESTRY_UNPROVEN);
-      block = parent;
+  /** Keeps a block whose hash and height were checked, dropping the oldest kept blocks past the limit. */
+  function keepVerified(block: Readonly<DacsWalletSpendEvmBlockLinkV1>): void {
+    if (verifiedBlocks.has(block.hash)) return;
+    verifiedBlocks.set(block.hash, block);
+    for (const oldest of verifiedBlocks.keys()) {
+      if (verifiedBlocks.size <= DACS_WALLET_SPEND_TESTNET_VERIFIED_BLOCK_LIMIT) break;
+      verifiedBlocks.delete(oldest);
     }
-    return block;
+  }
+
+  /**
+   * The block with `hash`, which must be at `expectedNumber`. A kept block is
+   * reused without a request; a block read now is kept only once its hash and
+   * height match.
+   */
+  async function readVerifiedBlockByHash(
+    hash: Parameters<typeof reader.readBlockByHash>[0],
+    expectedNumber: number,
+  ) {
+    const kept = verifiedBlocks.get(hash);
+    const block = kept === undefined ? await reader.readBlockByHash(hash) : kept;
+    if (block.hash !== hash || block.number !== expectedNumber) stopWith("unavailable", ANCESTRY_UNPROVEN);
+    if (kept === undefined) keepVerified(block);
+    return { block, reused: kept !== undefined };
+  }
+
+  /**
+   * The parent walk: follows `parentHash` from a block read by hash down to
+   * `toNumber`. A retry reuses checked links while the blocks are still kept.
+   */
+  async function descend(start: Readonly<DacsWalletSpendEvmBlockLinkV1>, toNumber: number) {
+    keepVerified(start);
+    let block = start;
+    let reused = false;
+    while (block.number > toNumber) {
+      try {
+        const next = await readVerifiedBlockByHash(block.parentHash, block.number - 1);
+        block = next.block;
+        reused ||= next.reused;
+      } catch (error) {
+        // The reader can reject a mismatched hash before returning a block. Keep progress on timeouts.
+        if ((error instanceof ChainCheckStop && error.reasonCode === ANCESTRY_UNPROVEN) ||
+            (error instanceof Error && error.message === "wallet-spend-evm-rpc-response-invalid")) {
+          verifiedBlocks.delete(block.hash);
+        }
+        throw error;
+      }
+    }
+    return { block, reused };
   }
 
   /** Step 1: the head `depth` blocks deep, reached from the latest block by parent hash. */
   async function finalHead(depth: number) {
     const latest = await reader.readBlock("latest");
     if (latest.number + 1 < depth) stopWith("unavailable");
-    const top = await reader.readBlockByHash(latest.hash);
-    if (top.number !== latest.number || top.timestamp !== latest.timestamp) {
+    const cachedTop = verifiedBlocks.get(latest.hash);
+    if (cachedTop !== undefined && (cachedTop.number !== latest.number || cachedTop.timestamp !== latest.timestamp)) {
+      verifiedBlocks.clear();
+    }
+    const { block: top, reused } = await readVerifiedBlockByHash(latest.hash, latest.number);
+    if (top.timestamp !== latest.timestamp) {
+      verifiedBlocks.delete(top.hash);
       stopWith("unavailable", ANCESTRY_UNPROVEN);
     }
-    return descend(top, latest.number - depth + 1);
+    const walked = await descend(top, latest.number - depth + 1);
+    return { block: walked.block, reused: reused || walked.reused };
   }
 
   /** Fails the check unless the block at the final head's height is still the final head. */
   async function assertFinalUnchanged(final: Readonly<DacsWalletSpendEvmBlockLinkV1>): Promise<void> {
-    if ((await reader.readBlock(final.number)).hash !== final.hash) stopWith("unavailable");
+    const fresh = await reader.readBlock(final.number);
+    if (fresh.hash !== final.hash || fresh.timestamp !== final.timestamp) {
+      verifiedBlocks.delete(final.hash);
+      stopWith("unavailable");
+    }
   }
 
   function matchingTransfers(receipt: Readonly<DacsWalletSpendEvmReceiptV1>, hold: BoundHold): number {
@@ -202,14 +271,18 @@ export function createDacsWalletSpendTestnetRecoveryV1(input: Readonly<{
     hold: BoundHold,
     final: Readonly<DacsWalletSpendEvmBlockLinkV1>,
     validBefore: number | undefined,
+    confirmFinal: () => Promise<void>,
   ): Promise<DacsWalletSpendTestnetChainVerdictV1> {
     if (validBefore === undefined) {
       return stopWith("pending", "wallet-spend-chain-authorization-valid-before-missing");
     }
-    if (final.timestamp <= validBefore) return stopWith("pending", "wallet-spend-chain-authorization-still-valid");
+    if (final.timestamp <= validBefore) {
+      await confirmFinal();
+      return stopWith("pending", "wallet-spend-chain-authorization-still-valid");
+    }
     const logs = await reader.readAuthorizationLogs({ nonce: hold.nonce, toBlock: final.number });
     if (logs.length > 0) stopWith("unavailable");
-    await assertFinalUnchanged(final);
+    await confirmFinal();
     return "expired-unused";
   }
 
@@ -222,6 +295,7 @@ export function createDacsWalletSpendTestnetRecoveryV1(input: Readonly<{
   async function usedVerdict(
     hold: BoundHold,
     final: Readonly<DacsWalletSpendEvmBlockLinkV1>,
+    confirmFinal: () => Promise<void>,
   ): Promise<DacsWalletSpendTestnetChainVerdictV1> {
     const logs = await reader.readAuthorizationLogs({ nonce: hold.nonce, toBlock: final.number });
     const [log] = logs;
@@ -232,11 +306,15 @@ export function createDacsWalletSpendTestnetRecoveryV1(input: Readonly<{
         receipt.blockNumber > final.number || !receiptHoldsLog(receipt, log)) {
       return stopWith("unavailable");
     }
-    if (final.number - receipt.blockNumber > DACS_WALLET_SPEND_TESTNET_MAXIMUM_ANCESTRY_DEPTH ||
-        (await descend(final, receipt.blockNumber)).hash !== receipt.blockHash) {
+    if (final.number - receipt.blockNumber > DACS_WALLET_SPEND_TESTNET_MAXIMUM_ANCESTRY_DEPTH) {
       stopWith("unavailable", ANCESTRY_UNPROVEN);
     }
-    await assertFinalUnchanged(final);
+    if ((await descend(final, receipt.blockNumber)).block.hash !== receipt.blockHash) {
+      // Any link from the tip could have led to a different fork at the right height.
+      verifiedBlocks.clear();
+      stopWith("unavailable", ANCESTRY_UNPROVEN);
+    }
+    await confirmFinal();
     if (log.topics[0] === EIP3009_AUTHORIZATION_CANCELED_TOPIC) return "cancelled";
     const transfers = matchingTransfers(receipt, hold);
     if (transfers > 1) stopWith("unavailable");
@@ -285,10 +363,32 @@ export function createDacsWalletSpendTestnetRecoveryV1(input: Readonly<{
     validBefore: number | undefined,
   ): Promise<DacsWalletSpendTestnetChainVerdictV1> {
     const depth = disposition === "settled" ? hold.depth : Math.max(hold.depth, input.releaseFinalityBlocks);
-    const final = await finalHead(depth);
-    const used = await reader.readAuthorizationState({ nonce: hold.nonce, blockHash: final.hash });
-    if (used) return usedVerdict(hold, final);
-    return disposition === "settled" ? "pending" : unusedVerdict(hold, final, validBefore);
+    let finalConfirmed = false;
+    let timedOut = false;
+    try {
+      const { block: final, reused } = await finalHead(depth);
+      // A deadline can leave a child that selects a fork at the correct height.
+      // Validate resumed progress before even an early nonce verdict can use it.
+      if (reused) await assertFinalUnchanged(final);
+      const confirmFinal = async () => {
+        await assertFinalUnchanged(final);
+        finalConfirmed = true;
+      };
+      const used = await reader.readAuthorizationState({ nonce: hold.nonce, blockHash: final.hash });
+      if (used) return await usedVerdict(hold, final, confirmFinal);
+      if (disposition === "settled") {
+        await confirmFinal();
+        return "pending";
+      }
+      return await unusedVerdict(hold, final, validBefore, confirmFinal);
+    } catch (error) {
+      timedOut = deadlineExceeded(error);
+      throw error;
+    } finally {
+      // An unconfirmed endpoint can have been selected by any kept link, even above final height.
+      // Only a deadline interruption keeps partial progress without a canonical final block.
+      if (!finalConfirmed && !timedOut) verifiedBlocks.clear();
+    }
   }
 
   async function check(

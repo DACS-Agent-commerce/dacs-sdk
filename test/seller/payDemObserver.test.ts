@@ -8,49 +8,64 @@ import {
 import { readNativeSendAmount, type NativeSendAmount } from "../../src/seller/payDemObserverReadOnly.js";
 import { nodeInclusionForms, unreadableInclusions } from "../helpers/node-transaction-answer.mjs";
 import { nativeSendEdits } from "../support/payDemEdits.js";
+import { getNetworkInfo, payDemSigner } from "../support/payDemSigner.js";
 
-const HASH = "ab".repeat(32);
-const PAYER = "11".repeat(32);
+const payer = payDemSigner();
+const PAYER = payer.address;
 const PAYEE = "22".repeat(32);
 const BLOCK_NUMBER = 91_452;
 const BLOCK_TIMESTAMP_SECONDS = 1_786_694_557;
 
 function includedFixture(amount: string | number = "2398") {
+  const payment = payer.payment({
+    type: "native",
+    nonce: "7",
+    from: `0x${PAYER}`,
+    from_ed25519_address: `0x${PAYER}`,
+    to: PAYEE,
+    amount,
+    gcr_edits: nativeSendEdits({ payer: PAYER, payee: PAYEE, amount: String(amount) }),
+    timestamp: BLOCK_TIMESTAMP_SECONDS * 1_000 - 5_000,
+    data: [
+      "native",
+      { nativeOperation: "send", args: [`0x${PAYEE}`, amount] },
+    ],
+  });
   return {
     status: { state: "included", blockNumber: BLOCK_NUMBER },
-    transaction: {
-      hash: HASH,
-      status: "included",
-      blockNumber: BLOCK_NUMBER,
-      content: {
-        type: "native",
-        nonce: "7",
-        from: `0x${PAYER}`,
-        from_ed25519_address: `0x${PAYER}`,
-        to: PAYEE,
-        amount,
-        timestamp: BLOCK_TIMESTAMP_SECONDS * 1_000 - 5_000,
-        data: [
-          "native",
-          { nativeOperation: "send", args: [`0x${PAYEE}`, amount] },
-        ],
-      },
-    },
+    transaction: { ...payment, status: "included", blockNumber: BLOCK_NUMBER },
     block: {
       number: BLOCK_NUMBER,
       status: "confirmed",
       content: {
         timestamp: BLOCK_TIMESTAMP_SECONDS,
-        ordered_transactions: ["00".repeat(32), `0x${HASH}`],
+        ordered_transactions: ["00".repeat(32), `0x${payment.hash}`],
       },
     },
   };
+}
+
+const HASH = includedFixture().transaction.hash;
+
+// Bind the request and its block entry to the content the case supplies.
+function observeContent(fixture: ReturnType<typeof includedFixture>, owner = payer) {
+  const payment = owner.payment(fixture.transaction.content);
+  Object.assign(fixture.transaction, payment);
+  if (owner !== payer) {
+    Object.assign(fixture.transaction, {
+      signature: { type: "falcon", data: "01" },
+      ed25519_signature: payment.signature.data,
+    });
+  }
+  fixture.block.content.ordered_transactions[1] = `0x${payment.hash}`;
+  return observePayDemTransferCore(payment.hash, fixtureClient(fixture));
 }
 
 function fixtureClient(
   fixture = includedFixture(),
 ): PayDemObservationClient {
   return {
+    getNetworkInfo,
     getTransactionStatus: vi.fn(async () => fixture.status),
     getTxByHash: vi.fn(async () => fixture.transaction),
     getBlockByNumber: vi.fn(async () => fixture.block),
@@ -133,9 +148,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
   // A number in the send does not say whether it counts DEM or OS, so it proves no payment, also when content.amount is the same number.
   it("leaves a transfer unknown when the send and content.amount give the same number, as the number names no unit", async () => {
     const fixture = includedFixture(2);
-    await expect(
-      observePayDemTransferCore(HASH, fixtureClient(fixture)),
-    ).resolves.toEqual({
+    await expect(observeContent(fixture)).resolves.toEqual({
       status: "unavailable",
       reason: "the node gives no readable amount for the transfer",
       code: "amount-unreadable",
@@ -149,7 +162,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
     const content = fixture.transaction.content as Record<string, unknown>;
     content.amount = projected;
     content.data = ["native", { nativeOperation: "send", args: [`0x${PAYEE}`, send] }];
-    const observation = await observePayDemTransferCore(HASH, fixtureClient(fixture));
+    const observation = await observeContent(fixture);
     if (expected.status === "readable") {
       expect(observation).toMatchObject({ status: "included", amountOs: expected.amountOs, blockNumber: BLOCK_NUMBER });
     } else if (expected.status === "inconsistent") {
@@ -172,7 +185,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
   it("names the accounts of a send that states no amount at all", async () => {
     const fixture = includedFixture();
     (fixture.transaction.content as Record<string, unknown>).data = ["native", { nativeOperation: "send", args: [`0x${PAYEE}`] }];
-    await expect(observePayDemTransferCore(HASH, fixtureClient(fixture))).resolves.toEqual({
+    await expect(observeContent(fixture)).resolves.toEqual({
       status: "unavailable",
       reason: "the node gives no readable amount for the transfer",
       code: "amount-unreadable",
@@ -184,7 +197,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
   it.each([[[]], [[`0x${PAYEE}`, "2398", "1"]]])("gives a send with the arguments %j no amount code", async (args) => {
     const fixture = includedFixture();
     (fixture.transaction.content as Record<string, unknown>).data = ["native", { nativeOperation: "send", args }];
-    await expect(observePayDemTransferCore(HASH, fixtureClient(fixture))).resolves.toEqual({
+    await expect(observeContent(fixture)).resolves.toEqual({
       status: "unavailable",
       reason: "the node gives no readable native operation for the transfer",
     });
@@ -198,9 +211,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
       args: [`0x${PAYEE}`, "1"],
     };
 
-    await expect(
-      observePayDemTransferCore(HASH, fixtureClient(fixture)),
-    ).resolves.toMatchObject({
+    await expect(observeContent(fixture)).resolves.toMatchObject({
       status: "included",
       amountOs: "1",
       blockNumber: BLOCK_NUMBER,
@@ -208,15 +219,13 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
   });
 
   it("reports the debited ed25519 owner rather than an alternate signing key", async () => {
-    const owner = "33".repeat(32);
+    const owner = payDemSigner();
     const fixture = includedFixture();
-    fixture.transaction.content.from_ed25519_address = `0x${owner}`;
+    fixture.transaction.content.from_ed25519_address = `0x${owner.address}`;
 
-    await expect(
-      observePayDemTransferCore(HASH, fixtureClient(fixture)),
-    ).resolves.toMatchObject({
+    await expect(observeContent(fixture, owner)).resolves.toMatchObject({
       status: "included",
-      payer: owner,
+      payer: owner.address,
     });
   });
 
@@ -227,9 +236,9 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
       if (owner === undefined) delete content.from_ed25519_address;
       else content.from_ed25519_address = owner;
 
-      await expect(observePayDemTransferCore(HASH, fixtureClient(fixture))).resolves.toEqual({
+      await expect(observeContent(fixture)).resolves.toEqual({
         status: "unavailable",
-        reason: "the node gives no readable payer account for the transfer",
+        reason: "the node gives no readable signed transaction for the transfer",
       });
     },
   );
@@ -238,7 +247,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
     const fixture = includedFixture();
     fixture.transaction.content.type = "storageProgram";
 
-    await expect(observePayDemTransferCore(HASH, fixtureClient(fixture))).resolves.toEqual({
+    await expect(observeContent(fixture)).resolves.toEqual({
       status: "invalid",
       reason: "transaction is not a native DEM transfer",
       blockNumber: BLOCK_NUMBER,
@@ -275,7 +284,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
 
       expect(observation).toEqual({
         status: "included",
-        ...(transactionState === "confirmed" ? { execution: "executed", nonce: 7 } : {}),
+        ...(transactionState === "confirmed" ? { execution: "executed", nonce: 7, totalDebitOs: "1000002398" } : {}),
         txHash: HASH,
         payer: PAYER,
         payee: PAYEE,
@@ -294,7 +303,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
       if (nonce === undefined) delete content.nonce;
       else content.nonce = nonce;
 
-      const observation = await observePayDemTransferCore(HASH, fixtureClient(fixture));
+      const observation = await observeContent(fixture);
       expect(observation.status).toBe("unavailable");
       expect(observation).not.toHaveProperty("execution");
     },
@@ -305,14 +314,14 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
       const fixture = includedFixture();
       fixture.transaction.status = "confirmed";
       (fixture.transaction.content as Record<string, unknown>).nonce = nonce;
-      await expect(observePayDemTransferCore(HASH, fixtureClient(fixture)))
+      await expect(observeContent(fixture))
         .resolves.toMatchObject({ status: "included", execution: "executed", nonce: Number(nonce) });
     },
   );
 
   it.each([
     { record: "an executed record", status: "confirmed", gas: "102", totalDebitOs: "2500" },
-    { record: "an executed record without the payer's removals", status: "confirmed", gas: null, totalDebitOs: undefined },
+    { record: "a confirmed record without the payer's removals", status: "confirmed", gas: null, totalDebitOs: undefined },
     { record: "a record not marked confirmed", status: "included", gas: "102", totalDebitOs: undefined },
   ])("reports the payer's total debit from $record as $totalDebitOs", async ({ status, gas, totalDebitOs }) => {
     const fixture = includedFixture();
@@ -322,7 +331,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
       gcr_edits: gas === null ? edits.filter((edit) => edit.operation !== "remove") : edits,
     });
 
-    const observation = await observePayDemTransferCore(HASH, fixtureClient(fixture));
+    const observation = await observeContent(fixture);
     expect(observation.status).toBe("included");
     expect((observation as { totalDebitOs?: string }).totalDebitOs).toBe(totalDebitOs);
   });
@@ -331,7 +340,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
     const fixture = includedFixture();
     fixture.transaction.status = "failed";
 
-    await expect(observePayDemTransferCore(HASH, fixtureClient(fixture)))
+    await expect(observeContent(fixture))
       .resolves.toEqual({
         status: "invalid",
         reason: "transaction body does not represent included finality",
@@ -344,16 +353,14 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
       nativeOperation: "send",
       args: [`0x${PAYEE}`, "1000000000"],
     };
-    await expect(
-      observePayDemTransferCore(HASH, fixtureClient(fixture)),
-    ).resolves.toMatchObject({ status: "invalid" });
+    await expect(observeContent(fixture)).resolves.toMatchObject({ status: "invalid" });
   });
 
   it.each([
     ["pending", "pending"],
     ["accepted", "pending"],
     ["unknown", "not-found"],
-    ["failed", "failed"],
+    ["failed", "unavailable"],
     ["finalized", "unavailable"],
   ] as const)("maps node state %s to %s without trusting a transaction body", async (
     state,
@@ -386,7 +393,8 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
     const fetchImpl = async (_input: string | URL | Request, init?: RequestInit) => {
       const { message } = (JSON.parse(String(init?.body)) as { params: Array<{ message: string }> }).params[0]!;
       reads.push(message);
-      const response = message === "getTransactionStatus" ? node.status : message === "getTxByHash" ? node.transaction : node.block;
+      const response = message === "getTransactionStatus" ? node.status : message === "getTxByHash" ? node.transaction :
+        message === "getNetworkInfo" ? await getNetworkInfo() : node.block;
       return new Response(JSON.stringify({ result: 200, response, extra: null }), { headers: { "Content-Type": "application/json" } });
     };
     const observe = () => createPayDemSellerObserver({ rpc: "https://node.example", fetchImpl }).observeDemosTransfer(HASH);
@@ -453,9 +461,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
   ] as const)("rejects contradictory included facts: %s", async (_name, mutate) => {
     const fixture = includedFixture();
     mutate(fixture);
-    await expect(
-      observePayDemTransferCore(HASH, fixtureClient(fixture)),
-    ).resolves.toMatchObject({ status: "invalid" });
+    await expect(observeContent(fixture)).resolves.toMatchObject({ status: "invalid" });
   });
 
   // The status reports the inclusion before the body and block reads show it.
@@ -521,8 +527,13 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
     ["block timestamp", ({ block }) => { block.content.timestamp = -1; }],
   ])("leaves the transfer unknown when the node gives no readable %s", async (_name, change) => {
     const fixture = includedFixture();
+    const before = JSON.stringify(fixture.transaction.content);
     change(facts(fixture));
-    await expect(observePayDemTransferCore(HASH, fixtureClient(fixture)))
+    const { content } = fixture.transaction;
+    const observation = content && JSON.stringify(content) !== before
+      ? observeContent(fixture)
+      : observePayDemTransferCore(HASH, fixtureClient(fixture));
+    await expect(observation)
       .resolves.toMatchObject({ status: "unavailable" });
   });
 
@@ -570,15 +581,18 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
   it("binds every observation method before the first RPC await", async () => {
     const fixture = includedFixture();
     const status = deferred<typeof fixture.status>();
+    const originalNetwork = vi.fn(getNetworkInfo);
     const originalTx = vi.fn(async () => fixture.transaction);
     const originalBlock = vi.fn(async () => fixture.block);
     const client: PayDemObservationClient = {
       getTransactionStatus: vi.fn(() => status.promise),
       getTxByHash: originalTx,
       getBlockByNumber: originalBlock,
+      getNetworkInfo: originalNetwork,
     };
 
     const observation = observePayDemTransferCore(HASH, client);
+    client.getNetworkInfo = vi.fn(async () => ({}));
     client.getTxByHash = vi.fn(async () => ({
       ...fixture.transaction,
       content: { ...fixture.transaction.content, to: PAYER },
@@ -594,6 +608,8 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
       payer: PAYER,
       payee: PAYEE,
     });
+    expect(originalNetwork).toHaveBeenCalledTimes(1);
+    expect(client.getNetworkInfo).not.toHaveBeenCalled();
     expect(originalTx).toHaveBeenCalledTimes(1);
     expect(originalBlock).toHaveBeenCalledTimes(1);
     expect(client.getTxByHash).not.toHaveBeenCalled();
@@ -674,6 +690,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
       ["getTransactionStatus", fixture.status],
       ["getTxByHash", fixture.transaction],
       ["getBlockByNumber", fixture.block],
+      ["getNetworkInfo", await getNetworkInfo()],
     ]);
     const messages: string[] = [];
     const fetchImpl = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
@@ -702,6 +719,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
       "getTransactionStatus",
       "getTxByHash",
       "getBlockByNumber",
+      "getNetworkInfo",
     ]);
   });
 
@@ -892,7 +910,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
           bodyCalls += 1;
           return new Response(JSON.stringify({ result: 200, response: fixture.transaction }), { status: 200, headers: { "Content-Type": "application/json" } });
         }
-        return new Response(JSON.stringify({ result: 200, response: fixture.block }), { status: 200, headers: { "Content-Type": "application/json" } });
+        return new Response(JSON.stringify({ result: 200, response: message === "getNetworkInfo" ? await getNetworkInfo() : fixture.block }), { status: 200, headers: { "Content-Type": "application/json" } });
       }),
     });
 

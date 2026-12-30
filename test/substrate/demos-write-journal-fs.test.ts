@@ -13,6 +13,7 @@ import {
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -111,6 +112,65 @@ describe("filesystem Demos write journal", () => {
       record(first.generation),
     ]);
     await restarted.release();
+  });
+
+  it("validates the confirmation, closing block, checked range and saved decision on disk", async () => {
+    const dir = await temporaryDirectory();
+    const key = { chainIdentity: "genesis-proof", wallet: "0xabc" };
+    const journal = await createFsDemosWriteJournal({ dir });
+    const first = await journal.acquire(key);
+    const digest = "ab".repeat(32);
+    const closingBlock = { number: 200, hash: digest };
+    const progress = { head: 216, number: 119, hash: digest, listed: 105, build: "build", binding: digest };
+    const write = { ...record(first.generation), confirmedReference: 102, closingBlock, proofProgress: progress };
+    for (const fields of [
+      { confirmedReference: -1 }, { confirmedReference: 1.5 },
+      { closingBlock: { ...closingBlock, hash: "short" } },
+      { closingBlock: { ...closingBlock, number: -1 } },
+      { proofProgress: { ...progress, number: 200 } },
+      { proofProgress: { ...progress, listed: 120 } },
+      { proofProgress: { ...progress, binding: "short" } },
+      { failureProof: { kind: "never-executed", binding: "short" } },
+      { failureProof: { kind: "pending", binding: digest } },
+    ]) {
+      await expect(first.put({ ...write, ...fields } as DemosWriteJournalRecord)).rejects.toThrow(/invalid fields/);
+    }
+    await first.put(write);
+    await first.release();
+    const next = await (await createFsDemosWriteJournal({ dir })).acquire(key);
+    expect(next.snapshot.records).toEqual([write]);
+    await next.release();
+  });
+
+  it("checks a listed block hash on write and after reopening the journal", async () => {
+    const dir = await temporaryDirectory();
+    const key = { chainIdentity: "genesis-listed", wallet: "0xabc" };
+    const open = async () => (await createFsDemosWriteJournal({ dir })).acquire(key);
+    const first = await open();
+    const digest = "ab".repeat(32);
+    const progress = { head: 216, number: 119, hash: digest, listed: 105, build: "build", binding: digest };
+    const write: DemosWriteJournalRecord = {
+      ...record(first.generation),
+      closingBlock: { number: 200, hash: digest },
+      proofProgress: { ...progress, listedHash: "cd".repeat(32) },
+    };
+    for (const listedHash of ["short", "A".repeat(64), "z".repeat(64), null, 105]) {
+      await expect(first.put({ ...write, proofProgress: { ...progress, listedHash } } as DemosWriteJournalRecord))
+        .rejects.toThrow(/invalid fields/);
+    }
+    await first.put(write);
+    await first.release();
+    const next = await open();
+    expect(next.snapshot.records).toEqual([write]);
+    await next.release();
+
+    const walletsDir = join(dir, "wallets");
+    const [file] = await readdir(walletsDir);
+    const path = join(walletsDir, file!);
+    const state = JSON.parse(await readFile(path, "utf8")) as { records: DemosWriteJournalRecord[] };
+    state.records[0]!.proofProgress!.listedHash = "short";
+    await writeFile(path, JSON.stringify(state));
+    await expect(open()).rejects.toThrow(/record 0.*invalid fields/);
   });
 
   it("retains closed aggregate fee reservations and rejects malformed ones", async () => {
@@ -274,7 +334,7 @@ describe("filesystem Demos write journal", () => {
     state.records[0]!.nonce = -1;
     await writeFile(statePath, JSON.stringify(state));
 
-    await expect(journal.acquire(key)).rejects.toThrow(/record 0.*invalid fields/);
+    await expect(journal.acquire(key)).rejects.toThrow(/record 0.*invalid fields.*write-1.*number/);
   });
 
   it("never steals a stale-looking lease owned by another host", async () => {
@@ -395,18 +455,19 @@ describe("filesystem Demos write journal", () => {
   it("recovers an unresolved write after a real child process is hard-killed", async () => {
     const dir = await temporaryDirectory();
     const ready = join(dir, "child-ready");
+    const repositoryRoot = fileURLToPath(new URL("../..", import.meta.url));
     const child = spawn(
       process.execPath,
       [
-        "./node_modules/vitest/vitest.mjs",
+        join(repositoryRoot, "node_modules/vitest/vitest.mjs"),
         "run",
-        "test/fixtures/demos-write-journal-child.test.ts",
+        join(repositoryRoot, "test/fixtures/demos-write-journal-child.test.ts"),
         "--pool=forks",
         "--maxWorkers=1",
         "--reporter=dot",
       ],
       {
-        cwd: process.cwd(),
+        cwd: repositoryRoot,
         detached: true,
         stdio: "ignore",
         env: {

@@ -103,14 +103,15 @@ test('protocol-purchases reads node getNetworkInfo through its signature domain 
 
 test('a paid purchase keeps the seller answer only in the form the node names when the answer is checked', async (t) => {
   const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b), { node } = b.native;
-  // Every reader asks for the form right after it read a transaction's status; the check of the seller's answer asks for it by itself.
+  // Storage reads ask after status. Payment reads also fetch the body and block before asking.
+  // The seller answer has its own domain read outside either transaction check.
   // `named` answers only that check: an answer to give, or null for a node that does not answer.
   let named = null, previous = null, checks = 0;
   const { fetchImpl } = node;
   node.fetchImpl = async (url, options = {}) => {
     const message = options.body ? JSON.parse(options.body).params[0].message : 'program';
     if (message === 'getBlockByNumber') return fetchImpl(url, options);
-    const alone = message === 'getNetworkInfo' && previous !== 'getTransactionStatus';
+    const alone = message === 'getNetworkInfo' && previous !== 'getTransactionStatus' && previous !== 'getTxByHash';
     previous = message;
     if (!alone) return fetchImpl(url, options);
     checks += 1;

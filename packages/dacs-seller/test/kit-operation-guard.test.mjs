@@ -6,7 +6,7 @@
 // with neither.
 // The client's purchase-admission hook is installed first, before any kit or client module links, so the returned-capability
 // worlds that lift the client's purchase hold reach the test double rather than the shipped hold constant.
-import '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
+import { setPurchaseAdmission } from '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -14,7 +14,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathS
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { ALSO_CONSTRUCTORS, EXPORT_CLASSIFICATION, NO_CAPABILITY, OTHER_GUARDS, RETURNED_CLASSIFICATION } from './helpers/kit-guard-classification.mjs';
+import { ALSO_CONSTRUCTORS, EXPORT_CLASSIFICATION, NO_CAPABILITY, OTHER_GUARDS, RETURNED_CLASSIFICATION, SIGNED_RELAY_CLASSIFICATION } from './helpers/kit-guard-classification.mjs';
 import { GUARD_SITES, SEPARATELY_PROBED_GUARD_ENTRIES, probeNodeOptions, runProbe } from './helpers/kit-guard-sites.mjs';
 
 const packageDirectory = fileURLToPath(new URL('../', import.meta.url));
@@ -139,6 +139,44 @@ test('every function exported by a shipped module is classified as an effect ent
   assert.deepEqual(guarding, Object.keys(GUARD_SITES).sort(), 'every module that calls the guard is listed with its entries');
 });
 
+test('payment CREATE journal writes name their guards, including supersession and restoration of a kept row', async (t) => {
+  const { default: Database } = await import('better-sqlite3');
+  const { createReplacements } = await import('../src/dacs/payment-evidence-replacements.mjs');
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE journal_meta (key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE evidence_creates (logical_address TEXT, tx_hash TEXT, nonce INTEGER,
+      signed_transaction TEXT, superseded_at INTEGER, nonce_free INTEGER)`);
+  const hash = 'a'.repeat(64);
+  db.prepare('INSERT INTO evidence_creates VALUES (?, ?, 1, ?, NULL, 0)').run('order', hash, 'fixture');
+  const replacements = createReplacements({ db, table: 'evidence_creates', now: () => 1, readTimeoutMs: 1000,
+    readState: async () => ({ state: 'applied' }) });
+  replacements.supersede('order', hash, { neverExecuted: true });
+  assert.equal(replacements.live('order'), null);
+  assert.equal(replacements.isEnded('order', hash), true);
+  await replacements.landedAfterAll('order', null, null, undefined, { progress: [], preliminary: false });
+  assert.equal(replacements.live('order').txHash, hash);
+
+  const guarded = (key, member, guard) => {
+    const row = RETURNED_CLASSIFICATION['src/dacs/' + key];
+    assert.equal(row.pure.includes(member), false, member);
+    assert.ok(row.effect[member]?.includes(guard), member + ' reaches ' + guard);
+  };
+  const key = 'payment-evidence-replacements.mjs#createReplacements';
+  guarded(key, 'supersede', 'signedCreate.locked');
+  guarded(key, 'landedAfterAll', 'signedCreate.locked');
+  guarded(key, 'prepareSave', 'replacements.prepareSave');
+  for (const journal of ['payment-evidence-wallet-journal.mjs#createSignedCreateJournal',
+    'payment-evidence-wallet-journal.mjs#createPaymentEvidenceWalletJournal', 'deliverable-wallet-journal.mjs#createDeliverableWalletJournal']) {
+    guarded(journal, 'clearHeldWrite', 'signedCreate.locked');
+  }
+  guarded('payment-create-admission.mjs#createPaymentAdmissions', 'keep', 'signedCreate.locked');
+  const markers = 'payment-create-markers.mjs#createPaymentCreateMarkers';
+  guarded(markers, 'keepPrepared', 'signedCreate.locked');
+  guarded(markers, 'sendDecision', 'signedCreate.locked');
+  guarded(markers, 'markedSend', 'paymentCreate.markedSend');
+});
+
 test('every capability a shipped constructor returns, whatever its export class, is classified as an effect entry guarded at each call, a closed non-effect signing role, or pure; an unclassified returned method, including one added to a constructor whose export is pure, fails', async (t) => {
   const { returnedCapabilities } = await import('./helpers/kit-returned-capabilities.mjs');
   const capabilities = await returnedCapabilities(t);
@@ -189,6 +227,39 @@ test('every capability a shipped constructor returns, whatever its export class,
     'both constructors are pure exports');
   assert.ok(rowOf(ROUTE).effect.handleContext.includes('agreementContextProvider.resolveBuyer') && !rowOf(ROUTE).pure.includes('handleContext'), 'the context route\'s handleContext is an effect member');
   assert.ok(rowOf(ANSWERS).effect.signAnswer.includes('effectBoundary') && !rowOf(ANSWERS).pure.includes('signAnswer'), 'signAnswer is an effect member');
+});
+
+test('every method of the client-only signed relay is classified by whether it runs the purchase hold', async (t) => {
+  const { relayFixture } = await import('../../dacs-client/test/helpers/lease-relay.mjs');
+  const { relay, node } = await relayFixture(t);
+  const row = SIGNED_RELAY_CLASSIFICATION;
+  assert.deepEqual(capabilityDrift(relay, row), { unclassified: [], stale: [] }, 'signed relay returned-member classification drifted');
+  assert.deepEqual(capabilityDrift({ ...relay, giveBackLease: undefined, injected() {} }, row), { unclassified: ['injected'], stale: ['giveBackLease'] });
+
+  const hold = ['clientPurchaseHold'];
+  assert.ok(Object.hasOwn(OTHER_GUARDS, 'clientPurchaseHold'));
+  assert.deepEqual(row.effect, { walletBinding: hold, giveBackLease: hold, rpc: hold });
+  assert.deepEqual(row.role, []);
+  assert.deepEqual([...row.pure].sort(), ['binding', 'close']);
+
+  const address = '0x' + '1'.repeat(64), hash = '2'.repeat(64);
+  const lease = { address, leaseHash: hash }, bind = { phase: 'bind', address }, readback = { phase: 'readback', address, hash };
+  // An admitted call sees the missing lease. A held call cannot establish whether it ended.
+  assert.deepEqual(await relay.giveBackLease(lease), { ended: false, reason: 'unknown-lease' });
+  setPurchaseAdmission('held');
+  const before = node.calls.length;
+  await assert.rejects(relay.walletBinding(bind, {}), { code: 'profile_not_admitted' });
+  await assert.rejects(relay.rpc({ method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] }, {}), { code: 'profile_not_admitted' });
+  assert.deepEqual(await relay.giveBackLease(lease), { ended: false, reason: 'unreadable' });
+  assert.equal(node.calls.length, before, 'no node request while held');
+
+  // Only readback can reach the empty journal through binding. Close still takes effect while held.
+  for (const request of [bind, { phase: 'signature', address, binding: {} }, { phase: 'broadcast', address, leaseId: 'unused', hash }, { phase: 'release', address, leaseId: 'unused' }]) {
+    await assert.rejects(relay.binding(request), { code: 'keyless_relay_write_refused' }, request.phase);
+  }
+  await assert.rejects(relay.binding(readback), { code: 'not_issued' });
+  await relay.close();
+  await assert.rejects(relay.binding(readback), { code: 'transport_closed' });
 });
 
 test('an environment variable, a CLI argument or a host option naming the guard changes nothing', () => {

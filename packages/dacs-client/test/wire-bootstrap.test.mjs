@@ -13,7 +13,7 @@ const { buildUnsignedIdentityBundle } = await import('../src/dacs/listing.mjs');
 
 const { begin: BEGIN, bootstrap: BOOTSTRAP } = wire.DACS_SELLER_SESSION_PATHS;
 const HEX64 = /^[0-9a-f]{64}$/;
-const DELEGATION_MARGIN_MS = 300_000;
+const DELEGATION_MARGIN_MS = 540_000;
 // Each restart moves both clocks on, within the wire's clock skew, so a rebuilt time would differ.
 const SKIPPED_MS = 5_000;
 const SESSION_ANSWER_PROOF = 'x-dacs-session-answer';

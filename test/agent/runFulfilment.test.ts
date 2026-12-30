@@ -1269,12 +1269,20 @@ describe("runFulfilmentCore", () => {
     await expect(runFulfilmentCore(f.request, f.deps)).resolves.toMatchObject({ decision: "completed" });
   });
 
-  test("rejects a payment phase before the commitment's block and non-singular commit tx history", async () => {
+  test("takes a payment phase before the commitment's block when the payment is bound to this order", async () => {
+    const f = fixture();
+    f.session.phaseResults[1]!.invokedAt = f.authorization.commitment.finalizedAt - 1;
+    await expect(runFulfilmentCore(f.request, f.deps)).resolves.toMatchObject({ decision: "completed" });
+  });
+
+  test("rejects an unbound payment phase before the commitment's block and non-singular commit tx history", async () => {
     for (const mutate of [
       (f: Fixture) => {
+        delete f.authorization.sessionBinding;
         f.session.phaseResults[1]!.invokedAt = f.authorization.commitment.finalizedAt - 1;
       },
       (f: Fixture) => {
+        delete f.authorization.sessionBinding;
         f.session.phaseResults[1]!.invokedAt = f.session.phaseResults[0]!.invokedAt - 1;
       },
       (f: Fixture) => {

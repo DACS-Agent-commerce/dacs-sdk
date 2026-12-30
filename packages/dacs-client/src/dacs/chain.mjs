@@ -9,6 +9,7 @@ import { createPayDemSellerObserver } from '@kynesyslabs/dacs/seller/pay-dem-obs
 import { selectedDirectoryPolicy } from '@kynesyslabs/dacs/listing/read-only';
 import { DEMOS_CCI_RESPONSE_LIMITS, assertDemosCciResponseBounds } from '@kynesyslabs/dacs/identity';
 import { fetchBoundedJson, OutboundError } from '../util/http.mjs';
+import { observeTransaction } from './transfer-record.mjs';
 import { emptyOrNull } from '../util/node-read-envelope.mjs';
 import { normalizeDemosAddress } from './read-only-address.mjs';
 
@@ -278,7 +279,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   // OutboundError 'invalid' for a history that is not a list within the page,
   // and whatever nodeCall throws (timeout, refused, oversized, the caller's
   // abort) with its own kind.
-  async function findTransferAtNonce(address, nonce, { limit = HISTORY_PAGE_SIZE, pages = 1, signal } = {}) {
+  async function findTransferAtNonce(address, nonce, { limit = HISTORY_PAGE_SIZE, pages = 1, signal, observeHash } = {}) {
     if (!Number.isSafeInteger(nonce) || nonce < 0) throw new OutboundError('invalid', 'the nonce is not a non-negative safe integer');
     if (!Number.isInteger(limit) || limit < 1 || limit > HISTORY_PAGE_SIZE) throw new OutboundError('invalid', `the history page size is not a whole number from 1 to ${HISTORY_PAGE_SIZE}`);
     if (!Number.isInteger(pages) || pages < 1 || pages > HISTORY_MAX_PAGES) throw new OutboundError('invalid', `the history page count is not a whole number from 1 to ${HISTORY_MAX_PAGES}`);
@@ -287,6 +288,8 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
     async function* rows() {
       for (let page = 0, start = 0; page < pages && last > nonce; page += 1) {
         const history = await nodeCall('getTransactionHistory', { address: wallet, type: 'all', start, limit }, { signal });
+        // A later row can make the lookup inconclusive without undoing a sighting in this page.
+        if (observeHash && Array.isArray(history)) for (const tx of history) observeHash(tx?.hash);
         if (!Array.isArray(history) || history.length > limit) throw new OutboundError('invalid', 'transaction history is not a list within the page size');
         if (history.length === 0) return;
         yield* history;
@@ -371,17 +374,14 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   }
 
   const transferObserver = (fetcher) => createPayDemSellerObserver({ rpc: base, timeoutMs, maxResponseBytes: NODE_CALL_MAX_BYTES, fetchImpl: fetcher });
-  const observer = transferObserver(observingFetch);
+
+  transferObserver(observingFetch); // Validate the RPC and limits when the reader is constructed.
 
   // Each request keeps its own timeoutMs; there is no whole-observation
   // deadline. A caller's signal is added to every request of a per-call
   // observer; once aborted, the observation rejects with its reason.
   async function observeTransfer(hash, { signal } = {}) {
-    if (!signal) return observer.observeDemosTransfer(hash);
-    signal.throwIfAborted();
-    const result = await transferObserver((input, init) => observingFetch(input, { ...init, signal: AbortSignal.any([init.signal, signal]) })).observeDemosTransfer(hash);
-    signal.throwIfAborted();
-    return result;
+    return observeTransaction(hash, signal, transferObserver, observingFetch, nodePayload);
   }
 
   return {

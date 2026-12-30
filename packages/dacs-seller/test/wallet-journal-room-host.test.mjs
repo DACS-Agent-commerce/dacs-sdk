@@ -3,7 +3,7 @@
 // client's hooks before any client module links.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readdirSync } from 'node:fs';
+import { copyFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { journalRows, setJournalLimits } from './helpers/wallet-journal-room-world.mjs';
@@ -13,13 +13,15 @@ const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
 const { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS: PATHS } = await import('@kynesyslabs/dacs/wire');
 const { classifySellerAnswer } = await import('../../dacs-client/src/dacs/seller-response-class.mjs');
 const { deliverableAddress } = await import('../src/dacs/purchase-protocol.mjs');
+const { SELLER_APPROVAL_LEDGER_FILE } = await import('../src/cli/config.mjs');
+const { APPROVAL_LEDGER } = await import('./helpers/seller-wallet-session-world.mjs');
 const { fetchAsHost } = await import('./helpers/listener-host.mjs');
 const { PAST_LEASE_MS, resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
 
 // One order of this host: five writes (it publishes delivery evidence) of six rows, each with eighteen rows kept for it. An order that
 // is committed has used eighteen rows and keeps the thirty-six of its two last writes.
 const ORDER_ROWS = 90, ORDER_ROWS_USED = 30, WRITE_ROWS_USED = 6, DELIVERY = deliverableAddress(resumeJob(1)), COMMITTED_ROWS_USED = 18, COMMITTED_ROWS_KEPT = 36;
-const [A, B, C] = [1, 2, 3].map(resumeJob);
+const [A, B, C] = [1, 2, 3].map(resumeJob), HOUR = 3_600_000;
 const READY = { ready: true, causes: [] }, NO_ROOM = { ready: false, causes: ['kit_capacity_drain'] };
 const callOf = (row) => row.body?.params?.[0];
 
@@ -76,6 +78,54 @@ test('a new order without room is refused before anything is stored or signed, t
   assert.equal((await r.commit(B)).body.status, 'committed');
 });
 
+test('only unretired orders use room and every filed row stays readable across restart', async (t) => {
+  const r = await hostWithRoom(t, ORDER_ROWS);
+  assert.equal((await r.pay(A)).body.delivery.status, 'delivered');
+  const { dataDirectory } = r.files;
+  const signed = journalRows(dataDirectory).history;
+  function slotsRetired() {
+    const db = new DatabaseSync(join(dataDirectory, 'transport', 'transport.sqlite'), { readOnly: true });
+    try {
+      return db.prepare('SELECT 1 FROM kit_slot_retirements WHERE job = ? AND job_retired = 1 AND context_retired = 1').get(A) !== undefined;
+    } finally { db.close(); }
+  }
+  // Keep the complete manual ledger at the seller's path for both readiness checks.
+  copyFileSync(join(dataDirectory, APPROVAL_LEDGER), join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE));
+  assert.deepEqual([signed.length, await r.ready()], [ORDER_ROWS_USED, NO_ROOM]);
+  assert.equal(slotsRetired(), false);
+  assert.deepEqual(r.historyRows(), { used: ORDER_ROWS_USED, kept: 0 });
+  const { orderRows, checkFiledRows } = await import('./helpers/filed-order-rows.mjs');
+  const saved = orderRows(dataDirectory, [A]);
+  assert.equal(saved.filter(row => row.history).length, ORDER_ROWS_USED);
+  assert.equal(saved.filter(row => !row.history).length, 10);
+  assert.ok(saved.every(row => !row.archived));
+  r.clock.advance(2 * HOUR);
+  assert.deepEqual(await r.ready(), READY);
+  assert.equal(slotsRetired(), true);
+  assert.deepEqual(r.historyRows(), { used: 0, kept: 0 });
+  checkFiledRows(dataDirectory, [A], saved);
+  for (const extra of [0, ORDER_ROWS_USED - 1, ORDER_ROWS_USED]) {
+    await r.reopen(ORDER_ROWS + extra);
+    assert.deepEqual([r.historyRows(), journalRows(dataDirectory).history], [{ used: 0, kept: 0 }, signed]);
+    checkFiledRows(dataDirectory, [A], saved);
+    assert.deepEqual(await r.ready(), READY);
+  }
+  // B's Agreement starts two hours after A's. Its commitment block must also
+  // reflect that time for the Listing's deadline to cover the new Agreement.
+  r.node.blockAt = r.clock.now();
+  const next = await r.commit(B);
+  assert.equal(next.body.status, 'committed', JSON.stringify(next.body));
+  assert.equal(r.broadcasts(B).length, 1);
+  copyFileSync(join(dataDirectory, APPROVAL_LEDGER), join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE));
+  // An open commitment consumes its own history and reserves the two remaining writes.
+  for (const extra of [0, COMMITTED_ROWS_USED + COMMITTED_ROWS_KEPT - 1, COMMITTED_ROWS_USED + COMMITTED_ROWS_KEPT]) {
+    await r.reopen(ORDER_ROWS + extra);
+    assert.deepEqual(r.historyRows(), { used: COMMITTED_ROWS_USED, kept: COMMITTED_ROWS_KEPT });
+    assert.deepEqual(await r.ready(), extra === COMMITTED_ROWS_USED + COMMITTED_ROWS_KEPT ? READY : NO_ROOM);
+    checkFiledRows(dataDirectory, [A], saved);
+  }
+});
+
 test('of two new orders at the same moment with room for one, one is accepted', async (t) => {
   const r = await hostWithRoom(t, ORDER_ROWS), { http } = r.world.driver, nonces = [];
   for (const jobId of [A, B]) nonces.push((await http.challenge(jobId)).body.sessionNonce);
@@ -123,6 +173,70 @@ test('a paid order whose delivery is pending keeps its room after its session ha
   const delivered = await r.payment(A);
   assert.equal(delivered.status, 200, JSON.stringify(delivered.body));
   assert.deepEqual([r.broadcasts(A, DELIVERY).length, r.historyRows().kept, await r.ready()], [1, 0, READY]);
+});
+
+test('a committed order that the operator\'s reader calls ended keeps its room, and a buyer who paid in time and reports late gets the goods', async (t) => {
+  let ended = false;
+  // One row less than a new order needs beside the rows this order used and keeps.
+  const r = await hostWithRoom(t, COMMITTED_ROWS_USED + COMMITTED_ROWS_KEPT + ORDER_ROWS - 1,
+    { deadlineSecAfterCommit: 1800, contextSessionState: ({ jobId }) => (ended && jobId === A ? 'settle-failed' : null) });
+  // The readiness check retires what it can, so the rows are read after it.
+  const keepsItsRoom = async (when) => assert.deepEqual([await r.ready(), r.historyRows(), await r.ready()], [NO_ROOM, { used: COMMITTED_ROWS_USED, kept: COMMITTED_ROWS_KEPT }, NO_ROOM], when);
+  await r.commitAndPay(A);
+  ended = true;
+  // The deadline and the retention windows are over: the seller looks at the ended orders for free places.
+  r.clock.advance(2 * HOUR);
+  await keepsItsRoom('while the seller looks for free places');
+  await r.restart();
+  await keepsItsRoom('after a restart');
+  refusedNewOrder(await r.world.driver.http.challenge(B), PATHS.contextChallenge);
+  const delivered = await r.payment(A);
+  assert.equal(delivered.status, 200, JSON.stringify(delivered.body));
+  assert.deepEqual([delivered.body.delivery.status, r.broadcasts(A, DELIVERY).length, r.historyRows().kept, await r.ready()], ['delivered', 1, 0, READY]);
+});
+
+test('the default seller keeps room for a paid delivery awaiting verification across restart', async t => {
+  const r = await hostWithRoom(t, COMMITTED_ROWS_USED + COMMITTED_ROWS_KEPT + ORDER_ROWS - 1);
+  await r.commitAndPay(A);
+  r.world.addReply(deliveryNotShown());
+  assert.equal((await r.payment(A)).status, 503);
+  r.clock.advance(PAST_LEASE_MS);
+  assert.equal((await r.payment(A)).body.delivery?.status, 'held');
+  r.clock.advance(2 * HOUR);
+  await r.restart();
+  assert.deepEqual(r.historyRows(), { used: COMMITTED_ROWS_USED + WRITE_ROWS_USED, kept: COMMITTED_ROWS_KEPT - WRITE_ROWS_USED });
+  assert.deepEqual(await r.ready(), NO_ROOM);
+  await r.world.renewBuyer();
+  assert.equal((await r.payment(A)).body.delivery?.status, 'delivered');
+  assert.equal(r.broadcasts(A, DELIVERY).length, 1);
+  assert.equal(r.historyRows().kept, 0);
+  assert.deepEqual(await r.ready(), READY);
+});
+
+test('a late payment report uses its own delivery room beside another committed order', async t => {
+  let ended = false;
+  const pair = 2 * (COMMITTED_ROWS_USED + COMMITTED_ROWS_KEPT);
+  const r = await hostWithRoom(t, pair + ORDER_ROWS - 1, {
+    deadlineSecAfterCommit: 1800, contextSessionState: ({ jobId }) => ended && jobId === A ? 'settle-failed' : null,
+  });
+  await r.commitAndPay(A);
+  const { includedAt, agreement } = r.job(A);
+  assert.ok(includedAt < agreement.terms.deadline);
+  ended = true;
+  await r.restart();
+  assert.deepEqual(r.historyRows(), { used: COMMITTED_ROWS_USED, kept: COMMITTED_ROWS_KEPT });
+  assert.equal((await r.commit(B)).body.status, 'committed');
+  r.clock.advance(2 * HOUR);
+  assert.deepEqual(await r.ready(), NO_ROOM);
+  assert.deepEqual(r.historyRows(), { used: 2 * COMMITTED_ROWS_USED, kept: 2 * COMMITTED_ROWS_KEPT });
+  await r.world.renewBuyer();
+  refusedNewOrder(await r.world.driver.http.challenge(C), PATHS.contextChallenge);
+  assert.equal(r.accepted(C), 0);
+  const delivered = await r.payment(A);
+  assert.equal(delivered.body.delivery?.status, 'delivered', JSON.stringify(delivered.body));
+  assert.equal(r.broadcasts(A, DELIVERY).length, 1);
+  assert.deepEqual(r.historyRows(), { used: ORDER_ROWS_USED + COMMITTED_ROWS_USED, kept: COMMITTED_ROWS_KEPT });
+  assert.deepEqual(await r.ready(), READY);
 });
 
 test('a seller that starts with full journals serves reads, refuses new orders, accepts payment evidence, signs no write it cannot finish, and delivers once there is room', async (t) => {

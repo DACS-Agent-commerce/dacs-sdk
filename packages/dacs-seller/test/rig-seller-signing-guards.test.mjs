@@ -29,7 +29,7 @@ import { createOperationSuspensions } from '../src/dacs/operation-suspension.mjs
 import { bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { MONOTONIC_CLOCK } from './helpers/agent-signing.mjs';
 import { anchorFixture } from './helpers/anchor-isolated-fixture.mjs';
-import { observeConfirmedNativeTransfer } from './helpers/confirmed-native-transfer-fixture.mjs';
+import { confirmedTransfer, observeConfirmedNativeTransfer } from './helpers/confirmed-native-transfer-fixture.mjs';
 import { localAnchor } from './helpers/local-anchor-fixture.mjs';
 import { seller as fixtureSeller, JOB as FIXTURE_JOB } from './helpers/protocol-fixture.mjs';
 import { buildListingDraft, buildUnsignedIdentityBundle, attachIdentityPresentation, attachListingSignature, listingSigningMessage } from '../src/dacs/listing.mjs';
@@ -370,15 +370,15 @@ test('seller agent refuses receipt save and delivery if scope closes between pro
   const effectSigner = { claim: seller.claim, sign: (bytes) => { keyCalls += 1; return seller.signBytes(bytes); } };
   const dir = makeTempDir(t);
 
-  const txHash = 'e'.repeat(64);
-  const confirmedTransfer = await observeConfirmedNativeTransfer({
-    txHash,
-    payer: buyer.address,
+  const transfer = confirmedTransfer({
+    signer: buyer,
     payee: seller.address,
     amountOs: '1000000000',
     blockNumber: 5,
     includedAt: nowSec + 1,
   });
+  const { txHash } = transfer;
+  const observation = await observeConfirmedNativeTransfer(transfer);
   let releaseObservationGate;
   let observationHit;
   const observedGate = new Promise((r) => { releaseObservationGate = r; });
@@ -427,7 +427,7 @@ test('seller agent refuses receipt save and delivery if scope closes between pro
           observationHit();
           await observedGate;
         }
-        return structuredClone(confirmedTransfer);
+        return structuredClone(observation);
       },
       jobSlotReleased: () => false,
     });
@@ -560,7 +560,7 @@ test('artifact anchor accepts an empty extra on getAddressNonce only under a rig
   await assert.rejects(() => runWithExtra(''), { code: 'indeterminate' });
   await assert.rejects(() => runWithExtra('unexpected'), { code: 'indeterminate' });
 
-  // Under a rig profile: extra: '' succeeds and sets reference_block, and the kept intent names the form the node answered;
+  // Under a rig profile: extra: '' succeeds, the CREATE names no block (the wallet's SDK fills it in while it signs), and the kept intent names the form the node answered;
   // an anchor made under rig A refuses under rig B with 0 wallet calls.
   const nodeA = await fakeNode(t);
   const nodeB = await fakeNode(t, { sellerOrigins: ['http://127.0.0.1:8797'] });
@@ -579,7 +579,7 @@ test('artifact anchor accepts an empty extra on getAddressNonce only under a rig
     rigAnchor = f.open();
     await rigAnchor.publish({ logicalAddress: `dacs3:commit:${FIXTURE_JOB}`, artifact: rigCommit, artifactKind: 'FinalityCommitmentRecord', writer: fixtureSeller.claim });
     assert.equal(rigWalletCalls, 1);
-    assert.equal(f.captured[0].transaction.content.reference_block, 42);
+    assert.equal(Object.hasOwn(f.captured[0].transaction.content, 'reference_block'), false);
     const kept = [...f.sourceJournal.rows.values(), ...f.journal.rows.values()].filter((row) => row?.signatureDomain !== undefined);
     assert.ok(kept.length > 0);
     for (const row of kept) assert.deepEqual(row.signatureDomain, { activated: true, chainId: rig.signatureChainId });

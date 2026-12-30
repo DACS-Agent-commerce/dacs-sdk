@@ -32,7 +32,7 @@ const scopeOf = (jobId, { presentedBy = buyer.claim, bundleHash = identityBundle
   source: AGREEMENT_CONTEXT_SOURCE, wallet: buyer.address, jobId, buyer: presentedBy, buyerBundleHash: bundleHash, seller: seller.claim, listingPin: pin,
   rail: { railId: DEM_RAIL.railId, railVersion: DEM_RAIL.railVersion }, payee: support.payee, price: support.price, generatedAt });
 // The part of K1's admission row the records read.
-const rowOf = (jobId, state, scope = scopeOf(jobId)) => ({ jobId, buyer: scope.buyer, seller: seller.claim, listingPin: pin, contextScopeHash: sellerContextScopeHash(scope), state });
+const rowOf = (jobId, state, scope = scopeOf(jobId)) => ({ jobId, buyer: scope.buyer, seller: seller.claim, listingPin: pin, contextScopeHash: sellerContextScopeHash(scope), state, contextOutcome: state === 'settled' ? 'success' : null });
 const presentAnswer = (scope) => ({ status: 200, text: JSON.stringify({ disposition: 'present', value: { scope, input: { jobId: scope.jobId } } }) });
 const exactInput = (jobId = JOB) => ({ jobId, buyerBundle: bundle, generatedAt: T });
 
@@ -98,6 +98,20 @@ test("completedScope answers only for an eligible row and the row's own buyer, a
   for (const state of INELIGIBLE_STATES) { rows.set(JOB, rowOf(JOB, state)); assert.equal(records.completedScope({ jobId: JOB, buyer: buyer.claim }), null, state); }
   rows.delete(JOB);
   assert.equal(records.completedScope({ jobId: JOB, buyer: buyer.claim }), null, 'no admission row');
+});
+
+test('completedScope is null for a settled row not classed as success, and for a row that names another job', () => {
+  const outcome = presentAnswer(scopeOf(JOB)), settled = rowOf(JOB, 'settled');
+  const { records, rows } = recordsOver({ rows: new Map([[JOB, settled]]), contextOutcome: () => outcome });
+  const read = () => records.completedScope({ jobId: JOB, buyer: buyer.claim });
+  assert.deepEqual(read(), scopeOf(JOB), 'the control: the same answer under a settled row classed success');
+  for (const contextOutcome of ['vet-non-pass', 'other', null, undefined]) {
+    rows.set(JOB, { ...settled, contextOutcome });
+    assert.equal(read(), null, `a settled row classed ${contextOutcome}`);
+  }
+  rows.set(JOB, { ...settled, jobId: OTHER_JOB });
+  assert.equal(read(), null, 'a row for another job');
+  assert.equal(records.exactRequest(exactInput()), false, 'a row for another job');
 });
 
 test('malformed job ids are refused before either reader is called', () => {

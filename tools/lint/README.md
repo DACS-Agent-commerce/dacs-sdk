@@ -34,6 +34,15 @@ npm run lint:prune --prefix tools/lint
 
 Don't add entries to it to get a pass. Fix the new issue, or use an `eslint-disable-next-line` comment that says why it's safe.
 
+The one exception is a branch or package whose existing code was written before the linter covered it. Fix what you can, record the issues that remain, then shrink the list:
+
+```bash
+npm run lint --prefix tools/lint -- --suppress-all
+npm run lint:prune --prefix tools/lint
+```
+
+`--suppress-all` records every error in the repo, so check that the diff of `eslint-suppressions.json` holds only entries for that existing code.
+
 ## Layer check
 
 `layers.mjs` checks that imports in `src/` follow the layer order in `layers.json`. `layers-baseline.txt` lists the imports that already broke it. See [ARCHITECTURE.md](../../ARCHITECTURE.md#the-check).

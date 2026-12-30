@@ -1,3 +1,4 @@
+import { signedDebit } from "./helpers/signedDebit.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -20,7 +21,6 @@ import {
   openDacsWalletSpendDemEvidenceStoreV1,
 } from "../src/walletSpendTestnetDemRecovery.js";
 import {
-  CONFIRMED_FEE,
   CONFIRMED_HASH,
   CONFIRMED_NONCE,
   DEMOS_PAYEE,
@@ -86,13 +86,15 @@ async function world(state: WalletSpendStateV1, options: Readonly<{
   hold?: (call: DemosNodeCall) => Promise<void> | undefined;
   url?: string;
   evidenceDirectory?: string;
+  wallet?: string;
   evidenceStore?: Parameters<typeof createDacsWalletSpendTestnetDemRecoveryV1>[0]["evidenceStore"];
 }> = {}): Promise<RuleWorld> {
   const stub = await demosNodeStub(recordedDemosState(TP1_APPROVED_IDENTITY_RECORD.chainIdentity), options);
   const reports: Readonly<Record<string, string>>[] = [];
-  const reader = createDacsWalletSpendDemosReaderV1({ rpcUrl: options.url ?? stub.url, policy: POLICY });
+  const policy = options.wallet ? captureWalletSpendPolicyV1(demosPolicy({ wallet: options.wallet })) : POLICY;
+  const reader = createDacsWalletSpendDemosReaderV1({ rpcUrl: options.url ?? stub.url, policy });
   const rule = createDacsWalletSpendTestnetDemRecoveryV1({
-    policy: POLICY,
+    policy,
     reader,
     readState: async () => state,
     evidenceStore: options.evidenceStore ??
@@ -108,7 +110,6 @@ function editConfirmed(node: DemosNodeState, edit: (content: Record<string, unkn
   edit(record.content as Record<string, unknown>, record);
 }
 
-const gcrEdits = (content: Record<string, unknown>) => content.gcr_edits as Record<string, unknown>[];
 
 const answering = (message: string, answer: DemosNodeAnswer) =>
   (call: DemosNodeCall) => (call.message === message ? answer : undefined);
@@ -142,12 +143,11 @@ describe("DEM chain rule for the testnet wallet-spend authority", () => {
     await expect(paid.rule.authenticateRecovery(hold, settled())).resolves.toBe(true);
     expect(paid.reports).toEqual([]);
 
-    const noFeeHold = demHold("job-no-fee", { fee: false });
-    const noFee = await world(stateOf(row(noFeeHold)));
-    editConfirmed(noFee.node, (content) => {
-      content.gcr_edits = gcrEdits(content).filter((edit) => edit.amount !== CONFIRMED_FEE);
-    });
-    await expect(noFee.rule.check(noFeeHold, settled(CONFIRMED_HASH, null)))
+    const tx = signedDebit(undefined, undefined, false);
+    const noFeeHold = { ...demHold("job-no-fee", { fee: false }), wallet: tx.content.from };
+    const noFee = await world(stateOf(row(noFeeHold)), { wallet: noFeeHold.wallet });
+    noFee.node.records.set(tx.hash, tx);
+    await expect(noFee.rule.check(noFeeHold, settled(tx.hash, null)))
       .resolves.toEqual({ accepted: true, reasonCode: "wallet-spend-dem-paid" });
   });
 
@@ -159,6 +159,7 @@ describe("DEM chain rule for the testnet wallet-spend authority", () => {
         answer?: (call: DemosNodeCall) => DemosNodeAnswer | undefined;
         url?: string;
         edit?: Parameters<typeof editConfirmed>[1];
+        transfer?: ReturnType<typeof signedDebit>;
         reservation?: WalletSpendReservationV1;
         claim?: WalletSpendRecoveryObservationV1;
       }> = {},
@@ -166,9 +167,10 @@ describe("DEM chain rule for the testnet wallet-spend authority", () => {
       const reservation = setup.reservation ?? hold;
       const state = stateOf(row(reservation));
       const before = structuredClone(state);
-      const subject = await world(state, setup);
+      const subject = await world(state, { ...setup, wallet: reservation.wallet });
+      if (setup.transfer) subject.node.records.set(setup.transfer.hash, setup.transfer);
       if (setup.edit !== undefined) editConfirmed(subject.node, setup.edit);
-      await expect(subject.rule.check(reservation, setup.claim ?? settled()))
+      await expect(subject.rule.check(reservation, setup.claim ?? settled(setup.transfer?.hash)))
         .resolves.toEqual({ accepted: false, reasonCode });
       expect(state).toEqual(before);
       return subject;
@@ -192,19 +194,16 @@ describe("DEM chain rule for the testnet wallet-spend authority", () => {
         transactionHash: CONFIRMED_HASH,
       }]);
     }
-    const otherPayer = await refusedWith(mismatch, {
-      edit: (content) => {
-        content.from = `0x${"ab".repeat(32)}`;
-        content.from_ed25519_address = `0x${"ab".repeat(32)}`;
-      },
-    });
+    const otherPayer = await refusedWith(mismatch, { transfer: signedDebit() });
     expect(otherPayer.reports).toHaveLength(1);
 
     const fee = "wallet-spend-dem-fee-mismatch";
     await refusedWith(fee, { claim: settled(CONFIRMED_HASH, "999999999") });
     await refusedWith(fee, { claim: settled(CONFIRMED_HASH, "1000000001") });
     await refusedWith(fee, { reservation: demHold("job-dem", { fee: false }), claim: settled(CONFIRMED_HASH, null) });
-    await refusedWith(fee, { edit: (content) => { gcrEdits(content)[2]!.isRollback = true; } });
+    const rollback = signedDebit(undefined, undefined, true, true);
+    // A record whose balance entries are marked as rolled back shows no executed transfer, so its fee is never read.
+    await refusedWith(pending, { transfer: rollback, reservation: { ...hold, wallet: rollback.content.from } });
 
     for (const evidenceHash of [`0x${CONFIRMED_HASH}`, CONFIRMED_HASH.toUpperCase()]) {
       const subject = await refusedWith("wallet-spend-dem-evidence-invalid", { claim: { ...settled(), evidenceHash } });

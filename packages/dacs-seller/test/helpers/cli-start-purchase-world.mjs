@@ -17,7 +17,7 @@ import { canonicalize, contentHash, createFixedPriceAgreementSignatureContributi
   finalityCommitmentAddress, finalizeFixedPriceAgreementContributions, listingAddress, logicalToStorageProgramName, privateKeyFromSeed, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS, TP1_APPROVED_IDENTITY_RECORD as RECORD } from '@kynesyslabs/dacs/wire';
 import { ENDPOINT, FIXTURE_MNEMONIC, T0, blockAfterPayments, jsonResponse, ok, setPurchaseAdmission, spyTransactionSignatures } from './seller-node-wallet-world.mjs';
-import { nodeSearchRow, nodeStorageAnswer, nodeTransactionAnswer, signedCreateContent } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { nativeSendEdits, nodeSearchRow, nodeStorageAnswer, nodeTransactionAnswer, signedCreateContent } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
 import { sessionBuilds, standInFor, walletSessionCalls } from './cli-start-factory-stand-ins.mjs';
 import { listeningOnFreePort } from './cli-start-hooks.mjs';
@@ -68,7 +68,7 @@ const BUYER_CONNECTION = Object.freeze({ endpoint: 'https://buyer-node.test.inva
 
 // A new private data directory `init` made with the fixture mnemonic, and its seller.json (written), complete for start and
 // changed by `change(config)`.
-async function newDataDirectory(t, change) {
+export async function newDataDirectory(t, change) {
   const parent = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-start-purchase-')));
   chmodSync(parent, 0o700);
   t.after(() => rmSync(parent, { recursive: true, force: true }));
@@ -141,13 +141,15 @@ function agreementRecord(agreement, binding, blockNumber) {
 
 // The buyer's transfers, each answered on `node` by its hash and its own block. `include` resolves the transfer's hash.
 function transferReads(node) {
-  const transfers = new Map(), blocks = new Map(), answerOthers = node.intercept;
+  const transfers = new Map(), blocks = new Map(), answerOthers = node.intercept, otherHashes = node.blockHash;
+  // The node's other blocks and these name each other's hashes.
+  node.blockHash = (number) => (blocks.has(number) ? sha256Hex(`TEST-payment-block:${number}`) : otherHashes(number));
   const answer = (row) => {
     const { message, data } = row.body?.params?.[0] ?? {};
     if (message === 'getBlockByNumber' && blocks.has(data?.blockNumber)) {
       const block = blocks.get(data.blockNumber);
-      return jsonResponse(ok({ number: block.number, status: 'confirmed', hash: sha256Hex(`TEST-payment-block:${block.number}`),
-        content: { timestamp: block.includedAt / 1000, previousHash: 'b'.repeat(64), ordered_transactions: [block.txHash] }, validation_data: { simulated: true } }));
+      return jsonResponse(ok({ number: block.number, status: 'confirmed', hash: node.blockHash(block.number),
+        content: { timestamp: block.includedAt / 1000, previousHash: node.blockHash(block.number - 1), ordered_transactions: [block.txHash] }, validation_data: { simulated: true } }));
     }
     const transfer = TRANSFER_READS.has(message) ? transfers.get(data?.hash) : undefined;
     if (!transfer) return undefined;
@@ -157,11 +159,14 @@ function transferReads(node) {
   node.blockOf = blockAfterPayments;
   const include = ({ payee, amountOs, includedAt }) => {
     const blockNumber = FIRST_PAYMENT_BLOCK + blocks.size;
-    const content = { type: 'native', from: buyer.address, from_ed25519_address: buyer.address, to: payee, amount: amountOs,
+    const content = { type: 'native', from: buyer.address, to: payee, amount: amountOs,
       data: ['native', { nativeOperation: 'send', args: [payee, amountOs] }], nonce: transfers.size + 1, timestamp: includedAt,
-      transaction_fee: { network_fee: '1000000000', rpc_fee: '0', additional_fee: '0', rpc_address: null } };
-    const txHash = sha256Hex(JSON.stringify(content));
-    transfers.set(txHash, { hash: txHash, content, signature: { type: 'ed25519', data: 'TEST-buyer-transfer' }, blockNumber });
+      transaction_fee: { network_fee: '1000000000', rpc_fee: '0', additional_fee: '0', rpc_address: null }, from_ed25519_address: buyer.address,
+      gcr_edits: nativeSendEdits({ payer: buyer.address, payee, amount: amountOs }) };
+    const transfer = { content, blockNumber };
+    signHash(buyer, transfer);
+    const txHash = transfer.hash;
+    transfers.set(txHash, transfer);
     blocks.set(blockNumber, { number: blockNumber, includedAt, txHash });
     return txHash;
   };
@@ -298,21 +303,25 @@ function answerAsks(world) {
  * The Listing's CREATE records `listingBinding`: by default a binding that shares only the chain tuple with the started session,
  * or, as a seller that published over the same node connection, that session's exact transport binding.
  * `stewardTag` names the rail steward, so that hosts started in two processes pin the same rail; by default each world has its own.
+ * With `network` (test/kit-client/own-network-world.mjs) the seller runs on that private network without this world's stand-ins: it
+ * publishes its Listing with its own command, reads that network's evidence, and the world makes no buyer driver of its own.
  * The test file registers installFactoryStandIns() before this module loads.
  */
-export async function purchaseWorld(t, { config: change = (config) => config, onSigned, dataDirectory: reopened = null, keepChain = reopened !== null, listingBinding = LISTING_BINDING, stewardTag } = {}) {
+export async function purchaseWorld(t, { config: change = (config) => config, onSigned, onInnerSign, dataDirectory: reopened = null, keepChain = reopened !== null, listingBinding = LISTING_BINDING, stewardTag, deployment = null, network = null } = {}) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
-  const { dataDirectory, config } = reopened === null ? await newDataDirectory(t, change) : { dataDirectory: reopened, config: JSON.parse(readFileSync(join(reopened, SELLER_CONFIG_FILE), 'utf8')) };
+  const { dataDirectory, config } = reopened === null ? await (network?.initialize ?? newDataDirectory)(t, change) : { dataDirectory: reopened, config: JSON.parse(readFileSync(join(reopened, SELLER_CONFIG_FILE), 'utf8')) };
+  if (deployment) config.rpcUrl = deployment.endpoint;
   const chainFile = join(dirname(dataDirectory), CHAIN_FILE);
   const { node } = startCliFixtureNode(t, keepChain ? { stateFile: chainFile } : {});
   const signer = await fixtureSigner();
-  const listing = purchaseListing(config, signer);
-  const listingProgram = publishListing(node, listing, signer, listingBinding);
-  const stage5 = reopened === null ? await publishListingStage(dataDirectory, LISTING_ID, 5, await adoptedStageFields(node, listing))
+  network?.install(node);
+  const listing = network ? await network.publish({ dataDirectory, identity: fixtureIdentity, fetchImpl: node.fetch }) : purchaseListing(config, signer);
+  const listingProgram = network ? null : publishListing(node, listing, signer, listingBinding);
+  const stage5 = reopened === null && !network ? await publishListingStage(dataDirectory, LISTING_ID, 5, await adoptedStageFields(node, listing))
     : (await readListingPublication(dataDirectory, LISTING_ID)).find((record) => record.stage === 5);
   answerEnrollmentProofs(node);
-  const world = { dataDirectory, config, chainFile, node, signer, listing, stage5, listingProgram, transfers: transferReads(node), signatures: await spyTransactionSignatures(t.mock, onSigned),
+  const world = { dataDirectory, config, chainFile, node, signer, listing, stage5, listingProgram, transfers: transferReads(node), signatures: await spyTransactionSignatures(t.mock, onSigned, { onInnerSign }),
     manual: { asked: [], answer: () => true }, wall: { offsetMs: 0 } };
   world.ledger = () => {
     const text = readFileSync(join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE), 'utf8');
@@ -322,17 +331,19 @@ export async function purchaseWorld(t, { config: change = (config) => config, on
   let steward = null;
   world.start = async ({ beforeBuild = null, afterFactory = () => {}, delegatedSessions } = {}) => {
     steward ??= railSteward(stewardTag);
-    standInFor(t, dataDirectory, { beforeBuild });
+    if (!network) standInFor(t, dataDirectory, { beforeBuild });
     // As runStart does, a null approval setting is resolved to the seller policy defaults before the factory.
     const parsed = parseSellerConfig(Buffer.from(JSON.stringify(config)));
     const build = createSellerCapabilityFactory({ ...parsed, sellerApproval: sellerApprovalFromConfig(parsed) }, { identity: fixtureIdentity, now: () => T0 + world.wall.offsetMs,
-      railAuthority: steward.railAuthority(), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } }),
+      ...(network?.evidence ?? { railAuthority: steward.railAuthority(), readDeploymentEvidence: deployment?.readDeploymentEvidence ?? shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } }) }),
       enrollmentSourceFactory: createSellerEnrollmentSource, fetchImpl: node.fetch });
     let result = null, requestAdmissionCompensation = null;
     const host = await startSellerHost({ dataDirectory, buildCapabilities: async (lease) => {
       result = await build(lease);
       await afterFactory(result);
-      return listeningOnFreePort(result);
+      // The fixture reader has no expiry. Use the same order period as the session host fixture.
+      if (deployment) return listeningOnFreePort({ ...result, newOrdersUntil: T0 + 7 * 86_400_000 });
+      return listeningOnFreePort(network ? network.capabilities(result, stage5, node) : result);
     }, beforeListen: async (entries) => { ({ requestAdmissionCompensation } = entries); },
     ...(delegatedSessions === undefined ? {} : { delegatedSessions }) });
     const stopAnswering = world.manual.watch === false ? () => {} : answerAsks(world);
@@ -343,7 +354,7 @@ export async function purchaseWorld(t, { config: change = (config) => config, on
     const { args: [walletOptions] } = walletSessionCalls().find((call) => call.result === result.walletSession);
     const started = { host, walletSession: result.walletSession, buyerAccess: result.buyerAccess, approve: walletOptions.approve, binding: inputs.session.transport.transportBinding, close,
       abortJob: (jobId) => requestAdmissionCompensation(jobId, { trigger: 'operator-abort' }) };
-    started.buyer = await buyerDriver(world, started);
+    if (!network) started.buyer = await buyerDriver(world, started);
     return started;
   };
   return world;

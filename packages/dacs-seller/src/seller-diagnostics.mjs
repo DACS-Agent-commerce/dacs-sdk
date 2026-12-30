@@ -69,7 +69,7 @@ const CONTEXT_VALUES = Object.freeze({
     // A Listing rerun held before any send because the kit kept a signature back that it may not reuse, and report size diagnostics.
     'retained-signature', 'missing-size', 'size-varies', 'sample-refused',
     // Why the deliverable check refused a proposal or commitment, or logged a committed order (dacs/seller-agent.mjs).
-    'producer-failed', 'producer-async', 'report-invalid', 'size-mismatch', 'schema-invalid', 'schema-unavailable', 'agreement-mismatch'],
+    'producer-failed', 'producer-async', 'report-invalid', 'report-varies', 'size-mismatch', 'schema-invalid', 'schema-unavailable', 'agreement-mismatch'],
   operation: ['release', 'deletion'],
   category: ['transient', 'permanent', 'counterparty', 'substrate'],
   writerCause: ['conflict', 'binding-changed', 'denied', 'rejected', 'indeterminate', 'invalid', 'closed', 'not-pending', 'capacity', 'busy', 'failed'],
@@ -140,6 +140,8 @@ const WIRE_REFUSAL_CODES = [
 const REFUSAL_CODES = new Set([...WIRE_REFUSAL_CODES,'operation_uncertain', 'seller_session_unavailable', 'session_admission_unavailable',
   'seller_command_store_unavailable', 'seller_source_unavailable', 'seller_response_too_large', 'signed_create_unavailable',
   'seller_effect_pending', 'seller_replay_guard_invalid', 'seller_replay_guard_unavailable', 'seller_configuration_invalid',
+  'late_payment_after_end', 'late_payment_other_order', 'late_payment_unproven', 'late_payment_withheld', 'late_payment_read_timeout', 'late_payment_busy',
+  'seller_native_evidence_conflict', 'payment_readback_required', 'seller_state_busy', 'seller_stopped', 'session_scope_refused',
   'seller_endpoint_proof_unavailable', 'peer_reconciliation_conflict', 'response_closed', 'eb_send_in_flight',
   'tp1_authority_timeout', 'upstream_unavailable', 'transport_closed', 'transport_mismatch', 'connection_changed', 'connection_in_use', 'invalid-chain',
   'ENOENT', 'EACCES', 'EIO', 'ENOSPC', 'ETIMEDOUT', 'ECONNRESET', 'SQLITE_BUSY', 'SQLITE_FULL']);
@@ -178,14 +180,17 @@ export const DIAGNOSTIC_LINES_WAITING_MAX = 32;
 const waitingLines = [];
 let writingLine = false;
 function writeNextLine() {
-  const line = waitingLines.shift();
-  writingLine = line !== undefined;
-  // A failed write loses its line only.
-  if (writingLine) fs.write(STDERR, line, writeNextLine);
+  const next = waitingLines.shift();
+  writingLine = next !== undefined;
+  // A failed or short write loses its line only.
+  if (writingLine) fs.write(STDERR, next.line, (error, bytes) => { writeNextLine(); next.answered(!error && !(bytes < Buffer.byteLength(next.line))); });
 }
-/** Writes `line` to the operator's log without waiting for it, one line at a time, so a slow or stuck stderr delays no answer. */
-export function writeDiagnosticLine(line) {
-  if (waitingLines.length >= DIAGNOSTIC_LINES_WAITING_MAX) return;
-  waitingLines.push(`${line}\n`);
+/**
+ * Writes `line` to the operator's log without waiting for it, one line at a time, so a slow or stuck stderr delays no answer.
+ * `answered(written)` is told once whether the whole line was written; a line that finds no place is answered false at once.
+ */
+export function writeDiagnosticLine(line, answered = () => {}) {
+  if (waitingLines.length >= DIAGNOSTIC_LINES_WAITING_MAX) { answered(false); return; }
+  waitingLines.push({ line: `${line}\n`, answered });
   if (!writingLine) writeNextLine();
 }

@@ -15,9 +15,10 @@ import { deliverableAddress, deliveryEvidenceAddress } from '../src/dacs/purchas
 import { EVIDENCE_SIGNATURE, OTHER_TX, PAYMENT_TX, WORK_SAVE_SIGNATURE, fixturePaymentWorld, includedTransfer } from './helpers/wire-payment-fixture.mjs';
 import { DELEGATION_MS, T0, nativePaymentWorld } from './helpers/native-payment-wire-fixture.mjs';
 import { killAndReopen } from './helpers/payment-restart-process.mjs';
-import { arrangeRecord, nativeRecord, omit } from './helpers/completed-source-cells.mjs';
+import { arrangeRecord, fixtureReceiptsFile, nativeRecord, omit } from './helpers/completed-source-cells.mjs';
 import { contestSettlement, refusedForAnotherOrder } from './helpers/settlement-contest.mjs';
 import { countTries } from './helpers/transport-tries.mjs';
+import { recordedCreateApproval } from './helpers/recorded-create-approval.mjs';
 
 // The deadline of one bounded source read, and the bound on a test that waits for a product step to reach a hook.
 const SOURCE_READ_TIMEOUT_MS = 10000;
@@ -142,13 +143,12 @@ test('an error after payment reservation keeps the attempt open until recovery',
 
 // ---- Final answers: the sources read again before the first completion ----
 
-const RECEIPTS_FILE = (w) => join(w.f.config.durableDirectory, 'sdk-receipts', 'seller-receipts.json');
-const readReceipts = (w) => JSON.parse(readFileSync(RECEIPTS_FILE(w), 'utf8'));
+const readReceipts = (w) => JSON.parse(readFileSync(fixtureReceiptsFile(w), 'utf8'));
 // Rewrites the seller's receipt state, as another writer would.
 const editReceipts = (w, change) => {
   const state = readReceipts(w);
   change(state);
-  writeFileSync(RECEIPTS_FILE(w), JSON.stringify(state));
+  writeFileSync(fixtureReceiptsFile(w), JSON.stringify(state));
 };
 const permitRecord = (state) => Object.values(state.records)[0];
 const paymentCompletions = (w) => completions(w).filter((row) => row.route === PATHS.payments);
@@ -358,14 +358,16 @@ const recordReceiptEdit = (w, change) => {
 
 for (const [title, unfinished, reason, firstRead] of [
   ['a native payment whose transfer cannot be found ends without an outcome and recovery reruns intake', 'indeterminate', 'demos-not-found', () => null],
-  ['a native payment with a rejected transfer lets recovery authenticate the original or a corrected claim', 'rejected', 'payment-amount-mismatch', changedTransfer],
+  ['a native payment with a rejected transfer lets recovery authenticate the original or a corrected claim', 'rejected', 'payment-amount-mismatch', null],
 ]) {
   test(title, async (t) => {
     for (const restart of [false, true]) for (const corrected of [false, true]) {
       const w = await nativePaymentWorld(t), p = await w.purchase(), label = `restart ${restart}, corrected ${corrected}`;
-      const original = p.pay();
-      readTransferAs(w, original, firstRead);
-      const early = await p.claim(original);
+      // Recovery reports either the buyer's original payment or a new one made after the first claim.
+      const original = firstRead || !corrected ? p.pay() : null;
+      if (firstRead) readTransferAs(w, original, firstRead);
+      const reported = firstRead ? original : w.node.pay({ from: w.buyerKey.address, to: p.payout.payeeAddress, amountOs: '1' });
+      const early = await p.claim(reported);
       assert.deepEqual([early.status, early.reason], [unfinished, reason], label);
       assert.equal(nativeStateOf(w, p), 'ended', `${label}: no work was kept, so the attempt ends with no outcome`);
       assert.equal(w.grantedReceipts(), 0, `${label}: no receipt is granted while no work is kept`);
@@ -657,6 +659,12 @@ for (const [title, killAt, signedBeforeKill] of [
 ]) {
   test(title, async (t) => {
     const run = await killAndReopen(t, { world: 'native', killAt });
+    if (killAt === 'evidenceSigned') {
+      const { status, ...effects } = run.reopened.waiting;
+      assert.notEqual(status, 'payment-evidenced');
+      assert.deepEqual(effects, { signatures: 0, broadcasts: 0, writes: 0 });
+      assert.equal(run.reopened.broadcasts, 1);
+    }
     assertRealKillDelivered(run, killAt, { delivered: 'payment-evidenced', workRetained: true });
     assert.equal(run.signedBeforeKill, signedBeforeKill, 'the wallet had signed the CREATE before the kill, or signs it after the reopen');
     assert.equal(run.signedCreates.length, 1, 'the wallet signs the evidence CREATE once in all');
@@ -750,6 +758,12 @@ async function checkAcceptedButUnobserved(t, { label, prefix, laterRequests, att
     return readback === 'pending' && hidden ? { ...answer, response: answer.response - 1 } : answer;
   };
   countTries(w.anchors.source);
+  // The approval ledger keeps the complete request of each CREATE the wallet signed.
+  const asked = w.anchors.controls.approvedCreateRequests, { sourceJournal, seller: writer } = w.anchors;
+  w.anchors.controls.approvedCreateRequests = () => asked().map((line) => {
+    const signed = [...sourceJournal.rows.values()].find(({ signedTransaction }) => signedTransaction?.content.data[1].metadata.logicalAddress === line.request.content.logicalAddress);
+    return signed ? recordedCreateApproval(signed.signedTransaction, writer) : line;
+  });
   // The artifact anchor takes its source when it opens, so the seller reopens over the changed source before the payment starts.
   await w.restart();
   const send = async () => (await p.send(txHash)).body;
@@ -764,7 +778,7 @@ async function checkAcceptedButUnobserved(t, { label, prefix, laterRequests, att
   for (const recovery of [1, 2]) {
     // The payment evidence is anchored, so the answer is `payment-evidenced`; the delivery is held.
     assert.notEqual((await send()).delivery?.status, 'delivered', `${label}: recovery ${recovery} holds while the node shows nothing`);
-    assert.deepEqual([w.counts.resends, w.counts.rpcSignatures], [1, 1], `${label}: the retained bytes are resent once, with one RPC authentication, however often recovery runs before the next try is due`);
+    assert.deepEqual([w.counts.resends, w.counts.rpcSignatures], [1, 1], `${label}: the kept CREATE is handed to the fixture's resend once, however often recovery runs before the next try is due`);
   }
   readback = 'shown';
   showProgram();
@@ -805,7 +819,7 @@ async function checkFixturePassiveSources(t) {
   w.agent.reconcileTransport = (input) => { recoveries++; return reconcile(input); };
   // Everything a replay of a completed payment must leave as it was: no recovery, no signature, no write, and the stored state.
   const effects = () => ({ recoveries, agentSignatures: w.counts.signed.length, publicSubmits: w.counts.publicSubmits, writes: w.f.anchors.writes.length, outcome: operationOf(w, w.jobId, PATHS.payments),
-    session: w.f.agent.durableSessionOf(w.jobId), receipts: readFileSync(RECEIPTS_FILE(w), 'utf8') });
+    session: w.f.agent.durableSessionOf(w.jobId), receipts: readFileSync(fixtureReceiptsFile(w), 'utf8') });
   const before = effects();
   for (const when of ['at once', 'after a restart']) {
     if (when === 'after a restart') await w.restart();

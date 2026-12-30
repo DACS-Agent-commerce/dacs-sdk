@@ -9,11 +9,13 @@ import { jobId, jobRecords, listingRecord, publish, roomWorld, setJournalLimits 
 import { seedPendingCreate } from './seller-publish-seeder.mjs';
 import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, T0, jsonResponse, ok, spyTransactionSignatures } from './seller-node-wallet-world.mjs';
 
+const { sha256Hex } = await import('@kynesyslabs/dacs');
 const { DACS_SELLER_HTTP_PATHS: PATHS } = await import('@kynesyslabs/dacs/wire');
 const { openDurableWalletJournal } = await import('../../../dacs-client/src/wallet/durable-journal.mjs');
 const { createPurchaseCapacity } = await import('../../src/dacs/seller-purchase-capacity.mjs');
 const { createSellerTransportStore, sellerStoreInternals } = await import('../../src/dacs/seller-transport-auth.mjs');
 const { buyer } = await import('./protocol-fixture.mjs');
+const { bindCommitmentWindow } = await import('../../src/devnet-demo/commitment-window.mjs');
 
 const PIN = Object.freeze({ listingId: 'TEST-room-listing', version: 1, contentHash: 'c'.repeat(64) });
 const callOf = (row) => row.body?.params?.[0];
@@ -38,8 +40,7 @@ export async function roomShop(t, { limits = {}, ...options } = {}) {
   setJournalLimits(current);
   t.after(() => setJournalLimits());
   const signatures = await spyTransactionSignatures(t.mock), records = new Map();
-  const world = await roomWorld(t, options);
-  await world.finalize();
+  const world = options.openWorld ? await options.openWorld() : await openRoomWorld(t, options);
   const directory = join(world.directory, 'transport');
   mkdirSync(directory, { mode: 0o700 });
   const open = () => {
@@ -60,6 +61,7 @@ export async function roomShop(t, { limits = {}, ...options } = {}) {
   async function sentTwice(record) {
     const { node } = world, before = node.reply;
     await seedPendingCreate(world, record);
+    if (record.artifactKind === 'FinalityCommitmentRecord') await options.afterCommitmentSeed?.(world, node.broadcasts.at(-1).hash);
     const missing = node.reply;
     node.reply = (row) => {
       if (callOf(row)?.extra === 'broadcastTx') node.reply = before;
@@ -113,12 +115,36 @@ export async function roomShop(t, { limits = {}, ...options } = {}) {
       await world.restart();
       open();
     },
-    /** Adds `rows` rows that no order owns: to the 'history' or 'native' rows of one journal, or to the 'artifact' journal. */
-    async fill(kind, rows) {
+    /**
+     * Adds `rows` rows that no order owns: to the 'history' or 'native' rows of one journal, or to the 'artifact' journal. With
+     * `messages`, each history row is the signed record of one general wallet message, which the seller reads as a whole history.
+     */
+    async fill(kind, rows, { messages = false } = {}) {
       const file = join(world.directory, kind === 'artifact' ? ARTIFACT_JOURNAL : COMPOSITION_JOURNAL);
-      const journal = openDurableWalletJournal({ path: file, mode: 'open' }), prefix = kind === 'history' ? 'eb/TEST-other-lane' : 'TEST-other';
-      try { for (let row = 0; row < rows; row += 1) await journal.put(`${prefix}/${randomUUID()}`, { operationId: 'TEST-other', row }); } finally { journal.close(); }
+      const journal = openDurableWalletJournal({ path: file, mode: 'open' }), other = { operationId: 'TEST-other' };
+      // A history row is one state of one pass over an artifact on another lane.
+      const history = { ...other, lane: 'TEST-other-lane', artifactHash: 'e'.repeat(64), state: 'TEST-other' };
+      const putMessage = (id) => {
+        const lane = `wallet-message:${id}`, bytes = world.signer.signBytes(Buffer.from(`TEST message ${id}`)).toString('hex'), artifactHash = sha256Hex(bytes);
+        return journal.put(`eb/${encodeURIComponent(lane)}/${artifactHash}/p1/signed`, { operationId: lane, lane, kind: 'signature', paidWrite: false,
+          pinVersion: 'TEST-pin', artifactHash, bytes: Buffer.from(bytes).toString('base64'), passId: 'p1', state: 'signed' });
+      };
+      const put = (passId) => (kind === 'history' && messages ? putMessage(passId) : kind === 'history' ? journal.put(`eb/${history.lane}/${history.artifactHash}/${passId}/${history.state}`, { ...history, passId })
+        : journal.put(`TEST-other/${passId}`, other));
+      try { for (let row = 0; row < rows; row += 1) await put(randomUUID()); } finally { journal.close(); }
     },
   };
   return shop;
+}
+
+async function openRoomWorld(t, options) {
+  const world = await roomWorld(t, options), { finalize } = world;
+  // As the host does at each start: every order's commitment is sent only for its own Agreement (jobRecords).
+  world.finalize = async (...args) => {
+    const finalized = await finalize(...args);
+    bindCommitmentWindow(finalized.session.artifactJournal, () => ({ agreementHash: 'a'.repeat(64), agreement: { terms: { deadline: T0 + 86_400_000 } } }), () => T0);
+    return finalized;
+  };
+  await world.finalize();
+  return world;
 }

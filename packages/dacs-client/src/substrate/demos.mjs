@@ -29,6 +29,8 @@ const NO_SOURCE_REASON = 'native source evidence unavailable from public reader'
  * `network_identity_mismatch`, and
  * observePurchaseTransfer reports an included transfer as unavailable: this
  * reader keeps no signed native source, so it cannot settle a native purchase.
+ * An included result from observeTransfer describes the node's view.
+ * This public reader has no signed copy to compare with the transaction.
  *
  * `identityMaxBytes` and `storageMaxBytes`, when given, narrow the byte
  * limits of the genesis block reads and of each storage-program answer.

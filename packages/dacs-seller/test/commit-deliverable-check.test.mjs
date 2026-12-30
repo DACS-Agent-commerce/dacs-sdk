@@ -334,17 +334,17 @@ test('already committed job after restart with differing module size keeps byte-
   const openOrderLines = () => lines.filter((line) => line.startsWith('seller-deliverable: open order') && line.includes(`"jobId":"${job.jobId}"`));
   assert.equal(openOrderLines().length, 1, 'the held delivery finds the same problem, which is not reported again');
 
-  // After another restart, no commitment is asked for: the held delivery itself tells the operator, once.
+  // The retained notice also covers the held delivery after a restart.
   await started2.close();
   const startedHeld = await world.start(withRail);
   client.moveTo(startedHeld);
-  lines.length = 0;
+  const priorNotices = openOrderLines();
   for (let claim = 0; claim < 2; claim += 1) {
     const held = await client.postPayment(job, { txHash: job.txHash });
     assert.equal(held.body.delivery?.status, 'held', JSON.stringify(held.body));
   }
-  await waitForDiagnostic(lines, () => openOrderLines().length > 0);
   await new Promise((resolve) => setTimeout(resolve, AFTER_OPEN_CHECK_MS));
+  assert.deepEqual(openOrderLines(), priorNotices);
   assert.equal(openOrderLines().length, 1);
   assert.match(openOrderLines()[0], /"detail":"size-mismatch"/);
   assert.match(openOrderLines()[0], /restore-published-service/);
@@ -455,12 +455,13 @@ test('repeated requests for an open order check its report after the answer and 
 test('a commitment CREATE asked for with an unknown outcome stays readback-only and is not refused by the deliverable check', async (t) => {
   const lines = captureDiagnosticLines(t);
   let publishCalls = 0;
-  let producerExtra = null;
+  let producerExtra = null, checkedExtra;
   let readMode = 'unknown';
   const f = await commitmentFixture(t);
   const origProducer = f.config.deliverableProducer;
   f.config.deliverableProducer = (input) => {
     const report = origProducer(input);
+    checkedExtra = producerExtra;
     return producerExtra !== null ? { ...report, extra: producerExtra } : report;
   };
   const origRead = f.native.readRetained;
@@ -499,15 +500,16 @@ test('a commitment CREATE asked for with an unknown outcome stays readback-only 
   const emitted = lines.filter((line) => line.startsWith('seller-deliverable:') && line.includes(`"jobId":"${JOB}"`));
   assert.equal(emitted.length, 1, `expected one operator diagnostic for unknown outcome, got ${JSON.stringify(emitted)}`);
 
-  // A different measured size is a new state and emits once more at the next check, not on repeats.
+  // The next check measures the changed report under the same size notice.
   f.advance(OPEN_CHECK_EVERY_MS);
   producerExtra = 'extra-unknown-outcome-changed-length';
   await assert.rejects(reopened.commit({ jobId: JOB }), (error) => error.code === 'commitment_failed');
   await assert.rejects(reopened.commit({ jobId: JOB }), (error) => error.code === 'commitment_failed');
-  await waitForDiagnostic(lines, () => lines.filter((line) => line.startsWith('seller-deliverable:') && line.includes(`"jobId":"${JOB}"`)).length >= 2);
+  await waitForDiagnostic(lines, () => checkedExtra === producerExtra);
+  assert.equal(checkedExtra, producerExtra);
   await new Promise((resolve) => setTimeout(resolve, 30));
   const afterChange = lines.filter((line) => line.startsWith('seller-deliverable:') && line.includes(`"jobId":"${JOB}"`));
-  assert.equal(afterChange.length, 2, `expected one additional diagnostic for the new state, got ${JSON.stringify(afterChange)}`);
+  assert.deepEqual(afterChange, emitted, 'one size notice covers both measurements');
   reopened.close();
 });
 
@@ -798,4 +800,153 @@ test('unavailable, timed-out, or malformed schema verifier refuses with schema-u
     );
     agent.close();
   }
+});
+
+test('pre-signing deliverable check refuses more than thirty marks in title, content text, and extra content fields as report-invalid', async (t) => {
+  const over = '\u0315'.repeat(31);
+  const cases = [
+    ['title', (base) => ({ ...base, title: over })],
+    ['content.text', (base) => ({ ...base, content: { ...base.content, text: over } })],
+    ['content.extraKey', (base) => ({ ...base, content: { ...base.content, [over]: 'ok' } })],
+    ['content.extraValue', (base) => ({ ...base, content: { ...base.content, extra: over } })],
+  ];
+  for (const [name, mutate] of cases) {
+    const f = await proposalAdmissionFixture(t, { assembled: true });
+    f.config.deliverableProducer = ({ agreement, settlementId }) => mutate({
+      reportVersion: '1',
+      kind: 'dacs-chatgpt-plugin/devnet-purchased-report',
+      jobId: agreement.jobId,
+      agreementHash: core.contentHash(agreement),
+      listing: agreement.listingRef,
+      title: 'Title',
+      settlementId,
+      producer: SELLER_CLAIM,
+      content: { mediaType: 'text/plain; charset=utf-8', text: 'ok' },
+    });
+    const agent = await f.open();
+    const request = await f.proposal(agent, JOB);
+    await assert.rejects(
+      agent.receiveProposal(request),
+      (error) => error.code === 'deliverable_unavailable' && error.status === 503 && error.detail === 'report-invalid',
+      `${name} should refuse as report-invalid before signing`,
+    );
+    agent.close();
+  }
+});
+
+test('an order agreed with thirty-one marks in its report title commits, retries after proven unsigned absence, and resumes a withheld CREATE once across restarts', async (t) => {
+  const over = '\u0315'.repeat(31);
+  // The report with that title, padded to the exact size its Listing declares.
+  const titled = (report) => {
+    const value = { ...report, title: over }, size = (item) => Buffer.byteLength(core.canonicalize(item), 'utf8');
+    return { ...value, '': report[''].slice(size(value) - size(report)) };
+  };
+  // First commitment and retry after proven unsigned absence skip only the combining-mark check.
+  for (const mode of ['first', 'retry-unsigned']) {
+    const f = await commitmentFixture(t);
+    const { deliverableProducer } = f.config;
+    let overMarks = false;
+    let oversize = false;
+    f.config.deliverableProducer = (input) => {
+      const report = deliverableProducer(input);
+      if (oversize) return { ...report, extra: 'x'.repeat(17_000) };
+      return overMarks ? titled(report) : report;
+    };
+    let failFirst = mode === 'retry-unsigned';
+    const origPublish = f.native.publish;
+    const origRead = f.native.readRetained;
+    f.native.readRetained = async (query) => {
+      const row = await origRead(query);
+      if (row.status === 'present' || mode !== 'retry-unsigned') return row;
+      return provenUnsignedAbsence({ status: 'absent', reason: 'TEST no signed CREATE' });
+    };
+    f.native.publish = async (input) => {
+      if (failFirst) { failFirst = false; throw new Error('TEST stopped before signing CREATE'); }
+      return origPublish(input);
+    };
+    const { agent } = await f.prepare();
+    if (mode === 'retry-unsigned') {
+      await assert.rejects(agent.commit({ jobId: JOB }), (error) => error.code === 'commitment_failed');
+      agent.close();
+    }
+    const active = mode === 'retry-unsigned' ? await f.open() : agent;
+    // Other deliverable checks still refuse while the report is invalid.
+    oversize = true;
+    await assert.rejects(
+      active.commit({ jobId: JOB }),
+      (error) => error.code === 'deliverable_unavailable' && error.status === 503 && error.detail === 'size-mismatch',
+      `${mode}: oversize report must still refuse`,
+    );
+    oversize = false;
+    overMarks = true;
+    const committed = await active.commit({ jobId: JOB });
+    assert.equal(committed.status, 'committed', `${mode}: agreed order with 31-mark title commits`);
+    active.close();
+  }
+
+  // Withheld commitment CREATE resumes once with a 31-mark report title across restarts.
+  const f = await commitmentFixture(t);
+  const anchor = { kept: null, withheld: true, sent: 0, taken: 0 };
+  const { deliverableProducer } = f.config;
+  const { publish } = f.native;
+  let oversize = false;
+  let agent = (await f.prepare()).agent;
+  f.config.deliverableProducer = (input) => {
+    const report = deliverableProducer(input);
+    return oversize ? { ...report, extra: 'x'.repeat(17_000) } : titled(report);
+  };
+  f.native.withheldCreates = async () => (anchor.withheld ? [{ logicalAddress: anchor.kept.logicalAddress, artifactKind: anchor.kept.artifactKind }] : []);
+  f.native.publish = async (input) => {
+    assert.equal(anchor.kept, null, 'one commitment CREATE is signed');
+    anchor.kept = input;
+    throw new Error('TEST withheld before the broadcast');
+  };
+  f.native.resumeRetained = async ({ logicalAddress, currentAuthorization }) => {
+    assert.equal(currentAuthorization(), true);
+    const listed = (await f.native.withheldCreates()).some((candidate) => candidate.logicalAddress === logicalAddress);
+    if (!listed) throw Object.assign(new Error('TEST the kept CREATE is not proven withheld'), { code: 'resume_not_eligible' });
+    anchor.sent += 1;
+    anchor.withheld = false;
+    return publish(anchor.kept);
+  };
+  const admitResume = async () => { anchor.taken += 1; return Object.freeze({ jobId: JOB }); };
+  const request = (options) => agent.commit({ jobId: JOB }, { transport: { path: PATHS.commitments, check() {} }, ...options });
+  const reopen = async () => { agent.close(); agent = await f.open(); };
+  await reopen();
+  await assert.rejects(request(), (error) => error.code === 'seller_stopped' && error.cause === 'explicit_resume_required');
+  const signatures = protocolSignatures(f);
+  oversize = true;
+  await assert.rejects(request({ admitResume }), resumeRefusedForReport);
+  assert.deepEqual([anchor.sent, anchor.taken, protocolSignatures(f)], [0, 0, signatures]);
+  oversize = false;
+  await reopen();
+  assert.equal((await request({ admitResume })).status, 'committed');
+  assert.deepEqual([anchor.sent, anchor.taken, protocolSignatures(f)], [1, 1, signatures]);
+  await reopen();
+  assert.equal((await request({ admitResume })).status, 'committed');
+  assert.deepEqual([anchor.sent, anchor.taken, protocolSignatures(f)], [1, 1, signatures]);
+  agent.close();
+});
+
+test('commitment refuses a chain Agreement with thirty-one marks before normalizing it unless it matches the saved Agreement', async (t) => {
+  const over = '\u0315'.repeat(31);
+  const f = await commitmentFixture(t);
+  const { agent, agreement } = await f.prepare();
+  const bad = { ...structuredClone(agreement), extra: over };
+  f.controls.read = async () => ({
+    disposition: 'present',
+    artifact: bad,
+    ref: { anchor: { kind: 'storage-program', locator: core.fixedPriceAgreementLogicalAddress(agreement.jobId) }, contentHash: '0'.repeat(64) },
+    native: { source: 'TEST-native-agreement', evidenceMode: 'TEST-writer-proof', nativeAddress: 'stor-1', txRef: { kind: 'fixture-sr2-write', value: '0'.repeat(64) } },
+  });
+  const normalize = t.mock.method(String.prototype, 'normalize');
+  await assert.rejects(
+    agent.commit({ jobId: JOB }),
+    (error) => error.code === 'agreement_anchor_invalid' && error.status === 422,
+  );
+  assert.equal(normalize.mock.calls.some((call) => String(call.this) === over), false);
+  // Restoring the exact Agreement proceeds to commit.
+  f.controls.read = null;
+  assert.equal((await agent.commit({ jobId: JOB })).status, 'committed');
+  agent.close();
 });

@@ -22,9 +22,10 @@ import {createNativePaymentEvidenceConsumer} from '../../src/dacs/native-payment
 // `vetMode` selects the records and capability the fixture builds: the TP-1 G3
 // orchestrator mode has the seller verify its own record (default: counterparty).
 // `seller` is the seller's `{ claim, signBytes }` (the protocol fixture's by default): it signs the Listing and the agent's records.
-// `notAfter`, when given, is the end of the Listing's window (by default a week after NOW).
+// `notAfter`, when given, is the end of the Listing's window (by default a week after NOW). `schemaUrl`, when given, is the
+// deliverable's schema address in the Listing, which the Agreement copies.
 export const ORCHESTRATOR_MODE='tp1-g3-orchestrator';
-export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expectedSizeBytes=1024,buyerRequirement=null,ledger=null,publicEndpoint=null,vetMode,seller:sellerWallet=seller,notAfter}={}){
+export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expectedSizeBytes=1024,buyerRequirement=null,ledger=null,publicEndpoint=null,vetMode,seller:sellerWallet=seller,notAfter,schemaUrl}={}){
  const dir=await mkdtemp(join(tmpdir(),'TEST-proposal-admission-'));t.after(()=>rm(dir,{recursive:true,force:true}));let time=NOW;const signed=[];const contexts=new Map();
  let store=null,generations=0;const storeDirectory=await mkdtemp(join(tmpdir(),'TEST-proposal-admission-ledger-'));t.after(()=>rm(storeDirectory,{recursive:true,force:true}));
  const openStore=()=>store=createSellerTransportStore({path:join(storeDirectory,'transport.sqlite'),now:()=>time,generation:'TEST-generation-'+ ++generations});
@@ -33,6 +34,7 @@ export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expect
  const {signature,...listingDraft}=fixtureListing(sellerWallet,{now:NOW,notAfter});
  if(publicEndpoint!==null)listingDraft.seller.publicEndpoint=publicEndpoint;
  if(buyerRequirement!==null)listingDraft.buyerRequirement=structuredClone(buyerRequirement);
+ if(schemaUrl!==undefined)listingDraft.offering.deliverable.schemaUrl=schemaUrl;
  if(expectedSizeBytes===null)delete listingDraft.offering.deliverable.expectedSizeBytes;
  else listingDraft.offering.deliverable.expectedSizeBytes=expectedSizeBytes;
  const listing=await core.signComponentArtifact(listingDraft,core.ARTIFACT_SEPARATORS.Listing,{signer:sellerWallet.claim,algorithm:'ed25519',sign:sellerWallet.signBytes}),admission=createSessionAdmissionFixture({seller:{claim:sellerWallet.claim,sign:sellerWallet.signBytes},buyer:{claim:buyer.claim,sign:buyer.signBytes},now:()=>time});
@@ -90,8 +92,8 @@ export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expect
  const input=async(agent,jobId=JOB,party=buyer,amend,challengeBuyer)=>({proposal:{},transportIdentity:{jobId,buyer:party.claim,seller:sellerWallet.claim},buyerIdentityBundle:typeof agent.url==='string'?await hostPresentation(agent,jobId):await admit(agent,jobId,party,amend,challengeBuyer)});
  // A presentation no challenge was ever attempted for: its nonce is one the ledger never issued, and nothing of it is admitted.
  const unadmitted=(jobId=JOB,party=buyer,amend)=>{const bundle=fixtureIdentityBundle(party,time);bundle.sessionNonce=randomBytes(32).toString('hex');amend?.(bundle);sign(party,bundle);return{proposal:{},transportIdentity:{jobId,buyer:party.claim,seller:sellerWallet.claim},buyerIdentityBundle:bundle};};
- const proposal=async(agent,jobId=JOB,{synthetic=false,generatedAt=time,expiresAt,buyerRecord={},sellerRecord={},sellerBundle=listing.seller.identity}={})=>{
-  const request=await input(agent,jobId,buyer,expiresAt===undefined?undefined:bundle=>{bundle.claims[0].expiresAt=expiresAt;});
+ const proposal=async(agent,jobId=JOB,{synthetic=false,generatedAt=time,buyerRecord={},sellerRecord={},sellerBundle=listing.seller.identity}={})=>{
+  const request=await input(agent,jobId);
   const base=agreementInput({jobId,listing,buyerBundle:request.buyerIdentityBundle,generatedAt});
   const buyerRef=await admission.vetRecord(jobId,buyer.claim,request.buyerIdentityBundle,{requirement:listing.buyerRequirement,...buyerRecord});
   const sellerRef=await admission.vetRecord(jobId,sellerWallet.claim,sellerBundle,{requirement:SELLER_REQUIREMENT,...orchestrated?{verifier:sellerParty}:{},...sellerRecord});

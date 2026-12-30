@@ -7,10 +7,12 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 const { DACS_SELLER_HTTP_PATHS: PATHS, inspectWireOperation, openWireRequestJournal } = await import('@kynesyslabs/dacs/wire');
 const { AFTER_LEASE_MS, brief, claimMoments } = await import('./helpers/claim-moments.mjs');
 const { jsonResponse, T0 } = await import('./helpers/seller-node-wallet-world.mjs');
 const { resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
+const { withOwnKeyObject } = await import('./helpers/agent-signing.mjs');
 // After the host world, which puts the client's purchase admission under the test's control before the kit loads it.
 const { privateDirectory, watched } = await import('./helpers/approval-channel-world.mjs');
 const { openApprovalChannel } = await import('../src/cli/approval-channel.mjs');
@@ -65,9 +67,9 @@ function leaseRenewals(t, now) {
  * each poll of the channel; by default it moves the clock on. `asks(address)` is the time of each ask that opened for an address starting
  * with `address`. `claim(jobId, options)` is the buyer's next claim, past the lease. `operation(jobId)` is the order's payment operation
  * as the wire journal reports it, and `spent(jobId)` how many of its attempts the order used up. `restart()` closes the channel, restarts
- * the host and opens a new channel.
+ * the host and opens a new channel. `options` are the resume world's own.
  */
-async function approvalWorld(t) {
+async function approvalWorld(t, options = {}) {
   const directory = privateDirectory(t), paths = approvalPaths(directory), lifecycle = new AbortController(), opened = [];
   const now = () => w.r?.clock.now() ?? T0, renew = leaseRenewals(t, now);
   const w = { r: null, moments: null, decide: () => 'approve', wait: async () => { w.r.clock.advance(STEP_MS); await renew(); } };
@@ -97,10 +99,10 @@ async function approvalWorld(t) {
   };
   await openChannel();
   t.after(() => lifecycle.abort());
-  const r = await resumeHostWorld(t, { operator }), moments = claimMoments(r);
+  const r = await resumeHostWorld(t, { operator, ...options }), moments = claimMoments(r);
   const operation = (jobId) => inspectWireOperation(openWireRequestJournal(join(r.files.dataDirectory, 'wire-journal'), { leaseMs: LEASE_MS, clock: now }),
     { seller: r.world.signer.claim, jobId, path: PATHS.payments });
-  return Object.assign(w, { r, moments,
+  return Object.assign(w, { r, moments, operator,
     asks: (address) => opened.filter((ask) => ask.address.startsWith(address)).map(({ at }) => at),
     claim: (jobId, options) => { r.clock.advance(AFTER_LEASE_MS); return r.payment(jobId, options); },
     operation, spent: (jobId) => operation(jobId).superseded,
@@ -161,11 +163,18 @@ test('two paid orders, neither answered: the one that claims every minute is ask
 });
 
 test('an explicit resume whose ask stays unanswered more often than there are attempts sends nothing, and the same signed CREATE is sent once after it is approved', TEST, async (t) => {
-  const w = await approvalWorld(t), { r } = w, jobId = resumeJob(30), address = deliverableAddress(jobId);
+  const w = await approvalWorld(t, { keyed: withOwnKeyObject, deployment: windowDeployment(t) }), { r } = w, jobId = resumeJob(30), address = deliverableAddress(jobId);
   await r.pay(jobId, { withhold: address });
   const withheld = await r.withholding(jobId, () => w.claim(jobId), address);
   assert.equal(withheld.body.cause, 'explicit_resume_required', brief(withheld));
-  const scope = await r.scope(jobId, address), kept = r.withheldTransaction(jobId, address), resume = () => w.claim(jobId, { resume: { ...scope }, address });
+  const scope = await r.scope(jobId, address), kept = r.withheldTransaction(jobId, address);
+  // The host reserves the next confirmation interval before asking, even if the operator never answers.
+  let interval = 600_000;
+  const resume = () => {
+    r.clock.advance(interval - AFTER_LEASE_MS);
+    interval = Math.min(interval * 2, 86_400_000);
+    return w.claim(jobId, { resume: { ...scope }, address });
+  };
   const before = w.asks(address).length;
   // The withheld claim left its attempt open, as every withheld CREATE does; that one is spent, and no other.
   const WITHHELD = 1;
@@ -180,11 +189,36 @@ test('an explicit resume whose ask stays unanswered more often than there are at
   assert.deepEqual([r.broadcasts(jobId, address), (await r.signatures(jobId, address)).resumed], [[kept], 1], 'the kept CREATE, signed once, is sent once');
 });
 
-test('an explicit resume is asked at once while another paid order\'s ask is open', TEST, async (t) => {
-  const w = await approvalWorld(t), { r } = w, other = await unansweredOrder(w, 35), jobId = resumeJob(36), address = deliverableAddress(jobId);
+test('a withheld Deliverable blocks another paid order on the same wallet only until the explicit resume', TEST, async (t) => {
+  const w = await approvalWorld(t, { deployment: windowDeployment(t) }), { r } = w, other = await unansweredOrder(w, 35), jobId = resumeJob(36), address = deliverableAddress(jobId);
   await r.pay(jobId, { withhold: address });
   await r.withholding(jobId, () => w.claim(jobId), address);
+  const scope = await r.scope(jobId, address), kept = r.withheldTransaction(jobId, address), before = w.asks(address).length;
+  r.clock.advance(600_000 - AFTER_LEASE_MS);
+  const busy = await w.claim(other);
+  assert.deepEqual([busy.status, busy.body.status, busy.body.anchorError?.code], [200, 'held', 'signer_lane_busy'], brief(busy));
+  assert.deepEqual([w.asks(EVIDENCE(other)), r.broadcasts(jobId, address)], [[], []]);
+  await r.payment(jobId, { resume: { ...scope }, address });
+  assert.deepEqual([w.asks(address).length - before, r.broadcasts(jobId, address)], [1, [kept]]);
+  const held = await w.claim(other);
+  assert.deepEqual([held.status, held.body.error, w.asks(EVIDENCE(other)).length], [408, 'peer_expired', 1], brief(held));
+  w.decide = () => 'approve';
+  w.moments.assertDelivered(jobId, await w.claim(jobId));
+  w.moments.assertDelivered(other, await w.claim(other));
+});
+
+test('an explicit resume is asked at once while another paid order\'s ask is open', TEST, async (t) => {
+  // Use independent wallet lanes on the same operator channel so the first
+  // order can actually open an ask while the second holds signed bytes.
+  const deployment = windowDeployment(t), w = await approvalWorld(t, { deployment }), other = await unansweredOrder(w, 35);
+  const r = await resumeHostWorld(t, { deployment, operator: w.operator }), jobId = resumeJob(36), address = deliverableAddress(jobId);
+  claimMoments(r); // Give writes after the lease their own confirmed blocks on this node too.
+  await r.pay(jobId, { withhold: address });
+  w.r.clock.advance(AFTER_LEASE_MS);
+  r.clock.advance(AFTER_LEASE_MS);
+  await r.withholding(jobId, () => r.payment(jobId), address);
   const scope = await r.scope(jobId, address), before = w.asks(address).length, wait = w.wait;
+  const kept = r.withheldTransaction(jobId, address);
   let asked = null;
   w.wait = async () => {
     w.wait = wait;
@@ -192,8 +226,11 @@ test('an explicit resume is asked at once while another paid order\'s ask is ope
     asked = w.asks(address).length - before;
     await wait();
   };
+  r.clock.advance(600_000);
+  w.r.clock.advance(600_000 - AFTER_LEASE_MS);
   const held = await w.claim(other);
   assert.deepEqual([held.status, held.body.error, asked], [408, 'peer_expired', 1], brief(held));
+  assert.deepEqual([r.broadcasts(jobId, address), (await r.signatures(jobId, address)).resumed], [[kept], 1]);
 });
 
 test('a clean close while a paid order\'s ask is open spends at most one attempt, and the first claim after the restart asks again', TEST, async (t) => {

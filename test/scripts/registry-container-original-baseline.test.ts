@@ -135,6 +135,21 @@ describe("original container evidence and explicit simulations", () => {
     expect(disposition(summary)).toMatchObject({ exitCode: 3, checks: { productionImage: "blocked" } });
   });
 
+  it("does not require a root dependency that root devDependencies repeats", () => {
+    const name = "typescript-dev-fixture", location = `node_modules/${name}`;
+    const required = (development: unknown) => withLock(packages => {
+      const root = packages[""] as LockEntry & { devDependencies?: unknown };
+      root.dependencies = { ...root.dependencies, [name]: "1.0.0" };
+      root.devDependencies = development;
+      packages[location] = { version: "1.0.0", dev: true };
+    });
+    const errors = (development: unknown) => simulation({ "generated-package-lock.json": required(development) })
+      .securityGate.findings.productionImageInventory.errors;
+    expect(errors({ [name]: "1.0.0" })).toEqual([]);
+    expect(errors({})).toEqual([`unresolved required dependency ${name} from <root>`]);
+    expect(errors([name])).toContain("malformed generated lock dependencies: <root>");
+  });
+
   it("keeps original bytes and summary unchanged across independent repeated scenarios", () => {
     const before = JSON.stringify([recordedSources, recordedSummary, simulatedInventory]);
     const changed = simulation();

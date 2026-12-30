@@ -3,25 +3,12 @@
 // local copies of the OS denomination and transaction signature domain helpers
 // match the shared modules over the same valid and invalid inputs.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { runInNewContext } from 'node:vm';
+import { demosCurrentSignedMessage } from '../../../dist/substrate/demosSignedContent.js';
+import * as sellerDomain from '../../dacs-seller/src/dacs/signature-domain.mjs';
+import { loadStandaloneHelpers } from './helpers/sdk-provider-standalone.mjs';
 import * as osDenom from '../src/dacs/os-denomination.mjs';
 import * as sigDomain from '../src/dacs/transaction-signature-domain.mjs';
-
-const SDK_PROVIDER_PATH = new URL('../src/public/portal/embedded-wallet/sdk-provider.mjs', import.meta.url);
-
-function loadStandaloneHelpers() {
-  const source = readFileSync(SDK_PROVIDER_PATH, 'utf8');
-  assert.doesNotMatch(source, /^\s*import\s+/m, 'sdk-provider.mjs stays standalone with zero imports');
-  const runnable = source.replace(/^export /gm, '');
-  const context = { URL, TextEncoder };
-  runInNewContext(
-    `${runnable}; globalThis.__helpers = { OS_DENOMINATION_REQUIRED, isCanonicalOsText, hasCanonicalOsSignedContent, assertCanonicalOsSignedContent, signatureDomainFromNetworkInfo, sameSignatureDomain, signatureDomainMessage };`,
-    context,
-  );
-  return context.__helpers;
-}
 
 test('sdk-provider OS denomination helpers match shared os-denomination.mjs over valid and invalid inputs', () => {
   const local = loadStandaloneHelpers();
@@ -129,5 +116,33 @@ test('sdk-provider signature domain helpers match shared transaction-signature-d
     for (const [localB, sharedB] of validPairs) {
       assert.equal(local.sameSignatureDomain(localA, localB), sigDomain.sameSignatureDomain(sharedA, sharedB));
     }
+  }
+});
+
+test('client, seller, embedded wallet and core select the same current message for a common fork answer', async () => {
+  const local = loadStandaloneHelpers(), hash = 'a'.repeat(64);
+  const active = { activated: true, activationHeight: 25 };
+  const chainBound = id => `demos-tx:v1:${id}:${hash}`;
+  for (const [fork, chainId, expected] of [
+    [{ activated: false }, undefined, hash],
+    [{ activated: false }, 7, hash],
+    [active, 0, chainBound(0)],
+    [active, 7, chainBound(7)],
+    [active, Number.MAX_SAFE_INTEGER, chainBound(Number.MAX_SAFE_INTEGER)],
+    [undefined, 7, null], [null, 7, null], [{}, 7, null], [{ activated: 'true' }, 7, null],
+    [active, undefined, null], [active, -1, null], [active, '7', null], [active, 1.5, null], [active, 2 ** 53, null],
+  ]) {
+    const info = { forks: { osDenomination: { activated: true }, signatureDomain: fork }, chainId };
+    const label = JSON.stringify(info);
+    for (const [reader, code] of [[sigDomain, 'signature_domain_malformed'], [sellerDomain, 'signature_domain_unreadable']]) {
+      const read = () => reader.signatureDomainFromNetworkInfo(info);
+      if (expected === null) assert.throws(read, { code }, label);
+      else assert.equal(reader.transactionSignatureMessage(read(), hash), expected, label);
+    }
+    const domain = local.signatureDomainFromNetworkInfo(info);
+    assert.equal(domain === null ? null : local.signatureDomainMessage(domain, hash), expected, label);
+    assert.equal(demosCurrentSignedMessage(info, hash), expected, label);
+    const prefix = await sigDomain.readTransactionSignaturePrefix(async () => info, active.activationHeight);
+    assert.equal(prefix === null ? null : prefix + hash, expected, label);
   }
 });

@@ -10,7 +10,8 @@ All files are copied verbatim except the filtered lock and image inventory.
 Those retain 28 lock entries and 23 observed image entries covering the original
 b7b180f locations and the demosdk → pqcrypto and MultiversX → bip39 paths.
 Each retained entry is unchanged. Tests re-extract findings from these files;
-only the engine scan's evaluated-package count differs from the complete run.
+two results differ from the complete run because of the filtering: the engine scan's
+evaluated-package count, and the production-image scan, which reports itself incomplete.
 The original summary keeps its recorded failing disposition (exit 3).
 Reconstructed replays explicitly supply completion metadata for the current
 validator and use the recorded package version; the original legacy JSON stays unchanged.

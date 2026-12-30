@@ -269,6 +269,27 @@ test('host issues no session challenge once close has begun',async t=>{
  await pending;await closing;
 });
 
+test('a request that arrives after a deadline close began is refused 503 without reaching the handler, and every later close() gets the first outcome',async t=>{
+ const entered=defer(),release=defer();let proposals=0;
+ const f=await fixture(t,{wrap:agent=>({...agent,receiveProposal:async request=>{proposals++;entered.resolve();await release.promise;return agent.receiveProposal(request);}})}),host=await f.start();
+ const requests=[],emit=Server.prototype.emit;
+ t.mock.method(Server.prototype,'emit',function recorded(name,...args){if(name==='request')requests.push(args);return emit.call(this,name,...args);});
+ const request=await f.proposal(host),pending=f.client(host,request).propose(request).catch(error=>error);
+ try{
+  await entered.promise;
+  const [first,...later]=[host.close({deadlineMs:60000}),host.close({deadlineMs:1}),host.close()];
+  // The listener still holds the connection of the dispatched request; its server hands a request that comes now to the closed gate.
+  const [incoming,response]=requests.at(-1),refused={head:null,ended:false};
+  incoming.socket.server.emit('request',{...incoming,url:'/dacs/v1/agreements/proposals'},{writeHead:(status,headers)=>{refused.head=[status,headers];},end:body=>{refused.ended=body===undefined;}});
+  assert.deepEqual(refused,{head:[503,{connection:'close'}],ended:true});
+  assert.equal(response.headersSent,false,'the dispatched request is still unanswered');
+  release.resolve();await pending;
+  assert.deepEqual(await first,{settled:true});
+  assert.deepEqual(await Promise.all(later),[{settled:true},undefined]);
+  assert.equal(proposals,1);
+ }finally{release.resolve();}
+});
+
 test('while close waits for a dispatched request, a request whose body is still arriving is answered, and a connection with an incomplete header or no bytes is ended',async t=>{
  const entered=defer(),release=defer();
  const f=await fixture(t,{wrap:agent=>({...agent,receiveProposal:async request=>{entered.resolve();await release.promise;return agent.receiveProposal(request);}})}),host=await f.start();

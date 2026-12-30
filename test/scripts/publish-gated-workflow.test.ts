@@ -22,7 +22,7 @@ const workflowsDirectory = join(repoRoot, ".github/workflows");
 const gatedPath = join(workflowsDirectory, "publish-prerelease-gated.yml");
 const POLICY_PACKAGES = (JSON.parse(readFileSync(join(repoRoot, "scripts/release-policy.json"), "utf8")) as
   { packages: { name: string; directory: string }[] }).packages;
-const VERSION = "0.1.0-alpha.2";
+const VERSION = "0.1.0-alpha.4";
 
 type Step = {
   name?: string; run?: string; if?: string; uses?: string; with?: Record<string, unknown>; env?: Record<string, string>;
@@ -127,7 +127,7 @@ describe("the gated publish workflow", () => {
 
   it("the gated workflow's admission step refuses when any one of the five has another version or publish policy", () => {
     const mutations: Record<string, (manifest: Record<string, unknown>) => Record<string, unknown>> = {
-      "another version": (manifest) => ({ ...manifest, version: "0.1.0-alpha.3" }),
+      "another version": (manifest) => ({ ...manifest, version: "0.1.0-alpha.5" }),
       "no publish policy": ({ publishConfig: _removed, ...manifest }) => manifest,
       "no provenance": (manifest) => ({ ...manifest, publishConfig: { access: "public" } }),
     };
@@ -291,11 +291,13 @@ describe("code ownership", () => {
 });
 
 // The release suite is run either through its npm script or by `node --test` over the release test glob. Words may be
-// separated by any run of spaces, tabs or backslash-continued line breaks, and Node options may come before `--test`.
+// separated by any run of spaces, tabs or backslash-continued line breaks. npm options may come before or after `run` (or
+// `run-script`), and Node options before `--test`; an option may be followed by its value as a separate word.
 const GAP = String.raw`(?:[ \t]|\\\n)+`;
+const OPTIONS = String.raw`(?:-\S+${GAP}(?:[^-\s]\S*${GAP})?)*`;
 const RELEASE_SUITE = new RegExp(
-  String.raw`npm${GAP}run${GAP}release:(?:qualification:)?test(?![:\w-])` +
-    String.raw`|node${GAP}(?:-\S+${GAP})*--test\b(?:[^\n]|\\\n)*test\/scripts\/release-\*\.test\.mjs`,
+  String.raw`npm${GAP}${OPTIONS}run(?:-script)?${GAP}${OPTIONS}release:(?:qualification:)?test(?![:\w-])` +
+    String.raw`|node${GAP}${OPTIONS}--test\b(?:[^\n]|\\\n)*test\/scripts\/release-\*\.test\.mjs`,
   "u",
 );
 const CLEAN_TREE_AND_BUILDS = [
@@ -342,6 +344,26 @@ describe("every workflow", () => {
       "npm.yml": jobRunning("npm  run release:test"),
     });
     expect(callers.map((caller) => caller.name)).toEqual(["options.yml:check", "spaces.yml:check", "npm.yml:check"]);
+  });
+
+  it.each([
+    "npm run --silent release:test",
+    "npm --silent run release:test",
+    "npm --prefix . run release:test",
+    "npm run --prefix . release:test",
+    "npm run-script release:test",
+    "node --import tsx --test test/scripts/release-*.test.mjs",
+    "node --no-warnings --import tsx --test test/scripts/release-*.test.mjs",
+  ])("`%s` is a release-suite caller", (run) => {
+    expect(releaseSuiteCallers({ "form.yml": jobRunning(run) }).map((caller) => caller.name)).toEqual(["form.yml:check"]);
+  });
+
+  it.each([
+    "npm run --silent release:test:native",
+    "npm --prefix . run release:check",
+    "node --import tsx --test test/scripts/registry-*.test.mjs",
+  ])("`%s` is not a release-suite caller", (run) => {
+    expect(releaseSuiteCallers({ "form.yml": jobRunning(run) })).toEqual([]);
   });
 
   it("release:test:native and a single named release test file are not release-suite callers", () => {
@@ -517,6 +539,8 @@ function isolatedCheckout(root: string): Checkout {
   for (const file of ["package.json", "package-lock.json"]) copyFileSync(join(repoRoot, file), join(root, file));
   for (const link of ["dist", "packages", "node_modules"]) symlinkSync(join(repoRoot, link), join(root, link));
   writeFileSync(join(root, ".gitignore"), "/dist\n/packages\n/node_modules\n/package-artifacts/\n");
+  const policyPath = join(root, "scripts/release-policy.json");
+  writeFileSync(policyPath, JSON.stringify({ ...JSON.parse(readFileSync(policyPath, "utf8")), seller: "TEST-seller", sellerOrigin: "https://seller.test" }));
   git(root, "init", "--quiet");
   git(root, "add", "--all");
   git(root, "commit", "--quiet", "--message", "release admission checkout");
@@ -815,7 +839,8 @@ describe("release admission in the gated publish workflow", () => {
     const calls: string[] = [], deadlines: number[] = [], consumed: ({ artifacts: DirectArtifact[] } & ConsumeOptions)[] = [];
     const result = await admitDispatchedRelease({
       env: { ...manifestEnvironment(reviewed), DACS_PUBLISH_JOB_STARTED_AT: startedRecently() }, artifactDir: releaseSet,
-      source: { ...checkout.source, workflowCommit: checkout.head }, toolchain: MEASURED_TOOLCHAIN, scratch: workspace, log: () => undefined,
+      source: { ...checkout.source, workflowCommit: checkout.head, seller: "TEST-seller", sellerOrigin: "https://seller.test",
+        driverSha256: sha256Hex(readFileSync(join(checkout.root, "scripts/qualification-client-driver.mjs"))) }, toolchain: MEASURED_TOOLCHAIN, scratch: workspace, log: () => undefined,
       readNodeBuild: async ({ deadlineMs }: { deadlineMs: number }) => { calls.push("node"); deadlines.push(deadlineMs); return expectedNode; },
       consume: async (artifacts: DirectArtifact[], scratchPath: string, log: unknown, options: ConsumeOptions) => {
         calls.push("consume");

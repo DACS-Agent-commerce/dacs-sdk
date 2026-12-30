@@ -2,10 +2,32 @@
 // writes nothing: the signer reservation keeps the durable approval request and id. Its states are `held` -> `taken` -> `ended`,
 // or `held` -> `ended`, kept in a module WeakMap, so a copied object is not a hold.
 import { sha256Hex } from '@kynesyslabs/dacs';
+import { OperationError } from '../client-errors.mjs';
 import { createHostStop } from '../host-stop.mjs';
+import { PURCHASE_STATUS_HELP } from '../purchase-status.mjs';
+
+/** The buyer's text of a refusal by the purchase approval. */
+export const NOT_AUTHORIZED = 'the current purchase approval does not authorize this seller request';
+
+/** Minimum time left before the earliest payment deadline to issue or sign a first payment. */
+export const PAYMENT_SIGN_MIN_LEFT_MS = 2 * 60 * 1000;
+
+/** Buyer-facing refusal text when less than PAYMENT_SIGN_MIN_LEFT_MS remains for a first payment. */
+export function paymentSignTooShortMessage() {
+  return `Less than ${PAYMENT_SIGN_MIN_LEFT_MS / 60000} minutes remain before the earliest applicable deadline for this payment.`;
+}
 
 const holds = new WeakMap();
 const isGeneration = value => Number.isSafeInteger(value) && value >= 0;
+
+/** Returns the milliseconds of a saved approval date, exactly as `Date.toISOString()` writes one. Throws OperationError approval_unreadable for any other value. */
+export function approvalDate(value) {
+  const ms = Date.parse(value);
+  if (typeof value !== 'string' || !Number.isSafeInteger(ms) || new Date(ms).toISOString() !== value) {
+    throw new OperationError('approval_unreadable', NOT_AUTHORIZED, undefined, { cause: value });
+  }
+  return ms;
+}
 
 /**
  * Reads `stopped()` once, synchronously. Returns when it answers false. Throws OperationError `writes_stopped` when it answers
@@ -14,6 +36,18 @@ const isGeneration = value => Number.isSafeInteger(value) && value >= 0;
  */
 export function assertNotStoppedNow(stopped) {
   createHostStop(() => stopped()).assert();
+}
+
+// submitAgreement requests the CREATE signature. The buyer requests the payment signature with wallet.request({ method: 'sendTransaction', ... }).
+const CREATE_STATUS = 'agreement_pending', PAYMENT_STATUS = 'payment_handoff';
+
+/**
+ * Returns only when a purchase saved in `status` permits the signature: its payment when `payment` is true, else its Agreement CREATE.
+ * Throws OperationError approval_scope_changed for another purchase status and approval_unreadable for a missing or unknown one.
+ */
+export function assertSigningStatus(status, payment) {
+  if (status === (payment ? PAYMENT_STATUS : CREATE_STATUS)) return;
+  throw new OperationError(Object.hasOwn(PURCHASE_STATUS_HELP, status) ? 'approval_scope_changed' : 'approval_unreadable', NOT_AUTHORIZED);
 }
 
 // The ledger's revocation count, or null when it throws or answers anything but a non-negative safe integer.

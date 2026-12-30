@@ -16,9 +16,9 @@ import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { isDacsProof } from '../src/wallet/node-signing-inputs.mjs';
 import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
 import { createWorld, JOB_IDS } from './helpers/native-create-world.mjs';
-import { networkInfo } from './helpers/network-info.mjs';
+import { networkInfo, releaseNetworkInfo } from './helpers/network-info.mjs';
 import { PAYEE } from './helpers/passive-native-world.mjs';
-import { assertReleased, block, BLOCK as OTHER_BLOCK, envelope, LATE_BLOCK, NUMBER, prove, released, rowsOf, usedNumber } from './helpers/used-number-node.mjs';
+import { assertHeld, assertReleased, block, BLOCK as OTHER_BLOCK, envelope, LATE_BLOCK, released, sentCreate, usedNumber } from './helpers/used-number-node.mjs';
 
 const BLOCK = 7;
 const OWNER = 'TEST-committed-inclusion-owner';
@@ -44,6 +44,9 @@ const UNVERIFIED_FAILED_STATUSES = (blockNumber) => [
   ['result in same block', { state: 'failed', blockNumber, checkedThroughBlock: blockNumber + 1, resultCommittedInBlock: blockNumber }],
   ['resultCommittedInBlock without blockNumber', { state: 'failed', resultCommittedInBlock: null }],
   ['extra member', { state: 'failed', extra: true }],
+  ['a code without a message', { state: 'failed', blockNumber, code: 'TX_FAILED', checkedThroughBlock: blockNumber + 1, resultCommittedInBlock: blockNumber + 1 }],
+  ['a code and message before the recorded result', { state: 'failed', blockNumber, code: 'TX_FAILED', message: 'reverted', checkedThroughBlock: blockNumber, resultCommittedInBlock: null }],
+  ['a code and message with no result past the next block', { state: 'failed', blockNumber, code: 'TX_FAILED', message: 'reverted', checkedThroughBlock: blockNumber + 1, resultCommittedInBlock: null }],
 ];
 
 async function nativeTransportWorld(t, { inclusionWaitMs = 0, statusResponder, blockNumber = BLOCK } = {}) {
@@ -303,6 +306,10 @@ test('a failed storage CREATE settles as failed only when the recorded result is
   const fromFailed = await world.readback(tx.hash);
   assert.equal(fromFailed.disposition, 'failed');
   assert.equal(fromFailed.failure.blockNumber, BLOCK);
+
+  // The confirmed body supplies the failure details with either form of the status.
+  answers.getTransactionStatus = () => ok({ ...forms.committed, state: 'failed', code: 'TX_STORAGE_FAILED', message: 'write failed' }, '');
+  assert.deepEqual(await world.readback(tx.hash), fromFailed);
   assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
 });
 
@@ -334,6 +341,7 @@ async function failedTransferWorld(t) {
     ? ok({ number: BLOCK, status: 'confirmed', hash: 'b'.repeat(64), content: { ordered_transactions: hashes } }, '') : undefined);
   answers.getTxByHash = () => ok(failedBody, '');
   answers.getBlockByNumber = confirmedWith(tx.hash);
+  answers.getNetworkInfo = () => ok(releaseNetworkInfo());
   const freeNonce = () => world.capability.binding({ phase: 'readback', address: world.wallet.address, hash: tx.hash, failedNonceFence: 0 });
   return { journal, answers, world, tx, hash, confirmedWith, freeNonce, bodyReads: () => bodyReads };
 }
@@ -354,23 +362,27 @@ test('a failed native transfer settles as failed only when its block result is c
   answers.getTransactionStatus = () => ok(forms.committed, '');
   answers.getBlockByNumber = confirmedWith('e'.repeat(64));
   assert.deepEqual(await world.readback(tx.hash), { disposition: 'pending', hash, nonce: 1, noResend: true });
-  answers.getAddressNonce = () => ok(1);
-  assert.deepEqual(await freeNonce(), { disposition: 'pending', hash, nonce: 1, noResend: true });
-  answers.getAddressNonce = () => ok(0);
-  await assert.rejects(freeNonce(), { code: 'readback_unverified' });
+  for (const number of [1, 0]) {
+    answers.getAddressNonce = () => ok(number);
+    assert.deepEqual(await freeNonce(), { disposition: 'pending', hash, nonce: 1, noResend: true }, `the node answers number ${number}`);
+  }
   assert.equal((await journal.get(world.laneKey)).stage, 'broadcast-accepted');
 
-  // Committed status with the confirmed block listing the write settles as failed and frees the nonce.
+  // Committed status with the confirmed block listing the write settles as failed. The wallet waits for the node to call the payment itself failed.
   answers.getBlockByNumber = confirmedWith(tx.hash);
   assert.deepEqual(await world.readback(tx.hash), { disposition: 'failed', hash, nonce: 1, noResend: true, resolved: false });
-  assert.deepEqual(await freeNonce(), { disposition: 'failed', hash, nonce: 1, noResend: true, resolved: true });
+  assert.deepEqual(await freeNonce(), { disposition: 'failed', hash, nonce: 1, noResend: true, resolved: false });
+  assert.equal((await journal.get(world.laneKey)).stage, 'broadcast-accepted');
+  answers.getTransactionStatus = () => ok({ state: 'failed', blockNumber: BLOCK, checkedThroughBlock: BLOCK + 1, resultCommittedInBlock: BLOCK + 1 }, '');
+  assert.deepEqual(await freeNonce(), { disposition: 'failed', hash, nonce: 1, noResend: true, resolved: true, usedByFailure: true });
   assert.equal((await journal.get(world.laneKey)).stage, 'failed');
 });
 
-test('a payment that the node calls failed in a named block settles by its body and that block, and frees its number at the saved fence only', async (t) => {
+test('a payment that the node calls failed in a named block settles by its body and that block, whatever account number the node answers', async (t) => {
   for (const [label, status] of [
     ['with its block', { state: 'failed', blockNumber: BLOCK }],
     ['with the recorded result', { state: 'failed', blockNumber: BLOCK, checkedThroughBlock: BLOCK + 1, resultCommittedInBlock: BLOCK + 1 }],
+    ['with the recorded result, a code and a message', { state: 'failed', blockNumber: BLOCK, code: 'TX_FAILED', message: 'reverted', checkedThroughBlock: BLOCK + 1, resultCommittedInBlock: BLOCK + 1 }],
   ]) {
     const { journal, answers, world, tx, hash, confirmedWith, freeNonce } = await failedTransferWorld(t), failedBody = answers.getTxByHash;
     const held = { disposition: 'pending', hash, nonce: 1, noResend: true };
@@ -383,28 +395,28 @@ test('a payment that the node calls failed in a named block settles by its body 
     await assert.rejects(freeNonce(), { code: 'readback_unverified' }, `${label}: body of another block`);
     answers.getTxByHash = failedBody;
     answers.getBlockByNumber = confirmedWith('e'.repeat(64));
-    await assert.rejects(freeNonce(), { code: 'readback_unverified' }, `${label}: not in the block`);
     assert.deepEqual(await world.readback(tx.hash), held, `${label}: a plain read, not in the block`);
-    answers.getAddressNonce = () => ok(1, '');
-    assert.deepEqual(await freeNonce(), held, `${label}: not in the block, the number already used`);
-    answers.getAddressNonce = () => ok(0, '');
+    for (const number of [1, 0]) {
+      answers.getAddressNonce = () => ok(number, '');
+      await assert.rejects(freeNonce(), { code: 'readback_unverified' }, `${label}: not in the block, the node answers number ${number}`);
+    }
     answers.getBlockByNumber = (call) => { if (call.data?.blockNumber === BLOCK) throw new Error('TEST block read down'); };
     assert.deepEqual(await world.readback(tx.hash), held, `${label}: a plain read, block not readable`);
     assert.equal((await journal.get(world.laneKey)).stage, 'broadcast-accepted', label);
 
     answers.getBlockByNumber = confirmedWith(tx.hash);
     assert.deepEqual(await world.readback(tx.hash), { ...held, disposition: 'failed', resolved: false }, label);
-    assert.deepEqual(await freeNonce(), { ...held, disposition: 'failed', resolved: true }, label);
+    assert.deepEqual(await freeNonce(), { ...held, disposition: 'failed', resolved: true, usedByFailure: true }, label);
     assert.equal((await journal.get(world.laneKey)).stage, 'failed', label);
   }
 });
 
-test('a payment withheld at its last check is over while the node does not know it, and pending once the node shows it in a block', async (t) => {
+test('a payment withheld at its last check stays unresolved while the node does not know it, and pending once the node shows it in a block', async (t) => {
   const { journal, answers, world, tx, hash } = await failedTransferWorld(t);
   for (const key of [world.laneKey, `devnet/native-transfer/${hash}`]) await journal.put(key, { ...await journal.get(key), stage: 'failed', failure: { withheld: true } });
   const held = { disposition: 'pending', hash, nonce: 1, noResend: true };
   for (const [label, status, expected] of [
-    ['unknown', { state: 'unknown' }, { ...held, disposition: 'failed', resolved: true }],
+    ['unknown', { state: 'unknown' }, { ...held, disposition: 'failed', resolved: false }],
     ['listed without result', nodeInclusionForms(BLOCK).pending, held],
     ['failed without result', { state: 'failed', blockNumber: BLOCK, checkedThroughBlock: BLOCK, resultCommittedInBlock: null }, held],
   ]) {
@@ -413,24 +425,23 @@ test('a payment withheld at its last check is over while the node does not know 
   }
 });
 
-test('supersession and released storage write readback require committed inclusion', async (t) => {
+test('a storage write stays held whatever inclusion another transaction has, and once released its readback requires committed inclusion', async (t) => {
   const c = await boundedCreateWorld(t);
-  const { tx } = await c.send(JOB_IDS[0], NUMBER);
-  const before = await rowsOf(c, tx);
+  const tx = await sentCreate(c);
   const otherForms = nodeInclusionForms(OTHER_BLOCK);
 
-  for (const [label, status] of [['listed without result', otherForms.pending], ...UNREADABLE_STATUSES(OTHER_BLOCK)]) {
+  for (const [label, status] of [['listed without result', otherForms.pending], ...UNREADABLE_STATUSES(OTHER_BLOCK), ['committed', otherForms.committed]]) {
     const node = usedNumber(c);
     node.status = status;
-    await assert.rejects(prove(c, tx, node.hash), { code: 'readback_unverified' }, label);
-    assert.deepEqual(await rowsOf(c, tx), before, label);
+    await assertHeld(c, tx, node.hash, label);
   }
 
   const node = usedNumber(c);
   node.status = otherForms.committed;
-  await assertReleased(c, tx, node.hash);
+  await assertReleased(c, tx, node, 'its own blocks are confirmed');
 
-  // Once released, a failed record for the superseded write requires a committed status too.
+  // Once released, a failed record for the write requires a committed status too.
+  node.head = LATE_BLOCK;
   node.late = block(LATE_BLOCK, [tx.hash]);
   node.ownBody = envelope(200, { hash: tx.hash, status: 'failed', blockNumber: LATE_BLOCK, content: structuredClone(tx.content), signature: tx.signature }, null);
   const lateForms = nodeInclusionForms(LATE_BLOCK);
@@ -439,7 +450,7 @@ test('supersession and released storage write readback require committed inclusi
     assert.equal((await c.world.readback(tx.hash)).disposition, 'pending', `released: ${label}`);
   }
   node.ownStatus = envelope(200, lateForms.committed, '');
-  assert.deepEqual(await c.world.readback(tx.hash), released(tx, node.hash));
+  assert.deepEqual(await c.world.readback(tx.hash), released(tx));
 });
 
 test('after a restart from saved journal bytes only, uncommitted and contradicting answers stay held and committed results settle once', async (t) => {

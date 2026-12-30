@@ -274,6 +274,48 @@ describe("exact local registry publisher", () => {
       expect(registry.urls).toHaveLength(0);
     });
 
+  // Node writes the headers of a request with Expect before it hands the request to its agent.
+  const publishWithExpect = (reply: string) => async (options: { agent: Agent }) => {
+    let answered = false;
+    options.agent.createConnection = () => Object.assign(new Duplex({
+      read() {},
+      write(_chunk, _encoding, callback) {
+        callback();
+        if (answered) return;
+        answered = true;
+        this.push(reply);
+        this.push(null);
+      },
+    }), { setTimeout() { return this; } });
+    await new Promise<void>((resolve, reject) => {
+      const { hostname, port } = new URL(REGISTRY);
+      const put = request({ hostname, port, method: "PUT", path: "/@kynesyslabs%2fdacs", agent: options.agent, headers: { Expect: "100-continue" } });
+      put.once("error", reject);
+      put.once("response", incoming => { incoming.once("error", reject).once("end", resolve).resume(); });
+      put.end();
+    });
+  };
+  it("publishes through a request whose headers are already written", async () => {
+    const { archivePath } = candidate();
+    const registry = fakeRegistry(onlyCandidate);
+    const send = publishWithExpect("HTTP/1.1 201 Created\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    const publish = async (manifest: Parameters<typeof registry.publish>[0], bytes: Buffer, options: { agent: Agent }) => {
+      await registry.publish(manifest, bytes, {});
+      await send(options);
+    };
+    await expect(publishExactLocalRegistry({ archivePath, registry: REGISTRY, token: "t", ...registry, publish }))
+      .resolves.toMatchObject({ name: "@kynesyslabs/dacs" });
+  });
+  it("still refuses an encoded reply to a request whose headers are already written", async () => {
+    const { archivePath } = candidate();
+    const registry = fakeRegistry(onlyCandidate);
+    const send = publishWithExpect("HTTP/1.1 201 Created\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    const publish = async (_manifest: unknown, _bytes: Buffer, options: { agent: Agent }) => send(options);
+    await expect(publishExactLocalRegistry({ archivePath, registry: REGISTRY, token: "t", ...registry, publish }))
+      .rejects.toThrow("encoded publication response is forbidden");
+    expect(registry.urls).toHaveLength(0);
+  });
+
   it.each(["root name", "root id", "name", "version", "dependencies", "scripts", "missing field", "extra field", "packed npm field",
     "version id", "extra dist field"])(
     "rejects changed registry manifest metadata (%s), including after a conflict", async field => {

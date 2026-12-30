@@ -3,13 +3,14 @@
 // A delegated buyer holds no session key to sign that proof: its payment command names the withheld CREATE with the unsigned
 // `x-dacs-explicit-resume-scope` pointer instead, on the command path only.
 import { canonicalize } from '@kynesyslabs/dacs';
+import { assertNewText } from '../util/combining.mjs';
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_RESUME_HEADER, verifyExplicitCreateResume, WireError } from '@kynesyslabs/dacs/wire';
 import { refusedBeforeRegister } from '../devnet-demo/retained-resume.mjs';
+import { PAYMENT_SUSPENSION } from './payment-suspension.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
 
 const HEADER_TEXT = /^[A-Za-z0-9_-]+$/;
 const REFUSAL_DETAIL_MAX = 240;
-const RESUME_REQUIRED = 'explicit_resume_required';
 // The artifact kinds each effect route resumes. A buyer never reads the signature route's answer, so its hint names the ordinary route.
 // The payments route sends the Deliverable and the delivery SettlementEvidence; the context route sends the seller's and buyer's Vets.
 const ROUTE_KINDS = Object.freeze({ [PATHS.commitments]: Object.freeze(['FinalityCommitmentRecord']), [PATHS.commitmentSignature]: Object.freeze(['FinalityCommitmentRecord']),
@@ -39,7 +40,8 @@ function scopeOf(text) {
   const { operationId, lane, hash } = scope;
   if (typeof operationId !== 'string' || operationId === '' || typeof lane !== 'string' || lane === '' || typeof hash !== 'string' || !HASH_TEXT.test(hash)) return null;
   // A lone surrogate is valid JSON text but has no canonical form: canonicalize throws for it.
-  try { return canonicalize({ operationId, lane, hash }) === text ? Object.freeze({ operationId, lane, hash }) : null; } catch { return null; }
+  // Check the combining-mark limit before canonicalize normalizes untrusted header strings.
+  try { assertNewText(scope); return canonicalize({ operationId, lane, hash }) === text ? Object.freeze({ operationId, lane, hash }) : null; } catch { return null; }
 }
 /**
  * Node `headers`' explicit resume scope pointer as the frozen `{ operationId, lane, hash }` it names, or null without one. The value
@@ -97,8 +99,7 @@ export function refuseResume(cause) {
   return resumeAnswer(code, `explicit_resume_refused: ${code}: ${String(cause?.message ?? cause).slice(0, REFUSAL_DETAIL_MAX)}`);
 }
 /** The withheld answer: seller_stopped (503), cause explicit_resume_required. */
-export const resumeRequired = () => resumeAnswer(RESUME_REQUIRED, `${RESUME_REQUIRED}: this request's CREATE was withheld before any possible transmission; send`
-  + ' an explicit resume once this attempt\'s lease has ended (an earlier one is answered seller_effect_pending and its proof is not used)');
+export const resumeRequired = () => resumeAnswer(PAYMENT_SUSPENSION.cause, PAYMENT_SUSPENSION.message);
 /** True only for an answer refuseResume or resumeRequired made. */
 export const isResumeAnswer = (error) => answers.has(error);
 

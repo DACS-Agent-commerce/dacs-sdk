@@ -11,8 +11,10 @@ import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { canonicalize, parseDemosAgentClaimReference, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_LIMITS, TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD, isPublicEndpoint, isTp1WireProfile, verifyEndpointProof } from '@kynesyslabs/dacs/wire';
-import { PAID_WRITE_FEE_CEILING_OS, PURCHASE_STATE_SCHEMA, createCoordinateStore, createDemDeliveryContextRouteCaller, createDevnetNativeCommitmentCapability,
+import { contentHash } from '@kynesyslabs/dacs/canonical';
+import { activeRig, assertRigWrite, networkIdentityRecord } from '@kynesyslabs/dacs/rig';
+import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_LIMITS, TESTNET_PROFILE_TP1, isPublicEndpoint, isTp1WireProfile, verifyEndpointProof } from '@kynesyslabs/dacs/wire';
+import { PAID_WRITE_FEE_CEILING_OS, PURCHASE_STATE_SCHEMA, createCoordinateStore, createDelegatedPurchaseApprovalReader, createDemDeliveryContextRouteCaller, createDevnetNativeCommitmentCapability,
   createDirectoryClient, createListingVerifier, createLocalPurchaseAccount, createNativeDemDeliveryCapability, createNativePaymentEvidenceConsumer,
   createProtocolPurchases, createPurchaseChallenges, createPurchaseOperations, createPurchaseService, createSourceDemoSellerTransport, createSqlitePurchaseStore }
   from '@kynesyslabs/dacs-client';
@@ -21,7 +23,12 @@ import { createAuthenticatedReceiptReader } from '@kynesyslabs/dacs-client/dacs/
 import { TP1_DELIVERY_SOURCE_OPTIONS } from '@kynesyslabs/dacs-client/wallet/devnet-delivery-transport';
 import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
 import { DEVNET_DELIVERY_POLICY, DEVNET_SETTLEMENT_POLICY, createNodeTransportOwner, openKeystoreWalletSession } from '@kynesyslabs/dacs-client/node-wallet';
+import { checkSqlitePurchaseDatabase, stampSqlitePurchaseDatabase } from '../../packages/dacs-client/src/util/sqlite-purchase-admission.mjs';
+import { usesNativeAgreementPayment } from '../../packages/dacs-client/src/dacs/native-agreement-payment-consumer.mjs';
+import { paymentToClose } from '../../packages/dacs-client/src/devnet-demo/issued-readback.mjs';
 import { createPaidApprovedWalletFactory } from './approval.mjs';
+import { assertWalletJournalAllowsEmptyStore, classifyPurchaseStoreEmptiness } from './empty-store.mjs';
+import { PAID_PURCHASE_STATUSES, resumableHostSuspensionId } from './resume.mjs';
 
 const SECRET_FILE = 'handoff-secret';
 const DATABASE_FILE = 'purchases.sqlite';
@@ -78,7 +85,12 @@ function openDatabase(stateDir, mode) {
   try {
     db = new DatabaseSync(join(stateDir, DATABASE_FILE), { readOnly: mode === 'readback' });
     db.exec('PRAGMA synchronous = EXTRA');
-    if (mode === 'buy') db.exec(PURCHASE_STATE_SCHEMA);
+    if (mode === 'buy') {
+      // A database left by another network is refused here, before its tables are touched.
+      stampSqlitePurchaseDatabase(db);
+      checkSqlitePurchaseDatabase(db);
+      db.exec(PURCHASE_STATE_SCHEMA);
+    }
     return db;
   } catch (cause) {
     db?.close();
@@ -100,21 +112,50 @@ export function soleRetainedPurchase({ db, ops }) {
 
 /**
  * openBuyerState({ stateDir, mode, validatedPolicy, fsOps, now }) opens the purchase state in the run's 0700 state
- * directory and returns `{ db, store, ops, policy, handoffSecret, close }`. `validatedPolicy` is the tuple the CLI's one
- * openPurchasePolicy call returned; this never opens the policy file. `now` returns epoch milliseconds. On `buy` it creates
- * the handoff secret (32 random bytes as hex, exclusive, mode 0600, file and directory synced), then the database and
- * its schema. On `readback` it reads the existing secret without following links, opens the database read-only and
- * requires the secret to authenticate the sole retained purchase. Throws Error `handoff_secret_invalid`,
- * `state_dir_invalid` or `retained_purchase_not_singular`, or the file system's error when the `buy` secret cannot be created.
+ * directory and returns `{ db, store, ops, policy, handoffSecret, close }`, plus `emptyPurchase: true` on `resume` when
+ * the purchase database has no tables, only a schema prefix before `operations`, or zero purchase rows and the directory's
+ * wallet journal holds no signed, issued or sent transaction and can be read without modification. `validatedPolicy` is the
+ * tuple the CLI's one openPurchasePolicy call returned; this never opens the policy file. `now` returns epoch milliseconds.
+ * On `buy` it creates the handoff secret (32 random bytes as hex, exclusive, mode 0600, file and directory synced), then the
+ * database and its schema, stamped with the active rig profile when there is one. On `resume` it decides emptiness before
+ * preparing operation statements, refuses `wallet_journal_not_empty` or `wallet_journal_unreadable` when the wallet journal
+ * blocks treating a store as empty, applies PURCHASE_STATE_SCHEMA (`IF NOT EXISTS`) for every empty case, and otherwise
+ * requires the secret to authenticate the sole retained purchase. On `readback` it reads the existing secret without
+ * following links, opens the database read-only and requires the secret to authenticate the sole retained purchase. Throws
+ * Error `handoff_secret_invalid`, `state_dir_invalid`, `retained_purchase_not_singular`, `wallet_journal_not_empty`,
+ * `wallet_journal_unreadable`, the client's `purchase_store_profile_mismatch` for another network's database (on `buy` as
+ * the cause of `state_dir_invalid`), the profile's own refusal when its scope may not write, or the file system's error
+ * when the `buy` secret cannot be created.
  */
 export async function openBuyerState({ stateDir, mode, validatedPolicy, fsOps = nodeFs, now }) {
-  if (mode !== 'buy' && mode !== 'readback') throw refusal('state_dir_invalid', 'the state mode must be buy or readback');
+  if (mode !== 'buy' && mode !== 'resume' && mode !== 'readback') throw refusal('state_dir_invalid', 'the state mode must be buy, resume or readback');
+  if (mode === 'buy' || mode === 'resume') assertRigWrite();
   const handoffSecret = mode === 'buy' ? await createHandoffSecret(fsOps, stateDir) : await readHandoffSecret(fsOps, stateDir);
   const db = openDatabase(stateDir, mode);
   try {
+    if (mode === 'resume') {
+      const emptiness = classifyPurchaseStoreEmptiness(db);
+      if (emptiness !== 'non-empty') {
+        await assertWalletJournalAllowsEmptyStore(stateDir, fsOps);
+        stampSqlitePurchaseDatabase(db);
+        checkSqlitePurchaseDatabase(db);
+        db.exec(PURCHASE_STATE_SCHEMA);
+      } else {
+        checkSqlitePurchaseDatabase(db);
+      }
+      const store = createSqlitePurchaseStore();
+      const ops = createPurchaseOperations({ db, store, handoffSecret, handoffTtlMs: validatedPolicy.handoffTtlMs, now });
+      if (emptiness !== 'non-empty') {
+        return { db, store, ops, policy: validatedPolicy, handoffSecret, emptyPurchase: true, close: () => { if (db.isOpen) db.close(); } };
+      }
+      const { operationId, token } = soleRetainedPurchase({ db, ops });
+      if (ops.getByHandoff(operationId, token)?.id !== operationId) throw refusal('handoff_secret_invalid', 'the handoff secret does not authenticate the retained purchase');
+      return { db, store, ops, policy: validatedPolicy, handoffSecret, close: () => { if (db.isOpen) db.close(); } };
+    }
     const store = createSqlitePurchaseStore();
     const ops = createPurchaseOperations({ db, store, handoffSecret, handoffTtlMs: validatedPolicy.handoffTtlMs, now });
     if (mode === 'readback') {
+      checkSqlitePurchaseDatabase(db);
       const { operationId, token } = soleRetainedPurchase({ db, ops });
       if (ops.getByHandoff(operationId, token)?.id !== operationId) throw refusal('handoff_secret_invalid', 'the handoff secret does not authenticate the retained purchase');
     }
@@ -130,6 +171,8 @@ function enrollmentEntry(entry, refuse) {
   const { claim, profile, modules, evidence, revoked } = entry;
   if (parseDemosAgentClaimReference(claim)?.canonicalIdentity !== claim) throw refuse('claim must be a canonical did:demos:agent claim');
   if (!isTp1WireProfile(profile)) throw refuse('profile must be a TP-1 wire profile');
+  const rig = activeRig();
+  if (rig && (profile.chainIdentity !== rig.record.chainIdentity || profile.pinVersion !== rig.record.pinVersion)) throw refuse('profile must name the selected network');
   if (canonicalize(modules) !== canonicalize(TESTNET_PROFILE_TP1.tuple)) throw refuse('modules must be the TP-1 module tuple');
   if (typeof evidence !== 'string' || evidence === '') throw refuse('evidence must be a nonempty string');
   if (typeof revoked !== 'boolean') throw refuse('revoked must be true or false');
@@ -140,11 +183,12 @@ function enrollmentEntry(entry, refuse) {
  * readSellerEnrollment({ file, fsOps }) reads the owner-approved seller enrollment file: one owner-only regular file of at
  * most 65,536 bytes holding `{ entries: [{ claim, profile, modules, evidence, revoked }] }`, at most one entry per claim.
  * Resolves `{ entriesFor(claim) }`, which returns the claim's entry in a list, or `[]` for an unenrolled or revoked claim.
- * Rejects Error `seller_enrollment_invalid` for an absent, linked, permissive, oversized, malformed or duplicate file.
+ * Rejects Error `seller_enrollment_invalid` for an absent, linked, permissive, oversized, malformed or duplicate file, and under a
+ * rig profile for an entry of any other chain or pin. Without one, an entry whose pin names a rig profile counts as unenrolled.
  */
 export async function readSellerEnrollment({ file, fsOps = nodeFs }) {
   const refuse = (why, options) => refusal('seller_enrollment_invalid', `the seller enrollment file ${why}`, options);
-  const bytes = await readOwnerOnlyFile(fsOps, file, ENROLLMENT_MAX_BYTES, refuse);
+  const rig = activeRig(), bytes = await readOwnerOnlyFile(fsOps, file, ENROLLMENT_MAX_BYTES, refuse);
   let document;
   try { document = JSON.parse(bytes.toString('utf8')); } catch (cause) { throw refuse('is not JSON', { cause }); }
   if (!hasExactKeys(document, ['entries']) || !Array.isArray(document.entries)) throw refuse('must be an object with one entries list');
@@ -153,7 +197,8 @@ export async function readSellerEnrollment({ file, fsOps = nodeFs }) {
     if (byClaim.has(entry.claim)) throw refuse('names a claim twice');
     byClaim.set(entry.claim, entry);
   }
-  return Object.freeze({ entriesFor: (claim) => { const entry = byClaim.get(claim); return entry && !entry.revoked ? [entry] : []; } });
+  const enrolled = new Map([...byClaim].filter(([, entry]) => !entry.revoked && (rig || !entry.profile.pinVersion.startsWith('rig/'))));
+  return Object.freeze({ entriesFor: (claim) => (enrolled.has(claim) ? [enrolled.get(claim)] : []) });
 }
 
 // The seller, public endpoint and Listing pin of a transactable verified Listing that matches the selector, or null.
@@ -178,7 +223,7 @@ function verifiedEndpointOf(selection, verified) {
  */
 export function createSelectionBinder({ selection }) {
   const { listingId, version, seller } = selection;
-  let registered = null, bound = null;
+  let registered = null, bound = null, paid = null;
   const unbound = (what) => refusal('selection_unbound', `no ${what} is held for this seller`);
   const mismatch = (why) => refusal('selection_mismatch', why);
   const proofNames = (proof, endpoint) => proof?.payload?.seller === endpoint.seller && proof.payload.publicEndpoint === endpoint.publicEndpoint
@@ -192,6 +237,19 @@ export function createSelectionBinder({ selection }) {
       registered = Object.freeze({ ...endpoint, listingPin: Object.freeze(endpoint.listingPin) });
       return registered;
     },
+    // A retained Listing is evidence for this order's delegated commands only. It cannot register a new purchase or discovery.
+    retainPaidSeller(operation, { publicOrigin }) {
+      const { id, status, terms, termsHash } = operation, listing = operation.state?.protocol?.listing;
+      if (registered || paid || !id || !PAID_PURCHASE_STATUSES.has(status) || !isPublicEndpoint(publicOrigin)
+        || listing?.seller?.publicEndpoint !== publicOrigin || terms.protocol?.sellerAgent !== new URL(publicOrigin).origin
+        || terms.seller?.claim !== seller || listing.seller.identity?.presentedBy !== seller
+        || terms.listing?.listingId !== listingId || listing.listingId !== listingId
+        || terms.listing.version !== version || listing.listingVersion !== version
+        || contentHash(terms) !== termsHash || contentHash(listing) !== terms.listing.contentHash) {
+        throw mismatch('the retained purchase does not identify this seller and Listing');
+      }
+      paid = { id, termsHash, publicOrigin };
+    },
     bindVerifiedSelection(verified, endpointProof) {
       if (bound) throw refusal('selection_already_bound', 'the selection is already bound');
       if (!registered) throw unbound('registered seller');
@@ -203,7 +261,9 @@ export function createSelectionBinder({ selection }) {
       return bound;
     },
     boundSelection: () => bound,
-    sellerEndpoint(claim) {
+    sellerEndpoint(claim, operation) {
+      if (paid && claim === seller && operation?.id === paid.id && operation.termsHash === paid.termsHash
+        && PAID_PURCHASE_STATUSES.has(operation.status) && contentHash(operation.terms) === paid.termsHash) return paid.publicOrigin;
       if (!registered || claim !== registered.seller) throw unbound('registered seller');
       return registered.publicEndpoint;
     },
@@ -222,7 +282,7 @@ export function createSelectionBinder({ selection }) {
  * account with that id and `[]` otherwise; `participantImplementations` is `sellerEnrollment`. Nothing here writes.
  */
 export function createKeystoreReaders({ selection, purchaseDb, sellerEnrollment }) {
-  const byJob = purchaseDb.prepare("SELECT id, account_id, status, terms, state FROM operations WHERE kind = 'purchase' AND job_id = ?");
+  const byJob = purchaseDb.prepare("SELECT id, account_id, status, terms, state, expires_at FROM operations WHERE kind = 'purchase' AND job_id = ?");
   const account = purchaseDb.prepare('SELECT auth_issuer, auth_subject FROM accounts WHERE id = ?');
   const isRegistered = (seller) => {
     try { selection.sellerEndpoint(seller); return true; } catch { return false; }
@@ -232,7 +292,7 @@ export function createKeystoreReaders({ selection, purchaseDb, sellerEnrollment 
     purchases: Object.freeze({
       findByJobId(jobId) {
         const row = byJob.get(jobId);
-        return row ? { id: row.id, accountId: row.account_id, status: row.status, terms: JSON.parse(row.terms), state: JSON.parse(row.state) } : null;
+        return row ? { id: row.id, accountId: row.account_id, status: row.status, terms: JSON.parse(row.terms), state: JSON.parse(row.state), expiresAt: row.expires_at } : null;
       },
     }),
     accounts: Object.freeze({
@@ -262,10 +322,11 @@ async function readBounded(body, maxBytes, refuse) {
 
 /**
  * readDiscoveryBytes({ publicOrigin, fetchImpl, clock }) reads the seller's signed discovery document from
- * `/.well-known/dacs-seller.json` at `publicOrigin`, a public HTTPS origin. The request sends no credentials and follows no
- * redirect; at most DACS_SELLER_HTTP_LIMITS.maxDiscoveryBytes are read, within 10 seconds on the injected monotonic
- * `clock` `{ now, setTimer, clearTimer }`. Resolves the exact bytes. Rejects Error `discovery_read_invalid`, with the
- * failure as its cause, for any other origin, answer status, redirect, oversized body, fetch failure or the deadline.
+ * `/.well-known/dacs-seller.json` at `publicOrigin`, a public HTTPS origin or, under a rig profile, one of its seller origins.
+ * The request sends no credentials and follows no redirect; at most DACS_SELLER_HTTP_LIMITS.maxDiscoveryBytes are read, within
+ * 10 seconds on the injected monotonic `clock` `{ now, setTimer, clearTimer }`. Resolves the exact bytes. Rejects Error
+ * `discovery_read_invalid`, with the failure as its cause, for any other origin, answer status, redirect, oversized body, fetch
+ * failure or the deadline.
  */
 export async function readDiscoveryBytes({ publicOrigin, fetchImpl, clock }) {
   const refuse = (why, options) => refusal('discovery_read_invalid', `the discovery document ${why}`, options);
@@ -325,7 +386,9 @@ function parseSavedIso(value) {
   return typeof value === 'string' && Number.isSafeInteger(ms) && new Date(ms).toISOString() === value ? ms : null;
 }
 
-// Checks synchronously before a payment signature that the purchase's saved payment time and seller session are still open.
+// Checks synchronously before a payment signature that no end of the purchase's saved approval has been reached. The payment was handed out
+// by then, so the seven minutes that the client asks for before a handoff no longer count. The seller session's own key can end earlier;
+// that holds no payment back, because a payment made in time is reported late.
 function createPaymentWindowCheck({ db, now }) {
   const select = db.prepare(`SELECT o.terms, o.state, o.expires_at FROM write_coordinates w
     JOIN operations o ON o.id = w.operation_id
@@ -360,9 +423,9 @@ function createPaymentWindowCheck({ db, now }) {
       || protocol?.sessionBegin !== undefined || protocol?.sessionDelegation !== undefined || protocol?.sessionCommandCapability !== undefined;
     let sessionLimit = null;
     if (delegated) {
-      const limits = [protocol?.sessionBegin?.scope?.expiresAt, protocol?.sessionDelegation?.payload?.expiresAt, protocol?.sessionCommandCapability?.expiresAt];
+      const limits = [protocol?.sessionBegin?.scope?.expiresAt, protocol?.sessionDelegation?.payload?.expiresAt];
       if (snapshot !== undefined) limits.push(snapshot.expiresAt);
-      if (!limits.every(isEpoch)) throw unreadable('the saved seller session time is missing or malformed; nothing was signed');
+      if (![...limits, protocol?.sessionCommandCapability?.expiresAt].every(isEpoch)) throw unreadable('the saved seller session time is missing or malformed; nothing was signed');
       sessionLimit = Math.min(...limits);
     }
     const time = typeof now === 'function' ? now() : NaN;
@@ -388,13 +451,55 @@ export function deliverySourceOptions(options) {
     blockOneLayout: options.blockOneLayout, reviewedBlockTwoHash: options.reviewedBlockTwoHash });
 }
 
+// The source settings of the selected network: a rig profile brings its own block two hash and genesis note, all else is the same.
+function networkSourceOptions() {
+  const rig = activeRig();
+  if (!rig) return TP1_DELIVERY_SOURCE_OPTIONS;
+  return Object.freeze({ ...TP1_DELIVERY_SOURCE_OPTIONS, reviewedBlockTwoHash: rig.blockTwoHash,
+    fallback: Object.freeze({ ...TP1_DELIVERY_SOURCE_OPTIONS.fallback, documentation: rig.record.provenance.documentation }) });
+}
+
 /**
  * sellerCommandsResolver(binder) returns the seller transport's `delegatedCommandsFor` resolver: for an operation whose
  * `terms.seller.claim` the binder registered, `{ endpoint }` is that Listing's public HTTPS endpoint; the binder's own
  * refusal propagates unchanged for any other seller, so no endpoint is returned and nothing is signed or sent.
  */
 export function sellerCommandsResolver(binder) {
-  return (operation) => ({ endpoint: binder.sellerEndpoint(operation?.terms?.seller?.claim) });
+  return (operation) => ({ endpoint: binder.sellerEndpoint(operation?.terms?.seller?.claim, operation) });
+}
+
+// These actions are available only on a retained purchase in the buyer's own account.
+export function paidRecovery({ service, protocol, accountId, operationId, db, ops, coordinates, sourceCapability }) {
+  return {
+    async cancelUnissuedPayment() {
+      const operation = ops.get(accountId, operationId), coords = coordinates.get(operationId);
+      if (!usesNativeAgreementPayment(operation) || contentHash(operation.terms) !== operation.termsHash
+        || !['payment_handoff', 'payment_uncertain'].includes(operation.status)
+        || coords?.kind !== 'dem-transfer' || coords.verifiedAt || coords.reportedTxHash) return null;
+      // Check the exact approved handoff before asking the client to prove non-issue again under the wallet lock.
+      paymentToClose({ sourceCapability, operation, coordinates: coords, original: coords, events: ops.history(operationId),
+        approval: db.prepare('SELECT * FROM approvals WHERE operation_id = ?').get(operationId) });
+      try {
+        if ((await protocol.readIssuedPaymentForHandoff(operation)).status !== 'none') return null;
+      } catch (error) {
+        // Only the client's own cancellation can prove that a called key never ran. Every other doubt stays held.
+        if (error?.code !== 'payment_recovery_uncertain' || error.details?.keyCalled !== true) throw error;
+      }
+      // The final check can find a payment. Let the driver verify the full reply and continue that purchase.
+      return service.cancel({ accountId, operationId });
+    },
+    async resumePaidHostStop(resumeSuspensionId) {
+      // The local account authenticates the retained payment. The protocol checks admission, buyer access and the exact id again.
+      const checked = await service.settleRetainedPayment({ accountId, operationId });
+      const { operation, verification } = checked;
+      if (verification?.outcome !== 'verified' || operation?.status !== 'settled_verified'
+        || operation.id !== operationId || operation.accountId !== accountId
+        || !resumeSuspensionId || resumableHostSuspensionId(operation) !== resumeSuspensionId) {
+        throw refusal('purchase_suspended', 'the saved paid host stop could not be verified');
+      }
+      return { verification, operation: await protocol.recheck(operation, coordinates.get(operation.id), { resumeSuspensionId }) };
+    },
+  };
 }
 
 // The fee answer of the held chain, read once within FEE_READ_DEADLINE_MS of the monotonic clock and frozen.
@@ -445,30 +550,42 @@ export async function composeTestnetBuyer(options) {
     if (first) throw first;
   };
   try {
+    const isResume = mode === 'resume';
     const state = await openBuyerState({ stateDir, mode, validatedPolicy: purchasePolicy, fsOps, now });
     closers.push(() => state.close());
     const { db, store, ops } = state;
+    const isEmptyResume = isResume && state.emptyPurchase === true;
+    const isNewPurchase = mode === 'buy' || isEmptyResume;
+    const retained = isResume && !isEmptyResume ? soleRetainedPurchase({ db, ops }) : null;
     const coordinates = createCoordinateStore({ db, now });
     const binder = createSelectionBinder({ selection });
     const sellerEnrollment = await readSellerEnrollment({ file: sellerEnrollmentFile, fsOps });
     const readers = createKeystoreReaders({ selection: binder, purchaseDb: db, sellerEnrollment });
-    const challenges = mode === 'buy' ? createPurchaseChallenges({ db, store, origin: purchasePolicy.origin, purpose: purchasePolicy.purpose, ttlMs: purchasePolicy.challengeTtlMs, now }) : null;
-    const localAccounts = mode === 'buy' ? createLocalPurchaseAccount({ db, store, wallet: buyerAddress, now }) : null;
-    const listingChain = createDemosPublicChainReader({ rpcUrl, network: 'testnet', pinnedIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, fetchImpl });
+    const challenges = isNewPurchase || isResume ? createPurchaseChallenges({ db, store, origin: purchasePolicy.origin, purpose: purchasePolicy.purpose, ttlMs: purchasePolicy.challengeTtlMs, now }) : null;
+    const localAccounts = isNewPurchase ? createLocalPurchaseAccount({ db, store, wallet: buyerAddress, now }) : null;
+    const listingChain = createDemosPublicChainReader({ rpcUrl, network: 'testnet', pinnedIdentity: networkIdentityRecord().chainIdentity, fetchImpl });
     const owner = createNodeTransportOwner({ endpoint: rpcUrl, transportAuthority, fetchImpl });
     closers.push(() => owner.close());
-    const journal = openDurableWalletJournal({ path: join(stateDir, JOURNAL_FILE), mode: mode === 'buy' ? 'create' : 'open' });
+    const journalPath = join(stateDir, JOURNAL_FILE);
+    const journalExists = await (fsOps.lstat ?? nodeFs.lstat)(journalPath).then(() => true, (error) => {
+      if (error?.code === 'ENOENT') return false;
+      throw refusal('state_dir_invalid', 'the wallet journal path could not be inspected', { cause: error });
+    });
+    const journal = openDurableWalletJournal({ path: journalPath, mode: isNewPurchase && !journalExists ? 'create' : 'open' });
     closers.push(() => journal.close());
     const composition = await openKeystoreWalletSession({ keystorePath, passphrase, expectedAddress: buyerAddress, owner, journal,
-      deliverySource: { ...deliverySourceOptions(TP1_DELIVERY_SOURCE_OPTIONS),
+      deliverySource: { ...deliverySourceOptions(networkSourceOptions()),
         settlementPublication: { policy: DEVNET_SETTLEMENT_POLICY, artifactKind: 'SettlementEvidence', phase: 'pay-dem', phaseIndex: 2, railId: 'demos-native:DEM' },
         deliveryPublication: { policy: DEVNET_DELIVERY_POLICY, artifactKind: 'Deliverable', phase: 'deliver-storage-program', phaseIndex: 3 } },
-      identityRecord: TP1_APPROVED_IDENTITY_RECORD, listings: readers.listings, purchases: readers.purchases,
+      identityRecord: networkIdentityRecord(), listings: readers.listings, purchases: readers.purchases,
       participantImplementations: readers.participantImplementations, approve: approval.approve, stopped: latch.stopped, feeCeilingOs, clock: { now } });
     closers.push(() => composition.close());
     const { binding, transport: sourceCapability, deliveryAuthority: token } = composition;
     const walletAddress = composition.wallet.getPublicAccount().address;
-    const accountId = localAccounts?.accountId ?? `local:${walletAddress}`;
+    const accountId = localAccounts?.accountId ?? retained?.accountId ?? `local:${walletAddress}`;
+    if (isResume && !isEmptyResume && accountId !== `local:${walletAddress}`) {
+      throw refusal('buyer_access_mismatch', 'the purchase wallet is not the buyer account');
+    }
     const admission = { binding, currentLocal: owner.currentLocal };
     const directory = createDirectoryClient({ origin: directoryOrigin, fetchImpl });
     const verifier = createListingVerifier({ admission, directory, chain: listingChain, now });
@@ -494,8 +611,11 @@ export async function composeTestnetBuyer(options) {
       }
       return { expiresAt };
     };
+    // Only a rig profile's purchase brings the reader of the buyer's saved approval; without one the client refuses it before signing.
+    const approvedCommandsFor = (operation) => ({ ...sellerCommandsResolver(binder)(operation),
+      approval: createDelegatedPurchaseApprovalReader({ db, accountId, purchaseId: operation.id, binding }) });
     const sellerTransport = createSourceDemoSellerTransport({ authority: token, binding, sessionPolicyFor, endpointProofFor: binder.endpointProofFor,
-      effectBoundary: composition.effectBoundary, delegatedCommandsFor: sellerCommandsResolver(binder) });
+      effectBoundary: composition.effectBoundary, delegatedCommandsFor: sellerCommandsResolver(binder), ...(activeRig() && { delegatedCommandsFor: approvedCommandsFor }) });
     const buyerAccess = Object.freeze({ assertWallet(wallet) {
       if (wallet !== walletAddress || (localAccounts && localAccounts.accountId !== `local:${wallet}`)) {
         throw refusal('buyer_access_mismatch', 'the purchase wallet is not the buyer account');
@@ -516,9 +636,11 @@ export async function composeTestnetBuyer(options) {
     const protocol = createProtocolPurchases({ db, ops, coordinates, store, admission, stopped: latch.stopped, fetchImpl, now, feeCeilingOs,
       receiptFeeCeilings, buyerMandateCapOs: BUYER_MANDATE_CAP_OS, chain: sourceCapability.chainReader(), listingVerifier: verifier,
       service: { kind: 'fixed-text' }, buyerAccess,
-      dacsProtocol: { walletAgreement: { rpcUrl, network: TP1_APPROVED_IDENTITY_RECORD.network, sourceCapability, journal, walletFactory: paidFactory },
+      dacsProtocol: { walletAgreement: { rpcUrl, network: networkIdentityRecord().network, sourceCapability, journal, walletFactory: paidFactory },
         nativeSellerCommitment, nativeAgreementPayment: sourceCapability, nativePaymentEvidence, sellerTransport, demDeliveryContext, nativeDemDelivery } });
-    const service = createPurchaseService({ db, ops, coordinates, store, accounts: localAccounts, challenges, config, purposes, verifier,
+    // A resumed purchase's account was checked against the wallet above; its late payment readback is addressed by that account.
+    const accounts = localAccounts ?? createLocalPurchaseAccount({ db, store, wallet: buyerAddress, now });
+    const service = createPurchaseService({ db, ops, coordinates, store, accounts, challenges, config, purposes, verifier,
       chain: sourceCapability.chainReader(), protocol, admission, stopped: latch.stopped, feeCeilingOs, now });
     const innerWallet = paidFactory();
     const wallet = Object.freeze({ ...innerWallet, request(call, callOptions) {
@@ -529,8 +651,13 @@ export async function composeTestnetBuyer(options) {
     } });
     return Object.freeze({
       service, protocol, verifier, wallet, binding, accountId, walletAddress,
-      registerVerifiedSeller: binder.registerVerifiedSeller,
+      registerVerifiedSeller: binder.registerVerifiedSeller, retainPaidSeller: binder.retainPaidSeller,
+      ...(retained && paidRecovery({ service, protocol, accountId, operationId: retained.operationId, db, ops, coordinates, sourceCapability })),
       soleRetainedPurchase: () => soleRetainedPurchase({ db, ops }),
+      soleRetainedOperation: () => {
+        const found = soleRetainedPurchase({ db, ops });
+        return { ...found, operation: ops.get(found.accountId, found.operationId) };
+      },
       readTransactionFees: () => {
         if (closed) return Promise.reject(refusal('buyer_fee_read_unavailable', 'the buyer composition is closed'));
         return readFeeAnswer({ chain: sourceCapability.chainReader(), clock });
@@ -593,7 +720,7 @@ export async function openBuyerReadback(options) {
     const journal = openDurableWalletJournal({ path: join(stateDir, JOURNAL_FILE), mode: 'open' });
     closers.push(() => journal.close());
     const composition = await openKeystoreWalletSession({ keystorePath, passphrase, expectedAddress: buyerAddress, owner, journal,
-      identityRecord: TP1_APPROVED_IDENTITY_RECORD, listings: Object.freeze({ isRegistered: () => false }),
+      identityRecord: networkIdentityRecord(), listings: Object.freeze({ isRegistered: () => false }),
       purchases: Object.freeze({ findByJobId: () => null }), participantImplementations: sellerEnrollment,
       approve: async () => false, stopped: () => closed, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, clock: { now } });
     closers.push(() => composition.close());

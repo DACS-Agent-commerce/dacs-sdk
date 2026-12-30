@@ -1,3 +1,5 @@
+import { nativeSendEdits } from "../../../test/support/payDemEdits.js";
+import { getNetworkInfo, payDemSigner } from "../../../test/support/payDemSigner.js";
 import { describe, expect, it, vi } from "vitest";
 import { observePayDemTransferCore } from "@kynesyslabs/dacs";
 
@@ -148,41 +150,37 @@ describe("fixed-price pay-dem buyer reconciliation", () => {
     ["finalized", "7", "indeterminate"],
     ["failed", "7", "operator-action"],
   ] as const)("reconciles default observer record %s nonce %s as %s", async (recordStatus, nonce, status) => {
+    const owner = payDemSigner();
+    const tx = owner.payment({
+      type: "native", ...(nonce === undefined ? {} : { nonce }),
+      from: owner.address, from_ed25519_address: owner.address, to: payment.payee, amount: payment.amountOs,
+      data: ["native", { nativeOperation: "send", args: [payment.payee, payment.amountOs] }],
+      gcr_edits: nativeSendEdits({ payer: owner.address, payee: payment.payee, amount: payment.amountOs }),
+    });
+    const payer = owner.address;
     const reconcile = createDacsFixedPricePayDemBuyerReconciliationV1((hash) =>
       observePayDemTransferCore(hash, {
+        getNetworkInfo,
         getTransactionStatus: async () => ({ state: "included", blockNumber: 42 }),
-        getTxByHash: async () => ({
-          hash: prepared.txHash,
-          status: recordStatus,
-          blockNumber: 42,
-          content: {
-            type: "native",
-            ...(nonce === undefined ? {} : { nonce }),
-            from: payment.payer,
-            from_ed25519_address: payment.payer,
-            to: payment.payee,
-            amount: payment.amountOs,
-            data: ["native", {
-              nativeOperation: "send",
-              args: [payment.payee, payment.amountOs],
-            }],
-          },
-        }),
+        getTxByHash: async () => ({ ...tx, status: recordStatus, blockNumber: 42 }),
         getBlockByNumber: async () => ({
           number: 42,
           status: "confirmed",
-          content: { timestamp: 1, ordered_transactions: [prepared.txHash] },
+          content: { timestamp: 1, ordered_transactions: [tx.hash] },
         }),
       }),
     );
 
-    const result = await reconcile({ payment, prepared, fence } as never);
+    const result = await reconcile({
+      payment: { ...payment, payer },
+      prepared: { ...prepared, payer, txHash: tx.hash, recovery: { ...prepared.recovery, payer } }, fence,
+    } as never);
     expect(result.status).toBe(status);
     if (status === "completed") {
       expect(result).toMatchObject({ settlement: {
         ok: true,
-        txHash: prepared.txHash,
-        payer: payment.payer,
+        txHash: tx.hash,
+        payer,
         payee: payment.payee,
         amountOs: payment.amountOs,
         networkFeeOs: "1000000000",

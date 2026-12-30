@@ -565,8 +565,9 @@ The funded pay-DEM runner also writes and syncs a second, write-once preparation
 checkpoint after signing and the denomination, body and signed-debit checks, and
 immediately before the confirmation, the first call that gives the node the
 signed transfer. It contains only public recovery facts: the
-canonical transaction hash, nonce, payer, payee, amount, cap and network. A
-crash after this checkpoint, or a confirmation that fails, is
+canonical transaction hash, nonce, payer, payee, amount, denomination, cap and
+network and, when the prepared transfer carries them, the confirmed total debit
+and record fee. A crash after this checkpoint, or a confirmation that fails, is
 treated exactly like a lost response after submission: the original run stays
 blocked and recovery may only observe that hash/nonce. The checkpoint does not
 contain the signed validity body, so it cannot reconstruct or authorize an
@@ -1064,7 +1065,7 @@ wallet balance, wallet nonce, StorageProgram binding resolution, read-visible
 anchor completion, and cost estimate. Each one's remediation says why, or which
 API to use instead (for example `anchorAndWait` for anchor completion).
 
-With `--rpc`, the `node.build` check reads the node's `GET /version` (4 KiB
+In online mode, with an RPC URL (`--rpc`, `--rpc-file` or `--rpc-env`), the `node.build` check reads the node's `GET /version` (4 KiB
 limit, 5 second deadline, redirects not followed) and compares its commit with
 the build the SDK's recorded node replies were captured against (the pin ships
 inside the package). It only runs when the RPC URL has no path,
@@ -1240,8 +1241,17 @@ Registry/container acceptance writes evidence to the new directory passed to
 retain partial evidence in that directory. Power loss or SIGKILL can leave the
 reserved directory empty, and the temporary copies staged under the runner's
 temporary directory may not survive a reboot. Run on a host with Docker/Compose,
-curl 8.4+, GNU mv, Node.js `^22.22.2 || ^24.15.0` and npm. Create the parent
-first and choose a fresh output directory for each run:
+curl 8.4+, GNU mv, Node.js `^22.22.2 || ^24.15.0` and npm. The run accepts only
+npm 11.19.0, first on `PATH`. If the host has another version, install that one
+into a temporary directory from the same shell:
+
+```sh
+npm_prefix=$(mktemp -d)
+npm install --global --prefix "$npm_prefix" --ignore-scripts npm@11.19.0
+export PATH="$npm_prefix/bin:$PATH"
+```
+
+Create the parent first and choose a fresh output directory for each run:
 
 ```sh
 mkdir -p registry-container-artifacts

@@ -1,3 +1,4 @@
+import { transferAnswers } from './helpers/transfer-answers.mjs';
 // Purchase verification on the store an SDK buyer composes, with the state file
 // closed between steps and reopened with new adapters, as after a process exit.
 import assert from 'node:assert/strict';
@@ -13,6 +14,8 @@ import { createCoordinateStore } from '../src/dacs/wallet-transactions.mjs';
 const store = { transaction, isUniqueViolation }, purposes = { APPROVE_PURCHASE: 'approve-purchase' };
 const CHAIN = 'f'.repeat(64), WALLET = '0x' + 'a'.repeat(64), PAYEE = '0x' + '7'.repeat(64), A = '1'.repeat(64), B = '2'.repeat(64), AMOUNT = '2500000000';
 const HANDOFF_SECRET = 'TEST-'.repeat(8);
+// The hash of the payment the source keeps for the other purchase.
+const KEPT = '3'.repeat(64);
 const NATIVE_PROTOCOL = { profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', nativePayment: 'native-dem-once-after-public-agreement-and-fixture-commitment', sellerAgreementProjection: 'public-signed-create' };
 const included = (hash) => ({ status: 'included', txHash: hash, payer: WALLET, payee: PAYEE, amountOs: AMOUNT, blockNumber: 10 });
 
@@ -20,13 +23,12 @@ const included = (hash) => ({ status: 'included', txHash: hash, payer: WALLET, p
 function world(t, { native = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'dacs-composed-reopen-')), file = join(dir, 'state.sqlite');
   const chainSays = new Map(), resolutions = [];
-  let active = null;
+  let active = null, proven = false;
   t.after(() => { active?.db.close(); rmSync(dir, { recursive: true, force: true }); });
   const chain = { network: 'testnet', pinnedIdentity: CHAIN, rpcOrigin: 'https://rpc.invalid', evidenceMode: 'TEST-stub',
     networkIdentity: async () => ({ identity: CHAIN, mode: 'public-chain-read' }),
-    observeTransfer: async (hash) => chainSays.get(hash) ?? { status: 'pending' },
-    getTransaction: async (hash) => ({ hash, status: 'confirmed', blockNumber: 10, content: { from: WALLET, from_ed25519_address: WALLET, nonce: 7 } }) };
-  const protocol = { nativePaymentSuperseded: async (op) => { resolutions.push(op.id); return true; }, nativeIntentsSupersededBy: async () => [] };
+    ...transferAnswers(async (hash) => chainSays.get(hash) ?? { status: 'pending' }, 7) };
+  const protocol = { nativePaymentSuperseded: async (op) => { resolutions.push(op.id); return true; }, nativeIntentsSupersededBy: async () => (proven ? [KEPT] : []) };
   const open = () => {
     const db = openDatabase(file);
     const { accountId } = createLocalPurchaseAccount({ db, store, wallet: WALLET });
@@ -48,6 +50,8 @@ function world(t, { native = false } = {}) {
   };
   return {
     chainSays, resolutions, make,
+    // From here on the source proves that the kept payment can never run.
+    prove: () => { proven = true; },
     reopen: () => { active.db.close(); open(); },
     current: () => active,
     verify: (op) => active.purchases.verifyDeal({ accountId: active.accountId, operationId: op.id }),
@@ -103,6 +107,17 @@ test('a replacement hash saved before the state file closes is the one verified 
 test('a native lane superseded before the state file closes is not resolved again after it reopens', async (t) => {
   const w = world(t, { native: true }), settler = w.make('reopen-settler', A), other = w.make('reopen-other');
   w.chainSays.set(A, included(A));
+  assert.equal((await w.verify(settler)).verification.outcome, 'verified');
+  const { operation: held, coordinate } = w.snapshot(other);
+  assert.deepEqual([held.status, coordinate.observation], ['payment_handoff', null], 'the settled payment proves nothing about the other one');
+  const legacy = w.make('reopen-legacy');
+  w.current().ops.transition(legacy.id, 'payment_handoff', 'superseded', { data: { txHash: A, supersededBy: settler.id } });
+  w.current().coordinates.recordObservation(legacy.id, { txHash: A, supersededBy: settler.id }, false, null);
+  w.reopen();
+  assert.equal((await w.verify(legacy)).verification.nativeLaneResolved, false);
+  assert.equal(w.snapshot(legacy).coordinate.observation.nativeLaneResolved, undefined);
+  w.prove();
+  assert.equal((await w.verify(legacy)).verification.nativeLaneResolved, true);
   assert.equal((await w.verify(settler)).verification.outcome, 'verified');
   const saved = w.snapshot(other);
   assert.equal(saved.operation.status, 'superseded');

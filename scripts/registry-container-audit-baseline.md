@@ -64,10 +64,11 @@ artifact `dacs-registry-container-275d856a1bbea2de6f666c069878277b23544ff1`:
   violation of the registry-only allowlist: each installed lock entry must
   resolve to a tarball under the run's registry with an integrity, and every
   dependency spec must be a version, range, tag or `npm:` alias.
-- `engineViolations`: 16 non-optional packages of the sigstore 5 chain
+- `engineViolations`: non-optional packages of the sigstore 5 chain
   (demosdk → sigstore → @sigstore/sign → make-fetch-happen → ...) require
   Node `^22.22.2 || ^24.15.0 || >=26.0.0`, which that run's Node 20 consumer
-  container did not meet. `--engine-strict` reports only the first. The disposition
+  container did not meet. The JSON lists each one, with those added from later
+  runs. `--engine-strict` reports only the first. The disposition
   lists them all from the generated lock: it tests every non-optional
   package's `engines.node` and `engines.npm` against the consumer
   container's recorded Node and npm versions, as npm's EBADENGINE check does.
@@ -92,11 +93,19 @@ artifact `dacs-registry-container-275d856a1bbea2de6f666c069878277b23544ff1`:
   package the image lacks, blocks without a baseline. The b7b180f run predates
   the inventory; the acceptance workflow uploads regenerated fixtures with it.
 
+`policyFindings.additionalSources` in the JSON has 3 entries, one for each
+later check whose findings were reviewed one by one:
+
+- `5c27c28`: the two dependency findings described next.
+- `90f8443`: two engine findings and four advisory IDs
+  (see "Node 20 consumer refresh").
+- `442164b`: two advisory IDs (see "Additional fresh-lock notices").
+
 Run [38706155424, attempt 1](https://github.com/DACS-Agent-commerce/dacs-sdk/actions/runs/38706155424/attempts/1),
 job `clean registry consumer (Node 20 / Docker)`, at merge commit
 `5c27c28fd9225cff3e7653a5a013fd5f3168398c` (`ded30d5` into `3904d70`),
 adds two individually reviewed upstream dependency findings. Their source and
-dispositions are in `policyFindings.additionalSources`. The original summary,
+dispositions are in the first of these entries. The original summary,
 SBOM errors and reduced lock/inventory are retained in
 `test/scripts/fixtures/registry-container-5c27c28/`; its README records the
 artifact URL, original file hashes and the reduction. This run has no unlisted
@@ -173,7 +182,10 @@ The initial advisory baseline copies all 88 advisory IDs from
 `audit-policy.json` in the artifact
 `dacs-registry-container-9dd394cb7d3a6db6bf767bf9c35fb24f6aae5d27` of job
 114652354976 (https://github.com/DACS-Agent-commerce/dacs-sdk/runs/114652354976)
-for commit 35e6ce0, recorded in the JSON's `source`. Advisory IDs determine baseline membership. Audit counts must still agree
+for commit 35e6ce0, recorded in the JSON's `source`. Later checks added nine:
+four at `90f8443`, two at `442164b`, two at `67f5c99` and one at `39b36e3`
+(the sections below name them). The JSON now lists 97 advisory IDs.
+Advisory IDs determine baseline membership. Audit counts must still agree
 with the advisory evidence and npm exit status before the result is admitted.
 
 ## Node 20 consumer refresh
@@ -185,8 +197,8 @@ location, integrity and engine range identify each engine exception.
 
 | Finding | Dependency path and reason retained |
 | --- | --- |
-| `@tufjs/models@5.0.1 at node_modules/@tufjs/models` | The packed consumer selects the pinned demosdk -> sigstore ^5.0.0 -> @sigstore/tuf ^5.0.0 -> tuf-js ^6.0.0 -> @tufjs/models 5.0.1. Both published models 5.x versions require Node 22.22.2 or newer supported majors; pinning 5.0.0 does not restore Node 20 support. A compatible parent-major change belongs in a separate consumer dependency change. |
-| `tuf-js@6.0.1 at node_modules/tuf-js` | The packed consumer selects the pinned demosdk -> sigstore ^5.0.0 -> @sigstore/tuf ^5.0.0 -> tuf-js ^6.0.0. Both published tuf-js 6.x versions require Node 22.22.2 or newer supported majors; pinning 6.0.0 does not restore Node 20 support. A compatible parent-major change belongs in a separate consumer dependency change. |
+| `@tufjs/models@5.0.1 at node_modules/@tufjs/models` | The packed consumer selects the pinned demosdk -> sigstore ^5.0.0 -> @sigstore/tuf ^5.0.0 -> tuf-js ^6.0.0 -> @tufjs/models 5.0.1. Every recorded models 5.x version requires Node 22.22.2 or newer supported majors; pinning 5.0.0 does not restore Node 20 support. A compatible parent-major change belongs in a separate consumer dependency change. |
+| `tuf-js@6.0.1 at node_modules/tuf-js` | The packed consumer selects the pinned demosdk -> sigstore ^5.0.0 -> @sigstore/tuf ^5.0.0 -> tuf-js ^6.0.0. Every recorded tuf-js 6.x version requires Node 22.22.2 or newer supported majors; pinning 6.0.0 does not restore Node 20 support. A compatible parent-major change belongs in a separate consumer dependency change. |
 | `@sigstore/bundle@5.0.1 at node_modules/@sigstore/bundle` | The packed consumer selects the pinned demosdk -> sigstore ^5.0.0 chain; the newer release of this package (@sigstore/sign went from 5.0.0 to 5.1.0, the others are patch releases) keeps the same Node 22.22.2 or newer engine range as the older entry, so the exception is added for the new version and the older entry stays until it is no longer reported. A compatible parent-major change belongs in a separate consumer dependency change. |
 | `@sigstore/sign@5.1.0 at node_modules/@sigstore/sign` | The packed consumer selects the pinned demosdk -> sigstore ^5.0.0 chain; the newer release of this package (@sigstore/sign went from 5.0.0 to 5.1.0, the others are patch releases) keeps the same Node 22.22.2 or newer engine range as the older entry, so the exception is added for the new version and the older entry stays until it is no longer reported. A compatible parent-major change belongs in a separate consumer dependency change. |
 | `@sigstore/tuf@5.0.1 at node_modules/@sigstore/tuf` | The packed consumer selects the pinned demosdk -> sigstore ^5.0.0 chain; the newer release of this package (@sigstore/sign went from 5.0.0 to 5.1.0, the others are patch releases) keeps the same Node 22.22.2 or newer engine range as the older entry, so the exception is added for the new version and the older entry stays until it is no longer reported. A compatible parent-major change belongs in a separate consumer dependency change. |

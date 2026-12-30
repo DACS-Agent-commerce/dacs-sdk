@@ -67,6 +67,7 @@ export {
 export {
   decodeDemosCommittedInclusion,
   decodeDemosUnknownTransactionStatus,
+  withoutDemosFailureText,
   type DemosCommittedInclusion,
   type DemosUnknownTransactionStatus,
 } from "./demosTransactionStatus.js";
@@ -83,9 +84,11 @@ export type {
   OwnedAnchorScanOptions,
 } from "./anchorResolution.js";
 export { classifyAnchorResolution } from "./anchorResolution.js";
-export { resolveOwnedStorageProgram } from "./storageProgramLookup.js";
+export { readOwnerPrograms, resolveOwnedStorageProgram } from "./storageProgramLookup.js";
 
 export { DemosChainIdentityError, type DemosChainIdentity } from "./demosChainIdentity.js";
+export { onStorageWriteChain } from "./storageWriteFateBlocks.js";
+export { closingVersion, knownNode, windowVersion } from "./knownNodes.js";
 export {
   EXECUTION_WINDOW_BLOCKS,
   FATE_UNPROVEN,
@@ -96,6 +99,7 @@ export {
   includedInBlock,
   proveNeverExecuted,
   rpcEnvelope,
+  sellerWriteDroppedThrough,
   storageWriteAbsentThrough,
   storageWriteAccountNonce,
   usedAccountNumber,
@@ -108,6 +112,5 @@ export {
   type StorageWriteFateProof,
   type StorageWriteFateReads,
   type StorageWriteQualifiedBuild,
-  type StorageWriteTransactionAtResult,
   type UsedAccountNumberInput,
 } from "./storageWriteFate.js";

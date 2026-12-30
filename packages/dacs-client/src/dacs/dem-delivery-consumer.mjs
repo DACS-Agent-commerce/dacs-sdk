@@ -81,6 +81,9 @@ export async function readDemDeliveryReady({ anchors, nativeDemDelivery = null, 
       const check=await verifySettlementEvidence(evidence,{orchestrator:seller,agreement:{amount:price.amount,currency:price.currency},attestationRef:ref,result:{ok:true},expectedAnchorLocator:address},ed25519Deps);
       if(check.decision!=='pass'||read.receipt?.writer!==seller||evidence.jobId!==agreement.jobId||evidence.outcome!=='success'||evidence.phase!=='deliver-storage-program'
         ||contentHash(evidence)!==delivery.evidenceHash||evidence.deliverableContentHash!==sha256Hex(canonicalize(report))){evidenceHold={status:'rejected',logicalAddress:evidenceAddress,reason:'delivery evidence differs from the verified Deliverable'};evidenceAuthenticated=Boolean(chain);}
+      // The signed time is the block time that the report's own verified receipt names. A receipt without a time is read again later.
+      else if(!Number.isSafeInteger(record.receipt.blockRef?.timestamp))evidenceHold={status:'pending',logicalAddress:evidenceAddress,reason:'the block time of the verified Deliverable is not readable yet'};
+      else if(evidence.observedAt!==record.receipt.blockRef.timestamp){evidenceHold={status:'rejected',logicalAddress:evidenceAddress,reason:'delivery evidence names another time than the block of the verified Deliverable'};evidenceAuthenticated=Boolean(chain);}
       else evidenceRead=read;
     }
   }
@@ -96,7 +99,7 @@ export async function readDemDeliveryReady({ anchors, nativeDemDelivery = null, 
       evidencePublication: evidenceRead?'native-read-back':evidenceHold?(evidenceHold.status==='rejected'?'held-evidence-rejected':'pending-readback'):'deferred-to-explicit-sdk-finaliser',
       ...(evidenceRead?{evidenceRef:{anchor:{kind:'storage-program',locator:deliveryEvidenceAddress(agreement.jobId)},contentHash:delivery.evidenceHash},evidenceReceipt:structuredClone(evidenceRead.receipt)}:{}),
       ...(evidenceHold?{evidenceHold}:{}),
-      deliveredAt: record.receipt.blockRef.timestamp,
+      deliveredAt: record.receipt.blockRef?.timestamp,
       substrate: native?(fixtureRead?FIXTURE_DELIVERY_SUBSTRATE:'source-native-one-node-delivery'):'loopback-sr2-fixture',
       report: structuredClone(report),
     },

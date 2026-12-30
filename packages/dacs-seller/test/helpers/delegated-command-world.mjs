@@ -13,6 +13,7 @@ import { fetchAsHost } from './listener-host.mjs';
 import { proposalForInput } from './proposal-admission-fixture.mjs';
 import { signedBuyerClient } from './signed-buyer-driver.mjs';
 import { fixtureRecord, seller as sellerKey } from './protocol-fixture.mjs';
+import { askedToSign, orderState } from './undecided-answer.mjs';
 import { TEST_CONNECTION, authorityReader } from './wire-authority-fixture.mjs';
 import { wireAuthentication } from './wire-buyer.mjs';
 
@@ -28,22 +29,27 @@ const fetch = fetchAsHost();
  * Agreement reads), and `seen` the factory's options and return, the endpoint proof's options and the proof maker it made, the handler's
  * `delegatedCommands` option and `answer`, what `command` last resolved with. `faults.sign` makes the next signature throw,
  * `faults.dispatch` the next dispatch throw before it reaches the Base route, `faults.reader(read)`, while
- * set, answers each discovery read in place of the host's own `read()`, and `faults.transaction(n)` runs before the nth command
+ * set, answers each discovery read in place of the host's own `read()`, `faults.answer(input)`, while set, returns what the mount's
+ * `signCommandAnswer` gets in place of the command's own `input`, and `faults.transaction(n)` runs before the nth command
  * transaction since the last reset and may throw; `storeFaults` are the session world's faults around the recorded session and
  * capability store members (beginWorld's `faults`). With `barrier`, every command
  * waits at `globalThis[Symbol.for('TEST-command-barrier')]` right after its read-only row lookup. `onAgent(agent)`, when given, sees
  * each started host's agent before its HTTP handler is built, and `onContext(context)` may return the context route its HTTP handler
- * runs in place of the host's own.
+ * runs in place of the host's own. The host's files are in `dataDirectory` when given, else in a new private directory.
+ * `asked` lists what the command path asked the key to sign, signed or not, since the last reset (askedToSign), and `order(jobId)` is
+ * the state of a job's order at the seller (orderState).
  */
-export async function commandWorld(t, { barrier = false, onAgent, onContext } = {}) {
+export async function commandWorld(t, { barrier = false, onAgent, onContext, dataDirectory } = {}) {
+  const asked = [];
   const spy = { gate: [], store: 0, signer: [], reads: 0, proofCalls: [], dispatches: 0, answerSigns: 0, sources: 0 }, seen = {};
-  const faults = { sign: null, dispatch: null, reader: null, transaction: null };
+  const faults = { sign: null, dispatch: null, reader: null, answer: null, transaction: null };
   const commandSource = barrier ? (source) => {
     const lookup = 'const stored = inStore((tx) => readCommand(tx, key));';
     if (!source.includes(lookup)) throw new Error('TEST the command module no longer has its row lookup');
     return source.replace(lookup, `${lookup}\n    await globalThis[Symbol.for('TEST-command-barrier')]?.();`);
   } : undefined;
   const w = await beginWorld(t, {
+    ...(dataDirectory === undefined ? {} : { dataDirectory }),
     commandSource,
     endpointProof: (create, options) => {
       const { handle, readDiscovery } = options;
@@ -66,7 +72,7 @@ export async function commandWorld(t, { barrier = false, onAgent, onContext } = 
           spy.dispatches++;
           return ctx.dispatchSellerCommand(input);
         },
-          signCommandAnswer: (input) => { spy.answerSigns++; return ctx.signCommandAnswer(input); } });
+          signCommandAnswer: (input) => { spy.answerSigns++; asked.push(askedToSign(input)); return ctx.signCommandAnswer(faults.answer === null ? input : faults.answer(input)); } });
         return seen.answer;
       };
       seen.made = made;
@@ -88,8 +94,9 @@ export async function commandWorld(t, { barrier = false, onAgent, onContext } = 
     w.clear();
     Object.assign(spy, { gate: [], store: 0, signer: [], reads: 0, proofCalls: [], dispatches: 0, answerSigns: 0, sources: 0 });
     seen.answer = undefined;
+    asked.length = 0;
   };
-  return Object.assign(w, { spy, seen, faults, storeFaults, reset });
+  return Object.assign(w, { spy, seen, faults, storeFaults, reset, asked, order: (jobId) => orderState(w.path, jobId) });
 }
 
 /**
@@ -197,9 +204,9 @@ export const restart = async (w, options) => { await w.running().close(); await 
  * 'state' and 'evidence' (a read of the job's retained commitment evidence); `base.commits` keeps each commit answer and `base.agent`
  * the last started agent. While set, `base.settle(outcome)` maps the outcome a proposal settles its route with (the answer is
  * `outcome.value`); `base.credit(run)` answers a credit check in place of `run()`, the agent's own; and `base.retained(run)` answers
- * a read of the retained Agreement. `reset()` also empties `base.calls`.
+ * a read of the retained Agreement. `reset()` also empties `base.calls`. `options` are commandWorld's.
  */
-export async function purchaseWorld(t) {
+export async function purchaseWorld(t, options = {}) {
   const base = { calls: [], commits: [], agent: null, settle: null, credit: null, retained: null };
   const recorded = (name, run) => { base.calls.push(name); return run(); };
   // The proposal route's transport, whose settled outcome `base.settle` maps while set.
@@ -217,7 +224,7 @@ export async function purchaseWorld(t) {
     agent.assertSettlementCredit = (jobId) => (base.credit === null ? assertSettlementCredit.call(agent, jobId) : base.credit(() => assertSettlementCredit.call(agent, jobId)));
     agent.transportAgreementOf = (jobId) => (base.retained === null ? transportAgreementOf.call(agent, jobId) : base.retained(() => transportAgreementOf.call(agent, jobId)));
   };
-  const w = await commandWorld(t, { onAgent });
+  const w = await commandWorld(t, { ...options, onAgent });
   const reset = w.reset;
   return Object.assign(w, { base, reset: () => { reset(); base.calls.length = 0; } });
 }

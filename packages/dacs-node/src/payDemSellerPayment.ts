@@ -7,6 +7,7 @@ import type {
 } from "@kynesyslabs/dacs/commerce";
 import { parseCanonicalClaimReference } from "@kynesyslabs/dacs/identity";
 import {
+  isValidSellerReceiptClaim,
   verifySellerPaymentIntake,
   type SellerPaymentAuthorization,
   type SellerPaymentIntakeDeps,
@@ -206,10 +207,10 @@ function nativeIntakeDeps(
   });
 }
 
-function captureVerified(
-  value: Readonly<SellerPaymentIntakeResult>,
+function paymentFacts(
+  value: Readonly<SellerPaymentIntakeResult | SellerPaymentAuthorization>,
   input: Readonly<DacsPayDemSellerPaymentInputV1>,
-): Readonly<DacsPayDemSellerPaymentResultV1> | undefined {
+): Readonly<Omit<DacsPayDemSellerPaymentResultV1, "permitId">> | undefined {
   const payment = input.notice.payment;
   const settlement = input.notice.settlement;
   const identity = value.settlementIdentity;
@@ -222,11 +223,9 @@ function captureVerified(
   } catch {
     evidencedAmountOs = undefined;
   }
-  if (value.disposition !== "verified" ||
-      (value.fulfilment !== "claim" && value.fulfilment !== "already-claimed") ||
-      value.jobId !== payment.jobId || value.phaseIndex !== payment.phaseIndex ||
+  if (value.jobId !== payment.jobId || value.phaseIndex !== payment.phaseIndex ||
       value.railId !== payment.railId || value.agreementHash !== payment.agreementHash ||
-      !nonEmpty(value.settlementId) || !nonEmpty(value.permitId) ||
+      !nonEmpty(value.settlementId) ||
       typeof value.evidenceHash !== "string" || !HASH_RE.test(value.evidenceHash) ||
       value.payoutBindingTier !== 1 || identity?.kind !== "demos" ||
       evidencedAmountOs !== payment.amountOs ||
@@ -247,9 +246,19 @@ function captureVerified(
     blockNumber: identity.blockNumber,
     observedAt: identity.includedAt,
     evidenceHash: value.evidenceHash,
-    permitId: value.permitId,
     noticeHash: input.noticeHash,
   });
+}
+
+function captureVerified(
+  value: Readonly<SellerPaymentIntakeResult>,
+  input: Readonly<DacsPayDemSellerPaymentInputV1>,
+): Readonly<DacsPayDemSellerPaymentResultV1> | undefined {
+  if (value.disposition !== "verified" ||
+      (value.fulfilment !== "claim" && value.fulfilment !== "already-claimed") ||
+      !nonEmpty(value.permitId)) return undefined;
+  const facts = paymentFacts(value, input);
+  return facts && Object.freeze({ ...facts, permitId: value.permitId });
 }
 
 function captureResult(value: unknown): Readonly<DacsPayDemSellerPaymentResultV1> {
@@ -416,13 +425,52 @@ export function createDacsPayDemSellerPaymentTrackV1(
 
   const verify = async (
     input: Readonly<DacsPayDemSellerPaymentInputV1>,
-  ): Promise<Readonly<SellerPaymentIntakeResult>> => verifySellerPaymentIntake({
-    jobId: input.notice.payment.jobId,
-    phaseIndex: input.notice.payment.phaseIndex,
-    railId: input.notice.payment.railId,
-    payerPayingKey: input.payerPayingKey,
-    receipt: { kind: "pay-dem", txHash: input.notice.settlement.txHash },
-  }, intakeDeps);
+  ): Promise<Readonly<SellerPaymentIntakeResult>> => {
+    const receipts = intakeDeps.receiptStore;
+    const claim = receipts.claim.bind(receipts);
+    // Intake maps store exceptions to unavailable. Keep the local decision
+    // scoped to this verification, even if the first receipt is still pending.
+    let decision: SellerPaymentIntakeResult | undefined;
+    function stopClaim(disposition: "rejected" | "indeterminate", reason: string): never {
+      decision = { disposition, fulfilment: "none", reason };
+      throw new DacsPayDemSellerPaymentError(`pay-dem-${reason}`);
+    }
+
+    const result = await verifySellerPaymentIntake({
+      jobId: input.notice.payment.jobId,
+      phaseIndex: input.notice.payment.phaseIndex,
+      railId: input.notice.payment.railId,
+      payerPayingKey: input.payerPayingKey,
+      receipt: { kind: "pay-dem", txHash: input.notice.settlement.txHash },
+    }, {
+      ...intakeDeps,
+      receiptStore: {
+        async claim(candidate) {
+          if (!isValidSellerReceiptClaim(candidate) ||
+              !paymentFacts(candidate.authorization, input)) {
+            stopClaim("indeterminate", "receipt-claim-invalid");
+          }
+          // Intake has verified the transfer. Commit its order and phase before
+          // awaiting the store, including when a receipt needs to be retried.
+          const reservation = database.reserveIdentity({
+            kind: "payment-effect",
+            identity: `pay-dem-seller-settlement:${candidate.settlementId}`,
+            bindingHash: sha256Hex(canonicalize({
+              orderBindingHash: input.orderBindingHash,
+              phaseIndex: candidate.phaseIndex,
+            })),
+            jobId: candidate.jobId,
+          });
+          if (reservation.status === "conflict") {
+            stopClaim("rejected", "settlement-identity-replay");
+          }
+          return claim(candidate);
+        },
+        consumePermit: (permit, handoff) => receipts.consumePermit(permit, handoff),
+      },
+    });
+    return decision ?? result;
+  };
 
   const readIntake = async (
     input: Readonly<DacsPayDemSellerPaymentInputV1>,

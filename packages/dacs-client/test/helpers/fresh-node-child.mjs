@@ -1,6 +1,7 @@
 // Runs a script as an ES module in a fresh Node process, in its own temporary directory.
 // The child gets no NODE_OPTIONS and no --import, --loader or --require, so nothing but the
-// script itself registers a resolver or hook. Bare specifiers do not resolve from that
+// script itself registers a resolver or hook. It gets no NODE_USE_ENV_PROXY either: with a proxy
+// variable set, Node would print its own warning on the child's stderr. Bare specifiers do not resolve from that
 // directory; the script receives file URLs in its arguments instead. It reports its result
 // by writing result.json beside itself, which keeps the child's whole stdout and stderr
 // available for silence assertions.
@@ -29,6 +30,7 @@ export function runFreshChild(t, source, args = [], { directory: consumerDirecto
   const env = { ...process.env };
   delete env.NODE_OPTIONS;
   delete env.NODE_TEST_CONTEXT;
+  delete env.NODE_USE_ENV_PROXY;
   const run = spawnSync(process.execPath, [script, ...args], { cwd: directory, env, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
   let result = null;
   try { result = JSON.parse(readFileSync(join(directory, 'result.json'), 'utf8')); } catch { /* the child wrote no result */ }

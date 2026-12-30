@@ -9,14 +9,15 @@ import { DACS_SELLER_HTTP_PATHS as PATHS, signExplicitCreateResume, wireRequestH
 // First, so that every artifact anchor the kit modules below assemble records its runCreate inputs.
 import { runCreateInputs } from './helpers/anchor-run-create-spy.mjs';
 
+const { windowDeployment } = await import('./helpers/asked-line-deployment.mjs');
 const { JOB, NOW, buyer, seller } = await import('./helpers/protocol-fixture.mjs');
-const { privateDataDirectory } = await import('./helpers/seller-node-wallet-world.mjs');
+const { T0, privateDataDirectory, replayNode } = await import('./helpers/seller-node-wallet-world.mjs');
 const { walletSessionWorld } = await import('./helpers/seller-wallet-session-world.mjs');
 const { wireBuyer } = await import('./helpers/wire-buyer.mjs');
 const { listingResumeWorld } = await import('./helpers/seller-withheld-world.mjs');
 const { createExplicitResume, isResumeAction } = await import('../src/dacs/explicit-resume.mjs');
 const { refusedBeforeRegister } = await import('../src/devnet-demo/artifact-anchor.mjs');
-const { PAST_LEASE_MS, assertWithheld, resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
+const { PAST_LEASE_MS, assertWithheld, ownKeyWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
 const { createResumeProofLedger } = await import('../src/dacs/resume-proof-ledger.mjs');
 const { WRITE_FEE_CEILING_OS, jobPassContext } = await import('../src/dacs/effect-boundary.mjs');
 const { createSellerCreatePass } = await import('../src/devnet-demo/create-pass.mjs');
@@ -104,10 +105,11 @@ test('jobPassContext brands a frozen job-resume context carrying { operationClas
 
   // The production anchor's own runCreate, wrapped where the anchor is assembled: the commitment resume a verified action makes
   // passes that action's request hash and the operation's own id.
-  const r = await resumeHostWorld(t);
+  const deployment = windowDeployment(t);
+  const r = await ownKeyWorld(t, { deployment });
   const jobId = resumeJob(23);
   await assertWithheld(r, jobId, await r.commit(jobId, { withhold: true }));
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(2 * PAST_LEASE_MS);
   const fromCommitment = runCreateInputs.length;
   const sent = await r.commit(jobId, { resume: true });
   assert.equal(sent.status, 200, JSON.stringify(sent.body));
@@ -117,8 +119,11 @@ test('jobPassContext brands a frozen job-resume context carrying { operationClas
   assert.deepEqual(commitmentResumes.map((input) => shapeOf(input.resume)), [{ requestHash: sent.requestHash, operationId: (await r.scope(jobId)).operationId, acknowledged: 'function' }],
     'the one commitment resume pass carries the verified action\'s request hash, its own operation id and an acknowledged check');
   // The explicit Listing resume is no verified action: its pass names the retained CREATE's hash instead of a request hash.
-  const listing = await listingResumeWorld(t);
+  let now = T0;
+  const node = Object.assign(replayNode(), { version: '1.0.0-rc.33', room10: true });
+  const listing = await listingResumeWorld(t, { node, deployment: { ...deployment, clock: { now: () => now } } });
   await listing.withhold();
+  now += 2 * PAST_LEASE_MS;
   const fromListing = runCreateInputs.length;
   const resumed = await listing.resume();
   assert.equal(resumed.error, undefined, resumed.error?.message);
@@ -128,9 +133,12 @@ test('jobPassContext brands a frozen job-resume context carrying { operationClas
 });
 
 test('resumeRetained refuses a real verified buyer proof whose signed jobId, agreementHash, route, operationId, lane or hash differs, one field at a time, from the selected retained withheld commitment CREATE; each mismatch is explicit_resume_mismatch before registration with the proof consumed and CREATE never-transmitted; an exact scoped proof registers once', { timeout: 300_000 }, async (t) => {
-  const r = await resumeHostWorld(t);
+  const deployment = windowDeployment(t);
+  const r = await ownKeyWorld(t, { deployment });
   const jobId = resumeJob(21), logicalAddress = finalityCommitmentAddress(jobId);
   const retained = await assertWithheld(r, jobId, await r.commit(jobId, { withhold: true }));
+  // Test proof matching once the retained CREATE is due for its next confirmation.
+  r.clock.advance(2 * PAST_LEASE_MS);
   // The state answer's hint is the scope the buyer signs.
   const scope = (await r.state(jobId)).body.resumeHint;
   const { wire } = r.world.driver, ledger = createResumeProofLedger({ dataDirectory: r.files.dataDirectory });

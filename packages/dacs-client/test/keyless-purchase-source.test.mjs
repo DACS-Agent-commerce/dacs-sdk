@@ -121,6 +121,21 @@ test('a wallet refusal seen through a keyless purchase source keeps the handoff 
   }
 });
 
+test('the session source reports a pending transfer and keeps its evidence mode after close', async t => {
+  const { w } = await sourceWorld(t), reader = w.session.transport.chainReader();
+  const hash = 'a'.repeat(64);
+  w.node.intercept = row => row.body?.params?.[0]?.message === 'getTransactionStatus'
+    ? new Response(JSON.stringify(ok({ state: 'pending' })), { headers: JSON_TYPE }) : undefined;
+  assert.equal((await reader.observeTransfer(hash)).status, 'pending');
+  assert.equal((await reader.observePurchaseTransfer(hash)).status, 'pending');
+  await assert.rejects(reader.getIdentities(walletOf(w)));
+  assert.equal(w.node.calls.some(row => row.body?.method === 'gcr_routine'), false);
+  assert.deepEqual(posts(w), [0, 0]);
+  assert.equal(reader.evidenceMode, 'public-chain-read');
+  await w.session.close();
+  assert.equal(reader.evidenceMode, 'public-chain-read');
+});
+
 test("the purchase flow's readers accept a keyless purchase source and read every member as the keyed source answers it", async t => {
   const { w, open } = await sourceWorld(t);
   const keyed = w.session.transport, address = walletOf(w), hash = await retainedTransfer(w), payload = w.request.params[0];
@@ -155,7 +170,7 @@ test("the purchase flow's readers accept a keyless purchase source and read ever
   w.node.intercept = null;
   const purchase = purchaseOf(source, address);
   const payment = nativeAgreementPaymentConfig(source, { walletConfig: { rpcUrl: source.pins.endpoint, sourceCapability: source, journal: w.journal() },
-    sellerSr2Commitment: { publicProjection: true }, coordinates: { unresolvedForSender: () => [] }, fetchImpl: w.node.fetch, now: () => T0 });
+    sellerSr2Commitment: { publicProjection: true }, ops: { history: () => [] }, coordinates: { unresolvedForSender: () => [] }, fetchImpl: w.node.fetch, now: () => T0 });
   await assert.rejects(payment.readLane(purchase, walletLane({ network: source.pins.network, chainIdentity: source.pins.chainIdentity, address: PAYEE })), isCode('wallet_lane_mismatch'));
   assert.equal(await payment.withPaymentLane(purchase, async () => 'TEST-in-lane'), 'TEST-in-lane');
 
@@ -346,13 +361,17 @@ test('a keyless purchase source cancels a prepared transfer once through the lan
   await retainedTransfer(w);
   const source = await open(), sent = posts(w), unclaimed = prepared(address, 2);
   assert.equal(source.journal, w.journal());
-  const request = { address, operationId: 'TEST-op', payload: unclaimed, unissued: async () => true };
+  let checks = 0;
+  const request = { address, operationId: 'TEST-op', payload: unclaimed, unissued: async () => { checks++; return true; } };
   assert.deepEqual(await source.cancelNativeTransfer(request), { cancelled: true, claimed: null });
   assert.equal(await source.nativeTransferCancelled(address, unclaimed), true);
   assert.deepEqual(await source.nativeTransferRefused(address, unclaimed), { cancelled: true, refusal: null });
-  assert.equal((await cancelledEntries(w, address)).length, 1);
+  const first = await cancelledEntries(w, address);
+  assert.equal(first.length, 1);
+  assert.equal(first[0].operationId, request.operationId);
   assert.deepEqual(await source.cancelNativeTransfer(request), { cancelled: true, claimed: null }, 'a repeated cancel answers the same');
-  assert.equal((await cancelledEntries(w, address)).length, 2, 'each admitted call appends under the lane lock');
+  assert.equal(checks, 2);
+  assert.deepEqual(await cancelledEntries(w, address), first, 'the same operation and payload retain one decision');
   // Two calls at once: the lane lock lets one run at a time and promises no order. Either may go first; the other starts only after it has ended.
   const order = [];
   const timed = label => ({ ...request, unissued: async () => { order.push(`${label}-start`); await new Promise(resolve => setTimeout(resolve, 50)); order.push(`${label}-end`); return true; } });
@@ -360,11 +379,11 @@ test('a keyless purchase source cancels a prepared transfer once through the lan
   assert.deepEqual(answers, [{ cancelled: true, claimed: null }, { cancelled: true, claimed: null }]);
   const turns = order[0] === 'first-start' ? ['first', 'second'] : ['second', 'first'];
   assert.deepEqual(order, turns.flatMap(label => [`${label}-start`, `${label}-end`]), 'the two cancels never overlap');
-  assert.equal((await cancelledEntries(w, address)).length, 4);
+  assert.deepEqual(await cancelledEntries(w, address), first, 'overlapping repeats retain that same decision');
   const claimedAnswer = await source.cancelNativeTransfer({ ...request, payload: w.request.params[0] });
   assert.equal(claimedAnswer.cancelled, false);
   assert.notEqual(claimedAnswer.claimed, null, 'the keyed send claimed the transfer');
-  assert.equal((await cancelledEntries(w, address)).length, 4, 'a claimed transfer gets no entry');
+  assert.deepEqual(await cancelledEntries(w, address), first, 'a claimed transfer gets no entry');
   assert.deepEqual(posts(w), sent, 'no cancel sends anything');
 });
 

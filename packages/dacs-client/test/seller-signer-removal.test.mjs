@@ -11,6 +11,7 @@ import { createSourceDemoSellerTransport, sourceDemoSellerTransportConfig } from
 
 // The seller world loads only after the kit guard registers the checkout's operation guard.
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
+const { withOwnKeyObject } = await import('../../dacs-seller/test/helpers/agent-signing.mjs');
 const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
 const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
 const { routeEntries, savedAnswer, savedCommandBody, selectedEffectEntry } = await import('../src/dacs/delegated-commands.mjs');
@@ -122,7 +123,7 @@ test('a saved begin delegation message survives a restart before wallet approval
 });
 
 /** A paid purchase run through the public service to its submitted Agreement: the row then waits for the buyer's approval. */
-async function agreedPurchase(w) {
+async function agreedPurchase(w, earlier) {
   const p = w.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE });
   const begin = await p.call('agreementBeginRequest', { address: w.address });
   await p.call('agreementBeginAccept', { buyerProofSignature: w.walletSign(begin.message) });
@@ -131,18 +132,34 @@ async function agreedPurchase(w) {
   const presentationSignature = w.walletSign(delegation.message);
   await p.call('agreementIdentityAccept', { presentationSignature });
   await p.call('agreementContextAccept');
-  const { request } = await p.call('agreementPlan', { signature: presentationSignature });
+  const plan = () => p.call('agreementPlan', { signature: presentationSignature });
+  if (earlier.length) {
+    const signatures = w.signatures();
+    await assert.rejects(plan(), (error) => {
+      assert.equal(error.code, 'open_paid_order');
+      assert.deepEqual(error.details.openPaidOrders.map(({ operationId, payment, txHash }) => [operationId, payment, txHash]),
+        earlier.map(({ id }) => [id, 'paid', w.coordinates(id).reportedTxHash]));
+      return true;
+    });
+    await p.call('acknowledgePaidOrders', { operationIds: earlier.map(({ id }) => id) });
+    assert.equal(w.signatures(), signatures);
+  }
+  const { request } = await plan();
   await p.call('agreementSubmit', { agreementSignature: w.walletSign(request.agreementMessage) });
   return p;
 }
+
+// The cases with this world run with a seller's own key object, which signs any answer: the key of the seller package signs no suspension,
+// and the buyer reads one a seller's own key signed.
+const ownKeyWorld = (t) => delegatedBuyerWorld(t, { paid: true, sendControl: { capabilities: withOwnKeyObject } });
 
 /**
  * A paid purchase whose first payment command the seller withheld: the buyer approves and pays, the first send approval is refused,
  * and the reported transfer sends the payment command. Waits for the host's own answer, which a loaded machine may give after the
  * buyer's call ended, and returns the payment command's ID, its handoff entry and the reported transfer hash.
  */
-async function withheldPurchase(w) {
-  const p = await agreedPurchase(w);
+async function withheldPurchase(w, ...earlier) {
+  const p = await agreedPurchase(w, earlier);
   await w.handOff(p);
   w.approval.script.push('refuse');
   let answered;
@@ -171,7 +188,7 @@ function sentCommand(w, requestId) {
 const resumedDerived = (w) => JSON.parse(Buffer.from(w.relayed(PAYMENTS).at(-1).answer.headers['x-dacs-derived-request'], 'base64url').toString('utf8'));
 
 test("a delegated suspended payment reads the seller's retained scope before explicit resume", async (t) => {
-  const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true });
+  const w = await ownKeyWorld(t);
   const { p, requestId, entry } = await withheldPurchase(w);
   const suspension = suspensionOf(w, p), scope = await w.withheldScope(p.jobId);
   assert.deepEqual(Object.keys(scope).sort(), ['hash', 'lane', 'operationId']);
@@ -210,14 +227,14 @@ test("a delegated suspended payment reads the seller's retained scope before exp
   assert.deepEqual([w.commandSends(PAYMENTS).filter(({ requestId: id }) => id === resumeId).length,
     w.sent(COMMANDS_PATH).filter((request) => request.headers['x-dacs-explicit-resume-scope'] !== undefined).length], [1, 1]);
   // A wrong hint is refused before anything is resumed.
-  const wrong = await withheldPurchase(w), wrongSuspension = suspensionOf(w, wrong.p);
+  const wrong = await withheldPurchase(w, p), wrongSuspension = suspensionOf(w, wrong.p);
   w.changeNext(STATE, resignedAnswer(w, (answer) => ({ ...answer, resumeHint: { ...answer.resumeHint, extra: 'TEST-wrong-hint' } })));
   const paymentsBefore = w.commandSends(PAYMENTS).length;
   await assert.rejects(act(wrong.p, wrongSuspension.id), { code: 'explicit_resume_unavailable' });
   assert.deepEqual([w.commandSends(PAYMENTS).length, resumeEntries(w, wrong.p).length, suspensionOf(w, wrong.p).id],
     [paymentsBefore, 0, wrongSuspension.id], 'nothing is resumed and the suspension stands');
   // A scope the seller cannot match dispatches and broadcasts nothing.
-  const mismatched = await withheldPurchase(w), broadcasts = deliverables(w).length;
+  const mismatched = await withheldPurchase(w, p, wrong.p), broadcasts = deliverables(w).length;
   w.changeNext(STATE, resignedAnswer(w, (answer) => ({ ...answer, resumeHint: { ...answer.resumeHint, hash: 'f'.repeat(64) } })));
   await act(mismatched.p, suspensionOf(w, mismatched.p).id);
   assert.deepEqual([deliverables(w).length, resumeEntries(w, mismatched.p)[0][1].stage, suspensionOf(w, mismatched.p) !== undefined],
@@ -225,7 +242,7 @@ test("a delegated suspended payment reads the seller's retained scope before exp
 });
 
 test('a signed suspended payment refusal resumes once for the matching buyer action', async (t) => {
-  const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true });
+  const w = await ownKeyWorld(t);
   const { p, requestId, entry, txHash } = await withheldPurchase(w);
   const suspension = suspensionOf(w, p), scope = await w.withheldScope(p.jobId), signatures = w.signatures();
   // The authenticated suspension arrives under the payment's own ID.
@@ -279,7 +296,7 @@ test('a signed suspended payment refusal resumes once for the matching buyer act
   w.restart();
   assert.deepEqual([w.commandSends(PAYMENTS).length, w.sent(COMMANDS_PATH).length], afterPay);
   // Past its capability window a second suspended purchase refuses the act locally with nothing sent.
-  const later = await withheldPurchase(w), laterSuspension = suspensionOf(w, later.p);
+  const later = await withheldPurchase(w, p), laterSuspension = suspensionOf(w, later.p);
   w.advanceBoth(w.stored(later.p.id).state.protocol.sessionCommandCapability.expiresAt - w.now() + 1);
   const laterSends = w.sent(COMMANDS_PATH).length;
   await assert.rejects(act(later.p, laterSuspension.id), { code: 'explicit_resume_unavailable' });
@@ -334,7 +351,7 @@ for (const [label, listing] of [
       await p.service.recheck(p.get(), { verifiedAt: 'TEST-verified', reportedTxHash: 'a'.repeat(64), observation: { observation: { blockNumber: 1 } } });
       const event = p.ops.history(p.op.id).filter(event => event.type === 'protocol_native-evidence').at(-1);
       assert.equal(event.data.code, 'seller_agent_unavailable');
-      assert.equal(event.data.reason, 'no seller agent endpoint is known for this seller; nothing was signed or paid');
+      assert.equal(event.data.reason, 'paid, delivery not confirmed yet; do not pay again (held: no seller agent endpoint is known for this seller)');
       assert.equal(p.get().status, 'settled_verified');
     };
     await recheck();

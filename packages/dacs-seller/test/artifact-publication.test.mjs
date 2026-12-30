@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
 import { sha256Hex, contentHash, canonicalize, finalityCommitmentAddress, signComponentArtifact, FINALITY_COMMITMENT_SEPARATOR } from '@kynesyslabs/dacs';
 import { anchorFixture, signSdkCreate } from './helpers/anchor-isolated-fixture.mjs';
 import { readbackFixture } from './helpers/sr2-readback-fixture.mjs';
@@ -92,16 +96,19 @@ test('the largest purchased report the producer admits reaches the wallet as one
 test('canonical decimal-string nonce reaches one reservation with the numeric successor',async()=>{
   const f=await anchorFixture();f.controls.nonce='0';assert.equal((await f.publish(f.open(),JOB)).status,'indeterminate');assert.equal(f.captured.length,1);assert.equal(f.captured[0].transaction.content.nonce,1);
 });
-test('accepted signed CREATE publishes, reopens, verifies receipts and preserves exact public bytes',async()=>{
+test('accepted signed CREATE publishes, reopens, verifies receipts and preserves exact public bytes',async t=>{
   const f=await anchorFixture(),anchor=f.open(),logicalAddress=finalityCommitmentAddress(JOB);let backend;
+  const reads=t.mock.method(f.source,'readRpc'),sign=t.mock.fn(signSdkCreate);
   f.source.binding=async()=>({disposition:'included'});f.source.observeBinding=async()=>f.source.transportBinding;
   f.controls.request=async request=>{
-    const signed=await signSdkCreate(request.transaction);
+    const signed=await sign(request.transaction);
     backend=readbackFixture({signedTransaction:signed,observedAt:1800000000000});for(const edit of backend.state.tx.content.gcr_edits)edit.txhash=signed.hash;Object.assign(f.controls.reader,backend.adapter);
     await f.sourceJournal.put('TEST accepted',{stage:'observed',hash:signed.hash,signedTransaction:signed});
     return {success:true,data:{hash:signed.hash,writeProof:{disposition:'included'}}};
   };
+  const send=t.mock.method(f.controls,'request');
   const result=await f.publish(anchor,JOB);assert.equal(result.status,'present');assert.equal(result.receipt.state,'included');assert.equal(result.receipt.substrate,'demos-sr2-simulated-fixture');assert.equal(f.captured.length,1);
+  assert.deepEqual([reads.mock.callCount(),sign.mock.callCount(),send.mock.callCount()],[2,1,1]);
   const input={logicalAddress,artifact:result.artifact,artifactKind:'FinalityCommitmentRecord',writer:f.seller};
   const reopened=f.open();assert.equal((await reopened.read({...input,fresh:true})).status,'present');
   assert.equal(await reopened.verifyReceipt({...input,receipt:result.receipt,signedProjection:result.signedProjection,fresh:true}),'valid');
@@ -111,6 +118,10 @@ test('accepted signed CREATE publishes, reopens, verifies receipts and preserves
   const changed=structuredClone(retained);changed.content.data[1].metadata.artifactBinding.jobId=JOB.slice(0,-1)+'B';changed.hash=sha256Hex(JSON.stringify(changed.content));changed.signature.data=`0x${seller.signBytes(Buffer.from(changed.hash)).toString('hex')}`;
   assert.equal(await reopened.verifyReceipt({...input,receipt:{...result.receipt,transactionRef:{...result.receipt.transactionRef,value:changed.hash}},signedProjection:changed,fresh:true}),'invalid');
   assert.equal((await reopened.publish(input)).status,'present');assert.equal(f.captured.length,1);assert.equal(contentHash(backend.native.data),result.receipt.contentHash);
+  // With the signed CREATE given, the receipt is verified although the journals cannot be read.
+  f.sourceJournal.entries=async()=>{throw new Error('TEST journal unreadable');};
+  assert.equal(await reopened.verifyReceipt({...input,receipt:result.receipt,signedProjection:result.signedProjection,fresh:true}),'valid');
+  await assert.rejects(reopened.verifyReceipt({...input,receipt:result.receipt,fresh:true}),/TEST journal unreadable/,'without it the seller\'s own copy is needed');
 });
 
 test('a changed record for an address whose CREATE was signed is a conflict and signs nothing more',async()=>{
@@ -166,8 +177,9 @@ test('publication snapshots each journal a constant number of times as unsigned 
       journal.entries = async () => { scans++; return entries(); };
     }
     await f.publish(f.open(), JOB);
-    // Phase 2, after the approval, determines the nonce again: a fixed number of scans more, whatever the history.
-    assert.ok(scans <= 16, `${count} historical rows caused ${scans} scans`);
+    // The check for a kept unsent number reads both journals once before the approval. Phase 2, after the approval, determines the
+    // nonce again: a fixed number of scans more, whatever the history.
+    assert.ok(scans <= 18, `${count} historical rows caused ${scans} scans`);
   }
 });
 
@@ -246,4 +258,38 @@ for (const shape of ['list', 'depth', 'supported']) test(`publication checks pro
   const publish = () => f.open().publish({logicalAddress: 'dacs1:listing:fixture-report:1', artifact, artifactKind: 'Listing'});
   if (shape === 'supported') { await publish(); assert.equal(f.captured.length, 1); }
   else { await assert.rejects(publish(), {code: 'invalid'}); assert.equal(f.captured.length, 0); assert.equal(f.journal.rows.size, 0); }
+});
+
+test('a verified active Listing still has to save its fresh receipt after the byte limit drops', async t => {
+  const directory=mkdtempSync(join(tmpdir(),'dacs-listing-')),path=join(directory,'seller-artifacts.sqlite');
+  let journal=openDurableWalletJournal({path,mode:'create'});
+  t.after(()=>{journal.close();rmSync(directory,{recursive:true,force:true});});
+  const input={logicalAddress:'dacs1:listing:fixture-report:1',artifact:fixtureListing(seller),artifactKind:'Listing'};
+  const f=await anchorFixture({journal,artifactKinds:['Listing']});
+  const bind=world=>{
+    world.source.binding=async()=>({disposition:'included'});
+    world.source.observeBinding=async()=>world.source.transportBinding;
+  };
+  bind(f);
+  f.controls.request=async request=>{
+    const signed=await signSdkCreate(request.transaction);
+    const backend=readbackFixture({signedTransaction:signed,observedAt:1800000000000});
+    for(const edit of backend.state.tx.content.gcr_edits)edit.txhash=signed.hash;
+    Object.assign(f.controls.reader,backend.adapter);
+    await f.sourceJournal.put('TEST accepted',{stage:'observed',hash:signed.hash,signedTransaction:signed});
+    return {success:true,data:{hash:signed.hash,writeProof:{disposition:'included'}}};
+  };
+  assert.equal((await f.open().publish(input)).status,'present');
+  const saved=await journal.entries();
+  assert.equal(saved[0][1].stage,'verified');
+  journal.close();
+  journal=openDurableWalletJournal({path,mode:'open',maxValueBytes:64});
+  const next=await anchorFixture({journal,sourceJournal:f.sourceJournal,artifactKinds:['Listing']});
+  bind(next);
+  Object.assign(next.controls.reader,f.controls.reader);
+  const anchor=next.open();
+  await assert.rejects(anchor.read({...input,fresh:true}),{code:'journal-capacity'});
+  await assert.rejects(anchor.read(input),{code:'journal-capacity'});
+  assert.deepEqual(await journal.entries(),saved);
+  assert.equal(next.captured.length,0);
 });

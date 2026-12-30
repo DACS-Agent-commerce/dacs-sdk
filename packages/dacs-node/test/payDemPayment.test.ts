@@ -1,3 +1,5 @@
+import { nativeSendEdits } from "../../../test/support/payDemEdits.js";
+import { getNetworkInfo, payDemSigner } from "../../../test/support/payDemSigner.js";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -196,11 +198,12 @@ function recoveryEvidenceDatabase(
   withPreparedCheckpoint: boolean,
   nonce = 7,
   withConfirmedDebit = true,
+  txHash = TX_HASH,
 ): DacsNodeSqliteDatabase {
   const effectId = recoveryEffectId(payment);
   const checkpoint = {
     value: {
-      txHash: TX_HASH,
+      txHash,
       nonce,
       payer: payment.payer,
       payee: payment.payee,
@@ -1943,8 +1946,8 @@ describe("native DEM buyer payment track", () => {
       return;
     }
     expect(walletReconcile).toHaveBeenCalledTimes(1);
-    // The policy names the wallet bare; the reconciled reservation keeps that spelling.
-    expect(walletReconcile.mock.calls[0]?.[0]).toMatchObject({ wallet: PAYER });
+    // The policy was given the bare wallet; the reconciled reservation names its canonical form.
+    expect(walletReconcile.mock.calls[0]?.[0]).toMatchObject({ wallet: PAYER_WALLET });
     expect(publishNotice).toHaveBeenCalledWith(expect.objectContaining({
       notice: expect.objectContaining({ settlement: {
         ok: true,
@@ -2461,35 +2464,35 @@ describe("native DEM buyer payment track", () => {
   ])("binds default-observer nonce $recordNonce to prepared nonce $preparedNonce", async ({
     preparedNonce, recordNonce, accepted,
   }) => {
-    const payment = recoveryPayment();
+    const owner = payDemSigner();
+    const payment = { ...recoveryPayment(), payer: owner.address };
     const reservation = recoveryReservation(payment);
-    const chain = await observePayDemTransferCore(TX_HASH, {
+    const tx = owner.payment({
+      type: "native", nonce: String(recordNonce), from: payment.payer, from_ed25519_address: payment.payer,
+      to: PAYEE, amount: payment.amountOs, data: ["native", { nativeOperation: "send", args: [PAYEE, payment.amountOs] }],
+      gcr_edits: nativeSendEdits({ payer: payment.payer, payee: PAYEE, amount: payment.amountOs }),
+    });
+    const chain = await observePayDemTransferCore(tx.hash, {
+      getNetworkInfo,
       getTransactionStatus: async () => ({ state: "included", blockNumber: 42 }),
-      getTxByHash: async () => ({
-        hash: TX_HASH, status: "confirmed", blockNumber: 42,
-        content: {
-          type: "native", nonce: String(recordNonce), from: PAYER, from_ed25519_address: PAYER, to: PAYEE,
-          amount: payment.amountOs,
-          data: ["native", { nativeOperation: "send", args: [PAYEE, payment.amountOs] }],
-        },
-      }),
+      getTxByHash: async () => ({ ...tx, status: "confirmed", blockNumber: 42 }),
       getBlockByNumber: async () => ({
         number: 42, status: "confirmed",
-        content: { timestamp: 1, ordered_transactions: [TX_HASH] },
+        content: { timestamp: 1, ordered_transactions: [tx.hash] },
       }),
     });
     expect(chain).toMatchObject({ status: "included", execution: "executed", nonce: recordNonce });
     const authenticateRecovery = createDacsPayDemWalletSpendRecoveryAuthenticatorV1({
-      database: recoveryEvidenceDatabase(payment, true, preparedNonce),
+      database: recoveryEvidenceDatabase(payment, true, preparedNonce, true, tx.hash),
       observeDemosTransfer: async () => chain,
     });
-    const wallet = recoveryWalletAuthority(authenticateRecovery, { value: 1_000 });
+    const wallet = recoveryWalletAuthority(authenticateRecovery, { value: 1_000 }, reservation.wallet);
     const claim = await wallet.reserve(reservation);
     if (claim.status !== "reserved") throw new Error("expected wallet permit");
     await claim.permit.beginEffect();
     const before = await wallet.inspect();
     const exact = {
-      disposition: "settled" as const, evidenceHash: TX_HASH,
+      disposition: "settled" as const, evidenceHash: tx.hash,
       debits: [
         { asset: "DEM", purpose: "service" as const, amount: payment.amountOs },
         { asset: "DEM", purpose: "network-fee" as const, amount:

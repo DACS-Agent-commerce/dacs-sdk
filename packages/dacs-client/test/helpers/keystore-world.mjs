@@ -63,7 +63,7 @@ export async function keystoreWorld(t, keystorePath, input = {}, options = {}) {
 /**
  * Counts the key signatures of the session's SDK instance (`inner`, source authentication included) and those made inside its SDK sign (`inSign`).
  * While `held` is a pending promise, an SDK sign that has signed returns only once it resolves. `atKey()` runs at each key call inside an SDK sign, and
- * `afterKey()` once it has signed.
+ * `afterKey()` once it has signed. `signHex(text)` signs a text with the same key for a fixture's own record: it is not counted and enters no session.
  */
 export async function buildCountingSigns(t, w) {
   const { Demos } = await (await import('../../src/wallet/node-demos-loading.mjs')).loadNodeDemos();
@@ -72,7 +72,8 @@ export async function buildCountingSigns(t, w) {
   t.mock.method(Demos.prototype, 'connectWallet', function spyConnect(...args) { instance = this; return Reflect.apply(connect, this, args); });
   await w.build();
   const sdkCrypto = Object.getPrototypeOf(instance.crypto), innerSign = sdkCrypto.sign, proto = Object.getPrototypeOf(instance), sign = proto.sign;
-  const counts = { inner: 0, inSign: 0 };
+  const counts = { inner: 0, inSign: 0, signHex: async text =>
+    '0x' + Buffer.from((await Reflect.apply(innerSign, instance.crypto, ['ed25519', new TextEncoder().encode(text)])).signature).toString('hex') };
   let signing = false;
   t.mock.method(sdkCrypto, 'sign', function spyInner(...args) {
     counts.inner += 1;

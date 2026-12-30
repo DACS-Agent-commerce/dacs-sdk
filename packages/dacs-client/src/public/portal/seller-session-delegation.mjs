@@ -2,7 +2,7 @@
 // The server builds the delegation message; the portal refuses to forward it
 // to the wallet unless every field matches the purchase terms the portal
 // already shows, and the expiry is within fixed bounds. Pure and DOM-free so
-// it can be unit tested in Node. See docs/SELLER-SESSION-DELEGATION.md.
+// it can be unit tested in Node.
 
 import { assertSellerSessionLifetime, SELLER_SESSION_MAX_LIFETIME_MS } from '../../dacs/seller-session-limits.mjs';
 

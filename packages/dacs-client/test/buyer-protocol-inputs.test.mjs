@@ -178,7 +178,7 @@ for (const member of ['receiptFeeCeilings', 'buyerMandateCapOs', 'sourceCapabili
       assert.throws(() => protocol({ ...dacsProtocol, walletAgreement }), client.DemosSr2BridgeError);
       // A lazy bridge defers that check to the native payment constructor.
       assert.throws(() => protocol({ ...dacsProtocol, walletAgreement: { ...walletAgreement, bridgeFor: unexpected } }),
-        typeError('native Agreement payment requires the existing loopback wallet, public projection, fixture commitment and durable coordinates'));
+        typeError('native Agreement payment requires the existing loopback wallet, public projection, fixture commitment, durable coordinates and the purchase history'));
     } else {
       const code = member === 'receiptFeeCeilings' ? 'receipt_fee_ceilings_invalid' : 'buyer_mandate_cap_invalid';
       assert.throws(() => client.createProtocolPurchases(renamed(options, member)), operationError(code));
@@ -310,7 +310,7 @@ test('the buyer access answers only for the opened wallet and never asynchronous
   assert.equal(buyerAccess.assertWallet(address), undefined);
   const closed = error => {
     operationError('buyer_access_closed')(error);
-    assert.equal(error.message, 'this buyer accepts only its own opened wallet; nothing was signed or sent');
+    assert.equal(error.message, 'this buyer accepts only its own opened wallet; this step signed and sent nothing');
     assert.equal(error.details, undefined);
     return true;
   };

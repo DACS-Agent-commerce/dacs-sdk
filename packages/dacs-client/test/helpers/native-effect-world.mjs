@@ -22,7 +22,7 @@ const OWNER = 'TEST-native-owner', PAYEE = '0x' + '7'.repeat(64);
 export const IDENTITY = 'c'.repeat(64);
 export const CURRENT_PIN = BOUND_PIN_VERSION, RETIRED_PIN = 'TEST-native-pins-retired';
 export const PINS = { network: 'testnet', chainIdentity: IDENTITY, pinVersion: CURRENT_PIN, endpoint: 'https://rpc.invalid/', transportAuthority: OWNER };
-const CONTEXT = { network: PINS.network, endpoint: PINS.endpoint, transportAuthority: OWNER, connectionId: 'TEST-connection' };
+const CONTEXT = { network: PINS.network, endpoint: PINS.endpoint, transportAuthority: OWNER };
 export const LANE_PREFIX = 'devnet/native-wallet/';
 const sha = value => createHash('sha256').update(value).digest('hex');
 const ok = response => ({ result: 200, response, require_reply: false, extra: null });
@@ -70,7 +70,8 @@ function testNode() {
 function firstComeOwner(fence, gate) {
   const waiters = [];
   let held = false;
-  const connection = () => ({ ...CONTEXT, ...(fence.connectionId ? { connectionId: fence.connectionId } : {}) });
+  const connectionId = crypto.randomUUID();
+  const connection = () => ({ ...CONTEXT, connectionId: fence.connectionId ?? connectionId });
   const grant = () => { if (!held && waiters.length) { held = true; waiters.shift()(); } };
   const acquire = () => { fence.acquired++; fence.onAcquire?.(); return new Promise(resolve => { waiters.push(() => resolve({ context: connection(), release() { held = false; fence.released++; grant(); } })); grant(); }); };
   return { getContext: async () => { await gate.pass(); return connection(); }, acquireConnectionFence: acquire };
@@ -124,7 +125,17 @@ export function nativeWorld(t, { bound, agreement = false } = {}) {
     journal: () => journal,
     /** The journal as the transport sees it with a write failing: pass it as `open(pins, { journal })`. `fails(key, value)` picks the write. */
     faultyJournal: fails => ({ get: key => journal.get(key), entries: () => journal.entries(), withWalletLock: (key, work) => journal.withWalletLock(key, work),
-      put: (key, value) => { if (fails(key, value)) throw new Error('TEST-journal-cut'); return journal.put(key, value); } }),
+      put: (key, value) => { if (fails(key, value)) throw new Error('TEST-journal-cut'); return journal.put(key, value); },
+      putPaymentPair: (lane, key, value, expected) => {
+        // The original start had one intent hook. Later saves expose both row faults before committing either.
+        if (fails(key, value)) throw new Error('TEST-journal-cut');
+        if (value.stage !== 'broadcast-started' && fails(lane, value)) {
+          // Model an old journal whose withheld intent survived a stop before the lane.
+          if (value.failure?.withheld) return journal.put(key, value).then(() => { throw new Error('TEST-journal-cut'); });
+          throw new Error('TEST-journal-cut');
+        }
+        return journal.putPaymentPair(lane, key, value, expected);
+      } }),
     journalEntries: async () => await journal.entries(),
     plant: (key, record) => journal.put(key, record),
     bind: async (who = address) => (await transport.binding({ phase: 'bind', address: who })).binding,

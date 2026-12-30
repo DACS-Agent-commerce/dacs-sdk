@@ -36,7 +36,7 @@ esac
 # exit classifies it as network, policy or functional from that stage's evidence.
 stage=preflight
 for command in curl docker npm node; do
-  command -v "$command" >/dev/null
+  command -v "$command" >/dev/null || { echo "required command not found: $command" >&2; exit 2; }
 done
 source "$repo_root/scripts/bounded-http.sh"
 
@@ -139,7 +139,8 @@ cleanup() {
   fi
   if [ "$evidence_exported" -eq 0 ]; then echo "could not completely export evidence; retained at $acceptance_root" >&2; fi
   if [ "$registry_started" -eq 1 ]; then
-    docker rm --force "$registry_container" >/dev/null 2>&1 || true
+    # The registry image declares a storage volume; without --volumes each run would leave an anonymous one behind.
+    docker rm --force --volumes "$registry_container" >/dev/null 2>&1 || true
   fi
   if [ "$image_started" -eq 1 ]; then
     docker image rm --force "$runtime_image" >/dev/null 2>&1 || true
@@ -194,8 +195,9 @@ consumer_env=(--env npm_config_registry="$consumer_registry" --env npm_config_au
   --env npm_config_fetch_retry_mintimeout="$npm_config_fetch_retry_mintimeout"
   --env npm_config_fetch_retry_maxtimeout="$npm_config_fetch_retry_maxtimeout"
   --env DACS_HOST_UID="$host_uid" --env DACS_HOST_GID="$host_gid")
-# Install: no package code runs. It stays root, so the generator records its
-# default runtime user, and returns /work to the host user.
+# Install: `npm create` runs the generator package. Install scripts are off, so
+# the consumer dependencies `npm install` adds run no code. It stays root, so the generator
+# records its default runtime user, and returns /work to the host user.
 consumer_phases="install"
 run_bounded docker run --rm --name "$consumer_container-install" --init \
   "${consumer_network_args[@]}" "${consumer_env[@]}" \
@@ -231,7 +233,7 @@ run_bounded docker run --rm --name "$consumer_container-install" --init \
 
 stage=evidence-seal
 # The host builds, composes and records only this copy of the generator's
-# closed file list, taken before any package code runs.
+# closed file list, taken before any installed consumer dependency runs code.
 template_list=$(node --input-type=module -e '
 const { projectTemplates } = await import(process.argv[1]);
 const [mode, role, rails] = process.argv.slice(2);
@@ -246,7 +248,7 @@ node scripts/acceptance-seal.mjs collect "$project" "$artifact_stage" \
 
 stage=consumer
 # Measure: only the pinned npm and this checkout's checker run, as the host
-# user, on a read-only install. Package code has not run yet.
+# user, on a read-only install. No installed consumer dependency has run code yet.
 consumer_phases="$consumer_phases measure"
 run_bounded docker run --rm --name "$consumer_container-measure" --init \
   --user "$host_uid:$host_gid" \

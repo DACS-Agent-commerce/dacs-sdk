@@ -1,15 +1,13 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { sign } from 'node:crypto';
 import http from 'node:http';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { keyPair, makeRigFixture, withOperator } from './client-profile.mjs';
 import test from 'node:test';
 import { demosSignedTransactionProofHash } from '@kynesyslabs/dacs';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs/canonical';
 import * as wire from '@kynesyslabs/dacs/wire';
 import { TP1_APPROVED_CHAIN_IDENTITY } from '@kynesyslabs/dacs/wire/node-endpoint';
-import { rigRail, withRigProfile } from '@kynesyslabs/dacs/rig';
+import { withRigProfile } from '@kynesyslabs/dacs/rig';
 import { createDemosChainReader } from '../../packages/dacs-client/src/dacs/chain.mjs';
 import { createDirectoryClient } from '../../packages/dacs-client/src/dacs/directory.mjs';
 import { createDemosNetworkBinder, rigGenesisProjection } from '../../packages/dacs-client/src/dacs/network-binding.mjs';
@@ -18,7 +16,7 @@ import { createSellerHttpsConnector } from '../../packages/dacs-client/src/dacs/
 import { verifyAgreementCreateAuthorization } from '../../packages/dacs-client/src/dacs/commit-on-signature.mjs';
 import { SUPPORTED_PIPELINE } from '../../packages/dacs-client/src/dacs/purchase-protocol.mjs';
 import { retainedAnswerProblem } from '../../packages/dacs-client/src/dacs/seller-session-lifecycle.mjs';
-import { BARE_HASH_DOMAIN, inSignatureDomainPoolGrace, signatureDomainFromNetworkInfo, transactionSignatureMessage } from '../../packages/dacs-client/src/dacs/transaction-signature-domain.mjs';
+import { BARE_HASH_DOMAIN, inSignatureDomainPoolGrace, signatureDomainPrefix, signatureDomainFromNetworkInfo, transactionSignatureMessage } from '../../packages/dacs-client/src/dacs/transaction-signature-domain.mjs';
 import { createListingVerifier } from '../../packages/dacs-client/src/dacs/verification.mjs';
 import { openBuyerEnrollment } from '../../packages/dacs-client/src/host/buyer-enrollment.mjs';
 import { parseTrustedNodePin } from '../../packages/dacs-client/src/host/enrollment-proof.mjs';
@@ -31,120 +29,202 @@ import { openVerifiedEnrollmentReader } from '../../packages/dacs-client/src/hos
 import { networkIdentityRecord } from '../../packages/dacs-client/src/util/network-selection.mjs';
 import { OperationError } from '../../packages/dacs-client/src/client-errors.mjs';
 import { entryFor, signResponse, successEnvelope, unsignedResponse } from '../../packages/dacs-seller/test/helpers/enrollment-signing.mjs';
+import { loadStandaloneHelpers } from '../../packages/dacs-client/test/helpers/sdk-provider-standalone.mjs';
+import * as sellerDomain from '../../packages/dacs-seller/src/dacs/signature-domain.mjs';
 import { rigScope } from '../../dist/internal/rig-context.js';
+import { isNonPayingConsumer, readFailedPaymentEnd, unissuedAfterPaymentEnd } from '../../packages/dacs-client/src/devnet-demo/issued-readback.mjs';
+import { readPaymentForCancel } from '../../packages/dacs-client/src/dacs/payment-failure-read.mjs';
+import { lastRunBlock } from '../../packages/dacs-client/src/wallet/reference-block-window.mjs';
+import { retireSignedCreate } from '../../packages/dacs-client/src/wallet/signed-create-retirement.mjs';
+import { nativePaymentContent, signedTransaction } from '../helpers/node-transaction-answer.mjs';
 import { createEphemeralWallet } from '../../packages/dacs-client/test/fixtures/wallet.mjs';
 import { FIXTURE_LISTING, boundTerms, retainedAnswerFixture } from '../../packages/dacs-client/test/helpers/retained-answer-fixture.mjs';
 
 const quiet = { write() {} };
 const jsonReply = body => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
 
-function keyPair() {
-  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
-  const b64 = publicKey.export({ format: 'jwk' }).x;
-  const hex = Buffer.from(b64, 'base64url').toString('hex');
-  return { privateKey, b64, hex };
-}
-
-function edSign(privateKey, text) {
-  return { algorithm: 'ed25519', value: sign(null, Buffer.from(text), privateKey).toString('base64url') };
-}
-
-async function makeRigFixture(t, overrides = {}) {
-  const operator = keyPair();
-  const deployer = keyPair();
-  const steward = keyPair();
-  const enrollment = keyPair();
-  const observedAt = overrides.observedAt ?? Date.now() - 60_000;
-  const rpc = overrides.rpc ?? 'http://127.0.0.1:53570';
-  const seller = overrides.seller ?? 'http://127.0.0.1:8797';
-  const directory = overrides.directory ?? 'http://127.0.0.1:8798';
-  const policy = overrides.policy ?? 'http://127.0.0.1:8799';
-  const genesisHash = overrides.genesisHash ?? sha256Hex('rig-client-genesis-' + operator.b64);
-  const genesisDataHash = sha256Hex('rig-client-data-' + operator.b64);
-  const signatureChainId = overrides.signatureChainId ?? 17;
-  const signatureDomainActivationHeight = overrides.signatureDomainActivationHeight ?? 2;
-  const commit = sha256Hex('commit-' + operator.b64).slice(0, 40);
-  const artifactSha256 = sha256Hex('artifact-' + operator.b64);
-  const blockTwoHash = sha256Hex('block-two-' + operator.b64);
-  const payload = {
-    artifactSha256,
-    chainIdentity: genesisHash,
-    commit,
-    dirty: false,
-    reportedVersion: '0.2.0-rig',
-    endpoint: rpc + '/',
-    observedAt,
-    qualifiedOperations: ['fee', 'nonce', 'broadcast', 'confirmation'],
-  };
-  const stewardClaim = 'did:demos:agent:' + steward.hex;
-  const unsignedRail = rigRail(stewardClaim, Math.floor(observedAt / 1000));
-  const body = {
-    kind: 'rig',
-    version: 4,
-    chain: { chainId: signatureChainId, genesisHash, genesisDataHash },
-    signatureChainId,
-    signatureDomainActivationHeight,
-    blockTwoHash,
-    rpcOrigins: [rpc],
-    sellerOrigins: [seller],
-    directoryOrigins: [directory],
-    policyOrigins: [policy],
-    enrollmentAttestationKey: enrollment.b64,
-    deployerPublicKey: deployer.hex,
-    deployment: {
-      schema: 'dacs-testnet-deployment/v1',
-      payload,
-      signature: edSign(deployer.privateKey, 'dacs-testnet-deployment:v1\n' + canonicalize(payload)),
-    },
-    railRecord: {
-      stewardPublicKey: steward.b64,
-      stewardClaim,
-      railRegistryVersion: 1,
-      production: false,
-      rail: {
-        ...unsignedRail,
-        signature: { signer: stewardClaim, ...edSign(steward.privateKey, 'dacs-rail:v1:' + contentHash(unsignedRail)) },
-      },
-    },
-  };
-  const signature = edSign(operator.privateKey, 'dacs-rig-profile:v4\n' + canonicalize(body));
-  const bytes = Buffer.from(canonicalize({ ...body, signature }));
-  const dir = await mkdtemp(join(tmpdir(), 'dacs-rig-client-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const path = join(dir, 'profile.json');
-  await writeFile(path, bytes, { mode: 0o600 });
-  return {
-    path,
-    operatorKey: operator.b64,
-    enrollmentKey: enrollment.b64,
-    enrollmentPrivateKey: enrollment.privateKey,
-    hash: sha256Hex(bytes),
-    rpc,
-    seller,
-    directory,
-    genesisHash,
-    genesisDataHash,
-    signatureChainId,
-    signatureDomainActivationHeight,
-    commit,
-    artifactSha256,
-    reportedVersion: '0.2.0-rig',
-    blockTwoHash,
-  };
-}
-
 // A node's getNetworkInfo answer with the fork active for `chainId` from block `activationHeight` on.
 const activeInfo = (chainId, activationHeight) => ({ chainId, forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight } } });
 
-async function withOperator(key, fn) {
-  const previous = process.env.DACS_RIG_OPERATOR_PUBLIC_KEY;
-  process.env.DACS_RIG_OPERATOR_PUBLIC_KEY = key;
-  try { return await fn(); }
-  finally {
-    if (previous === undefined) delete process.env.DACS_RIG_OPERATOR_PUBLIC_KEY;
-    else process.env.DACS_RIG_OPERATOR_PUBLIC_KEY = previous;
+test('an earlier retained payment and a committed consumer use their own heights under the selected profile', async t => {
+  const rig = await makeRigFixture(t, { signatureDomainActivationHeight: 500 });
+  await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async profile => {
+    const { address: from, signHex } = createEphemeralWallet(), pins = profile.record;
+    const target = '0x' + '1'.repeat(64), other = '0x' + '2'.repeat(64);
+    const prefix = signatureDomainPrefix(rig.signatureChainId);
+    const payment = (to, reference_block, form) => signedTransaction({
+      ...nativePaymentContent({ from, to, amount: '1', nonce: 1, timestamp: 1_793_102_400_000 }),
+      ...(reference_block === undefined ? {} : { reference_block }),
+    }, signHex, form);
+    const before = payment(target, 499, ''), at = payment(other, 500, prefix);
+    const info = activeInfo(rig.signatureChainId, 500);
+    async function check({ held = before, consumer = at, height = 500, network = info, kept = false,
+      binding = pins, committed = true, original = true, conflict = false } = {}) {
+      const { hash } = consumer;
+      const row = { stage: 'failed', hash: held.hash, nonce: 1, networkBinding: binding, signedTransaction: held,
+        failure: { supersededByHash: hash } };
+      const rows = new Map([['devnet/native-transfer/' + held.hash, row]]);
+      if (kept) rows.set('devnet/native-transfer/' + hash, { hash, networkBinding: pins, signedTransaction: consumer });
+      const answers = {
+        getNetworkInfo: network,
+        getTransactionStatus: { state: 'included', blockNumber: height,
+          ...(committed ? { resultCommittedInBlock: height + 1, checkedThroughBlock: height + 1 } : {}) },
+        getTxByHash: { ...consumer, status: 'confirmed', blockNumber: height },
+        getBlockByNumber: { number: height, status: 'confirmed', content: { ordered_transactions: conflict ? [hash, held.hash] : [hash] } },
+      };
+      const source = { pins, journal: rows, readRpc: async (_, { params: [{ message }] }) => ({ result: 200, response: answers[message] }) };
+      const coords = { from, expectedNonce: 1, reportedTxHash: held.hash, target, amountOs: '1' };
+      return isNonPayingConsumer(source, coords, hash, original ? { original: row } : undefined);
+    }
+    for (const kept of [false, true]) {
+      assert.equal(await check({ kept }), true);
+      const early = payment(target, 499, prefix);
+      assert.equal(await check({ held: early, kept }), true);
+      assert.equal(await check({ held: early, kept, original: false }), true);
+      assert.equal(await check({ held: { ...early, signature: at.signature }, kept }), false);
+      for (const [label, change] of Object.entries({
+        'different chain id': { network: activeInfo(rig.signatureChainId + 1, 500) },
+        'different activation': { network: activeInfo(rig.signatureChainId, 501) },
+        'unknown activation': { network: activeInfo(rig.signatureChainId, undefined) },
+        'another wallet profile': { binding: { ...pins, pinVersion: 'other' } },
+        'no signed reference': { held: payment(target, undefined, '') },
+        'reference outside the signature': { held: { ...before, content: { ...before.content, reference_block: 498 } } },
+        'bare at activation': { held: payment(target, 500, '') },
+        'reversed forms': { held: payment(target, 500, prefix), consumer: payment(other, 499, ''), height: 499 },
+        'missing result': { committed: false },
+        'original also listed': { conflict: true },
+        'no independent window check': { original: false },
+      })) assert.equal(await check({ ...change, kept }), false, label);
+    }
+  }, quiet));
+});
+
+test('a failed payment checks the retained signature and its named consumer after its own readback', async t => {
+  const rig = await makeRigFixture(t, { signatureDomainActivationHeight: 500 });
+  const { address: from, signHex } = createEphemeralWallet();
+  const target = '0x' + '1'.repeat(64), other = '0x' + '2'.repeat(64);
+  const payment = (to, reference_block, prefix) => signedTransaction({
+    ...nativePaymentContent({ from, to, amount: '1', nonce: 1, timestamp: 1_793_102_400_000 }),
+    reference_block,
+  }, signHex, prefix);
+  const held = payment(target, 498, ''), consumer = payment(other, 500, signatureDomainPrefix(rig.signatureChainId));
+  const { hash } = held, key = 'devnet/native-transfer/' + hash;
+  const answers = {
+    getNetworkInfo: activeInfo(rig.signatureChainId, 500),
+    getTransactionStatus: { state: 'included', blockNumber: 500, resultCommittedInBlock: 501, checkedThroughBlock: 501 },
+    getTxByHash: { ...consumer, status: 'confirmed', blockNumber: 500 },
+    getBlockByNumber: { number: 500, status: 'confirmed', content: { ordered_transactions: [consumer.hash] } },
+  };
+  async function check({ kept = true, resolved = true, original = held, missing = false, unreadable = false } = {}) {
+    const pins = networkIdentityRecord(), { network } = pins;
+    const operation = { id: 'TEST', status: 'payment_uncertain',
+      terms: { network, buyer: { wallet: from }, seller: { payee: target }, price: { amountOs: '1' } } };
+    const coords = { from, expectedNonce: 1, nonceFence: 0, reportedTxHash: hash, target, amountOs: '1', network,
+      payload: { content: held.content }, payloadHash: hash,
+      observation: { txHash: hash, txStatus: 'failed', txNonce: 1, slotConsumed: false } };
+    const rows = new Map();
+    if (kept) rows.set('devnet/native-transfer/' + consumer.hash, { stage: 'observed', nonce: 1,
+      hash: consumer.hash, networkBinding: pins, signedTransaction: consumer });
+    const source = {
+      pins, journal: {
+        get(name) { if (unreadable) throw new Error('unreadable intent'); return rows.get(name); },
+        entries: () => [...rows],
+      },
+      binding: async request => {
+        assert.deepEqual(request, { phase: 'readback', address: from, hash, failedNonceFence: 0 });
+        const block = { number: 499, hash: 'a'.repeat(64) };
+        if (!missing) rows.set(key, { stage: 'failed', hash, nonce: 1, networkBinding: pins, signedTransaction: original,
+          failure: { supersededByHash: consumer.hash, blockNumber: 500 },
+          closing: { build: '1.0.0-rc.33', block, failure: { blockNumber: 499, blockHash: block.hash, nonceFence: 0, usedByFailure: false } } });
+        return { disposition: 'failed', hash, resolved, neverExecuted: true, consumedByHash: consumer.hash };
+      },
+      readRpc: async (_, { params: [{ message }] }) => ({ result: 200, response: answers[message] }),
+    };
+    let proof;
+    const result = await readPaymentForCancel(operation, coords, {
+      coordinates: new Map([[operation.id, coords]]), namedElsewhere: new Map(), assertBoundDomain() {},
+      verifySettlement: async () => ({ operation, verification: { outcome: 'execution_failed' } }),
+      protocol: { async nativePaymentFailed(op, saved, why) {
+        proof = await readFailedPaymentEnd(source, from, saved, why);
+        return proof && unissuedAfterPaymentEnd(source, op, saved, proof);
+      } },
+    });
+    return { result, proof };
   }
-}
+
+  const unpinned = await check();
+  assert.equal(unpinned.proof, null);
+  assert.equal(unpinned.result.held, true);
+  assert.match(unpinned.result.message, /missing a pinned signature chain id/);
+  await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async () => {
+    assert.equal((await check()).proof.provenConsumer, consumer.hash);
+    const ended = await check({ kept: false });
+    assert.equal(ended.proof.provenConsumer, consumer.hash);
+    assert.ok(ended.result.ended);
+    for (const change of [{ resolved: false }, { missing: true }, { unreadable: true },
+      { original: { ...held, signature: consumer.signature } }]) {
+      const { result, proof } = await check(change);
+      assert.equal(proof, null);
+      assert.equal(result.held, true);
+    }
+  }, quiet));
+});
+
+test('a failed payment retry with its own proof and no named consumer needs only its hash readback', async () => {
+  const hash = 'b'.repeat(64), address = '0x' + '1'.repeat(64);
+  const proof = { disposition: 'failed', hash, resolved: true, usedByFailure: true };
+  const source = { async binding(request) {
+    assert.deepEqual(request, { phase: 'readback', address, hash, failedNonceFence: 4 });
+    return proof;
+  } };
+  assert.equal(await readFailedPaymentEnd(source, address, { reportedTxHash: hash, nonceFence: 4 }), proof);
+});
+
+test('a retained bare CREATE reaches readback after activation and an incomplete window keeps it held', async t => {
+  const rig = await makeRigFixture(t, { signatureDomainActivationHeight: 500 });
+  await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async ({ record: pins }) => {
+    const { address: owner, signHex } = createEphemeralWallet();
+    const plan = { owner, nonce: 1, logicalAddress: 'agreement', nativeAddress: 'storage', artifact: { record: 1 } };
+    const metadata = { artifactKind: 'Agreement', logicalAddress: plan.logicalAddress, networkBinding: pins };
+    const signed = signedTransaction({
+      type: 'storageProgram', from: owner, network: pins.network, chainIdentity: pins.chainIdentity,
+      data: ['storageProgram', { metadata, data: plan.artifact, storageAddress: plan.nativeAddress }],
+      nonce: 1, reference_block: 499,
+    }, signHex);
+    const { hash } = signed, binding = { ...pins, connectionId: 'TEST' };
+    const intent = { hash, nonce: 1, stage: 'broadcast-started', networkBinding: binding, signedTransaction: signed };
+    const journal = new Map([['devnet/native-transfer/' + hash, intent]]);
+    const reads = [];
+    const source = {
+      pins, journal, observeBinding: async () => binding, rpc: () => assert.fail('no send'),
+      readRpc: async () => ({ result: 200, extra: '', require_reply: false, response: activeInfo(rig.signatureChainId, 500) }),
+      binding: async request => {
+        reads.push([request.phase, request.hash]);
+        return { hash, nonce: 1, disposition: 'failed', resolved: true, neverExecuted: true };
+      },
+    };
+    const config = { source, plan: { ...plan, authorizedTransaction: signed, authorizationMessage: hash }, journal,
+      records: [], request: { matches: () => true }, walletKey: 'anchor', namesAddress: () => false };
+    const close = (number, build) => journal.set('devnet/native-transfer/' + hash, {
+      ...intent, stage: 'failed', closing: { build, block: { number, hash: 'a'.repeat(64) } }, failure: { blockNumber: number, nonceFence: 0 },
+    });
+    for (const [number, build] of [[499, '1.0.0-rc.33'], [9999, 'unknown']]) {
+      close(number, build);
+      await assert.rejects(retireSignedCreate(config), { code: 'agreement_handoff_issued' });
+    }
+    assert.deepEqual(reads, [['readback', hash], ['readback', hash]]);
+    const expected = { reason: 'signed-create-ended', proof: { hash, nonce: 1, neverExecuted: true } };
+    close(lastRunBlock(499), '1.0.0-rc.33');
+    assert.deepEqual((await retireSignedCreate(config)).retirement, expected);
+
+    const pinned = signedTransaction(signed.content, signHex, signatureDomainPrefix(rig.signatureChainId));
+    const key = 'devnet/native-transfer/' + pinned.hash;
+    journal.set(key, { ...journal.get(key), signedTransaction: pinned });
+    const pinnedConfig = { ...config, plan: { ...config.plan, authorizedTransaction: pinned } };
+    assert.deepEqual((await retireSignedCreate(pinnedConfig)).retirement, expected);
+    assert.deepEqual(reads.slice(2), [['readback', hash], ['readback', pinned.hash]]);
+  }, quiet));
+});
 
 test('network-selection resolves per call and overlapping async client reads stay isolated', async t => {
   const net = await import('../../packages/dacs-client/src/util/network-selection.mjs');
@@ -675,6 +755,25 @@ test('chain reader and node-address-balance accept null and empty string extra o
   }, quiet));
 });
 
+test('client, seller and embedded wallet require the selected chain and activation height together', async t => {
+  const rig = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53575', directory: 'http://127.0.0.1:8785', seller: 'http://127.0.0.1:8775', signatureChainId: 31 });
+  const local = loadStandaloneHelpers(), hash = 'a'.repeat(64);
+  await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async profile => {
+    const { signatureChainId: id, signatureDomainActivationHeight: height } = profile;
+    const info = activeInfo(id, height), expected = `demos-tx:v1:${id}:${hash}`;
+    assert.equal(transactionSignatureMessage(signatureDomainFromNetworkInfo(info), hash), expected);
+    assert.equal(sellerDomain.transactionSignatureMessage(sellerDomain.signatureDomainFromNetworkInfo(info), hash), expected);
+    assert.equal(local.signatureDomainMessage(local.signatureDomainFromNetworkInfo(info, profile), hash), expected);
+    const inactive = activeInfo(id, height);
+    inactive.forks.signatureDomain.activated = false;
+    for (const other of [inactive, activeInfo(id + 1, height), activeInfo(id, height + 1), activeInfo(id, undefined)]) {
+      assert.throws(() => signatureDomainFromNetworkInfo(other), { code: 'signature_domain_malformed' });
+      assert.throws(() => sellerDomain.signatureDomainFromNetworkInfo(other), { code: 'signature_domain_unreadable' });
+      assert.equal(local.signatureDomainFromNetworkInfo(other, profile), null);
+    }
+  }, quiet));
+});
+
 test('commit-on-signature uses rig transaction domain only inside scope and listing verifier isolates rig evidence and rail', async t => {
   const rig = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53575', directory: 'http://127.0.0.1:8785', seller: 'http://127.0.0.1:8775', signatureChainId: 31 });
   const writer = keyPair();
@@ -716,9 +815,12 @@ test('commit-on-signature uses rig transaction domain only inside scope and list
   const signedBare = { hash, content, signature: { type: 'ed25519', data: bareSig } };
   const signedRig = { hash, content, signature: { type: 'ed25519', data: rigSig } };
 
-  // Outside rig: bare-hash signature accepted, rig-domain signature refused.
-  assert.doesNotThrow(() => verifyAgreementCreateAuthorization(signedBare, agreement, logicalAddress, writerClaim));
-  assert.throws(() => verifyAgreementCreateAuthorization(signedRig, agreement, logicalAddress, writerClaim), /buyer has not authorized/);
+  // The explicitly selected bare hash accepts only the corresponding signature.
+  for (const options of [undefined, {}, { domain: undefined }, Object.create({ domain: BARE_HASH_DOMAIN })]) {
+    assert.throws(() => verifyAgreementCreateAuthorization(signedBare, agreement, logicalAddress, writerClaim, options), /buyer has not authorized/);
+  }
+  assert.doesNotThrow(() => verifyAgreementCreateAuthorization(signedBare, agreement, logicalAddress, writerClaim, { domain: BARE_HASH_DOMAIN }));
+  assert.throws(() => verifyAgreementCreateAuthorization(signedRig, agreement, logicalAddress, writerClaim, { domain: BARE_HASH_DOMAIN }), /buyer has not authorized/);
 
   await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async profile => {
     // Inside rig: the node's answer names the form; the rig-domain signature is accepted and the bare-hash one refused.

@@ -4,7 +4,7 @@ import {sha256Hex} from '@kynesyslabs/dacs';
 import {agentFixture} from './helpers/seller-agent-isolated-fixture.mjs';
 import {JOBS} from './helpers/bilateral-vet-fixture.mjs';
 for(const reopen of [false,true])test(`transport reconciliation awaits authenticated session restoration, reopen=${reopen}`,async()=>{
- const w=await agentFixture({lifecycle:true});try{
+ const w=await agentFixture();try{
   const jobId=JOBS[0];await w.agent.commit({jobId});if(reopen)await w.reopen();
   const saved=w.agent.durableSessionOf(jobId),body={jobId},rawBody=Buffer.from(JSON.stringify(body));
   const request={method:'POST',path:'/dacs/v1/commitments',jobId,buyer:w.buyer.claim,seller:w.seller.claim,listingPin:w.agent.listingPin,agreementHash:saved.agreementHash,bodyHash:sha256Hex(rawBody)};

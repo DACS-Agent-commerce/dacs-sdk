@@ -105,6 +105,26 @@ for (const [asker, cases] of Object.entries(LATE_COMMITMENT_READS)) {
   });
 }
 
+test('a seller commitment accepted after the payment window stays unpaid until the buyer cancels', async (t) => {
+  const { w, reads, next, payments } = await readsWorld(t, { sessionLifetimeMs: 660_000 });
+  const x = await next();
+  const hold = reads.hold(finalityCommitmentAddress(x.p.jobId));
+  const submitting = x.submit();
+  await hold.reached;
+  const signatures = w.signatures();
+  const end = protocolOf(x).sessionBegin.scope.expiresAt;
+  w.advanceBoth(end - 419_999 - w.now());
+  hold.release();
+  await submitting;
+  assert.equal(protocolOf(x).stage, 'seller-committed');
+  w.restart();
+  await assert.rejects(w.handOff(x.p), { code: 'payment_time_too_short' });
+  assert.equal(x.stored().status, 'awaiting_approval');
+  assert.deepEqual([w.coordinates(x.p.id), w.approvalSignatures(), w.signatures()], [null, 0, signatures]);
+  const ended = await w.service.cancel({ accountId: x.stored().accountId, operationId: x.p.id });
+  assert.deepEqual([ended.cancelled, x.stored().status, payments(), w.commandSends(PATHS.payments).length], [true, 'cancelled', 0, 0]);
+});
+
 test('a failed commitment read that ends after a newer read saved the commitment leaves it saved', async (t) => {
   // The wallet journal's lock keeps two such reads of one process apart; here it does not hold, so only the saved row decides.
   const configure = (composed) => {
@@ -228,6 +248,13 @@ test('a paid purchase keeps its delivery while a read or the seller fails, and s
     await x.recheck();
     shows(`the seller offers ${label}`, 'delivery-ready', report, 'delivery', 'verified');
     assert.deepEqual(protocolOf(x).sellerAnswer, sellerAnswer, 'the saved answer stays');
+  }
+  // A record the chain does not have holds the first arrival at delivered back.
+  for (const [record, address, ...attempt] of [['delivery', deliverable, 'chain-readback', 'indeterminate'], ['delivery evidence', evidence, 'delivery', 'verified']]) {
+    reads.heal();
+    reads.answer(address, FAILED_READS['is not found']);
+    await x.recheck();
+    shows(`the ${record} is not found`, 'delivery-ready', report, ...attempt);
   }
   reads.heal();
   forgetAnswer();

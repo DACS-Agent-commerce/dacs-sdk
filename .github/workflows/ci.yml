@@ -71,7 +71,7 @@ jobs:
 
   build-test:
     # The node 22 leg can run on the project's own one-job runners (label dacs-pool) for our own pull requests only
-    # (one pool job per node 22 shard, plus build-test-main's node 22 job: 15 on a pull request),
+    # (one pool job per node 22 shard, plus build-test-main's node 22 job),
     # when ALL of these hold:
     #   - the repository variable SDK_SELF_HOSTED is 'on';
     #   - the event is pull_request and the head branch is in this repository;
@@ -185,10 +185,11 @@ jobs:
           DACS_SELLER_SMOKE_DIR: ${{ runner.temp }}/dacs-seller-consumer
         run: npm run seller:prepare -- "$DACS_SELLER_SMOKE_DIR"
 
-      # One job on node 22, every harness file; it is not split.
+      # Each Node 22 shard runs its assigned harness files serially.
       - name: Test the kit-client contract harness
         if: matrix.suite == 'kit-client'
         env:
+          DACS_KIT_CLIENT_TEST_SHARD: ${{ matrix.shard }}
           DACS_SELLER_SMOKE_DIR: ${{ runner.temp }}/dacs-seller-consumer
         run: npm run kit-client:test
 

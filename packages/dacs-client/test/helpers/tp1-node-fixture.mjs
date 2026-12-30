@@ -32,16 +32,21 @@ export const recordedReads = JSON.parse(readFileSync(new URL('./tp1-node-recorde
  * `node.blockAt` is the time, in milliseconds, that its blocks show; `T0` until a test sets it. With `own` (see own-network.mjs) that network's node answers for its chain.
  */
 export function scriptedNode(own = null) {
-  // `blockOf(tx)` is the block an applied transaction is included in. A world whose payments have blocks of their own replaces it.
-  const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', nonce: 0, intercept: null, blockOf: () => 1,
+  // Tests copy this function's text into a child program, so it uses nothing but the answers imported above and Node itself. The hash
+  // below is that of `testBlockHash` in node-transaction-answer.mjs.
+  const { createHash } = process.getBuiltinModule('node:crypto');
+  const blockHash = number => (Number(number) === 1 ? 'b'.repeat(64) : createHash('sha256').update(`TEST-block:${number}`).digest('hex'));
+  // `blockHash(number)` is the hash of a block above zero. Each has its own and names the one before it, as every node does. A world with blocks
+  // of its own replaces it. `blockOf(tx)` is the block an applied transaction is included in. A world whose payments have blocks of their own replaces it.
+  const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', nonce: 0, intercept: null, blockOf: () => 1, blockHash,
     head: 1, headReads: 0, reportedHeight: 7, afterHeadRead: null, version: '0.9.8', room10: null };
   // The recorded answers, with only the world's own values put in: its block number, hash, chain identity, clock and applied
   // transactions, and for the name page one recorded row per applied storage CREATE of that name.
   const recordedAnswer = message => JSON.parse(recordedReads.reads.find(read => read.message === message).rawAnswer);
   const recordedBlock = number => {
     const answer = recordedAnswer('getBlockByNumber');
-    Object.assign(answer.response, { number, hash: 'b'.repeat(64) });
-    Object.assign(answer.response.content, { timestamp: Math.floor((node.blockAt ?? T0) / 1000), previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [...node.applied.keys()] });
+    Object.assign(answer.response, { number, hash: node.blockHash(number) });
+    Object.assign(answer.response.content, { timestamp: Math.floor((node.blockAt ?? T0) / 1000), previousHash: Number(number) === 1 ? TP1_APPROVED_IDENTITY_RECORD.chainIdentity : node.blockHash(number - 1), ordered_transactions: [...node.applied.keys()] });
     return answer;
   };
   const recordedNamePage = ({ query, options } = {}) => {
@@ -80,7 +85,7 @@ export function scriptedNode(own = null) {
       else if (message === 'getLastBlockNumber') { answer = ok(node.head); node.afterHeadRead?.(++node.headReads); }
       else if (message === 'getNetworkInfo') answer = networkInfo(node);
       else if (message === 'getTransactionStatus') answer = ok(node.applied.has(data.hash) ? { state: 'included', blockNumber: node.blockOf(node.applied.get(data.hash)) } : { state: 'unknown' });
-      else if (message === 'getTxByHash') answer = node.applied.has(data.hash) ? ok(applied(node.applied.get(data.hash))) : { result: 400, response: 'error' };
+      else if (message === 'getTxByHash') answer = node.applied.has(data.hash) ? ok(applied(node.applied.get(data.hash))) : { result: 400, response: 'error', require_reply: false, extra: null };
       else if (message === 'getTransactionHistory') answer = ok(nodeHistoryPage(storageHistory(data.address), data));
       else throw new Error('TEST-unscripted-node-read:' + message);
     } else if (call.extra === 'confirmTx') {
@@ -136,7 +141,7 @@ export async function world(t, { own = null, held = false, journalWrap = x => x,
     restart: async () => { await session.close(); journal.close(); return start(); } };
 }
 // With `complete`, the Agreement also carries the members the bridge's own planning requires.
-export async function agreementRequest(w, { complete = false, jobId = '01M5YKPJG0248H248H248H248H' } = {}) {
+export async function agreementRequest(w, { complete = false, jobId = '01M5YKPJG0248H248H248H248H', deadline = T0 + 60_000 } = {}) {
   const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
   const { createPrivateKey, createPublicKey, sign } = await import('node:crypto');
   const { deriveStorageAddress } = await import('../../src/dacs/wallet-transactions.mjs');
@@ -150,7 +155,7 @@ export async function agreementRequest(w, { complete = false, jobId = '01M5YKPJG
   if (complete) {
     scope.listingRef = { listingId: 'TEST-listing', version: 1, contentHash: 'c'.repeat(64) };
     scope.generatedAt = T0;
-    Object.assign(scope.terms, { deliverable: { deliverableType: 'storage-program', hash: 'd'.repeat(64) }, deadline: T0 + 60_000 });
+    Object.assign(scope.terms, { deliverable: { deliverableType: 'storage-program', hash: 'd'.repeat(64) }, deadline });
     for (const party of scope.parties) Object.assign(party, { bundleHash: 'e'.repeat(64), vetRecordRef: { anchor: { kind: 'https', locator: 'https://example.invalid/vet' }, contentHash: 'f'.repeat(64) } });
   }
   const contentHash = sha256Hex(canonicalize(scope)), message = 'dacs-payee-bound-agreement:v1:' + contentHash;

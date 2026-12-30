@@ -179,14 +179,14 @@ export async function seamedSellerHost(t, wrap = {}) {
  * `create(options)`, `wrap.endpointProof(create, options)` the endpoint proof in place of `create(options)`, and
  * `wrap.commandSource(source)` rewrites the command module's source. `holdSweep()`
  * makes the next periodic admission sweep wait until the returned release is called, and `heldSweeps()` counts the sweeps that waited.
- * `fixture` is the commitment fixture the host's capabilities come from.
+ * `fixture` is the commitment fixture the host's capabilities come from. `wrap.dataDirectory` names an existing private directory to use.
  */
 export async function delegatedHostWorld(t, wrap = {}) {
   const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT });
   // The agent's own options, which the host fixes or builds itself, are not host capabilities.
   const agentOnly = ['durableDirectory', 'commitOnSignature', 'nativeArtifactAnchor', 'vetMode', 'challengeLedger'];
   const config = Object.fromEntries(Object.keys(f.config).filter((key) => !agentOnly.includes(key)).map((key) => [key, f.config[key]]));
-  const dataDirectory = privateDirectory(t), clock = { time: NOW };
+  const dataDirectory = wrap.dataDirectory ?? privateDirectory(t), clock = { time: NOW };
   let barrier = null, heldSweeps = 0;
   const sweep = (run) => { if (barrier === null) return run(); heldSweeps++; return barrier.then(run); };
   const { startSellerHost, captured, routes } = await seamedSellerHost(t, { ...wrap, sweep });

@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
 
@@ -15,6 +16,8 @@ const { copyWithAdmission, installPackedPair } = await import('./helpers/packed-
 const { runFreshChild } = await import('./helpers/fresh-node-child.mjs');
 const { openDatabase } = await import('./helpers/purchase-integrity-database.mjs');
 const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
+// Children resolve the package by name from this file's directory, whatever directory the suite runs from.
+const testDirectory = fileURLToPath(new URL('.', import.meta.url));
 function declaresPublicContract(source, line) {
   const preceding = source.slice(0, source.indexOf(line)).trimEnd();
   const comment = /\/\*\*(?:(?!\*\/)[\s\S])*\*\/$/.exec(preceding)?.[0];
@@ -41,7 +44,7 @@ test('factory documentation names returned methods and the journal contract', ()
 });
 
 const ROOT = {
-  functions: ['createSqlitePurchaseStore', 'createPurchaseService', 'purchaseNext', 'networkIdentityLabel', 'createProtocolPurchases', 'protocolView', 'usesAgreementContext',
+  functions: ['createSqlitePurchaseStore', 'createPurchaseService', 'purchaseNext', 'networkIdentityLabel', 'isPurchaseInProgress', 'createProtocolPurchases', 'protocolView', 'usesAgreementContext',
     'usesNativeDemDelivery', 'createDeliveryDeadlineWatch', 'createCoordinateStore', 'createDirectoryClient', 'createListingVerifier',
     'deliveryEvidenceAddress', 'sellerFailureCause', 'usesNativePaymentEvidence', 'isOperatorContextAuthority', 'createAgreementContextResolver',
     'demDeliveryContextUsage', 'isDemDeliveryContextAuthority',
@@ -51,7 +54,7 @@ const ROOT = {
     'createDevnetNativeCommitmentCapability', 'isOfflineWalletAgreement', 'deriveStorageAddress', 'createDemosNetworkBinder', 'assertNodeRpcEndpoint', 'createAuthorityReader', 'createPublicSellerClient',
     'driveCompletedPublicPurchase', 'paymentFeeCeilingOs',
     'createPurchaseOperations', 'isPurchaseOperationId', 'createPurchaseChallenges', 'purchaseApprovalChallengeText', 'createLocalPurchaseAccount', 'readAnchorReservedWriteId', 'agreementRequestHash',
-    'verifyDealPassive', 'withCheckedOperationHistory', 'createKeylessSignedRelayTransport',
+    'verifyDealPassive', 'readPurchaseIssuance', 'withCheckedOperationHistory', 'createKeylessSignedRelayTransport',
     'createBuyerHostInputs', 'openChildApprovalStep', 'openHostApprovalChannel', 'createPaidSendAuthorizer', 'openBuyerEnrollment', 'createDelegatedPurchaseApprovalReader'],
   classes: ['NotConfiguredError', 'OutboundError', 'OperationError', 'NotWiredError', 'StaleProtocolCheck',
     'SellerRefusedError', 'SellerUnavailableError', 'SellerTlsUnusableError', 'DemosSr2BridgeError', 'DemosSr2Error', 'NetworkBindingError', 'BuyerChainReadbackUnsupported', 'WalletFormatError'],
@@ -64,7 +67,7 @@ const GUIDANCE_NAMES = ['purchaseNext', 'PURCHASE_STATUS_HELP', 'protocolView'];
 const modules = {
   "purchase-state-schema.mjs": "PURCHASE_STATE_SCHEMA",
   "seams/purchase-store-not-wired.mjs": "createSqlitePurchaseStore",
-  "purchases.mjs": "createPurchaseService purchaseNext PURCHASE_STATUS_HELP networkIdentityLabel",
+  "purchases.mjs": "createPurchaseService purchaseNext PURCHASE_STATUS_HELP networkIdentityLabel isPurchaseInProgress",
   "dacs/protocol-purchases.mjs": "createProtocolPurchases protocolView usesAgreementContext usesNativeDemDelivery StaleProtocolCheck OFFLINE_AGREEMENT_MODE isOfflineWalletAgreement readAnchorReservedWriteId",
   "public-admission.mjs": "CREATE_STORAGE_RESERVE_OS paymentFeeCeilingOs",
   "dacs/delivery-deadline-watch.mjs": "createDeliveryDeadlineWatch",
@@ -107,6 +110,7 @@ const modules = {
   "host/delegated-approval-reader.mjs": "createDelegatedPurchaseApprovalReader",
   "wallet/keyless-signed-relay.mjs": "createKeylessSignedRelayTransport",
   "wallet/effect-history.mjs": "withCheckedOperationHistory",
+  "dacs/purchase-issuance.mjs": "readPurchaseIssuance",
   "dacs/purchase-completion.mjs": "PURCHASE_CREATE_CHECKPOINTS",
   "index.mjs": "PAID_WRITE_FEE_CEILING_OS verifyDealPassive"
 };
@@ -154,6 +158,14 @@ test('the root exports the testnet fee ceiling as the positive decimal OS amount
   assert.equal(typeof PAID_WRITE_FEE_CEILING_OS, 'string');
   assert.equal(PAID_WRITE_FEE_CEILING_OS, '18000000000');
   assert.match(PAID_WRITE_FEE_CEILING_OS, /^[1-9][0-9]*$/);
+});
+
+test('deriveStorageAddress gives one address for every casing of the owner and refuses an owner that is not text', async () => {
+  const { deriveStorageAddress } = await import('../src/index.mjs');
+  for (const owner of ['0xabcdef', '0xABCDEF', '0xAbCdEf']) {
+    assert.equal(deriveStorageAddress(owner, 'probe', 1), 'stor-b52de5b1050c95ef271b53a0d40b5be43717d48c', owner);
+  }
+  for (const owner of [undefined, null, 7]) assert.throws(() => deriveStorageAddress(owner, 'probe', 1), TypeError);
 });
 
 test('the root exports the purchase create checkpoints as one deeply frozen two-stage literal', async () => {
@@ -208,6 +220,9 @@ test('the client manifest is public, carries the release metadata and declares t
   const client = JSON.parse(readFileSync(new URL('../package.json', import.meta.resolve('@kynesyslabs/dacs-client'))));
   const core = JSON.parse(readFileSync(new URL('../package.json', import.meta.resolve('@kynesyslabs/dacs'))));
   assert.equal(Object.hasOwn(client, 'private'), false);
+  for (const proof of ['taken-agreement', 'earlier-agreements', 'later-agreements']) {
+    assert.ok(client.files.includes(`src/wallet/${proof}.mjs`), `the Agreement history reader ships ${proof}`);
+  }
   assert.deepEqual(client.publishConfig, { access: 'public', provenance: true });
   assert.equal(client.engines.node, core.engines.node);
   assert.equal(client.type, 'module');
@@ -240,7 +255,7 @@ test('the client manifest declares exactly demosdk 4.0.35 and dacs-node and @scu
     };
     module.register('data:text/javascript,' + encodeURIComponent('export const resolve = ' + refuse.toString()), import.meta.url);
     await import('@kynesyslabs/dacs-client');`;
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', cwd: process.cwd() });
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', cwd: testDirectory });
   assert.equal(child.status, 0, child.stdout + child.stderr);
 });
 
@@ -260,7 +275,7 @@ test('root import never loads SQLite', () => {
       };
     }
     await import('@kynesyslabs/dacs-client');`;
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', cwd: process.cwd() });
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', cwd: testDirectory });
   assert.equal(child.status, 0, child.stdout + child.stderr);
 });
 
@@ -443,7 +458,7 @@ test("node-wallet publicly exports the keyless transport and pure Agreement prof
  assert.equal(child.status,0,child.stderr);
  assert.deepEqual(child.result,{names:['function','function'],demosdkImports:0});
  assert.deepEqual(Object.keys(api).sort(),['broadcastTaken','confirmationTransaction','createNodeObserver','createNodeTransportOwner','createNodeWalletSession','createRpcStampSource','createNodeAuthorityCapability','composeNodeWalletSession','openKeystoreWalletSession',
-   'createHeldTransportFacade','createKeylessAgreementTransport','keylessAgreementProfile','createKeylessSignedRelayTransport','createKeylessPurchaseSource','createKeylessEvidenceSource','createSellerSr2AgreementAnchor','demosNetworkBindingId','createNodeSellerComposition','admitTp1Authority','tp1AuthorityLabel','authorityLabelOf','isTp1AuthorityToken','capabilityAuthorityLabel','readNodeAddressBalance','signedContentOf','createQualificationObserverSource','isQualificationObserverSource','isDevnetAgreementTransport','isDevnetSettlementTransport','isDevnetDemoTransport','releaseAbandonedJournalLocks','passContext','fetchBoundedNodeJson','listsWithin',
+   'createHeldTransportFacade','createKeylessAgreementTransport','keylessAgreementProfile','createKeylessSignedRelayTransport','createKeylessPurchaseSource','createKeylessEvidenceSource','createSellerSr2AgreementAnchor','demosNetworkBindingId','createNodeSellerComposition','admitTp1Authority','tieBuyerJournal','tp1AuthorityLabel','authorityLabelOf','isTp1AuthorityToken','capabilityAuthorityLabel','readNodeAddressBalance','signedContentOf','createQualificationObserverSource','isQualificationObserverSource','isDevnetAgreementTransport','isDevnetSettlementTransport','isDevnetDemoTransport','releaseAbandonedJournalLocks','passContext','fetchBoundedNodeJson','listsWithin',
    'DEVNET_AGREEMENT_PROFILE','DEVNET_AGREEMENT_KIND','DEVNET_AGREEMENT_SOURCE','DEVNET_SETTLEMENT_KIND','DEVNET_SETTLEMENT_POLICY',
    'DEVNET_DELIVERY_KIND','DEVNET_DELIVERY_POLICY','DEVNET_DEMO_ARTIFACT_KIND','DEVNET_DEMO_ARTIFACT_POLICY','DEVNET_DEMO_ARTIFACT_TYPES'].sort());
 });
@@ -465,7 +480,7 @@ test('the packed root and node-wallet subpath export one keyless signed relay fa
   t.after(() => relay.close());
   assert.equal(Object.isFrozen(built), true);
   assert.equal(Object.isFrozen(relay), true);
-  assert.deepEqual(Object.keys(relay).sort(), ['binding', 'close', 'rpc', 'walletBinding']);
+  assert.deepEqual(Object.keys(relay).sort(), ['binding', 'close', 'giveBackLease', 'rpc', 'walletBinding']);
   assert.equal(nodeWallet.isDevnetAgreementTransport(relay), true);
   for (const isOther of [nodeWallet.isDevnetSettlementTransport, nodeWallet.isDevnetDemoTransport]) assert.equal(isOther(relay), false);
 });

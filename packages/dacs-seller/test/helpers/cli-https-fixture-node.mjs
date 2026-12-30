@@ -17,6 +17,8 @@ import { setTimeout } from 'node:timers/promises';
 import { canonicalize, contentHash, fixedPriceAgreementLogicalAddress, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { nodeHistoryPage, nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { networkInfo } from '../../../dacs-client/test/helpers/tp1-node-fixture.mjs';
+import { signatureDomainFromNetworkInfo, transactionSignatureMessage } from '../../src/dacs/signature-domain.mjs';
 import { signResponse, successEnvelope, testOnlyNodeKey, unsignedResponse } from './enrollment-signing.mjs';
 import { recordedNetworkInfo } from './recorded-testnet-node.mjs';
 import { replayNode, T0 } from './seller-node-wallet-world.mjs';
@@ -71,11 +73,11 @@ function writeDurably(file, value) {
   try { fsyncSync(directory); } finally { closeSync(directory); }
 }
 
-// True when the CREATE's `signature` is the claim key's Ed25519 signature over the UTF-8 bytes of its hash.
-function createSignatureValid({ hash, signature }, publicKeyHex) {
+// The claim key signs the UTF-8 message for this transaction.
+function signatureValid({ signature }, publicKeyHex, message) {
   if (signature?.type !== 'ed25519' || !/^0x[0-9a-f]{128}$/.test(signature.data ?? '')) return false;
   const key = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: Buffer.from(publicKeyHex, 'hex').toString('base64url') }, format: 'jwk' });
-  return verify(null, Buffer.from(hash), key, Buffer.from(signature.data.slice(2), 'hex'));
+  return message !== null && verify(null, Buffer.from(message), key, Buffer.from(signature.data.slice(2), 'hex'));
 }
 
 // The first field in which `signedTransaction` is not `writer`'s own signed storage CREATE of `artifact` (of `artifactKind`, at
@@ -95,7 +97,7 @@ function heldCreateMismatch({ artifact, artifactKind, logicalAddress, writer }, 
     ['envelopeHash', metadata.envelopeHash === sha256Hex(canonicalize(artifact))],
     ['storageAddress', operation.programName === logicalToStorageProgramName(logicalAddress) && operation.storageAddress === content.to
       && content.to === deriveStorageAddress(content.from, operation.programName, content.nonce)],
-    ['signature', createSignatureValid(signedTransaction, publicKeyHex)],
+    ['signature', signatureValid(signedTransaction, publicKeyHex, signedTransaction.hash)],
   ];
   return checks.find(([, holds]) => !holds)?.[0] ?? null;
 }
@@ -110,17 +112,18 @@ function selfSignedCreateMismatch(signedTransaction) {
 }
 
 // The first field in which `signedTransaction` is not a native DEM send its payer signed on the approved chain, or null when it is.
-function heldTransferMismatch(signedTransaction) {
+function heldTransferMismatch(signedTransaction, genesisHash, domain, blockNumber) {
   const { content } = signedTransaction, [kind, send] = content.data;
   const checks = [
     ['hash', signedTransaction.hash === sha256Hex(JSON.stringify(content))],
     ['nonce', Number.isSafeInteger(content.nonce) && content.nonce >= 1],
     ['from', /^0x[0-9a-f]{64}$/.test(content.from) && content.from_ed25519_address === content.from],
-    ['chainIdentity', content.chainIdentity === APPROVED_CHAIN],
+    ['chainIdentity', genesisHash === APPROVED_CHAIN],
+    ['shape', !Object.hasOwn(content, 'network') && !Object.hasOwn(content, 'chainIdentity') && Array.isArray(content.gcr_edits)],
     ['send', content.type === 'native' && kind === 'native' && send.nativeOperation === 'send' && send.args.length === 2],
     ['to', send.args[0] === content.to],
     ['amount', /^[1-9][0-9]*$/.test(content.amount) && send.args[1] === content.amount],
-    ['signature', createSignatureValid(signedTransaction, content.from.slice(2))],
+    ['signature', signatureValid(signedTransaction, content.from.slice(2), transactionSignatureMessage(domain, signedTransaction.hash, blockNumber))],
   ];
   return checks.find(([, holds]) => !holds)?.[0] ?? null;
 }
@@ -216,6 +219,7 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
   // (answer), so a block time never precedes a reading its own transaction's timestamp came from, and no clock that signed the
   // transaction and has run since the answer reads a time before it.
   const closedSecond = new Map();
+  let completeHeaders = false;
   const secondOf = (tx) => closedSecond.get(tx.hash) ?? Math.floor(tx.content.timestamp / 1000);
   // Block `number` holds the transaction applied in that place (block one, on a chain with none, holds nothing). Its time is the
   // latest of its own and every earlier transaction's, so block times never go back.
@@ -224,6 +228,7 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     const latest = Math.max(Math.floor(T0 / 1000), ...included.map(secondOf));
     // The purchase ledger serves the complete block header checked during evidence readback.
     return { number, status: 'confirmed', hash: blockHash(number),
+      ...(completeHeaders ? { id: number, proposer: 'TEST-proposer', next_proposer: 'TEST-next', attrs: {} } : {}),
       ...(purchaseNode ? { id: number, proposer: 'TEST-proposer', next_proposer: 'TEST-next', attrs: {} } : {}),
       content: { previousHash: number === 1 ? APPROVED_CHAIN : blockHash(number - 1), timestamp: latest,
         ordered_transactions: included.slice(number - 1).map((tx) => tx.hash) },
@@ -322,6 +327,7 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
 
   return {
     rpcUrl, ca: cert, caFile: certFile, ...(purchaseNode ? { certFile, keyFile } : {}),
+    serveCompleteHeaders() { completeHeaders = true; },
     credit(address, dem) { balances.set(address, BigInt(dem) * OS_PER_DEM); },
     holdListing({ listing, signedTransaction }) {
       assertHeld('listing', () => heldCreateMismatch({ artifact: listing, artifactKind: 'Listing', logicalAddress: logicalListingAddress(listing),
@@ -335,7 +341,8 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
       return hold('agreement', signedTransaction);
     },
     holdTransfer({ signedTransaction }) {
-      assertHeld('transfer', () => heldTransferMismatch(signedTransaction));
+      const domain = signatureDomainFromNetworkInfo(networkInfo(node).response);
+      assertHeld('transfer', () => heldTransferMismatch(signedTransaction, genesisHash, domain, node.applied.size + 1));
       return hold('transfer', signedTransaction);
     },
     chainWrites: () => writeRecords.length,

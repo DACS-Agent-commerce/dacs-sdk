@@ -54,6 +54,9 @@ export function createInstalledPurchaseNode({ feeForm }) {
   };
   node.fetch = async (url, init, child = false) => {
     const call = init.body && JSON.parse(init.body).params[0];
+    // The seller takes a payment that is reported after its session only when its own node shows it: a refused continuation has a seller whose node does not.
+    if (!child && node.refuseContinuation && ["getTxByHash", "getTransactionStatus"].includes(call?.message)
+      && node.applied.get(call.data.hash)?.content.type === "native") throw new Error("payment not shown to the seller");
     const response = await send(url, init);
     if (child && call?.message === "getNetworkParameters") {
       const quote = await response.clone().json();
@@ -65,6 +68,8 @@ export function createInstalledPurchaseNode({ feeForm }) {
     if (child && !call) {
       const tx = [...node.applied.values()].find(tx => url.endsWith(tx.content.to));
       if (tx) node.buyerReads.add(kind(tx));
+      // The buyer reads its Agreement and the commitment again after the payment is approved, before it asks the wallet to sign.
+      if (tx && node.buyerClockPassesMs) node.buyerClockAheadMs = node.buyerClockPassesMs - Date.now();
     }
     if (call?.message === "getBlockByNumber" && call.data.blockNumber > 0) {
       const block = await response.json();

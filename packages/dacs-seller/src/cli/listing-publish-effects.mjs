@@ -9,7 +9,7 @@ import { WireError, rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { isNativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { addressForClaim, decodeSignature } from '../dacs/demos-claims.mjs';
 import { openSellerStages } from '../dacs/host-stages.mjs';
-import { attachIdentityPresentation, listingSigningMessage, verifyComponent } from '../dacs/listing.mjs';
+import { attachIdentityPresentation, storedListingMessage, verifyComponent } from '../dacs/listing.mjs';
 import { createDevnetDemoListingPublisher } from '../devnet-demo/listing.mjs';
 import { SELLER_POLICY_DEFAULTS, composeSellerApproval, createExactOperatorApproval } from '../devnet-demo/operator-approval.mjs';
 import { recoveryKeyOf } from '../devnet-demo/retained-create-recovery.mjs';
@@ -85,7 +85,7 @@ function storedListingSigner({ dataDirectory, listingId, key, network }) {
   return async (bytes) => {
     network.assertWrite();
     const message = Buffer.from(bytes), draft = await storedStage(dataDirectory, listingId, 3), stored = await storedStage(dataDirectory, listingId, 4);
-    if (stored !== undefined && draft !== undefined && message.equals(Buffer.from(listingSigningMessage(draft.draft)))) {
+    if (stored !== undefined && draft !== undefined && message.equals(Buffer.from(storedListingMessage(draft.draft)))) {
       if (stored.signature.signer !== key.claim) throw listingRefusal('seller_key_claim_mismatch');
       return stored.signature.value;
     }
@@ -184,7 +184,7 @@ export async function openListingPublication({ dataDirectory, config, expectedCl
     return Object.freeze({
       publisher,
       signPresentation: (intent) => signStoredPresentation({ runCreate: port.runCreate, dataDirectory, listingId, key, intent, currentAuthorization: publicationRunning, network }),
-      readCreateHistory: (logicalAddress) => readListingCreateHistory({ transport: session.transport, address: session.address, logicalAddress }),
+      readCreateHistory: (logicalAddress) => readListingCreateHistory({ transport: session.transport, artifactJournal: session.artifactJournal, address: session.address, logicalAddress }),
       dispatchRetained: (history, { signedHeldListingCreate = false } = {}) => dispatchRetainedListingCreate({ session, runCreate: port.runCreate, history, approve, signer: key,
         currentAuthorization: publicationRunning, signedHeldListingCreate }),
       sendAgainIfDue: (logicalAddress) => port.artifactAnchor.readRetained({ logicalAddress, artifactKind: 'Listing' }, { resend: true, authorizeResend: publicationRunning }),

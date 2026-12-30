@@ -57,6 +57,10 @@ test("a completed purchase reaches verified Deliverable with no admission hook o
   const world = await runCompletedPurchase();
   try {
     assert.equal(observeCompletedPurchase(world).deliverable.status, 'delivered');
+    // Two nonce reads per seller anchor CREATE. The payment evidence wallet signs separately.
+    const { anchorReads, creates, signatures } = world.seller.events;
+    assert.deepEqual({ anchorReads, sellerCreates: creates.length, buyerSignatures: signatures.length, sends: world.node.arrivals.length },
+      { anchorReads: 10, sellerCreates: 5, buyerSignatures: 5, sends: 8 });
     assert.ok(world.seller.events.paths.length > 0);
     assert.deepEqual(world.seller.events.paths, world.seller.events.received);
     assert.ok(world.seller.events.received.includes(DACS_SELLER_DISCOVERY_PATH));

@@ -245,7 +245,7 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
       ? { disposition: 'valid' } : { disposition: 'invalid' }) };
     const { host, dataDirectory } = await composedKitHost(t, { walletSession: sellerPort, artifactAnchor: sellerPort.artifactAnchor, nativePaymentEvidence: undefined,
       reconcilePaymentEvidence: undefined, readCommitmentReceipt: sellerPort.readCommitmentReceipt, publishSignedCreates: true, deliverySchemaVerifier, listing, signer: seller,
-      nativeDemDelivery, deliverableProducer, buyerAccess, demDeliveryContext: producer.capability, sessionAdmission: producer.sessionAdmission, agreementAnchor: agreementAnchorOver(node),
+      newOrdersUntil: listing.validity.notAfter, nativeDemDelivery, deliverableProducer, buyerAccess, demDeliveryContext: producer.capability, sessionAdmission: producer.sessionAdmission, agreementAnchor: agreementAnchorOver(node),
       participantImplementations: buyerEnrollment, receiptFeeCeilings: WORLD_RECEIPT_FEE_CEILINGS, ...hostChanges, delegatedSessions: hostChanges.delegatedSessions ?? true });
     producer.useListing(listing);
     endpointProof = endpointSigner === null ? null : proofCapability(t, endpointSigner ?? seller);

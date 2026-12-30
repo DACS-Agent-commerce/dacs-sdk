@@ -1,15 +1,17 @@
 // Join invariants for paid approvals across blocks, keyless CREATE retirement,
 // retained native payment settlement, payment-evidence approvals without a
 // block height, and the public branch's hold and status rules.
-import { BOUND_PIN_VERSION, signPayment } from './helpers/native-payment-relay.mjs'; // first: installs purchase-admission hook
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sha256Hex } from '@kynesyslabs/dacs';
+import { installPurchaseAdmissionHook } from './helpers/purchase-admission-hook.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 
+installPurchaseAdmissionHook();
+const { BOUND_PIN_VERSION, signPayment } = await import('./helpers/native-payment-relay.mjs');
 const standIns = installRetainedReadbackStandIns();
 const { agreementRequest, setPurchaseAdmission } = await import('./helpers/tp1-node-fixture.mjs');
 const { openPass } = await import('./helpers/effect-gate-world.mjs');
@@ -35,6 +37,7 @@ const CURRENT_UNKNOWN = (checkedThroughBlock) => ({
 const NEAR_MISS_200 = { result: 200, response: { state: 'unknown', checkedThroughBlock: 5 }, extra: '', require_reply: false };
 const NEAR_MISS_NO_EXTRA = { result: 200, response: { state: 'unknown' } };
 const CONFIRMING = [['p1', 'signed'], ['p1', 'confirm-started']];
+const differentSignature = (tx) => ({ ...tx, signature: { ...tx.signature, data: tx.signature.data.slice(2) } });
 
 function tempJournal(t) {
   const dir = mkdtempSync(join(tmpdir(), 'dacs-join-test-'));
@@ -294,10 +297,16 @@ test('a payment found from the wallet own bytes settles once and never under the
     const p = await w.issue('TEST-join-settle');
     const request = await signPayment(w, p);
     await w.recordPasses(request.tx, CONFIRMING);
-    w.node.set(p, { hash: request.hash, mode: 'executed', content: request.tx.content });
     w.chainNonce = p.expectedNonce;
     const saved = async () => JSON.stringify([w.rows(), await w.durable.entries()]);
     const before = await saved();
+
+    // The node must return the exact signature kept with the payment.
+    w.node.set(p, differentSignature(request.tx));
+    const unproven = await w.service.settleRetainedPayment({ accountId: w.accountId, operationId: p.operationId });
+    assert.deepEqual([unproven.operation.status, unproven.verification], ['payment_handoff', { outcome: 'chain_unavailable' }]);
+    assert.equal(await saved(), before, 'a different signature saves nothing');
+    w.node.set(p, { ...request.tx, mode: 'executed' });
 
     // Hold lands mid-flight during passivePaymentRead.
     const hold1 = w.holdNodeRead();
@@ -347,7 +356,7 @@ test('a payment found from the wallet own bytes settles once and never under the
     const repeat = await w.service.settleRetainedPayment({ accountId: w.accountId, operationId: p.operationId });
     assert.equal(repeat.verification.outcome, 'verified');
     assert.equal(await saved(), afterFirst);
-    await w.handOff('TEST-after-settle', { createNonce: w.chainNonce });
+    await w.handOff('TEST-after-settle', { createNonce: w.chainNonce }, p);
   }
 });
 
@@ -378,8 +387,13 @@ test('verifyDealPassive supports both the joined anchor stage and retained payme
   const payOp = await payWorld.issue('TEST-join-passive');
   const request = await signPayment(payWorld, payOp);
   await payWorld.recordPasses(request.tx, CONFIRMING);
-  payWorld.node.set(payOp, { hash: request.hash, mode: 'executed', content: request.tx.content });
   payWorld.chainNonce = payOp.expectedNonce;
+  payWorld.node.set(payOp, differentSignature(request.tx));
+  assert.deepEqual(
+    await payWorld.service.verifyDealPassive({ accountId: payWorld.accountId, operationId: payOp.operationId, stage: 'payment' }),
+    { status: 'unavailable', stage: 'payment', operationId: payOp.operationId },
+  );
+  payWorld.node.set(payOp, { ...request.tx, mode: 'executed' });
   const payVerified = await payWorld.service.verifyDealPassive({ accountId: payWorld.accountId, operationId: payOp.operationId, stage: 'payment' });
   assert.deepEqual(payVerified, {
     status: 'verified',

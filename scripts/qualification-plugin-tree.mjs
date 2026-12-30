@@ -214,6 +214,9 @@ export async function assertSourceBound({ git, fs, tree, plugin, suite, roots, a
   for (const name of [SUITE, ...suite.files]) {
     if (!files.has(name)) throw mismatch("suite-file-missing", name);
   }
+  for (const name of tracked.keys()) {
+    if (name !== LOCK && !files.has(name)) throw mismatch("tracked-file-missing", name);
+  }
   await assertManifestBound(git, tracked.get(MANIFEST), roots, archives);
 }
 

@@ -4,7 +4,7 @@ import test from 'node:test';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { commitmentWireWorld } from './helpers/delegated-commitment-wire-world.mjs';
-import { savedCommandBody } from '../src/dacs/delegated-commands.mjs';
+import { REASK_GAP_MS, savedCommandBody } from '../src/dacs/delegated-commands.mjs';
 
 const { commitments: COMMITMENTS } = DACS_SELLER_HTTP_PATHS;
 /** Beyond the 30s wire response signature lifetime, well inside the session and approval. */
@@ -155,3 +155,35 @@ test('a process restart between the two commitment asks leaves one readable stat
     assert.equal(c.protocol().sellerReceipt?.agreementHash, c.made.agreementHash);
   });
 });
+
+for (const step of [-1, REASK_GAP_MS - 1]) {
+  test(`a late commitment uses a fresh nonce after a replay refusal and a clock step of ${step} ms`, async (t) => {
+    const c = await commitmentWireWorld(t);
+    c.loseNextAnswer();
+    await c.recheck();
+    const [[firstId]] = c.entries();
+    c.advance(PAST_ANSWER_LIFE_MS);
+    c.scriptNext(() => undefined); // Return the stored answer to the original request.
+    c.scriptRefusal(409, 'peer_request_replayed');
+    await c.recheck();
+    const [, [secondId, refused]] = c.entries();
+    assert.deepEqual([refused.refusal.status, refused.refusal.error], [409, 'peer_request_replayed']);
+    assert.deepEqual(c.commitmentSends().map(({ requestId }) => requestId), [firstId, firstId, secondId]);
+
+    c.advance(step);
+    await c.recheck();
+    assert.deepEqual(c.commitmentSends().map(({ requestId }) => requestId), [firstId, firstId, secondId]);
+    assert.deepEqual(c.entries().map(([id]) => id), [firstId, secondId]);
+    // A clock correction starts the full gap again at the time of this check.
+    c.advance(step < 0 ? REASK_GAP_MS : 1);
+    await c.recheck();
+    const [, , [thirdId, answered]] = c.entries();
+    assert.deepEqual(c.commitmentSends().map(({ requestId }) => requestId), [firstId, firstId, secondId, thirdId]);
+    assert.equal(new Set([firstId, secondId, thirdId]).size, 3);
+    const nonces = [firstId, secondId, thirdId].map(id => JSON.parse(c.completedRows.get(id).body.toString()).request.nonce);
+    assert.ok(nonces.every(nonce => typeof nonce === 'string' && nonce.length > 0));
+    assert.equal(new Set(nonces).size, 3);
+    assert.deepEqual([answered.reaskOf, c.protocol().stage], [firstId, 'seller-committed']);
+    assert.deepEqual([c.counts.agreementWrites, c.counts.commitmentWrites, c.counts.walletSignatures, c.counts.paymentSends], [1, 1, 0, 0]);
+  });
+}

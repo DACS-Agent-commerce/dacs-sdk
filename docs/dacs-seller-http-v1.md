@@ -409,8 +409,11 @@ below):
    `checkWireRequest` writes nothing: on an effect route it returns
    `reserve()`, which re-checks current authority, then the request's expiry,
    then the delegation's (time counted from the check's start) and reserves,
-   so the host does its own accounting between the two calls. A second call is
-   `peer_request_replayed`. `authorizeWireRequest` makes the same admission and
+   so the host does its own accounting between the two calls. A second
+   reservation that reaches key publication gets `peer_request_replayed`.
+   The packaged seller keeps its reservation even when the wire journal refuses
+   a binding mismatch. A repeat with that key can get `peer_request_replayed`
+   from accounting. `authorizeWireRequest` makes the same admission and
    re-check and returns without reserving or recording a nonce key, for a host
    answering from retained state.
    Before returning a checked body on an effect route, `checkWireRequest`
@@ -429,8 +432,12 @@ below):
    `test/wire/requestJournal.test.ts` kills workers (SIGKILL) and races two
    worker processes against it.
 
-   Each request publishes its key (SHA-256 of canonical `{buyer, seller,
-   profile, nonce}`). The same signed request again is
+   The journal checks any stored outcome and the first attempt's binding
+   before publishing the key (SHA-256 of canonical
+   `{buyer, seller, profile, nonce}`). A mismatch verified at this check returns
+   `peer_operation_mismatch` (409) before publication. Other read errors are
+   reported after publication. A worker that loses the race to publish the
+   first attempt also publishes its key. Reusing a key at publication is
    `peer_request_replayed` (409), and the journal never drops a key. Each
    effect is an operation, one per job and route. Its `operationId`
    (`wireOperationId`) is SHA-256 of canonical `{seller, jobId, path}`, so a
@@ -438,7 +445,7 @@ below):
    buyer or tuple name the same operation. Its first attempt records the
    operation's binding, SHA-256 of canonical `{profile, buyer,
    agreementHash}`, and every later request for the operation must carry the
-   same one: a job whose retained Agreement, buyer or tuple changed is
+   same one. A verified change to the Agreement, buyer or tuple is
    refused (`peer_operation_mismatch`, 409) and never gets a second effect,
    before or after its outcome and across a restart.
 
@@ -469,8 +476,9 @@ below):
    ended with no outcome or run out its lease at `now`. Its `reserve()` takes the
    next attempt under a nonce derived from the request and the attempt number, so
    two continuations take one attempt, and returns a `recover` effect. Once half
-   of `MAX_EFFECT_ATTEMPTS` ran out their lease it answers null: the rest is kept
-   for the buyer's requests.
+   of `MAX_EFFECT_ATTEMPTS` have lapsed, the seller pauses. For an accepted
+   payment, the seller can continue after a full lease interval without an
+   open attempt. This can repeat through all the attempts.
 
    While an attempt's lease (60 s by default) is live, another request for
    the operation is `seller_effect_pending` (503). The refused request's nonce
@@ -500,10 +508,10 @@ below):
    once its lease has run out, by the request that recovers it. Whichever is
    published first stands, so an attempt ended that way records nothing
    (`seller_effect_superseded`), and no attempt starts after an outcome. An
-   operation stops with `seller_effect_unresolved` (500) after 16 attempts
-   have been superseded, including when clean `null` ends occur between them.
-   There is no automatic reset: operator recovery must reconcile the operation
-   against the chain or delivery store first. An entry the journal did not
+   ordinary request gets `seller_effect_unresolved` (500) after 16 attempts
+   have been superseded, even with clean `null` ends between them. The seller's
+   own pass for an accepted payment can still continue after a full lease
+   without an open attempt. This does not reset the ordinary request limit. An entry the journal did not
    write (not a file, too large, a malformed outcome, attempt or end record,
    an outcome with no first attempt)
    fails closed (`seller_replay_guard_invalid`); an unreadable attempt is
@@ -522,6 +530,22 @@ below):
    be running when another recovers; and reconcile on `recover`. That
    composition is a `not checked` entry in the TP-1 register's composition
    qualification list.
+
+   The journal never prunes its directory, so the host must size the disk for
+   it. Each request that reaches `reserve()` adds one nonce file (`k-`), a
+   repeat of a completed operation included, unless its binding mismatch is
+   found first. Each attempt adds one file (`o-`), its end another (`.end`),
+   and the operation's outcome one more (`.done`). Nonce and attempt files are
+   at most 4 KiB each. End files with an outcome and `.done` files hold the
+   answer's text and are larger for a larger answer. Every file also uses an inode.
+
+   Keep every `k-` and `o-` file, also after a request expires or a job ends.
+   Without its `o-` files an operation runs again as `new`. The packaged seller
+   compares the `k-` files with its own records at start, and can take a missing
+   one for a request that never reached the journal. A crash can leave files
+   whose names start with `tmp-` or `probe-`. The journal does not read them
+   again. They may be deleted, but only while every process that uses the
+   directory is stopped.
 4. `signWireResponse(request, status, text, ctx)`: the kept tuple, before the
    request or the body is read; the retained request's complete shape and hash;
    the lifetime override; the body's size and
@@ -625,12 +649,23 @@ this proof. Two carriers serve the two paths:
   `explicit_resume_invalid` (401) when it is malformed. The ordinary routes
   ignore the pointer.
 
-When the seller's wallet withholds a delegated payment's Deliverable CREATE
-before any broadcast, the payment command answers the signed 503
-`seller_stopped` with cause `explicit_resume_required`, and its attempt ends
-with no outcome. The signed Agreement state answer then carries
-`resumeHint: {path: "/dacs/v1/payments", operationId, lane, hash}`. A job
-holding more than one withheld CREATE (on either path) gets no hint.
+The seller keeps a delegated payment's signed Deliverable CREATE before
+asking for send approval. If the send is declined, the package key leaves
+the command pending and the buyer receives an unsigned 503
+`operation_uncertain`. A seller-supplied key object can sign the 503
+`seller_stopped` with cause `explicit_resume_required`, which the seller
+stores as a suspension. A stop during approval can leave no answer at all.
+
+With either key, read fresh signed Agreement state. Its
+`resumeHint: {path: "/dacs/v1/payments", operationId, lane, hash}` identifies
+the unsent CREATE. A job holding more than one resumable CREATE (on either
+path) gets no hint. Once the payment attempt has ended without an outcome
+or its open lease has expired, the hint suffices for the pointer even
+without a signed suspension. The buyer reports the same payment again
+without making another transfer. If an ordinary payment report arrives
+first and the journal still shows the CREATE as `prepared` or `withheld`,
+the package key leaves that report pending with unsigned 503
+`operation_uncertain`. Read fresh signed state before resuming.
 
 The pointer is the base64url (no padding) of the canonical JSON
 `{operationId, lane, hash}` the hint named, at most 4,096 characters. Any
@@ -640,35 +675,47 @@ itself: every check of the command runs again, and the seller compares it
 with the CREATE it kept before the one broadcast of those kept bytes.
 
 The resume is a new payment command with its own request ID, nonce and
-expiry, and the suspended command's payment body:
+expiry, and the original command's payment body.
 
-- Sent before the suspension is saved, or naming another CREATE, route or
-  body, or while another resume runs, it is refused `session_scope_refused`
-  (403) with nothing dispatched. An unscoped payment command sent while the
-  first one still runs is answered that the payment is in progress (200,
-  `held` with `payment_in_progress`); it is a plain answer, never a
-  suspension, and no later resume can name it.
+- A different CREATE, route or payment body, a signed suspension already held
+  by another resume, or a CREATE already `sending` or `applied` gets 403
+  `session_scope_refused`. A matching request for an unanswered payment
+  during the first attempt's lease or while another resume can still act
+  gets unsigned 503 `operation_uncertain`. Neither response dispatches a
+  payment. An unscoped payment command while the first one runs gets 200
+  `held` with `payment_in_progress`. This answer cannot serve as a
+  suspension.
+- For a payment with no saved answer, the seller checks the retained
+  payment, the matching wire attempt and the job's unsent CREATE.
+  The attempt must have ended or its lease must have expired, and
+  no command may still be acting on that payment.
 - It can be sent while the delegated capability is live (at most 10 minutes
-  after bootstrap). After that the capability gate refuses it
-  (`seller_session_capability_expired`) and the CREATE stays withheld.
-- A resume refused again before its broadcast (send approval, credit or job
-  hold) answers the same signed 503 and sends nothing. A new request ID may
-  resume again.
+  after bootstrap). After that the capability gate refuses an explicit
+  resume (`seller_session_capability_expired`). A late payment report
+  without a pointer can continue a paid order once the transfer is verified
+  in a block before the signed deadline. A prepared or withheld CREATE
+  needs the order's own unsent bytes and current approval. If readback
+  is unavailable or a stop remains in force, the write stays held.
+- A resume refused again before broadcast sends nothing. The same key
+  rules apply to its 503. Check fresh signed state before resuming with
+  a new request ID.
 - A resume whose request expires after it was accepted goes on. Nothing is
   signed for the expired request: its command is refused `peer_expired`
   (408), unsigned.
 - A call under a stored request ID whose pointer is absent, different or
   newly added is refused `explicit_resume_mismatch` (409). The suspended
   command's own ID replays its signed 503 with or without a pointer.
-- A resume whose host stopped before it answered is sent again under the same
-  request ID as the same signed request: the wire refuses it as a replay
-  (`peer_request_replayed`, 409) once the CREATE may have been sent, and as
-  expired (`peer_expired`, 408) after its request expired. When the journal
-  proves the CREATE was never sent, that replay answer is kept as the route
-  wrote it too. Once that attempt's 5-minute lease has ended, a new payment
-  command answers the signed 503 `explicit_resume_required` again and holds
-  the CREATE for a further explicit resume. Nothing is signed or sent a
-  second time.
+- Retry a resume under its saved ID. Within each explicit buyer action,
+  an unanswered lookup and an unsigned 408 `peer_expired` on the scoped
+  request allow at most one linked request with the same payload and scope.
+  The seller checks the retained claim and unsent CREATE independently.
+- If the holder expired before reaching the wire, reached the wire and
+  expired after its lease ended while the CREATE stayed `prepared` or
+  `withheld`, or completed with a refusal, the seller may transfer the
+  unanswered report to a matching resume. It checks the last wire request,
+  its lease and any local active run while claiming the row. A live
+  attempt keeps its claim. Once broadcast may have begun, the seller only
+  reads the CREATE back.
 
 ### Looking up a delegated payment
 
@@ -682,9 +729,17 @@ command still applies. Its signed answer is one of:
 - the stored refusal of this command;
 - 200 `held` with `payment_in_progress` while the payment runs.
 
-A lookup accepts no payment, signs and sends no transaction and writes nothing.
-The answer is signed again for the archived request, so the buyer can verify it
-although that request has expired. A command the seller has no record of is
+After an attempt ends without a result or its lease elapses, the seller
+checks the retained delivery under the job lock. A `prepared` or `withheld`
+CREATE gives an unsigned 503 `seller_stopped` with an
+`explicit_resume_required` message prefix. If the payment is still running
+after its lease elapses and the job lock is busy, the lookup returns
+unsigned 503 `operation_uncertain`. A lookup accepts no payment, signs
+and sends no transaction and writes nothing. An answer with an unexpired
+stored signature proof is returned unchanged. If it has no stored proof
+or that proof has expired, the answer is signed again for the archived
+request, so the buyer can verify it although that request has expired.
+A command the seller has no record of is
 refused unsigned: 503 `operation_uncertain`, or 408 `seller_session_expired`
 after the session. A lookup on another route or beside a resume pointer is
 refused `session_scope_refused` (403), any other value of the header 400
@@ -1202,6 +1257,12 @@ buyer's own delegation in `signWireRequest` (its code kept, such as
 
 The plugin capture does not contain the codes in the rows above from
 `seller_retained_agreement_required` down; they are new in this SDK.
+
+Outside the wire's own code table, the seller kit's HTTP handler answers
+HTTP 400 with `canonical.combining_mark_limit` when new request text for an
+order before payment contains more than 30 combining marks in a row.
+Only `payments`, `bundleRequest`, `bundleCountersignature` and `bundleBuyerCopy`
+skip this text limit. The body size limit and all other checks still apply.
 
 ## Current checks and planned compatibility evidence
 

@@ -1,16 +1,14 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, appendFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { collectAuditVersions } from "./check-npm-advisories.mjs";
-import { cachedArchive, packedFileSets } from "./installation-closure.mjs";
+import { ARCHIVE_LIMITS, cachedArchive, npmCliPath, packedFileSets } from "./installation-closure.mjs";
 import { referenceInstallation, installationDifferences, npmInstallContract } from "./reference-installation.mjs";
 import { RUNTIME_IMAGE_INVENTORY_SCHEMA } from "./runtime-image-inventory.mjs";
 import { atomicWriteJson, boundedEvidenceText, evidenceLines, readEvidence, readRequiredEvidence } from "./acceptance-evidence-io.mjs";
-// Pure classification of observed advisory IDs against the curated baseline.
 export const ACCEPTANCE_SUMMARY_SCHEMA = "dacs-registry-container-acceptance/v1";
 export const RUNTIME_IMAGE_POLICY_SCHEMA = "dacs-runtime-image-policy/v1";
 export const POLICY_FINDINGS_SCHEMA = "dacs-registry-policy-findings/v1";
@@ -24,12 +22,12 @@ function validIds(ids) {
     new Set(ids).size === ids.length;
 }
 
-// Each assessment names where its reachability assessment is recorded.
+// Each entry is a unique advisory ID with a non-empty assessment text; what the text says is not checked.
 const validAssessments = entries => Array.isArray(entries) && [...entries].every(entry => typeof entry === "object" &&
   entry !== null && typeof entry.id === "string" && advisoryId.test(entry.id) && typeof entry.assessment === "string" &&
   entry.assessment.trim() !== "") && new Set(entries.map(entry => entry.id)).size === entries.length;
 
-/** Classifies advisory IDs into sorted observed, unlisted, assessed and direct arrays.
+/** Classifies observed advisory IDs against the curated baseline, without reading or writing anything, into sorted observed, unlisted, assessed and direct arrays.
  * Direct IDs are high/critical advisories on direct consumer dependencies.
  * Throws if the baseline, observed IDs or direct IDs are malformed or inconsistent. */
 export function classifyRegistryAudit(observedAdvisories, baseline, directAdvisories = []) {
@@ -40,10 +38,12 @@ export function classifyRegistryAudit(observedAdvisories, baseline, directAdviso
       baseline.source?.url !== `https://github.com/DACS-Agent-commerce/dacs-sdk/runs/${baseline.source.job}` ||
       typeof baseline.source?.evidence !== "string" || !baseline.source.evidence.trim() ||
       !validIds(baseline.advisoryIds) || !validAssessments(assessments) ||
-      assessments.some(({ id }) => baseline.advisoryIds.includes(id)) || !validIds(observedAdvisories) ||
-      !validIds(directAdvisories) || directAdvisories.some(id => !observedAdvisories.includes(id))) {
-    throw new Error("malformed registry audit baseline or observed advisory IDs");
+      assessments.some(({ id }) => baseline.advisoryIds.includes(id))) {
+    throw new Error("malformed registry audit baseline");
   }
+  if (!validIds(observedAdvisories)) throw new Error("malformed observed advisory IDs: each must be a GHSA ID, listed once");
+  if (!validIds(directAdvisories)) throw new Error("malformed direct advisory IDs: each must be a GHSA ID, listed once");
+  if (directAdvisories.some(id => !observedAdvisories.includes(id))) throw new Error("malformed direct advisory IDs: one was not observed");
   const known = new Set(baseline.advisoryIds);
   const assessed = new Set(assessments.map(({ id }) => id));
   return { observedAdvisories: [...observedAdvisories].sort(),
@@ -69,9 +69,12 @@ const severityRank = severity => AUDIT_SEVERITIES.indexOf(severity);
 /** The advisory ID part of a GitHub advisory URL; any other URL is returned unchanged. */
 export const advisoryUrlId = url => url.replace(/^https:\/\/github\.com\/advisories\//, "");
 
+const AUDIT_COUNT_KEYS = [...AUDIT_SEVERITIES, "total"];
+const knownAuditCounts = counts => Object.fromEntries(AUDIT_COUNT_KEYS.map(key => [key, counts[key]]));
+
 function validateAuditCounts(counts) {
   const valid = isPlainObject(counts) &&
-    [...AUDIT_SEVERITIES, "total"].every(key => Number.isSafeInteger(counts[key]) && counts[key] >= 0) &&
+    AUDIT_COUNT_KEYS.every(key => Number.isSafeInteger(counts[key]) && counts[key] >= 0) &&
     AUDIT_SEVERITIES.reduce((sum, key) => sum + counts[key], 0) === counts.total;
   if (!valid) throw new Error("inconsistent npm audit vulnerability counts");
 }
@@ -109,9 +112,15 @@ function checkReachableSeverities(entries, own, dependents) {
   }
 }
 
+// The `npm audit --json` format of npm 7 and later, the only one read here.
+const AUDIT_REPORT_VERSION = 2;
+
 /** The advisory edges (`via` objects with name, url, severity and range) of an `npm audit --json` report. Throws
- * unless its counts, package references, explicit `isDirect` booleans and severities agree. */
+ * unless its version is 2 and its counts, package references, explicit `isDirect` booleans and severities agree. */
 export function auditAdvisories(audit) {
+  if (audit?.auditReportVersion !== AUDIT_REPORT_VERSION) {
+    throw new Error(`unsupported npm audit report version: ${JSON.stringify(audit?.auditReportVersion)}`);
+  }
   const counts = audit?.metadata?.vulnerabilities;
   validateAuditCounts(counts);
   if (!isPlainObject(audit.vulnerabilities)) throw new Error("npm audit vulnerability graph missing");
@@ -210,6 +219,7 @@ export function directAdvisoryIds(advisories, versions) {
 /** The audit policy of an `npm audit --json` report and the lock it audited:
  * its counts and observed advisory IDs classified against `baseline`, with the
  * high/critical IDs whose range covers a direct dependency's locked version.
+ * `observed` holds only the severity counts and their total.
  * `passed` when every observed ID is an assessed transitive one. Throws when
  * the report is malformed, or ("advisory applicability unevaluated") when the
  * lock, a range or a version cannot be read. */
@@ -218,7 +228,7 @@ export function registryAuditPolicy(audit, lock, baseline) {
   const policy = classifyRegistryAudit([...new Set(advisories.map(advisory => advisoryUrlId(advisory.url)))], baseline,
     directAdvisoryIds(advisories, directVersions(lock)));
   const passed = policy.assessedAdvisories.length === policy.observedAdvisories.length && policy.directAdvisories.length === 0;
-  return { schema: AUDIT_POLICY_SCHEMA, observed: audit.metadata.vulnerabilities, ...policy, passed };
+  return { schema: AUDIT_POLICY_SCHEMA, observed: knownAuditCounts(audit.metadata.vulnerabilities), ...policy, passed };
 }
 
 /** npm audit's exit code for `counts` at its default audit level, low: 1 when
@@ -272,11 +282,7 @@ let npmRequire;
 /** Loads the module `name` of the executing npm. Acceptance pins npm, so dependency grammar and advisory ranges are
  * read exactly as it reads them. */
 export function npmModule(name) {
-  if (!npmRequire) {
-    const npmEntry = process.env.npm_execpath ?? join(execFileSync("npm", ["root", "--global"],
-      { encoding: "utf8" }).trim(), "npm/bin/npm-cli.js");
-    npmRequire = createRequire(npmEntry);
-  }
+  npmRequire ??= createRequire(npmCliPath());
   return npmRequire(name);
 }
 
@@ -294,13 +300,14 @@ function registrySourceSpec(value) {
   } catch { return false; }
 }
 
-// The run's own registry: HTTPS, or the loopback Verdaccio the acceptance
-// script starts (reached as host.docker.internal from a non-Linux container).
+// The run's own registry: HTTPS, or HTTP to the Verdaccio container the acceptance script starts. The host reaches
+// that container on a loopback address; containers and image builds reach it as host.docker.internal, which
+// registry-container-registry.sh makes a network alias of that container on the run's own Docker network.
 export function consumerRegistry(value) {
   const registry = new URL(value);
   if (!(registry.protocol === "https:" || (registry.protocol === "http:" &&
       ["127.0.0.1", "localhost", "host.docker.internal"].includes(registry.hostname)))) {
-    throw new Error(`registry dependency policy needs an HTTPS or loopback registry, not ${value}`);
+    throw new Error(`registry dependency policy needs an HTTPS registry, or HTTP on 127.0.0.1, localhost or host.docker.internal, not ${value}`);
   }
   return { origin: registry.origin, path: registry.pathname.endsWith("/") ? registry.pathname : registry.pathname + "/" };
 }
@@ -358,6 +365,9 @@ const INSTALL_LIFECYCLE_SCRIPTS = ["preinstall", "install", "postinstall"];
 const MODULE_FILE_EXTENSIONS = [".js", ".json", ".node"];
 const MAX_LISTED_DIFFERENCES = 20;
 
+// npm and Node read a package.json as UTF-8 text and ignore a leading byte-order mark.
+const npmText = bytes => bytes.toString("utf8").replace(/^\uFEFF/, "");
+
 function parseJsonFile(text, path) {
   try { return JSON.parse(text); }
   catch (error) { throw new Error(`cannot parse ${path}: ${error.message}`, { cause: error }); }
@@ -370,7 +380,11 @@ function releaseCandidates(releaseSet, version) {
   const provenance = parseJsonFile(readFileSync(join(releaseSet, "release-provenance.json"), "utf8"), join(releaseSet, "release-provenance.json"));
   if (provenance?.version !== version) throw new Error(`release-provenance.json is not for version ${version}`);
   const candidates = CANDIDATE_NAMES.map(name => {
-    const bytes = readFileSync(join(releaseSet, `${name.slice(1).replace("/", "-")}-${version}.tgz`));
+    const tarball = join(releaseSet, `${name.slice(1).replace("/", "-")}-${version}.tgz`);
+    if (statSync(tarball).size > ARCHIVE_LIMITS.archiveBytes) {
+      throw new Error(`release tarball is larger than ${ARCHIVE_LIMITS.archiveBytes} bytes: ${tarball}`);
+    }
+    const bytes = readFileSync(tarball);
     const integrity = "sha512-" + createHash("sha512").update(bytes).digest("base64");
     const recorded = provenance.packages?.[name]?.integrity;
     if (recorded !== integrity) {
@@ -467,10 +481,13 @@ function installedCandidateModules(project, closure) {
       else if (item.name === "package.json") {
         const scope = { ...modules.get(directory), owner, generated: item.isSymbolicLink() };
         try {
-          const text = readFileSync(join(project, path), "utf8");
+          const text = npmText(readFileSync(join(project, path)));
           scope.manifest = JSON.parse(text);
           scope.unreadable = !isPlainObject(scope.manifest) || repeatsTopLevelKey(text);
-        } catch { scope.unreadable = true; }
+        } catch (error) {
+          scope.unreadable = true;
+          scope.readError = error.message;
+        }
         modules.set(directory, scope);
       }
     }
@@ -831,6 +848,8 @@ const npmErrorCode = text => {
 // candidate, by its location, lock entry or package.json, must be an
 // independently locked release archive at the candidate's own name. Nested
 // scopes, carried modules and file shadows have no such archive.
+// A package.json that can't be read or parsed is refused with its error; one that
+// repeats a top-level key may name a candidate to another reader, so it is refused as a copy.
 function authenticateCandidateInventory(closure, inventory, candidates, registry) {
   const errors = [...inventory.errors];
   for (const candidate of candidates) {
@@ -845,9 +864,13 @@ function authenticateCandidateInventory(closure, inventory, candidates, registry
     const identities = candidates.filter(candidate => names.some(name => namesCandidate(name, candidate.name)));
     if (!module.entry && (identities.length || module.unreadable)) {
       errors.push(module.generated ? `cannot authenticate an npm-generated package scope: ${location}`
+        : module.readError && !identities.length
+          ? `cannot read package.json carried in the archive of ${module.owner}: ${location}/package.json: ${module.readError}`
         : `cannot authenticate a candidate copy carried in the archive of ${module.owner}: ${location}`);
     } else {
-      if (module.unreadable) errors.push("cannot read an archive package scope: " + location);
+      if (module.unreadable) {
+        errors.push("cannot read an archive package scope: " + location + (module.readError ? ": " + module.readError : ""));
+      }
       for (const candidate of identities) {
         errors.push(...module.name === candidate.name
           ? releaseCopyErrors(location, closure.entries.get(location), candidate, registry)
@@ -875,15 +898,13 @@ function candidateIntegrityErrors({ manifestText, manifest, lock, registry, cand
   ];
 }
 
-// Checks the consumer at `projectPath`, installed by npm ci --ignore-scripts
+// Checks the consumer at `projectPath`, installed by npm install --ignore-scripts
 // and unused by any package code so far (such code could change the tree
 // after extraction), and writes its registry dependency report. Every
 // installed path must be its locked archive's and every candidate copy the
 // release in `releaseSet`; otherwise it throws listing each difference.
 function writeDependencyPolicyReport({ projectPath, registry, report, releaseSet, version }) {
   const project = realpathSync(projectPath);
-  // npm reads both files as UTF-8 text and ignores a leading byte-order mark.
-  const npmText = bytes => bytes.toString("utf8").replace(/^\uFEFF/, "");
   const manifestBytes = readFileSync(join(project, "package.json"));
   const manifestText = npmText(manifestBytes);
   const manifest = parseJsonFile(manifestText, join(project, "package.json"));
@@ -1073,7 +1094,8 @@ function requiredRuntimePackages(packages) {
     const entry = packages[location];
     const dependencies = entry.dependencies === undefined ? {} : entry.dependencies;
     const optional = entry.optionalDependencies === undefined ? {} : entry.optionalDependencies;
-    if (!isPlainObject(dependencies) || !isPlainObject(optional)) {
+    const development = location !== "" || entry.devDependencies === undefined ? {} : entry.devDependencies;
+    if (!isPlainObject(dependencies) || !isPlainObject(optional) || !isPlainObject(development)) {
       errors.push(`malformed generated lock dependencies: ${location || "<root>"}`);
       continue;
     }
@@ -1084,7 +1106,8 @@ function requiredRuntimePackages(packages) {
         continue;
       }
       // npm lets optionalDependencies override a same-named dependencies entry.
-      if (Object.hasOwn(optional, name)) continue;
+      // A root devDependencies entry does too: the lock marks the package dev, and --omit=dev leaves it out.
+      if (Object.hasOwn(optional, name) || Object.hasOwn(development, name)) continue;
       const target = resolveLockedDependency(packages, location, name);
       if (target === null || packages[target].dev === true || packages[target].link === true) {
         errors.push(`unresolved required dependency ${name} from ${location || "<root>"}`);
@@ -1220,7 +1243,11 @@ function policySourceReader(read) {
 // A generated lock names its packages, with the root project's entry; one
 // without them describes no installation for any gate it feeds.
 const generatedLock = lock => isPlainObject(lock?.packages) && isPlainObject(lock.packages[""]);
+// A violation as registryDependencyViolations records it; its value is the offending JSON value, or null.
+const dependencyViolation = violation => isPlainObject(violation) && typeof violation.location === "string" &&
+  typeof violation.field === "string" && Object.hasOwn(violation, "value");
 const closedDependencyPolicy = report => report?.schema === DEPENDENCY_POLICY_SCHEMA && Array.isArray(report.violations) &&
+  report.violations.every(dependencyViolation) &&
   report.passed === (report.violations.length === 0);
 // The problems an `npm sbom` error log reports: every `npm error` line except
 // the first error code, empty lines and the log-location footer. A line outside
@@ -1356,8 +1383,36 @@ export function classifyPolicyChecks(summary, baseline) {
   };
 }
 
+const exited = ({ exitCode, code }) => `exited ${JSON.stringify(exitCode)} with error code ${JSON.stringify(code)}`;
+
+// Why engineState blocks other than by a listed violation; [] when only the violations decide.
+function engineBlockers(engine) {
+  if (!engine || Array.isArray(engine.incomplete)) return [];
+  if (engine.scanComplete !== true || !Array.isArray(engine.violations)) return ["engine scan of the lock incomplete"];
+  const count = engine.violations.length, listed = `the lock scan lists ${count} engine ${count === 1 ? "violation" : "violations"}`;
+  if (engine.exitCode === 1 && engine.code === "EBADENGINE") {
+    return engine.violations.some(violation => violation?.package === engine.reportedPackage) ? []
+      : [`npm ci reported package ${JSON.stringify(engine.reportedPackage ?? null)}, which the lock scan does not list`];
+  }
+  const lockSync = engine.exitCode === 1 && engine.code === "EUSAGE";
+  if (lockSync && engine.lockSyncFailed !== true) return [`npm ci ${exited(engine)}, without its lock sync error`];
+  if (!lockSync && !(engine.exitCode === 0 && engine.code === null)) return [`npm ci ${exited(engine)}`];
+  return count === 0 ? [] : [`npm ci ${exited(engine)}, but ${listed}`];
+}
+
+// Why sbomState blocks other than by a listed problem; [] when only the problems decide.
+function sbomBlockers(sbom) {
+  if (!sbom || Array.isArray(sbom.incomplete)) return [];
+  if (!Array.isArray(sbom.problems)) return ["npm sbom problem list missing"];
+  const count = sbom.problems.length;
+  if (sbom.exitCode === 1 && sbom.code === "ESBOMPROBLEMS") return count > 0 ? [] : [`npm sbom ${exited(sbom)}, but lists no problem`];
+  if (sbom.exitCode === 0 && sbom.code === null) return count === 0 ? [] : [`npm sbom ${exited(sbom)}, but lists ${count} ${count === 1 ? "problem" : "problems"}`];
+  return [`npm sbom ${exited(sbom)}`];
+}
+
 /** The findings of each blocked gate in `blocked` that the #191 baseline does
- * not record, and the sources it lacks, so a blocked run's log names them.
+ * not record, the sources it lacks, and for the engine and SBOM gates an npm
+ * result that blocks by itself, so a blocked run's log names them.
  * Diagnostic only: it decides nothing. */
 export function unlistedPolicyFindings(summary, baseline, blocked) {
   const findings = summary?.securityGate?.findings ?? {};
@@ -1374,10 +1429,11 @@ export function unlistedPolicyFindings(summary, baseline, blocked) {
       ...(Array.isArray(inventory.errors) ? inventory.errors.map(error => `inventory error: ${String(error)}`) : []),
       ...(Array.isArray(inventory.missing) ? inventory.missing.map(item => `missing: ${JSON.stringify(item)}`) : []),
       ...outside(findings.productionImageDependencies, known.productionImageDependencies, imageIdentity)],
-    engineStrict: () => [...incomplete(findings.engine),
+    engineStrict: () => [...incomplete(findings.engine), ...engineBlockers(findings.engine),
       ...outside(findings.engine?.violations, known.engineViolations, engineIdentity)],
-    lockSbom: () => [...incomplete(findings.lockSbom), ...outside(findings.lockSbom?.problems, known.lockSbomProblems, sbomIdentity)],
-    physicalSbom: () => [...incomplete(findings.physicalSbom),
+    lockSbom: () => [...incomplete(findings.lockSbom), ...sbomBlockers(findings.lockSbom),
+      ...outside(findings.lockSbom?.problems, known.lockSbomProblems, sbomIdentity)],
+    physicalSbom: () => [...incomplete(findings.physicalSbom), ...sbomBlockers(findings.physicalSbom),
       ...outside(findings.physicalSbom?.problems, known.physicalSbomProblems, sbomIdentity)],
   };
   return Object.fromEntries(blocked.filter(name => name in named).map(name => [name, named[name]()]));
@@ -1499,10 +1555,10 @@ function invalidateReport(output, inputs) {
   rmSync(output, { force: true });
 }
 
-function annotate(result) {
-  if (result.exitCode !== 0 && result.exitCode !== 4) {
-    process.stdout.write(`::error title=Registry/container acceptance ${result.failureClass} failure::${result.message}\n`);
-  }
+// Workflow commands end at a line break and decode %.
+const annotationText = message => message.replace(/[\r\n%]/g, " ");
+function annotateFailure({ failureClass, message }) {
+  process.stdout.write(`::error title=Registry/container acceptance ${failureClass} failure::${message}\n`);
 }
 
 // The modes that read an acceptance summary; a bare path classifies one.
@@ -1515,6 +1571,7 @@ const entryPath = (() => { try { return realpathSync(process.argv[1]); } catch {
 if (entryPath !== null && entryPath === realpathSync(fileURLToPath(import.meta.url))) {
   const [mode] = process.argv.slice(2);
   if (mode === "--audit-policy") {
+    // Exit 0 means the report was written, not that the audit passed: read `passed` in the report.
     const [auditPath, lockPath, output] = process.argv.slice(3);
     if (!auditPath || !lockPath || !output) {
       throw new Error("usage: --audit-policy <npm-audit.json> <generated-package-lock.json> <output>");
@@ -1537,6 +1594,10 @@ if (entryPath !== null && entryPath === realpathSync(fileURLToPath(import.meta.u
     const [input, output] = process.argv.slice(3);
     if (!input || !output) throw new Error("usage: --policy-findings <evidence-directory> <output>");
     invalidateReport(output, [input, ...POLICY_SOURCES.map(name => join(input, name))]);
+    // A missing source is recorded as incomplete, so a missing directory would read as a run without any evidence.
+    if (!statSync(input, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error(`--policy-findings: the evidence directory does not exist or is not a directory: ${input}`);
+    }
     const read = name => readEvidence(join(input, name));
     atomicWriteJson(output, extractPolicyFindings(read));
   } else if (mode === "--failure-summary") {
@@ -1551,14 +1612,22 @@ if (entryPath !== null && entryPath === realpathSync(fileURLToPath(import.meta.u
     const summary = failureSummary({ stage, exitCode: Number(exitCode), read });
     atomicWriteJson(join(stageDirectory, "acceptance-summary.json"), summary);
     const evidence = summary.failureEvidence.length ? `; ${summary.failureEvidence[0]}` : "";
-    annotate({ exitCode: summary.exitCode, failureClass: summary.failureClass,
-      message: `stopped at stage ${stage} with exit ${exitCode}${evidence}`.replace(/[\r\n%]/g, " ") });
+    // The exit status is the failed stage's own, so 4 is a failure here, not a disposition's warning.
+    annotateFailure({ failureClass: summary.failureClass,
+      message: annotationText(`stopped at stage ${stage} with exit ${exitCode}${evidence}`) });
   } else if (typeof mode === "string" && (SUMMARY_MODES.includes(mode) || !mode.startsWith("--"))) {
     const drift = mode === "--audit-drift";
     const record = mode === "--record";
     const summaryPath = drift || record ? process.argv[3] : mode;
     if (!summaryPath) throw new Error(`usage: ${mode} <acceptance-summary.json>`);
-    const summary = JSON.parse(readRequiredEvidence(summaryPath));
+    let summary;
+    try { summary = JSON.parse(readRequiredEvidence(summaryPath)); } catch (error) {
+      const message = annotationText(`cannot read the acceptance summary ${summaryPath}: ${error.message}`);
+      if (drift) process.stdout.write(`::warning title=Registry audit advisory drift::${message}\n`);
+      else annotateFailure({ failureClass: "functional", message });
+      process.stderr.write(`${message}\n`);
+      process.exit(3);
+    }
     // Unset means fail closed; only the pull_request acceptance job sets warn.
     const unlistedAdvisories = process.env.DACS_UNLISTED_ADVISORIES || "fail";
     const result = drift ? registryAuditDriftDisposition(summary)
@@ -1588,7 +1657,7 @@ if (entryPath !== null && entryPath === realpathSync(fileURLToPath(import.meta.u
     if (drift && result.evaluated === false) {
       process.stdout.write(`::warning title=Registry audit advisory drift::${result.message}\n`);
     }
-    if (!drift) annotate(result);
+    if (!drift && result.exitCode !== 0 && result.exitCode !== 4) annotateFailure(result);
     (result.exitCode === 0 ? process.stdout : process.stderr).write(`${result.message}\n`);
     process.exit(result.exitCode);
   } else {

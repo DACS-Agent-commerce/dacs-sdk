@@ -9,7 +9,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from '
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as core from '@kynesyslabs/dacs';
-import { agentFixture, fixtureProposal } from './helpers/seller-agent-isolated-fixture.mjs';
+import { firstPayment,  agentFixture, fixtureProposal } from './helpers/seller-agent-isolated-fixture.mjs';
 import { countedKeyRoles } from './helpers/counted-key-roles.mjs';
 import { JOBS } from './helpers/bilateral-vet-fixture.mjs';
 import { seller as sellerKey, NOW } from './helpers/protocol-fixture.mjs';
@@ -23,7 +23,7 @@ import { createSellerAgent } from '../src/dacs/seller-agent.mjs';
 
 const AGREEMENT_PREFIX = 'dacs-payee-bound-agreement:v1:';
 const ANCHOR_PREFIX = anchorWriteMessage('', '').slice(0, -1);
-const PAYMENT_TX = 'a'.repeat(64);
+const PAYMENT_TX = firstPayment;
 // The durable responder's worker lease, which a killed worker leaves behind (60 s, with a margin).
 const RESPONDER_LEASE_MS = 61_000;
 const CUT_CHILD = new URL('./helpers/sign-once-cut-child.mjs', import.meta.url);

@@ -14,7 +14,8 @@ const OPERATION_STATE_FIELDS = ['preparedVerification', 'protocol'];
 const PROTOCOL_STATE_FIELDS = ['stage', 'revision', 'notSaved', 'listing', 'agreement', 'commitment', 'claim', 'paymentEvidence',
   'delivery', 'bundle', 'nativeEvidence', 'attempts', 'deliveryDeadline', 'storageGap', 'agreementContext'];
 // Signatures are matched by name, whatever record holds them; rootBinding is the DACS-1 session-key
-// presentation's root signature, the one Standard signature field not named as one.
+// presentation's root signature, the one Standard signature field not named as one. The rule also drops
+// a Solana transaction ID, which the Standard names `signature` (ChainTxRef in src/artifacts/types.ts).
 const SIGNATURE_KEY = /signature/i;
 const SIGNING_MATERIAL_KEYS = new Set(['payload', 'message', 'agreementMessage', 'anchorMessage', 'rootBinding', 'planned', 'buyerBundle', 'rawTransaction']);
 
@@ -109,7 +110,8 @@ export function projectDiagnostic(value) {
  * Projects a saved purchase operation: only the listed state fields are kept, then the limits apply.
  * A state or protocol state that is not a plain record projects as an empty record.
  * @throws {TypeError} when operation is not a plain record
- * @returns {object} a fresh operation without planned requests, bundles to sign, identities or delegations
+ * @returns {object|string} a fresh operation without planned requests, bundles to sign, identities or delegations,
+ *   or DIAGNOSTIC_OMITTED when the operation has more fields than DIAGNOSTIC_LIMITS.collectionItems
  */
 export function projectDiagnosticOperation(operation) {
   if (!isPlainRecord(operation)) throw new TypeError('a diagnostic operation must be a plain record');

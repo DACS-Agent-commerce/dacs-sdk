@@ -47,7 +47,7 @@ async function readCapped(response, maxBytes, signal) {
   } finally { reader?.releaseLock(); }
 }
 
-export async function fetchBoundedJson(url, { fetchImpl = globalThis.fetch, method = 'GET', body, timeoutMs, maxBytes, expectedOrigin, headers = {} }) {
+export async function fetchBoundedJson(url, { fetchImpl = globalThis.fetch, method = 'GET', body, timeoutMs, maxBytes, expectedOrigin, headers = {}, onBytes }) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_OUTBOUND_BYTES) throw new OutboundError('invalid', 'request byte limit must be an integer from 1 to 10000000');
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_OUTBOUND_TIMEOUT_MS) throw new OutboundError('invalid', 'request timeout must be a positive bounded integer');
   const signal = AbortSignal.timeout(timeoutMs);
@@ -85,6 +85,7 @@ export async function fetchBoundedJson(url, { fetchImpl = globalThis.fetch, meth
     throw new OutboundError('invalid', 'upstream did not return JSON');
   }
   const text = await readCapped(response, maxBytes, signal);
+  onBytes?.(text.byteLength);
   try {
     return admitRawJson(text, { maxBytes });
   } catch (cause) {

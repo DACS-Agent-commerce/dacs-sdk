@@ -10,6 +10,7 @@ import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../dacs/demos-sr2-adapter.mjs';
 import { observedTransferMatches } from '../dacs/native-payment-evidence-consumer.mjs';
 import { agreementTerms } from '../dacs/purchase-protocol.mjs';
+import { requestChainCheck } from '../dacs/request-chain-check.mjs';
 import { verifyRevocationMarkerProof } from '../dacs/revocation-absence-proof.mjs';
 import { REPLY_LIMIT_CODE, SELLER_PROFILE } from '../dacs/session-admission.mjs';
 import { OperationError } from '../operations.mjs';
@@ -201,13 +202,13 @@ export function createNodeChainReaders(inputs) {
     const rpcUrl = selectedNodeEndpoint(transport.pins.endpoint, { chainIdentity: binding.profile.chainIdentity });
     if (rpcUrl === null) throw new OperationError('node_endpoint_refused', 'the bound node endpoint is not a canonical node root');
     const adapter = createDemosSr2Adapter({ rpcUrl, journal: createReadOnlyDemosSr2Journal(), sourceCapability: transport, binding, observeIdentity,
-      ownWriter: claim(), now: () => clock.now() });
+      ownWriter: claim(), now: () => clock.now(), chainCheck: requestChainCheck });
     adapters.set(transport, adapter);
     return adapter;
   }
   // The SR-2 adapter's authenticated present read of the marker, with its `artifact` and its `demosEvidence.nativeAddress`.
-  async function readMarker(session, logicalAddress) {
-    const read = await markerAdapter(session).read(logicalAddress, { expectedWriter: claim() });
+  async function readMarker(session, logicalAddress, signal) {
+    const read = await markerAdapter(session).read(logicalAddress, { expectedWriter: claim(), signal });
     if (read?.status !== 'present') throw new OperationError('revocation_marker_unverified', 'the revocation marker does not read back');
     return read;
   }
@@ -230,7 +231,7 @@ export function createNodeChainReaders(inputs) {
   async function revocationSurfaces({ listingPin }, session, ends, signal) {
     const seller = claim(), logicalAddress = revocationAddress(seller, listingPin);
     let read;
-    try { read = await untilAborted(() => readMarker(session, logicalAddress), ends); } catch (error) {
+    try { read = await untilAborted(() => readMarker(session, logicalAddress, ends), ends); } catch (error) {
       if (ends.aborted && error === ends.reason) throw error;
       return [{ kind: 'catalog', status: 'active', readStatus: 'unavailable', readFailureReason: failureReason(error) }];
     }
@@ -244,10 +245,15 @@ export function createNodeChainReaders(inputs) {
   }
 
   // One admission method: the session first, then its own input check, then the read within the caller's deadline and byte limit.
-  const admissionMethod = (requires, read) => async (query, { signal, timeoutMs, maxBytes } = {}) => {
+  const admissionMethod = (requires, read, stopOnExit = false) => async (query, { signal, timeoutMs, maxBytes } = {}) => {
     const session = bound();
     requires?.();
-    return withinBytes(await withinDeadline(() => read(query, session, signal), { signal, timeoutMs }), maxBytes, admissionTooLarge);
+    // The direct marker read also needs to stop its pages when boundedCall times out.
+    const stop = stopOnExit ? new AbortController() : null;
+    const ends = stop && signal ? AbortSignal.any([signal, stop.signal]) : stop?.signal ?? signal;
+    try {
+      return withinBytes(await withinDeadline(() => read(query, session, ends), { signal, timeoutMs }), maxBytes, admissionTooLarge);
+    } finally { stop?.abort(); }
   };
   const requireEnrollment = () => { if (typeof participantImplementations?.entriesFor !== 'function') throw readerInputMissing('participantImplementations'); };
   const sessionAdmission = Object.freeze({
@@ -274,12 +280,12 @@ export function createNodeChainReaders(inputs) {
         return withinBytes(await revocationSurfaces(query, session, ends, signal), maxBytes, admissionTooLarge);
       } finally { surface.clear(); }
     },
-    readRevocationMarker: admissionMethod(null, async (markerAnchor, session) => {
+    readRevocationMarker: admissionMethod(null, async (markerAnchor, session, signal) => {
       if (typeof markerAnchor?.locator !== 'string' || !markerAnchor.locator.startsWith(`dacs1-revoked:${encodeAddressSegment(claim())}:`)) {
         throw new OperationError('revocation_marker_unverified', 'the marker anchor is not one of this seller\'s revocation addresses');
       }
-      return (await readMarker(session, markerAnchor.locator)).artifact;
-    }),
+      return (await readMarker(session, markerAnchor.locator, signal)).artifact;
+    }, true),
   });
 
   // The payment reading for `query` from the retained session and a fresh observation of its payment transfer.
@@ -300,7 +306,9 @@ export function createNodeChainReaders(inputs) {
     const txHash = work.txHash, committedAt = session.commitment?.committedAt;
     if (typeof txHash !== 'string' || typeof retained.txHash !== 'string' || retained.txHash.toLowerCase() !== txHash) throw paymentUnverified('the retained payment reference does not name its transfer');
     if (!Number.isSafeInteger(committedAt)) throw paymentUnverified('the retained commitment has no time');
-    const observed = await transport.chainReader().observeTransfer(txHash, { signal });
+    // Each reading checks the chain itself, once for all its node reads, and shares no check with the request or an earlier reading.
+    const thisReading = Object.freeze({});
+    const observed = await transport.chainReader({ chainCheck: () => thisReading }).observeTransfer(txHash, { signal });
     if (observed?.status !== 'included' || observed.blockNumber !== retained.blockNumber
       || !observedTransferMatches(observed, { txHash, terms: agreementTerms(session.agreement), committedAt })) {
       throw paymentUnverified(`the payment transfer is not the Agreement's executed payment (${observed?.status ?? 'no answer'})`);

@@ -24,7 +24,7 @@ test("required build CI runs the workflow contract regression", () => {
 });
 
 test("build CI runs on pushes to main and phase0-completion only", () => {
-  assert.deepEqual(ci.on.push.branches, ["main", "phase0-completion"]);
+  assert.deepEqual(ci.on.push, { branches: ["main", "phase0-completion"] });
 });
 
 test("build CI builds the Node host kit before any step that runs the client tests", () => {
@@ -46,7 +46,7 @@ test("required build CI builds the Node host kit before it prepares the seller c
 
 test("main, pull requests and merge queues prepare on the three pinned Node versions", () => {
   for (const event of ["push", "pull_request", "merge_group", "workflow_dispatch"]) assert.ok(Object.hasOwn(workflow.on, event));
-  assert.ok(workflow.on.push.branches.includes("main"));
+  assert.deepEqual(workflow.on.push, { branches: ["main"] });
   assert.ok(release);
   assert.equal(release.if, undefined);
   assert.ok(!release["continue-on-error"]);

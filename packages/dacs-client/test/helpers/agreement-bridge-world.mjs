@@ -6,7 +6,7 @@ export const SECOND_JOB = '01M5YKPJG0248H248H248H249A';
 export const reply = body => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
 
 // The scripted node plus what a full native readback needs: the name index, the block's validation data and the
-// created program. `unavailable` makes the transaction read fail; `networkFee` replaces the node's network fee.
+// created program. Each block has the node's own hash and names the one before it. `unavailable` makes the transaction read fail; `networkFee` replaces the node's network fee.
 export function readableNode(node, chainIdentity) {
   const control = { unavailable: false, networkFee: undefined };
   node.intercept = async row => {
@@ -21,16 +21,19 @@ export function readableNode(node, chainIdentity) {
     if (message === 'getNetworkParameters' && control.networkFee !== undefined) return reply(ok({ networkFee: control.networkFee, rpcFee: 0, additionalFee: 0 }));
     if (message === 'searchStoragePrograms') return reply(ok(created.filter(tx => tx.content.data[1].programName === data.query)
       .map(tx => ({ storageAddress: tx.content.to, programName: tx.content.data[1].programName }))));
-    if (message === 'getBlockByNumber' && data.blockNumber > 0) return reply(ok({ number: data.blockNumber, status: 'confirmed', hash: 'b'.repeat(64),
-      content: { timestamp: T0 / 1000, previousHash: chainIdentity, ordered_transactions: [...node.applied.keys()] }, validation_data: { TEST: 'single-node-observation', chainIdentity } }));
+    if (message === 'getBlockByNumber' && data.blockNumber > 0) return reply(ok({ number: data.blockNumber, status: 'confirmed', hash: node.blockHash(data.blockNumber),
+      content: { timestamp: T0 / 1000, previousHash: data.blockNumber === 1 ? chainIdentity : node.blockHash(data.blockNumber - 1), ordered_transactions: [...node.applied.keys()] }, validation_data: { TEST: 'single-node-observation', chainIdentity } }));
     return undefined;
   };
   return control;
 }
 
+// A node of the listed build with an execution window: only such a build can close a signed or called request.
+export const listedBuild = Object.freeze({ version: '1.0.0-rc.33', room10: true });
+
 export const agreementConfiguration = w => ({ rpcUrl: w.owner.local.endpoint, network: w.session.wallet.getWriteProfile().network, journal: w.journal, sourceCapability: w.session.transport });
 
-export async function agreementInput(w, jobId) {
-  const raw = (await agreementRequest(w, { complete: true, ...(jobId ? { jobId } : {}) })).params[0];
+export async function agreementInput(w, jobId, { deadline } = {}) {
+  const raw = (await agreementRequest(w, { complete: true, deadline, ...(jobId ? { jobId } : {}) })).params[0];
   return { writer: raw.owner, artifactKind: 'Agreement', logicalAddress: raw.logicalAddress, artifact: raw.transaction.content.data[1].data };
 }

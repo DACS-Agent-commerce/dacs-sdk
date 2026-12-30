@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fixtureListing } from './fixtures/listings.mjs';
-import { anchorFixture, signSdkCreate } from './helpers/anchor-isolated-fixture.mjs';
+import { anchorFixture, recordCommitmentApprovals, signSdkCreate } from './helpers/anchor-isolated-fixture.mjs';
 import { seller } from './helpers/protocol-fixture.mjs';
 import { testRunCreate } from './helpers/agent-signing.mjs';
 import { createDevnetDemoListingPublisher } from '../src/devnet-demo/listing.mjs';
@@ -14,13 +14,14 @@ const railAuthority = () => ({ trustPhase: 'PA-1', trustPolicyAcceptsPA1: true, 
 
 test('a stop requested as the Listing\'s retained recovery resend opens its pass sends nothing, and the publisher rejects with the readback\'s reason', async () => {
   const w = await anchorFixture({ artifactKinds: ['Listing'], signRpc: async () => 'TEST rpc authentication', now: () => NOW });
+  recordCommitmentApprovals(w);
   const resends = [];
   w.source.observeBinding = async () => {};
   w.source.binding = async () => ({ disposition: 'pending' });
   w.source.recoverStorageWrite = async ({ signedTransaction }) => { resends.push(signedTransaction); };
   // The first publication's CREATE is signed and kept by the wallet, and its answer is lost, so it stays issued and pending.
   w.controls.request = async (request) => {
-    const signedTransaction = await signSdkCreate(request.transaction);
+    const signedTransaction = await signSdkCreate(request.transaction, { referenceBlock: 1 });
     await w.journal.put('demo/wallet/lane', { stage: 'broadcast-started', hash: signedTransaction.hash, signedTransaction });
     return { success: false, error: { code: 'outcome_unknown', message: 'TEST answer lost' } };
   };

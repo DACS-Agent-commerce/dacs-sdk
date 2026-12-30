@@ -8,7 +8,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { withSeller } from './seller-stand-in.mjs';
+import { connectorFromFetch } from './seller-https-rig.mjs';
 import { observeCompletedPurchase } from './completed-purchase-observer.mjs';
+import { walletPaymentContent } from './signed-transfer.mjs';
 
 const api = await import('../../src/index.mjs');
 const { forwardDiscovery } = await import('./discovery-connector-loader.mjs');
@@ -20,6 +22,7 @@ const { buyer, seller: writer } = await import('../../../dacs-seller/test/helper
 const { FIXTURE_ENDPOINT: sellerOrigin } = await import('../../../dacs-seller/test/helpers/wire-buyer.mjs');
 const { TEST_CONNECTION, authorityReader } = await import('../../../dacs-seller/test/helpers/wire-authority-fixture.mjs');
 const { signSdkCreate } = await import('../../../dacs-seller/test/helpers/anchor-isolated-fixture.mjs');
+const { BARE_HASH_DOMAIN } = await import('../../src/dacs/transaction-signature-domain.mjs');
 const { openDatabase } = await import('./purchase-integrity-database.mjs');
 const { openDurableWalletJournal } = await import('../../src/wallet/durable-journal.mjs');
 const { walletLane, walletLaneKey } = await import('../../src/wallet/wallet-lane.mjs');
@@ -28,6 +31,11 @@ const { createEffectHistory } = await import('../../src/wallet/effect-history.mj
 const { createDevnetDemoDeliveryCapability } = await import('../../src/devnet-demo/native-delivery.mjs');
 const { purchaseSupport } = await import('../../src/dacs/listing.mjs');
 const { readOnlyBoundary } = await import('./read-only-boundary.mjs');
+
+// Approvals and approval links end on the later of the purchase clock and the computer's own. Here the computer's clock runs on from
+// a day before the world's, so the world's clock decides whenever the test runs.
+const computerNow = Date.now, loadedAt = computerNow();
+Date.now = () => WORLD_TIME - 86400000 + computerNow() - loadedAt;
 
 const authority = 'TEST-completed-purchase';
 const feeCeilingOs = api.PAID_WRITE_FEE_CEILING_OS;
@@ -79,7 +87,8 @@ function buyerWallet({ events, node, source, journal, now, after }) {
     const tx = structuredClone(approved.transaction);
     tx.content.from_ed25519_address = buyer.address;
     const signed = await signSdkCreate(tx, { writer: buyer, postFork: true });
-    const row = { approved, signedTransaction: signed, hash: signed.hash, nonce: signed.content.nonce, networkBinding: await source.observeBinding() };
+    const row = { approved, signedTransaction: signed, hash: signed.hash, nonce: signed.content.nonce,
+      signatureDomain: BARE_HASH_DOMAIN, networkBinding: await source.observeBinding() };
     await journal.put(walletLaneKey(lane), { ...row, stage: 'broadcast-started' });
     node.receive(JSON.stringify(signed));
     await journal.put('devnet/native-transfer/' + signed.hash, { ...row, stage: 'broadcast-accepted' });
@@ -90,7 +99,15 @@ function buyerWallet({ events, node, source, journal, now, after }) {
     events.payment = request;
     events.attempts++;
     if (events.losePayment) throw failure('unknown');
-    const content = { ...payload.content, from_ed25519_address: buyer.address };
+    const read = async message => {
+      const result = await node.fetch(source.pins.endpoint, { method: 'POST',
+        body: JSON.stringify({ method: 'nodeCall', params: [{ message, data: {} }] }) });
+      const answer = await result.json();
+      assert.equal(answer.result, 200);
+      return answer.response;
+    };
+    const fees = await read('getNetworkParameters');
+    const content = { ...walletPaymentContent(payload.content, fees), reference_block: await read('getLastBlockNumber') };
     const hash = sha256Hex(JSON.stringify(content));
     const signed = { content, hash, signature: { type: 'ed25519', data: '0x' + signature(hash) } };
     if (events.withholdPayment) {
@@ -198,7 +215,8 @@ function openBuyer({ node, seller, directory, binding, now, reachHost, register,
     nativeAgreementPayment: source, nativePaymentEvidence: api.createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability: source, now }),
     nativeSellerCommitment: api.createDevnetNativeCommitmentCapability(seller.commitmentOptions), sellerTransport };
   const common = { db, store, ops, coordinates, admission, chain, now, stopped, feeCeilingOs };
-  const protocol = (kind = 'demDeliveryContext', passiveOnly = false) => withSeller(reachHost, () => {
+  const connector = events.replyTimers ? connectorFromFetch(reachHost, events.replyTimers) : reachHost;
+  const protocol = (kind = 'demDeliveryContext', passiveOnly = false) => withSeller(connector, () => {
     const dacsProtocol = { ...options };
     if (kind === 'agreementContext') dacsProtocol.agreementContext = { authority: 'test', resolve: refuse };
     if (kind === 'demDeliveryContext') {
@@ -222,6 +240,10 @@ function openBuyer({ node, seller, directory, binding, now, reachHost, register,
   return { inputs, db, protocol, operation: () => events.prepared ? ops.get(accounts.accountId, events.prepared.id) : null };
 }
 
+// Purchase expiry also reads Date.now(). Overlapping worlds share the same starting
+// time and advance independently, so restore the wall clock when the last one closes.
+let openWorlds = 0, wallNow;
+
 async function build(options = {}) {
   const t = closers();
   const closed = [];
@@ -230,6 +252,11 @@ async function build(options = {}) {
     closed.push(name);
   };
   try {
+    if (openWorlds++ === 0) {
+      wallNow = Date.now;
+      Date.now = () => WORLD_TIME;
+    }
+    t.after(() => { if (--openWorlds === 0) Date.now = wallNow; });
     options.registerCloser?.(t);
     const directory = realpathSync(mkdtempSync(join(tmpdir(), 'purchase-')));
     t.after(track('directory', () => rmSync(directory, { recursive: true, force: true })));
@@ -307,10 +334,11 @@ async function build(options = {}) {
           const used = await forward(host.url + path, { ...init, body: canonicalize(rival) });
           assert.equal(used.status, 200);
         } else if (events.reject === route) advance += 600001;
-        sent.push({ id: body.requestId, route, digest: sha256Hex(init.body) });
+        sent.push({ id: body.requestId, route, digest: sha256Hex(init.body), replayOnly: init.headers?.['x-dacs-replay-only'] });
       }
       events.paths.push(path);
       const response = await forward(url.replace(sellerOrigin, host.url), init);
+      if (route === 'commands' && options.onCommandReply) await options.onCommandReply(JSON.parse(init.body).body.route, response.status);
       if (route === 'commands' && JSON.parse(init.body).body.route === DACS_SELLER_HTTP_PATHS.commitments && response.ok) {
         try { events.reach('after'); } catch { /* the answer is lost below */ }
       }
@@ -419,12 +447,12 @@ async function build(options = {}) {
         }
       },
       pause: point => { events.pause = point; },
-      async reopen() {
+      async reopen(buyerBinding = binding) {
         await buyerScope?.close();
         const mode = buyerScope ? 'open' : 'create';
         buyerScope = closers();
         const register = (name, close) => buyerScope.after(track(name, close));
-        Object.assign(world, openBuyer({ node, seller, directory, binding, now, reachHost, register, mode }));
+        Object.assign(world, openBuyer({ node, seller, directory, binding: buyerBinding, now, reachHost, register, mode }));
       } };
     t.after(() => buyerScope?.close());
     await world.reopen();

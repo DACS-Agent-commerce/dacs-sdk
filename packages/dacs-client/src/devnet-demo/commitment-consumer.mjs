@@ -16,9 +16,9 @@ export function createDevnetNativeCommitmentCapability({authority,binding,anchor
 export function devnetNativeCommitmentConfig(value){if(value==null)return null;if(!capabilities.has(value))throw new TypeError('native seller commitment requires a constructed capability');return value;}
 
 
-// the source change: a purchase ends rejected only on an authenticated contradiction. That
-// is a signature the plugin's own verifier finds invalid (the SDK's
-// CounterpartyError, for the commitment or the Agreement), or a permanent SDK
+// The caller must first verify the local Agreement and Listing binding and
+// reach the SDK's record lookup. Only then can a CounterpartyError describe
+// the commitment signature. Another basis for rejection is a permanent SDK
 // fault together with a contradiction the plugin authenticated itself: its
 // anchor answered the receipt proof invalid, which it answers only for a
 // seller-signed record that contradicts the commitment (receiptContradicted),

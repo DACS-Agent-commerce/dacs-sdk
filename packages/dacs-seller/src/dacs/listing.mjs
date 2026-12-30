@@ -10,6 +10,7 @@
 //  - validateListingArtifact dependency wiring is adapted from
 //    agent-commerce-demo v2/live/sdk-admission.mjs (ab41d3a).
 //  - Identity bundle shape is adapted from agent-commerce-demo lib/workflow.mjs identity().
+import { assertNewText } from '../util/combining.mjs';
 import {
   canonicalize,
   contentHash,
@@ -19,7 +20,6 @@ import {
   ed25519Verify,
   publicKeyFromRaw,
   canonicalDemosAgentPublicKey,
-  sameCanonicalClaimIdentity,
   identityBundleHash,
   isIdentityBundle,
   isListingDraft,
@@ -30,7 +30,7 @@ import {
   DACS_STANDARD_PIN,
   VERSION as DACS_SDK_VERSION,
 } from '@kynesyslabs/dacs';
-import { addressForClaim, claimForAddress, decodeSignature, isCanonicalEd25519Signature, isSmallOrderPublicKey } from './demos-claims.mjs';
+import { addressForClaim, claimForAddress, claimIdentityMatcher, decodeSignature, isCanonicalEd25519Signature, isSmallOrderPublicKey } from './demos-claims.mjs';
 import { OS_INTEGER } from './chain.mjs';
 import { MAX_STORAGE_ARTIFACT_BYTES } from './wallet-transactions.mjs';
 import { OperationError } from '../operations.mjs';
@@ -58,6 +58,11 @@ export function utf8(bytes) {
 // Wallets sign raw UTF-8 messages; DACS signed_bytes are UTF-8(separator || hex hash),
 // so the wallet message is exactly that string.
 export function listingSigningMessage(draft) {
+  assertNewText(draft);
+  return storedListingMessage(draft);
+}
+
+export function storedListingMessage(draft) {
   return utf8(signedBytes(LISTING_SEPARATOR, contentHash(draft)));
 }
 
@@ -124,7 +129,14 @@ export function normalizeDemAmount(value) {
   return { amount, amountOs: os };
 }
 
-export function buildListingDraft({
+export function buildListingDraft(input) {
+  assertNewText(input);
+  const draft = rebuildListingDraft(input);
+  assertNewText(draft);
+  return draft;
+}
+
+export function rebuildListingDraft({
   identityBundle,
   displayName,
   publicEndpoint,
@@ -141,6 +153,10 @@ export function buildListingDraft({
   expectedSizeBytes,
 }) {
   const { amount } = normalizeDemAmount(priceDem);
+  const tagCount = Array.isArray(tags) ? tags.length : undefined;
+  if (!Number.isInteger(tagCount) || tagCount < 0 || tagCount > 16) {
+    throw new Error('the pinned SDK rejected this listing draft');
+  }
   const draft = {
     dacsVersion: '1',
     listingVersion,
@@ -151,7 +167,7 @@ export function buildListingDraft({
       title,
       description,
       category,
-      tags,
+      tags: Array.from({ length: tagCount }, (_, index) => tags[index]),
       deliverable: { ...(expectedSizeBytes === undefined ? {} : { expectedSizeBytes }), kind: 'storage-program', schemaUrl: 'urn:dacs-chatgpt-plugin:v0.1:seller-defined-delivery', accessModel: 'public' },
     },
     buyerRequirement: { requirementVersion: '1', required: [], preferredPresentation: 'any' },
@@ -215,10 +231,14 @@ export async function validateListing(listing, { now, revocationSurfaces, readMa
     nowMs: () => now(),
     verifyListingSignature: verifyComponent,
     verifyIdentityPresentation: ({ bundle, signedBytes: bytes }) => {
-      const proof = bundle.presentation?.kind === 'per-claim' && bundle.presentation.signatures.find((entry) => sameCanonicalClaimIdentity(entry.ref, bundle.presentedBy));
+      const isPresenter = claimIdentityMatcher(bundle.presentedBy);
+      const proof = bundle.presentation?.kind === 'per-claim' && bundle.presentation.signatures.find((entry) => isPresenter(entry.ref));
       return Boolean(proof && verifyComponent({ signedBytes: bytes, signature: { algorithm: 'ed25519', signer: bundle.presentedBy, value: proof.signature } }));
     },
-    verifySellerControl: ({ bundle, signer }) => sameCanonicalClaimIdentity(bundle.presentedBy, signer) && bundle.claims.some((claim) => sameCanonicalClaimIdentity(claim.ref, signer)),
+    verifySellerControl: ({ bundle, signer }) => {
+      const isSigner = claimIdentityMatcher(signer);
+      return isSigner(bundle.presentedBy) && bundle.claims.some((claim) => isSigner(claim.ref));
+    },
     revocation: { surfaces: revocationSurfaces, readMarker, verifyMarkerSignature: verifyComponent },
     loadRailResolution,
   });

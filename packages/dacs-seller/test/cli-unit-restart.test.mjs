@@ -4,13 +4,13 @@
 // chain write and only private files. A seller started the same way completes one paid purchase for a buyer in its own child
 // that verified the served discovery, with the operator approving held writes through the installed `approvals`; killed at that
 // purchase's payment evidence broadcast and relaunched, it answers the payment from the evidence it kept once the dead holder's
-// lease ends on its clock (the loader's seller clock), without sending it again. Also the seller-user child's read of a kept
+// lease ends on its clock when the process exit proof is unavailable, without sending it again. Also the seller-user child's read of a kept
 // payment-evidence CREATE from the seller's journal, which compares a retained effect's signed bytes across a relaunch without
 // opening anything for writing.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
@@ -23,6 +23,7 @@ import { FIXTURE_ENROLLMENT_KEY, FIXTURE_START_CEILINGS, approvingAsks, closeInR
   readRoutedCommitment, rewriteSellerStartConfig, runSellerUserChild, sellerChildMode, startFromUnit, startInstalledBuyer } from './helpers/installed-cli-world.mjs';
 import { testWallet } from './helpers/protocol-fixture.mjs';
 import { staleSetupReason } from '../../../scripts/prepare-seller-consumer.mjs';
+import { leaseFile } from '../src/dacs/process-lease.mjs';
 
 const { contentHash, finalityCommitmentAddress, paymentEvidenceAddress } = await import('@kynesyslabs/dacs');
 const { verifyDeploymentRecord } = await import('../src/devnet-demo/deployment-record-verifier.mjs');
@@ -207,6 +208,8 @@ const writtenKind = (write) => JSON.parse(write.signedTransaction).content.data[
 async function startPurchaseWorld(t) {
   const app = preparedConsumer(), work = privateDirectory(t), defer = closeInReverse(t);
   const { node, world, listenerPort, fixtureRecord } = await prepareStartWorld({ app, directory: join(work, 'world'), defer, publicOrigin: PUBLIC_ORIGIN });
+  // Evidence readback checks the node's complete block, including its identity columns.
+  node.serveCompleteHeaders();
   const qualificationUrl = checkFixtureRecord({ app, fixtureRecord, node });
   const { dataDirectory, listing } = world, sellerClaim = listing.seller.identity.presentedBy, buyer = testWallet(BUYER_SEED_BYTE), nodePort = Number(new URL(node.rpcUrl).port);
   const entries = preparePaidPurchase({ node, sellerClaim, buyerClaim: buyer.claim });
@@ -295,14 +298,14 @@ test('the installed seller started from the unit\'s start line completes one pai
   assertQualifiedOnce(loader, qualificationUrl, [seller.pid]);
 });
 
-// The seller's wire journal lease (host.mjs): a dead holder's payment stays pending this long on the seller's clock.
+// The seller's wire journal lease (host.mjs) when the successor cannot prove the previous payment holder exited.
 const WIRE_LEASE_MS = 300_000;
 const PAST_LEASE_MS = WIRE_LEASE_MS + 1;
 // A payment answer the seller could only read back, with its evidence held: not a recovered payment.
 const HELD_READBACK_ONLY = 'held-readback-only';
 
 // The unit's start line relaunched after the seller was killed at its payment evidence broadcast refuses the replayed and a new
-// payment request during the dead holder's lease, then answers the payment from the kept signed CREATE with no second broadcast.
+// payment request without proof of exit during the dead holder's lease, then answers from the kept CREATE with no second broadcast.
 test('shipped_unit_execstart_relaunch_preserves_recovery_state', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
   const world = await startPurchaseWorld(t);
   const { node, dataDirectory, sellerClaim, loader, launch, seller: holder, buyerChild, operator, modesBefore, qualificationUrl } = world;
@@ -336,15 +339,22 @@ test('shipped_unit_execstart_relaunch_preserves_recovery_state', { timeout: INST
   const kept = { signedTransaction: cutWrite.signedTransaction, txHash: cutWrite.txHash };
   assert.deepEqual(await readKept(evidenceAddress), kept);
 
-  // B starts from the same line on the same directory. Within A's lease the exact request again is refused as a replay (the
-  // seller checks a request's expiry first, so this needs B listening within the request's signed lifetime), and a new request
-  // for the same payment as pending; B's clock has not moved, so its signed answer expires within a message lifetime
-  // of the real time. Neither sends X again.
+  // B needs A's process lease to take over the directory. Even with that proof the same nonce is a replay.
+  const previous = JSON.parse(readFileSync(join(dataDirectory, LOCK_FILE), 'utf8'));
+  assert.equal(previous.pid, holder.pid);
+  const lease = leaseFile(dataDirectory, previous.process);
   const relaunched = await launch();
   const replayed = await buyerChild.call('replayPayment', { jobId: PURCHASE_JOB_ID });
   assert.deepEqual([replayed.status, replayed.body.error], [409, 'peer_request_replayed'], JSON.stringify(replayed.body));
-  const pending = await buyerChild.call('pay', { jobId: PURCHASE_JOB_ID, commitment });
+  // A fresh nonce can recover early only with independent proof of A's exit at the time of the request.
+  // Leave the wire journal intact and make just A's process lease unavailable for that check.
+  const writes = node.writeRecords();
+  renameSync(lease, lease + '.away');
+  let pending;
+  try { pending = await buyerChild.call('pay', { jobId: PURCHASE_JOB_ID, commitment }); }
+  finally { renameSync(lease + '.away', lease); }
   assert.deepEqual([pending.status, pending.body.error], [503, 'seller_effect_pending'], JSON.stringify(pending.body));
+  assert.deepEqual(node.writeRecords(), writes);
   assert.ok(pending.expiresAt <= Date.now() + DACS_SELLER_HTTP_LIMITS.maxMessageLifetimeMs, String(pending.expiresAt));
   assert.deepEqual(evidenceWrites(), [cutWrite]);
 

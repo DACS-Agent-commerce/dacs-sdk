@@ -10,6 +10,7 @@
 // TP-1 `profile`, and the bytes are produced and verified only under a current
 // TP-1 binding.
 import { types } from "node:util";
+import { assertNewText } from "../canonical/combining.js";
 import { canonicalize } from "../canonical/jcs.js";
 import { isCanonicalJobId } from "../negotiate/jobId.js";
 import { assertPeerProfile, assertTp1Binding, assertTp1Authority, isTp1WireProfile, type Tp1Binding, type Tp1WireProfile } from "./profile.js";
@@ -127,6 +128,7 @@ export async function verifySellerSessionDelegation(supplied: unknown, scope: De
   const admitted = types.isUint8Array(supplied)
     ? admitWireJson(ownedBytes(supplied, "peer_delegation_invalid", 401, { maxBytes: DACS_SELLER_HTTP_LIMITS.maxHeaderLength, code: "peer_delegation_invalid", status: 401 }), DACS_SELLER_HTTP_LIMITS.maxHeaderLength, "peer_delegation_invalid", 401)
     : isAdmittedValue(supplied) ? supplied : fail("peer_delegation_invalid", 401, "ARTIFACT-NOT-ADMITTED");
+  try { assertNewText(admitted); } catch (cause) { fail("peer_delegation_invalid", 401, undefined, cause); }
   const delegation = ownedArtifact(admitted, "peer_delegation_invalid");
   await assertTp1Binding(binding, local);
   if (!hasKeys(delegation, ["payload", "signature"])) return fail("peer_delegation_invalid");

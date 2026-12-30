@@ -1,5 +1,6 @@
 // The seller's own continuation of a request it accepted before (resumeAcceptedRequest): the journal alone shows that it was accepted, reading
-// it reserves nothing, two continuations take one attempt, and the buyer keeps half of the operation's attempts.
+// it reserves nothing, two continuations take one attempt, and after a full lease without an open attempt the seller
+// can continue an accepted payment through all the attempts.
 import { describe, expect, it } from "vitest";
 import { sha256Hex } from "../../src/canonical/hash.js";
 import { reserveEffectRequest } from "../../src/wire/envelope.js";

@@ -4,7 +4,6 @@ import {
   DacsError,
   canonicalWalletSpendWalletV1,
   captureWalletSpendPolicyV1,
-  payDemUnbegunHoldEnd,
   resumeWalletSpendAuthorityOperationV1,
   validateWalletSpendAuthorityOperationV1,
   type WalletSpendAuthorityReplayV1,
@@ -18,6 +17,7 @@ import {
 } from "@kynesyslabs/dacs";
 import { canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
 
+import { isUnpaidClaim } from "./payDemListingRefusal.js";
 import { loadDacsSecretV1 } from "./secrets.js";
 import {
   dacsWalletSpendRemoteOperationRetentionV1,
@@ -307,8 +307,7 @@ function isReconcileAnswer(
   if (value !== "not-held") return value === "settled" || value === "released" || value === "existing";
   return plainObject(reservation) && reservation.phase === "pay-dem" && typeof reservation.reservationId === "string" &&
     plainObject(observation) && observation.disposition === "not-invoked" && typeof observation.evidenceHash === "string" &&
-    observation.requiresHold === true &&
-    payDemUnbegunHoldEnd(reservation.reservationId, observation.evidenceHash) === "unpaid";
+    observation.requiresHold === true && isUnpaidClaim(reservation.reservationId, observation.evidenceHash);
 }
 
 function permitData(value: unknown): RemotePermitDataV1 {
@@ -735,7 +734,7 @@ export async function createDacsRemoteWalletSpendAuthorityV2(input: Readonly<{
       wallet: requestWallet, chainId: policy.chainId, operation, payload,
     };
     const requestHash = sha256Hex(canonicalize(request));
-    const expected ={ operationId, requestHash, clientNonce };
+    const expected = { operationId, requestHash, clientNonce };
     const resolveExactOperation = async (): Promise<unknown> => {
       const query = new URL(`v2/wallet-spend/operations/${operationId}`, endpoint);
       query.searchParams.set("requestHash", requestHash);

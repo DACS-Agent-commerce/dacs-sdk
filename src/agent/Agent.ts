@@ -88,6 +88,7 @@ import {
 import {
   listingDraftClaimReferencesArePublishable,
 } from "./listingClaimReferences.js";
+import { assertNewListingText } from "./newListingText.js";
 import {
   computeReputation,
   type Reputation,
@@ -955,6 +956,10 @@ const UNREAD_AGENT_IDENTITY_KEYS = ["bundle", "verifyPresentation"] as const;
  */
 function refuseReplacedAgentConfig(config: AgentConfig): void {
   const identity = stableAgentData(config, "identity", "AgentConfig.identity");
+  // Refused before any key is read, so no proxy trap runs.
+  if (nodeTypes.isProxy(identity)) {
+    throw new DacsError("AgentConfig.identity must be stable data");
+  }
   if (identity !== null && typeof identity === "object") {
     for (const key of UNREAD_AGENT_IDENTITY_KEYS) {
       const label = `AgentConfig.identity.${key}`;
@@ -1919,6 +1924,7 @@ export function buildAgent<TAdapter extends SubstrateAdapter>(
       // the pure core. Pin once here so both layers see the same listing even if
       // caller-owned fields are mutated while history lookup is in flight.
       const listing = structuredClone(listingInput);
+      await assertNewListingText(listing, publicReads.scanOwnAnchorsByNamePrefix);
       if (!listingDraftClaimReferencesArePublishable(listing)) {
         throw new DacsError(
           "publishListing ClaimReferences must use exact, current-producer-valid CORE B.1 CF-2 bytes",

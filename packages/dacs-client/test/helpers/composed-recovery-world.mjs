@@ -1,3 +1,5 @@
+import { nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { walletPaymentContent } from './signed-transfer.mjs';
 import { fixtureApproval } from './approval-reader.mjs';
 // The client's public protocol factory and purchase service buying from the kit's composed seller host, through delivery, on one
 // loopback chain both parties write to and read back from. Nothing is fabricated for either party: the Agreement, the seller's
@@ -42,6 +44,7 @@ const { createDemosSr2Adapter: clientSr2Adapter, createInMemoryDemosSr2Journal: 
 const { createDevnetNativeCommitmentCapability } = await import('../../src/devnet-demo/commitment-consumer.mjs');
 const { createDevnetDemoDeliveryCapability: clientDeliveryCapability } = await import('../../src/devnet-demo/native-delivery.mjs');
 const { openDurableWalletJournal } = await import('../../src/wallet/durable-journal.mjs');
+const { BARE_HASH_DOMAIN } = await import('../../src/dacs/transaction-signature-domain.mjs');
 const { walletLane } = await import('../../src/wallet/wallet-lane.mjs');
 const { signedGasAndFeesOs } = await import('../../src/wallet/signed-write-fees.mjs');
 const transport = await import('../../src/wallet/devnet-native-transport.mjs');
@@ -189,6 +192,7 @@ async function startWorldChain({ clock, directory }) {
   function transactionRead(hash) {
     const found = accepted().find((tx) => tx.hash === hash);
     if (!found) return { result: 400, response: 'error', require_reply: false, extra: null };
+    if (found.content.type === 'native') return envelope(nodeTransactionAnswer(found, { blockNumber: numberFor(hash) }));
     const tx = structuredClone(found);
     tx.status = 'confirmed'; tx.blockNumber = numberFor(hash);
     for (const k of ['amount', 'nonce', 'timestamp']) tx.content[k] = String(tx.content[k]);
@@ -350,7 +354,7 @@ function buyerWallet(world) {
       if (method !== 'sendTransaction' || approved?.kind !== transport.DEVNET_AGREEMENT_KIND || approved.owner !== world.buyer.claim) return refused('TEST-request-refused');
       if (typeof feeCeilingOs !== 'string' || WRITE_COST_OS > BigInt(feeCeilingOs)) return refused('write-fee-cap');
       const signed = await signSdkCreate(approved.transaction, { postFork: true, writer: world.buyer });
-      const record = { stage: 'broadcast-started', approved, hash: signed.hash, nonce: signed.content.nonce, signedTransaction: signed };
+      const record = { lane, stage: 'broadcast-started', approved, signatureDomain: BARE_HASH_DOMAIN, hash: signed.hash, nonce: signed.content.nonce, signedTransaction: signed };
       await anchorJournal.put(lane, record);
       signedFor.set(approved.jobId, signed);
       waiters.get(approved.jobId)?.(signed);
@@ -373,11 +377,8 @@ function buyerWallet(world) {
   };
   /** Signs the saved handoff transfer of `operationId` with the chain's post-fork fields and sends it; returns its hash. */
   async function payTransfer(operationId) {
-    const { content: { type, from, to, amount, data, nonce, timestamp } } = world.coordinates().get(operationId).payload;
-    const content = { type, from, to, amount, data, nonce, timestamp, from_ed25519_address: from,
-      gcr_edits: [{ type: 'balance', operation: 'remove', account: from, amount, isRollback: false }, { type: 'balance', operation: 'add', account: to, amount, isRollback: false },
-        { type: 'balance', operation: 'remove', account: from, amount: String(OS_PER_DEM), isRollback: false }, { type: 'nonce', operation: 'add', account: from, amount: 1, isRollback: false }],
-      transaction_fee: { ...SIGNED_FEES } };
+    const { payload } = world.coordinates().get(operationId);
+    const content = walletPaymentContent(payload.content, CHAIN_FEES);
     const hash = sha(JSON.stringify(content));
     world.counts.buyerTransferSignatures++;
     const signed = { content, hash, signature: { type: 'ed25519', data: `0x${world.buyer.signBytes(Buffer.from(hash)).toString('hex')}` } };
@@ -566,8 +567,10 @@ export async function composedWorld(t, { commitOnSignature, journalRoom = null }
   closers.push(() => wallet.close());
   let units = null, contextChanges = {}, host = null;
   const startHost = async () => {
+    // Only the delivered-order test supplies a finalised session. Otherwise the host reads its own admission and retained work.
+    const contextSessionState = world.finished.size === 0 ? null : ({ jobId }) => (world.finished.has(jobId) ? 'finalised' : null);
     host = await f.start({ ...sellerMembers(world, f, { artifactAnchor, wallet, signer }), demDeliveryContext: sellerContext(world, f, contextChanges),
-      contextSessionState: ({ jobId }) => (world.finished.has(jobId) ? 'finalised' : null), ...(units === null ? {} : { maxReservationUnits: units }) });
+      contextSessionState, ...(units === null ? {} : { maxReservationUnits: units }) });
     return host;
   };
   await startHost();
@@ -583,7 +586,7 @@ export async function composedWorld(t, { commitOnSignature, journalRoom = null }
   };
   /** Sets the host's reservation limit and restarts it. */
   world.setUnits = async (n) => { units = n; return world.restartSeller(); };
-  /** The host's purchase capacity, `{ report, reservations, results, retirements }`, read with the host closed; it is started again after. */
+  /** The host's purchase capacity, `{ report, admissions, reservations, results, retirements, releasedJobs, contextRecords }`, read with the host closed; it is started again after. */
   world.sellerCapacity = async () => {
     await host.close();
     try { return readCapacity({ dataDirectory: f.dataDirectory, now: world.clock, maxRecords: units ?? HOST_DEFAULT_UNITS, commitOnSignature }); }
@@ -715,18 +718,22 @@ function cutCoordinator(hooks, coordinator) {
 function readCapacity({ dataDirectory, now, maxRecords, commitOnSignature }) {
   const path = join(dataDirectory, 'transport', 'transport.sqlite');
   const store = kit.createSellerTransportStore({ path, now });
-  let report;
+  let report, releasedJobs, contextRecords;
   try {
-    report = kit.createPurchaseCapacity({ store, now, maxRecords, commitOnSignature, sessionState: kit.sellerStoreInternals(store).sessionState }).capacityReport();
+    const { sessionState, admissionCounts } = kit.sellerStoreInternals(store);
+    report = kit.createPurchaseCapacity({ store, now, maxRecords, commitOnSignature, sessionState }).capacityReport();
+    releasedJobs = report.allocations.map(({ jobId }) => jobId).filter((jobId) => store.jobSlotReleased(jobId));
+    contextRecords = admissionCounts().contextRecords;
   } finally { store.close(); }
   const db = new DatabaseSync(path, { readOnly: true });
   try {
+    const admissions = db.prepare('SELECT jobId, admittedAt FROM kit_context_admissions').all();
     const reservations = db.prepare('SELECT jobId, route, class, state FROM kit_reservations ORDER BY rowid').all().map((row) => ({ ...row }));
     const label = (result) => (result === null ? 'unclassified' : result.kind === 'not-published' ? 'not-published' : result.attempt === null ? result.effectState : `${result.effectState}/${result.attempt}`);
     const results = db.prepare('SELECT k.jobId, k.route, x.result FROM kit_reservations k LEFT JOIN kit_reservation_results x ON x.key = k.key WHERE k.state = ? ORDER BY k.rowid').all('reserving')
       .map((row) => ({ jobId: row.jobId, route: row.route, label: label(row.result === null ? null : JSON.parse(row.result)) }));
     const retirements = db.prepare('SELECT * FROM kit_slot_retirements').all().map((row) => ({ ...row }));
-    return { report, reservations, results, retirements };
+    return { report, admissions, reservations, results, retirements, releasedJobs, contextRecords };
   } finally { db.close(); }
 }
 

@@ -44,7 +44,7 @@ test('a busy SQLite takeover section is held and keeps the native error as cause
   } finally { holder.close(); }
 });
 
-test('a corrupt SQLite takeover section is doubt and keeps the native error as cause', async t => {
+test('a corrupt SQLite takeover section is refused as takeover and keeps the native error as cause', async t => {
   const dir = await directory(t);
   await writeFile(leaseFile(dir, 'takeover'), 'TEST not a SQLite database'.repeat(200));
   let cause;
@@ -52,7 +52,7 @@ test('a corrupt SQLite takeover section is doubt and keeps the native error as c
   t.mock.method(Database.prototype, 'exec', function (...args) {
     try { return exec.apply(this, args); } catch (error) { cause = error; throw error; }
   });
-  assert.throws(() => takeOver(dir, join(dir, SELLER_STATE_LOCK_FILE), 'TEST replacement'), refused('doubt', () => cause));
+  assert.throws(() => takeOver(dir, join(dir, SELLER_STATE_LOCK_FILE), 'TEST replacement'), refused('takeover', () => cause));
   assert(cause instanceof Database.SqliteError);
   assert.equal(cause.code, 'SQLITE_NOTADB');
   assert.equal(await readFile(join(dir, SELLER_STATE_LOCK_FILE), 'utf8'), ORIGINAL);
@@ -60,9 +60,9 @@ test('a corrupt SQLite takeover section is doubt and keeps the native error as c
 
 for (const [name, cause, reason] of [
   ['SQLITE_LOCKED', new Database.SqliteError('TEST locked section', 'SQLITE_LOCKED'), 'held'],
-  ['SQLITE_IOERR', new Database.SqliteError('TEST SQLITE_BUSY text with an I/O code', 'SQLITE_IOERR'), 'doubt'],
-  ['permission error', Object.assign(new Error('TEST SQLITE_LOCKED text with a filesystem code'), { code: 'EACCES' }), 'doubt'],
-  ['missing code', new Error('TEST SQLITE_BUSY and SQLITE_LOCKED text without a code'), 'doubt'],
+  ['SQLITE_IOERR', new Database.SqliteError('TEST SQLITE_BUSY text with an I/O code', 'SQLITE_IOERR'), 'takeover'],
+  ['permission error', Object.assign(new Error('TEST SQLITE_LOCKED text with a filesystem code'), { code: 'EACCES' }), 'takeover'],
+  ['missing code', new Error('TEST SQLITE_BUSY and SQLITE_LOCKED text without a code'), 'takeover'],
 ]) {
   test(`a takeover exec ${name} is ${reason}, preserves its cause and closes the section`, async t => {
     const dir = await directory(t);
@@ -73,3 +73,12 @@ for (const [name, cause, reason] of [
     assert.equal(await readFile(join(dir, SELLER_STATE_LOCK_FILE), 'utf8'), ORIGINAL);
   });
 }
+
+test('the takeover refusal points to its cause, not to removing seller-state.lock', () => {
+  const text = SELLER_STATE_LOCK_REFUSALS.takeover;
+  assert.match(text, /cause/);
+  assert.match(text, /need not be removed/);
+  assert.doesNotMatch(text, /nothing was read or written/);
+  assert.doesNotMatch(text, /remove seller-state\.lock by hand/);
+  assert.match(SELLER_STATE_LOCK_REFUSALS.doubt, /remove seller-state\.lock by hand/);
+});

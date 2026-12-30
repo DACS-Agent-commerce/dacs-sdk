@@ -70,8 +70,8 @@ function namespaceIdentity() {
     return Object.freeze({ ns, boot, start, pids: nspid?.length === 1 && nspid[0] === String(process.pid) ? 'proc' : null });
   } catch { /* no /proc: as on macOS and the BSDs */ }
   try {
-    // Whole seconds only: they differ across reboots, and small adjustments
-    // to the microseconds can't make a holder of this boot look like another's.
+    // Whole seconds make jitter-caused changes rare, but readings can straddle a second.
+    // A wall-clock step can make a holder of this boot read as another's.
     const boot = /\bsec = (\d{1,20}),/.exec(tool('sysctl', ['-n', 'kern.boottime']));
     const start = psStart(process.pid);
     return boot && start ? Object.freeze({ ns: '0', boot: `bt${boot[1]}`, start, pids: 'ps' }) : null;

@@ -4,13 +4,14 @@ import assert from 'node:assert/strict';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 
-const { resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
+const { approvedLines, resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
 const { AFTER_LEASE_MS, brief, claimMoments } = await import('./helpers/claim-moments.mjs');
 const { paymentEvidenceHostWorld } = await import('./helpers/payment-evidence-host-world.mjs');
 const { nativePaymentWorld } = await import('./helpers/native-payment-wire-fixture.mjs');
 const { suspensionState } = await import('../src/dacs/operation-suspension.mjs');
-const { deliverableAddress, paymentEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
+const { deliverableAddress, deliveryEvidenceAddress, paymentEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
 const { setKitOperationGuardForTest: setGuard } = await import('../src/kit-operation-guard.mjs');
 
 const TEST = { timeout: 600_000 };
@@ -42,6 +43,25 @@ async function stopAt({ r, moments, newJob }, moment, stop) {
 
 // The order stopped before its send comes last: its signed CREATE holds the account's next nonce.
 const STOPS = ['evidence', 'evidenceCreate', 'answer', 'evidenceSend'];
+
+// The evidence send was marked before KILL reached the last gate. The window node
+// reports a drop of the confirmed hash and a separate body search through its head.
+function searchStoppedEvidence(r, jobId) {
+  const address = paymentEvidenceAddress(jobId, 'demos-native:DEM', 2);
+  const tx = r.withheldTransaction(jobId, address);
+  assert.ok(tx);
+  assert.deepEqual(r.broadcasts(jobId, address), []);
+  return r.world.addReply(({ body }) => {
+    const { message, data } = body?.params?.[0] ?? {};
+    if (data?.hash !== tx.hash || r.node.applied.has(tx.hash)) return undefined;
+    const checkedThroughBlock = r.node.head;
+    if (message === 'getTransactionStatus') return Response.json({ result: 200, require_reply: false,
+      response: { state: 'dropped' }, extra: null });
+    if (message === 'getTxByHash') return Response.json({ result: 404, require_reply: false,
+      response: null, extra: { reason: 'not_found', checkedThroughBlock } });
+    return undefined;
+  });
+}
 for (const [title, stops, restart] of [
   ['in the same process', STOPS, null],
   ['after one restart', STOPS, 'KILL removed'],
@@ -49,20 +69,80 @@ for (const [title, stops, restart] of [
   ['also when it came at the signatures inside the delivery evidence', ['auditCommitment', 'deliveryEvidence'], null],
 ]) {
   test(`a paid claim stopped by KILL delivers with one signature and one send per record once KILL is removed, ${title}`, TEST, async (t) => {
-    const w = await stopWorld(t), jobs = [];
+    const stoppedSend = stops.includes('evidenceSend');
+    const w = await stopWorld(t, stoppedSend ? { deployment: windowDeployment(t) } : {}), jobs = [];
     for (const moment of stops) {
       if (jobs.length > 0) w.lift();
       jobs.push(await stopAt(w, moment, w.kill));
     }
+    const address = stoppedSend && paymentEvidenceAddress(jobs.at(-1), 'demos-native:DEM', 2);
+    const approvals = () => approvedLines(w.r, address).map(line => line.requestBytes);
+    const original = stoppedSend && approvals();
+    if (stoppedSend) assert.equal(original.length, 1, 'the operator approved the stopped CREATE once');
     if (restart === 'KILL present') await w.moments.restart();
     w.lift();
     if (restart === 'KILL removed') await w.moments.restart();
-    w.r.clock.advance(AFTER_LEASE_MS);
+    if (stoppedSend) searchStoppedEvidence(w.r, jobs.at(-1));
+    w.r.clock.advance(stoppedSend ? 600_000 : AFTER_LEASE_MS);
     // The order that holds the next nonce goes on first.
     for (const jobId of jobs.reverse()) w.moments.assertDelivered(jobId, await w.r.payment(jobId));
+    if (stoppedSend) assert.deepEqual(approvals(), restart ? [...original, ...original] : original,
+      'the live grant covers the send, and a restarted host asks again for exactly the same bytes');
     assert.deepEqual(await suspended(w.directory), [], 'no step of a paid order is suspended');
   });
 }
+
+test('a stopped paid claim whose evidence is unknown past its window delivers once after that CREATE is proven over', TEST, async t => {
+  const w = await stopWorld(t, { deployment: windowDeployment(t) }), { r } = w;
+  const jobId = await stopAt(w, 'evidenceSend', w.kill);
+  const address = paymentEvidenceAddress(jobId, 'demos-native:DEM', 2);
+  const original = r.withheldTransaction(jobId, address);
+  assert.ok(original);
+  const reference = original.content.reference_block, close = reference + 11, end = close + 16;
+  const blocks = new Set(), searches = new Set();
+  r.world.addReply(({ body }) => {
+    const { message, data } = body?.params?.[0] ?? {};
+    if (message === 'getBlockByNumber') blocks.add(data.blockNumber);
+    if (data?.hash !== original.hash || !['getTransactionStatus', 'getTxByHash'].includes(message)) return undefined;
+    searches.add(message);
+    const checkedThroughBlock = r.node.head;
+    if (message === 'getTransactionStatus') return Response.json({ result: 404, require_reply: false,
+      response: { state: 'unknown', checkedThroughBlock }, extra: { reason: 'not_found' } });
+    return Response.json({ result: 404, require_reply: false,
+      response: null, extra: { reason: 'not_found', checkedThroughBlock } });
+  });
+  w.lift();
+  const report = head => {
+    r.node.head = head;
+    r.node.reportedHeight = head;
+    r.clock.advance(600_000);
+    return r.payment(jobId);
+  };
+  for (const head of [close, end - 1]) {
+    const held = await report(head);
+    assert.notEqual(held.body?.delivery?.status, 'delivered', brief(held));
+    assert.deepEqual(r.confirms(jobId, address), [original]);
+    assert.deepEqual(r.broadcasts(jobId, address), []);
+    assert.deepEqual(r.broadcasts(jobId, deliverableAddress(jobId)), []);
+  }
+  searches.clear();
+  const delivered = await report(end);
+  assert.deepEqual([delivered.status, delivered.body?.status, delivered.body?.delivery?.status],
+    [200, 'payment-evidenced', 'delivered'], brief(delivered));
+  assert.deepEqual(searches, new Set(['getTransactionStatus', 'getTxByHash']));
+  for (let height = reference; height <= end; height++) assert.ok(blocks.has(height), `searched block ${height}`);
+  const sent = r.broadcasts(jobId, address);
+  assert.equal(sent.length, 1);
+  const [replacement] = sent;
+  assert.notEqual(replacement.hash, original.hash);
+  assert.equal(replacement.content.nonce, original.content.nonce);
+  assert.deepEqual(r.confirms(jobId, address), [original, replacement]);
+  for (const record of [deliverableAddress(jobId), deliveryEvidenceAddress(jobId)]) assert.equal(r.broadcasts(jobId, record).length, 1);
+  const effects = r.effects();
+  const again = await r.payment(jobId);
+  assert.deepEqual(again.body?.delivery, delivered.body.delivery);
+  assert.deepEqual(r.effects(), effects);
+});
 
 test('a delegated payment command stopped by KILL before the payment evidence signature signs and sends that evidence once after KILL is removed', TEST, async (t) => {
   let world = null, stops = 1;
@@ -181,11 +261,9 @@ test('KILL at the signed answer to a commitment suspends that answer, and it sta
 });
 
 test('KILL at the signed answer to a claim whose payment is rejected refuses it only while KILL is present', TEST, async (t) => {
-  const world = await nativePaymentWorld(t), job = await world.purchase(), txHash = job.pay(), kill = join(world.dataDirectory, 'KILL');
-  // The node reports the buyer's transfer with another amount, so it pays nothing for the order.
+  const world = await nativePaymentWorld(t), job = await world.purchase(), kill = join(world.dataDirectory, 'KILL');
   const { script } = world.node;
-  script.transferRead = (hash, record) => (hash !== txHash ? record
-    : { ...record, content: { ...record.content, amount: '1', data: ['native', { nativeOperation: 'send', args: [record.content.to, '1'] }] } });
+  const txHash = world.node.pay({ from: world.buyerKey.address, to: job.payout.payeeAddress, amountOs: '1' });
   const first = await job.claimOnWire(txHash);
   assert.deepEqual([first.status, first.body?.status], [200, 'rejected'], brief(first));
   // KILL appears as the claim reads the transfer: the answer is all it still has to sign.

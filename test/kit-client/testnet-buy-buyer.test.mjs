@@ -565,6 +565,7 @@ test('the keystore readers are built before any registration, then accept only t
   const before = changes();
   const found = readers.purchases.findByJobId(jobId);
   assert.equal(found.id, operation.id);
+  assert.equal(found.expiresAt, operation.expiresAt);
   assert.deepEqual(found.terms.protocol, { jobId });
   assert.equal(found.terms.buyer.wallet, BUYER.address);
   assert.equal(readers.purchases.findByJobId('TEST-job-unknown'), null);
@@ -1037,4 +1038,165 @@ test("the composed buyer's native terms pass the wallet network check for the TP
   assert.equal(prepared.state.stage, 'identity');
   assert.ok(prepared.terms.sellerTransport, 'the terms declare the seller transport');
   assert.equal(prepared.terms.sellerAgent, ORIGIN);
+});
+
+test('composeTestnetBuyer creates the purchase store tables on an empty directory', async (t) => {
+  const world = await composedBuyer(t);
+  const db = new DatabaseSync(join(world.dir, 'purchases.sqlite'), { readOnly: true });
+  try {
+    const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map((row) => row.name);
+    assert.ok(tables.includes('operations'));
+    assert.ok(tables.includes('accounts'));
+    assert.ok(tables.length >= 7, `expected purchase store tables, found ${tables.join(', ')}`);
+  } finally {
+    db.close();
+  }
+});
+
+test('a state directory with a tableless or empty purchase database opens for a new purchase on resume while readback and duplicate rows still refuse', async (t) => {
+  const tablelessDir = await stateRoot(t);
+  const policy = validatePurchasePolicy({ ...POLICY_CONFIG });
+  await openPurchasePolicy({ stateDir: tablelessDir, mode: 'buy', policy });
+  await fs.writeFile(join(tablelessDir, 'handoff-secret'), 'ab'.repeat(32), { mode: 0o600 });
+  const emptyFile = new DatabaseSync(join(tablelessDir, 'purchases.sqlite'));
+  emptyFile.close();
+
+  await assert.rejects(openBuyerState({ stateDir: tablelessDir, mode: 'readback', validatedPolicy: policy, now: () => EPOCH }), /no such table: operations/);
+
+  const resumedEmpty = await openBuyerState({ stateDir: tablelessDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH });
+  assert.equal(resumedEmpty.emptyPurchase, true);
+  const tables = resumedEmpty.db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map((row) => row.name);
+  assert.ok(tables.includes('operations'));
+  resumedEmpty.close();
+
+  const resumedNoRows = await openBuyerState({ stateDir: tablelessDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH });
+  assert.equal(resumedNoRows.emptyPurchase, true);
+  resumedNoRows.close();
+
+  const enrollmentFile = await writeEnrollment(await stateRoot(t), { entries: [] });
+  const buyer = await composeTestnetBuyer({ stateDir: tablelessDir, mode: 'resume', rpcUrl: OWNER_ENDPOINT, transportAuthority: OWNER_AUTHORITY,
+    keystorePath: keystoreDir(t).file(), passphrase: PASSPHRASE, buyerAddress: await addressOfFixture(t),
+    feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, latch: createRunLatch(), approval: { approve: async () => false },
+    clock: manualClock(10_000), now: () => T0, fetchImpl: scriptedNode().fetch, directoryOrigin: DIRECTORY_ORIGIN,
+    purchasePolicy: policy, sellerEnrollmentFile: enrollmentFile, selection: SELECTION });
+  await buyer.close();
+
+  const dupState = await openBuyerState({ stateDir: tablelessDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH });
+  try {
+    retainPurchase(dupState, { key: 'k1' });
+    retainPurchase(dupState, { key: 'k2' });
+  } finally {
+    dupState.close();
+  }
+  await assert.rejects(openBuyerState({ stateDir: tablelessDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH }), withCode('retained_purchase_not_singular'));
+});
+
+test('resume initializes purchase schema after zero or any partial subset of schema statements and refuses unknown, non-prefix or corrupt stores', async (t) => {
+  const { PURCHASE_STATE_SCHEMA } = await import('@kynesyslabs/dacs-client');
+  const statements = PURCHASE_STATE_SCHEMA.split(';').map((s) => s.trim()).filter(Boolean);
+  assert.equal(statements.length, 12);
+  const policy = validatePurchasePolicy({ ...POLICY_CONFIG });
+  for (let count = 0; count <= statements.length; count += 1) {
+    const dir = await stateRoot(t);
+    await openPurchasePolicy({ stateDir: dir, mode: 'buy', policy });
+    await fs.writeFile(join(dir, 'handoff-secret'), 'ab'.repeat(32), { mode: 0o600 });
+    const db = new DatabaseSync(join(dir, 'purchases.sqlite'));
+    for (let i = 0; i < count; i += 1) db.exec(`${statements[i]};`);
+    db.close();
+    const state = await openBuyerState({ stateDir: dir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH });
+    try {
+      assert.equal(state.emptyPurchase, true, `prefix ${count} opens as empty`);
+      const tables = state.db.prepare("SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all().map((row) => row.name);
+      for (const required of ['accounts', 'challenges', 'operations', 'operation_events', 'approvals', 'write_coordinates', 'wallet_nonce_consumptions']) {
+        assert.ok(tables.includes(required), `prefix ${count} created ${required}`);
+      }
+      const indexes = state.db.prepare("SELECT name FROM main.sqlite_schema WHERE type = 'index' AND name NOT LIKE 'sqlite_%'").all().map((row) => row.name);
+      assert.equal(indexes.length, 5, `prefix ${count} created all schema indexes`);
+    } finally {
+      state.close();
+    }
+  }
+
+  // Unknown table is never treated as empty.
+  const unknownDir = await stateRoot(t);
+  await fs.writeFile(join(unknownDir, 'handoff-secret'), 'ab'.repeat(32), { mode: 0o600 });
+  const unknownDb = new DatabaseSync(join(unknownDir, 'purchases.sqlite'));
+  unknownDb.exec('CREATE TABLE foreign_table (id TEXT PRIMARY KEY);');
+  unknownDb.close();
+  await assert.rejects(openBuyerState({ stateDir: unknownDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH }), /no such table: operations/);
+
+  // Dependent table without operations is never treated as empty.
+  const nonPrefixDir = await stateRoot(t);
+  await fs.writeFile(join(nonPrefixDir, 'handoff-secret'), 'ab'.repeat(32), { mode: 0o600 });
+  const nonPrefixDb = new DatabaseSync(join(nonPrefixDir, 'purchases.sqlite'));
+  nonPrefixDb.exec('CREATE TABLE write_coordinates (operation_id TEXT PRIMARY KEY);');
+  nonPrefixDb.close();
+  await assert.rejects(openBuyerState({ stateDir: nonPrefixDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH }), /no such table: operations/);
+
+  // Corrupt store is never treated as empty.
+  const corruptDir = await stateRoot(t);
+  await fs.writeFile(join(corruptDir, 'handoff-secret'), 'ab'.repeat(32), { mode: 0o600 });
+  await fs.writeFile(join(corruptDir, 'purchases.sqlite'), 'not a sqlite database');
+  await assert.rejects(openBuyerState({ stateDir: corruptDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH }));
+});
+
+test('an empty purchase store is refused without modifying the wallet journal when the journal holds a transaction or cannot be read', async (t) => {
+  const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
+  const { createHash } = await import('node:crypto');
+  const policy = validatePurchasePolicy({ ...POLICY_CONFIG });
+  const digest = async (file) => createHash('sha256').update(await fs.readFile(file)).digest('hex');
+
+  const cases = [
+    ['native-transfer', [['devnet/native-transfer/' + 'aa'.repeat(32), { stage: 'broadcast-started', hash: 'aa'.repeat(32) }]], 'wallet_journal_not_empty'],
+    ['native-wallet', [['devnet/native-wallet/["testnet","c","a"]', { stage: 'broadcast-accepted', hash: 'bb'.repeat(32) }]], 'wallet_journal_not_empty'],
+    ['signer-reservation-signed', [['devnet/signer-reservation/["testnet","c","a"]', { active: { signed: { hash: 'cc'.repeat(32) } }, floor: 1 }]], 'wallet_journal_not_empty'],
+    ['sr2-wallet', [['sr2/wallet/["testnet","c","a"]', { stage: 'request-taken', requestHash: 'dd'.repeat(32) }]], 'wallet_journal_not_empty'],
+    ['eb-history', [['eb/lane/' + 'ee'.repeat(32) + '/p1/dispatch', { stage: 'dispatch' }]], 'wallet_journal_not_empty'],
+    ['corrupt', 'CORRUPT', 'wallet_journal_unreadable'],
+  ];
+
+  for (const [name, entries, expectedCode] of cases) {
+    const dir = await stateRoot(t);
+    await fs.writeFile(join(dir, 'handoff-secret'), 'ab'.repeat(32), { mode: 0o600 });
+    new DatabaseSync(join(dir, 'purchases.sqlite')).close();
+    const journalPath = join(dir, 'wallet-journal.sqlite');
+    if (entries === 'CORRUPT') {
+      await fs.writeFile(journalPath, 'not a database');
+    } else {
+      const journal = openDurableWalletJournal({ path: journalPath, mode: 'create' });
+      for (const [key, value] of entries) await journal.put(key, value);
+      await journal.close();
+    }
+    const beforeHash = await digest(journalPath);
+    const beforeFiles = (await fs.readdir(dir)).sort();
+    await assert.rejects(
+      openBuyerState({ stateDir: dir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH }),
+      (error) => error?.code === expectedCode && /check the wallet's payments/i.test(error.message) && !/readback/i.test(error.message) && /payment may already have been sent/i.test(error.message),
+      name,
+    );
+    assert.equal(await digest(journalPath), beforeHash, `${name}: journal unchanged`);
+    assert.deepEqual((await fs.readdir(dir)).sort(), beforeFiles, `${name}: no files created`);
+    assert.equal((await fs.stat(join(dir, 'purchases.sqlite'))).size, 0, `${name}: empty db untouched`);
+  }
+
+  // Symlink journal is unreadable and refused without reading target.
+  const linkDir = await stateRoot(t);
+  await fs.writeFile(join(linkDir, 'handoff-secret'), 'ab'.repeat(32), { mode: 0o600 });
+  new DatabaseSync(join(linkDir, 'purchases.sqlite')).close();
+  await fs.symlink('/dev/null', join(linkDir, 'wallet-journal.sqlite'));
+  await assert.rejects(
+    openBuyerState({ stateDir: linkDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH }),
+    (error) => error?.code === 'wallet_journal_unreadable' && /check the wallet's payments/i.test(error.message) && !/readback/i.test(error.message) && /payment may already have been sent/i.test(error.message),
+  );
+
+  // Empty journal (or clean signer-reservation with no active tx, closedBlocks or floor) still allows empty store.
+  const cleanDir = await stateRoot(t);
+  await fs.writeFile(join(cleanDir, 'handoff-secret'), 'ab'.repeat(32), { mode: 0o600 });
+  new DatabaseSync(join(cleanDir, 'purchases.sqlite')).close();
+  const cleanJournal = openDurableWalletJournal({ path: join(cleanDir, 'wallet-journal.sqlite'), mode: 'create' });
+  await cleanJournal.put('devnet/signer-reservation/["testnet","c","a"]', { active: null, floor: 0, closedBlocks: {} });
+  await cleanJournal.close();
+  const cleanState = await openBuyerState({ stateDir: cleanDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH });
+  assert.equal(cleanState.emptyPurchase, true);
+  cleanState.close();
 });

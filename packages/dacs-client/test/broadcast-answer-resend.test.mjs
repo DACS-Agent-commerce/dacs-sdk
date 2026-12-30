@@ -8,6 +8,8 @@ import { ARTIFACT_SEPARATORS, contentHash, logicalToStorageProgramName, paymentE
 import { nativePaymentContent, nodeStorageAnswer, nodeTransactionAnswer, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
 import { STORAGE_WRITE_SUBMISSION_PROFILE } from '../src/devnet-demo/storage-write-recovery.mjs';
+import { droppedAt } from './helpers/dropped-create.mjs';
+import { releaseNetworkInfo } from './helpers/network-info.mjs';
 import { JOB_IDS, NOW } from './helpers/native-create-world.mjs';
 
 const GAP = 10 * 60_000, DAY = 24 * 3600_000, PAYEE = `0x${'7'.repeat(64)}`;
@@ -39,16 +41,17 @@ const make = Object.fromEntries(WRITES);
  * The world after one write at nonce 1 whose broadcast the node answered with result 200 and the hash alone. `signed` holds every
  * text the wallet signed, `sent` the bytes of every broadcast, `included` the block the node shows the write in (null: it knows nothing of it).
  */
-async function answeredWithHashOnly(t, label) {
-  const c = await boundedCreateWorld(t);
+async function answeredWithHashOnly(t, label, referenceBlock) {
+  const c = await boundedCreateWorld(t, referenceBlock === undefined ? {} : { networkInfoAnswer: releaseNetworkInfo });
   Object.assign(c, { signed: [], sent: [], included: null });
   const watch = () => { const { wallet } = c.world, { signHex } = wallet; wallet.signHex = (text) => { c.signed.push(text); return signHex(text); }; };
   watch();
-  const tx = await make[label](c.world, 1);
+  const tx = referenceBlock === undefined ? await make[label](c.world, 1) : await c.world.makeCreateAt(JOB_IDS[0], 1, referenceBlock);
+  if (referenceBlock !== undefined) c.referenceBlock = referenceBlock;
   c.nodeHook = (message, call) => { if (message === 'broadcastTx') c.sent.push(JSON.stringify(call.data.response.data.transaction)); };
   c.answer = (message, call) => {
     if (message === 'broadcastTx') return reply({ hash: call.data.response.data.transaction.hash });
-    if (c.included === null) return undefined;
+    if (c.included === null) return c.drop?.(message);
     if (message === 'getAddressNonce') return reply(tx.content.nonce);
     if (message === 'getTransactionStatus') return reply({ state: 'included', blockNumber: c.included }, '');
     if (message === 'getTxByHash') return reply(nodeTransactionAnswer(tx, { blockNumber: c.included }));
@@ -84,24 +87,32 @@ for (const [label] of WRITES) test(`a result-200 answer that names only the hash
   assert.deepEqual([c.sent, c.signatures()], [[JSON.stringify(tx)], 1], 'one broadcast, one signature');
 });
 
-test('a storage CREATE answered with the hash alone goes out again once per gap, with the same bytes and signature', async (t) => {
-  const { c, tx } = await answeredWithHashOnly(t, 'a storage CREATE');
+test('a storage CREATE answered with the hash alone goes out once more after a drop, with the same bytes and signature', async (t) => {
+  const { c, tx } = await answeredWithHashOnly(t, 'a storage CREATE', 1);
   const answered = (reason) => ({ disposition: 'pending', hash: tx.hash, noResend: true, reason });
   c.elapsedMs = GAP - 1;
   assert.deepEqual(await c.world.recover(tx), answered('resend_not_due'));
   assert.equal(c.sent.length, 1, 'nothing is sent inside the gap');
-  for (const [elapsed, sends] of [[GAP, 2], [GAP + 2 * GAP, 3]]) {
-    c.elapsedMs = elapsed;
-    assert.deepEqual(await c.world.recover(tx), answered('sent_again'));
-    assert.deepEqual(await c.world.recover(tx), answered('resend_not_due'));
-    assert.deepEqual(c.sent, Array(sends).fill(JSON.stringify(tx)), 'the same signed bytes');
-    for (const row of await c.rows()) assert.deepEqual([row.stage, row.storageWriteSubmission], ['broadcast-answered', 'unknown'], 'the same answer again changes nothing');
-    await c.held(`after send ${sends}`);
-  }
-  // A write the node may know of is never sent again.
-  c.elapsedMs = 60 * DAY; c.included = 2;
+  c.elapsedMs = GAP;
   assert.deepEqual(await c.world.recover(tx), answered('write_not_clearly_unknown'));
-  assert.deepEqual([c.sent.length, c.signatures()], [3, 1], 'three sends of one signature');
+  assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 }, 'an unknown status does not authorize a retry');
+  c.drop = droppedAt();
+  assert.deepEqual(await c.world.recover(tx), answered('sent_again'));
+  for (const elapsed of [GAP, GAP + 2 * GAP]) {
+    c.elapsedMs = elapsed;
+    assert.deepEqual(await c.world.recover(tx), answered('not_sent_again'));
+    assert.deepEqual(c.sent, [JSON.stringify(tx), JSON.stringify(tx)], 'only the exact signed bytes went out');
+    for (const row of await c.rows()) assert.deepEqual([row.stage, row.storageWriteSubmission, row.storageWriteResends], ['broadcast-answered', 'unknown', 1]);
+    await c.held(`after ${elapsed} ms`);
+    c.reopen();
+  }
+  c.elapsedMs = 60 * DAY; c.included = 2;
+  assert.deepEqual(await c.world.recover(tx), answered('not_sent_again'));
+  c.storageProgram = { ...nodeStorageAnswer(tx), createdByTx: tx.hash, interactionTxs: [tx.hash] };
+  const read = await c.world.readback(tx.hash);
+  assert.deepEqual([read.disposition, read.receipt?.hash], ['included', tx.hash]);
+  await c.world.release(await c.world.lease());
+  assert.deepEqual([c.sent.length, c.signatures(), c.calls.confirmTx], [2, 1, 2], 'one resend, one transaction signature');
 });
 
 test('payment evidence answered with the hash alone is read back only: it never goes out again', async (t) => {

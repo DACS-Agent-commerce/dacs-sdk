@@ -17,6 +17,7 @@
 import './helpers/seller-node-wallet-world.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { channel } from 'node:diagnostics_channel';
 import { once } from 'node:events';
 import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -25,6 +26,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canonicalize, contentHash, finalityCommitmentAddress, identityBundleHash } from '@kynesyslabs/dacs';
 import { address, agreementHash, artifactAuthority, buyer, deliveredHashFor, JOBS, PAYMENT_TX_REF, pin, requestFor, seller, sourceBinding, T0, transportBinding } from './helpers/d5-policy-fixtures.mjs';
+import { DEPLOYMENT_OBSERVED_AT } from './helpers/recorded-testnet-node.mjs';
 import { approverCalls, installFactoryStandIns, resolutions, resolverBuilds, sellerAgentCalls, sessionBuilds, walletSessionCalls } from './helpers/cli-start-factory-stand-ins.mjs';
 
 // Registered before the composition module is first imported: the session capabilities the factory's hook builds, the
@@ -34,7 +36,7 @@ installFactoryStandIns();
 const { JOB } = await import('./helpers/protocol-fixture.mjs');
 const { agreementAgentWorld, retainedWorld, signedAgreementCreate } = await import('./helpers/signed-agreement-world.mjs');
 const { demosNetworkBindingId } = await import('@kynesyslabs/dacs-client/node-wallet');
-const { TP1_APPROVED_IDENTITY_RECORD } = await import('@kynesyslabs/dacs/wire');
+const { DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD } = await import('@kynesyslabs/dacs/wire');
 const { composeSellerApproval, createExactOperatorApproval, parsePolicyLedger, policyRefusal, SELLER_POLICY_DEFAULTS, stillAuthorizedToSign, stillOpenBeforePayment } = await import('../src/devnet-demo/operator-approval.mjs');
 const { ledgerWorld } = await import('./helpers/seller-node-wallet-ledger-world.mjs');
 const { ENDPOINT, jsonResponse, ok } = await import('./helpers/seller-node-wallet-world.mjs');
@@ -299,6 +301,7 @@ async function initializedDirectory(t) {
  * fresh one holding only that Listing's stage 5, adopted, and no journal at all.
  */
 async function publishedWorld(t, { journals = true } = {}) {
+  t.mock.method(Date, 'now', () => DEPLOYMENT_OBSERVED_AT);
   const publisher = await commandWorld(t);
   await publisher.run();
   let { dataDirectory } = publisher;
@@ -847,6 +850,39 @@ async function paidJob(started) {
   return { job, paid };
 }
 
+// Group reads by what was requested. A repeat can return a different answer.
+function measureNodeReads(calls) {
+  const counts = new Map();
+  for (const { body, url } of calls) {
+    const call = body?.params?.[0];
+    if (call?.extra === 'confirmTx' || call?.extra === 'broadcastTx') continue;
+    const fact = body === null ? new URL(url).pathname : canonicalize(body);
+    counts.set(fact, (counts.get(fact) ?? 0) + 1);
+  }
+  const reads = [...counts.values()].reduce((sum, count) => sum + count, 0);
+  return { reads, distinct: counts.size, repeats: reads - counts.size, repeated: [...counts].filter(([, count]) => count > 1) };
+}
+
+test('the scripted seller reports node reads per proposal and payment request', async (t) => {
+  const world = await purchaseWorld(t), started = await world.start();
+  const requests = channel('http.server.request.start'), measured = [];
+  // The buyer prepares its payment evidence before posting. Count only the server's request interval.
+  const start = ({ request, response }) => {
+    if (![DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.payments].includes(request.url)) return;
+    const offset = world.node.calls.length;
+    response.once('finish', () => measured.push({ path: request.url, calls: world.node.calls.slice(offset) }));
+  };
+  requests.subscribe(start);
+  t.after(() => requests.unsubscribe(start));
+  await paidJob(started);
+  for (const { path, calls } of measured) {
+    const result = measureNodeReads(calls);
+    t.diagnostic(JSON.stringify({ path, ...result }));
+    assert.ok(result.reads > 0);
+  }
+  assert.deepEqual(measured.map(({ path }) => path), [DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.payments]);
+});
+
 test('a policy-approved write within the limits signs once, with its ledger reservation linked', async (t) => {
   const world = await purchaseWorld(t), started = await world.start();
   const { job, paid } = await paidJob(started);
@@ -1196,7 +1232,12 @@ test('the complete factory refuses a missing enrollment pin before opening resou
 });
 
 test('before binding only retained open and settle use exact ledger state, all authorization members refuse without signatures or new approval lines, the bound policy start reaches finalize, and a second bind refuses', async (t) => {
-  const world = await purchaseWorld(t), unavailable = { code: UNAVAILABLE, capability: 'approval' };
+  const openAtSigning = [];
+  const world = await purchaseWorld(t, { async onSigned(tx) {
+    if (tx.content?.data?.[1]?.metadata?.artifactKind !== 'SettlementEvidence') return;
+    const sign = world.ledger().lines.find((line) => line.format === SIGN_FORMAT && line.retained === true);
+    openAtSigning.push([await cell.retained.open(sign.requestBytes), await cell.retained.open(sign.requestBytes + ' ')]);
+  } }), unavailable = { code: UNAVAILABLE, capability: 'approval' };
   const ledgerLines = () => (existsSync(join(world.dataDirectory, APPROVAL_LEDGER)) ? world.ledger().lines.length : 0);
   const request = requestFor(), requestText = JSON.stringify(request), unknown = { ledgerId: 'TEST-unknown-id', requestText };
   let cell = null;
@@ -1219,7 +1260,9 @@ test('before binding only retained open and settle use exact ledger state, all a
   assert.deepEqual(writeLines(world, 'Deliverable', job.jobId).map(ledgerStep).slice(0, 3), ['sign', 'asked', 'confirmed'], 'the bound policy approves a write');
   const signLine = world.ledger().lines.find((line) => line.format === SIGN_FORMAT && line.retained === true);
   const held = { ledgerId: signLine.reservationId, requestText: signLine.requestBytes };
-  assert.deepEqual(await cell.retained.open(held.requestText), held, 'open finds the payment evidence authorization by its exact bytes');
+  assert.deepEqual(openAtSigning, [[held, null]], 'only the exact request bytes find the open authorization at signing');
+  assert.deepEqual(writeLines(world, 'SettlementEvidence', job.jobId).map(ledgerStep), ['sign', 'confirmed', 'spent']);
+  assert.equal(await cell.retained.open(held.requestText), null, 'proven execution spent the authorization');
   const approvers = (await Promise.all(approverCalls().map((call) => call.result.catch(() => null)))).find((built) => built?.approve === cell);
   assert.throws(() => approvers.bindSourceBinding(started.binding), unavailable, 'a second bind');
 });

@@ -11,7 +11,6 @@ import {
   snapshotCanonicalJson,
   snapshotCanonicalJsonRead,
 } from "../canonical/snapshot.js";
-import type { AnchorBinding } from "../discovery/binding.js";
 import type {
   BoundArtifactRepository,
   BoundArtifactWriteResult,

@@ -1,15 +1,17 @@
 // The client's dispatch history: the authorization and dispatch records of an
 // artifact's exact signed bytes, one per pass and state, in the durable wallet
 // journal under `eb/<lane>/<artifactHash>/<passId>/<state>` (lane, passId and
-// state URI-encoded). Each record has its own key and is only ever added,
-// through the journal's appendUnderLock, never `put`, and never to the native
-// transport's own `lane(...)` and `intent(...)` keys. The journal's commit
+// state URI-encoded). The client adds records through appendUnderLock, each
+// under its own key, separate from the transport's lane and intent keys.
+// For a proven unpaid order the seller can replace complete dispatch passes
+// with the first signed record and one observed outcome. The journal's commit
 // order is the history's order. A lane's records can also be read whole, or
 // for one operation across all its artifacts. The package's `./wallet/effect-history`
 // entry exports the readers and the lane key below; the appender stays internal.
 import { isDeepStrictEqual } from 'node:util';
 import { OperationError } from '../client-errors.mjs';
 import { deepFreeze } from '../util/deep-freeze.mjs';
+import { takenAgreement, takenQuestion } from './taken-agreement.mjs';
 import { registeredJournal } from './journal-identity.mjs';
 
 const ARTIFACT_HASH = /^[0-9a-f]{64}$/;
@@ -39,6 +41,16 @@ export const canonicalChainIdentity = (chainIdentity) => (typeof chainIdentity =
 
 /** Returns the journal key of the native write lane for `address` on the pinned network and chain. The chain identity is keyed in its bare lower-case form, with or without a 0x prefix. */
 export const nativeWalletLaneKey = ({ network, chainIdentity }, address) => `${NATIVE_WALLET_LANE_PREFIX}${JSON.stringify([network, canonicalChainIdentity(chainIdentity), address])}`;
+
+// The same payment must name the locked lane and its intent, including on
+// a reopen that keeps the original starts instead of writing new ones.
+export function matchesPaymentPair(lane, key, value) {
+  const tx = value?.signedTransaction;
+  return tx?.content?.type === 'native' && !!tx.content.from && !!tx.hash && tx.hash === value.hash
+    && tx.content.nonce !== undefined && tx.content.nonce === value.nonce && !!value.networkBinding
+    && key === `devnet/native-transfer/${tx.hash}` && lane === nativeWalletLaneKey(value.networkBinding, tx.content.from);
+}
+
 
 /** isNativeWalletLaneKey(lane) returns true only for a string nativeWalletLaneKey returns for three non-empty strings, in that exact spelling. It never throws. */
 export function isNativeWalletLaneKey(lane) {
@@ -148,15 +160,22 @@ export function createEffectHistoryReader(journal) {
   return Object.freeze({ read, readOperation });
 }
 
-// The records of `operationId` on `lane`, after every record under the lane checks against its key and names an operation.
-async function checkedOperationRecords(readEntries, lane, operationId) {
+// Validate every record under the lane before selecting one operation.
+async function checkedLaneRecords(readEntries, lane) {
   const records = await storedRecords(readEntries, lane, lanePrefix(lane));
   if (!records.every((record) => isText(record.operationId))) throw unavailable('a record on the lane names no operation');
+  return records;
+}
+
+async function checkedOperationRecords(readEntries, lane, operationId) {
+  const records = await checkedLaneRecords(readEntries, lane);
   return deepFreeze(records.filter((record) => record.operationId === operationId));
 }
 
-/** withCheckedOperationHistory({journal, lane, operationId}, work) resolves what `work({records, laneOwner, readChecked})` returns, run with
+/** withCheckedOperationHistory({journal, lane, operationId}, work) resolves what `work({records, laneOwner, readChecked, readTakenAgreement})` returns, run with
  * `lane` held: `records` are the deep-frozen records of `operationId` after the whole lane checked, and `readChecked()` reads them again.
+ * readTakenAgreement(expected) rechecks this operation under the same owner. It returns null without a matching local claim,
+ * or the exact expected fields plus stage 'request-taken' and keyMarked false, including after proven own-wallet retirement.
  * Afterwards the lane must still be held and unchanged; a refusal then does not undo `work`. Throws TypeError checked_history_request_invalid,
  * checked_history_journal_invalid (not an unchanged handle openDurableWalletJournal returned) or checked_history_lane_invalid (not a native
  * wallet lane key whose history keys fit the journal) before any journal call. Rejects eb_history_unavailable, keeping the journal error as
@@ -176,8 +195,28 @@ export async function withCheckedOperationHistory(request, work) {
       const readChecked = () => withOwnedOrAcquiredLane.call(journal, lane, () => checkedOperationRecords(readEntries, lane, operationId), { owner: laneOwner })
         .catch((error) => { throw asUnavailable(error); });
       const records = await readChecked();
+      let active = true;
+      const underOwner = task => withOwnedOrAcquiredLane.call(journal, lane, () => {
+        if (!active || registeredJournal(journal) !== registration) throw unavailable('the history reader expired');
+        return task();
+      }, { owner: laneOwner });
+      const readTakenAgreement = async input => {
+        try {
+          const q = takenQuestion(input, operationId, registration.journalId);
+          if (!q || records.length) return null;
+          return await underOwner(() => takenAgreement({ q, lane, nativeKey: nativeWalletLaneKey, readEntries,
+            readLane: rows => checkedLaneRecords(() => rows, lane),
+            underNumber: (number, task) => withOwnedOrAcquiredLane.call(journal, number, async () => {
+              const result = await underOwner(task);
+              return underOwner(() => result);
+            }),
+          }));
+        } catch (error) { throw asUnavailable(error); }
+      };
       let value;
-      try { value = await work(Object.freeze({ records, laneOwner, readChecked })); } catch (error) { workFailure = { error }; throw error; }
+      try { value = await work(Object.freeze({ records, laneOwner, readChecked, readTakenAgreement })); }
+      catch (error) { workFailure = { error }; throw error; }
+      finally { active = false; }
       if (!isDeepStrictEqual(await readChecked(), records)) throw unavailable('the history changed while the lane was held');
       return value;
     });

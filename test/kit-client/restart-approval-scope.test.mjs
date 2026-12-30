@@ -7,16 +7,14 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { entropyToMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
-import { contentHash } from '@kynesyslabs/dacs';
 import { deriveWalletIdentity } from '../../packages/dacs-seller/src/cli/node-identity.mjs';
 import { createProtocolPurchases } from '../../packages/dacs-client/src/index.mjs';
 import { OS_IDENTITY } from '../../packages/dacs-client/src/wallet/holder-incarnation.mjs';
 import { NOW, prepareCompletedPurchase, savedOperation, sellerRequestsOf, sellerRoutesOf, signAsBuyer, submitCompletedAgreement } from './client-purchase.mjs';
-import { STEPS, complete, editSaved, finishAgreement, firstProgram, heldBeforeReboot, journalProcess, openProgram, payAndFinish, requestOf, run, snapshotOf, writesOf } from './restart-steps.mjs';
+import { FEE_LIMITS, OTHER_HASH as OTHER, STEPS, complete, editSaved, editTerms as terms, finishAgreement, firstProgram, heldBeforeReboot, journalProcess, openProgram, payAndFinish, requestOf, run, serveAt, snapshotOf, writesOf } from './restart-steps.mjs';
 
 const SCOPE = 'approval_scope_changed', DEADLINE = 'approval_deadline_changed', REVISION = 'approval_revision_changed', RENEWAL = 'approval_renewal_required';
 const HALFWAY = 'delegation signed', NEXT = 'identity signed';
-const OTHER = 'f'.repeat(64);
 const delegatedAsks = (world) => sellerRoutesOf(sellerRequestsOf(world)).filter((route) => route !== 'begin');
 
 /** A purchase whose delegation is signed and whose program was closed. */
@@ -39,8 +37,6 @@ async function assertRefused({ setup: { node }, purchase }, world, code) {
   return caught;
 }
 
-// Changes saved terms the way a consistent row has them: with their own hash.
-const terms = (change) => ({ terms: saved, row }) => { change(saved); row.terms_hash = contentHash(saved); };
 const APPROVED_VALUES = {
   purchase: [({ snapshot }) => { snapshot.purchaseId = 'op_another'; }, SCOPE],
   'seller session': [({ state }) => { state.protocol.sessionDelegation.payload.sessionPublicKey = OTHER; }, REVISION],
@@ -55,19 +51,6 @@ const APPROVED_VALUES = {
   'current deadline': [({ row }) => { row.expires_at = new Date(Date.parse(row.expires_at) + 1000).toISOString(); }, DEADLINE],
   'session end': [({ snapshot }) => { snapshot.expiresAt += 1000; }, DEADLINE],
 };
-const FEE_LIMITS = {
-  'write fee': (options) => ({ feeCeilingOs: String(BigInt(options.feeCeilingOs) + 1n) }),
-  'receipt fees': ({ receiptFeeCeilings }) => ({ receiptFeeCeilings: { ...receiptFeeCeilings, payFeeCeilingOs: String(BigInt(receiptFeeCeilings.payFeeCeilingOs) + 1n) } }),
-  'mandate cap': ({ buyerMandateCapOs }) => ({ buyerMandateCapOs: String(BigInt(buyerMandateCapOs) + 1n) }),
-};
-
-/** Sends this process's own fetch for `endpoint` to the shared node, so a program reads the same chain at another address. */
-function serveAt(t, node, endpoint) {
-  t.mock.method(globalThis, 'fetch', (url, init) => {
-    if (!String(url).startsWith(endpoint)) throw new TypeError('TEST fetch outside the fixture node');
-    return node.fetch(node.endpoint + String(url).slice(endpoint.length), init);
-  });
-}
 
 test('a restart refuses each approved value that differs, another wallet, another journal and another network, and goes on once they match', async (t) => {
   const run = await halfway(t), { setup, purchase, presentationSignature } = run, { fixture, paths } = setup;

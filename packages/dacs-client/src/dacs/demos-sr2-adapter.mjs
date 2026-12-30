@@ -1,3 +1,6 @@
+import { bindAgreementClaim } from '../wallet/taken-agreement.mjs';
+import { isSavedText } from '../util/saved-text.mjs';
+import { checkStorageText } from './storage-text.mjs';
 import { activeRig, committedRigInclusion, rememberNetwork } from '../util/network-selection.mjs';
 // OFFLINE integration adapter, not a live Demos writer. Only marked literal
 // loopback reads are permitted. The adapter has no key and never broadcasts.
@@ -14,23 +17,25 @@ import { activeRig, committedRigInclusion, rememberNetwork } from '../util/netwo
 // here authenticates real validator signatures, consensus, fees or finality.
 import {
   canonicalize, contentHash, isAnchorReceipt, logicalToStorageProgramName, sha256Hex,
-  assertDemosWriteEvidence, decodeDemosAnchorReceiptProof,
+  assertDemosWriteEvidence, decodeDemosAnchorReceiptProof, demosReceiptMatchesProjection,
   demosSignedTransactionProofHash, demosWriteEvidenceBindsReceiptContent,
   demosWriteEvidenceToAnchorReceipt,
 } from '@kynesyslabs/dacs';
-import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
-import { canonicalSignature } from '../signatures.mjs';
+import { addressForClaim, canonicalSignature, verifyDemosSignature } from '../signatures.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from './wallet-transactions.mjs';
-import { BARE_HASH_DOMAIN, assertNoCallerSignatureDomain, inSignatureDomainPoolGrace, signatureDomainFromNetworkInfo, transactionSignatureMessage, verifyTransactionSignature } from './transaction-signature-domain.mjs';
-
+import { assertNoCallerSignatureDomain, inSignatureDomainPoolGrace, signatureDomainFromNetworkInfo, transactionSignatureMessage, verifyTransactionSignature } from './transaction-signature-domain.mjs';
 // Supported public core helpers for the node's inclusion answer and the signed-to-executed content comparison.
-import { decodeDemosCommittedInclusion, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
+import { decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { DemosSr2Error, createSr2ProgramLookup, demosSr2LookupCause, isLookupFailure, lookupFailure, reject } from './sr2-program-lookup.mjs';
+import { contradict, creationProvenanceMatches, integer, isDemosSr2Contradiction, object, signedCreateMatchesPlan, sourceBoundStorageComparison, wireInteger } from './sr2-create-comparison.mjs';
+export { creationProvenanceMatches, demosSr2Contradiction, isDemosSr2Contradiction, signedCreateMatchesPlan, verifyReceiptWithCause } from './sr2-create-comparison.mjs';
 import { isDevnetAgreementTransport } from '../wallet/devnet-native-transport.mjs';
-import { RESPONSE_BYTE_LIMIT } from '../util/http.mjs';
+import { OutboundError, RESPONSE_BYTE_LIMIT } from '../util/http.mjs';
+import { hold as awaitDeliveryProof } from './prepared-create-end.mjs';
+import { unsignedRequest } from './agreement-delivery-mark.mjs';
 
-export { DemosSr2Error, demosSr2LookupCause };
-export const DEMOS_SR2_EVIDENCE_MODE = 'explicit-pinned-transport-single-node';
+import { DEMOS_SR2_EVIDENCE_MODE, descriptor, planReaders } from './sr2-plan.mjs';
+export { DemosSr2Error, demosSr2LookupCause, DEMOS_SR2_EVIDENCE_MODE };
 // The reply limit of each source read made under a caller's `signal`, enforced before the reply is decoded.
 const SIGNALLED_REPLY_MAX_BYTES = 1048576;
 // Plans with this version save and read back the issued stage before either handoff returns.
@@ -38,86 +43,20 @@ const HANDOFF_MARK = 1;
 const PURCHASE_ENDED = 'purchase-ended-before-handoff';
 // The handoff was issued to the host, whose own record proves the request never left it.
 const PURCHASE_ENDED_UNFETCHED = 'purchase-ended-before-fetch';
-// The request was fetched. The host's record, this journal and the chain prove that it was never signed and can never be included.
-const PURCHASE_ENDED_UNSIGNED = 'purchase-ended-before-signature';
 // Its purchase ended after the handoff, and the wallet's own row proved that its key was never called for it.
 const PURCHASE_ENDED_KEY_NEVER_CALLED = 'purchase-ended-key-never-called';
 // The wallet refused the write in the call that handed it over, before its key was called.
 const REFUSED_BEFORE_SIGNATURE = 'refused-before-signature';
 // Terminal stage for an unsigned plan retired after wallet denial or before handoff.
 export const DENIED_UNSIGNED = 'denied-unsigned';
+// Terminal stage of an issued CREATE that can never be included any more. Its key may have been called, so it is not called unsigned.
+const NEVER_INCLUDED = 'never-included';
 const NATIVE_ADDRESS = /^stor-[0-9a-f]{40}$/;
 const EXACT_OWNER = /^0x[0-9a-f]{64}$/;
 const HASH = /^[0-9a-f]{64}$/;
 const LITERAL_LOOPBACK = new Set(['127.0.0.1', '[::1]']);
-const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const clone = (v) => structuredClone(v);
 const exactHash = (v) => sha256Hex(canonicalize(v));
-const integer = (v) => Number.isSafeInteger(v) && v >= 0;
-const wireInteger = (v) => integer(v) ? v : typeof v === 'string' && /^(0|[1-9][0-9]*)$/.test(v) && integer(Number(v)) ? Number(v) : null;
-
-/** Whether the signed content `c` is the CREATE of the retained `plan`: signer, address, nonce, time, amount 0, chain and data. The SDK adds the fees and four edits, whose values are not read here. */
-export function signedCreateMatchesPlan(c, plan) {
-  const initial = plan.payload.content;
-  return c.from === plan.owner && c.from_ed25519_address === plan.owner && c.to === plan.nativeAddress && c.nonce === plan.nonce
-    && c.timestamp === initial.timestamp && wireInteger(c.amount) === 0 && c.network === initial.network && c.chainIdentity === initial.chainIdentity
-    && canonicalize(c.data) === canonicalize(initial.data) && Array.isArray(c.gcr_edits) && c.gcr_edits.length === 4;
-}
-
-// Node2's confirmed storageProgram projection can omit the two source-binding
-// properties that remain present in the original signed CREATE. Restore that
-// exact pair only in a fresh comparison copy, and only when an authentic
-// projected/retained authorization binds the current source admission. Raw
-// content is never a source of missing authorization and no input is mutated.
-function sourceBoundStorageComparison({ sourceCapability, expectedIdentity, authenticContent, executedContent, authenticated }) {
-  if (!sourceCapability || !authenticated || !object(authenticContent) || !object(executedContent)) return executedContent;
-  const authenticBinding = typeof authenticContent.network === 'string' && authenticContent.network.length > 0
-    && authenticContent.network === sourceCapability.pins.network
-    && typeof authenticContent.chainIdentity === 'string' && authenticContent.chainIdentity.length > 0
-    && authenticContent.chainIdentity === expectedIdentity;
-  if (!authenticBinding) return executedContent;
-  const hasNetwork = Object.hasOwn(executedContent, 'network');
-  const hasChainIdentity = Object.hasOwn(executedContent, 'chainIdentity');
-  return !hasNetwork && !hasChainIdentity
-    ? { ...executedContent, network: authenticContent.network, chainIdentity: authenticContent.chainIdentity }
-    : executedContent;
-}
-
-// Node2's public storage object can omit both creation-provenance properties.
-// The omission is comparison-only: an independently retained/projected signed
-// CREATE still supplies the hash, and the transaction plus containing block
-// are authenticated below. Rich public projections remain byte-for-byte
-// strict, while partial or present-invalid projections are never upgraded.
-/**
- * Whether a storage program's creation provenance names the CREATE `txHash`: `createdByTx` is that hash and `interactionTxs`
- * lists it, both present. With neither member, returns `allowPairedAbsence`; one member alone is false.
- */
-export function creationProvenanceMatches(native, txHash, allowPairedAbsence) {
-  const hasCreatedByTx = Object.hasOwn(native, 'createdByTx');
-  const hasInteractionTxs = Object.hasOwn(native, 'interactionTxs');
-  if (!hasCreatedByTx && !hasInteractionTxs) return allowPairedAbsence;
-  return hasCreatedByTx && hasInteractionTxs
-    && native.createdByTx === txHash
-    && Array.isArray(native.interactionTxs)
-    && native.interactionTxs.includes(txHash);
-}
-
-/**
- * `reader`'s receipt verdict for `input` as `{ verdict, cause? }`: `cause` is the error a failed source read threw,
- * from a reader with `verifyReceiptDiagnostic`; a reader with only `verifyReceipt` gives the verdict alone.
- */
-export const verifyReceiptWithCause = async (reader, input) => (typeof reader.verifyReceiptDiagnostic === 'function'
-  ? reader.verifyReceiptDiagnostic(input) : { verdict: await reader.verifyReceipt(input) });
-// An authenticated contradiction: the exact writer's signed CREATE, named by
-// the caller (not chosen by the node), verifies (its hash and signature, and
-// its source binding) and its content contradicts what the caller pinned. Its
-// code is `invalid` like every other refusal; the
-// `contradiction` mark is what verifyReceipt answers `invalid` for, and what a
-// purchase may end on (the source change). A node answer that does not authenticate, or is
-// missing or unconfirmed, is refused unmarked: not established.
-const contradict = (message) => { throw demosSr2Contradiction(message); };
-export const demosSr2Contradiction = (message) => Object.assign(new DemosSr2Error('invalid', message), { contradiction: true });
-export const isDemosSr2Contradiction = (error) => error instanceof DemosSr2Error && error.code === 'invalid' && error.contradiction === true;
 // The signature domain a getNetworkInfo answer names, or null when it does not say.
 function namedSignatureDomain(info) {
   try { return signatureDomainFromNetworkInfo(info); } catch { return null; }
@@ -146,12 +85,6 @@ export function createInMemoryDemosSr2Journal(initial = []) {
       }
     },
   };
-}
-
-function descriptor(record) {
-  const { planId, logicalAddress, nativeAddress, writer, nonce, hash, envelopeHash, stage, transactionHash } = record;
-  return { planId, logicalAddress, nativeAddress, writer, nonce, contentHash: hash, envelopeHash, stage,
-    ...(transactionHash ? { transactionHash } : {}), evidenceMode: record.evidenceMode ?? DEMOS_SR2_EVIDENCE_MODE };
 }
 
 function inputs({ logicalAddress, artifact, writer, artifactKind, deliveryBinding, receiptContentHash = contentHash(artifact) }) {
@@ -199,7 +132,6 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   const sourceInputs=(raw)=>{const i=inputs(raw);i.metadata.networkBinding=clone(sourceCapability.transportBinding);return i;};
   const walletKey = (writer) => canonicalize([scope, writer]);
   const ownRecords = async () => (await journal.records()).filter((r) => r.scope === scope);
-  const holdsLane = (record, writer) => record.writer === writer && !['verified', DENIED_UNSIGNED].includes(record.stage);
   const retained = async (logicalAddress, writer) => (await ownRecords()).find((r) => r.logicalAddress === logicalAddress && r.writer === writer);
   async function persist(record) {
     network.assertWrite();
@@ -210,12 +142,12 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
 
   const readOptions = () => (signal === undefined ? undefined
     : { signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]), maxBytes: SIGNALLED_REPLY_MAX_BYTES });
-  async function call(path, body) {
+  async function call(path, body, lookup) {
     network.assertSame();
     const options = readOptions();
     try {
       options?.signal.throwIfAborted();
-      return await sourceCapability.readRpc(path, body, options);
+      return await sourceCapability.readRpc(path, body, lookup === undefined ? options : { ...options, ...lookup });
     } catch (error) {
       if (error instanceof DemosSr2Error) throw error;
       if (error?.code === RESPONSE_BYTE_LIMIT) lookupFailure('source-read-over-limit', 'SR-2 observation exceeds its byte limit', error);
@@ -223,34 +155,47 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       lookupFailure('indeterminate', `SR-2 observation unavailable: ${error?.kind ?? 'transport'}`, error);
     }
   }
-  async function nodeCall(message, data) {
-    const answer = await call('/', { method: 'nodeCall', params: [{ message, data }] });
+  const rawCall = (message, data, lookup) => call('/', { method: 'nodeCall', params: [{ message, data }] }, lookup);
+  async function nodeCall(message, data, lookup) {
+    const answer = await rawCall(message, data, lookup);
+    if (message === 'getTransactionStatus' && decodeDemosUnknownTransactionStatus(answer) !== null) return { state: 'unknown' };
     if (!object(answer) || answer.result !== 200 || !Object.hasOwn(answer, 'response')) reject('indeterminate', 'malformed nodeCall result');
     return answer.response;
+  }
+  // The signature form in force now, by the node's own answer. Without one no signature is asked for or accepted.
+  async function currentSignatureDomain() {
+    const domain = namedSignatureDomain(await nodeCall('getNetworkInfo', {}));
+    if (domain === null) reject('indeterminate', 'the node does not report a usable transaction signature domain');
+    return domain;
+  }
+  // The record counts only once the network's result for its block is recorded too. Until then the caller asks again.
+  async function requireRecordedResult(hash, blockNumber) {
+    const inclusion = decodeDemosCommittedInclusion(await nodeCall('getTransactionStatus', { hash }));
+    if (inclusion?.blockNumber !== blockNumber) reject('indeterminate', 'the transaction status does not establish its inclusion');
+    if (inclusion.state === 'pending') reject('indeterminate', 'the result of the including block is not recorded yet');
   }
   async function requireCommittedCreate(hash, blockNumber) {
     if (activeRig() && !committedRigInclusion(await nodeCall('getTransactionStatus', { hash }), blockNumber)) {
       reject('indeterminate', 'the storage CREATE result commitment is unverified');
     }
   }
-  async function chainIdentity() {
-    {
-      let binding;
-      try{binding=await sourceCapability.observeBinding(signal === undefined ? undefined : { signal, timeoutMs });}
-      catch(error){lookupFailure(signal?.aborted?'source-read-timeout':'indeterminate',`source-bound chain identity observation unavailable: ${error?.code??'transport'}`,error);}
-      const keys=['bindingId','bindingVersion','chainIdentity','connectionId','endpoint','expiresAt','network','observedAt','pinVersion','source','transportAuthority'];
-      if(!object(binding)||JSON.stringify(Object.keys(binding).sort())!==JSON.stringify(keys)
-        ||typeof binding.connectionId!=='string'||!binding.connectionId||!object(binding.source)||!integer(binding.observedAt)||!integer(binding.expiresAt)||binding.expiresAt<=binding.observedAt) reject('indeterminate','source-bound chain identity observation is malformed');
-      const declaration=sourceCapability.transportBinding;
-      if(['bindingVersion','bindingId','network','chainIdentity','pinVersion','endpoint','transportAuthority'].some((key)=>binding[key]!==declaration[key])
-        ||binding.chainIdentity!==expectedIdentity) reject('invalid-chain','source-bound chain identity differs');
-      return binding.chainIdentity;
-    }
+  const chainIdentity = async () => (await chainBinding()).chainIdentity;
+  async function chainBinding() {
+    let binding;
+    try{binding=await sourceCapability.observeBinding(signal === undefined ? undefined : { signal, timeoutMs });}
+    catch(error){lookupFailure(signal?.aborted?'source-read-timeout':'indeterminate',`source-bound chain identity observation unavailable: ${error?.code??'transport'}`,error);}
+    const keys=['bindingId','bindingVersion','chainIdentity','connectionId','endpoint','expiresAt','network','observedAt','pinVersion','source','transportAuthority'];
+    if(!object(binding)||JSON.stringify(Object.keys(binding).sort())!==JSON.stringify(keys)
+      ||typeof binding.connectionId!=='string'||!binding.connectionId||!object(binding.source)||!integer(binding.observedAt)||!integer(binding.expiresAt)||binding.expiresAt<=binding.observedAt) reject('indeterminate','source-bound chain identity observation is malformed');
+    const declaration=sourceCapability.transportBinding;
+    if(['bindingVersion','bindingId','network','chainIdentity','pinVersion','endpoint','transportAuthority'].some((key)=>binding[key]!==declaration[key])
+      ||binding.chainIdentity!==expectedIdentity) reject('invalid-chain','source-bound chain identity differs');
+    return binding;
   }
 
-  async function rawNativeRead(address) {
+  async function rawNativeRead(address, lookup) {
     if (!NATIVE_ADDRESS.test(address)) reject('invalid', 'malformed native address');
-    return call(`/storage-program/${address}`);
+    return call(`/storage-program/${address}`, undefined, lookup);
   }
 
   function validateOwnArtifactSize(value) {
@@ -269,14 +214,14 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     return value;
   }
 
-  const { resolve, assertNoneListed, indexListsNone } = createSr2ProgramLookup({ signal, chainIdentity, retained, nodeCall, readProgram: rawNativeRead,
+  const { resolve, assertNoneListed } = createSr2ProgramLookup({ signal, chainBinding, retained, nodeCall, readProgram: rawNativeRead,
     validateOwnProgram: validateOwnArtifactSize });
 
   // pinned: the caller named txHash (a projection, a retained embedded plan, a
   // receipt or a write pointer). Otherwise the node chose it (createdByTx), and
   // a writer-signed CREATE it names is not the writer's claim about this
   // address: its content is refused unmarked, never a contradiction (the source change).
-  async function authenticate(logicalAddress, expectedWriter, native, txHash, saved = null, signedProjection, pinned = true) {
+  async function authenticate(logicalAddress, expectedWriter, native, txHash, saved = null, signedProjection, pinned = true, savedAgreement) {
     const identity = await chainIdentity();
     if (!HASH.test(txHash)) reject('invalid', 'transaction hash must be SHA-256 hex');
     // Preserve the historical fail-closed ordering for a rich projection: a
@@ -293,10 +238,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     }
     const tx = await nodeCall('getTxByHash', { hash: txHash });
     if (!object(tx) || tx.status !== 'confirmed' || !integer(tx.blockNumber) || tx.blockNumber < 1) reject('indeterminate', 'transaction inclusion is not established');
-    // The record counts only once the network's result for its block is recorded too. Until then the caller asks again.
-    const inclusion = decodeDemosCommittedInclusion(await nodeCall('getTransactionStatus', { hash: txHash }));
-    if (inclusion?.blockNumber !== tx.blockNumber) reject('indeterminate', 'the transaction status does not establish its inclusion');
-    if (inclusion.state === 'pending') reject('indeterminate', 'the result of the including block is not recorded yet');
+    await requireRecordedResult(txHash, tx.blockNumber);
     const c = tx.content;
     const op = c?.data?.[1];
     const owner = addressForClaim(expectedWriter);
@@ -330,6 +272,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     const mark = pinned ? contradict : unmarked;
     if (signed.content.from !== owner) mark('transaction lacks the exact writer authorization');
     if (c.from !== owner || c.from_ed25519_address !== owner) (executedIsSigned ? mark : unmarked)('transaction lacks the exact writer authorization');
+    try { checkStorageText(native, op, signed.content.data?.[1], savedAgreement, saved?.artifact); }
+    catch { reject('invalid', 'native record exceeds combining-mark limit'); }
     // A reference block the node returns in `attrs` is compared as part of the content once the hash and signature prove it signed.
     const comparison = await withSignedReferenceBlock({ hash: txHash, sender: owner, signedContent: signed.content, transaction: tx,
       content: sourceBoundStorageComparison({ sourceCapability, expectedIdentity, authenticContent: signed.content, executedContent: c, authenticated: embedded || projected }),
@@ -385,12 +329,11 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     return { status: 'present', artifact: clone(native.data), ...(native.metadata.artifactKind !== undefined ? { artifactKind: native.metadata.artifactKind } : {}), receipt, demosEvidence: evidence, evidenceMode: mode,...({networkBinding:clone(sourceCapability.transportBinding),finality:'not-established'}) };
   }
 
-  async function read(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection } = {}) {
+  async function read(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection, savedAgreement } = {}) {
     const projection = signedProjection === undefined ? undefined : clone(signedProjection);
     if (!expectedWriter) reject('writer-required', 'logical readback requires the independently expected writer');
     const projectedTo = typeof projection?.content?.to === 'string' && NATIVE_ADDRESS.test(projection.content.to) ? projection.content.to : undefined;
-    const authenticatedRecord = async (native) => {
-      const saved = await retained(logicalAddress, expectedWriter);
+    const authenticatedRecord = async (native, saved, agreement = savedAgreement) => {
       // An explicit projection never falls back to mutable public provenance. A
       // wallet-adopted record uses its exact retained authorization message.
       // Fixture/default reads keep their historical rich-projection path.
@@ -399,7 +342,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         : embedded ? saved.authorizationMessage
         : native.createdByTx;
       const pinned = projection !== undefined || embedded;
-      const record = await authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, projection, pinned);
+      const record = await authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, projection, pinned, agreement);
       // The metadata now equals the authenticated CREATE's: another kind or
       // delivery scope there is the writer's contradiction, when the caller
       // pinned that CREATE (a node-chosen one is refused unmarked).
@@ -408,22 +351,41 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       if (expectedDeliveryBinding !== undefined && canonicalize(native.metadata.deliveryBinding) !== canonicalize(expectedDeliveryBinding)) mark('native readback binds another delivery scope');
       return record;
     };
+    // A signed Agreement matching the wallet's plan names exactly one address. Before adoption the signature comes from dispatch history.
+    const plan = expectedArtifactKind === 'Agreement' && await retained(logicalAddress, expectedWriter);
+    const signed = projection ?? plan?.authorizedTransaction;
+    if (plan?.artifactKind === 'Agreement' && plan.authorizationProfile === 'embedded-storage-anchor-create' && signed?.content) {
+      if (!signedCreateMatchesPlan(signed.content, plan)) reject('invalid', 'the signed CREATE differs from the retained Agreement');
+      await chainIdentity();
+      const native = await nativeRead(signed.content.to);
+      if (plan.stage === 'handoff-issued' && !plan.authorizedTransaction) {
+        // The handoff retains the Agreement text. Only the projected CREATE can prove authorization here.
+        const op = signed.content.data[1];
+        if (!object(plan.artifact) || !isSavedText(op.data, plan.artifact) || plan.envelopeHash !== exactHash(plan.artifact)
+          || plan.hash !== op.metadata?.contentHash || (savedAgreement !== undefined && !isSavedText(plan.artifact, savedAgreement))) {
+          reject('invalid', 'the Agreement differs from the retained handoff');
+        }
+        return authenticatedRecord(native, null, plan.artifact);
+      }
+      return authenticatedRecord(native, plan);
+    }
+    const authenticateListed = async (native) => authenticatedRecord(native, await retained(logicalAddress, expectedWriter));
     // A known program is authenticated before the search for others, so a deadline in that search cannot discard it. Its record, or
     // the refusal, is the answer only after the search.
     let known;
-    const native = await resolve(logicalAddress, expectedWriter, [projectedTo], async (own) => {
-      known = authenticatedRecord(own);
+    const { program: native, lookup } = await resolve(logicalAddress, expectedWriter, [projectedTo], async (own) => {
+      known = authenticateListed(own);
       await known.catch(() => {});
     });
-    if (!native) return { status: 'absent', evidenceMode: mode };
-    return known ?? authenticatedRecord(native);
+    if (!native) return { status: 'absent', evidenceMode: mode, connectionId: lookup.connectionId };
+    return known ?? authenticateListed(native);
   }
 
   // Current-state half of `read` for a receipt this adapter already
-  // authenticated: the name-index search, native GET, and the data, metadata,
-  // owner and creation-provenance comparison. It skips only the transaction and
-  // block authentication pinned by the receipt's block hash, so it cannot see
-  // a reorg that leaves this exact program in place. `resolve` pins the
+  // authenticated: the name-index search, native GET, the data, metadata,
+  // owner and creation-provenance comparison, and the recorded result of the
+  // receipt's block. It skips only the transaction and block authentication
+  // pinned by the receipt's block hash. `resolve` pins the
   // owner, program name and logical address; the metadata hash pins the kind.
   async function recheck(receipt, { expectedWriter, signedProjection } = {}) {
     const proof = decodeDemosAnchorReceiptProof(receipt);
@@ -432,11 +394,12 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (proof.chainIdentity !== expectedIdentity || (projected && signedProjection?.hash !== txHash)) reject('invalid', 'receipt binds another chain or projection');
     const receiptAddr = typeof receipt.nativeAddress === 'string' && NATIVE_ADDRESS.test(receipt.nativeAddress) ? receipt.nativeAddress : undefined;
     const projectedTo = typeof signedProjection?.content?.to === 'string' && NATIVE_ADDRESS.test(signedProjection.content.to) ? signedProjection.content.to : undefined;
-    const native = await resolve(receipt.logicalAddress, expectedWriter, [receiptAddr, projectedTo]);
+    const { program: native } = await resolve(receipt.logicalAddress, expectedWriter, [receiptAddr, projectedTo]);
     if (!native) return { status: 'absent', evidenceMode: mode };
     if (native.storageAddress !== receipt.nativeAddress
       || exactHash(native.data) !== proof.nativeRead.valueHash || exactHash(native.metadata) !== proof.nativeRead.metadataHash
       || !creationProvenanceMatches(native, txHash, Boolean(sourceCapability) && projected)) reject('invalid', 'current native readback differs from the authenticated receipt');
+    await requireRecordedResult(txHash, Number(receipt.blockRef.height));
     await requireCommittedCreate(txHash, Number(receipt.blockRef.height));
     return { status: 'present', evidenceMode: mode };
   }
@@ -449,7 +412,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         if (saved.envelopeHash !== requested.envelopeHash || saved.hash !== requested.hash || saved.artifactKind !== requested.artifactKind) reject('conflict', 'immutable logical address already has different content or kind');
         return descriptor(saved);
       }
-      const existing = await read(requested.logicalAddress, { expectedWriter: requested.writer });
+      const existing = await read(requested.logicalAddress, { expectedWriter: requested.writer, savedAgreement: requested.artifact });
       if (existing.status === 'present') {
         if (exactHash(existing.artifact) !== requested.envelopeHash || existing.receipt.contentHash !== requested.hash) reject('conflict', 'immutable native record already has different content');
         const complete = { ...requested, scope, planId: exactHash([scope, requested.writer, requested.logicalAddress]), nativeAddress: existing.receipt.nativeAddress,
@@ -458,8 +421,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         await persist(complete);
         return descriptor(complete);
       }
-      if ((await ownRecords()).some((r) => holdsLane(r, requested.writer))) reject('wallet-fenced', 'another unresolved wallet handoff owns the nonce lane');
-      const current = await nodeCall('getAddressNonce', { address: requested.owner });
+      const [holder] = await holders(requested.writer);
+      if (holder) reject('wallet-fenced', `another unresolved wallet handoff owns the nonce lane; ${holder.authorizedTransaction ? `its transaction is ${holder.authorizedTransaction.hash}` : 'the hash of its transaction is unknown'}`);
+      const current = await nodeCall('getAddressNonce', { address: requested.owner }, { connectionId: existing.connectionId });
       if (!integer(current) || !Number.isSafeInteger(current + 1)) reject('indeterminate', 'account nonce is unavailable or exhausted');
       const nonce = current + 1;
       const nativeAddress = deriveStorageAddress(requested.owner, requested.programName, nonce, '');
@@ -477,15 +441,10 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     });
   }
 
-  // Under the handoff lock, record non-issuance before releasing the lane. A retry can finish either step.
-  // With `hostRecord`, `recordNotIssued` gets the plan of an issued handoff and must throw unless the host's record proves it unfetched. It
-  // saves nothing and answers false for a fetched one that the host proves unsigned; then it is called again after assertNeverIncluded.
-  // A plan its own refused call already retired is kept as it is; the answer still needs every other condition, on each call.
-  // With `keyCallRow`, the wallet's own row of an issued handoff is asked before the host. A row for this plan decides alone: it frees only when the key was
-  // never called and `signedInHistory` finds no signed copy. The row is closed before the plan is freed, so no permit signs afterwards.
-  async function retireUnsentPlan({ writer, logicalAddress, agreementHash, walletRecord, signedInJournal, recordNotIssued, hostRecord = false, keyCallRow, signedInHistory }) {
-    return journal.withWalletLock(walletKey(writer), async () => {
-      const planId = exactHash([scope, writer, logicalAddress]);
+  // Check an ended purchase against its exact plan. A called key and an unsigned handoff have distinct proofs.
+  async function retireUnsentPlan({ writer, logicalAddress, agreementHash, walletRecord, signedInJournal, recordNotIssued, hostRecord = false, keyCallRow, signedInHistory, proveEnd, uncalled }) {
+    const planId = exactHash([scope, writer, logicalAddress]);
+    const readPlan = async () => {
       const current = await journal.get(planId);
       if (!current || current.scope !== scope || current.planId !== planId || current.writer !== writer
         || current.owner !== addressForClaim(writer) || current.logicalAddress !== logicalAddress
@@ -493,39 +452,114 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         || !object(current.artifact) || contentHash(current.artifact) !== agreementHash) {
         reject('agreement_plan_missing', 'no matching Agreement plan for this wallet');
       }
-      if (current.stage === DENIED_UNSIGNED && [PURCHASE_ENDED, PURCHASE_ENDED_UNFETCHED, PURCHASE_ENDED_UNSIGNED, PURCHASE_ENDED_KEY_NEVER_CALLED].includes(current.retirement?.reason)) return { retired: true };
-      const issued = current.stage === 'handoff-issued' && current.authorizationProfile === 'embedded-storage-anchor-create'
-        && !('authorizedTransaction' in current);
+      return retirementPlan(current);
+    };
+    // A provider can still hold its handoff lock. Close its key under the shared number lock first.
+    const saved = await readPlan();
+    const issuedCreate = plan => plan.stage === 'handoff-issued' && plan.authorizationProfile === 'embedded-storage-anchor-create' && !('authorizedTransaction' in plan) && plan.handoffMark === HANDOFF_MARK;
+    if (!hostRecord && saved.blockedBy && saved.stage === DENIED_UNSIGNED && saved.retirement?.reason === PURCHASE_ENDED) await keyCallRow.retireBlocker(saved);
+    if (saved.stage === 'verified') reject('agreement_handoff_issued', 'Use settleRetainedAgreement for the verified Agreement CREATE.');
+    const authorized = saved.stage === 'authorization-issued' && saved.authorizationProfile === 'embedded-storage-anchor-create' && saved.authorizedTransaction && saved.handoffMark === HANDOFF_MARK;
+    const checkDelivery = hostRecord ? recordNotIssued : undefined;
+    const signed = (issuedCreate(saved) || authorized) && await keyCallRow?.retireSigned?.(saved, checkDelivery);
+    const proof = !signed && issuedCreate(saved) && await keyCallRow?.retire?.(saved, checkDelivery);
+    const retire = checked => journal.withWalletLock(walletKey(writer), async () => {
+      const current = await readPlan();
+      if (checked && exactHash(current) !== exactHash(checked.plan)) reject('agreement_handoff_unproven', 'the plan changed during the storage read');
+      if (current.stage === NEVER_INCLUDED || (current.stage === DENIED_UNSIGNED && ['purchase-ended-before-signature',
+        PURCHASE_ENDED, PURCHASE_ENDED_UNFETCHED, PURCHASE_ENDED_KEY_NEVER_CALLED, 'host-closed-unused'].includes(current.retirement?.reason))) {
+        if (await held(current, writer)) reject('agreement_handoff_issued', current.stage === DENIED_UNSIGNED
+          ? 'The wallet needs the saved proof for this Agreement request.' : 'The wallet needs the transaction hash of this CREATE and its closing block with the node build it was read on.');
+        return { retired: true };
+      }
+      if ((signed || (proof && issuedCreate(current))) && exactHash(current) === exactHash(saved)) {
+        const ended = { ...current, stage: NEVER_INCLUDED, retirement: signed?.retirement ?? { reason: 'key-call-ended', proof } };
+        if (await held(ended, writer)) reject('agreement_handoff_issued', 'The CREATE needs a matching closing record.');
+        if (signed) await signed.release();
+        await persist(ended);
+        return { retired: true };
+      }
+      const issued = current.stage === 'handoff-issued' && current.authorizationProfile === 'embedded-storage-anchor-create' && !('authorizedTransaction' in current);
       const row = issued && keyCallRow ? await keyCallRow.read(current) : 'none';
+      if (current.retirement && issued && (current.retirement.reason !== 'nonce-passed' || row !== 'never-called')) {
+        reject('agreement_handoff_issued', 'The wallet needs the matching key record or the closing proof for this CREATE.');
+      }
       if (row === 'unknown') reject('agreement_handoff_unproven', 'the key-call row of this wallet has another shape');
-      const neverCalled = ['never-called', 'closed'].includes(row) && !await signedInHistory(current), heldByHost = hostRecord && issued && row === 'none';
+      const local = issuedCreate(current) && hostRecord && row === 'never-called';
+      const neverCalled = Boolean(local) || (row === 'never-called' && !await signedInHistory(current)), heldByHost = hostRecord && issued && ['none', 'closed'].includes(row);
       const refused = current.stage === DENIED_UNSIGNED && current.retirement?.reason === REFUSED_BEFORE_SIGNATURE && !('authorizedTransaction' in current);
+      if (refused && await held(current, writer)) reject('agreement_handoff_issued', 'The wallet needs the saved proof for this Agreement request.');
       if (!neverCalled && !heldByHost && !refused && (['handoff-issued', 'authorization-issued', 'verified', DENIED_UNSIGNED].includes(current.stage)
         || 'authorizationProfile' in current || 'authorizedTransaction' in current)) {
-        reject('agreement_handoff_issued', 'the Agreement handoff has already been issued');
+        reject('agreement_handoff_issued', hostRecord && row === 'called' ? 'The host signer may choose its own block or number. Check the original transaction and keep the wallet held.' : 'the Agreement handoff has already been issued');
       }
       if ((!neverCalled && !heldByHost && !refused && current.stage !== 'prepared') || current.handoffMark !== HANDOFF_MARK) {
         reject('agreement_handoff_unproven', 'the saved plan cannot prove that no handoff was issued');
       }
-      const record = await walletRecord(current.owner);
-      if (record?.approved?.logicalAddress === logicalAddress || record?.signedTransaction?.content?.to === current.nativeAddress) {
+      const record = await walletRecord(current.owner, current);
+      if (record && (!record.signedTransaction || record.approved?.logicalAddress === logicalAddress || record.signedTransaction.content?.to === current.nativeAddress)) {
         reject('agreement_signed_record_present', 'the wallet holds a record for this Agreement');
       }
-      const open = async () => (await ownRecords()).filter(plan => holdsLane(plan, writer));
-      if ((await open()).some(plan => plan.planId !== planId)) reject('agreement_lane_held', 'another plan holds the wallet lane');
-      if (neverCalled) await keyCallRow.close(current);
-      const heldPlan = heldByHost || (hostRecord && row === 'closed') ? clone(current) : undefined, unsigned = refused || neverCalled, fetched = recordNotIssued(heldPlan, unsigned) === false;
-      if (fetched) {
-        await assertNeverIncluded(current, signedInJournal);
-        recordNotIssued(heldPlan, unsigned, true);
+      // A plan that is still prepared needs the same proof of the wallet's own records: no key call and no signed copy of this CREATE.
+      if (current.stage === 'prepared') {
+        if (['called', 'unknown'].includes(await keyCallRow.read(current))) reject('agreement_handoff_unproven', 'the key may have been called for this Agreement');
+        if (await signedInJournal(current)) reject('agreement_signed_record_present', 'the wallet journal holds a signed write for this Agreement');
       }
-      // Closed only after the chain's answers: a retry finds the row `closed` and reads the chain again only for a request the host retired.
-      if (heldByHost) await keyCallRow?.close(current);
-      const reason = fetched ? PURCHASE_ENDED_UNSIGNED : neverCalled ? PURCHASE_ENDED_KEY_NEVER_CALLED : heldByHost ? PURCHASE_ENDED_UNFETCHED : PURCHASE_ENDED;
-      if (!refused) await persist({ ...current, stage: DENIED_UNSIGNED, retirement: { reason } });
+      // The host's word that no page fetched the request frees nothing against a signed copy in this journal.
+      if (heldByHost) {
+        let copy;
+        try { copy = await signedInJournal(current); }
+        catch (cause) { throw new DemosSr2Error('agreement_delivery_unproven', "the wallet journal could not be read to confirm the host's delivery record", { cause }); }
+        if (copy) reject('agreement_signed_record_present', 'the wallet journal holds a signed write for this Agreement');
+      }
+      const open = () => holders(writer);
+      if (checked && !await unsignedRequest(current, journal.wallet, sourceCapability, checked.mark.requestHash)) {
+        reject('agreement_signed_record_present', 'the wallet cannot exclude a signature for this request');
+      }
+      if ((await open()).some(plan => plan.planId !== planId)) reject('agreement_lane_held', 'another plan holds the wallet lane');
+      const own = local ? current : uncalled?.();
+      if (checked && (own || neverCalled)) reject('agreement_handoff_unproven', 'a key request appeared during the storage read');
+      const retirement = {};
+      let takenRequestId;
+      if (own) takenRequestId = await keyCallRow.closeUncalled(own, recordNotIssued, retirement, persist);
+      else if (neverCalled) await keyCallRow.close(current);
+      let mark;
+      const recordOutcome = () => {
+        const answer = recordNotIssued(heldByHost ? clone(current) : undefined, refused || neverCalled, false, false, checked?.mark);
+        if (!answer?.deliveryId) return answer;
+        mark = answer;
+        return false; // Neither the key row nor the purchase closes before the address check.
+      };
+      const fetched = !own && (heldByHost ? await keyCallRow.close(current, recordOutcome)
+        : current.stage === 'prepared' ? await keyCallRow.beforeHandoff(current, recordOutcome) : recordOutcome()) === false;
+      if (fetched) {
+        if (mark) return { mark, plan: current };
+        if (current.stage === 'prepared') await proveEnd(current, persist);
+        await refuseUnknownHash(current, signedInJournal);
+      }
+      const reason = own || neverCalled ? PURCHASE_ENDED_KEY_NEVER_CALLED : heldByHost ? PURCHASE_ENDED_UNFETCHED : PURCHASE_ENDED;
+      retirement.reason = reason;
+      if (checked) Object.assign(retirement, { reason: 'host-closed-unused', mark: checked.mark, markHash: exactHash(checked.mark) });
+      if (current.agreementClaim && takenRequestId) retirement.takenRequestId = takenRequestId;
+      if (!refused) await persist({ ...current, stage: DENIED_UNSIGNED, retirement });
       if ((await open()).length) reject('journal-error', 'the wallet lane is still occupied after retirement');
       return { retired: true };
     });
+    const pending = await retire();
+    if (!pending.mark) return pending;
+    // No transaction or wallet lock spans the source reads. Repeat every locked check before saving.
+    try {
+      await chainIdentity();
+      try {
+        await rawNativeRead(pending.plan.nativeAddress);
+        reject('indeterminate', 'the Agreement address returned a record');
+      } catch (error) {
+        const cause = demosSr2LookupCause(error);
+        if (!(cause instanceof OutboundError && cause.kind === 'not-found' && cause.status === 404)) throw error;
+      }
+      await assertNoneListed(pending.plan);
+    } catch (cause) { awaitDeliveryProof('the Agreement storage address is not proven empty.', cause); }
+    return retire(pending);
   }
 
   async function takeWalletHandoff({ planId, walletAddress }) {
@@ -539,10 +573,11 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       const nonce = await nodeCall('getAddressNonce', { address: current.owner });
       if (!integer(nonce)) reject('indeterminate', 'account nonce is unavailable');
       if (nonce + 1 !== current.nonce) reject('stale-plan', 'wallet nonce changed after planning');
+      const message = transactionSignatureMessage(await currentSignatureDomain(), current.authorizationMessage);
       // Change HANDOFF_MARK if this write and readback ever stop preceding the handoff.
       current.stage = 'handoff-issued';
       await persist(current);
-      return { ...descriptor(current), request: { method: 'sign', params: [current.authorizationMessage] },
+      return { ...descriptor(current), request: { method: 'sign', params: [message] },
         unsignedTransaction: clone(current.payload), integration: 'local-sign-only; embedded-sendTransaction-held' };
     });
   }
@@ -552,7 +587,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (!saved || saved.scope !== scope) reject('invalid', 'unknown wallet plan');
     return journal.withWalletLock(walletKey(saved.writer), async () => {
       const current = await journal.get(planId);
-      if (walletAddress !== current.owner || !verifyDemosSignature({ address: current.owner, message: current.authorizationMessage, signature: writerSignature })) reject('wrong-writer', 'wallet did not authorize these exact bytes');
+      const domain = await currentSignatureDomain();
+      if (walletAddress !== current.owner || !verifyTransactionSignature({ address: current.owner, hash: current.authorizationMessage, signature: writerSignature, domain })) reject('wrong-writer', 'wallet did not authorize these exact bytes');
       if (current.stage !== 'handoff-issued') reject('authorization-already-issued', 'the signed envelope cannot be issued again');
       const signedTransaction = clone(current.payload);
       signedTransaction.hash = current.authorizationMessage;
@@ -599,21 +635,18 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     const derived = deriveStorageAddress(addressForClaim(expectedWriter), logicalToStorageProgramName(logicalAddress), Number(receipt.nonce), '');
     if (derived !== receipt.nativeAddress || proof.nativeRead.valueHash !== exactHash(artifact)) return unestablished;
     const native = await nativeRead(receipt.nativeAddress);
-    const record = await authenticate(logicalAddress, expectedWriter, native, receipt.transactionRef.value, await retained(logicalAddress, expectedWriter), projection);
+    const record = await authenticate(logicalAddress, expectedWriter, native, receipt.transactionRef.value, await retained(logicalAddress, expectedWriter), projection, true, artifact);
     // Authenticated: the native metadata and data equal the signed CREATE's.
     if (artifactKind !== undefined && native.metadata.artifactKind !== artifactKind) contradict('the authenticated CREATE binds another artifact kind');
     if (deliveryBinding !== undefined && canonicalize(native.metadata.deliveryBinding) !== canonicalize(deliveryBinding)) contradict('the authenticated CREATE binds another delivery scope');
     if (exactHash(artifact) !== exactHash(record.artifact)) contradict('the authenticated CREATE holds another artifact');
-    // observedAt is the original observation, not this reauthentication's
-    // wall clock: only a copy's observation time changes. Every other field
-    // must match fresh inclusion/native facts. It is the reader's own clock,
-    // which can be behind the chain, so it is not compared with the block's time.
+    // Keep the original reader's observation time, which can precede the block timestamp.
     const evidence = { ...record.demosEvidence, nativeRead: { ...record.demosEvidence.nativeRead, observedAt: receipt.observedAt } };
     if (!demosWriteEvidenceBindsReceiptContent(evidence, logicalAddress, receiptContentHash)) contradict('the authenticated CREATE binds another content hash');
-    // The rest of the receipt (block, proof hashes, nonce) is compared with
-    // fresh node facts that are not signed: a difference is not established.
+    // Every other field must match the fresh facts, allowing only later signatures on the same block.
     const reprojection = demosWriteEvidenceToAnchorReceipt({ logicalAddress, contentHash: receiptContentHash, writer: expectedWriter, evidence });
-    return canonicalize(reprojection) === canonicalize(receipt) && record.receipt.nativeAddress === receipt.nativeAddress
+    return demosReceiptMatchesProjection(receipt, reprojection, proof.finalityProofHash, evidence.finalityProof)
+      && record.receipt.nativeAddress === receipt.nativeAddress
       ? { verdict: 'valid', nativeAddress: record.receipt.nativeAddress, txHash: record.receipt.transactionRef.value, artifactHash: contentHash(record.artifact) }
       : unestablished;
   }
@@ -663,9 +696,10 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       current.authorizationProfile = 'embedded-storage-anchor-create';
       const handoff = () => ({ ...descriptor(current), unsignedTransaction: clone(current.payload) });
       if (issue) {
-        claim?.(handoff());
+        const identity = claim?.(handoff());
         // Change HANDOFF_MARK if this write and readback ever stop preceding the handoff.
         current.stage = 'handoff-issued';
+        bindAgreementClaim(current, identity, journal.wallet, sourceCapability.journal);
         await persist(current);
       }
       return handoff();
@@ -675,11 +709,12 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   const previewStorageAnchorHandoff = (request) => storageAnchorHandoff(request, false);
 
   // The caller must supply the exact signed/approved envelope retained by the
-  // injected wallet journal, not an RPC body or an untrusted hash pointer.
+  // injected wallet journal, not an RPC body or an untrusted hash pointer, and
+  // name the signature form it was signed in; without `domain` nothing is adopted.
   async function adoptWalletAuthorization(request) {
     assertNoCallerSignatureDomain(request);
     network.assertWrite();
-    const { planId, walletRecord, domain = BARE_HASH_DOMAIN } = request ?? {};
+    const { planId, walletRecord, domain } = request ?? {};
     const saved = await journal.get(planId);
     if (!saved || saved.scope !== scope) reject('invalid', 'unknown wallet plan');
     return journal.withWalletLock(walletKey(saved.writer), async () => {
@@ -704,45 +739,34 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     });
   }
 
-  // Passes only when no signed record names `plan`, the account nonce is above the planned one and the node shows no program of this CREATE.
-  // The nonce is read first, so a CREATE included meanwhile is still seen. The node's 404 proves no absence alone; it counts only beside
-  // that nonce and the host's record.
-  async function assertNeverIncluded(plan, signedInJournal) {
-    let signed, open;
-    try {
-      signed = await signedInJournal(plan);
-      if (!signed) {
-        await chainIdentity();
-        const nonce = await nodeCall('getAddressNonce', { address: plan.owner });
-        if (!integer(nonce)) reject('indeterminate', 'account nonce is unavailable');
-        const missing = () => nativeRead(plan.nativeAddress).then(() => false, (error) => { if (error.cause?.kind === 'not-found') return true; throw error; });
-        open = nonce <= plan.nonce || !await missing() || !await indexListsNone(plan);
-      }
-    } catch (cause) {
-      throw new DemosSr2Error('agreement_delivery_unproven', 'the wallet journal or the chain could not be read to confirm the host\'s delivery record', { cause });
+  // The host handed this request out, and no signed copy of it is known here. Without the hash of those bytes no block can show how they end,
+  // and an account number that another transaction used does not show it either. So the plan stays held until a signed copy is kept.
+  async function refuseUnknownHash(plan, signedInJournal) {
+    let copy;
+    try { copy = await signedInJournal(plan); } catch (cause) {
+      throw new DemosSr2Error('agreement_delivery_unproven', "the wallet journal could not be read to confirm the host's delivery record", { cause });
     }
-    if (signed) reject('agreement_signed_record_present', 'the wallet journal holds a signed write for this Agreement');
-    if (open) reject('agreement_handoff_issued', 'the chain does not show that the fetched Agreement request can never be included');
+    if (copy) reject('agreement_signed_record_present', 'the wallet journal holds a signed write for this Agreement');
+    reject('agreement_handoff_issued', 'the hash of the transaction signed for the fetched Agreement request is unknown, so the chain cannot show that it can never be included');
   }
 
-  // Terminal retirement of one explicitly denied, never-authorized embedded handoff; `refusedInCall` says that the call which issued it saw the
-  // refusal. Under the writer's lane lock it requires: the exact retained plan at `handoff-issued` with no adopted authorization, the caller's
-  // proof that no signed wallet record exists for it (read inside this lock), a `keyCallRow` that shows no key call for it, an exact name index
-  // of at most 32 programs, each read and none of this owner, and an account nonce that has not consumed the plan's nonce (a later plan reuses
-  // that nonce, so the two can never both apply). Any other state, or any unavailable observation, rejects and stays fenced. The record is
-  // kept (never deleted) and can never issue, adopt or write again.
-  async function retireDeniedHandoff({ logicalAddress, writer, walletAddress, provesUnsigned, refusedInCall = false, keyCallRow }) {
+  // Only an unauthorized handoff with proof of no signature, no matching program and an unconsumed number can be denied.
+  async function retireDeniedHandoff({ logicalAddress, writer, walletAddress, provesUnsigned, refusedInCall = false, keyCallRow, requireRow = false }) {
     if (typeof provesUnsigned !== 'function') reject('invalid', 'an unsigned-lane proof is required');
     return journal.withWalletLock(walletKey(writer), async () => {
       const current = await retained(logicalAddress, writer);
       if (!current || walletAddress !== current.owner) reject('invalid', 'no exact retained plan for this writer');
-      if (current.stage === DENIED_UNSIGNED) return descriptor(current);
+      if (current.stage === DENIED_UNSIGNED) {
+        if (await held(current, writer)) reject('authorization-required', 'The wallet needs its saved unsigned request.');
+        return descriptor(current);
+      }
       if (current.stage !== 'handoff-issued' || current.authorizationProfile !== 'embedded-storage-anchor-create' || current.authorizedTransaction) reject('authorization-required', 'only an unauthorized issued handoff can be retired');
       if (await provesUnsigned(clone(current)) !== true) reject('authorization-required', 'a signed wallet record may exist for this handoff');
-      if (keyCallRow && ['called', 'unknown'].includes(await keyCallRow.read(current))) reject('authorization-required', 'the key may have been called for this handoff');
-      await chainIdentity();
-      await assertNoneListed(current);
-      const nonce = await nodeCall('getAddressNonce', { address: current.owner });
+      const row = await keyCallRow?.read(current);
+      if ((requireRow && row !== 'never-called') || ['called', 'unknown'].includes(row)) reject('authorization-required', 'the key may have been called for this handoff');
+      const lookup = { connectionId: (await chainBinding()).connectionId };
+      await assertNoneListed(current, lookup);
+      const nonce = await nodeCall('getAddressNonce', { address: current.owner }, lookup);
       if (!integer(nonce) || nonce + 1 !== current.nonce) reject('indeterminate', 'account nonce does not prove the handoff unconsumed');
       // Closed only after the node's answers. A used nonce or a present program is a sign that the CREATE was sent, and where there was no row,
       // a closed one would then free this plan after the purchase ended.
@@ -754,16 +778,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     });
   }
 
-  // The retained plan `planId` when it is exactly this CREATE, or null. It never plans.
-  async function retainedPlan(planId, input) {
-    const wanted = { ...sourceInputs(input), scope }, saved = await journal.get(planId);
-    return saved && ['scope', 'writer', 'logicalAddress', 'hash', 'envelopeHash', 'artifactKind'].every((name) => saved[name] === wanted[name]) ? descriptor(saved) : null;
-  }
-
-  // This writer's Agreement plans still prepared, as they stand under the lane lock. Whether one may be retired is retireUnsentPlan's decision.
-  const preparedPlans = (writer) => journal.withWalletLock(walletKey(writer), async () =>
-    (await ownRecords()).filter((plan) => plan.writer === writer && plan.artifactKind === 'Agreement' && plan.stage === 'prepared').map(clone));
-
+  const { retainedPlan, preparedPlans, holders, held, retirementPlan } = planReaders({ journal, sourceInputs, scope, walletKey, ownRecords, clone, sourceCapability });
   return { rpcOrigin: base, evidenceMode: DEMOS_SR2_EVIDENCE_MODE, planWrite, takeWalletHandoff, authorizeWrite, previewStorageAnchorHandoff, takeStorageAnchorHandoff, adoptWalletAuthorization, retireDeniedHandoff, retireUnsentPlan, preparedPlans, retainedPlan, read, recheck, write, verifyReceipt,
     verifyReceiptDiagnostic, verifyOfferedCommitment };
 }

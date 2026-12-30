@@ -1567,6 +1567,7 @@ value defaultParserEngine
 value defaultParserEngineCapabilities
 value demosAgentClaimRef
 value demosAgentPublicKey
+value demosReceiptMatchesProjection
 value demosSignedTransactionProofHash
 value demosTransactionContentMatches
 value demosWriteEvidenceBindsReceiptContent
@@ -1764,6 +1765,7 @@ value paymentEvidenceAnchorCompletionHash
 value paymentEvidenceAnchorRequestHash
 value paymentEvidenceHandshakeScopeHash
 value paymentEvidenceHandshakeViolation
+value paymentTimeIsInOrder
 value persistRatingPhaseHandoffDurably
 value pinSessionRecipeRegistrySnapshot
 value pinSessionRecipeSelection
@@ -1796,6 +1798,7 @@ value ratingAddress
 value rawPublicKey
 value readAuthenticatedDomainClaims
 value readCompositeVerificationRecord
+value readFsDemosWriteJournal
 value readListingArtifact
 value readPartyVetNativeCciTlsnEvidence
 value readPrivateFile
@@ -1922,6 +1925,7 @@ value vetCore
 value vetPhaseFailureClass
 value withRecoveredAttempts
 value withSignedReferenceBlock
+value withoutDemosFailureText
 value x402BuyerSettlementAuthenticationHash
 value x402BuyerSettlementKey
 value x402BuyerUnsignedIntentHash

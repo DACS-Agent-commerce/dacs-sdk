@@ -1,7 +1,10 @@
 // Proves from a node's answer which transaction of a wallet used an account number. The answer itself proves nothing: its content
 // is not tied to the hash, and its signature is not checked. Neither is trusted here before both are verified.
 import { rebuildDemosSignedTransaction } from '@kynesyslabs/dacs';
-import { BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
+import { BARE_HASH_DOMAIN, hasSignatureDomainActivationHeight, signatureDomainFromNetworkInfo,
+  transactionSignatureMessage, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
+import { verifyDemosSignature } from '../signatures.mjs';
+import { activeRig } from '../util/network-selection.mjs';
 import { sha256Hex } from '../util/ids.mjs';
 
 // The members of a payment-evidence CREATE in the order the wallet signs them; its reference block comes last and is in the answer's `attrs`.
@@ -22,42 +25,61 @@ async function namedDomain(readNetworkInfo) {
   try { return signatureDomainFromNetworkInfo(info); } catch { return null; }
 }
 
-// Whether the held write is authentic in the one form it was signed in: over its hash alone, or for the chain id the node names.
-const heldAuthentic = (held, address, domain) => [BARE_HASH_DOMAIN, domain].some((form) =>
-  verifyTransactionSignature({ address, hash: held.hash, signature: held.signature?.data, domain: form }));
-
 // The wallet's own ed25519 signature in the answer. A transaction signed by another key carries it beside that key's signature.
 function walletSignature({ signature, ed25519_signature: beside }, content, address) {
   if (content.from === address) return signature?.type === 'ed25519' ? signature.data : undefined;
   return typeof signature?.type === 'string' && signature.type !== 'ed25519' ? beside : undefined;
 }
 
-/**
- * The signed content of the transaction `hash` of the wallet `address`, or null when the node's `getTxByHash` answer
- * `transaction` does not prove it. The content is rebuilt from the answer and has exactly that hash. It counts when
- * - the wallet's journal keeps it: `rows` are the rows the journal has for `hash` (absent ones are left out), each under the
- *   network and chain identity of `pins`, which are the held write's; or
- * - the wallet signed it in the form of its own block `blockNumber`, and the held write is authentic in the form it was signed in. Below
- *   the activation height of the node's signature domain, and while that domain is not active, the form is the hash alone; from
- *   the activation height on it is the domain form with the node's chain id. A signature over the hash alone in a block of the
- *   activation window (`inSignatureDomainPoolGrace`) cannot be decided from here and proves nothing.
- * A kept row whose bytes do not have the hash, or that names another network or chain identity or none, proves nothing and
- * refuses the answer, however the transaction is signed. A transaction whose `from` is another
- * signing key always needs the wallet's signature. `held` is the signed held write, `{ hash, signature }`. `blockNumber` is the
- * height of the block that includes `hash`; the content counts only while the caller also finds `hash` in that confirmed block.
- * `readNetworkInfo` reads the node's `getNetworkInfo`; it is called at most once, after the node named that block and only for a
- * transaction the journal does not keep, and its errors propagate. Whether the transaction used an account number is for the caller
- * to read from the content.
- */
-export async function provenUsedNumberContent({ transaction, hash, blockNumber, held, address, pins: { network, chainIdentity }, rows, readNetworkInfo }) {
-  const content = signedContentOf(hash, transaction, { network, chainIdentity });
+// The wallet's retained bytes are not an inclusion claim. Only a readback that
+// goes on to prove the original window may authenticate an earlier bare hash.
+// Its reference must be inside the signed content, never supplied by a reply.
+export function retainedWriteSignature({ address, held, pins, domain, historical, why }) {
+  if (!held) return false;
+  const { hash, content, signature } = held;
+  if (!domain || signature?.type !== 'ed25519' || content?.from !== address
+    || (content.network !== undefined && content.network !== pins.network)
+    || (content.chainIdentity !== undefined && content.chainIdentity !== pins.chainIdentity)
+    || sha256Hex(JSON.stringify(content)) !== hash) return false;
+  const rig = activeRig(), reference = content.reference_block;
+  if (rig) {
+    if (!['network', 'chainIdentity', 'pinVersion'].every(key => pins[key] === rig.record[key])
+      || !domain.activated || domain.chainId !== rig.signatureChainId || !hasSignatureDomainActivationHeight(domain)) return false;
+    if (reference !== undefined && (!Number.isSafeInteger(reference) || reference < 0 || Object.is(reference, -0))) return false;
+    if (reference !== undefined && reference < rig.signatureDomainActivationHeight) {
+      if (held.attrs?.reference_block !== undefined && held.attrs.reference_block !== reference) return false;
+      // An earlier reference also permits a historical bare signature. The pinned form remains valid.
+      if (historical === true && verifyDemosSignature({ address, message: hash, signature: signature.data })) return true;
+    }
+  }
+  if (verifyTransactionSignature({ address, hash, signature: signature.data, domain })) return true;
+  if (!rig && domain.activated && why && verifyDemosSignature({ address, message: hash, signature: signature.data })) {
+    why.reason = 'the wallet network profile is missing a pinned signature chain id for the change of signature form';
+  }
+  return false;
+}
+
+// Rebuild the consumer and verify its signatures at the caller's confirmed
+// inclusion height. Journal copies can supply a missing wallet signature.
+// This identifies signed content only. The caller still checks the account
+// number, payment terms and the original transaction's independent proof.
+export async function provenUsedNumberContent({ transaction, hash, blockNumber, held, address, pins, rows, readNetworkInfo, historical, why }) {
+  const content = signedContentOf(hash, transaction, pins);
   const kept = rows.filter(Boolean);
-  if (content === undefined || kept.some((row) => sha256Hex(JSON.stringify(row.signedTransaction?.content ?? null)) !== hash)) return null;
-  const sameBinding = ({ networkBinding }) => networkBinding?.network === network && networkBinding.chainIdentity === chainIdentity;
-  if (!kept.every(sameBinding)) return null;
-  if (content.from === address && kept.length > 0) return content;
+  if (!content || !Number.isSafeInteger(blockNumber) || blockNumber < 0) return null;
+  const sameBinding = ({ networkBinding }) => networkBinding?.network === pins.network
+    && networkBinding.chainIdentity === pins.chainIdentity && (pins.pinVersion === undefined || networkBinding.pinVersion === pins.pinVersion);
+  if (kept.some(row => !sameBinding(row) || (row.hash !== undefined && row.hash !== hash)
+    || row.signedTransaction?.hash !== hash || sha256Hex(JSON.stringify(row.signedTransaction.content ?? null)) !== hash)) return null;
   const signature = walletSignature(transaction, content, address);
-  if (signature === undefined || !Number.isSafeInteger(blockNumber) || blockNumber < 0) return null;
+  const fromJournal = content.from === address && kept.length > 0;
+  if (!fromJournal && signature === undefined) return null;
   const domain = await namedDomain(readNetworkInfo);
-  return heldAuthentic(held, address, domain) && verifyTransactionSignature({ address, hash, signature, domain, blockNumber }) ? content : null;
+  const message = transactionSignatureMessage(domain, hash, blockNumber);
+  if (message === null) return null;
+  const verifies = data => verifyTransactionSignature({ address, hash, signature: data, domain, blockNumber });
+  if (fromJournal && !kept.every(({ signedTransaction: tx }) => tx.signature?.type === 'ed25519' && verifies(tx.signature.data))) return null;
+  if ((!fromJournal || transaction.signature != null) && !verifies(signature)) return null;
+  const form = message === hash ? BARE_HASH_DOMAIN : domain;
+  return retainedWriteSignature({ address, held, pins, domain: form, historical, why }) ? content : null;
 }

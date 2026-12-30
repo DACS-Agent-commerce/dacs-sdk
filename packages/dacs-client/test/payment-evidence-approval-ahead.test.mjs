@@ -8,10 +8,10 @@ import { adapterWorld, assertNothingSent, evidenceInput, recordOf, releasedIds, 
 import { recordingApproval } from './helpers/payment-evidence-approval-double.mjs';
 import { causeChain } from './helpers/node-wallet-signing-spy.mjs';
 import { installNoEgress } from './helpers/no-egress.mjs';
-import { nativeWalletLaneKey } from '../src/wallet/devnet-native-transport.mjs';
 import { signerReservationKey } from '../src/wallet/signer-reservation.mjs';
 
 // Loaded after the admission hook, so everything under test sees the admission double.
+const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
 const { PAID_APPROVAL_MS } = await import('../src/wallet/paid-approval.mjs');
 
 const egress = installNoEgress();
@@ -66,12 +66,9 @@ for (const approvalMs of [2000, 10_001, 30_000]) {
   });
 }
 
-// The fork changes the form of the signed fee and edit amounts but not the request's OS amounts, so only the inputs show it.
 const movesAfterApproval = {
   'signer nonce': { textMoves: true, feeForm: 'string', move: w => { w.node.nonce += 1; } },
   'network fee': { textMoves: true, feeForm: 'string', move: w => { w.node.intercept = row => (row.body?.params[0].message === 'getNetworkParameters' ? answerWith({ networkFee: 2, rpcFee: 0, additionalFee: 0 }) : undefined); } },
-  'denomination fork': { textMoves: false, feeForm: 'number', move: w => { w.node.intercept = row => (row.body?.params[0].message === 'getNetworkInfo'
-    ? answerWith({ forks: { osDenomination: { activated: false }, signatureDomain: { activated: false } }, chainId: 1, nodeVersion: { version: '0.9.8' } }) : undefined); } },
 };
 for (const [change, { textMoves, feeForm, move }] of Object.entries(movesAfterApproval)) {
   test(`a ${change} that moves between the approval and the pass refuses approval_mismatch inside the pass before the inner signature, with nothing signed or sent, the authorization released and the next approval asked again`, async t => {
@@ -90,6 +87,27 @@ for (const [change, { textMoves, feeForm, move }] of Object.entries(movesAfterAp
     assert.equal(typeof content.transaction_fee.network_fee, feeForm, 'the signed fee has the form the chain now reads');
   });
 }
+
+test('a node that no longer reports the OS denomination active after the approval refuses os_denomination_required inside the pass, with nothing signed or sent and the authorization released, and the next approval is asked once it reports it again', async t => {
+  const w = await adapterWorld(t), input = evidenceInput(w);
+  const { approval: hold } = await w.adapter.approveAhead(input);
+  w.node.head += 1;
+  w.node.intercept = row => (row.body?.params[0].message === 'getNetworkInfo'
+    ? answerWith({ forks: { osDenomination: { activated: false }, signatureDomain: { activated: false } }, chainId: 1, nodeVersion: { version: '0.9.8' } }) : undefined);
+  await assert.rejects(signWith(w, input, hold), { code: 'os_denomination_required' });
+  assert.equal(w.innerSigns.length, 0, 'no inner signature'); assertNothingSent(w);
+  await assertRetired(w, 'denomination fork');
+  assert.deepEqual(releasedIds(w), [FIRST_LEDGER_ID], 'the authorization is released once');
+  await assert.rejects(w.adapter.approveAhead(input), { code: 'os_denomination_required' });
+  assert.equal(w.approval.prepared.length, 1, 'the ledger is not asked');
+  w.node.intercept = null;
+  const { approval: again } = await w.adapter.approveAhead(input);
+  assert.equal(w.approval.prepared.length, 2, 'the ledger is asked again');
+  assert.equal(again.requestText, hold.requestText, 'the request is the same');
+  const signed = await signWith(w, input, again);
+  assert.equal(w.signsInsideSign, 1, 'the new approval signs once'); assertNothingSent(w);
+  assert.equal(typeof JSON.parse(signed.signedTransaction).content.transaction_fee.network_fee, 'string');
+});
 
 // Key calls inside `sign`, confirmations and broadcasts.
 const countsOf = w => [w.signsInsideSign, w.node.confirms.length, w.node.broadcasts.length];
@@ -142,7 +160,6 @@ const changesWithABlock = {
   'the signer nonce': w => { w.node.nonce += 1; },
   'the network fee': w => { w.node.intercept = row => (row.body?.params[0].message === 'getNetworkParameters' ? answerWith({ networkFee: 2, rpcFee: 0, additionalFee: 0 }) : undefined); },
   'the RPC fee': w => { w.node.intercept = row => (row.body?.params[0].message === 'getNetworkParameters' ? answerWith({ networkFee: 1, rpcFee: 1, additionalFee: 0 }) : undefined); },
-  'the denomination fork': movesAfterApproval['denomination fork'].move,
   'the input': (w, input) => ({ ...input, artifact: { TEST: 'changed-evidence' } }),
 };
 test('one changed value after the approval refuses and needs a new approval', async t => {
@@ -340,7 +357,7 @@ for (const [how, unused] of Object.entries(unusedApprovals)) {
   });
 }
 
-test("while the operator decides, no pass, fence, lock or adapter queue is held: the connection fence and the signer's lane and reservation locks are granted to a concurrent request, a native write and another evidence's approval are answered at once with signer_lane_busy and nothing broadcast, and the CREATE then signs once", async t => {
+test("while the operator decides, no pass, fence, lock or adapter queue is held: the connection fence and the signer's lane and reservation locks are granted to a concurrent request, a native write and another evidence's approval are answered at once with signer_lane_busy and nothing broadcast, and the signed native write holds the number", async t => {
   // "No lane held" as the owner ruled it: no lock is held and nothing waits for the decision, while the signer's next nonce stays
   // reserved, so a second write of the same signer is refused at once instead of served.
   const w = await adapterWorld(t), input = evidenceInput(w), signer = signerOf(w), journal = w.journal(), probes = {};
@@ -359,10 +376,10 @@ test("while the operator decides, no pass, fence, lock or adapter queue is held:
   assert.equal(probes.otherApproval.reason?.code, 'signer_lane_busy'); assert.equal(w.approval.prepared.length, 1, 'no second prepare');
   assert.equal(probes.nonceRead.value, 0, probes.nonceRead.reason?.message);
   assert.equal(w.node.broadcasts.length, 0, 'nothing broadcast');
-  // The native transfer signs and confirms its own bytes and is refused before its broadcast, so the CREATE's signature is
-  // counted from here.
-  const signaturesBefore = w.signsInsideSign, signed = await signWith(w, input, hold);
-  assert.equal(signed.nonce, FIRST_NONCE); assert.equal(w.signsInsideSign - signaturesBefore, 1, 'the CREATE signs once');
+  const signaturesBefore = w.signsInsideSign;
+  assert.ok(signaturesBefore > 0, 'the native transfer signed');
+  await assert.rejects(signWith(w, input, hold), { code: 'signer_lane_busy' });
+  assert.equal(w.signsInsideSign, signaturesBefore, 'the CREATE waits for the number');
   assert.equal(w.node.broadcasts.length, 0, 'nothing broadcast');
 });
 
@@ -654,6 +671,11 @@ const heldSendCuts = {
     const finalStop = ({ phase }) => (phase === 'broadcastTx' ? releaseFirst(w) : undefined);
     await assert.rejects(broadcastWith(w, signed, hold, { finalStop }), { code: 'approval_required' });
     assert.equal(w.node.confirms.length, 1, 'the confirmation ran once'); assert.equal(w.approval.confirmations.length, 1, 'and the ledger confirmed once');
+    // The dispatch is noted before this last stop step, so from here the record no longer says that the bytes are unsent.
+    return ({ revision, active: { unsentHash, ...active } }) => {
+      assert.equal(unsentHash, signed.txHash);
+      return { revision: revision + 1, active: { ...active, signed: { ...active.signed, referenceBlock: 1 } } };
+    };
   },
 };
 for (const [how, cut] of Object.entries(heldSendCuts)) {
@@ -661,9 +683,9 @@ for (const [how, cut] of Object.entries(heldSendCuts)) {
     const w = await replayWorld(t), signed = await keptBytes(w);
     const { approval: hold } = await w.adapter.approveSendAhead(signed);
     const record = await recordOf(w);
-    await cut(w, signed, hold);
+    const noted = await cut(w, signed, hold);
     assert.equal(w.node.broadcasts.length, 0, 'nothing broadcast'); assert.equal(w.approval.prepared.length, 1, 'no new authorization');
-    assert.deepEqual(await recordOf(w), record, 'the record and its bytes are unchanged');
+    assert.deepEqual(await recordOf(w), { ...record, ...noted?.(record) }, noted ? 'only the noted dispatch differs' : 'the record and its bytes are unchanged');
   });
 }
 

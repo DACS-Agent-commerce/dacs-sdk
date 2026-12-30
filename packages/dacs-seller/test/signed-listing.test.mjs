@@ -168,6 +168,50 @@ for (const seam of ['history scan', 'wallet signing']) test(`publication keeps t
   assert.deepEqual(w.calls, { sign: 1, publish: 0, read: 0 });
 });
 
+test('a Listing with thirty-one marks publishes when its signature is retained and refuses when new', async (t) => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { signRetainedInPass } = await import('../src/devnet-demo/wallet-signature-pass.mjs');
+  const { testEffectBoundary } = await import('./helpers/agent-signing.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'TEST-listing-retained-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const draft = fixtureListing(wallet, { now: NOW, title: '\u0315'.repeat(31) });
+  delete draft.signature;
+  const makeWorld = () => {
+    const calls = { sign: 0, publish: 0, read: 0 };
+    let kept;
+    const anchor = {
+      async publish(input) { calls.publish++; kept = { status: 'present', artifact: structuredClone(input.artifact), receipt: receiptFor(input.logicalAddress, input.artifact) }; return structuredClone(kept); },
+      async read() { calls.read++; return structuredClone(kept); },
+      async verifyReceipt(input) { return verifyFixtureReceipt({ receipt: input.receipt, logicalAddress: input.logicalAddress, hash: contentHash(input.artifact), expectedWriter: wallet.claim }); },
+    };
+    const { effectBoundary } = testEffectBoundary({ dataDirectory: dir });
+    const { runCreate } = testRunCreate({ effectBoundary });
+    const publish = createDevnetDemoListingPublisher({
+      anchor,
+      sign: bytes => { calls.sign++; return wallet.signBytes(bytes); },
+      scanOwnListings: async () => ({ status: 'ok', anchors: [] }),
+      loadRailResolution: railAuthority,
+      runCreate,
+    });
+    return { publish, runCreate, calls };
+  };
+  const fresh = makeWorld();
+  await assert.rejects(fresh.publish(draft), { code: 'canonical.combining_mark_limit' });
+  assert.deepEqual(fresh.calls, { sign: 0, publish: 0, read: 0 });
+
+  // Retain the Listing signature as a prior release would have done, then publish across a restart.
+  const bytes = signedBytes('dacs-listing:v1:', contentHash(draft));
+  const operationId = `listing-signature-${sha256Hex(bytes)}`;
+  await signRetainedInPass({ runCreate: fresh.runCreate, operationId, lane: operationId, operationClass: 'job-create', currentAuthorization: () => true },
+    async () => wallet.signBytes(bytes).toString('base64url'));
+  const reopened = makeWorld();
+  const result = await reopened.publish(draft);
+  assert.equal(isListing(result.listing), true);
+  assert.deepEqual(reopened.calls, { sign: 0, publish: 1, read: 1 });
+});
+
 test('stop reaches a pending signature and prevents any subsequent signature or submission', async () => {
   let entered, release, options;
   const signing = new Promise(resolve => { entered = resolve; }), gate = new Promise(resolve => { release = resolve; });

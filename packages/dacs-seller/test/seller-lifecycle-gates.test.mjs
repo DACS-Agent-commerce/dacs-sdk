@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {agentFixture} from './helpers/seller-agent-isolated-fixture.mjs';
+import { firstPayment, thirdPayment, agentFixture} from './helpers/seller-agent-isolated-fixture.mjs';
 import {NOW,testWallet} from './helpers/protocol-fixture.mjs';
 import {JOBS} from './helpers/bilateral-vet-fixture.mjs';
 
@@ -37,13 +37,13 @@ test('recovered seller caller withdraws old delivered credit and completion auth
 
 import * as core from '@kynesyslabs/dacs';
 import * as local from './helpers/local-anchor-fixture.mjs';
-const HASH='a'.repeat(64),jobId=JOBS[0];
+const HASH=firstPayment,jobId=JOBS[0];
 const payment=w=>({jobId,txHash:HASH,payerPayingKey:w.buyer.claim});
 const NO_ST11={code:'bundle_finalization_unavailable',status:503};
 // DACS-5 ST-11 / CORE SR2-9: the seller signs no completed bundle while the
 // finalizer that resolves and finalizes every required record is not wired.
 test('seller caller commits, accepts verified payment and delivers, but signs no completed bundle, before or after a restart',async()=>{
- const w=await agentFixture({lifecycle:true});
+ const w=await agentFixture();
  try{
   assert.equal((await w.agent.commit({jobId})).status,'committed');
   assert.equal(w.store.loadSession(jobId).commitment.committedAt,NOW+2000,'CA-8 uses receipt block time, not record/local time');
@@ -75,7 +75,7 @@ for(const [name,change] of [
  ['pending receipt',()=>({status:'pending'})],
  ['unavailable receipt',()=>({status:'unavailable',reason:'RPC unavailable'})],
 ])test(`seller caller refuses ${name} before payment evidence or delivery`,async()=>{
- const w=await agentFixture({lifecycle:true});
+ const w=await agentFixture();
  try{await w.agent.commit({jobId});const writes=w.anchors.writes.length;
   w.controls.observation=change({status:'included',txHash:HASH,payer:w.buyer.claim.slice(16),payee:w.seller.claim.slice(16),amountOs:'2500000000',blockNumber:8,includedAt:1800000002000});
   const out=await w.agent.submitPayment(payment(w));assert.ok(['rejected','indeterminate'].includes(out.status),JSON.stringify(out));
@@ -84,12 +84,12 @@ for(const [name,change] of [
 });
 test('seller caller requires a finalized valid commitment receipt and its authoritative time',async()=>{
  for(const state of ['accepted','unknown']){
-  const w=await agentFixture({lifecycle:true});try{w.anchors.controls.state=state;await assert.rejects(w.agent.commit({jobId}),{code:'commitment_failed'});assert.equal(w.store.loadSession(jobId).commitment,undefined);await assert.rejects(w.agent.submitPayment(payment(w)),{code:'not_committed'});}finally{w.close();}
+  const w=await agentFixture();try{w.anchors.controls.state=state;await assert.rejects(w.agent.commit({jobId}),{code:'commitment_failed'});assert.equal(w.store.loadSession(jobId).commitment,undefined);await assert.rejects(w.agent.submitPayment(payment(w)),{code:'not_committed'});}finally{w.close();}
  }
- const w=await agentFixture({lifecycle:true});try{w.anchors.controls.timestamp=NOW-70000;await assert.rejects(w.agent.commit({jobId}),{code:'commitment_failed'});}finally{w.close();}
+ const w=await agentFixture();try{w.anchors.controls.timestamp=NOW-70000;await assert.rejects(w.agent.commit({jobId}),{code:'commitment_failed'});}finally{w.close();}
 });
 test('retained payment response requires exact evidence address, reference and delivery hash readback',async()=>{
- const w=await agentFixture({lifecycle:true});
+ const w=await agentFixture();
  try{
   await w.agent.commit({jobId});await w.agent.submitPayment(payment(w));
   const body=payment(w),rawBody=Buffer.from(JSON.stringify(body)),agreementHash=w.store.loadSession(jobId).agreementHash;
@@ -110,7 +110,7 @@ test('retained payment response requires exact evidence address, reference and d
  }finally{w.close();}
 });
 test('lost evidence write answer recovers from exact retained bytes without signing or writing again',async()=>{
- const w=await agentFixture({lifecycle:true});
+ const w=await agentFixture();
  try{
   await w.agent.commit({jobId});w.anchors.controls.failAfterWrite=core.paymentEvidenceAddress(jobId,'demos-native:DEM',2);
   await assert.rejects(w.agent.submitPayment(payment(w)),{code:'seller_anchor_reconciliation_required'});
@@ -121,7 +121,7 @@ test('lost evidence write answer recovers from exact retained bytes without sign
 });
 
 test('real seller proposal responder advances a negotiated Agreement through commitment and delivery',async()=>{
- const w=await agentFixture({lifecycle:true}),next='01ARZ3NDEKTSV4RRFFQ69G5FAY';
+ const w=await agentFixture(),next='01ARZ3NDEKTSV4RRFFQ69G5FAY';
  try{
   const input=await w.negotiate(next);assert.equal(input.agreement.jobId,next);
   assert.equal((await w.agent.commit({jobId:next})).status,'committed');
@@ -129,7 +129,7 @@ test('real seller proposal responder advances a negotiated Agreement through com
  }finally{w.close();}
 });
 test('early commitment caller requires independent exact buyer CREATE authorization before every effect',async()=>{
- const w=await agentFixture({lifecycle:true,early:true}),next='01ARZ3NDEKTSV4RRFFQ69G5FAY';
+ const w=await agentFixture({early:true}),next='01ARZ3NDEKTSV4RRFFQ69G5FAY';
  try{
   const input=await w.negotiate(next,{anchor:false}),before=w.anchors.writes.length;
   for(const mutate of [r=>{delete r.signedProjection},r=>{r.signedProjection.signature.data='A'.repeat(86)},r=>{r.signedProjection.content.data[1].metadata.logicalAddress='other'},r=>{r.signedProjection.content.from='0x'+w.seller.claim.slice(16)},r=>{r.agreement.terms.price.amount='1'}]){
@@ -151,10 +151,10 @@ test('exported seller fixture report refuses malformed jobs before deriving term
 });
 
 test('delivered collision-free sessions refuse both finalization operations before any new state or signature',async()=>{
- const w=await agentFixture({lifecycle:true});try{await w.agent.commit({jobId});assert.equal((await w.agent.submitPayment(payment(w))).status,'delivered');const saved=w.agent.durableSessionOf(jobId),writes=w.anchors.writes.length;await assert.rejects(w.agent.bundleRequest({jobId}),NO_ST11);await assert.rejects(w.agent.countersign({jobId,buyerSignature:'TEST'}),NO_ST11);assert.deepEqual(w.agent.durableSessionOf(jobId),saved);assert.equal(w.anchors.writes.length,writes);}finally{w.close();}
+ const w=await agentFixture();try{await w.agent.commit({jobId});assert.equal((await w.agent.submitPayment(payment(w))).status,'delivered');const saved=w.agent.durableSessionOf(jobId),writes=w.anchors.writes.length;await assert.rejects(w.agent.bundleRequest({jobId}),NO_ST11);await assert.rejects(w.agent.countersign({jobId,buyerSignature:'TEST'}),NO_ST11);assert.deepEqual(w.agent.durableSessionOf(jobId),saved);assert.equal(w.anchors.writes.length,writes);}finally{w.close();}
 });
 for(const problem of ['absent','changed','unavailable','failed-transfer','payer','ref','deliverableRef','deliveryRef'])test(`retained fixture delivery requires fresh ${problem} readback after restart`,async()=>{
- const w=await agentFixture({lifecycle:true});try{await w.agent.commit({jobId});assert.equal((await w.agent.submitPayment(payment(w))).status,'delivered');await w.reopen();const writes=w.anchors.writes.length;
+ const w=await agentFixture();try{await w.agent.commit({jobId});assert.equal((await w.agent.submitPayment(payment(w))).status,'delivered');await w.reopen();const writes=w.anchors.writes.length;
  if(['ref','deliverableRef','deliveryRef'].includes(problem)){const target=w.agent.durableSessionOf(jobId).payment[problem].anchor.locator;w.anchors.controls.read=(row,address)=>address===target?{...row,artifact:{...row.artifact,jobId:'TEST-changed'}}:row;}
  else if(problem==='failed-transfer')w.controls.observation={status:'failed'};
  else if(problem!=='payer')w.anchors.controls.read=(row,address)=>{if(address!==core.finalityCommitmentAddress(jobId))return row;if(problem==='unavailable')throw new Error('TEST reader unavailable');if(problem==='absent')return{status:'absent'};return{...row,artifact:{...row.artifact,jobId:'TEST-changed'}};};
@@ -163,11 +163,11 @@ for(const problem of ['absent','changed','unavailable','failed-transfer','payer'
 });
 
 test('retained fixture payment succeeds only after unchanged fresh transfer and artifacts verify',async()=>{
- const w=await agentFixture({lifecycle:true});try{await w.agent.commit({jobId});const answer=await w.agent.submitPayment(payment(w));await w.reopen();assert.deepEqual(await w.agent.submitPayment(payment(w)),answer);}finally{w.close();}
+ const w=await agentFixture();try{await w.agent.commit({jobId});const answer=await w.agent.submitPayment(payment(w));await w.reopen();assert.deepEqual(await w.agent.submitPayment(payment(w)),answer);}finally{w.close();}
 });
 
 for(const status of ['failed','unavailable','changed'])test(`interrupted fixture payment reauthenticates ${status} transfer before resuming publication`,async()=>{
- const w=await agentFixture({lifecycle:true});
+ const w=await agentFixture();
  try{
   await w.agent.commit({jobId});
   const address=core.paymentEvidenceAddress(jobId,'demos-native:DEM',2);
@@ -220,7 +220,7 @@ test('observer limits and cancellation reach the configured fixture observer',as
 });
 
 for (const alias of [false, true]) test(`an unsigned extra buyer claim cannot authorize fixture payment (${alias ? 'advisory parameters' : 'plain reference'})`, async () => {
- const w = await agentFixture({lifecycle: true}), next = '01ARZ3NDEKTSV4RRFFQ69G5FAY';
+ const w = await agentFixture(), next = '01ARZ3NDEKTSV4RRFFQ69G5FAY';
  const victim = testWallet(23), payer = victim.claim + (alias ? '?source=fixture' : '');
  try {
   await w.negotiate(next, {claims: [payer]});
@@ -273,7 +273,7 @@ test('in memory mode a payment that ends unverified or throws frees its job',asy
 test('in memory mode a payment in progress on one job does not hold another job',async()=>{
  const w=await agentFixture({memory:true});try{for(const job of [jobId,JOBS[1]])await w.agent.commit({jobId:job});const gate=gateWrites(w);
   const first=w.agent.submitPayment(payment(w));await gate.reached;
-  assert.equal((await w.agent.submitPayment({jobId:JOBS[1],txHash:'c'.repeat(64),payerPayingKey:w.buyer.claim})).status,'delivered');
+  assert.equal((await w.agent.submitPayment({jobId:JOBS[1],txHash:thirdPayment,payerPayingKey:w.buyer.claim})).status,'delivered');
   gate.open();assert.equal((await first).status,'delivered');
  }finally{w.close();}
 });

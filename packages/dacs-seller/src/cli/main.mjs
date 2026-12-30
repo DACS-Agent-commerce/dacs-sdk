@@ -60,18 +60,18 @@ async function runBackupCommand(input) {
   return runBackup(input);
 }
 
-// The closed command table, { name: { run({ dataDirectory, stdout, identity, operands, output, running? }), effect, operands?, options? } };
+// The closed command table, { name: { run({ dataDirectory, stdout, identity, operands, output, running? }), operands?, options? } };
 // a name is one or two words, and only a command with `operands: true` takes the words after its name, as `operands`. A command
 // whose `options` lists `--output` requires it; any other command refuses it. Only doctor is given `running`. A `run` that
 // resolves EXIT_REFUSED has reported its failure itself; any other answer is success.
-const COMMANDS = Object.freeze({ init: Object.freeze({ run: runInitCommand, effect: false }),
-  doctor: Object.freeze({ run: runDoctorCommand, effect: false }),
-  'listing publish': Object.freeze({ run: runPackagedListingPublish, effect: true }),
-  start: Object.freeze({ run: runStartCommand, effect: true }),
-  'session-key': Object.freeze({ run: runSessionKeyCommand, effect: false }),
-  status: Object.freeze({ run: runStatusCommand, effect: false }),
-  approvals: Object.freeze({ run: runApprovalsCommand, effect: false, operands: true }),
-  backup: Object.freeze({ run: runBackupCommand, effect: false, options: Object.freeze(['--output']) }) });
+const COMMANDS = Object.freeze({ init: Object.freeze({ run: runInitCommand }),
+  doctor: Object.freeze({ run: runDoctorCommand }),
+  'listing publish': Object.freeze({ run: runPackagedListingPublish }),
+  start: Object.freeze({ run: runStartCommand }),
+  'session-key': Object.freeze({ run: runSessionKeyCommand }),
+  status: Object.freeze({ run: runStatusCommand }),
+  approvals: Object.freeze({ run: runApprovalsCommand, operands: true }),
+  backup: Object.freeze({ run: runBackupCommand, options: Object.freeze(['--output']) }) });
 const MAX_COMMAND_WORDS = 2;
 // The option only doctor takes.
 const RUNNING_OPTION = '--running', RUNNING_COMMAND = 'doctor';
@@ -209,7 +209,7 @@ const ownString = (error, name) => {
 };
 
 function refusalReport(error) {
-  if (error instanceof SellerConfigError) return { code: error.code, field: error.field.slice(0, MAX_REPORTED_FIELD_LENGTH) };
+  if (error instanceof SellerConfigError) return { code: error.code, field: error.field.slice(0, MAX_REPORTED_FIELD_LENGTH), ...(error.hint ? { hint: error.hint } : {}) };
   if (FILESYSTEM_REFUSAL_CODES.includes(error.code)) {
     return { code: error.code, reason: filesystemCause(error.cause) };
   }

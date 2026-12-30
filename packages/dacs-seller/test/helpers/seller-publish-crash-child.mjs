@@ -5,11 +5,15 @@
 // the scripted node's state file keeps only the chain.
 // Cuts:
 // - `crash-1`: at the CREATE's admission authority read, after the anchor stored its intent and before the wallet is asked;
+// - after-sign: the key returned and the wallet has yet to record the signed transaction;
 // - `crash-2`: in the settlement of the approved transaction write, after the node applied the broadcast and before the
 //   anchor saves the CREATE as issued;
 // - `crash-3-i` and `crash-3-ii`: the CREATE is first left pending (`seedPendingCreate`), then its resend is cut at the
 //   recovery's first RPC-authentication signature, or at the node's receipt of the resent broadcast, before it is applied.
 // A publish that ends without reaching its cut exits with code 3.
+import { lostDeployment } from './lost-write-release-world.mjs';
+import { reportDropped } from './lost-write-node.mjs';
+import { mirrorSeededTry } from './seller-publish-seeder.mjs';
 import { mock } from 'node:test';
 import { closeSync, fsyncSync, openSync, writeSync } from 'node:fs';
 import { replayNode, settlingApproval } from './seller-node-wallet-world.mjs';
@@ -17,7 +21,7 @@ import { listingWorld, publishListing } from './seller-publish-listing.mjs';
 import { seedPendingCreate } from './seller-publish-seeder.mjs';
 
 const [directory, stateFile, cut, logFile] = process.argv.slice(2);
-const CUTS = ['crash-1', 'crash-2', 'crash-3-i', 'crash-3-ii'];
+const CUTS = ['after-sign', 'crash-1', 'crash-2', 'crash-3-i', 'crash-3-ii'];
 if (!CUTS.includes(cut)) throw new TypeError(`the cut is one of ${CUTS.join(', ')}`);
 
 // Appends one JSON line to the log and flushes it to disk, so a kill right after it loses nothing.
@@ -60,17 +64,28 @@ function killAtBroadcastOf(node, hash) {
 }
 
 const testContext = { after() {}, mock };
-const { world, listing } = await listingWorld(testContext, { directory, node: replayNode(stateFile),
+const scripted = replayNode(stateFile);
+const { world, listing } = await listingWorld(testContext, { directory, node: scripted,
+  ...(cut.startsWith('crash-3-') ? { options: lostDeployment(testContext, scripted), manualOperator: async () => true } : {}),
   ...(cut === 'crash-2' ? { approve: approvalKilledAtWriteSettlement() } : {}) });
 trace = world.trace;
 if (cut === 'crash-3-i' || cut === 'crash-3-ii') {
+  // Keep the seeder's five-second bound on publication independent of loading the SDK in this fresh process.
+  const { createNodeWalletSession } = await import('@kynesyslabs/dacs-client/node-wallet');
+  await createNodeWalletSession.prepareSdk();
   const seeded = await seedPendingCreate(world, listing);
+  await mirrorSeededTry(world.session, seeded.hash);
+  reportDropped(world.node, seeded.hash);
   appendLog({ seeded });
   trace.mark('seeded');
   if (cut === 'crash-3-i') trace.onEvent({ event: 'rpc-sign', operationId: `demo/recovery/${seeded.hash}` }, () => killHere(cut));
   else killAtBroadcastOf(world.node, seeded.hash);
 } else {
   trace.mark('publish');
+  if (cut === 'after-sign') trace.onEvent({ event: 'sign' }, ({ operationId }) => {
+    appendLog({ signed: { operationId, nonces: world.signedNonces } });
+    killHere(cut);
+  });
   // The CREATE's admission read is the first kit read of the publish: the anchor's own reads log as other classes.
   if (cut === 'crash-1') trace.onEvent({ event: 'kit-read' }, () => killHere(cut));
 }

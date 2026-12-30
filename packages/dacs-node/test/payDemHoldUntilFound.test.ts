@@ -1,3 +1,5 @@
+import { payDemSigner } from "../../../test/support/payDemSigner.js";
+import { signedDebit } from "./helpers/signedDebit.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -429,24 +431,18 @@ describe("a DEM payment that never left the process", { timeout: 60_000 }, () =>
   });
 });
 
-/** The recorded transfer as the wallet's second one: the same parties and amount under its own hash and nonce. */
-function showLaterExecuted(node: DemosNodeState): void {
-  const record = recordedTransaction(CONFIRMED_HASH);
-  const later = SIGNED[1];
-  record.hash = later.txHash;
-  (record.content as { nonce: string }).nonce = String(later.nonce);
-  node.records.set(later.txHash, record);
-}
-
 describe("a DEM payment behind another payment of its wallet", { timeout: 60_000 }, () => {
+  const owner = payDemSigner();
+  const first = signedDebit(owner), later = signedDebit(owner, SIGNED[1].nonce);
+  const transfers = [first, later].map(({ hash, content }) => ({ txHash: hash, nonce: content.nonce }));
   const HELD = { state: "pending-retry", reasonCode: "wallet-spend-concurrency-limit" };
   const PAID = { state: "final", outcome: "success" };
   const UNREADABLE = { state: "pending-retry", reasonCode: "wallet-spend-balance-unavailable" };
 
   /** The first payment is handed over and not found, so it holds the wallet; then the later purchase starts. */
   async function overlapping(options: Readonly<BuyerOptions> = {}) {
-    const subject = await buyer(options);
-    showLaterExecuted(subject.node);
+    const subject = await buyer({ ...options, payments: { payer: owner.address, transfers } });
+    subject.node.records.set(later.hash, later);
     await subject.start();
     await subject.start(LATER_JOB_ID);
     await subject.cycle();
@@ -455,7 +451,7 @@ describe("a DEM payment behind another payment of its wallet", { timeout: 60_000
 
   /** The node shows the first payment, and the wallet's next nonce is the later transfer's. */
   function findFirst(node: DemosNodeState): void {
-    showExecuted(node);
+    node.records.set(first.hash, first);
     node.accountNonce = SIGNED[1].nonce - 1;
   }
 
@@ -478,16 +474,16 @@ describe("a DEM payment behind another payment of its wallet", { timeout: 60_000
     await interrupt(subject);
     await subject.cycle(2);
     expect(await subject.paymentTrack(LATER_JOB_ID)).toMatchObject(HELD);
-    expect(subject.record).toEqual({ signed: [CONFIRMED_HASH], sent: [CONFIRMED_HASH] });
+    expect(subject.record).toEqual({ signed: [first.hash], sent: [first.hash] });
     expect(subject.hold(LATER_JOB_ID)).toBeUndefined();
 
     findFirst(subject.node);
     await subject.cycle(3);
     expect(await subject.paymentTrack()).toMatchObject(PAID);
     expect(await subject.paymentTrack(LATER_JOB_ID)).toMatchObject(PAID);
-    const transfers = SIGNED.map(({ txHash }) => txHash);
-    expect(subject.record).toEqual({ signed: transfers, sent: transfers });
-    expect(subject.hold(LATER_JOB_ID)).toMatchObject({ stage: "settled", evidenceHash: SIGNED[1].txHash });
+    const hashes = transfers.map(({ txHash }) => txHash);
+    expect(subject.record).toEqual({ signed: hashes, sent: hashes });
+    expect(subject.hold(LATER_JOB_ID)).toMatchObject({ stage: "settled", evidenceHash: later.hash });
   });
 
   it.each([
@@ -502,15 +498,15 @@ describe("a DEM payment behind another payment of its wallet", { timeout: 60_000
     await subject.cycle(2);
     expect(await subject.paymentTrack(LATER_JOB_ID))
       .toMatchObject({ state: "operator-action", reasonCode: "pay-dem-deadline-passed-unpaid" });
-    expect(subject.record.signed).toEqual([CONFIRMED_HASH]);
-    const later = subject.hold(LATER_JOB_ID);
-    expect(later).toMatchObject({
-      stage: "released", evidenceHash: payDemUnbegunHoldEvidenceHash(later?.reservationId ?? "", "unpaid"),
+    expect(subject.record.signed).toEqual([first.hash]);
+    const pendingHold = subject.hold(LATER_JOB_ID);
+    expect(pendingHold).toMatchObject({
+      stage: "released", evidenceHash: payDemUnbegunHoldEvidenceHash(pendingHold?.reservationId ?? "", "unpaid"),
     });
   });
 
   it("does not wait while the wallet has room for another hold", async () => {
-    const wallet = believingAuthority(demosPolicy({ maximumConcurrentEffects: 2 }), "24000000000");
+    const wallet = believingAuthority(demosPolicy({ maximumConcurrentEffects: 2, wallet: `0x${owner.address}` }), "24000000000");
     const subject = await overlapping({ hostAuthority: wallet });
     expect(await subject.paymentTrack(LATER_JOB_ID)).toMatchObject(PAID);
     expect(await subject.paymentTrack()).toMatchObject(PENDING);

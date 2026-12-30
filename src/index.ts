@@ -302,11 +302,13 @@ export {
 } from "./substrate/demosWriteJournal.js";
 export {
   createFsDemosWriteJournal,
+  readFsDemosWriteJournal,
   type FsDemosWriteJournalOptions,
 } from "./substrate/demosWriteJournalFs.js";
 export {
   assertDemosWriteEvidence,
   decodeDemosAnchorReceiptProof,
+  demosReceiptMatchesProjection,
   demosSignedTransactionProofHash,
   demosWriteEvidenceBindsReceiptContent,
   demosTransactionContentMatches,
@@ -324,6 +326,7 @@ export {
 export {
   decodeDemosCommittedInclusion,
   decodeDemosUnknownTransactionStatus,
+  withoutDemosFailureText,
   type DemosCommittedInclusion,
   type DemosUnknownTransactionStatus,
 } from "./substrate/demosTransactionStatus.js";
@@ -1872,3 +1875,5 @@ export {
 } from "./artifacts/index.js";
 
 export { jid1AttestationAddress, jid1PaymentEvidenceAddress, jid1RatingAddress, jid1BundleAddress } from "./canonical/jid1Addressing.js";
+
+export { paymentTimeIsInOrder } from "./agent/deliveryBlockOrder.js";

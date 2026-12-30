@@ -24,6 +24,8 @@ export function communityProgramName(logicalAddress) {
   return `dacs1-${Buffer.from(logicalAddress, 'utf8').toString('base64url')}`;
 }
 
+// Lower-cases the owner first, so every casing of one owner gives one address.
+// Nothing else is checked: every other argument is hashed as its text, joined by colons.
 export function deriveStorageAddress(owner, programName, nonce, salt = '') {
   return `stor-${sha256Hex(`${owner.toLowerCase()}:${programName}:${nonce}:${salt}`).slice(0, 40)}`;
 }

@@ -5,14 +5,20 @@ import { checkNativePaymentEvidence, createNativePaymentEvidenceConsumer, native
 import { DEMOS_SR2_REPLY_BYTES } from '../src/dacs/demos-sr2-adapter.mjs';
 import { readbackFixture } from './helpers/sr2-readback-fixture.mjs';
 import { FIXTURE_SIGNED_NONCE } from './helpers/confirmed-native-transfer-fixture.mjs';
-import { nodeTransactionAnswer, signedCreateContent } from '../../../test/helpers/node-transaction-answer.mjs';
+import { nativeSendEdits, nodeTransactionAnswer, signedCreateContent } from '../../../test/helpers/node-transaction-answer.mjs';
 import { buyer, seller, protocolFixture, NOW } from './helpers/protocol-fixture.mjs';
 
 const json = value => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json', 'x-dacs-simulation': 'fixture' } });
 
-async function consumerFixture({ evidence = {}, transfer = {}, bodyStatus = 'confirmed', respond } = {}) {
+async function consumerFixture({ evidence = {}, transfer = {}, bodyStatus = 'confirmed', chainId, respond } = {}) {
   const { agreement, observed: payment } = await protocolFixture();
-  const observed = { ...payment, txHash: payment.txHash.replace(/^0x/, '') };
+  const content = { type: 'native', from: buyer.address, from_ed25519_address: buyer.address, to: seller.address, amount: '2500000000', nonce: FIXTURE_SIGNED_NONCE,
+    data: ['native', { nativeOperation: 'send', args: [seller.address, '2500000000'] }], ...transfer };
+  content.gcr_edits = nativeSendEdits({ payer: content.from_ed25519_address, payee: content.to, amount: content.amount });
+  const observed = { ...payment, txHash: sha256Hex(JSON.stringify(content)) };
+  const payer = content.from_ed25519_address === seller.address ? seller : buyer;
+  const message = chainId === undefined ? observed.txHash : `demos-tx:v1:${chainId}:${observed.txHash}`;
+  const signature = { type: 'ed25519', data: payer.signBytes(Buffer.from(message)).toString('hex') };
   const artifact = await signComponentArtifact({ evidenceVersion: '1', jobId: agreement.jobId, phase: 'pay-dem', outcome: 'success', observedAt: NOW,
     paymentTxRefs: [{ kind: 'demos', ...observed }], paymentAmount: { amount: '2.5', currency: 'DEM' },
     settlementFinality: { model: 'bft-final', finalityObservedAt: NOW }, ...evidence }, ARTIFACT_SEPARATORS.SettlementEvidence,
@@ -25,9 +31,7 @@ async function consumerFixture({ evidence = {}, transfer = {}, bodyStatus = 'con
       const ofPayment = data?.hash?.replace(/^0x/, '') === observed.txHash.replace(/^0x/, '');
       if (message === 'getTransactionStatus' && ofPayment) return json({ result: 200, response: { state: 'included', blockNumber: observed.blockNumber } });
       if (message === 'getTxByHash' && ofPayment) return json({ result: 200, response: {
-        hash: observed.txHash, status: bodyStatus, blockNumber: observed.blockNumber,
-        content: { type: 'native', from: buyer.address, from_ed25519_address: buyer.address, to: seller.address, amount: '2500000000', nonce: FIXTURE_SIGNED_NONCE,
-          data: ['native', { nativeOperation: 'send', args: [seller.address, '2500000000'] }], ...transfer } } });
+        hash: observed.txHash, status: bodyStatus, blockNumber: observed.blockNumber, content, signature } });
       if (message === 'getBlockByNumber' && data.blockNumber === observed.blockNumber) return json({ result: 200, response: {
         number: observed.blockNumber, status: 'confirmed', content: { timestamp: NOW / 1000, ordered_transactions: [observed.txHash] } } });
     } });
@@ -107,6 +111,37 @@ for (const bodyStatus of ['included', 'finalized']) test(`an included transfer w
   assert.equal(result.reason, 'native-evidence-observed-tuple-time-or-commitment-mismatch');
 });
 
+test('payment evidence returns the original receipt across a late signature and a second after retention', async () => {
+  let reads = 0;
+  const f = await consumerFixture({ respond: (url, init, state) => {
+    if (new URL(url).pathname !== '/') return;
+    const { message, data } = JSON.parse(init.body).params[0];
+    if (message !== 'getBlockByNumber' || data.blockNumber !== state.block.number) return;
+    if (++reads === 4) state.block.validation_data.signatures.c = 'three';
+  } });
+  Object.assign(f.block.validation_data, { round: 2, signatures: { a: 'one', b: 'two' } });
+  const first = await f.consumer.readEvidence(f.input);
+  assert.equal(first.disposition, 'present');
+  assert.equal(reads, 2);
+  const saved = JSON.stringify(first.receipt);
+  const raced = await f.consumer.readEvidence(f.input);
+  assert.equal(raced.disposition, 'present', raced.reason);
+  assert.deepEqual(raced.receipt, first.receipt);
+  assert.equal(reads, 4);
+  const fresh = await f.consumer.readEvidence(f.input);
+  assert.equal(fresh.disposition, 'present');
+  assert.deepEqual(fresh.receipt.blockRef, first.receipt.blockRef);
+  assert.notEqual(fresh.receipt.evidence.value, first.receipt.evidence.value);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt) f.block.validation_data.signatures.d = 'four';
+    const kept = await f.consumer.readEvidence({ ...f.input, retainedReceipt: attempt ? JSON.parse(saved) : first.receipt });
+    assert.equal(kept.disposition, 'present', kept.reason);
+    assert.equal(JSON.stringify(kept.receipt), saved);
+    assert.notEqual(kept.authenticated, true);
+  }
+  assert.equal(JSON.stringify(first.receipt), saved);
+});
+
 test('an authenticated signed artifact with the wrong payment amount remains rejected', async () => {
   const f = await consumerFixture({ evidence: { paymentAmount: { amount: '3', currency: 'DEM' } } });
   const result = await f.consumer.readEvidence(f.input);
@@ -143,7 +178,7 @@ test('the confirmed transaction served by the consumer fixture carries a valid s
 });
 
 test('evidence whose CREATE is signed over the chain-bound message is present only while the node reports an active signature-domain fork', async () => {
-  const f = await consumerFixture();
+  const f = await consumerFixture({ chainId: 7 });
   f.signed.signature.data = `0x${seller.signBytes(Buffer.from(`demos-tx:v1:7:${f.signed.hash}`)).toString('hex')}`;
   Object.assign(f.tx, structuredClone(f.signed), { status: 'confirmed', blockNumber: 1 });
   assert.equal((await f.consumer.readEvidence(f.input)).disposition, 'indeterminate', 'the fork is inactive');
@@ -284,3 +319,65 @@ for (const [label, value] of malformedPaymentTxRefs.slice(0, 6)) test(`a signed 
   assert.equal(result.disposition, 'rejected', JSON.stringify(result)); assert.equal(result.authenticated, true);
   assert.equal(result.reason, 'native-payment-evidence-scope-mismatch');
 });
+
+test('a retained signed CREATE with a destination 404 needs only the clear name answer', async () => {
+  const calls = [];
+  const f = await consumerFixture({ respond(url, init) {
+    if (!init.body) {
+      calls.push(new URL(url).pathname.split('/').at(-1));
+      return new Response(null, { status: 404, headers: { 'x-dacs-simulation': 'fixture' } });
+    }
+    const { message } = JSON.parse(init.body).params[0];
+    calls.push(message);
+    if (message === 'searchStoragePrograms') return json({ result: 200, response: [] });
+  } });
+  let retained = 0;
+  const consumer = createNativePaymentEvidenceConsumer({ rpcUrl: 'http://127.0.0.1:9922/', fetchImpl: f.fetchImpl, now: () => NOW,
+    readSignedProjection: async () => { retained++; return f.signed; } });
+  const result = await consumer.readEvidence({ ...f.input, answerProjectionOnly: false, signedProjection: undefined });
+  assert.equal(result.disposition, 'indeterminate');
+  assert.equal(result.nativeObservation, 'native-address-miss');
+  assert.equal(retained, 1);
+  assert.deepEqual(calls, ['getBlockByNumber', f.signed.content.to, 'searchStoragePrograms']);
+});
+
+for (const mode of ['empty', 'found', 'own unreadable', 'foreign', 'index refused', 'claimed own', 'owner refused', 'own 404']) {
+  test('an unreadable evidence namesake beside ' + mode, async () => {
+    const foreign = 'stor-' + '01'.repeat(20), gets = [], pages = [], names = [];
+    const f = await consumerFixture({ respond(url, init, state) {
+      if (!init.body) {
+        const address = new URL(url).pathname.split('/').at(-1);
+        gets.push(address);
+        if (address === foreign || mode === 'own 404') return new Response(null, { status: address === foreign ? 500 : 404, headers: { 'x-dacs-simulation': 'fixture' } });
+        if (mode === 'foreign') return json({ ...state.native, owner: buyer.address });
+        return;
+      }
+      const { message, data } = JSON.parse(init.body).params[0];
+      const row = { ...state.rows[0], storageAddress: foreign };
+      if (message === 'searchStoragePrograms') {
+        names.push(data.options.offset);
+        if (mode === 'index refused') return json({ result: 500, response: null });
+        if (mode === 'claimed own') row.owner = seller.address;
+        return json({ result: 200, response: [row] });
+      }
+      if (message === 'getStorageProgramsByOwner') {
+        pages.push(data.offset);
+        if (mode === 'owner refused') return json({ result: 500, response: null });
+        const rows = mode === 'own unreadable' ? [row] : state.rows;
+        return json({ result: 200, response: data.offset || mode === 'empty' ? [] : rows });
+      }
+    } });
+    if (mode === 'found') {
+      const result = await f.adapter.read(f.logicalAddress, { expectedWriter: seller.claim, expectedArtifactKind: 'SettlementEvidence' });
+      assert.equal(result.receipt.nativeAddress, f.native.storageAddress);
+    } else {
+      const result = await f.consumer.readEvidence({ ...f.input, answerProjectionOnly: false, signedProjection: undefined });
+      assert.equal(result.disposition, 'indeterminate');
+      assert.equal(result.nativeObservation, mode === 'empty' ? 'name-index-miss' : undefined);
+    }
+    const skip = ['index refused', 'claimed own'].includes(mode);
+    assert.deepEqual(names, [0]);
+    assert.deepEqual(pages, skip ? [] : ['empty', 'owner refused', 'own unreadable'].includes(mode) ? [0] : [0, 0, 1]);
+    assert.deepEqual(gets, mode === 'index refused' ? [] : ['found', 'foreign', 'own 404'].includes(mode) ? [foreign, f.native.storageAddress] : [foreign]);
+  });
+}

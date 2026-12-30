@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {agentFixture} from './helpers/seller-agent-isolated-fixture.mjs';
+import { firstPayment, agentFixture} from './helpers/seller-agent-isolated-fixture.mjs';
 import {JOBS} from './helpers/bilateral-vet-fixture.mjs';
 import {refusedForAnotherOrder} from './helpers/settlement-contest.mjs';
 
 const [FIRST_JOB, SECOND_JOB] = JOBS;
-const TX_HASH = 'a'.repeat(64);
+const TX_HASH = firstPayment;
 
 const malformedTxHashes = [
   ['empty', ''],

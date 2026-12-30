@@ -272,18 +272,24 @@ test('a held seller evidence read keeps the verified payment without a second tr
 });
 
 test('reversing journal and broadcast order fails the crash cut assertion', async (t) => {
-  const refused = [];
-  const journaled = (key) => key.startsWith('devnet/native-wallet/') || key.startsWith('devnet/native-transfer/');
-  const w = await walletWorld(t, { journalWrap: (journal) => ({ ...journal, put: async (key, record) => {
-    if (journaled(key) && w.node.broadcasts.length === 0) {
-      refused.push(key);
-      throw new Error('TEST-journal-row-before-any-broadcast');
-    }
-    return journal.put(key, record);
-  } }) });
+  const cuts = [];
+  const w = await walletWorld(t, { journalWrap: journal => {
+    const putPaymentPair = journal.putPaymentPair;
+    journal.putPaymentPair = async (lane, key, record, expected) => {
+      await putPaymentPair(lane, key, record, expected);
+      // Stop after both rows commit and before returning to the sender.
+      if (key === 'devnet/native-transfer/' + record.hash && record.stage === 'broadcast-started' && w.node.broadcasts.length === 0) {
+        cuts.push({ record, intent: await journal.get(key), lane: await w.lane() });
+        throw new Error('TEST-journal-row-before-any-broadcast');
+      }
+    };
+    return journal;
+  } });
   const answer = await w.send().catch((error) => ({ success: false, thrown: error }));
   assert.notEqual(answer.success, true, 'the wallet call does not complete');
-  assert.ok(refused.some((key) => key.startsWith('devnet/native-wallet/')), 'the lane row is written before the transmission');
+  assert.equal(cuts.length, 1, 'one journal commit before transmission');
+  assert.deepEqual(cuts[0].lane, cuts[0].record, 'the lane row is written before the transmission');
+  assert.deepEqual(cuts[0].intent, cuts[0].record, 'the intent is durable with the lane');
   assert.equal(w.node.broadcasts.length, 0, 'the node saw no broadcast: the journal comes first');
 });
 

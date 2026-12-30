@@ -117,6 +117,12 @@ function operationState(records, operation, pinVersion, stage) {
   return { state: possible ? 'possible' : held ? 'held' : 'signed', signed, passId: open ? signed.passId : `p${signedRecords.length + 1}`, fresh: !open };
 }
 
+// Check the same history before charging a seller CREATE try as we do at dispatch.
+// The caller still has to dispatch through the boundary, which reads it again.
+export function createRecoveryHistoryReady(records, signed, pinVersion) {
+  return signed.kind === 'create' && operationState(records, signed, pinVersion, 'recovery-confirm').state !== 'none';
+}
+
 // Runs the tasks of one key one after another, in call order; a task that fails does
 // not stop the next. An idle key keeps no entry.
 function createKeyedQueue() {
@@ -169,7 +175,7 @@ function createKeyedQueue() {
  *   bytes are durable; a refusal after that leaves `signed-held`. Calls for one operation
  *   and lane that run together are queued: a later one is refused as above once the
  *   earlier one has recorded its artifact, and signs if the earlier one failed.
- * - `dispatchPass(artifact, send, { explicit, stage, repeat, material, confirmedDebitOs, authorize, postAcknowledgedStop })`: passes the retained
+ * - `dispatchPass(artifact, send, { explicit, stage, repeat, material, confirmedDebitOs, authorize, afterWithheld, postAcknowledgedStop })`: passes the retained
  *   bytes to `send(bytes, final)` once, after recording `<stage>-started`; a refusal then records
  *   `<stage>-withheld`. `authorize()` (optional, synchronous) runs with the dispatch checks, before `send` is
  *   called, so what `send` writes before its own last check is never written for a send that is already refused.
@@ -183,6 +189,7 @@ function createKeyedQueue() {
  *   `effect()` in that same run. A refusal there (nothing was transmitted) records `<stage>-withheld`
  *   with its cause, and so does a failure whose cause chain holds a refusal marked not sent (markNotSent:
  *   the host's local admission refused in a gate before the transport was invoked); any other failure of `send` records `<stage>-unknown`.
+ *   `afterWithheld()` can finish local rows only once the refusal of `send` is durable. The original refusal is always reported.
  *   `confirmedDebitOs` (decimal OS, or `null` for a debit that could not be read) replaces the
  *   artifact's own `debitOs` in the fee check only, so `null` refuses `write-fee-cap`; the records
  *   keep the artifact's own fields. After `send` returns, `material(result)` (optional, called once)
@@ -538,7 +545,7 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
     return sign();
   }
 
-  async function dispatchPass(input, send, { explicit = false, stage = 'dispatch', repeat = false, material, confirmedDebitOs, authorize, postAcknowledgedStop } = {}) {
+  async function dispatchPass(input, send, { explicit = false, stage = 'dispatch', repeat = false, material, confirmedDebitOs, authorize, afterWithheld, postAcknowledgedStop } = {}) {
     if (typeof send !== 'function') throw new TypeError('the effect boundary needs a callable send');
     if (!STAGES.includes(stage)) throw new TypeError(`an effect stage is one of ${STAGES.join(', ')}`);
     const operation = snapshotOperation(input);
@@ -552,7 +559,8 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
       } catch (cause) {
         // Withheld when this boundary's last check refused, or when the host's admission in a gate further down refused before its transport was invoked.
         if (!refused.hit && !wasNotSent(cause)) await recordUnknown(cause);
-        else await persist({ ...operation, passId, state: `${stage}-withheld`, cause: failureCode(refused.cause ?? notSentRefusal(cause)) }).catch(() => {});
+        else await persist({ ...operation, passId, state: `${stage}-withheld`, cause: failureCode(refused.cause ?? notSentRefusal(cause)) })
+          .then(() => afterWithheld?.()).catch(() => {});
         throw cause;
       }
       const acknowledged = material ? material(result) : {};

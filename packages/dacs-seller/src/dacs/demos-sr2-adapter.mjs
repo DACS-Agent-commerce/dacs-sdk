@@ -6,28 +6,30 @@
 // finality labels, which the core receipt converter refuses.
 // The adapter owns no key and never broadcasts.
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { checkStorageText } from './storage-text.mjs';
 import {
   attestationBundleHash, canonicalize, contentHash, identityBundleHash,
   isAnchorReceipt, logicalToStorageProgramName, sha256Hex,
-  assertDemosWriteEvidence, decodeDemosAnchorReceiptProof,
+  assertDemosWriteEvidence, decodeDemosAnchorReceiptProof, demosReceiptMatchesProjection,
   demosSignedTransactionProofHash, demosWriteEvidenceBindsReceiptContent,
   demosWriteEvidenceToAnchorReceipt,
 } from '@kynesyslabs/dacs';
 import { activeRig, networkIdentityDigests } from '@kynesyslabs/dacs/rig';
 import { rememberNetwork, selectedNodeEndpoint, selectedRig, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
-import { fetchBoundedJson } from '../util/http.mjs';
+import { fetchBoundedJson, OutboundError } from '../util/http.mjs';
 import { addressForClaim, verifyDemosSignature } from './demos-claims.mjs';
 import { assertNoCallerSignatureDomain, BARE_HASH_DOMAIN, inSignatureDomainPoolGrace, signatureDomainFromNetworkInfo, transactionSignatureMessage } from './signature-domain.mjs';
 import { liveExpectedIdentity, sameSharedTuple } from './sr2-live-identity.mjs';
 import { STORAGE_HISTORY_PAGE_BYTES, findStorageCreateHash } from './storage-create-history.mjs';
 import { verifyTransactionSignature } from './transaction-signature.mjs';
+import { identityForRequest } from './request-chain-check.mjs';
 import { deriveStorageAddress } from './wallet-transactions.mjs';
 
 // Import the pure signed-to-executed projection from the core public root and
 // the shared owner-first storage lookup from the substrate subpath.
 import { decodeDemosCommittedInclusion, demosTransactionContentMatches, rebuildDemosSignedTransaction, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { resolveOwnedStorageProgram } from '@kynesyslabs/dacs/substrate';
-import { isDevnetAgreementTransport } from './devnet-source.mjs';
+import { isDevnetAgreementTransport, readOwnerPrograms } from './devnet-source.mjs';
 
 export const DEMOS_SR2_EVIDENCE_MODE = 'simulated-fixture';
 /** Labels on every receipt a marked loopback fixture issues: simulated inclusion only, never Demos BFT finality. */
@@ -149,6 +151,15 @@ export function createInMemoryDemosSr2Journal(initial = []) {
   };
 }
 
+/** The receipt a verified row keeps: its own while the block only gained signatures, the fresh one otherwise. */
+export function originalReceipt(retained, { receipt, demosEvidence }) {
+  const kinds = ['demos-bft-write-proof-v1', DEMOS_SR2_FIXTURE_RECEIPT.evidenceKind];
+  if (retained.stage !== 'verified' || !retained.receipt || !demosEvidence?.finalityProofHash || !kinds.includes(receipt.evidence.kind)) return receipt;
+  const { finalityProofHash } = JSON.parse(Buffer.from(retained.receipt.evidence.value, 'base64url').toString('utf8'));
+  if (typeof finalityProofHash !== 'string' || finalityProofHash === demosEvidence.finalityProofHash) return receipt;
+  return demosReceiptMatchesProjection(retained.receipt, receipt, finalityProofHash, demosEvidence.finalityProof) ? retained.receipt : receipt;
+}
+
 /** Transaction reference for an authenticated receipt: its native address and CREATE hash. */
 export function demosSr2TxRef(receipt) {
   return { kind: 'storage-program', address: receipt.nativeAddress, writeTxHash: receipt.transactionRef.value };
@@ -180,8 +191,12 @@ export function demosSr2TxRef(receipt) {
  * Throws TypeError for a `signatureChainId` option, for a passive adapter without a `fetchImpl` function (it has no default), or for a
  * live or passive adapter without `observeIdentity` or a live one without `binding`, and an error with code `tp1_identity_fixture` or `invalid-chain` when the source's pin is a fixture chain or disagrees
  * with `binding`. A passive adapter refuses `tp1_identity_fixture`, `tp1_identity_unapproved` or `offline-only` for its record or endpoint.
+ *
+ * `chainCheck` (optional, live only) is asked at each read for the object that stands for the running request (requestChainCheck),
+ * or undefined. Reads on the same connection can reuse a live request's chain check and host observation for up to 60 seconds.
+ * An approval's payment reading uses a separate check.
  */
-export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetch, timeoutMs = 10000, now = () => Date.now(), sourceCapability = null, binding: boundProfile, observeIdentity, ownWriter, signatureChainId, identityRecord }) {
+export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetch, timeoutMs = 10000, now = () => Date.now(), sourceCapability = null, binding: boundProfile, observeIdentity, ownWriter, signatureChainId, identityRecord, chainCheck = () => undefined }) {
   assertNoCallerSignatureDomain({ signatureChainId });
   const passive = sourceCapability === null && identityRecord !== undefined;
   if(sourceCapability !== null && (!isDevnetAgreementTransport(sourceCapability)||typeof sourceCapability.observeBinding!=='function')) reject('source-held','an opaque independently supplied Agreement transport is required');
@@ -266,12 +281,12 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     return budget ? Math.min(timeoutMs, Math.max(1, Math.ceil(budget.endsAt - performance.now()))) : timeoutMs;
   };
 
-  async function call(path, body, maxBytes = DEMOS_SR2_REPLY_BYTES) {
+  async function call(path, body, maxBytes = DEMOS_SR2_REPLY_BYTES, { onBytes, excluded } = {}) {
     try {
       const signal = readBudget.getStore()?.signal; signal?.throwIfAborted();
-      if(sourceCapability) return await sourceCapability.readRpc(path,body,{signal,maxBytes,timeoutMs:remainingMs()});
+      if(sourceCapability) return await sourceCapability.readRpc(path,body,{signal,maxBytes,timeoutMs:remainingMs(),chainCheck:chainCheck(),connectionId:readBudget.getStore()?.connectionId,excluded});
       return await fetchBoundedJson(`${base}${path}`, {
-        method: body === undefined ? 'GET' : 'POST', body, timeoutMs, maxBytes, expectedOrigin: base,
+        method: body === undefined ? 'GET' : 'POST', body, timeoutMs, maxBytes, expectedOrigin: base, onBytes,
         fetchImpl: async (url, options) => {
           const signal = readBudget.getStore()?.signal; signal?.throwIfAborted();
           const response = await fetchImpl(url, { ...options, signal: signal ? AbortSignal.any([signal, options.signal]) : options.signal });
@@ -290,23 +305,29 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
       reject('indeterminate', `SR-2 observation unavailable: ${error.message ?? error.kind ?? 'transport'}`, { cause: error, status: error.status });
     }
   }
-  async function nodeCall(message, data, maxBytes) {
-    const answer = await call('/', { method: 'nodeCall', params: [{ message, data }] }, maxBytes);
+  async function nodeCall(message, data, maxBytes, options) {
+    const answer = await call('/', { method: 'nodeCall', params: [{ message, data }] }, maxBytes, options);
     if (!object(answer) || answer.result !== 200 || !Object.hasOwn(answer, 'response')) reject('indeterminate', 'malformed nodeCall result');
     return answer.response;
+  }
+  async function requireCommittedCreate(hash, blockNumber) {
+    // The record counts only once the network's result for its block is recorded too. Until then the caller asks again.
+    const inclusion = decodeDemosCommittedInclusion(await nodeCall('getTransactionStatus', { hash }));
+    if (inclusion?.blockNumber !== blockNumber) reject('indeterminate', 'the transaction status does not establish its inclusion');
+    if (inclusion.state === 'pending') reject('indeterminate', 'the result of the including block is not recorded yet');
   }
   async function signatureDomain() {
     const info = await nodeCall('getNetworkInfo', activeRig() ? {} : undefined);
     try { return signatureDomainFromNetworkInfo(info); }
     catch (cause) { reject('indeterminate', cause.message, { cause }); }
   }
-  // The host's observation of the chain identity, which must be the one `binding` names. It is asked once for each resolution and is a
-  // comparison only: a record still has to authenticate by itself.
-  async function observedIdentityMatches(signal) {
+  // A resolution compares the host's observed identity with the binding. Eligible resolutions in one request can share
+  // that observation. Each record still has to authenticate by itself.
+  async function observedIdentityMatches(signal, connectionId) {
     const budget = readBudget.getStore();
     if (budget?.identityObserved) return;
     let observed;
-    try { observed = await observeIdentity({ signal, timeoutMs: remainingMs() }); }
+    try { observed = await identityForRequest({ request: chainCheck(), observer: observeIdentity, connectionId, expected: expectedIdentity, observe: () => observeIdentity({ signal, timeoutMs: remainingMs() }) }); }
     catch (error) { reject('indeterminate', `chain identity observation unavailable: ${error?.message ?? 'transport'}`, { cause: error, status: error?.status }); }
     if (observed !== expectedIdentity) reject('invalid-chain', 'the observed chain identity is not the bound one');
     if (budget) budget.identityObserved = true;
@@ -315,7 +336,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     const signal = readBudget.getStore()?.signal; signal?.throwIfAborted();
     if(sourceCapability){
       let binding;
-      try{binding=await sourceCapability.observeBinding({signal,timeoutMs:remainingMs()});}
+      try{binding=await sourceCapability.observeBinding({signal,timeoutMs:remainingMs(),chainCheck:chainCheck()});}
       catch(error){reject('indeterminate',`source-bound chain identity observation unavailable: ${error?.message??'transport'}`,{cause:error,status:error?.status});}
       const keys=['bindingId','bindingVersion','chainIdentity','connectionId','endpoint','expiresAt','network','observedAt','pinVersion','source','transportAuthority'];
       if(!object(binding)||JSON.stringify(Object.keys(binding).sort())!==JSON.stringify(keys)
@@ -323,7 +344,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
       const declaration=sourceCapability.transportBinding;
       if(['bindingVersion','bindingId','network','chainIdentity','pinVersion','endpoint','transportAuthority'].some((key)=>binding[key]!==declaration[key])
         ||binding.chainIdentity!==expectedIdentity) reject('invalid-chain','source-bound chain identity differs');
-      await observedIdentityMatches(signal);
+      const budget = readBudget.getStore();
+      if (budget) budget.connectionId ??= binding.connectionId;
+      await observedIdentityMatches(signal, binding.connectionId);
       return binding.chainIdentity;
     }
     if (passive) {
@@ -334,10 +357,13 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     if (genesis?.number !== 0 || genesis.status !== 'confirmed' || genesis.hash !== expectedIdentity) reject('invalid-chain', 'source-bound chain identity differs');
     return genesis.hash;
   }
-  async function rawNativeRead(address) {
+  // Only a reply from the program itself can leave an unclear namesake. The source checks this after binding.
+  const programReply = ({ cause }) => sourceCapability ? cause?.storageProgramReply === true
+    : cause instanceof OutboundError && (cause.status === 404 || cause.status === 500 || (cause.kind === 'invalid' && cause.status === undefined));
+  async function rawNativeRead(address, known = true) {
     if (!NATIVE_ADDRESS.test(address)) reject('invalid', 'malformed native address');
     try { return await call(`/storage-program/${address}`); } catch (error) {
-      if (error?.status === 404) error.observation = 'native-address-miss';
+      if (known && error?.status === 404 && programReply(error)) error.observation = 'native-address-miss';
       throw error;
     }
   }
@@ -349,6 +375,18 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
       reject('indeterminate', 'native readback lacks an exact address, owner, data or metadata');
     }
     return value;
+  }
+
+  // The pinned source aggregates under its connection checks. The loopback fixture uses the same pager.
+  async function ownerList(owner, excluded) {
+    if (sourceCapability) return nodeCall('getStorageProgramsByOwner', { owner }, DEMOS_SR2_REPLY_BYTES, { excluded });
+    const result = await readOwnerPrograms(owner, DEMOS_SR2_REPLY_BYTES, async (data, remaining) => {
+      let bytes;
+      const body = { method: 'nodeCall', params: [{ message: 'getStorageProgramsByOwner', data }] };
+      const answer = await call('/', body, remaining, { onBytes: size => { bytes = size; } });
+      return { answer, bytes };
+    }, [], excluded);
+    return result.response;
   }
 
   // Read known addresses first, check each candidate's exact owner before its
@@ -363,18 +401,22 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     }
     const saved = await retained(logicalAddress, expectedWriter);
     const budget = readBudget.getStore();
+    const addresses = [...known, saved?.nativeAddress];
     const outcome = await resolveOwnedStorageProgram({
       logicalAddress,
       programName,
       expectedOwner: owner,
-      knownAddresses: [...known, saved?.nativeAddress],
+      knownAddresses: addresses,
       cancelSignal: budget?.callerSignal,
       isDeadlineReached: () => Boolean(budget?.isDeadlinePassed()),
       pageSize: 50,
       maxPages: 8,
       maxIndexedCandidates: MAX_FOREIGN_NATIVE_READS,
       readListPage: (offset, limit) => nodeCall('searchStoragePrograms', { query: programName, options: { exactMatch: true, limit, offset } }),
-      readProgram: rawNativeRead,
+      readProgram: address => rawNativeRead(address, addresses.includes(address)),
+      isProgramReply: programReply,
+      // Passive endpoints do not supply a connection fence.
+      readOwnerList: passive ? undefined : excluded => ownerList(owner, excluded),
       afterKnownFound: afterKnownFound === undefined ? undefined : async (native, runListCheck) => {
         await afterKnownFound(native);
         if (budget) await budget.runPostKnownList(runListCheck);
@@ -384,7 +426,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     if (outcome.status === 'present') return outcome.program;
     if (outcome.status === 'absent') {
       if (saved) reject('indeterminate', 'retained handoff has no authenticated native readback');
-      // A `name-index-miss` lets a caller write, so a listed program that was not read is no miss.
+      // A `name-index-miss` lets a caller write, so an unresolved listed address is no miss.
       if (!outcome.complete) reject('indeterminate', 'the name index does not prove the program absent');
       return null;
     }
@@ -410,7 +452,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     : sameSharedTuple(recorded, sourceCapability.transportBinding);
 
   // `isKept` (optional) tells whether the writer's own wallet journal keeps exactly the given `signedProjection`.
-  async function authenticate(logicalAddress, expectedWriter, native, txHash, saved = null, signedProjection, isKept) {
+  async function authenticate(logicalAddress, expectedWriter, native, txHash, saved = null, signedProjection, isKept, savedAgreement) {
     const identity = await chainIdentity();
     if (!HASH.test(txHash)) reject('invalid', 'transaction hash must be SHA-256 hex');
     // Preserve the historical fail-closed ordering for a rich projection: a
@@ -423,10 +465,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     }
     const tx = await nodeCall('getTxByHash', { hash: txHash });
     if (!object(tx) || tx.status !== 'confirmed' || !integer(tx.blockNumber) || tx.blockNumber < 1) reject('indeterminate', 'transaction inclusion is not established');
-    // The record counts only once the network's result for its block is recorded too. Until then the caller asks again.
-    const inclusion = decodeDemosCommittedInclusion(await nodeCall('getTransactionStatus', { hash: txHash }));
-    if (inclusion?.blockNumber !== tx.blockNumber) reject('indeterminate', 'the transaction status does not establish its inclusion');
-    if (inclusion.state === 'pending') reject('indeterminate', 'the result of the including block is not recorded yet');
+    await requireCommittedCreate(txHash, tx.blockNumber);
     const c = tx.content;
     const op = c?.data?.[1];
     const owner = addressForClaim(expectedWriter);
@@ -455,6 +494,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     if (!creationProvenanceMatches(native, txHash, live && (embedded || projected))) {
       reject('invalid', 'native creation provenance does not bind the authenticated transaction');
     }
+    try { checkStorageText(native, op, signed.content.data?.[1], savedAgreement, saved?.artifact); }
+    catch { reject('invalid', 'native record exceeds combining-mark limit'); }
     // A reference block the node returns in `attrs` is compared as part of the content once the hash and signature prove it signed.
     // An answer in which only that block is missing or different does not prove it, and says nothing against the signed CREATE.
     // A CREATE signed without this network and chain is refused below, whatever the node proves about its block.
@@ -497,6 +538,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
       if (!rig.validStatusReply(answer) || !rig.committedInclusion(answer.response, tx.blockNumber)) {
         reject('indeterminate', 'the storage CREATE result commitment is unverified');
       }
+    } else {
+      await requireCommittedCreate(txHash, tx.blockNumber);
     }
     const observedAt = now();
     if (!integer(observedAt)) reject('invalid', 'observation timestamp must be a nonnegative integer');
@@ -528,13 +571,16 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     return signed;
   }
 
-  async function readCurrent(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection, isKept, nativeAddress } = {}) {
+  async function readCurrent(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection, isKept, nativeAddress, savedAgreement } = {}) {
     network.assertSame();
     let projection = signedProjection === undefined ? undefined : clone(signedProjection);
     if (!expectedWriter) reject('writer-required', 'logical readback requires the independently expected writer');
     const finishOwn = async (native) => {
       if (expectedArtifactKind !== undefined && native.metadata.artifactKind !== expectedArtifactKind) reject('invalid', 'native readback binds another artifact kind');
-      if (expectedDeliveryBinding !== undefined && canonicalize(native.metadata.deliveryBinding) !== canonicalize(expectedDeliveryBinding)) reject('invalid', 'native readback binds another delivery scope');
+      if (expectedDeliveryBinding !== undefined) {
+        if (native.metadata.deliveryBinding === undefined) reject('invalid', 'native readback binds no delivery scope');
+        if (canonicalize(native.metadata.deliveryBinding) !== canonicalize(expectedDeliveryBinding)) reject('invalid', 'native readback binds another delivery scope');
+      }
       const saved = await retained(logicalAddress, expectedWriter);
       let currentProjection = projection;
       if (passive && currentProjection === undefined && !Object.hasOwn(native, 'createdByTx') && !Object.hasOwn(native, 'interactionTxs')) {
@@ -546,13 +592,13 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
       const expectedHash = currentProjection !== undefined ? currentProjection?.hash
         : saved?.authorizationProfile === 'embedded-storage-anchor-create' ? saved.authorizationMessage
         : native.createdByTx;
-      return authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, currentProjection, isKept);
+      return authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, currentProjection, isKept, savedAgreement);
     };
     let authenticated = null;
     const native = await resolve(logicalAddress, expectedWriter, [nativeAddress, projection?.content?.to], async (knownNative) => {
       authenticated = await finishOwn(knownNative);
     });
-    if (!native) throw Object.assign(new DemosSr2Error('indeterminate', 'name-index visibility does not establish authenticated absence'), { observation: 'name-index-miss' });
+    if (!native) throw Object.assign(new DemosSr2Error('indeterminate', 'name-index visibility does not establish authenticated absence'), { observation: 'name-index-miss', connectionId: readBudget.getStore()?.connectionId });
     return authenticated ?? finishOwn(native);
   }
 
@@ -576,23 +622,21 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     return proof;
   }
 
-  // Reauthenticate current inclusion and native state, then compare every
-  // labelled receipt field while retaining the original observation timestamp.
-  // Returns the fresh authenticated read.
-  async function reauthenticate(receipt, { expectedWriter, signedProjection, ...readOptions }) {
+  // Keep the original observation time and require every labelled field to match except for later block signatures.
+  async function reauthenticate(receipt, proof, { expectedWriter, signedProjection, ...readOptions }) {
     const fresh = await readAuthenticated(receipt.logicalAddress, { ...readOptions, expectedWriter, signedProjection, nativeAddress: receipt.nativeAddress });
     fresh.demosEvidence.nativeRead.observedAt = receipt.observedAt;
     if (!demosWriteEvidenceBindsReceiptContent(fresh.demosEvidence, receipt.logicalAddress, receipt.contentHash)) reject('invalid', 'receipt content hash differs');
     const expected = labelReceipt(demosWriteEvidenceToAnchorReceipt({ logicalAddress: receipt.logicalAddress, contentHash: receipt.contentHash, writer: expectedWriter, evidence: fresh.demosEvidence }), receiptLabels);
-    if (canonicalize(expected) !== canonicalize(receipt)) reject('invalid', 'receipt differs from current authenticated evidence');
-    return fresh;
+    if (!demosReceiptMatchesProjection(receipt, expected, proof.finalityProofHash, fresh.demosEvidence.finalityProof)) reject('invalid', 'receipt differs from current authenticated evidence');
+    return { ...fresh, receipt };
   }
 
-  async function recheck(receipt, { expectedWriter, signedProjection } = {}) {
+  async function recheck(receipt, { expectedWriter, signedProjection, savedAgreement } = {}) {
     network.assertSame();
     return boundedRead(async () => {
-      receiptProof(receipt, expectedWriter, signedProjection);
-      await reauthenticate(receipt, { expectedWriter, signedProjection });
+      const proof = receiptProof(receipt, expectedWriter, signedProjection);
+      await reauthenticate(receipt, proof, { expectedWriter, signedProjection, ...(savedAgreement === undefined ? {} : { savedAgreement }) });
       return { status: 'present', evidenceMode: mode };
     });
   }
@@ -605,8 +649,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
    * or its answer does not prove the signed reference block; never throws.
    * `onIndeterminate(error)` (optional) is given the error behind an 'indeterminate' answer; it must not throw.
    */
-  async function verifyReceipt({ receipt, logicalAddress, artifact, expectedWriter, artifactKind, deliveryBinding, receiptContentHash, signedProjection, isKept }, { onIndeterminate } = {}) {
+  async function verifyReceipt(input, { onIndeterminate } = {}) {
     try {
+      const { receipt, logicalAddress, artifact, expectedWriter, artifactKind, deliveryBinding, receiptContentHash, signedProjection, isKept } = input;
       return await boundedRead(async () => {
         const hash = receiptContentHash === undefined ? artifactContentHash(artifact, artifactKind) : receiptContentHash;
         if (!isAnchorReceipt(receipt) || receipt.logicalAddress !== logicalAddress || receipt.contentHash !== hash
@@ -614,7 +659,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
         const proof = receiptProof(receipt, expectedWriter, signedProjection);
         const derived = deriveStorageAddress(addressForClaim(expectedWriter), logicalToStorageProgramName(logicalAddress), Number(receipt.nonce), '');
         if (derived !== receipt.nativeAddress || proof.nativeRead.valueHash !== exactHash(artifact)) return 'invalid';
-        const fresh = await reauthenticate(receipt, { expectedWriter, signedProjection, isKept, expectedArtifactKind: artifactKind, expectedDeliveryBinding: deliveryBinding });
+        const fresh = await reauthenticate(receipt, proof, { expectedWriter, signedProjection, isKept, expectedArtifactKind: artifactKind, expectedDeliveryBinding: deliveryBinding, savedAgreement: artifact });
         return exactHash(fresh.artifact) === exactHash(artifact) ? 'valid' : 'invalid';
       });
     } catch (error) {

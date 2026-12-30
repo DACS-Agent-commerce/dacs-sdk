@@ -41,11 +41,10 @@ function mapped(key: string, file: string, start: string): EvidenceRow {
 const NATIVE_START = "native payment, storage CREATE, confirmation, broadcast and recovery";
 const REOPEN_START = "the explicit withheld reopen refuses a changed live connection";
 const connectionCheck = (before: string, after: string): Edit => ({ source: CLIENT_BOUNDARY, before, after });
-// The gate's synchronous run after its awaited steps: the binding, the pass's synchronous checks, its authorization and the host's
-// local admission. It is the last run before every effect except a storage signature with a saved key call, which has one more.
+// Remove the fetch gate's synchronous admission after its awaited steps. Keep the callback for the separate key-call checks.
 const lastRun: Edit = { source: WALLET_SESSION,
-  before: "      const observed = current ? await awaitSteps(current, request) : {};\n      admitSynchronously(current, observed, request);\n",
-  after: "      const observed = current ? await awaitSteps(current, request) : {};\n" };
+  before: "      const check = () => admitSynchronously(current, observed, request);\n      if (!direct && !payment) check();\n",
+  after: "      const check = () => admitSynchronously(current, observed, request);\n" };
 
 /**
  * The guard-revert probes, by mapped declaration. A checked path needs a probe for every recorded row and no probe for any

@@ -1,8 +1,8 @@
 // Reports when the registry lists a newer @kynesyslabs/demosdk than the version
-// demosdk-compat.yml pins, within the published peer range. Run by the scheduled
-// demosdk-compat workflow only; pull-request CI never looks up the newest version.
+// demosdk-compat.yml pins, within the given range or tag. Only the scheduled
+// demosdk-compat workflow makes this comparison; it passes the `latest` tag.
 //
-// Usage: node scripts/demosdk-pin-drift.mjs <pinned-version> <range>
+// Usage: node scripts/demosdk-pin-drift.mjs <pinned-version> <range-or-tag>
 // Exit codes: 0 the pin is the newest in range, 1 a newer release exists,
 // 2 the registry could not be read or its reply was not usable.
 import { execFileSync } from "node:child_process";
@@ -56,7 +56,7 @@ const compareVersions = (a, b) => {
 
 function main(pinned, range) {
   if (!VERSION_PATTERN.test(pinned ?? "") || !range) {
-    console.error("usage: demosdk-pin-drift.mjs <pinned x.y.z> <range>");
+    console.error("usage: demosdk-pin-drift.mjs <pinned x.y.z> <range-or-tag>");
     return EXIT_UNREADABLE;
   }
   let newest;

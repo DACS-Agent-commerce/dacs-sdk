@@ -65,6 +65,7 @@ export async function seedPendingCreate(world, input) {
   assert.equal(node.nonce, row.signedTransaction.content.nonce - 1, 'the broadcast was not applied');
   assert.equal(await session.artifactJournal.get(`demo/recovery/${hash}`), undefined, 'no recovery row');
   await makeResendDue(session, hash);
+  await mirrorSeededTry(session, hash);
   return { hash, logicalAddress: input.logicalAddress };
 }
 
@@ -73,4 +74,15 @@ export async function makeResendDue(session, hash) {
   const key = `devnet/native-transfer/${hash}`, { journal } = session.transport, row = await journal.get(key);
   assert.ok(Number.isSafeInteger(row?.storageWriteTries?.count), 'the transport counts the tries of this CREATE');
   await journal.put(key, { ...row, storageWriteTries: { ...row.storageWriteTries, lastAt: 0 } });
+}
+
+/** Mirror a fixture edit to the per-hash row in the wallet lane, as the transport does when it records a try. */
+export async function mirrorSeededTry(session, hash) {
+  const { nativeWalletLaneKey } = await import('@kynesyslabs/dacs-client/wallet/effect-history');
+  const { journal, pins } = session.transport, lane = nativeWalletLaneKey(pins, session.address);
+  const row = await journal.get(`devnet/native-transfer/${hash}`), current = await journal.get(lane);
+  assert.equal(current.hash, hash);
+  assert.deepEqual(current.signedTransaction, row.signedTransaction);
+  assert.equal(current.storageWriteResends, row.storageWriteResends);
+  await journal.put(lane, row);
 }

@@ -467,7 +467,7 @@ test('status names the write that holds the wallet and creates no file', { timeo
     ['held, without the mark', { transport: [laneRow('broadcast-accepted')], artifacts: [recovery] }, held('Listing', 'tries=unknown last-try=unknown reason=saved_before_resend_rule')],
     ['payment evidence', { transport: [laneRow('broadcast-accepted', { kind: 'SettlementEvidence', own: false })] }, held('SettlementEvidence', 'tries=unknown last-try=unknown reason=not_sent_again')],
     ['free, proven on-chain failed (nonce fence)', { transport: [laneRow('failed', { failure: { blockNumber: 42, nonceFence: 6 } })] }, 'wallet: free'],
-    ['free, proven on-chain failed (superseded)', { transport: [laneRow('failed', { failure: { blockNumber: 42, supersededByHash: 'cd'.repeat(32) } })] }, 'wallet: free'],
+    ['held, superseded by another transaction', { transport: [laneRow('failed', { failure: { blockNumber: 42, supersededByHash: 'cd'.repeat(32) } })] }, held('Listing', 'tries=unknown last-try=unknown reason=awaiting_chain_proof')],
     ['held, withheld at last check', { transport: [laneRow('failed', { failure: { withheld: true }, storageWriteTries: { count: 0, lastAt: now } })] }, held('Listing', 'tries=0 last-try=0s reason=withheld_before_send')],
     ['held, unproven failed stage', { transport: [laneRow('failed')] }, held('Listing', 'tries=unknown last-try=unknown reason=not_sent_again')],
     ['held, wallet row started before transport row', { artifacts: [['demo/wallet/lane', { stage: 'broadcast-started', hash: HELD_HASH, nonce: 7, signedTransaction: laneRow('broadcast-started')[1].signedTransaction }]] },

@@ -108,9 +108,11 @@ describe("inert bounded npm HTTP admission", () => {
     const admitted = new Promise<Buffer>((resolve, reject) => {
       pending.once("error", reject);
       pending.once("response", async (stream: Readable) => {
-        const chunks: Buffer[] = [];
-        for await (const chunk of stream) chunks.push(chunk);
-        resolve(Buffer.concat(chunks));
+        try {
+          const chunks: Buffer[] = [];
+          for await (const chunk of stream) chunks.push(chunk);
+          resolve(Buffer.concat(chunks));
+        } catch (error) { reject(error); }
       });
     });
     transport.request().emit("response", response([archive]));
@@ -130,9 +132,11 @@ describe("inert bounded npm HTTP admission", () => {
     const admitted = new Promise<Buffer>((resolve, reject) => {
       pending.once("error", reject);
       pending.once("response", async (stream: Readable) => {
-        const chunks: Buffer[] = [];
-        for await (const chunk of stream) chunks.push(chunk);
-        resolve(Buffer.concat(chunks));
+        try {
+          const chunks: Buffer[] = [];
+          for await (const chunk of stream) chunks.push(chunk);
+          resolve(Buffer.concat(chunks));
+        } catch (error) { reject(error); }
       });
     });
     transport.request().emit("response", response([archive]));
@@ -160,9 +164,11 @@ describe("inert bounded npm HTTP admission", () => {
     const admitted = new Promise<Buffer>((resolve, reject) => {
       target.once("error", reject);
       target.once("response", async (stream: Readable) => {
-        const chunks: Buffer[] = [];
-        for await (const chunk of stream) chunks.push(chunk);
-        resolve(Buffer.concat(chunks));
+        try {
+          const chunks: Buffer[] = [];
+          for await (const chunk of stream) chunks.push(chunk);
+          resolve(Buffer.concat(chunks));
+        } catch (error) { reject(error); }
       });
     });
     target.emit("response", Object.assign(response([body]), { statusCode: 200 }));

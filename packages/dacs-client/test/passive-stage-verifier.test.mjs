@@ -1,4 +1,5 @@
-// The passive stage reader: one stage of one purchase answered verified, unused or
+import { withTransaction } from '../src/dacs/transfer-record.mjs';
+// The passive stage reader: one stage of one purchase answered verified or
 // unavailable from authenticated retained rows and pinned passive chain reads,
 // with no effect. It runs on the composed public service over the package's own
 // adapters; chain reads are TEST doubles or the native source over a fake node.
@@ -25,7 +26,7 @@ const NO_READS = Object.fromEntries(READS.map((name) => [name, 0]));
 const typeError = (message) => (error) => error instanceof TypeError && error.message === message;
 const notFound = (error) => error instanceof OperationError && error.code === 'not_found';
 const unavailable = (operation, stage = 'payment') => ({ status: 'unavailable', stage, operationId: operation.id });
-const verified = (operation) => ({ status: 'verified', stage: 'payment', operationId: operation.id, evidence: { txHash: HASH, nonce: NONCE, chainIdentity: IDENTITY } });
+const verified = (operation, hash = HASH) => ({ status: 'verified', stage: 'payment', operationId: operation.id, evidence: { txHash: hash, nonce: NONCE, chainIdentity: IDENTITY } });
 
 // Counts every chain read the service makes, on the chain object it holds, and keeps the options each read received.
 function countReads(chain) {
@@ -42,17 +43,22 @@ function countReads(chain) {
 // `observation`, `body` and `content` override single members; `omit` removes observation members.
 function transfer(world, operation, { hash = HASH, payee = operation.terms.seller.payee, amountOs = PRICE_OS, observation = {}, body = {}, content = {}, omit = [] } = {}) {
   const payer = world.wallet.address;
-  const seen = { status: 'included', txHash: hash, payer, payee, amountOs, blockNumber: BLOCK, sourceDisposition: 'included', ...observation };
+  const seen = { status: 'included', execution: 'executed', nonce: NONCE, txHash: hash, payer, payee, amountOs, blockNumber: BLOCK, sourceDisposition: 'included', ...observation };
   for (const name of omit) delete seen[name];
-  return { hash, observation: seen,
-    body: { hash, status: 'confirmed', blockNumber: BLOCK, ...body, content: { type: 'native', from: payer, from_ed25519_address: payer, to: payee, amount: amountOs, nonce: NONCE, ...content } } };
+  const transaction = { hash, status: 'confirmed', blockNumber: BLOCK, ...body, content: { type: 'native', from: payer, from_ed25519_address: payer, to: payee, amount: amountOs, nonce: NONCE, ...content } };
+  return { hash, observation: withTransaction(seen, transaction), body: transaction };
 }
 
 // A complete set of agreeing passive reads on the world's chain: each transfer answers by its own hash. Returns the read counter.
 function decisiveReads(world, transfers, { accountNonce = NONCE, slot = { status: 'not-found' } } = {}) {
   const byHash = new Map(transfers.map((entry) => [entry.hash, entry]));
   Object.assign(world.chain, {
-    observePassiveTransfer: async (hash) => byHash.get(hash)?.observation ?? { status: 'not-found' },
+    // Like the source reader, one observation reads the transaction once and keeps that body with its answer.
+    observePassiveTransfer: async (hash, options) => {
+      const seen = byHash.get(hash)?.observation;
+      if (!seen) return { status: 'not-found' };
+      return withTransaction({ ...seen }, await world.chain.getTransaction(hash, options));
+    },
     getTransaction: async (hash) => byHash.get(hash)?.body ?? null,
     getAddressNonce: async () => accountNonce,
     findTransferAtNonce: async () => slot,
@@ -64,6 +70,7 @@ function decisiveReads(world, transfers, { accountNonce = NONCE, slot = { status
 // the reserved write). `ask(extra)` calls the service's passive reader for its payment stage.
 async function paidWorld(t, { reported = HASH, status = 'broadcast_reported', nonceSlotProof, seed = {}, ...options } = {}) {
   const world = await compositionWorld(t, { shippedAdapters: true, ...(nonceSlotProof ? { nonceSlotProof } : {}), ...options });
+  if (reported === HASH && typeof options.native === 'function') reported = world.native.signed.hash;
   const { operation } = world.seed({ status, key: 'TEST-paid', protocolTerms: NATIVE_TERMS, ...(reported ? { reportedTxHash: reported } : { handoff: true }), ...seed });
   const request = { accountId: world.accountId, operationId: operation.id, stage: 'payment' };
   return { world, operation, request, ask: (extra = {}) => world.service.verifyDealPassive({ ...request, ...extra }) };
@@ -106,12 +113,12 @@ test('a foreign service, a malformed request and an unknown operation are refuse
 test('passive payment verification authenticates the reserved write and the pinned included transfer without an effect', async (t) => {
   admitted(t);
   // The real source reader over a retained signed transfer of this purchase's own payer, payee, price, nonce and hash.
-  const sourced = await paidWorld(t, { native: ({ payer, payee }) => passiveNativeWorld({ payer, payee, amount: PRICE_OS }) });
+  const sourced = await paidWorld(t, { native: ({ signer, payee }) => passiveNativeWorld({ signer, payee, amount: PRICE_OS }) });
   const { native } = sourced.world;
   t.after(() => native.source.close());
   await native.seed();
   const reader = native.source.chainReader();
-  assert.equal((await reader.observePassiveTransfer(HASH, {})).sourceDisposition, 'included');
+  assert.equal((await reader.observePassiveTransfer(native.signed.hash, {})).sourceDisposition, 'included');
   for (const name of READS) sourced.world.chain[name] = reader[name].bind(reader);
   // The source's purchase and plain observers record what they read; the passive reader must never call them.
   const recordingReads = { observePurchaseTransfer: 0, observeTransfer: 0 };
@@ -120,18 +127,21 @@ test('passive payment verification authenticates the reserved write and the pinn
   let steps = 0;
   native.source.onPurchaseStep(() => { steps++; });
   const records = JSON.stringify([...native.records]), callsBefore = native.calls.length;
-  assert.deepEqual(await sourced.ask(), verified(sourced.operation));
+  assert.deepEqual(await sourced.ask(), verified(sourced.operation, native.signed.hash));
   assert.deepEqual(counts, { networkIdentity: 1, observePassiveTransfer: 1, getTransaction: 1, getAddressNonce: 0, findTransferAtNonce: 0 });
+  // The source reads the body inside the observation that authenticated it, and once more to corroborate the retained transfer.
+  assert.equal(native.calls.slice(callsBefore).filter(message => message === 'getTxByHash').length, 2);
   assert.deepEqual(recordingReads, { observePurchaseTransfer: 0, observeTransfer: 0 });
   assert.deepEqual(native.writes, []);
   assert.equal(JSON.stringify([...native.records]), records);
   assert.equal(steps, 0);
-  assert.ok(native.calls.slice(callsBefore).every((message) => ['getBlockByNumber', 'getTransactionStatus', 'getTxByHash'].includes(message)), native.calls.join());
+  assert.equal(native.calls.slice(callsBefore).filter(message => message === 'getNetworkInfo').length, 1);
+  assert.ok(native.calls.slice(callsBefore).every((message) => ['getBlockByNumber', 'getTransactionStatus', 'getTxByHash', 'getNetworkInfo'].includes(message)), native.calls.join());
   assertNoEffects(sourced.world);
 
   // The source refuses a body that differs from the retained signed transfer, and a native hash with no retained intent.
   for (const retained of [true, false]) {
-    const refused = await paidWorld(t, { native: ({ payer, payee }) => passiveNativeWorld({ payer, payee, amount: PRICE_OS }) });
+    const refused = await paidWorld(t, { native: ({ signer, payee }) => passiveNativeWorld({ signer, payee, amount: PRICE_OS }) });
     t.after(() => refused.world.native.source.close());
     if (retained) { await refused.world.native.seed(); refused.world.native.transaction.content = { ...refused.world.native.transaction.content, timestamp: 1 }; }
     const source = refused.world.native.source.chainReader();
@@ -149,7 +159,7 @@ test('passive payment verification authenticates the reserved write and the pinn
     const { world, operation, ask } = await paidWorld(t);
     const { counts: reads } = decisiveReads(world, [transfer(world, operation, overrides)]);
     assert.deepEqual(await ask(), label === 'the agreeing control' ? verified(operation) : unavailable(operation), label);
-    assert.deepEqual([reads.observePassiveTransfer, reads.getTransaction], [1, 1], label);
+    assert.deepEqual([reads.observePassiveTransfer, reads.getTransaction], [1, 2], label);
   }
   const unread = await paidWorld(t);
   decisiveReads(unread.world, [transfer(unread.world, unread.operation)]);
@@ -163,8 +173,7 @@ test('passive verification leaves operation rows, coordinates, suspensions and e
   const cases = [
     ['verified', {}, (world, operation) => decisiveReads(world, [transfer(world, operation)]), verified],
     ['verified while suspended', { seed: { state: suspended } }, (world, operation) => decisiveReads(world, [transfer(world, operation)]), verified],
-    ['unused', { reported: null, nonceSlotProof: 'account' }, (world, operation) => takerReads(world, operation), (operation) => ({ status: 'unused', stage: 'payment', operationId: operation.id,
-      evidence: { reservedNonce: NONCE, consumingTxHash: TAKER, chainIdentity: IDENTITY } })],
+    ['another transaction at the reserved nonce', { reported: null, nonceSlotProof: 'account' }, (world, operation) => takerReads(world, operation), unavailable],
     ['unavailable', {}, () => {}, unavailable],
     ['an expired approval', { reported: null, status: 'awaiting_approval', seed: { expiresAt: new Date(Date.now() - 60_000).toISOString() } }, () => {}, unavailable],
   ];
@@ -215,21 +224,21 @@ test('a diagnostic projection, a foreign stage proof and a mismatched chain iden
     const { world, operation, ask } = await paidWorld(t);
     const { counts } = decisiveReads(world, [transfer(world, operation, overrides)]);
     assert.deepEqual(await ask(), label.startsWith('the agreeing') ? verified(operation) : unavailable(operation), label);
-    assert.deepEqual([counts.observePassiveTransfer, counts.getTransaction], [1, 1], label);
+    assert.deepEqual([counts.observePassiveTransfer, counts.getTransaction], [1, 2], label);
   }
 });
 
-test('unused needs a confirmed other transaction at the reserved nonce with account nonce-slot proof and never fits this purchase\'s own payment', async (t) => {
+test('a confirmed other transaction at the reserved nonce leaves the payment stage unavailable, also with account nonce-slot proof, and the nonce is not read', async (t) => {
   admitted(t);
   const proven = { reported: null, nonceSlotProof: 'account' };
   const taken = await paidWorld(t, proven);
   const { counts } = takerReads(taken.world, taken.operation);
-  assert.deepEqual(await taken.ask(), { status: 'unused', stage: 'payment', operationId: taken.operation.id, evidence: { reservedNonce: NONCE, consumingTxHash: TAKER, chainIdentity: IDENTITY } });
-  assert.deepEqual(counts, { networkIdentity: 1, observePassiveTransfer: 1, getTransaction: 1, getAddressNonce: 1, findTransferAtNonce: 1 });
+  assert.deepEqual(await taken.ask(), unavailable(taken.operation));
+  assert.deepEqual([counts.getAddressNonce, counts.findTransferAtNonce, counts.observePassiveTransfer, counts.getTransaction], [0, 0, 0, 0]);
   const sendOf = (amount) => ['native', { nativeOperation: 'send', args: ['TEST-payee', amount] }];
   const wholeDem = await paidWorld(t, proven);
   takerReads(wholeDem.world, wholeDem.operation, { content: { amount: 1, data: sendOf('1000000000') } });
-  assert.equal((await wholeDem.ask()).status, 'unused', 'content.amount as a whole number of DEM names the send\'s own amount');
+  assert.deepEqual(await wholeDem.ask(), unavailable(wholeDem.operation), 'content.amount as a whole number of DEM names the send\'s own amount');
   const cases = [
     ['the purchase\'s own payment under another hash', proven, (world, operation) => takerReads(world, operation, { payee: operation.terms.seller.payee, amountOs: PRICE_OS })],
     ['an unreadable taker', proven, (world, operation) => takerReads(world, operation, { observation: { status: 'unavailable', reason: 'TEST-unreadable' } })],
@@ -249,15 +258,17 @@ test('unused needs a confirmed other transaction at the reserved nonce with acco
   }
 });
 
-test('unused is answered over the native source reader when another retained transfer took the reserved nonce', async (t) => {
+test('the native source reader leaves the payment stage unavailable when another retained transfer took the reserved nonce', async (t) => {
   admitted(t);
-  const taken = await paidWorld(t, { reported: null, nonceSlotProof: 'account', native: ({ payer }) => passiveNativeWorld({ payer, payee: OTHER_ADDRESS, amount: '1000000000' }) });
+  const taken = await paidWorld(t, { reported: null, nonceSlotProof: 'account', native: ({ signer }) => passiveNativeWorld({ signer, payee: OTHER_ADDRESS, amount: '1000000000' }) });
   const { native } = taken.world;
   t.after(() => native.source.close());
   await native.seed();
   const reader = native.source.chainReader();
   for (const name of READS) taken.world.chain[name] = reader[name].bind(reader);
-  assert.deepEqual(await taken.ask(), { status: 'unused', stage: 'payment', operationId: taken.operation.id, evidence: { reservedNonce: NONCE, consumingTxHash: HASH, chainIdentity: IDENTITY } });
+  const { counts } = countReads(taken.world.chain);
+  assert.deepEqual(await taken.ask(), unavailable(taken.operation));
+  assert.deepEqual([counts.getAddressNonce, counts.findTransferAtNonce], [0, 0]);
   assert.deepEqual(native.writes, []);
   assertNoEffects(taken.world);
 });
@@ -282,7 +293,7 @@ test('the anchor stage answers unavailable after authentication with no chain re
 
 test('a read failure, an abort and a changed retained row cannot produce a decisive answer', async (t) => {
   admitted(t);
-  // Each read rejecting. The two nonce reads run only with account nonce-slot proof, after a reported transfer that does not verify.
+  // Each read rejecting. The two nonce reads are not made, also with account nonce-slot proof and a reported transfer that does not verify.
   for (const name of READS) {
     const nonceRead = name === 'getAddressNonce' || name === 'findTransferAtNonce';
     const { world, operation, ask } = await paidWorld(t, nonceRead ? { nonceSlotProof: 'account' } : {});
@@ -290,7 +301,7 @@ test('a read failure, an abort and a changed retained row cannot produce a decis
     const read = world.chain[name];
     world.chain[name] = async (...args) => { await read(...args); throw new Error(`TEST-${name}-failed`); };
     assert.deepEqual(await ask(), unavailable(operation), name);
-    assert.equal(reads.counts[name], 1, `${name} was reached`);
+    assert.equal(reads.counts[name], nonceRead ? 0 : 1, `${name} ${nonceRead ? 'is not made' : 'was reached'}`);
   }
 
   // A read that never settles: the caller's abort and the deadline each abort the signal it received.
@@ -300,11 +311,18 @@ test('a read failure, an abort and a changed retained row cannot produce a decis
     world.chain[name] = (...args) => { reached(args.at(-1)?.signal); return new Promise(() => {}); };
     return called;
   };
-  for (const name of ['observePassiveTransfer', 'getTransaction', 'getAddressNonce', 'findTransferAtNonce']) {
+  for (const name of ['getAddressNonce', 'findTransferAtNonce']) {
+    const { world, operation, ask } = await paidWorld(t, { nonceSlotProof: 'account', reported: null });
+    takerReads(world, operation);
+    let made = false;
+    hanging(world, name).then(() => { made = true; });
+    assert.deepEqual(await ask(), unavailable(operation), `${name} would never settle`);
+    assert.equal(made, false, `${name} is not made`);
+  }
+  for (const name of ['observePassiveTransfer', 'getTransaction']) {
     for (const ending of ['abort', 'deadline']) {
-      const nonceRead = name === 'getAddressNonce' || name === 'findTransferAtNonce';
-      const { world, operation, ask } = await paidWorld(t, nonceRead ? { nonceSlotProof: 'account', reported: null } : {});
-      if (nonceRead) takerReads(world, operation); else decisiveReads(world, [transfer(world, operation)]);
+      const { world, operation, ask } = await paidWorld(t);
+      decisiveReads(world, [transfer(world, operation)]);
       const signalOf = hanging(world, name);
       if (ending === 'deadline') t.mock.timers.enable({ apis: ['setTimeout'] });
       const controller = new AbortController();
@@ -332,30 +350,24 @@ test('a read failure, an abort and a changed retained row cannot produce a decis
   const late = await paidWorld(t, { nonceSlotProof: 'account' });
   const lateReads = takerReads(late.world, late.operation);
   let settle;
-  late.world.chain.getAddressNonce = () => new Promise((resolve) => { settle = resolve; });
+  late.world.chain.observePassiveTransfer = () => new Promise((resolve) => { settle = resolve; });
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const lateAnswer = late.ask();
   await untilRead(() => settle, lateAnswer);
   t.mock.timers.tick(8000);
   assert.deepEqual(await lateAnswer, unavailable(late.operation), 'the deadline');
   t.mock.timers.reset();
-  settle(NONCE + 1);
+  settle({ status: 'not-found' });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(lateReads.counts.findTransferAtNonce, 0, 'a late nonce answer starts no slot read');
+  assert.deepEqual([lateReads.counts.getTransaction, lateReads.counts.getAddressNonce, lateReads.counts.findTransferAtNonce], [0, 0, 0], 'a late observation starts no further read');
 
   const lateSlot = await paidWorld(t, { reported: null, nonceSlotProof: 'account' });
   const lateSlotReads = takerReads(lateSlot.world, lateSlot.operation);
   let settleSlot;
   lateSlot.world.chain.findTransferAtNonce = () => new Promise((resolve) => { settleSlot = resolve; });
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const lateSlotAnswer = lateSlot.ask();
-  await untilRead(() => settleSlot, lateSlotAnswer);
-  t.mock.timers.tick(8000);
-  assert.deepEqual(await lateSlotAnswer, unavailable(lateSlot.operation), 'late slot deadline');
-  t.mock.timers.reset();
-  settleSlot({ status: 'found', hash: TAKER });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(lateSlotReads.counts.observePassiveTransfer, 0, 'a late slot answer starts no passive transfer read');
+  assert.deepEqual(await lateSlot.ask(), unavailable(lateSlot.operation), 'no reported transfer');
+  assert.equal(settleSlot, undefined, 'no slot read is made');
+  assert.equal(lateSlotReads.counts.observePassiveTransfer, 0, 'no passive transfer read is made');
 
   const lateTx = await paidWorld(t, { nonceSlotProof: 'account' });
   const lateTxReads = decisiveReads(lateTx.world, [transfer(lateTx.world, lateTx.operation), transfer(lateTx.world, lateTx.operation, { hash: TAKER, payee: OTHER_ADDRESS, amountOs: '1000000000' })],
@@ -576,8 +588,8 @@ test('a deadline during the nonce read network check aborts it, starts no getAdd
   const taken = await paidWorld(t, {
     reported: null,
     nonceSlotProof: 'account',
-    native: ({ payer }) => passiveNativeWorld({
-      payer,
+    native: ({ signer }) => passiveNativeWorld({
+      signer,
       payee: OTHER_ADDRESS,
       amount: '1000000000',
       onFetch: (message, signal) => {
@@ -598,10 +610,14 @@ test('a deadline during the nonce read network check aborts it, starts no getAdd
   for (const name of READS) taken.world.chain[name] = reader[name].bind(reader);
   taken.world.chain.getAddressNonce = (...args) => { inNonceRead = true; return reader.getAddressNonce(...args); };
 
+  assert.deepEqual(await taken.ask(), unavailable(taken.operation));
+  assert.equal(inNonceRead, false, 'the look-up makes no nonce read');
+  const deadline = new AbortController(), timer = setTimeout(() => deadline.abort(new Error('TEST-nonce-deadline')), 400);
   try {
-    const answer = taken.ask({ timeoutMs: 400 });
+    const answer = taken.world.chain.getAddressNonce(taken.world.wallet.address, { signal: deadline.signal });
     await Promise.race([arrived, answer.then((value) => { throw new Error(`settled before nonce network check: ${JSON.stringify(value)}`); })]);
-    assert.deepEqual(await answer, unavailable(taken.operation), 'deadline ends look-up while nonce read checks the network');
+    await assert.rejects(answer, error => error === deadline.signal.reason && error.message === 'TEST-nonce-deadline',
+      'deadline ends the nonce read while it checks the network');
     await new Promise((resolve) => setTimeout(resolve, 15));
     assert.equal(blockSignal?.aborted, true, 'nonce read network check signal is aborted');
     assert.equal(native.held(), false, 'connection fence is released');
@@ -610,13 +626,14 @@ test('a deadline during the nonce read network check aborts it, starts no getAdd
     inNonceRead = false;
     await native.source.observeBinding();
   } finally {
+    clearTimeout(timer);
     inNonceRead = false;
     release();
   }
   await new Promise((resolve) => setTimeout(resolve, 15));
   assert.equal(native.calls.filter((name) => name === 'getAddressNonce').length, 0, 'no getAddressNonce starts after deadline');
   assert.equal(await reader.getAddressNonce(taken.world.wallet.address), NONCE + 1, 'getAddressNonce without options still works');
-  assert.deepEqual(await taken.ask(), { status: 'unused', stage: 'payment', operationId: taken.operation.id, evidence: { reservedNonce: NONCE, consumingTxHash: HASH, chainIdentity: IDENTITY } });
+  assert.deepEqual(await taken.ask(), unavailable(taken.operation));
 
   // The public chain reader forwards signal on getAddressNonce too and still works without options.
   const pubCalls = [];
@@ -729,7 +746,7 @@ test('held, passive-only and admitted services answer unavailable, unavailable a
 
 test('the installed package binds the passive stage reader to a held service', (t) => {
   // The held service is the packed client re-held: a copy whose purchase hold constant is 'held'.
-  const { app, run } = installPackedPair(t, { clientDir: copyWithAdmission(t, 'held') });
+  const { app, run } = installPackedPair(t, { clientDir: copyWithAdmission(t, 'held'), installedDependencyGraph: true });
   writeFileSync(join(app, 'passive.mjs'), `
     import { DatabaseSync } from 'node:sqlite';
     import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';

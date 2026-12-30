@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { paymentPairWriter } from './helpers/payment-pair-writer.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { childOwnStderr, runFreshChild } from './helpers/fresh-node-child.mjs';
@@ -25,12 +26,29 @@ ${nodeSource}
 ${agreementSource.replaceAll("'@kynesyslabs/dacs'",JSON.stringify(import.meta.resolve('@kynesyslabs/dacs')))}
 const node=scriptedNode(),owner=api.createNodeTransportOwner({endpoint:'https://rpc.example.invalid/',transportAuthority:'vector-authority',fetchImpl:node.fetch});
 const binding=await bindTp1Profile({record:TP1_APPROVED_IDENTITY_RECORD,local:owner.local,readAuthority:async scope=>({local:scope.local,chainIdentity:TP1_APPROVED_IDENTITY_RECORD.chainIdentity,provenance:'TEST-child',sessionId:scope.sessionId,participants:[]})});
-const records=new Map(); const journal={get:async k=>records.get(k)??null,put:async(k,v)=>records.set(k,structuredClone(v)),entries:async()=>[...records],withWalletLock:async(k,work)=>work(),
+const { nativeWalletLaneKey } = await import(${JSON.stringify(new URL('../src/wallet/effect-history-public.mjs',import.meta.url).href)});
+const records = new Map();
+const put = async (key, value) => {
+  // The initial intent and its wallet lane are saved together before the transport is called.
+  if (value?.stage === 'broadcast-started' && key === 'devnet/native-transfer/' + value.hash
+      && value.closing === undefined && value.storageWriteResends === undefined && !(value.storageWriteTries?.count > 0)) {
+    assert.equal(value.signedTransaction.hash, value.hash);
+    records.set(nativeWalletLaneKey(value.networkBinding, value.signedTransaction.content.from), structuredClone(value));
+  }
+  records.set(key, structuredClone(value));
+};
+const journal={get:async k=>records.get(k)??null,put,entries:async()=>[...records],withWalletLock:async(k,work)=>work(),
   withOwnedOrAcquiredLane:async(lane,work)=>work(),appendUnderLock:async(lane,k,v)=>records.set(k,structuredClone(v)),close(){}};
 const session=await api.createNodeWalletSession({admission:{binding,currentLocal:owner.currentLocal},owner,journal,key:new Uint8Array(JSON.parse(process.argv[2])),approve:async()=>true,clock:{now:()=>T0},stopped:async()=>false,feeCeilingOs:'50000000000'});
 const address=session.wallet.getPublicAccount().address;
 if(process.argv[3]==='frames')process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:1,result:address})+'\\n');
-const send=await session.wallet.request({method:'sendTransaction',params:[buildNativeTransferPayload({from:address,to:'0x'+'2'.repeat(64),amountOs:'2500000000',nonce:1,timestamp:T0,encoding:'os-string'})]});
+const payment={method:'sendTransaction',params:[buildNativeTransferPayload({from:address,to:'0x'+'2'.repeat(64),amountOs:'2500000000',nonce:1,timestamp:T0,encoding:'os-string'})]};
+const before=[node.calls.length,records.size];
+const refused=await session.wallet.request(payment);
+assert.equal(refused.error?.code,'journal_error');
+assert.deepEqual([node.calls.length,records.size],before);
+journal.putPaymentPair=(${paymentPairWriter})(records,nativeWalletLaneKey,null);
+const send=await session.wallet.request(payment);
 assert.equal(send.success,true,JSON.stringify(send));
 // Resolve the native lane by authenticated readback before the second effect.
 const receipt=await session.wallet.request({method:'readNativeTransfer',params:[{hash:node.broadcasts[0].hash}]});
@@ -46,6 +64,14 @@ for (let i=0;i<names.length;i++) test(names[i],t=>{
  assert.equal(child.status,0,child.stderr);assert.equal(childOwnStderr(child.stderr),'');
  assert.deepEqual(child.result,{broadcasts:2,globals:['undefined','undefined','undefined']});
  if(i)assert.deepEqual(child.stdout.trim().split('\n').map(line=>JSON.parse(line).id),[1,2]);else assert.equal(child.stdout,'');
+});
+test('a fresh child stays silent when the parent has NODE_USE_ENV_PROXY and a proxy set',t=>{
+ const names=['NODE_USE_ENV_PROXY','HTTPS_PROXY'],saved=names.map(name=>process.env[name]);
+ t.after(()=>names.forEach((name,i)=>{if(saved[i]===undefined)delete process.env[name];else process.env[name]=saved[i];}));
+ Object.assign(process.env,{NODE_USE_ENV_PROXY:'1',HTTPS_PROXY:'http://127.0.0.1:9'});
+ const child=runFreshChild(t,"import { writeFileSync } from 'node:fs';writeFileSync('result.json',JSON.stringify(typeof fetch));");
+ assert.equal(child.status,0,child.stderr);assert.equal(child.result,'function');
+ assert.equal(child.stdout+child.stderr,'');
 });
 test('the child stderr check forgives only the Node Ed25519 experimental warning and its hint',()=>{
  const warning='(node:2853) ExperimentalWarning: The Ed25519 Web Crypto API algorithm is an experimental feature and might change at any time\n';

@@ -9,10 +9,12 @@ import { test } from 'node:test';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { nodeTransactionAnswer, signedCreateContent, unprovedReferenceBlocks } from '../../../test/helpers/node-transaction-answer.mjs';
 import { createWorld, JOB_IDS } from './helpers/native-create-world.mjs';
+import { releaseNetworkInfo } from './helpers/network-info.mjs';
 import { createCoordinateStore } from '../src/dacs/wallet-transactions.mjs';
 import { nativeWalletLaneKey } from '../src/wallet/devnet-native-transport.mjs';
 import { createEffectHistory } from '../src/wallet/effect-history.mjs';
 import { createPurchaseService } from '../src/purchases.mjs';
+import { readIssuedWallet } from '../src/devnet-demo/issued-readback.mjs';
 import { isUniqueViolation, openDatabase, transaction } from './helpers/purchase-integrity-database.mjs';
 import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
 
@@ -37,15 +39,16 @@ function signedPayment() {
  */
 async function paidWorld(t, signed, reads = structuredClone(recorded.reads), { laneOnly = false, rowBinding, extraRow, historyOnly = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'reference-block-'));
-  const journal = openDurableWalletJournal({ path: join(dir, 'journal.sqlite'), mode: 'create' });
+  let journal = openDurableWalletJournal({ path: join(dir, 'journal.sqlite'), mode: 'create' });
   t.after(() => { journal.close(); rmSync(dir, { recursive: true, force: true }); });
   const asked = [];
-  const world = createWorld({ journal, answer: (message, call) => {
+  const start = () => createWorld({ journal, answer: (message, call) => {
     asked.push(message);
     if (message === 'getBlockByNumber') return call.data.blockNumber === reads.getBlockByNumber.number ? reply(reads.getBlockByNumber) : undefined;
     if (reads[message] === null) return { result: 500, response: 'TEST unavailable', require_reply: false, extra: null };
     return reads[message] === undefined ? undefined : reply(reads[message]);
   } });
+  let world = start();
   const payer = signed.content.from, key = `devnet/native-transfer/${signed.hash}`;
   const { binding } = await world.capability.binding({ phase: 'bind', address: payer });
   const heldBinding = { ...binding, ...rowBinding };
@@ -60,7 +63,14 @@ async function paidWorld(t, signed, reads = structuredClone(recorded.reads), { l
       pinVersion: binding.pinVersion, bytes: Buffer.from(text).toString('base64') });
   }
   asked.length = 0;
-  return { reads, asked, sent: world.sent, capability: world.capability, row: () => journal.get(key),
+  return { reads, asked, get sent() { return world.sent; }, get capability() { return world.capability; }, row: () => journal.get(key),
+    async restart() {
+      await world.capability.close();
+      const { path, journalId } = journal;
+      journal.close();
+      journal = openDurableWalletJournal({ path, mode: 'open', expectedJournalId: journalId });
+      world = start();
+    },
     pending: async () => (await world.capability.binding({ phase: 'bind', address: payer })).pending,
     signAnother: () => world.capability.binding({ phase: 'signature', address: payer, binding }),
     readback: () => world.capability.binding({ phase: 'readback', address: payer, hash: signed.hash }) };
@@ -95,6 +105,23 @@ async function staysUnverified(world, name) {
 }
 
 const otherPayment = Object.values(JSON.parse(readFileSync(new URL('../../../test/fixtures/demos-node2-records.json', import.meta.url), 'utf8')).getTxByHash)[0].response;
+
+test('a reopened payment needs its signed reference height beside the recorded content', async (t) => {
+  const signed = signedPayment(), world = await paidWorld(t, signed), body = world.reads.getTxByHash;
+  assert.equal(Object.hasOwn(body.content, 'reference_block'), false);
+  assert.equal(body.attrs.reference_block, signed.content.reference_block);
+  world.reads.getTxByHash = { ...body, attrs: {} };
+  await staysUnverified(world, 'no reference height');
+  await world.restart();
+  await staysUnverified(world, 'no reference height after reopen');
+  world.reads.getTxByHash = { ...body, attrs: { reference_block: signed.content.reference_block + 1 } };
+  await staysUnverified(world, 'another reference height after reopen');
+  world.reads.getTxByHash = body;
+  assert.equal((await world.readback()).disposition, 'included');
+  assert.equal(await world.pending(), null);
+  assert.deepEqual((await world.row()).signedTransaction, signed);
+  assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
+});
 
 test('a payment whose reference block is not proved by the answer stays unverified and is read again', async (t) => {
   const signed = signedPayment(), world = await paidWorld(t, signed), served = world.reads.getTxByHash;
@@ -294,6 +321,8 @@ test('a native payment the node recorded as failed is reported failed, and frees
   }
   world.reads.getTxByHash = served;
   assert.deepEqual(await world.readback(), { disposition: 'failed', hash: signed.hash, nonce: 1, noResend: true, resolved: false });
+  assert.deepEqual([(await freeNonce()).resolved, (await world.row()).stage], [false, 'broadcast-accepted'], 'the status says included');
+  Object.assign(world.reads, { getNetworkInfo: releaseNetworkInfo(), getTransactionStatus: { ...world.reads.getTransactionStatus, state: 'failed' } });
   assert.equal((await freeNonce()).resolved, true);
   assert.equal((await world.row()).stage, 'failed');
 });
@@ -469,5 +498,51 @@ test('a storage CREATE the node recorded as failed is matched with its reference
   assert.deepEqual([failed.disposition, failed.failure.code, failed.failure.referenceBlock, failed.resolved], ['failed', code, 41, false]);
   answers.getTxByHash = reply(nodeTransactionAnswer(tx, { blockNumber: 42, status: 'failed', attrs: { reference_block: 40, code } }));
   await assert.rejects(world.readback(tx.hash), { code: 'readback_unverified' });
+  assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
+});
+
+test('only the retained payment selects its own signature form after activation', async t => {
+  const { hash, content, forms } = paymentOfNewSender(), reads = structuredClone(recorded.reads);
+  const signed = { hash, content, signature: forms.hash }, blockNumber = reads.getTxByHash.blockNumber;
+  reads.getNetworkInfo.forks.signatureDomain = { activated: true, activationHeight: blockNumber };
+  reads.getNetworkInfo.chainId = 1;
+  reads.getBlockByNumber.content.ordered_transactions = [hash];
+  reads.getTxByHash = nodeTransactionAnswer(signed, { blockNumber });
+  const foreign = await paidWorld(t, signed, reads, { historyOnly: true });
+  const reader = foreign.capability.chainReader();
+  assert.equal((await reader.observePassiveTransfer(hash, { allowUnretained: true })).status, 'unavailable');
+  assert.equal((await reader.observeTransfer(hash)).status, 'unavailable');
+  const kept = await paidWorld(t, signed, reads);
+  const before = await kept.row();
+  for (const change of [{ signature: forms.domain }, { content: { ...reads.getTxByHash.content, nonce: '0' } }]) {
+    reads.getTxByHash = { ...nodeTransactionAnswer(signed, { blockNumber }), ...change };
+    await assert.rejects(kept.capability.chainReader().observePassiveTransfer(hash), { code: 'readback_unverified' });
+    assert.deepEqual(await kept.row(), before);
+  }
+  assert.deepEqual(kept.sent, { confirms: [], broadcasts: [] });
+});
+
+test('a passive issued payment with only the wallet lane keeps the intent requirement', async t => {
+  const signed = signedPayment(), { hash, content } = signed;
+  const world = await paidWorld(t, signed, undefined, { laneOnly: true });
+  const before = await world.capability.journal.entries();
+  const read = () => readIssuedWallet({ sourceCapability: world.capability, address: content.from, hash });
+  await assert.rejects(read, { code: 'readback_unverified' });
+  world.reads.getTxByHash.signature.data = '01';
+  await assert.rejects(read, { code: 'readback_unverified' });
+  assert.deepEqual(await world.capability.journal.entries(), before);
+  assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
+});
+
+test('a lane-only observation authenticates the saved binding before reading the transaction', async t => {
+  const signed = signedPayment(), rowBinding = { bindingId: 'TEST-corrupt' };
+  const world = await paidWorld(t, signed, undefined, { laneOnly: true, rowBinding });
+  const before = await world.capability.journal.entries();
+  world.reads.getTransactionStatus = { state: 'pending' };
+  const reader = world.capability.chainReader();
+  await assert.rejects(reader.observeTransfer(signed.hash), { code: 'binding_mismatch' });
+  await assert.rejects(reader.observePurchaseTransfer(signed.hash), { code: 'binding_mismatch' });
+  assert.deepEqual(world.asked, []);
+  assert.deepEqual(await world.capability.journal.entries(), before);
   assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
 });

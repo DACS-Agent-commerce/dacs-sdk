@@ -8,8 +8,9 @@ export type DemosWriteJournalOperation = DemosWriteOperation | "transfer";
 
 /**
  * How far a write got. `prepared`, `signed` and `broadcast-intent` each mean that
- * the node may have the signed transaction: such a record holds the wallet until
- * its `txRef` is settled, and one without a `txRef` holds it for an operator.
+ * the node may have the signed transaction. A `canonical-failed` storage write
+ * needs a saved proof. Native transfers wait for execution. A record without
+ * a `txRef` holds the wallet for an operator.
  */
 export type DemosWriteStage =
   | "prepared"
@@ -78,6 +79,23 @@ export interface DemosWriteJournalRecord {
   /** Canonical portable encoding of the signed Demos transaction envelope. */
   signedTransaction?: string;
   signedTransactionHash?: string;
+  /** Highest reference block named by confirmation. Null means named but unreadable. */
+  confirmedReference?: number | null;
+  /** Saved under the wallet lease before checking the complete execution window. */
+  closingBlock?: { number: number; hash: string };
+  /** Exact node version observed at closing. Older records have none. */
+  closingBuild?: string;
+  /** Last checked block before the closing block, with any listing in the checked range. */
+  proofProgress?: {
+    number: number;
+    hash: string;
+    listed: number | null;
+    listedHash?: string;
+    head: number;
+    build: string;
+    binding: string;
+  };
+  failureProof?: { kind: "not-sent" | "never-executed"; binding: string };
   blockNumber?: number;
   blockHash?: string;
   blockTimestamp?: number;

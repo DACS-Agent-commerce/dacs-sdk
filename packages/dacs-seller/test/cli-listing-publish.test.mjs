@@ -645,7 +645,7 @@ test('every listing publish refusal reaches stderr with its own code; readback r
   for (const [detail, reply] of [['absent', { ...answer, status: 'absent' }], ['not-final', { ...answer, receipt: { ...answer.receipt, state: 'included' } }], ['mismatch', { ...answer, listing: otherListing }]]) {
     const run = () => authenticatedListingReadback({ reader: { readPublishedListing: async () => reply }, logicalAddress: answered.logicalAddress, listing: answered.built.listing,
       expectedReference: null, signedProjection: null });
-    await refusedWith(answered, { code: 'listing_publication_unconfirmed', detail }, { commands: { 'listing publish': { run, effect: true } } });
+    await refusedWith(answered, { code: 'listing_publication_unconfirmed', detail }, { commands: { 'listing publish': { run } } });
   }
 
   const blocked = await publishWorld(t);
@@ -654,7 +654,7 @@ test('every listing publish refusal reaches stderr with its own code; readback r
 
   const partial = await publishWorld(t);
   await publishListingStage(partial.dataDirectory, LISTING_ID, 1, partial.built.intent);
-  await refusedWith(partial, { code: 'listing_evidence_unavailable' }, { commands: { 'listing publish': { run: runListingPublish, effect: true } } });
+  await refusedWith(partial, { code: 'listing_evidence_unavailable' }, { commands: { 'listing publish': { run: runListingPublish } } });
 
   const beside = await publishWorld(t);
   await publishListingStage(beside.dataDirectory, LISTING_ID, 1, beside.built.intent);
@@ -664,7 +664,7 @@ test('every listing publish refusal reaches stderr with its own code; readback r
   const conflict = await publishWorld(t);
   await publishListingStage(conflict.dataDirectory, LISTING_ID, 2, { presentationSignature: conflict.built.presentationSignature });
   const conflicting = () => publishListingStage(conflict.dataDirectory, LISTING_ID, 2, { presentationSignature: seller.signBytes(Buffer.from('TEST other')).toString('base64url') });
-  await refusedWith(conflict, { code: 'listing_stage_conflict' }, { commands: { 'listing publish': { run: conflicting, effect: true } } });
+  await refusedWith(conflict, { code: 'listing_stage_conflict' }, { commands: { 'listing publish': { run: conflicting } } });
 
   const lane = await publishWorld(t);
   mkdirSync(join(lane.dataDirectory, 'effects', SELLER_WALLET_LANE), { recursive: true, mode: 0o700 });
@@ -984,7 +984,7 @@ test('the reachable listing publish command under the state lock reads 32 valid 
 test('each represented term changed after a stage-5 publication from local stages is refused listing_already_published before any read, and a term changed during an unfinished attempt is refused listing_terms_differ_from_attempt without changing the attempt, also through the real dispatcher\'s refusal report', async (t) => {
   const w = await publishWorld(t);
   await storeLocalStages(w);
-  const changes = { title: 'TEST other', description: 'TEST other', displayName: 'TEST other', category: 'test.other', tags: ['other'], priceDem: '2', deadlineSecAfterCommit: 60 };
+  const changes = { title: 'TEST other', description: 'TEST other', displayName: 'TEST other', category: 'test.other', tags: ['other'], priceDem: '2', deadlineSecAfterCommit: 61 };
   for (const config of [...Object.entries(changes).map(([key, value]) => ({ ...w.config, listing: { ...w.config.listing, [key]: value } })),
     { ...w.config, publicOrigin: 'https://other.example.invalid' }]) {
     writeConfig(w.dataDirectory, config);

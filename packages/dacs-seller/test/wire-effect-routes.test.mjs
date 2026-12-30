@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { causeOf } from './helpers/refusal-body.mjs';
+import { withOwnKeyObject } from './helpers/agent-signing.mjs';
 import { spawnSync } from 'node:child_process';
 import DatabaseSync from 'better-sqlite3';
 import { NO_EFFECT_ERRORS, SellerAgentError, transportOutcome } from '../src/dacs/seller-agent.mjs';
@@ -21,8 +22,8 @@ import { SellerTransportError, sellerStoreInternals } from '../src/dacs/seller-t
 import { BUYER, JOB, JOB2, PIN, SELLER, T0, accountingFixture, nonceKey } from './helpers/reservation-accounting-fixture.mjs';
 import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
-// The ordinary completion port runs on the real reservation coordinator, purchase capacity, SQL store and wire journal: no route
-// calls it here, so each test issues a request through the coordinator, captures its receipt and ends it directly.
+// The ordinary completion port runs on the real reservation coordinator, purchase capacity, SQL store and wire journal. The
+// tests of the port alone issue a request through the coordinator, capture its receipt and end it directly; the later ones reach it through the routes.
 const ANSWER = Object.freeze({ status: 200, text: '{"answer":"first"}' });
 const SLOT_UNITS = 17;
 const ROUTE_END = Object.freeze({ kind: 'outcome', outcome: ANSWER, cleanup: 'route' });
@@ -83,6 +84,20 @@ test('capture refuses an effect its accounting row does not match', async t => {
   assert.deepEqual(w.state(), before);
 });
 
+test('capture refuses an accounting row whose capacity class it does not recognise, or a purchase row without an allocation', async t => {
+  const w = await completionWorld(t), issued = await w.issue();
+  const setRow = (column, value) => assert.equal(w.f.db.prepare(`UPDATE kit_reservations SET ${column} = ? WHERE key = ?`).run(value, issued.key).changes, 1);
+  const stored = w.f.db.prepare('SELECT class, allocationId FROM kit_reservations WHERE key = ?').get(issued.key);
+  for (const [column, value] of [['class', 'TEST-other'], ['allocationId', null]]) {
+    setRow(column, value);
+    const before = w.state();
+    assert.throws(() => w.port.capture(issued), refusal('wire_input_invalid', 500), column);
+    assert.deepEqual(w.state(), before, column);
+    setRow(column, stored[column]);
+  }
+  assert.equal(w.port.capture(issued).capacityClass.class, 'purchase-stage');
+});
+
 test('capture gives a completed answer no receipt', async t => {
   const w = await completionWorld(t), first = await w.capture();
   endWireAttempt(w.port, first.reservation, ROUTE_END);
@@ -139,7 +154,7 @@ test('the completion record names the operation, attempt, request hash, route, s
   assert.deepEqual(w.records(), [{ operationId: effect.operationId, attempt: effect.attempt, requestHash, route: PATHS.proposals, status: 200, cleanup: 'route' }]);
 });
 
-test('NEW-C1-route-slot-return', async t => {
+test('a completion returns exactly its own route slot and leaves `used` unchanged', async t => {
   for (const commitOnSignature of [false, true]) {
     const routes = [PATHS.proposals, PATHS.commitments, ...(commitOnSignature ? [PATHS.commitmentSignature] : [])];
     for (const route of routes) {
@@ -149,7 +164,7 @@ test('NEW-C1-route-slot-return', async t => {
         endWireAttempt(w.port, reservation, ROUTE_END);
         const after = w.state();
         assert.equal(w.view(route).state, 'completed');
-        assert.equal(after.figures.used, before.figures.used, 'used never decreases');
+        assert.equal(after.figures.used, before.figures.used, 'returning the slot leaves `used` unchanged');
         assert.equal(after.figures.allotted, before.figures.allotted - (SLOT_UNITS - 1));
         assert.equal(after.figures.free, before.figures.free + (SLOT_UNITS - 1));
         assert.deepEqual(after.allocation.slots[route], { spent: 1, state: 'returned' });
@@ -681,7 +696,7 @@ test('every no-effect code and a plain Error on commitments and payments keep th
 
 for (const [cause, pending] of [['approval_ask_expired', false], ['operation_closed', false], ['approval_required', true], ['resume_in_progress', true]]) {
   test(`a payment's resume refused with ${cause} ${pending ? 'stays open until its lease ends' : 'ends its attempt, and the next request recovers at once'}`, async t => {
-    const w = await continuingWorld(t);
+    const w = await continuingWorld(t, { keyed: withOwnKeyObject });
     w.agent.retains = true;
     w.agent.submitPayment = async () => { throw refuseResume(Object.assign(new Error('TEST'), { code: cause })); };
     const answered = await w.request(PATHS.payments);
@@ -982,8 +997,12 @@ test('a completed proposal and commitment return only their own slot; an open at
   lapse(w);
   const beforeRecover = figures();
   assert.equal((await open.post()).status, 200);
-  // Which expired row of the route stops counting depends on the rows' random keys, so `used` is not compared here.
-  assert.equal(delta(beforeRecover, figures()).allotted, 16, 'the recovery spent one more unit of the slot and returned the 15 left, once');
+  const recovered = delta(beforeRecover, figures());
+  assert.equal(recovered.allotted, 16, 'the recovery spent one more unit of the slot and returned the 15 left, once');
+  // The recovery's row counts one unit. The open row lapsed and stops counting only when its random key follows the recovery's.
+  const [first, second] = internals.db.prepare('SELECT state FROM kit_reservations WHERE jobId = ? ORDER BY key').all(open.jobId).map(({ state }) => state);
+  assert.deepEqual([first, second].sort(), ['new', 'recover']);
+  assert.equal(recovered.used, first === 'recover' ? 0 : 1, `rows by key: ${first}, ${second}`);
 });
 
 test('with the guard off, a directly composed handler answers kit_operation_guard_off on every effect route with no journal file and no accounting row', async () => {

@@ -33,6 +33,7 @@ describe("publish environment evidence bounds", () => {
     ["file content", "environment.json", "ab\n::error::forged"],
     ["file name", "environment\n::error::forged.json", "ab"],
     ["file content with the older command form", "environment.json", "##[error]forged"],
+    ["file name with the older command form", "environment##[error]forged.json", "ab"],
   ])("prints one inert diagnostic line when the %s holds a workflow command", (_name, fileName, content) => {
     const root = mkdtempSync(join(tmpdir(), "dacs-publish-escape-")); const policy = join(root, "policies.json");
     const input = join(root, fileName);
@@ -42,7 +43,7 @@ describe("publish environment evidence bounds", () => {
       const result = spawnSync(process.execPath, ["scripts/check-publish-environment.mjs", input, policy], { encoding: "utf8" });
       expect(result.status).not.toBe(0);
       const lines = result.stderr.split(/\r?\n/);
-      expect(lines.filter(line => line.startsWith(JSON.stringify(input).slice(0, -1)))).toHaveLength(1);
+      expect(lines.filter(line => line.startsWith(JSON.stringify(input).slice(0, -1).replaceAll("##[", "##\\u005b")))).toHaveLength(1);
       expect(lines.filter(line => line.startsWith("::"))).toEqual([]);
       expect(result.stderr).not.toContain("##[");
       expect(result.stderr).toContain("forged");

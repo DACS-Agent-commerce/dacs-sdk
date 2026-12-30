@@ -13,7 +13,7 @@ const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&
 // releases a reservation on this answer (operator-approval.mjs: its
 // sign-authorized line precedes signing); it only labels what stays held.
 // The source journal's 'seller-policy/' keys are reserved: no build writes
-// them, and ops health refuses any record there (src/ops/health.mjs).
+// them.
 export const SELLER_POLICY_JOURNAL_PREFIX='seller-policy/';
 
 // 'issued' when a journal retains this reservation's exact signed bytes,
@@ -29,12 +29,12 @@ export const SELLER_JOURNAL_REFUSALS=Object.freeze({
   headerMalformed:'seller approval ledger journal header is malformed or repeated; nothing may be sent',
   headerWithoutBinding:'seller issuance journal identity binding is absent or unreadable for an approval ledger whose header names its journals; restore the binding, the ledger and all three journals from one state',
   headerMismatch:'seller approval ledger header names other issuance journals than seller-issuance-journals.json; nothing may be sent: restore the ledger, the binding and all three journals from one state',
-  unboundHeld:'seller approval ledger has no issuance journal header (it was written without seller records, for example by main in manual mode or in policy mode with the app as source) and holds unresolved policy reservations, which restart keeps held; nothing was bound: keep the state directory and its journals, then resolve each reservation by hand or archive the ledger (see "Turning on seller records" in docs/SELLER-POLICY-AND-DELIVERY-EVIDENCE.md)',
-  unboundUnreadable:'seller approval ledger has no issuance journal header (it was written without seller records) and cannot be read, so it cannot be bound to the current journals; nothing was bound: keep the state directory and its journals, and archive the ledger only after accounting for its writes (see "Turning on seller records" in docs/SELLER-POLICY-AND-DELIVERY-EVIDENCE.md)',
+  unboundHeld:'seller approval ledger has no issuance journal header (it was written without seller records, for example by main in manual mode or in policy mode with the app as source) and holds unresolved policy reservations, which restart keeps held; nothing was bound: keep the state directory and its journals, then resolve each reservation by hand or archive the ledger',
+  unboundUnreadable:'seller approval ledger has no issuance journal header (it was written without seller records) and cannot be read, so it cannot be bound to the current journals; nothing was bound: keep the state directory and its journals, and archive the ledger only after accounting for its writes',
   // Followed by the ledger's path and the first line that does not read (sellerLedgerUnreadable).
   ledgerUnreadable:'seller approval ledger cannot be read; nothing was started',
 });
-const sellerLedgerUnreadable=(ledgerPath,error)=>`${SELLER_JOURNAL_REFUSALS.ledgerUnreadable}: ${ledgerPath} line ${error?.ledgerLine??'?'} (${String(error?.message).slice(0,160)}). With the operator stopped, correct that line and start again (see "Resolving a held reservation by hand" in docs/SELLER-POLICY-AND-DELIVERY-EVIDENCE.md)`;
+const sellerLedgerUnreadable=(ledgerPath,error)=>`${SELLER_JOURNAL_REFUSALS.ledgerUnreadable}: ${ledgerPath} line ${error?.ledgerLine??'?'} (${String(error?.message).slice(0,160)}). With the operator stopped, correct that line and start again`;
 const syncDirectory=async(path)=>{const handle=await open(path,'r');try{await handle.sync();}finally{await handle.close();}};
 // The longest prefix a ledger header line shares with a line of any other
 // ledger format: `{"format":"dacs-`. A torn fragment no longer than this

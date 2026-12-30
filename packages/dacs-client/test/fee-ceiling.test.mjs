@@ -9,6 +9,7 @@ import { setPurchaseAdmission, T0 } from './helpers/wire-client-fixture.mjs';
 import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
 
 beforeEach((t) => t.mock.method(Date, 'now', () => T0));
+const { transferAnswers } = await import('./helpers/transfer-answers.mjs');
 const { compositionWorld, ACCOUNT_ID } = await import('./helpers/public-composition-world.mjs');
 const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
 const { receiptWorld } = await import('./helpers/seller-receipt-reservation-world.mjs');
@@ -214,8 +215,8 @@ test('a cancel whose nonce slot already holds the wallet\'s own other transactio
     getTransactionFees: async () => 10n ** 20n,
     getAddressNonce: async () => 7,
     findTransferAtNonce: async () => ({ status: 'found', hash: SLOT_HASH }),
-    observeTransfer: async () => ({ status: 'included', txHash: SLOT_HASH, payer: world.wallet.address, payee: OTHER_PAYEE, amountOs: '5', blockNumber: 10 }),
-    getTransaction: async () => ({ hash: SLOT_HASH, status: 'confirmed', blockNumber: 10, content: { from: world.wallet.address, from_ed25519_address: world.wallet.address, nonce: 7 } }),
+    ...transferAnswers(async () => ({ status: 'included', txHash: SLOT_HASH, payer: world.wallet.address,
+      payee: OTHER_PAYEE, amountOs: '5', blockNumber: 10 }), 7),
   });
   const result = await world.service.cancel({ accountId: ACCOUNT_ID, operationId: purchase.operation.id });
   assert.equal(result.slotTxHash, SLOT_HASH);

@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { syncBuiltinESMExports } from 'node:module';
 import { mock, test } from 'node:test';
 import { contentHash } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { installPaidWorldSeams } from './paid-world-seams.mjs';
 
 const seams = await installPaidWorldSeams({ mock });
 const { createPaidWorld, assertPaidResult } = await import('./paid-world.mjs');
+const { REASK_GAP_MS } = await import('../../packages/dacs-client/src/dacs/delegated-commands.mjs');
 
 async function purchase(t, omitProtocolOption = null) {
   const world = await createPaidWorld(t, { seams });
@@ -141,6 +145,82 @@ test('only the delegated adapter contacts the registered seller and the buyer si
   const count = world.calls.length;
   assert.throws(() => transport.delegatedCommandsFor({ terms: { seller: { claim: 'another seller' } } }), { code: 'selection_unbound' });
   assert.equal(world.calls.length, count);
+});
+
+/** Counts the requests that session keys sign from now on, until `t` ends. */
+function countSessionKeySignatures(t) {
+  const counted = { count: 0 }, { sign } = crypto, domain = Buffer.from(DACS_SELLER_HTTP_DOMAINS.request);
+  crypto.sign = (...args) => {
+    if (Buffer.from(args[1]).subarray(0, domain.length).equals(domain)) counted.count += 1;
+    return sign(...args);
+  };
+  syncBuiltinESMExports();
+  t.after(() => { crypto.sign = sign; syncBuiltinESMExports(); });
+  return counted;
+}
+
+/**
+ * The node takes the seller's first identity record write without an answer, and includes it once the buyer has the seller's first
+ * answer after that. Returns the context commands the buyer sends, each with the seller's answer.
+ */
+function undecidedIdentityWrite(world) {
+  const { node } = world, { reply } = node, forward = world.options.fetchImpl, asks = [];
+  let unanswered = null;
+  node.reply = async (row) => {
+    const { extra, data } = row.body.params[0], transaction = extra === 'broadcastTx' ? data.response.data.transaction : null;
+    if (unanswered === null && transaction?.content.data[1].metadata?.artifactKind === 'CompositeVerificationRecord') {
+      unanswered = structuredClone(transaction);
+      throw new Error('TEST the connection closed before the answer');
+    }
+    return reply?.(row);
+  };
+  globalThis.__dacsTestnetBuyFetchImpl = world.options.fetchImpl = async (url, init) => {
+    const at = performance.now(), response = await forward(url, init);
+    if (new URL(url).pathname !== '/dacs/v1/sessions/commands') return response;
+    const request = Buffer.from(init.body).toString();
+    if (JSON.parse(request).body.route !== DACS_SELLER_HTTP_PATHS.context) return response;
+    asks.push({ at, request, headers: { ...init.headers }, status: response.status, signature: response.headers.get(DACS_SELLER_HTTP_HEADER), answer: await response.clone().json() });
+    if (asks.length === 1) {
+      node.applied.set(unanswered.hash, unanswered);
+      node.nonce = unanswered.content.nonce;
+    }
+    return response;
+  };
+  return asks;
+}
+
+/** Runs one purchase to its end. Resolves how often each thing was signed, sent and put on the chain for it. */
+async function completedPurchase(t, prepare = () => {}) {
+  const sessionKey = countSessionKeySignatures(t), world = await createPaidWorld(t, { seams });
+  prepare(world);
+  const { record } = await world.run();
+  assertPaidResult(world, record);
+  const byKind = (transactions) => {
+    const counts = {};
+    for (const { content } of transactions) {
+      const kind = content.type === 'native' ? 'transfer' : content.data[1].metadata.artifactKind;
+      counts[kind] = (counts[kind] ?? 0) + 1;
+    }
+    return counts;
+  };
+  return { walletApprovals: world.prompts.length, sessionKey: sessionKey.count, signed: byKind(world.signedTransactions),
+    sent: byKind(world.node.broadcasts), included: byKind(world.node.applied.values()) };
+}
+
+test('when the outcome of the seller\'s first identity record write is unknown once, the buyer waits and sends the same request again, and the purchase goes on to its end with every signature and write of a plain one', async (t) => {
+  let plain, asks, effects;
+  await t.test('a plain purchase', async (t) => { plain = await completedPurchase(t); });
+  await t.test('the write is unknown once, then known', async (t) => { effects = await completedPurchase(t, (world) => { asks = undecidedIdentityWrite(world); }); });
+  const [first, second] = asks;
+  assert.equal(asks.length, 2);
+  assert.deepEqual([first.status, first.signature, first.answer.error], [503, null, 'operation_uncertain'], 'the seller signs no undecided answer');
+  assert.equal(second.status, 200);
+  assert.deepEqual([second.request, second.headers], [first.request, first.headers], 'the same request goes out again');
+  assert.ok(second.at - first.at >= REASK_GAP_MS, 'the buyer waits for the gap');
+  assert.deepEqual(effects, plain);
+  const { CompositeVerificationRecord, Agreement, FinalityCommitmentRecord, transfer } = effects.sent;
+  assert.deepEqual({ CompositeVerificationRecord, Agreement, FinalityCommitmentRecord, transfer },
+    { CompositeVerificationRecord: 2, Agreement: 1, FinalityCommitmentRecord: 1, transfer: 1 });
 });
 
 test('the receipt reader verifies the seller commitment and distinguishes another kind, writer or artifact', async (t) => {

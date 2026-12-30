@@ -1,3 +1,4 @@
+import { paymentTimeIsInOrder } from "../agent/deliveryBlockOrder.js";
 import { randomBytes } from "node:crypto";
 
 import type {
@@ -33,7 +34,7 @@ import {
   isPayeeBoundAgreementDocument,
 } from "../artifacts/validators.js";
 import { identityBundleHash } from "../identity/bundle.js";
-import { sameCanonicalClaimIdentity } from "../identity/claimReference.js";
+import { carriesClaim, sameCanonicalClaimIdentity } from "../identity/claimReference.js";
 import { validateFixedPriceAgreementBinding } from "../negotiate/commitment.js";
 import {
   verifyX402ReceiptClaim,
@@ -250,8 +251,8 @@ export type DemosTransferObservation =
   | {
       status: "unavailable";
       reason?: string;
-      /** The node shows the included transfer and its two accounts, but not its amount in a readable form, so a person has to check it. */
-      code: "amount-unreadable";
+      /** The node shows both accounts of an included transfer that needs manual review. */
+      code: "amount-unreadable" | "hash-only-signature";
       payer: string;
       payee: string;
     }
@@ -1388,7 +1389,7 @@ function isDemosTransferObservationValue(
       "status", "reason", ...(placed ? ["blockNumber"] : []), ...(coded ? ["code", "payer", "payee"] : []),
     ]) &&
       (!placed || isSafeUint(value.blockNumber)) &&
-      (!coded || (value.code === "amount-unreadable" &&
+      (!coded || ((value.code === "amount-unreadable" || value.code === "hash-only-signature") &&
         typeof value.payer === "string" && typeof value.payee === "string")) &&
       (value.reason === undefined || typeof value.reason === "string");
   }
@@ -1601,8 +1602,7 @@ export function isValidSellerReceiptClaim(value: unknown): value is SellerReceip
     ) === null) ||
     !isValidPaymentEvidenceInput(evidenceInput) ||
     evidenceInput.jobId !== value.jobId ||
-    evidenceInput.observedAt !== value.observedAt ||
-    evidenceInput.observedAt < authorization.commitment.finalizedAt
+    evidenceInput.observedAt !== value.observedAt
   ) return false;
 
   const identity = authorization.settlementIdentity;
@@ -1622,7 +1622,10 @@ export function isValidSellerReceiptClaim(value: unknown): value is SellerReceip
         identity.kind !== "evm" || !isSafeUint(identity.chainId) || identity.chainId === 0 ||
         typeof identity.txHash !== "string" || canonicalTxHash(identity.txHash) === null ||
         !isSafeUint(identity.logIndex) || !isSafeUint(identity.includedAt) ||
-        identity.includedAt < authorization.commitment.finalizedAt ||
+        !paymentTimeIsInOrder(identity.kind, authorization.sessionBinding,
+          evidenceInput.observedAt, authorization.commitment.finalizedAt) ||
+        !paymentTimeIsInOrder(identity.kind, authorization.sessionBinding,
+          identity.includedAt, authorization.commitment.finalizedAt) ||
         identity.includedAt > evidenceInput.observedAt ||
         (txRef.kind !== "x402" && txRef.kind !== "x402-event") ||
         txRef.chainId !== identity.chainId ||
@@ -2546,9 +2549,7 @@ export async function verifySellerPaymentIntake(
       )) {
     return reject("party-bundle-agreement-mismatch");
   }
-  if (!buyerBundle.claims.some((claim) =>
-    sameCanonicalClaimIdentity(claim.ref, request.payerPayingKey)
-  )) {
+  if (!carriesClaim(buyerBundle.claims, request.payerPayingKey)) {
     return reject("payer-paying-key-not-in-bundle");
   }
 
@@ -2593,9 +2594,15 @@ export async function verifySellerPaymentIntake(
       if (observed.status === "failed") return reject("demos-transfer-failed");
       if (observed.status === "invalid") return reject("demos-transfer-invalid");
       if (observed.status === "unavailable" && observed.code !== undefined) {
-        // Another account's transfer is not this order's payment, whatever its amount.
-        return normalizeDemosNativeAddress(observed.payer) === payerAddress &&
+        // A signature outside the inclusion domain cannot settle or refuse an order.
+        if (observed.code === "hash-only-signature") {
+          return normalizeDemosNativeAddress(observed.payer) === payerAddress &&
             normalizeDemosNativeAddress(observed.payee) === payeeAddress
+            ? indeterminate("demos-hash-only-signature") : indeterminate("demos-unavailable");
+        }
+        const readPayee = normalizeDemosNativeAddress(observed.payee);
+        if (readPayee && readPayee !== payeeAddress) return reject("demos-transfer-payee-mismatch");
+        return normalizeDemosNativeAddress(observed.payer) === payerAddress && readPayee === payeeAddress
           ? indeterminate(`demos-${observed.code}`)
           : reject("demos-transfer-party-or-identity-mismatch");
       }
@@ -2603,6 +2610,10 @@ export async function verifySellerPaymentIntake(
     }
     const observedPayer = normalizeDemosNativeAddress(observed.payer);
     const observedPayee = normalizeDemosNativeAddress(observed.payee);
+    // Only this code says that the exact transfer paid someone else. The next one can also mean another payer who did pay this seller.
+    if (canonicalTxHash(observed.txHash) === claimedTxHash && observedPayee && observedPayee !== payeeAddress) {
+      return reject("demos-transfer-payee-mismatch");
+    }
     if (
       canonicalTxHash(observed.txHash) !== claimedTxHash ||
       !observedPayer || observedPayer !== payerAddress ||
@@ -2857,9 +2868,6 @@ export async function verifySellerPaymentIntake(
       observed.finalityObservedAt < observed.includedAt) {
     return reject("x402-finality-mismatch");
   }
-  if (observed.includedAt < committed.commitment.committedAt) {
-    return reject("payment-before-finalized-commitment");
-  }
   if (observed.finalityObservedAt > agreement.terms.deadline) return reject("payment-after-deadline");
 
   let sessionBinding: SellerSessionBindingGuarantee = "not-established";
@@ -2905,6 +2913,10 @@ export async function verifySellerPaymentIntake(
       break;
     default:
       return verifierError("x402-session-binding-unsupported");
+  }
+
+  if (!paymentTimeIsInOrder("evm", sessionBinding, observed.includedAt, committed.commitment.committedAt)) {
+    return reject("payment-before-finalized-commitment");
   }
 
   const settlementId = canonicalSellerSettlementId({

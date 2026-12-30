@@ -6,6 +6,7 @@ import { fixtureApproval } from './approval-reader.mjs';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { canonicalize, contentHash, demosSignedTransactionProofHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { FIXTURE_RECEIPT_LIMITS, setPurchaseAdmission } from './wire-client-fixture.mjs';
@@ -22,6 +23,7 @@ const { paidDelegatedHostWorld } = await import('../../../dacs-seller/test/helpe
 const { jobOf } = await import('../../../dacs-seller/test/helpers/delegated-session-routes-world.mjs');
 const { fetchAsHost } = await import('../../../dacs-seller/test/helpers/listener-host.mjs');
 const { TEST_CONNECTION, authorityReader } = await import('../../../dacs-seller/test/helpers/wire-authority-fixture.mjs');
+const { ordersForReview } = await import('./order-review.mjs');
 const { purchaseSupport } = await import('../../../dacs-seller/src/dacs/listing.mjs');
 const { listingPin } = await import('../../../dacs-seller/src/dacs/purchase-protocol.mjs');
 const { createCoordinateStore, createDemDeliveryContextRouteCaller, createProtocolPurchases, createPurchaseService, createSourceDemoSellerTransport, createSqlitePurchaseStore,
@@ -51,12 +53,21 @@ const { transportPath } = await import('../../../dacs-seller/test/helpers/delega
 const { INACTIVE_FORK_NETWORK_INFO } = await import('../../../dacs-seller/test/helpers/network-info.mjs');
 const { EXPLICIT_RESUME_SCOPE_HEADER } = await import('../../../dacs-seller/src/dacs/explicit-resume.mjs');
 const { REPLAY_ONLY_HEADER } = await import('../../../dacs-seller/src/dacs/seller-delegated-commands.mjs');
+const { agreementRequestHash, sendRequest } = await import('../../src/dacs/agreement-create-delivery.mjs');
+const { DEVNET_AGREEMENT_KIND } = await import('../../src/wallet/devnet-native-transport.mjs');
+const { bindRequestFeeCeiling } = await import('../../src/wallet/signed-write-fees.mjs');
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../../src/dacs/dem-delivery-context-consumer.mjs');
 
-// What a stand-in wallet tells the purchase's claim about the CREATE it is about to send.
-const claimedCreate = (wanted, pins, { planId, nonce, nativeAddress, feeCeilingOs }) => ({ planId, nonce, nativeAddress, feeCeilingOs, requestHash: sha256Hex(canonicalize({ planId, nonce, nativeAddress })),
-  scope: { jobId: wanted.jobId, writer: wanted.writer, logicalAddress: wanted.logicalAddress, agreementHash: wanted.receiptContentHash, envelopeHash: sha256Hex(canonicalize(wanted.artifact)),
-    network: pins.network, chainIdentity: pins.chainIdentity } });
+// What a stand-in wallet tells the purchase's claim about the CREATE it is about to send, built like the wallet bridge's createIdentity: the
+// sendTransaction call with its bound fee limit, and the hash of its create request.
+const claimedCreate = (wanted, { network, chainIdentity }, { planId, nonce, nativeAddress, feeCeilingOs, content = { nonce, to: nativeAddress } }) => {
+  const envelopeHash = sha256Hex(canonicalize(wanted.artifact));
+  const request = sendRequest(network, wanted, DEVNET_AGREEMENT_KIND, { contentHash: wanted.receiptContentHash, envelopeHash,
+    unsignedTransaction: { content: { ...content, network, chainIdentity } } });
+  if (feeCeilingOs !== undefined) bindRequestFeeCeiling(request, feeCeilingOs);
+  return { planId, nonce, nativeAddress, feeCeilingOs, request, requestHash: agreementRequestHash(request.params[0]),
+    scope: { jobId: wanted.jobId, writer: wanted.writer, logicalAddress: wanted.logicalAddress, agreementHash: wanted.receiptContentHash, envelopeHash, network, chainIdentity } };
+};
 
 const ACCOUNT_ID = 'TEST-buyer';
 const HANDOFF_SECRET = 'TEST-delegated-buyer-'.repeat(2);
@@ -176,7 +187,7 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends, chainReadTimeoutMs }
     const node = nodeOf(), signed = node.create(nativeOf().buyerKey, { logicalAddress: wanted.logicalAddress, artifact: wanted.artifact, artifactKind: 'Agreement' }, sourceBinding);
     const cost = signedGasAndFeesOs(signed.content.transaction_fee);
     if (limitOs !== undefined && (cost === null || cost > BigInt(limitOs))) throw new Error('TEST the Agreement CREATE costs more than its limit');
-    claim?.(claimedCreate(wanted, source.pins, { planId: signed.hash, nonce: signed.content.nonce, nativeAddress: signed.content.to, feeCeilingOs: limitOs }));
+    claim?.(claimedCreate(wanted, source.pins, { planId: signed.hash, nonce: signed.content.nonce, nativeAddress: signed.content.to, feeCeilingOs: limitOs, content: signed.content }));
     node.apply(signed);
     await node.committed(signed.hash);
     await journal.put(`sr2/adapter/${signed.hash}`, { stage: 'verified', authorizationProfile: 'embedded-storage-anchor-create', logicalAddress: wanted.logicalAddress, writer: wanted.writer,
@@ -226,8 +237,10 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends, chainReadTimeoutMs }
  * native world `holder.native` names once it exists, signing with the seller key and binding `sourceBinding` as the host's own
  * Deliverable signer does. Each send approval is one manual decision of `approval`: a `'refuse'` script entry refuses it
  * (approval_required, nothing broadcast), a pending script function holds it, and otherwise it is given. Returns `withJournal(built)`,
- * which gives a host start the journal's delivery capability and resume, and `withheldScope(jobId)`, the journal's resume scope of
- * the job's withheld Deliverable CREATE, or null.
+ * which gives a host start the journal's delivery capability and resume, `withheldScope(jobId)`, the journal's resume scope of
+ * the job's withheld Deliverable CREATE, or null, `keptDeliverable(jobId)`, the exact signed CREATE the journal keeps for the job, or
+ * null, and `markKilledBeforeSend(jobId)`, which puts that CREATE's marker back to `prepared`, as a seller leaves it that is killed
+ * after the CREATE was signed and before its send was decided.
  */
 function sendWallet(t, holder, approval, sourceBinding) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-send-control-')));
@@ -275,7 +288,15 @@ function sendWallet(t, holder, approval, sourceBinding) {
     return { ...built, deliveryEvidenceEnabled: false, nativeDemDelivery, resumeDeliverableCreate: journal.resume };
   };
   const withheldScope = (jobId) => journal.readWithheldCreateScope({ logicalAddress: `dacs4:deliverable:${jobId}`, jobId, expectedJournalId: journal.journalId });
-  return { withJournal, withheldScope };
+  const keptDeliverable = (jobId) => journal.readSignedProjection({ logicalAddress: `dacs4:deliverable:${jobId}` });
+  const markKilledBeforeSend = (jobId) => {
+    const db = new DatabaseSync(join(dir, 'deliverable.sqlite'));
+    try {
+      const { changes } = db.prepare("UPDATE journal_meta SET value = replace(value, '\"withheld\"', '\"prepared\"') WHERE key = ? AND value LIKE '%\"withheld\"%'").run(`payment-create:dacs4:deliverable:${jobId}`);
+      if (changes !== 1) throw new Error('TEST the job has no withheld Deliverable CREATE');
+    } finally { db.close(); }
+  };
+  return { withJournal, withheldScope, keptDeliverable, markKilledBeforeSend };
 }
 
 /**
@@ -331,18 +352,21 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * host's delegated command rows, read only.
  * `sendControl` (paid worlds only: `true` or `{ capabilities(built) }`) signs and sends the host's Deliverable through a send wallet
  * whose send approvals the test decides: `approval` is a manual `recordingApproval` (push `'refuse'` on `approval.script` to refuse the
- * next send, or a pending function to hold it; an empty script gives it) and `withheldScope(jobId)` is the wallet journal's resume scope
- * of the job's withheld Deliverable CREATE, or null. `capabilities(built)` changes the host's capabilities after the send wallet's.
+ * next send, or a pending function to hold it; an empty script gives it), `withheldScope(jobId)` is the wallet journal's resume scope
+ * of the job's withheld Deliverable CREATE, or null, `keptDeliverable(jobId)` is the exact signed CREATE that journal keeps, or null
+ * (the host's artifact anchor keeps none, so its answers carry it only through `host.lookupWith`), and `markKilledBeforeSend(jobId)` turns it into one of a seller killed before the send. `capabilities(built)` changes the host's capabilities after the send wallet's.
  * `fixtureReceipts` (default `paid`) marks both protocols' buyer chain readers with the fixture receipt read profile, again at each
  * `restart()`: the host writes its Deliverable through the seller's fixture adapter, whose receipts carry fixture labels where the
  * buyer's own read carries live ones. `fixtureReceipts: false` is the production composition, which rejects those receipts.
  * `paidHost` is spread into the paid host world's options (`{ commitOnSignature: true }` composes its host with commitment on
  * signature). `configure(dacsProtocol)` is called once with the composed `dacsProtocol`, and its result is the one both protocols get
  * at every open, restarts included. `sessionLifetimeMs` (default `SESSION_LIFETIME_MS`) is how long after the buyer's clock the
- * expiry policy puts each begin scope's expiry.
+ * expiry policy puts each begin scope's expiry. `connectionWaitFactor` lets the real connection wait that many times the client's
+ * deadline, at most five minutes, for tests about something else than that deadline: the real seller needs about 1.5 s of work for a
+ * proposal, which took 11 to 46 s on a busy machine. `deadlines(route)` holds the client's own values either way.
  */
 export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', operatorContext, paid = false, fixtureReceipts = paid, sendControl, chainReadTimeoutMs, paidHost = {},
-  configure = (composed) => composed, makeService = (options, factory) => factory(options), sessionLifetimeMs = SESSION_LIFETIME_MS, ownClocks = false } = {}) {
+  configure = (composed) => composed, makeService = (options, factory) => factory(options), sessionLifetimeMs = SESSION_LIFETIME_MS, ownClocks = false, connectionWaitFactor = 1 } = {}) {
   if (sendControl && !paid) throw new TypeError('TEST the send control needs the paid world');
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
@@ -411,7 +435,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
   const connector = { send(options) {
     const route = routeOf(options);
     deadlines.push({ route, deadlineMs: options.deadlineMs });
-    return pinned.send({ ...options, beforeTransmit() {
+    return pinned.send({ ...options, deadlineMs: Math.min(options.deadlineMs * connectionWaitFactor, 300_000), beforeTransmit() {
       control.entered++;
       control.beforeTransmit?.(route);
       options.beforeTransmit();
@@ -507,7 +531,15 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
       termsHash: contentHash(terms), state: { protocol: { stage: 'identity', listing, attempts: [] } }, expiresAt: approvalExpiresAt });
     current.db.prepare('UPDATE operations SET handoff_expires_at = ? WHERE id = ?').run(later(HANDOFF_TTL_MS), operation.id);
     const token = current.raw.handoffTokenFor(operation.id);
-    return { id: operation.id, jobId, token, call: (method, args = {}) => current.service[method]({ operationId: operation.id, token, ...args }) };
+    function call(method, args = {}) {
+      const request = { operationId: operation.id, token, ...args };
+      if (method === 'acknowledgePaidOrders') {
+        const orders = ordersForReview({ db: current.db, ops: current.raw, accountId: ACCOUNT_ID }, operation.id);
+        return current.service.acknowledgePaidOrders(request, orders);
+      }
+      return current.service[method](request);
+    }
+    return { id: operation.id, jobId, token, call };
   };
   const stored = (id) => current.raw.get(ACCOUNT_ID, id);
   const seedProtocol = (id, patch) => {
@@ -552,7 +584,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
     },
     // The real request records of purchase `id`, over its stored row on the current connection.
     requestRecords: (id) => createSellerRequestRecords({ db: current.db, ops: current.raw, transaction: createSqlitePurchaseStore().transaction, holder: { get: () => stored(id), set() {} }, now }),
-    ...(sendControl ? { approval, withheldScope: wallet.withheldScope } : {}),
+    ...(sendControl ? { approval, withheldScope: wallet.withheldScope, keptDeliverable: wallet.keptDeliverable, markKilledBeforeSend: wallet.markKilledBeforeSend } : {}),
     connector,
     records: (id) => Object.entries(stored(id).state.protocol.sellerRequests ?? {}).filter(([key]) => key.startsWith('session:')),
     storeCalls: () => ({ ...calls }),

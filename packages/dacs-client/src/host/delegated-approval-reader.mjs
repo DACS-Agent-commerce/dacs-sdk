@@ -2,10 +2,10 @@
 // only while these answers allow it.
 import { exactKeys } from '../dacs/agreement-context-consumer.mjs';
 import { isRecord } from '../dacs/chain.mjs';
-import { approvalDate } from '../dacs/protocol-purchases.mjs';
+import { approvalDate } from '../wallet/approval-hold.mjs';
 import { deliveryIsFinal } from '../dacs/purchase-protocol.mjs';
 import { sessionDelegationRev } from '../dacs/session-delegation-revision.mjs';
-import { PURCHASE_STATUS_HELP, PURCHASE_TERMINAL_STATUSES } from '../purchases.mjs';
+import { PURCHASE_STATUS_HELP, PURCHASE_TERMINAL_STATUSES } from '../purchase-status.mjs';
 import { claimForAddress, verifyDemosSignature } from '../signatures.mjs';
 import { isPurchaseOperationId } from '../util/ids.mjs';
 

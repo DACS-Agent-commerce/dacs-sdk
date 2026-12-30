@@ -26,14 +26,12 @@ import { proxyListener, distinctHeaders } from './helpers/listener-host.mjs';
 import { FIRST_ADMISSION_SCOPE, withFirstAdmission } from './helpers/first-admission.mjs';
 import { RECEIPT_FEE_CEILINGS } from './helpers/protocol-fixture.mjs';
 import { agentSigning } from './helpers/agent-signing.mjs';
+import { identityFor as signedIdentityFor } from './helpers/party-identity.mjs';
 import { signedBuyerClient } from './helpers/signed-buyer-driver.mjs';
 
 let nextWallet=90;
 function key(){const tag=nextWallet++,privateKey=core.privateKeyFromSeed(new Uint8Array(32).fill(tag)),raw=Buffer.from(core.rawPublicKey(core.publicKeyFromSeed(new Uint8Array(32).fill(tag))));return{privateKey,address:'0x'+raw.toString('hex'),claim:'did:demos:agent:'+raw.toString('hex'),sign:bytes=>Buffer.from(core.ed25519Sign(bytes,privateKey)),signWallet:message=>'0x'+Buffer.from(core.ed25519Sign(Buffer.from(message),privateKey)).toString('hex')};}
-const identityFor = (party, presentedAt) => {
-  const unsigned = seller.buildUnsignedIdentityBundle({ address: party.address, presentedAt, sessionSeed: 'settlement-profile' });
-  return seller.attachIdentityPresentation(unsigned, party.signWallet(unsigned.message));
-};
+const identityFor = (party, presentedAt) => signedIdentityFor(party, presentedAt, 'settlement-profile');
 // A presentation carrying a given session nonce, signed by the party.
 const presentWith = (party, presentedAt, sessionNonce) => {
   const unsigned = seller.buildUnsignedIdentityBundle({ address: party.address, presentedAt, sessionSeed: 'settlement-profile' });

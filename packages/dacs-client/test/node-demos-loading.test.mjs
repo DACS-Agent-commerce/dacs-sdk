@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { appendFileSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
+import { appendFileSync, chmodSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
 import { MessageChannel } from 'node:worker_threads';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -206,16 +206,16 @@ test('a failed fork read, a fee fallback and a gas-edit error during signing wri
   assert.match(gasEdit.createError, /Error creating gas edit/);
 });
 
-function hookHarness(t, targets, reviewed) {
+function hookHarness(t, targets) {
   const hooks = import(hooksUrl);
   const { port1, port2 } = new MessageChannel();
   t.after(() => { port1.close(); port2.close(); });
   const ping = () => new Promise(resolve => { port1.once('message', resolve); port1.postMessage('transformed'); });
   const load = async (url, text) => {
     const { load: loadHook } = await hooks;
-    return loadHook(url, {}, async () => ({ format: 'module', source: Buffer.from(text) }));
+    return loadHook(url, {}, async () => ({ format: 'module', source: text === null ? null : Buffer.from(text) }));
   };
-  const start = async () => (await hooks).initialize({ port: port2, targets, ...(reviewed ? { reviewed } : {}) });
+  const start = async extra => (await hooks).initialize({ port: port2, targets, ...extra });
   return { start, load, ping };
 }
 
@@ -252,6 +252,7 @@ test("each target's source digest and listed statements match a reviewed entry, 
 });
 
 test('an unreviewed source digest, or a reviewed digest whose listed line differs, refuses node_wallet_sdk_unreviewed and loads nothing', async t => {
+  const { transformReviewedSource } = await import(hooksUrl);
   const source = 'first();\nconsole.log("noise");\nlast();\n';
   const output = 'first();\n;\nlast();\n';
   const url = 'file:///fixture/target.js';
@@ -264,14 +265,15 @@ test('an unreviewed source digest, or a reviewed digest whose listed line differ
     'a target with no reviewed entries': { text: source, table: [] },
   };
   for (const [name, { text, table }] of Object.entries(cases)) {
-    const harness = hookHarness(t, [url], { 'target.js': table });
-    await harness.start();
-    await assert.rejects(harness.load(url, text), error => error.code === UNREVIEWED, name);
-    assert.deepEqual(await harness.ping(), [], `${name}: nothing was transformed`);
+    assert.throws(() => transformReviewedSource(url, Buffer.from(text), { 'target.js': table }), error => error.code === UNREVIEWED, name);
   }
-  const harness = hookHarness(t, [url], { 'target.js': [entry()] });
-  await harness.start();
-  assert.equal(String((await harness.load(url, source)).source), output, 'the reviewed shape itself is accepted');
+  assert.equal(transformReviewedSource(url, Buffer.from(source), { 'target.js': [entry()] }), output, 'the reviewed shape itself is accepted');
+  // The registered hook takes no table: a passed one is ignored, so the same source stays unreviewed.
+  const harness = hookHarness(t, [url]);
+  await harness.start({ reviewed: { 'target.js': [entry()] } });
+  await assert.rejects(harness.load(url, source), { code: UNREVIEWED });
+  await assert.rejects(harness.load(url, null), { code: UNREVIEWED, message: `${url}: no source to review` });
+  assert.deepEqual(await harness.ping(), [], 'a refused target is not reported as transformed');
 
   const tree = copyDemosdkTree(t);
   const refused = child(t, REPORT + `
@@ -307,7 +309,10 @@ function copyDemosdkTree(t) {
     if (name === 'websdk') cpSync(from, to, { recursive: true });
     else symlinkSync(from, to);
   }
-  appendFileSync(join(copy, 'build/websdk/GCRGeneration.js'), '\n// TEST-tampered\n');
+  // The copy keeps the installed file's mode, which can be read-only.
+  const tampered = join(copy, 'build/websdk/GCRGeneration.js');
+  chmodSync(tampered, 0o600);
+  appendFileSync(tampered, '\n// TEST-tampered\n');
   mkdirSync(join(root, 'src/wallet'), { recursive: true });
   for (const path of ['client-errors.mjs', 'wallet/node-demos-loading.mjs', 'wallet/demos-quiet-hooks.mjs']) copyFileSync(join(clientSource, path), join(root, 'src', path));
   return root;
@@ -326,6 +331,30 @@ test('plain Node imports websdk without a resolver and the wallet refuses the pr
     assert.equal(attempt?.code, PRELOADED);
   }
   assert.equal(run.stdout + run.stderr, '');
+});
+
+test('a hook supplying CommonJS source can load websdk with a nested require of an ES module', t => {
+  // Model the module-sync bridge locally, even with get-intrinsic 1.3.0 in the lock.
+  const hook = `
+    import { readFileSync } from 'node:fs';
+    import { resolve } from 'node:path';
+    export function load(url, context, next) {
+      if (!url.endsWith('/form-data/lib/form_data.js')) return next(url, context);
+      const source = 'require(' + JSON.stringify(resolve('require.mjs')) + ');' + readFileSync(new URL(url), 'utf8');
+      return { format: 'commonjs', source, shortCircuit: true };
+    }
+  `;
+  const run = child(t, REPORT + `
+    import { register } from 'node:module';
+    writeFileSync('index.js', 'module.exports = {};');
+    writeFileSync('require.mjs', "import './index.js';");
+    writeFileSync('supply.mjs', ${JSON.stringify(hook)});
+    register('./supply.mjs', import.meta.url);
+    const { Demos } = await (await import(urls.entry)).loadNodeDemos();
+    report(typeof Demos);
+  `);
+  assert.equal(run.status, 0, failure(run));
+  assert.equal(run.result, 'function');
 });
 
 test('a second loadNodeDemos in one process registers nothing more and returns the same Demos class', t => {
@@ -349,9 +378,12 @@ test('a second loadNodeDemos in one process registers nothing more and returns t
   assert.deepEqual([run.result.sameDemos, run.result.sameValidator, run.result.sameObjects], [true, true, true]);
 });
 
-test('no socket or DNS lookup leaves the process in the loading suite', () => {
+test('no socket or DNS lookup leaves the process in the loading suite', t => {
+  // Its own signing child, so that the test also holds when it runs alone.
+  const signing = child(t, SIGNING_CHILD, {}, ['quiet', 'ok']);
+  assert.equal(signing.status, 0, failure(signing));
   assert.deepEqual(noEgress.attempts, []);
-  assert.ok(childEgress.some(({ mode }) => mode === 'quiet'), 'a signing child that loaded the SDK through the loading module reported its guard count');
+  assert.equal(signing.result.egress, 0, 'a signing child that loaded the SDK through the loading module reported its guard count');
   assert.deepEqual(childEgress.filter(({ count }) => count !== 0), []);
 });
 

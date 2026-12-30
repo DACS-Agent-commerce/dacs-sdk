@@ -3,8 +3,8 @@
 // fork is inactive, `demos-tx:v1:<chain id>:<hash>` for a transaction included at or
 // after the fork's `activationHeight`. A transaction in an earlier block, or one not
 // yet included, is judged by that block number alone. An answer that cannot be read
-// gives no domain, and no caller can name a chain-bound one. A verifier given no node
-// answer at all uses BARE_HASH_DOMAIN. A selected network profile never supplies the form:
+// gives no domain, and no caller can name a chain-bound one. A caller that has no node
+// answer names BARE_HASH_DOMAIN itself. A selected network profile never supplies the form:
 // under one, an answer or a domain that differs from the profile is refused.
 import { activeRig } from '@kynesyslabs/dacs/rig';
 
@@ -41,8 +41,8 @@ function allowedByProfile({ chainId, activationHeight }, blockNumber) {
 
 /**
  * The signature domain a node's `getNetworkInfo` answer selects: a frozen value to
- * give `transactionSignatureMessage`. Both `forks.osDenomination.activated` and
- * `forks.signatureDomain.activated` must be booleans. An inactive signature-domain
+ * give `transactionSignatureMessage`. Requires active OS denomination and a
+ * boolean `forks.signatureDomain.activated`. An inactive signature-domain
  * fork selects the bare hash without needing `chainId`. An active fork selects the
  * chain-bound message from its `activationHeight` on, and needs `chainId` and
  * `activationHeight` to be safe nonnegative integers.
@@ -50,8 +50,9 @@ function allowedByProfile({ chainId, activationHeight }, blockNumber) {
  * for one that differs from the selected profile.
  */
 export function signatureDomainFromNetworkInfo(info) {
-  if (!object(info) || !object(info.forks) || !object(info.forks.osDenomination) || typeof info.forks.osDenomination.activated !== 'boolean') {
-    throw unreadable('is not a readable fork status');
+  if (!object(info) || !object(info.forks) || !object(info.forks.osDenomination) || info.forks.osDenomination.activated !== true) {
+    const cause = Object.assign(new Error('active OS denomination is required'), { code: 'os_denomination_required' });
+    throw Object.assign(unreadable('does not report the OS denomination fork as active'), { cause });
   }
   const fork = info.forks.signatureDomain;
   if (!object(fork) || typeof fork.activated !== 'boolean') throw unreadable('has a signature-domain fork without an activated flag');

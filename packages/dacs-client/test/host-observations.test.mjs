@@ -1,3 +1,5 @@
+import { confirmedBody } from './helpers/transfer-answers.mjs';
+import { withTransaction } from '../src/dacs/transfer-record.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
@@ -20,32 +22,43 @@ const { createOperationStore } = await import('./helpers/purchase-integrity-oper
 
 const HASH = '1'.repeat(64), CHAIN = 'f'.repeat(64), WALLET = '0x' + 'a'.repeat(64), PAYEE = '0x' + '7'.repeat(64);
 const INCLUDED = { status: 'included', txHash: HASH, payer: WALLET, payee: PAYEE, amountOs: '2500000000', blockNumber: 10 };
-function world(t, observation, { native = false, config = {}, observer = 'TEST-host-reader', buyerRefusal = null, buyerAccess = null, signingAddress = WALLET, publicApi = false, now = () => 1700000000000 } = {}) {
+// What a purchase keeps of it: also that the transfer ran, and the account number its body used.
+const PROJECTED = { ...INCLUDED, execution: 'executed', nonce: 7 };
+function world(t, observation, { native = false, handoff = false, payment = INCLUDED, config = {}, observer = 'TEST-host-reader', buyerRefusal = null, buyerAccess = null, signingAddress = payment.payer, publicApi = false, now = () => 1700000000000 } = {}) {
   const db = openDatabase(':memory:'), store = createSqlitePurchaseStore();
   t.after(() => db.close());
   const ops = createOperationStore({ db, handoffSecret: 'TEST-'.repeat(8), now }), coordinates = createCoordinateStore({ db, now });
   db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer', 'TEST', 'TEST-buyer', new Date(now()).toISOString());
   let bodyReads = 0;
+  let body;
   const chain = { network: 'testnet', rpcOrigin: 'https://rpc.invalid', pinnedIdentity: CHAIN, evidenceMode: 'TEST-host', observer,
     networkIdentity: async () => ({ identity: CHAIN, mode: 'public-chain-read' }),
-    observeTransfer: async () => observation,
-    getTransaction: async () => { bodyReads++; return { hash: HASH, status: 'confirmed', blockNumber: 10,
-      content: { from: signingAddress, from_ed25519_address: WALLET, nonce: 7 } }; } };
+    observeTransfer: async () => {
+      if (!observation || typeof observation !== 'object') return observation;
+      const fields = Object.getOwnPropertyDescriptors(observation);
+      if (fields.status?.value !== 'included') return observation;
+      // Preserve accessor and extension descriptors without reading them.
+      const seen = Object.defineProperties({ execution: 'executed', nonce: 7 }, fields);
+      const values = Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.value]));
+      body = confirmedBody(values, 7, signingAddress);
+      return withTransaction(seen, body);
+    },
+    getTransaction: async () => { bodyReads++; return body; } };
   if (publicApi) chain.observePassiveTransfer = (...args) => chain.observeTransfer(...args);
-  const terms = { buyer: { wallet: WALLET }, seller: { payee: PAYEE }, price: { amountOs: INCLUDED.amountOs, amount: '2.5' },
+  const terms = { buyer: { wallet: payment.payer }, seller: { payee: PAYEE }, price: { amountOs: INCLUDED.amountOs, amount: '2.5' },
     network: 'testnet', rail: 'demos-native:DEM', listing: { listingId: 'TEST-listing', version: 1, contentHash: CHAIN },
     domain: { network: 'testnet', rail: 'demos-native:DEM', mode: 'public-chain-read', chainIdentity: CHAIN },
     ...(native ? { protocol: { profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1',
       nativePayment: 'native-dem-once-after-public-agreement-and-fixture-commitment', sellerAgreementProjection: 'public-signed-create' } } : {}) };
-  const op = ops.createIdempotent({ accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST', request: {}, status: 'broadcast_reported',
+  const op = ops.createIdempotent({ accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST', request: {}, status: handoff ? 'payment_handoff' : 'broadcast_reported',
     terms, termsHash: CHAIN, expiresAt: new Date(now() + 3600000).toISOString() }).operation;
-  coordinates.save({ operationId: op.id, kind: 'native-dem-transfer', network: 'testnet', from: WALLET, nonceFence: 6, expectedNonce: 7,
+  coordinates.save({ operationId: op.id, kind: 'native-dem-transfer', network: 'testnet', from: payment.payer, nonceFence: 6, expectedNonce: 7,
     target: PAYEE, amountOs: INCLUDED.amountOs, payload: {} });
-  coordinates.reportHash(op.id, HASH);
+  if (!handoff) coordinates.reportHash(op.id, payment.txHash);
   const protocol = native || buyerRefusal || buyerAccess ? createProtocolPurchases({ db, ops, coordinates, store,
     buyerAccess: buyerRefusal ? { assertWallet() { throw buyerRefusal; } } : buyerAccess }) : null;
   const purchases = (publicApi ? createPublicPurchaseService : createPurchaseService)({ db, ops, coordinates, config, chain, protocol, store, now, purposes: { APPROVE_PURCHASE: 'TEST-approve' } });
-  return { db, chain, protocol, coordinates, op, ops, purchases, fixReader() { observation = { ...INCLUDED }; },
+  return { db, chain, protocol, coordinates, op, ops, purchases, fixReader() { observation = { ...payment }; },
     bodyReads: () => bodyReads, snapshot: () => JSON.stringify(db.prepare('SELECT * FROM sqlite_master ORDER BY name').all().filter(r => r.type === 'table').map(r => [r.name, db.prepare(`SELECT * FROM "${r.name}" ORDER BY rowid`).all()])),
     consumed: () => db.prepare('SELECT count(*) n FROM wallet_nonce_consumptions').get().n,
     verify: () => purchases.verifyDeal({ accountId: op.accountId, operationId: op.id, token: ops.handoffTokenFor(op.id) }) };
@@ -67,8 +80,8 @@ for (const [label, hook] of [['included projection', () => ({ ...INCLUDED })], [
     const value = { ...INCLUDED, toJSON() { calls++; return hook(); } };
     const w = world(t, value), result = await w.verify();
     assert.equal(result.verification.outcome, 'verified');
-    assert.deepEqual(result.verification.observation, INCLUDED);
-    assert.deepEqual(w.coordinates.get(w.op.id).observation.observation, INCLUDED);
+    assert.deepEqual(result.verification.observation, PROJECTED);
+    assert.deepEqual(w.coordinates.get(w.op.id).observation.observation, PROJECTED);
     assert.equal(calls, 0);
     assert.equal((await w.verify()).verification.outcome, 'verified');
   });
@@ -92,7 +105,7 @@ for (const [label, fields] of [['included', { sourceDisposition: 'included' }], 
   test(`native source disposition ${label} settles`, async t => {
     const result = await world(t, { ...INCLUDED, ...fields }, { native: true }).verify();
     assert.equal(result.verification.outcome, 'verified');
-    assert.deepEqual(result.verification.observation, { ...INCLUDED, ...fields });
+    assert.deepEqual(result.verification.observation, { ...PROJECTED, ...fields });
   });
 }
 
@@ -114,7 +127,7 @@ for (const [label, extra] of [['huge string', 'x'.repeat(65537)], ['bigint', 1n]
     const value = { ...INCLUDED, extra, get tail() { calls++; throw new Error('TEST-unknown'); }, get toJSON() { calls++; throw new Error('TEST-toJSON'); } };
     const w = world(t, value), result = await w.verify();
     assert.equal(result.verification.outcome, 'verified');
-    assert.deepEqual(result.verification.observation, INCLUDED);
+    assert.deepEqual(result.verification.observation, PROJECTED);
     assert.equal(calls, 0);
   });
 }
@@ -186,11 +199,11 @@ test('inherited listed facts are absent and never read', async t => {
 });
 
 test('the record is detached before the body read', async t => {
-  const value = { ...INCLUDED }, w = world(t, value), body = w.chain.getTransaction;
+  const value = { ...INCLUDED }, w = world(t, value, { native: true }), body = w.chain.getTransaction;
   w.chain.getTransaction = async () => { value.amountOs = '1'; return body(); };
   const result = await w.verify();
   assert.equal(result.verification.outcome, 'verified');
-  assert.deepEqual(result.verification.observation, INCLUDED);
+  assert.deepEqual(result.verification.observation, PROJECTED);
 });
 
 test('oversized amount is refused before the OS regex runs', async t => {
@@ -233,11 +246,38 @@ test('included epoch zero is retained in the public receipt', async t => {
 const WRONG_AMOUNT = { ...INCLUDED, amountOs: '1' };
 const blocksWallet = w => w.coordinates.unresolvedForSender(WALLET, '', BLOCKS_PURCHASE).some(pending => pending.operationId === w.op.id);
 
-test('a readable, different amount ends payment_mismatch where the network counts one nonce per account', async t => {
+test('only a higher account number moves a handoff without a hash to payment uncertainty', async t => {
+  for (const native of [false, true]) {
+    const w = world(t, null, { native, handoff: true });
+    const before = w.snapshot();
+    for (const nonce of [5, null, undefined, '7', -1, 6.5, NaN, Number.MAX_SAFE_INTEGER + 1, new Error('unavailable')]) {
+      w.chain.getAddressNonce = async () => { if (nonce instanceof Error) throw nonce; return nonce; };
+      const { operation, verification } = await w.verify();
+      assert.equal(operation.status, 'payment_handoff');
+      assert.equal(verification.outcome, 'chain_unavailable');
+      assert.match(verification.reason, nonce === 5 ? /behind/ : /cannot be read/);
+      const cancel = await w.purchases.cancel({ accountId: w.op.accountId, operationId: w.op.id });
+      assert.equal(cancel.cancelled, false);
+      assert.equal(cancel.message, verification.reason);
+      assert.equal(blocksWallet(w), true);
+      assert.equal(w.snapshot(), before);
+    }
+    w.chain.getAddressNonce = async () => 6;
+    assert.equal((await w.verify()).verification.outcome, 'not_broadcast');
+    assert.equal(w.snapshot(), before);
+    w.chain.getAddressNonce = async () => 7;
+    const advanced = await w.verify();
+    assert.deepEqual([advanced.operation.status, advanced.verification.outcome], ['payment_uncertain', 'hash_required']);
+    assert.equal(blocksWallet(w), true);
+  }
+});
+
+
+test('a readable, different amount keeps the purchase uncertain and the wallet blocked where the network counts one nonce per account', async t => {
   const w = world(t, WRONG_AMOUNT, { config: { nonceSlotProof: 'account' } }), result = await w.verify();
-  assert.equal(result.verification.outcome, 'mismatch');
-  assert.equal(result.operation.status, 'payment_mismatch');
-  assert.equal(blocksWallet(w), false);
+  assert.equal(result.verification.outcome, 'mismatch_unproven');
+  assert.equal(result.operation.status, 'payment_uncertain');
+  assert.equal(blocksWallet(w), true);
 });
 
 for (const [label, config] of [['by default', {}], ['with the slot proof off', { nonceSlotProof: 'off' }]]) {
@@ -269,21 +309,23 @@ test('an unproven mismatch detaches its hash so the approved payment\'s own hash
 
 const PAYMENT_HASH = '2'.repeat(64);
 const reportedAgain = w => w.purchases.verifyDeal({ accountId: w.op.accountId, operationId: w.op.id, txHash: HASH });
-for (const [label, unverified] of [
+// A native purchase reads the body once more after its observation, so the two body faults are set there.
+for (const [label, unverified, native = false] of [
   ['pending', w => { w.chain.observeTransfer = async () => ({ status: 'pending' }); }],
   ['unavailable', w => { w.chain.observeTransfer = async () => { throw new Error('TEST-down'); }; }],
-  ['body unavailable', w => { w.chain.getTransaction = async () => { throw new Error('TEST-body-down'); }; }],
-  ['body hash differs', w => { w.chain.getTransaction = async () => ({ hash: PAYMENT_HASH, status: 'confirmed', blockNumber: 10, content: { from: WALLET, from_ed25519_address: WALLET, nonce: 7 } }); }],
+  ['body unavailable', w => { w.chain.getTransaction = async () => { throw new Error('TEST-body-down'); }; }, true],
+  ['body hash differs', w => { w.chain.getTransaction = async () => ({ hash: PAYMENT_HASH, status: 'confirmed', blockNumber: 10, content: { from: WALLET, from_ed25519_address: WALLET, nonce: 7 } }); }, true],
 ]) {
   test(`re-reporting an unproven mismatch's hash on an unverified read (${label}) leaves the approved payment's hash reportable`, async t => {
-    const w = world(t, WRONG_AMOUNT);
+    const w = world(t, WRONG_AMOUNT, { native });
     assert.equal((await w.verify()).verification.outcome, 'mismatch_unproven');
     unverified(w);
     const again = await reportedAgain(w);
     assert.notEqual(again.verification.outcome, 'mismatch_unproven');
     assert.notEqual(w.coordinates.get(w.op.id).observation?.slotConsumedCarried, true);
-    w.chain.observeTransfer = async () => ({ ...INCLUDED, txHash: PAYMENT_HASH });
-    w.chain.getTransaction = async () => ({ hash: PAYMENT_HASH, status: 'confirmed', blockNumber: 10, content: { from: WALLET, from_ed25519_address: WALLET, nonce: 7 } });
+    const payment = { ...INCLUDED, txHash: PAYMENT_HASH }, body = confirmedBody(payment, 7);
+    w.chain.observeTransfer = async () => withTransaction({ ...payment, execution: 'executed', nonce: 7 }, body);
+    w.chain.getTransaction = async () => body;
     const paid = await w.purchases.verifyDeal({ accountId: w.op.accountId, operationId: w.op.id, txHash: PAYMENT_HASH });
     assert.equal(paid.verification.outcome, 'verified');
     assert.equal(paid.operation.status, 'settled_verified');
@@ -323,7 +365,7 @@ for (const [label, cause] of [['no code', new Error('TEST-closed')], ['other cod
     if (label === 'closed') {
       const result = await w.verify();
       assert.equal(result.verification.outcome, 'readback_only');
-      assert.deepEqual(result.verification.observation, INCLUDED);
+      assert.deepEqual(result.verification.observation, PROJECTED);
     } else await assert.rejects(w.verify(), error => error === cause);
     assert.equal(w.snapshot(), before);
   });
@@ -381,21 +423,24 @@ for (const [label, failure, expected] of rejectionCases) {
 
 for (const failure of ['non-native transaction', 'inconsistent amount']) {
   test(`core invalid observation (${failure}) preserves reason and consumed nonce`, async t => {
-    const tx = { hash: HASH, status: 'confirmed', blockNumber: 10, content: {
-      from: WALLET, from_ed25519_address: WALLET, nonce: 7, to: PAYEE, type: 'native', amount: '2500000000',
+    const { sender, signedTransfer } = await import('./helpers/signed-transfer.mjs');
+    const tx = { status: 'confirmed', blockNumber: 10, content: {
+      from: sender.address, from_ed25519_address: sender.address, nonce: 7, to: PAYEE, type: 'native', amount: '2500000000',
       data: ['native', { nativeOperation: 'send', args: [PAYEE, '2500000000'] }] } };
     if (failure === 'non-native transaction') tx.content.type = 'storage';
     else tx.content.data[1].args[1] = '1';
-    const replies = { getTransactionStatus: { state: 'included', blockNumber: 10 }, getTxByHash: tx,
-      getBlockByNumber: { number: 10, status: 'confirmed', content: { timestamp: 1786694557, ordered_transactions: [HASH] } } };
+    const signed = signedTransfer(tx.content);
+    const replies = { getNetworkInfo: { forks: { signatureDomain: { activated: false } } }, getTransactionStatus: { state: 'included', blockNumber: 10 }, getTxByHash: { ...tx, ...signed },
+      getBlockByNumber: { number: 10, status: 'confirmed', content: { timestamp: 1786694557, ordered_transactions: [signed.hash] } } };
     const observer = createPayDemSellerObserver({ rpc: 'https://rpc.invalid', fetchImpl: async (_url, init) => {
       const { message } = JSON.parse(init.body).params[0];
       return new Response(JSON.stringify({ result: 200, response: replies[message] }));
     } });
-    const observation = await observer.observeDemosTransfer(HASH);
+    // The chain reader keeps the body of the same reply with the answer.
+    const observation = withTransaction(await observer.observeDemosTransfer(signed.hash), replies.getTxByHash);
     assert.equal(observation.status, 'invalid');
     assert.match(observation.reason, failure === 'non-native transaction' ? /not a native/ : /amount/);
-    const w = world(t, observation), result = await w.verify();
+    const w = world(t, observation, { payment: { ...INCLUDED, txHash: signed.hash, payer: sender.address } }), result = await w.verify();
     assert.equal(result.verification.outcome, 'invalid_observation');
     assert.deepEqual(result.verification.observation, observation);
     assert.equal(result.operation.status, 'payment_uncertain');
@@ -466,6 +511,13 @@ test('public readback does not bypass a missing-capability refusal', async t => 
   const cause = Object.assign(new Error('TEST-missing-capability'), { code: 'buyer_access_closed', details: { buyerAccessMissing: true } });
   const w = diagnosticWorld(t, INCLUDED, { publicApi: true, buyerRefusal: cause });
   await assert.rejects(w.verify(), error => error === cause);
+});
+
+test('an operation id with an unpaired surrogate is refused before the host store is asked', t => {
+  const w = diagnosticWorld(t, INCLUDED), asked = [];
+  w.ops.get = (...args) => { asked.push(args); return w.op; };
+  assert.throws(() => w.purchases.status(w.op.accountId, `${w.op.id}\ud800`), { code: 'not_found' });
+  assert.deepEqual(asked, []);
 });
 
 test('account lookup refuses an operation with another id', async t => {
@@ -960,7 +1012,18 @@ for (const method of ['portalOperation', 'portalEvidence']) {
     clock = NaN;
     assert.throws(() => w.purchases[method](w.op.id, token), { code: 'not_found' });
     clock = Date.parse('9999-01-01T00:00:00Z');
-    assert.throws(() => w.purchases[method](w.op.id, token), { code: 'not_found' });
+    // The ended link of an open payment only reads. The same link to any other purchase is refused.
+    const row = w.db.prepare('SELECT * FROM operations WHERE id=?'), before = row.get(w.op.id), events = w.ops.history(w.op.id).length;
+    for (let repeat = 0; repeat < 2; repeat++) {
+      const view = w.purchases[method](w.op.id, token);
+      if (method === 'portalOperation') assert.deepEqual([view.id, view.status], [w.op.id, before.status]);
+      else assert.equal(view.actionable, false);
+    }
+    assert.deepEqual([row.get(w.op.id), w.ops.history(w.op.id).length], [before, events]);
+    for (const status of ['awaiting_approval', 'approved', 'cancelled', 'expired']) {
+      w.db.prepare('UPDATE operations SET status=? WHERE id=?').run(status, w.op.id);
+      assert.throws(() => w.purchases[method](w.op.id, token), { code: 'not_found' }, status);
+    }
   });
 }
 
@@ -1036,7 +1099,7 @@ for (const method of ['portalOperation', 'portalEvidence']) {
 
 for (const [label, reason] of [['Error', new Error('transaction reader failed')], ['undefined', undefined], ['null', null], ['zero', 0], ['empty string', ''], ['false', false]]) {
   test(`transaction body read rejected with ${label} remains retryable`, async t => {
-    const w = world(t, { ...INCLUDED }), readBody = w.chain.getTransaction;
+    const w = world(t, { ...INCLUDED }, { native: true }), readBody = w.chain.getTransaction;
     const before = w.coordinates.get(w.op.id);
     w.chain.getTransaction = async () => { throw new Error('transaction reader failed'); };
     assert.equal((await w.verify()).verification.outcome, 'chain_unavailable');
@@ -1045,6 +1108,8 @@ for (const [label, reason] of [['Error', new Error('transaction reader failed')]
     const result = await w.verify(), stored = w.coordinates.get(w.op.id);
     assert.equal(result.verification.outcome, 'chain_unavailable');
     assert.match(result.verification.reason, /^transaction body unavailable: /);
+    assert.equal(result.verification.reason, 'transaction body unavailable: ' + (label === 'Error' ? 'transaction reader failed' : 'chain reader failed'));
+    assert.equal(JSON.stringify(stored).includes('transaction reader failed'), false);
     assert.deepEqual(stored.observation, control);
     assert.deepEqual(result.operation, w.op);
     assert.deepEqual(w.ops.get(w.op.accountId, w.op.id), w.op);

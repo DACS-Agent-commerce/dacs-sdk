@@ -15,6 +15,7 @@ import * as root from "../../src/index.js";
 import type { DemosWriteEvidence } from "../../src/substrate/index.js";
 import * as substrate from "../../src/substrate/index.js";
 import {
+  demosFinalityProofMatches,
   demosTransactionContentDifferencePaths,
   demosTransactionContentMatches,
 } from "../../src/substrate/demosWriteEvidence.js";
@@ -103,6 +104,46 @@ describe("Demos transaction content comparison", () => {
     expect(demosTransactionContentDifferencePaths(signed, canonical, "tx-abc"))
       .toEqual(["content.gcr_edits[0].type"]);
     expect(demosTransactionContentMatches(signed, canonical, "tx-abc")).toBe(false);
+  });
+});
+
+describe("Demos finality proof comparison", () => {
+  it("counts the unchanged digest and stops after 5,000 candidates in increasing removal order", () => {
+    const keys = Array.from({ length: 64 }, (_, i) => String(i).padStart(2, "0"));
+    const proof = (...removed: number[]) => canonicalize({
+      round: 2, signatures: Object.fromEntries(keys.flatMap((key, i) => removed.includes(i) ? [] : [[key, i]])),
+    });
+    const check = (text: string) => demosFinalityProofMatches({ hash: sha256Hex(text) }, proof());
+    expect(check(proof(62, 63))).toBe(true);
+    // 1 complete map, 64 singles, 2,016 pairs and the first 2,919 triples.
+    expect(check(proof(1, 20, 41))).toBe(true);
+    expect(check(proof(1, 20, 42))).toBe(false);
+    expect(demosFinalityProofMatches({ text: proof(1, 20, 42) }, proof())).toBe(true);
+  });
+
+  it("keeps all other members and canonical key ordering even with nested signatures", () => {
+    const fields = { a: { signatures: { b: "two" } }, z: [1, null] };
+    const signatures = { "10": "ten", "2": { value: "two" }, ["__proto__"]: "key" };
+    const text = canonicalize({ ...fields, signatures });
+    const fresh = canonicalize({ ...fields, signatures: { ...signatures, first: true, ["a,b"]: "new" } });
+    for (const saved of [{ text }, { hash: sha256Hex(text) }]) {
+      expect(demosFinalityProofMatches(saved, fresh)).toBe(true);
+      expect(demosFinalityProofMatches(saved, canonicalize({ ...JSON.parse(fresh), a: {} }))).toBe(false);
+    }
+  });
+
+  it("never searches beyond the byte or signer limits, or among array entries", () => {
+    const signatures = Object.fromEntries(Array.from({ length: 64 }, (_, i) => [i, "sig"]));
+    for (const [before, after] of [
+      [{ signatures }, { signatures: { ...signatures, extra: true } }],
+      [{ signatures: ["one"] }, { signatures: ["one", "two"] }],
+      [{ signatures: { a: "one" } }, { signatures: { a: "one", b: "é".repeat(524288) } }],
+    ]) {
+      const text = canonicalize(before), fresh = canonicalize(after);
+      expect(demosFinalityProofMatches({ hash: sha256Hex(text) }, fresh)).toBe(false);
+      expect(demosFinalityProofMatches({ text }, fresh)).toBe(false);
+      expect(demosFinalityProofMatches({ hash: sha256Hex(fresh) }, fresh)).toBe(true);
+    }
   });
 });
 

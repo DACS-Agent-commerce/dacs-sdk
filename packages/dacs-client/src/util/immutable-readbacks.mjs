@@ -23,8 +23,11 @@ export function createImmutableReadbacks({ limit = 256, ttlMs = IMMUTABLE_READBA
       const id = key(input);
       entries.delete(id);
       if (entries.size >= limit) entries.delete(entries.keys().next().value);
-      entries.set(id, { value: structuredClone(value), monotonicAt: monotonicNow() });
+      entries.set(id, { purchaseId: input.purchaseId, value: structuredClone(value), monotonicAt: monotonicNow() });
     },
     delete(input) { entries.delete(key(input)); },
+    deletePurchase(purchaseId) {
+      for (const [id, entry] of entries) if (entry.purchaseId === purchaseId) entries.delete(id);
+    },
   };
 }

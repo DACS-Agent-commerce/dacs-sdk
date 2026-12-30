@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as root from "../../src/index.js";
+import { checkStorageWriteFate } from "../../src/substrate/storageWriteFate.js";
 import * as substrate from "../../src/substrate/index.js";
 
 const RECORDED_LEGACY_INFO = JSON.parse(
@@ -10,8 +11,10 @@ const RECORDED_LEGACY_INFO = JSON.parse(
 const HASH = "a1".repeat(32);
 const OTHER = "b2".repeat(32);
 const ADDRESS = `0x${"c".repeat(64)}`;
+const REFERENCE = 98;
 const CLOSING = 111;
 const CLOSING_HASH = "e0".repeat(32);
+const hashOf = (number: number) => number === CLOSING ? CLOSING_HASH : number.toString(16).padStart(64, "0");
 const CLOSING_BLOCK = { number: CLOSING, hash: CLOSING_HASH };
 const NONCE = 5;
 const END = CLOSING + 16;
@@ -22,18 +25,25 @@ const CREATE = {
   metadata: { logicalAddress: "TEST-address" },
 };
 const ROOM10_INFO = {
+  nodeVersion: { version: "1.0.0-rc.33" },
   forks: {
     osDenomination: { activated: true },
     signatureDomain: { activated: false },
     referenceBlockRoom10: { activated: true },
+    nonceEnforcement: { activated: true, activationHeight: 0 },
   },
 };
+const NEVER = { numberUsedBy: null, sameLogicalAddress: false };
 const envelope = (result: number, response: unknown, extra: unknown = null) => ({
   result,
   response,
   require_reply: false,
   extra,
 });
+
+const absentStatus = (checkedThroughBlock: number) =>
+  envelope(404, { state: "unknown", checkedThroughBlock }, { reason: "not_found" });
+const absentBody = (checkedThroughBlock: number) => envelope(404, null, { reason: "not_found", checkedThroughBlock });
 
 function scriptedNode(overrides: Record<string, unknown> = {}) {
   const state = {
@@ -42,83 +52,70 @@ function scriptedNode(overrides: Record<string, unknown> = {}) {
     listed: {} as Record<number, string[]>,
     blockHashes: { [CLOSING]: CLOSING_HASH } as Record<number, string>,
     networkInfos: [ROOM10_INFO] as unknown[],
-    own: {
-      status: envelope(200, { state: "unknown" }),
-      body: envelope(400, "error"),
-    },
-    history: { status: "unknown" } as { status: "found"; hash: string } | { status: "unknown" },
-    connections: ["TEST-1"],
+    own: undefined as { status: unknown; body: unknown } | undefined,
+    connections: [overrides.qualifiedBuild ? "TEST-1" : {}],
     failedMatches: true,
     qualifiedBuild: undefined as ((signal: AbortSignal) => Promise<{ commit: string; connectionGeneration: unknown } | null | undefined>) | undefined,
     replies: {} as Record<string, (data: Record<string, unknown>) => unknown>,
-    // What the caller proves of the other transaction; by default the content the node shows.
-    proven: ((transaction) => transaction.content as Record<string, unknown>) as
-      | ((transaction: Record<string, unknown>) => Record<string, unknown> | null)
-      | undefined,
-    other: {
-      status: { state: "included", blockNumber: 104 },
-      body: {
-        hash: OTHER,
-        status: "confirmed",
-        blockNumber: 104,
-        content: {
-          type: "native",
-          from: ADDRESS,
-          from_ed25519_address: ADDRESS,
-          to: ADDRESS,
-          nonce: String(NONCE),
-          data: [],
-          gcr_edits: [{ type: "nonce", operation: "add", account: ADDRESS, amount: 1 }],
-        },
-      },
-    },
     ...overrides,
   };
   const next = <T>(list: T[]): T => (list.length > 1 ? list.shift()! : list[0]!);
+  const blockHash = (number: number) => state.blockHashes[number] ?? hashOf(number);
   const answers: Record<string, (data: Record<string, unknown>) => unknown> = {
     getNetworkInfo: () => envelope(200, next(state.networkInfos)),
     getLastBlockNumber: () => envelope(200, state.head),
     getAddressNonce: () => envelope(200, next(state.numbers)),
+    getTransactionHistory: () => envelope(503, null),
     getBlockByNumber: ({ blockNumber }) =>
       envelope(200, {
         number: blockNumber,
         status: "confirmed",
-        hash: state.blockHashes[blockNumber as number] ?? "f0".repeat(32),
-        content: { ordered_transactions: state.listed[blockNumber as number] ?? [] },
+        hash: blockHash(Number(blockNumber)),
+        content: { previousHash: blockHash(Number(blockNumber) - 1), ordered_transactions: state.listed[blockNumber as number] ?? [] },
       }),
-    getTransactionStatus: ({ hash }) =>
-      hash === HASH ? state.own.status : envelope(200, state.other.status),
-    getTxByHash: ({ hash }) =>
-      hash === HASH ? state.own.body : envelope(200, state.other.body),
+    getTransactionStatus: () => state.own ? state.own.status : absentStatus(state.head),
+    getTxByHash: () => state.own ? state.own.body : absentBody(state.head),
   };
   const asked: string[] = [];
+  const blocksRead: unknown[] = [];
   const call = async (message: string, data: Record<string, unknown>) => {
     asked.push(message);
+    if (message === "getBlockByNumber") blocksRead.push(data.blockNumber);
     return state.replies[message]?.(data) ?? answers[message]!(data);
   };
-  const { proven } = state;
-  const provenFor: unknown[][] = [];
   return {
     asked,
-    provenFor,
-    other: state.other,
+    blocksRead,
     reads: {
       call,
       connection: async () => next(state.connections),
-      transactionAt: async () => state.history,
       failedMatches: () => state.failedMatches,
-      ...(proven !== undefined
-        ? {
-            provenContent: async (transaction: Record<string, unknown>, hash: string, blockNumber: number) => {
-              provenFor.push([transaction.hash, hash, blockNumber]);
-              return proven(transaction);
-            },
-          }
-        : {}),
       ...(state.qualifiedBuild !== undefined ? { qualifiedBuild: state.qualifiedBuild } : {}),
     },
   };
 }
+
+type ScriptedNode = ReturnType<typeof scriptedNode>;
+type Asked = Partial<Parameters<typeof substrate.proveNeverExecuted>[0]>;
+
+/** The proof of the write with its signed reference block. */
+const proveOwn = (node: ScriptedNode, change: Asked = {}) =>
+  substrate.proveNeverExecuted({
+    hash: HASH,
+    nonce: NONCE,
+    signedReference: REFERENCE,
+    closingBlock: CLOSING_BLOCK,
+    address: ADDRESS,
+    pins: PINS,
+    reads: node.reads,
+    signal: new AbortController().signal,
+    ...change,
+  });
+const through = (first: number, last: number) => Array.from({ length: last - first + 1 }, (_, index) => first + index);
+const failedAt = (blockNumber: number, state = "failed") => ({
+  own: { status: envelope(200, { state, blockNumber }), body: envelope(200, { hash: HASH, status: "failed", blockNumber }) },
+  listed: { [blockNumber]: [HASH] },
+});
 
 describe("shared storage-write fate proof module", () => {
   it("exports the proof, rules table, and node-reply helpers from the substrate subpath only", () => {
@@ -176,22 +173,25 @@ describe("shared storage-write fate proof module", () => {
       prove(scriptedNode({ replies: { getBlockByNumber: ({ blockNumber }: Record<string, unknown>) => (blockNumber === CLOSING ? envelope(200, null) : undefined) } })),
     ).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
     await expect(
-      prove(scriptedNode({ networkInfos: [{ forks: { osDenomination: { activated: true } } }] })),
+      prove(scriptedNode({ networkInfos: [{ ...ROOM10_INFO, forks: { osDenomination: { activated: true } } }] })),
     ).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
     for (const activated of [true, false]) {
       await expect(
-        prove(scriptedNode({ networkInfos: [{ forks: { ...ROOM10_INFO.forks, referenceBlockRoom20: { activated } } }] })),
+        prove(scriptedNode({ networkInfos: [{ ...ROOM10_INFO, forks: { ...ROOM10_INFO.forks, referenceBlockRoom20: { activated } } }] })),
       ).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
     }
     await expect(
-      prove(scriptedNode({ networkInfos: [ROOM10_INFO, { forks: { osDenomination: { activated: true } } }] })),
+      prove(scriptedNode({ networkInfos: [ROOM10_INFO, { ...ROOM10_INFO, forks: { osDenomination: { activated: true } } }] })),
     ).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
 
-    // Legacy e6af8f4 build: accepted only with qualified deployment evidence for the same connection at both start and end.
+    // Legacy e6af8f4 build: nothing is proven for the write, also with qualified deployment evidence, and the refusal names the build and the write.
     const validEvidence = async () => ({ commit: substrate.QUALIFIED_LEGACY_ROOM1_COMMIT, connectionGeneration: "TEST-1" });
-    await expect(
-      prove(scriptedNode({ networkInfos: [RECORDED_LEGACY_INFO], qualifiedBuild: validEvidence })),
-    ).resolves.toEqual({ numberUsedBy: null, sameLogicalAddress: false });
+    const legacy = {
+      code: substrate.FATE_UNPROVEN,
+      cause: { message: `the node build ${substrate.QUALIFIED_LEGACY_ROOM1_COMMIT} has no last block for a signed write, so ${HASH} stays held there` },
+    };
+    await expect(prove(scriptedNode({ networkInfos: [RECORDED_LEGACY_INFO], qualifiedBuild: validEvidence }))).rejects.toMatchObject(legacy);
+    await expect(proveOwn(scriptedNode({ networkInfos: [RECORDED_LEGACY_INFO], qualifiedBuild: validEvidence }))).rejects.toMatchObject(legacy);
 
     // Missing evidence (even though nodeVersion.commit names e6af8f4), wrong commit, wrong connection, gone on second read, or extra referenceBlockRoom* fork: held.
     let secondGoneCalls = 0;
@@ -207,6 +207,37 @@ describe("shared storage-write fate proof module", () => {
       await expect(prove(scriptedNode(bad))).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
     }
   });
+
+  for (const [path, change] of [
+    ["signed reference", {}],
+    ["unused number", { signedReference: undefined, create: CREATE }],
+  ] as const) {
+    it(`requires both absence reads through the opening head for the ${path}`, async () => {
+      const head = END + 3;
+      for (const own of [
+        { status: absentStatus(head - 1), body: absentBody(head) },
+        { status: absentStatus(head), body: absentBody(head - 1) },
+        { status: envelope(200, { state: "unknown" }), body: absentBody(head) },
+        { status: absentStatus(head), body: envelope(400, "error") },
+      ]) {
+        await expect(proveOwn(scriptedNode({ head, own }), change)).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+      }
+      await expect(proveOwn(scriptedNode({ head }), change)).resolves.toEqual(NEVER);
+    });
+
+    it(`holds a late execution between observations of the same build for the ${path}`, async () => {
+      // The closing block was saved on rc.33. A build without a window listed
+      // the write later, then rc.33 returned with both indexes still at END.
+      const late = END + 1;
+      const node = scriptedNode({
+        head: late + 1, listed: { [late]: [HASH] }, networkInfos: [ROOM10_INFO, ROOM10_INFO],
+        own: { status: absentStatus(END), body: absentBody(END) },
+      });
+      await expect(proveOwn(node, change)).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+      expect(node.blocksRead).toContain(END);
+      expect(node.blocksRead).not.toContain(late);
+    });
+  }
 
   it("keeps the write held when the node's head after the last reads is lower than the one it reported before, or cannot be read", async () => {
     for (const [after, proven] of [[END, true], [END + 1, true], [END - 1, false], [CLOSING, false], [null, false], ["127", false]] as const) {
@@ -241,7 +272,8 @@ describe("shared storage-write fate proof module", () => {
   });
 
   it("keeps the write held when a block of the window is answered with another block's number", async () => {
-    const shown = (number: number) => envelope(200, { number, status: "confirmed", hash: "f0".repeat(32), content: { ordered_transactions: [] } });
+    const shown = (number: number) => envelope(200, { number, status: "confirmed", hash: hashOf(number),
+      content: { previousHash: hashOf(number - 1), ordered_transactions: [] } });
     for (const asked of [CLOSING + 1, CLOSING + 11, END]) {
       for (const answered of [asked - 1, asked + 1]) {
         const node = scriptedNode({
@@ -271,7 +303,7 @@ describe("shared storage-write fate proof module", () => {
       });
       await expect(
         substrate.proveNeverExecuted({
-          hash: HASH,
+          hash: null,
           nonce: NONCE,
           create: CREATE,
           closingBlock: CLOSING_BLOCK,
@@ -284,78 +316,123 @@ describe("shared storage-write fate proof module", () => {
     }
   });
 
-  it("proves a used account number without reading getNetworkInfo or requiring a closing block", async () => {
-    const node = scriptedNode({
-      head: 1,
-      numbers: [NONCE],
-      history: { status: "found", hash: OTHER },
-      listed: { 104: [OTHER] },
-      networkInfos: [{ forks: {} }],
-      own: {
-        status: envelope(200, { state: "unknown" }),
-        body: envelope(404, null, { reason: "not_found", checkedThroughBlock: 104 }),
-      },
-    });
-    await expect(
-      substrate.proveNeverExecuted({
-        hash: HASH,
-        nonce: NONCE,
-        create: CREATE,
-        closingBlock: null,
-        address: ADDRESS,
-        pins: PINS,
-        reads: node.reads,
-        signal: new AbortController().signal,
-      }),
-    ).resolves.toEqual({
-      numberUsedBy: OTHER,
-      sameLogicalAddress: false,
-    });
-    expect(node.asked).not.toContain("getNetworkInfo");
+  it("keeps a write without its reference block held while its account number is used", async () => {
+    for (const closingBlock of [null, CLOSING_BLOCK]) {
+      const node = scriptedNode({ numbers: [NONCE] });
+      await expect(proveOwn(node, { signedReference: undefined, closingBlock })).rejects.toMatchObject({
+        code: substrate.FATE_UNPROVEN,
+        cause: { message: "the account number is used, which does not show that the write can never run" },
+      });
+      expect(node.asked).toEqual(["getAddressNonce"]);
+    }
   });
 
-  it("takes the content of the transaction that used the number only as the caller proved it", async () => {
-    const { other } = scriptedNode();
-    const { content } = other.body;
-    const used = (proven: unknown, shown: Record<string, unknown> = {}) =>
-      scriptedNode({
-        numbers: [NONCE],
-        history: { status: "found", hash: OTHER },
-        listed: { 104: [OTHER] },
-        other: { ...other, body: { ...other.body, content: { ...content, ...shown } } },
-        proven,
-      });
-    const prove = (node: ReturnType<typeof scriptedNode>) =>
-      substrate.proveNeverExecuted({
-        hash: HASH,
-        nonce: NONCE,
-        create: CREATE,
-        closingBlock: null,
-        address: ADDRESS,
-        pins: PINS,
-        reads: node.reads,
-        signal: new AbortController().signal,
-      });
-
-    // The answer alone would show the number used; without the caller's proof of its content it proves nothing.
-    for (const unproved of [undefined, () => null]) {
-      await expect(prove(used(unproved))).rejects.toMatchObject({
-        code: substrate.FATE_UNPROVEN,
-        cause: { message: "the content of the other transaction is not proven" },
-      });
+  it("proves a write with its reference block from every block up to the end, and never asks for the account number", async () => {
+    for (const numbers of [[NONCE - 1], [NONCE], [null]]) {
+      const node = scriptedNode({ numbers });
+      await expect(proveOwn(node)).resolves.toEqual(NEVER);
+      expect(node.blocksRead).toEqual(through(REFERENCE, END));
+      expect(node.asked).not.toContain("getAddressNonce");
+      await expect(proveOwn(scriptedNode({ numbers, head: END - 1 }))).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+      await expect(proveOwn(scriptedNode({ numbers }), { closingBlock: null })).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
     }
-    for (const proven of [{ nonce: String(NONCE + 1) }, { from: `0x${"9".repeat(64)}` }, { gcr_edits: [] }]) {
-      await expect(prove(used(() => ({ ...content, ...proven })))).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
-    }
+    const early = scriptedNode();
+    await expect(proveOwn(early, { signedReference: 20 })).resolves.toEqual(NEVER);
+    expect(early.blocksRead).toEqual(through(20, END));
+  });
 
-    // What the transaction is for is read from the proven content, not from the answer.
-    const node = used(() => ({ ...content, type: "storageProgram", to: CREATE.storageAddress, data: ["storageProgram", { programName: "TEST-other" }] }));
-    await expect(prove(node)).resolves.toEqual({ numberUsedBy: OTHER, sameLogicalAddress: true });
-    expect(node.provenFor).toEqual([[OTHER, OTHER, 104]]);
-    await expect(prove(used(() => content, { nonce: "77", type: "storageProgram", data: [] }))).resolves.toEqual({
-      numberUsedBy: OTHER,
-      sameLogicalAddress: false,
-    });
+  it("checks each transaction hash before using a block as proof of absence", async () => {
+    const prove = (entries: unknown[]) => proveOwn(scriptedNode({ listed: { [REFERENCE + 1]: entries } }));
+    for (const value of [null, 7, { hash: HASH }, "", HASH.slice(1), HASH + "0", "z".repeat(64)]) {
+      await expect(prove(["d".repeat(64), value])).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+    }
+    for (const value of [HASH.toUpperCase(), "0x" + HASH, "0X" + HASH.toUpperCase()]) {
+      await expect(prove([value])).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+    }
+    await expect(prove(["0x" + "B".repeat(64)])).resolves.toEqual(NEVER);
+  });
+
+  it("keeps a write with its reference block held while any part of its own proof is missing", async () => {
+    const missing: Record<string, [Record<string, unknown>, Asked?]> = {
+      "its hash is unknown": [{}, { hash: null }],
+      "it names no reference block": [{}, { signedReference: null }],
+      "the closing block is below the last block that can run it": [{}, { signedReference: CLOSING - 10 }],
+      "the closing block is below the last block a confirmation allows": [{}, { referenceBlock: CLOSING - 10 }],
+      "a block before the closing block lists it": [{ listed: { [REFERENCE + 1]: [HASH] } }],
+      "a block after the closing block lists it": [{ listed: { [END]: [HASH] } }],
+      "a block before the closing block cannot be read": [
+        { replies: { getBlockByNumber: ({ blockNumber }: Record<string, unknown>) => (blockNumber === REFERENCE + 3 ? envelope(200, null) : undefined) } },
+      ],
+      "the node knows it": [{ own: { status: envelope(200, { state: "pending" }), body: envelope(400, "error") } }],
+      "the node did not search to the end": [
+        { own: { status: envelope(200, { state: "unknown" }), body: envelope(404, null, { reason: "not_found", checkedThroughBlock: END - 1 }) } },
+      ],
+      "the node build is unknown": [{ networkInfos: [{ ...ROOM10_INFO, forks: {} }] }],
+      "the node build changes": [{ networkInfos: [ROOM10_INFO, { ...ROOM10_INFO, forks: { ...ROOM10_INFO.forks, referenceBlockRoom10: { activated: false } } }] }],
+      "the connection changes": [{ connections: ["TEST-1", "TEST-2"] }],
+    };
+    for (const [part, [overrides, change]] of Object.entries(missing)) {
+      await expect(proveOwn(scriptedNode(overrides), change), part).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+    }
+  });
+
+  it("requires a known node version throughout the proof of a recorded failure", async () => {
+    for (const version of [undefined, "0.9.8", "1.0.0-rc.34"]) {
+      const info = { ...ROOM10_INFO, nodeVersion: { version } };
+      for (const networkInfos of [[info], [info, ROOM10_INFO], [ROOM10_INFO, info]]) {
+        const node = scriptedNode({ ...failedAt(CLOSING), networkInfos });
+        await expect(proveOwn(node)).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+      }
+    }
+  });
+
+  it("checks the listing again against the scanned window and its closing block", async () => {
+    const height = REFERENCE + 2;
+    const stable = scriptedNode(failedAt(height));
+    await expect(proveOwn(stable)).resolves.toEqual(NEVER);
+    expect(stable.blocksRead.filter(number => number === height)).toHaveLength(2);
+    for (const change of ["listed later", "missing later", "different block", "different closing"]) {
+      const later = change === "different closing";
+      let reads = 0;
+      const node = scriptedNode({
+        ...failedAt(later ? END + 4 : height),
+        replies: {
+          getBlockByNumber: ({ blockNumber }: Record<string, unknown>) => {
+            if (blockNumber !== (later ? CLOSING : height)) return undefined;
+            const first = ++reads === 1;
+            const listed = !later && (first ? change !== "listed later" : change !== "missing later");
+            return envelope(200, {
+              number: blockNumber, status: "confirmed",
+              hash: !first && (later || change === "different block") ? OTHER : hashOf(Number(blockNumber)),
+              content: { previousHash: hashOf(Number(blockNumber) - 1), ordered_transactions: listed ? [HASH] : [] },
+            });
+          },
+        },
+      });
+      await expect(proveOwn(node), change).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+    }
+  });
+
+  it("proves a write over that failed in a block only by its status, body and block, where the node never applies a listed hash again", async () => {
+    for (const blockNumber of [REFERENCE + 2, CLOSING + 3, END + 4]) {
+      await expect(proveOwn(scriptedNode(failedAt(blockNumber)))).resolves.toEqual(NEVER);
+      const held: Record<string, Record<string, unknown>> = {
+        "its status says included": failedAt(blockNumber, "included"),
+        "the record is of other bytes": { ...failedAt(blockNumber), failedMatches: false },
+        "its block does not list it": { ...failedAt(blockNumber), listed: {} },
+        "another block lists it": { ...failedAt(blockNumber), listed: { [blockNumber]: [HASH], [CLOSING + 1]: [HASH] } },
+      };
+      for (const [name, nonceEnforcement] of Object.entries({
+        "the rule is not reported": undefined,
+        "the rule is off": { activated: false, activationHeight: 0 },
+        "the rule starts later": { activated: true, activationHeight: blockNumber + 1 },
+      })) {
+        held[name] = { ...failedAt(blockNumber), networkInfos: [{ ...ROOM10_INFO, forks: { ...ROOM10_INFO.forks, nonceEnforcement } }] };
+      }
+      for (const [part, overrides] of Object.entries(held)) {
+        await expect(proveOwn(scriptedNode(overrides)), part).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+      }
+    }
   });
 
   it("proves, for a write whose signed bytes are not known, only an unused account number over the whole window, and refuses a used one", async () => {
@@ -386,15 +463,11 @@ describe("shared storage-write fate proof module", () => {
       },
       "the number is used during the proof": { numbers: [NONCE - 1, NONCE] },
       "the number cannot be read again": { numbers: [NONCE - 1, null] },
-      "the node build is unknown": { networkInfos: [{ forks: { osDenomination: { activated: true } } }] },
-      "the node build changes": { networkInfos: [ROOM10_INFO, { forks: {} }] },
+      "the node build is unknown": { networkInfos: [{ ...ROOM10_INFO, forks: { osDenomination: { activated: true } } }] },
+      "the node build changes": { networkInfos: [ROOM10_INFO, { ...ROOM10_INFO, forks: {} }] },
       "the connection changes": { connections: ["TEST-1", "TEST-2"] },
-      "the number is used by a found transaction": {
-        numbers: [NONCE],
-        history: { status: "found", hash: OTHER },
-        listed: { 104: [OTHER] },
-      },
-      "the number is used and the history names nothing": { numbers: [NONCE] },
+      "the number is used by another transaction": { numbers: [NONCE], listed: { 104: [OTHER] } },
+      "the number is used and no block shows by whom": { numbers: [NONCE] },
     };
     for (const [part, overrides] of Object.entries(missing)) {
       await expect(prove(scriptedNode(overrides)), part).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
@@ -423,4 +496,143 @@ describe("shared storage-write fate proof module", () => {
       ),
     ).toBe(false);
   });
+});
+
+describe("confirmed window inputs", () => {
+  const height = REFERENCE + 3;
+  const previousHash = hashOf(height - 1);
+  const windowBlock = (content: Record<string, unknown>, labels = {}) => envelope(200, {
+    number: height, status: "confirmed", hash: hashOf(height), ...labels,
+    content: { ordered_transactions: [], ...content },
+  });
+
+  for (const path of ["journal", "scan"]) {
+    const readWindow = (reply: unknown) => {
+      const node = scriptedNode({
+        replies: { getBlockByNumber: ({ blockNumber }: Record<string, unknown>) => blockNumber === height ? reply : undefined },
+      });
+      return checkStorageWriteFate({
+        hash: HASH, nonce: NONCE, signedReference: REFERENCE, closingBlock: CLOSING_BLOCK, address: ADDRESS,
+        pins: PINS, reads: node.reads, signal: new AbortController().signal,
+      }, path === "journal" ? { resume: () => undefined, save: async () => {} } : undefined);
+    };
+
+    it(`normalizes a private copy of each ${path} block's transactions`, async () => {
+      for (const hash of [OTHER, HASH]) {
+        const entries = Object.freeze(["0X" + hash.toUpperCase()]);
+        const content = Object.freeze({ previousHash, ordered_transactions: entries });
+        const reply = envelope(200, { number: height, status: "confirmed", hash: hashOf(height), content });
+        if (hash === OTHER) await expect(readWindow(reply)).resolves.toEqual(NEVER);
+        else await expect(readWindow(reply)).rejects.toMatchObject({
+          code: substrate.FATE_UNPROVEN, cause: { message: expect.stringContaining(`block ${height} lists ${HASH}`) },
+        });
+        expect(content.ordered_transactions).toBe(entries);
+      }
+    });
+
+    for (const [name, content] of Object.entries({
+      missing: {}, null: { previousHash: null }, malformed: { previousHash: "123" }, different: { previousHash: OTHER },
+    })) {
+      it(`holds the ${path} window for a ${name} parent link`, async () => {
+        await expect(readWindow(windowBlock(content))).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+      });
+    }
+    for (const [place, reply] of Object.entries({
+      block: windowBlock({ previousHash }, { network: "other" }),
+      content: windowBlock({ previousHash, chainIdentity: OTHER }),
+    })) {
+      it(`holds the ${path} window for another chain on the ${place}`, async () => {
+        await expect(readWindow(reply)).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+      });
+    }
+    it(`accepts matching labels on the ${path} block and content`, async () => {
+      await expect(readWindow(windowBlock({ previousHash, ...PINS }, PINS))).resolves.toEqual(NEVER);
+    });
+  }
+
+  for (const [name, nodeVersion] of Object.entries({
+    missing: {}, numeric: { version: 33 }, unknown: { version: "1.0.0-rc.34" }, contradictory: { version: "0.9.8" },
+  })) {
+    it(`holds the window when the node version is ${name}`, async () => {
+      const info = { ...ROOM10_INFO, nodeVersion };
+      await expect(proveOwn(scriptedNode({ networkInfos: [info] }))).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+    });
+  }
+
+  for (const activated of [true, false]) {
+    it(`accepts the listed room fork with activated ${activated}`, async () => {
+      const info = { ...ROOM10_INFO, forks: { ...ROOM10_INFO.forks, referenceBlockRoom10: { activated } } };
+      await expect(proveOwn(scriptedNode({ networkInfos: [info] }))).resolves.toEqual(NEVER);
+    });
+  }
+
+  const qualified = (version: string) => {
+    const node = scriptedNode({
+      networkInfos: [{ nodeVersion: { version }, forks: {} }],
+      qualifiedBuild: async () => ({ commit: substrate.QUALIFIED_LEGACY_ROOM1_COMMIT, connectionGeneration: "TEST-1" }),
+    });
+    return proveOwn(node, { signedReference: undefined, hash: null });
+  };
+  it("holds an asked write without a saved hash on the qualified legacy build", async () => {
+    await expect(qualified("0.9.8")).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+  });
+  it("holds the unsigned window when the version requires a room fork", async () => {
+    await expect(qualified("1.0.0-rc.33")).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+  });
+});
+
+it("holds when an overlong history page names the write beyond the requested limit", async () => {
+  const page = [...Array(10).fill({}), { hash: HASH }];
+  const node = scriptedNode({ replies: { getTransactionHistory: () => envelope(200, page) } });
+  await expect(proveOwn(node)).rejects.toMatchObject({
+    code: substrate.FATE_UNPROVEN, cause: { message: expect.stringContaining("its history names " + HASH) },
+  });
+});
+
+for (const cache of ["memory", "journal"]) {
+  for (const corrected of [true, false]) {
+    it(`rereads an empty listing contradicted by history (${cache}, corrected=${corrected})`, async () => {
+      let row: unknown;
+      const options: Asked = cache === "journal" ? {
+        progressJournal: {
+          async get() { return row; },
+          async put(_key, value) { row = value; },
+        },
+      } : {};
+      const source = {
+        connections: [{}],
+        replies: { getTransactionHistory: () => envelope(200, [{ hash: HASH, status: "failed" }]) },
+      };
+      const held = { code: substrate.FATE_UNPROVEN, cause: { message: expect.stringContaining("its history names " + HASH) } };
+      const first = scriptedNode(source);
+      await expect(proveOwn(first, options)).rejects.toMatchObject(held);
+      if (cache === "journal") expect(row).toEqual({});
+
+      const retry = scriptedNode({ ...source, ...(corrected ? failedAt(REFERENCE + 2) : {}) });
+      if (corrected) {
+        await expect(proveOwn(retry, options)).resolves.toEqual(NEVER);
+      } else {
+        await expect(proveOwn(retry, options)).rejects.toMatchObject(held);
+        if (cache === "journal") expect(row).toEqual({});
+      }
+      expect(retry.blocksRead.slice(0, END - REFERENCE + 1)).toEqual(through(REFERENCE, END));
+      expect([...first.asked, ...retry.asked].every(message => message.startsWith("get"))).toBe(true);
+    });
+  }
+}
+
+it("checks a contradictory history again with a new prover after restart", async () => {
+  const node = scriptedNode({ replies: { getTransactionHistory: () => envelope(200, [{ hash: HASH }]) } });
+  const held = { code: substrate.FATE_UNPROVEN, cause: { message: expect.stringContaining("its history names " + HASH) } };
+  await expect(proveOwn(node)).rejects.toMatchObject(held);
+  vi.resetModules();
+  const restarted = await import("../../src/substrate/storageWriteFate.js");
+  node.blocksRead.length = 0;
+  await expect(restarted.proveNeverExecuted({
+    hash: HASH, nonce: NONCE, signedReference: REFERENCE, closingBlock: CLOSING_BLOCK,
+    address: ADDRESS, pins: PINS, reads: node.reads, signal: new AbortController().signal,
+  })).rejects.toMatchObject(held);
+  expect(node.blocksRead).toEqual(through(REFERENCE, END));
+  expect(node.asked.filter(message => message === "getTransactionHistory")).toHaveLength(2);
+  expect(node.asked).not.toContain("getAddressNonce");
 });

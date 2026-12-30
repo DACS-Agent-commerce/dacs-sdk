@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canonicalize, generateCanonicalJobId, identityBundleHash } from '@kynesyslabs/dacs';
-import { TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
 import { classifyAddress, compensationProof, createContextEffectEvidence } from '../src/dacs/compensation-proof.mjs';
 import { createContextAdmissionTransaction } from '../src/dacs/seller-admission-transaction.mjs';
 import { createPurchaseCapacity } from '../src/dacs/seller-purchase-capacity.mjs';
@@ -222,7 +222,9 @@ function world(t) {
   let store, admission, internals, capacity;
   function reopen() {
     store?.close();
-    store = createSellerTransportStore({ path, generation: 'test-generation', now: () => control.clock, ready: () => true, maxContextRecords: 20, contextStartLimits: { maxStartsPerHour: 12, maxStartsPerBuyerPerHour: 5 } });
+    store = createSellerTransportStore({ path, generation: 'test-generation', now: () => control.clock, ready: () => true,
+      wireOperationView: target => target.path === DACS_SELLER_HTTP_PATHS.payments ? { state: 'none' } : null, holdsPayment: () => false,
+      maxContextRecords: 20, contextStartLimits: { maxStartsPerHour: 12, maxStartsPerBuyerPerHour: 5 } });
     internals = sellerStoreInternals(store);
     capacity = createPurchaseCapacity({ store, now: () => control.clock, sessionState: internals.sessionState });
     admission = createContextAdmissionTransaction({ store, policy, capacity, effectEvidence: row => { calls.evidence++; return createContextEffectEvidence(control.sources)(row); },

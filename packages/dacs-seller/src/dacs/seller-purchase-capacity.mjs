@@ -1,7 +1,7 @@
 // Purchase capacity on the transport store's one SQLite owner. An admitted purchase holds one allocation with a slot of 17
 // reservation units per route; a charged request spends one unit of its slot, or one general unit, as the accounting row it commits.
 // `used` is the accounting rows that still count (a refused row or a settled repeat stops counting once its request has expired, and
-// every expired row of a retired job does unless it is still reserving, as in the accounting's own limit), `allotted` the unspent units of the open slots of
+// every expired row of a retired job does unless its effect is unresolved), `allotted` the unspent units of the open slots of
 // live allocations, and `free` is what is left of `maxRecords`. Nothing here signs, sends or deletes a journal file.
 import { randomUUID } from 'node:crypto';
 import { canonicalize, isCanonicalJobId } from '@kynesyslabs/dacs';
@@ -77,7 +77,13 @@ export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RE
   }
   const allotment = () => SLOT_UNITS * routes.length;
   journalRoom?.bindOpenOrders(() => liveAllocations().map(({ jobId, slots }) => ({ jobId, openRoutes: Object.keys(slots).filter((route) => slots[route].state === 'open') })));
-  const fitsNewPurchase = () => totals().free >= allotment() && (journalRoom === null || journalRoom.fitsNewOrder());
+  function fitsNewPurchase() {
+    if (totals().free < allotment()) return false;
+    if (journalRoom === null) return true;
+    // Filing reads committed retirement proof and commits to a different database.
+    if (!db.inTransaction) return journalRoom.fitsNewOrder();
+    try { return journalRoom.report().ordersFit > 0; } catch { return false; }
+  }
   function requireWithin() {
     if (!db.inTransaction) throw new TypeError('purchase capacity changes run in the store transaction');
   }

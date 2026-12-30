@@ -3,7 +3,7 @@ import { projectTemplates } from "../../packages/create-dacs-agent/src/templates
 import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -19,7 +19,7 @@ const { registryContainerDisposition, registryAuditDriftDisposition, classifyReg
 const inventoryModulePath = "../../scripts/runtime-image-inventory.mjs";
 const { runtimeImageInventory } = await import(inventoryModulePath);
 const archiveModulePath = "../../scripts/installation-closure.mjs";
-const { npmToolchain, runNpmNode } = await import(archiveModulePath);
+const { ARCHIVE_LIMITS, npmToolchain, runNpmNode } = await import(archiveModulePath);
 // Reference replay invokes the real npm toolchain for each policy scenario.
 vi.setConfig({ testTimeout: 60_000 });
 const repoRoot = resolve(import.meta.dirname, "../..");
@@ -282,7 +282,7 @@ describe("registry/container pull_request job", () => {
   });
   it("checks drift, publishes the summary and uploads evidence even after acceptance fails", () => {
     // Without always(), Actions' default success() would skip drift whenever
-    // acceptance exits 3, which masked drift in round 4.
+    // acceptance exits 3, and the drift would go unreported.
     for (const step of ["Check advisory-ID drift", "Publish acceptance summary", "Upload registry/container evidence"]) {
       expect(workflowStepCondition(step)).toBe("always()");
     }
@@ -310,8 +310,8 @@ describe("registry/container workflow wiring", () => {
     for (const input of ["README.md", "packageXjson", "tsconfig-buildXjson"]) {
       expect(paths.some(pattern => matches(input, pattern)), input).toBe(false);
     }
-    // Review rvd-r15 D-1: a PR deleting root LICENSE skipped acceptance although
-    // the release-set verifier requires it. Every non-built required file triggers.
+    // Every non-built file the release-set verifier requires must trigger acceptance,
+    // so a PR that deletes one (root LICENSE, for example) cannot skip it.
     const verifier = readFileSync(join(repoRoot, "scripts/verify-release-set.mjs"), "utf8");
     const required = [...verifier.matchAll(/requiredFiles: \[([^\]]*)\]/g)]
       .flatMap((match) => [...(match[1] ?? "").matchAll(/"([^"]+)"/g)].map((file) => file[1] ?? ""))
@@ -328,8 +328,8 @@ describe("registry/container workflow wiring", () => {
       .toContain("ENFORCE_AUDIT_DRIFT: ${{ inputs.enforce-audit-drift || false }}");
   });
 
-  // Daybreak r9 P2: prerelease publication never ran the advisory gate, so an
-  // advisory published after the baseline could not stop it.
+  // Without the advisory gate here, an advisory published after the baseline
+  // could not stop a prerelease.
   it("publishes a prerelease only after the acceptance job passes with drift enforced", () => {
     const publish = join(repoRoot, ".github/workflows/publish-prerelease-gated.yml");
     expect(workflowBlockKeys(publish, "on")).toEqual(["workflow_dispatch"]);
@@ -351,7 +351,7 @@ describe("registry/container workflow wiring", () => {
     expect(/\npermissions:\n((?: {2}.+\n)+)/.exec(workflow)?.[1]).toBe("  contents: read\n");
     expect(workflow).not.toMatch(/secrets: inherit/);
     expect(acceptance).not.toMatch(/continue-on-error|secrets\./);
-    // Code r10 P3-1: nor can the called side skip the acceptance. A skipped
+    // Nor can the called side skip the acceptance. A skipped
     // called job, or a skipped acceptance step before the drift step, would
     // not run the gate at all; only the later steps run always().
     expect(workflowBlockKeys(workflowPath, "jobs")).toEqual(["registry-container-consumer"]);
@@ -362,10 +362,9 @@ describe("registry/container workflow wiring", () => {
     expect(workflowStepCondition("Check advisory-ID drift")).toBe("always()");
   });
 
-  // Daybreak r10 P2: a manual dispatch runs the workflow file at the selected
-  // ref, so an older tag still ran the ungated publish-prerelease.yml with the
-  // same environment. Publication credentials now belong to a workflow file and
-  // an environment that no older ref names.
+  // A manual dispatch runs the workflow file at the selected ref, so an older tag
+  // still runs the ungated publish-prerelease.yml. Publication credentials belong
+  // to a workflow file and an environment that no older ref names.
   it("keeps publication credentials to a gated workflow and environment no older ref names", () => {
     const directory = join(repoRoot, ".github/workflows");
     const gatedName = "publish-prerelease-gated.yml";
@@ -389,9 +388,9 @@ describe("registry/container workflow wiring", () => {
     }
   });
 
-  // Final r11 review: GitHub creates a missing environment, unprotected, the
-  // first time a job names it, so a dispatch before owner step 1 published
-  // with no approval. The publish job now needs a job that names no
+  // GitHub creates a missing environment, unprotected, the first time a job
+  // names it, so a dispatch before the owner creates it would publish with no
+  // approval. The publish job therefore needs a job that names no
   // environment and fails unless the protected one already exists.
   it("fails closed until the publish environment exists with its protection", () => {
     const publish = join(repoRoot, ".github/workflows/publish-prerelease-gated.yml");
@@ -639,7 +638,7 @@ async function runToConsumerStage(complete = false, failStart = false, hooks: Co
   // The fake measure phase emits the checker's output; real-npm and bundle tests exercise the checker itself.
   const measured: Record<string, string> = { "dependency-policy.exit-code": "0\n",
     "dependency-policy.json": JSON.stringify({ schema: "dacs-registry-dependency-policy/v1", passed: true, violations: [] }),
-    "npm-audit.exit-code": "0\n", "npm-audit.json": JSON.stringify({ metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: 0, critical: 0, total: 0 } }, vulnerabilities: {} }),
+    "npm-audit.exit-code": "0\n", "npm-audit.json": JSON.stringify({ auditReportVersion: 2, metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: 0, critical: 0, total: 0 } }, vulnerabilities: {} }),
     "engine-strict.exit-code": "0\n", "engine-strict.log": "", "engine-versions.json": JSON.stringify({ node: "20.19.1", npm: "11.19.0" }) };
   for (const kind of ["lock", "physical"]) { measured[`consumer-${kind}.cdx.json`] = "{}"; measured[`consumer-${kind}-sbom.err`] = ""; measured[`consumer-${kind}-sbom.exit-code`] = "0\n"; }
   const executed: Record<string, string> = { "generated-tests.exit-code": "0\n", "doctor.exit-code": "5\n", "doctor.log": "blocked without credentials\n",
@@ -729,7 +728,7 @@ function dependencyPolicyHarness(candidateFields: Record<string, unknown> = {}, 
     const archive = packTarball(files);
     cacheArchive(cache, archive);
     contents[location] = files;
-    packages[location] = { version: JSON.parse(files["package.json"] ?? "{}").version ?? "1.0.0",
+    packages[location] = { version: JSON.parse((files["package.json"] ?? "{}").replace(/^\uFEFF/, "")).version ?? "1.0.0",
       resolved: `${CANDIDATE_REGISTRY}/${location.replace(/^.*node_modules\//, "")}.tgz`, integrity: sri(archive), ...fields };
     return archive;
   };
@@ -1286,6 +1285,33 @@ describe("registry/container evidence", () => {
     expect(result.stderr).toMatch(/node_modules\/@kynesyslabs\/dacs: cannot read npm's cached archive .*\(ENOENT\)/);
   });
 
+  it("refuses a release tarball over the archive limit by its size, before it reads it", () => {
+    const fixture = dependencyPolicyHarness(), tarball = join(fixture.directory, releaseFile("@kynesyslabs/dacs"));
+    // A sparse file: its size is over the limit, and it takes no disk space.
+    const result = fixture.run(() => truncateSync(tarball, ARCHIVE_LIMITS.archiveBytes + 1));
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(`release tarball is larger than ${ARCHIVE_LIMITS.archiveBytes} bytes: ${tarball}`);
+  });
+
+  it("accepts a dependency package.json that starts with a byte-order mark, as Node and npm do", () => {
+    const fixture = dependencyPolicyHarness();
+    fixture.lockPackage("node_modules/with-bom", { "package.json": "\uFEFF" + packageJson("with-bom", "1.0.0", { main: "index.js" }),
+      "dist/package.json": '\uFEFF{"type":"commonjs"}', "index.js": "module.exports = 'with-bom';" }, { version: "1.0.0" });
+    const result = fixture.run(project => {
+      expect(createRequire(join(project, "index.js"))("with-bom")).toBe("with-bom");
+    });
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it("names the read error of an ordinary package.json it cannot parse", () => {
+    const fixture = dependencyPolicyHarness();
+    fixture.lockPackage("node_modules/plugin", { "package.json": packageJson("plugin", "1.0.0"), "dist/package.json": "{ malformed" });
+    const result = fixture.run();
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/cannot read package\.json carried in the archive of node_modules\/plugin: node_modules\/plugin\/dist\/package\.json: .*JSON/);
+    expect(result.stderr).not.toContain("cannot authenticate a candidate copy");
+  });
+
   it("rejects an unknown policy mode", () => {
     expect(spawnSync(process.execPath, ["scripts/registry-container-disposition.mjs", "--dependency-polciy"],
       { cwd: repoRoot }).status).not.toBe(0);
@@ -1724,8 +1750,8 @@ describe("registry dependency allowlist", () => {
       .toEqual([{ location: "package.json", field: "dependencies.avsc", value: spec }]);
   });
 
-  // Daybreak r10 P3: a present map that was not a plain object was read as
-  // empty, so a spec inside it was never checked.
+  // A present map that is not a plain object must not be read as empty: a spec
+  // inside it would never be checked.
   it.each([
     ["an array", ["github:Irys-xyz/avsc#csp-fixes"]],
     ["a string", "github:Irys-xyz/avsc#csp-fixes"],
@@ -1752,9 +1778,10 @@ describe("registry dependency allowlist", () => {
     expect(violationsWith({ "node_modules/x": [] })).toEqual([{ location: "node_modules/x", field: "entry", value: "[]" }]);
   });
 
-  it("refuses a registry that is neither HTTPS nor this run's loopback registry", () => {
+  it("refuses a registry that is neither HTTPS nor this run's own registry", () => {
     for (const value of ["http://registry.npmjs.org", "http://10.0.0.1:4873"]) {
-      expect(() => registryDependencyViolations({ manifest: {}, lock: { packages: { "": {} } }, registry: value })).toThrow("HTTPS or loopback");
+      expect(() => registryDependencyViolations({ manifest: {}, lock: { packages: { "": {} } }, registry: value }))
+        .toThrow("HTTP on 127.0.0.1, localhost or host.docker.internal");
     }
     expect(registryDependencyViolations({ manifest: {}, lock: { packages: { "": {} } }, registry: "https://registry.npmjs.org" })).toEqual([]);
   });
@@ -1849,8 +1876,8 @@ describe("advisory-ID baseline", () => {
       checks: { audit: "unlisted", registryDependency: "blocked" } });
     expect(runWorkflowStep(4, summary).status).toBe(4);
   });
-  // Code r9 P3-2: SECURITY.md says CI fails on any direct high/critical
-  // advisory, but pull requests only warned on an unlisted direct one.
+  // SECURITY.md says CI fails on any direct high/critical advisory, so a pull
+  // request must not only warn on an unlisted direct one.
   it("fails a pull request on an unlisted advisory that is high or critical on a direct dependency", () => {
     const summary: ReturnType<typeof baselineOnlySummary> & { audit: { directAdvisories?: string[] } } =
       baselineOnlySummary();
@@ -1873,7 +1900,7 @@ describe("advisory-ID baseline", () => {
       .toMatchObject({ exitCode: 4, checks: { audit: "unlisted" } });
     expect(runWorkflowStep(4, summary).status).toBe(0);
   });
-  // Code r10 P3-2: a baseline-only exit 4 lets a prerelease publish, so the
+  // A baseline-only exit 4 lets a prerelease publish, so the
   // #191 baseline may waive transitive findings only.
   it("never lets the #191 baseline waive an advisory that is high or critical on a direct dependency", () => {
     const listed = "GHSA-23hp-3jrh-7fpw";
@@ -2668,7 +2695,7 @@ describe("candidate copies hidden in the installed tree", () => {
     lockPlugin(fixture, { "dist/node_modules/fixture/package.json": '{"name": "fixture",' });
     const result = fixture.run();
     expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain(carried(plugin, `${plugin}/dist/node_modules/fixture`));
+    expect(result.stderr).toContain(`cannot read package.json carried in the archive of ${plugin}: ${plugin}/dist/node_modules/fixture/package.json: `);
   });
 
   it.each([["dacs", "dist/node_modules"], ["dacs-node", "lib/inner/node_modules"]])(
@@ -3492,13 +3519,15 @@ describe("acceptance failure class", () => {
     expectClass("audit-policy", 1, audit === undefined ? {} : { "npm-audit.json": audit }, "functional");
   });
   const dependencyReport = (passed: boolean) => JSON.stringify({ schema: "dacs-registry-dependency-policy/v1", passed,
-    violations: passed ? [] : ["candidate package did not resolve through the isolated registry: node_modules/x"] });
+    violations: passed ? [] : [{ location: "node_modules/x", field: "resolved", value: null }] });
   it.each([
     ["no report", "functional", {}],
     ["an unparsable report", "functional", { "dependency-policy.json": "{" }],
     ["a report of another schema", "functional", { "dependency-policy.json": JSON.stringify({ schema: "x", passed: false, violations: ["v"] }) }],
     ["a report whose verdict contradicts its violations", "functional", { "dependency-policy.json": JSON.stringify({
       schema: "dacs-registry-dependency-policy/v1", passed: false, violations: [] }) }],
+    ["a report with a malformed violation", "functional", { "dependency-policy.json": JSON.stringify({
+      schema: "dacs-registry-dependency-policy/v1", passed: false, violations: ["node_modules/x"] }) }],
     ["a passing report", "functional", { "dependency-policy.json": dependencyReport(true) }],
     ["a rejecting report", "policy", { "dependency-policy.json": dependencyReport(false) }],
   ])("classifies a dependency-policy stop with %s as %s", (_label, failureClass, files) => {
@@ -3543,6 +3572,14 @@ describe("acceptance failure class", () => {
     expect(run("--record", summaryPath).stderr).toContain("(network failure)");
   });
 
+  it.each(["1", "3", "4", "5"])("annotates a stage that failed with exit status %s", exitCode => {
+    const stage = mkdtempSync(join(tmpdir(), "dacs-registry-annotation-"));
+    scratch.push(stage);
+    const result = failureSummaryCli(stage, "consumer", exitCode);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain(`failure::stopped at stage consumer with exit ${exitCode}`);
+  });
+
   // Review D-11 and cold F4: an exit status that is not a failed shell status is refused before anything is removed.
   it.each([["0"], ["256"], ["1.5"], ["abc"], [""], ["01"], ["-1"], []])("refuses exit status %j and keeps the earlier summary", (...exit) => {
     const stage = mkdtempSync(join(tmpdir(), "dacs-registry-exit-"));
@@ -3577,8 +3614,8 @@ describe("acceptance failure class", () => {
     return { stage, policy };
   };
 
-  // Daybreak r9 P3: a report whose advisory title carries a network phrase was
-  // classed network and invited a pointless rerun; it is not a policy result either.
+  // A network phrase in an advisory title must not class the stop as a network
+  // failure, which would invite a pointless rerun; it is not a policy result either.
   it("classifies a stop on an incomplete report as functional, whatever text its advisories carry", () => {
     const { stage, policy } = auditStage(rejectedReport, auditLock({}));
     expect(policy.status).not.toBe(0);
@@ -3663,6 +3700,6 @@ describe("run-local cleanup ownership", () => {
   });
   it("removes the unique registry name even when Docker fails during start", async () => {
     const { result, commands } = await runToConsumerStage(false, true);
-    expect(result.status, result.stderr).toBe(17); expect(readFileSync(commands, "utf8")).toMatch(/^rm --force dacs-registry-/m);
+    expect(result.status, result.stderr).toBe(17); expect(readFileSync(commands, "utf8")).toMatch(/^rm --force --volumes dacs-registry-/m);
   }, 30000);
 });

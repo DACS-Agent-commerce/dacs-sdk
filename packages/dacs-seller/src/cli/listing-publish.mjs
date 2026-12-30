@@ -5,7 +5,7 @@
 // Listing CREATE's dispatch history (listing-create-history.mjs): when a send may have reached the node it reads back, and a
 // CREATE the node does not have goes out again as the same signed bytes once it is due; it sends the retained CREATE when nothing
 // may have reached the node or after a usable confirmation, and refuses otherwise. It signs a second CREATE only for a first one
-// that can never land, because another transaction used its account number, and only with a new approval. With a stored
+// proven never to have run through its own closed execution window, and only with a new approval. With a stored
 // stage 5 it reads the Listing back and reports it; with no stage and the Listing already on chain it adopts it. After the report
 // it posts the unsigned Directory hint (directory-hint.mjs) when seller.json names a Directory, and reports the hint's outcome
 // without changing the command's.
@@ -15,7 +15,7 @@ import { WireError, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { createEffectHistory } from '../dacs/effect-history.mjs';
 import { assertListingFitsStorage, attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle, identityBundleAtSignedSize, isReportableTitle,
-  logicalListingAddress, normalizeDemAmount, purchaseSupport } from '../dacs/listing.mjs';
+  logicalListingAddress, normalizeDemAmount, purchaseSupport, rebuildListingDraft } from '../dacs/listing.mjs';
 import { SELLER_WALLET_LANE } from '../devnet-demo/artifact-anchor.mjs';
 import { authenticatedListingReadback } from '../devnet-demo/listing.mjs';
 import { createPassiveListingReader } from '../devnet-demo/passive-listing-reader.mjs';
@@ -34,6 +34,8 @@ import { LISTING_HISTORY_SCAN_LIMIT, listingRefusal, publishListingStage, readLi
 import { assertRetainedKitSignaturesReusable, readRetainedListingPins, sellerNodeConnection } from './seller-composition.mjs';
 import { resolveServiceReportSize } from './service-producer.mjs';
 
+// The exit status of a run that has printed its own refusal.
+const EXIT_REFUSED = 1;
 const PUBLISHED_STAGE = 5;
 // A new Listing's validity starts this long before its presentation and lasts NEW_LISTING_VALIDITY_MS.
 const NOT_BEFORE_LEAD_MS = 60_000;
@@ -80,6 +82,9 @@ async function sameTerms(listing, config, claim) {
  * the purchased report cannot carry (empty or over 200 characters). Returns nothing.
  */
 export function assertTp1ListingTerms(terms) {
+  if (!Number.isSafeInteger(terms.deadlineSecAfterCommit) || terms.deadlineSecAfterCommit < 61) {
+    throw new SellerConfigError('seller_config_invalid', 'listing.deadlineSecAfterCommit');
+  }
   let origin = null;
   try { origin = new URL(terms.publicEndpoint).origin; } catch { /* refused below */ }
   if (!isPublicEndpoint(terms.publicEndpoint) || origin !== terms.publicEndpoint) throw new SellerConfigError('seller_config_invalid', 'publicOrigin');
@@ -130,7 +135,7 @@ async function assertSameAttempt([intent], config, claim) {
 }
 
 // The Listing draft of stage 1's `intent` with `identityBundle` as its seller's identity.
-const intentDraft = ({ terms, listingVersion, notBefore, notAfter }, identityBundle) => buildListingDraft({ ...terms, identityBundle, listingVersion, notBefore, notAfter });
+const intentDraft = ({ terms, listingVersion, notBefore, notAfter }, identityBundle) => rebuildListingDraft({ ...terms, identityBundle, listingVersion, notBefore, notAfter });
 
 // Publishes stage 1 of a new Listing at `version`: one clock reading gives the presentation time and the validity, and the
 // unsigned identity bundle and its presentation message are built from it. Nothing is signed. A Listing too large to store
@@ -139,7 +144,8 @@ async function publishIntent({ dataDirectory, config, claim }, terms, version) {
   const { listingId } = config.listing, presentedAt = Date.now(), notBefore = presentedAt - NOT_BEFORE_LEAD_MS;
   const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: addressForClaim(claim), presentedAt, sessionSeed: `dacs-seller-listing:${listingId}:${version}` });
   const intent = { listingVersion: version, terms, presentedAt, notBefore, notAfter: notBefore + NEW_LISTING_VALIDITY_MS, unsignedIdentityBundle: bundle, bundleHash, message };
-  await assertListingFitsStorage(intentDraft(intent, identityBundleAtSignedSize(bundle)));
+  const draft = buildListingDraft({ ...terms, identityBundle: identityBundleAtSignedSize(bundle), listingVersion: version, notBefore, notAfter: intent.notAfter });
+  await assertListingFitsStorage(draft);
   earlyPublicationRunning(dataDirectory);
   await publishListingStage(dataDirectory, listingId, 1, intent);
 }
@@ -232,7 +238,8 @@ async function publishStoredStages(run, effects) {
   }
   earlyPublicationRunning(dataDirectory);
   let published;
-  try { published = await effects.publisher(draft); } catch (error) {
+  // The draft is stage 3's stored one; publishIntent checked the text of a new one.
+  try { published = await effects.publisher(draft, draft); } catch (error) {
     // The core reports a refused CREATE, as while an earlier write holds the wallet, as an indeterminate publication. No room in the
     // wallet journals is reported as itself, and once the command was asked to stop, the stop is the cause.
     if (error?.cause?.code === 'seller_wallet_journal_full') throw error.cause;
@@ -307,7 +314,8 @@ async function reportDirectoryHint(stdout, { directoryOrigin, listing }, claim, 
 
 /**
  * Publishes the Listing seller.json in `dataDirectory` describes, or confirms or adopts the one already published, and writes
- * `listing: <logical address>` and `version: <listing version>` to `stdout`. When seller.json names a `directoryOrigin`, it then
+ * `listing: <logical address>` and `version: <listing version>` to `stdout`. If another job's commitment is pending, it reports
+ * the held write and returns without publishing. When seller.json names a `directoryOrigin`, a completed publication then
  * posts the unsigned Directory hint, after the lock is released, and writes one JSON line: `{"directoryHint":"registered"}` or
  * `{"directoryHint":"already-registered"}`, `{"code":"directory_hint_failed","cause":...}` or, if the guard was turned off
  * meanwhile, `{"code":"kit_operation_guard_off","entry":"postDirectoryHint"}`; none of them changes the command's result.
@@ -350,6 +358,11 @@ export async function runListingPublish({ dataDirectory, stdout, identity, autho
     published = await settlePublication({ dataDirectory, config, claim, identity, lock, authorize, railAuthority, readDeploymentEvidence, readPackagedListingEvidence,
       connection, reader, scanOwnedListings, onNotSentWallet: (state) => { notSentWallet = state; } });
   } catch (error) {
+    const pending = error?.cause?.cause?.pendingCommitment;
+    if (error?.code === 'listing_publication_unresolved' && /^[a-f0-9]{64}$/.test(pending)) {
+      stdout.write(`Listing publication pending. The wallet awaits readback of commitment ${pending}. Run the seller to reconcile it, then retry publication.\n`);
+      return EXIT_REFUSED;
+    }
     if (error?.code === 'listing_publication_unresolved' && NOT_SENT_DETAILS.has(error.detail)) {
       stdout.write(notSentWallet === 'free' ? NOT_SENT_TEXT : notSentWallet === 'held' ? NOT_SENT_HELD_TEXT : NOT_SENT_UNKNOWN_TEXT);
     }

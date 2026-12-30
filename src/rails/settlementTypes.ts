@@ -75,8 +75,11 @@ export interface SettleResult {
   /** Authenticated native DEM network fee the chain debited from the payer, in integer OS. */
   networkFeeOs?: string;
   /**
-   * The fee the native DEM transaction record declares, in integer OS; sent
-   * only with `networkFeeOs`. It can differ from what the chain debits.
+   * The fee the native DEM confirmation declares, in integer OS: its
+   * `gas_operation.fees`, or the transaction's `transaction_fee` only when
+   * `gas_operation` is null/undefined. Malformed present gas-operation data is
+   * refused. Sent only with `networkFeeOs`. It can differ from what the chain
+   * debits.
    */
   recordFeeOs?: string;
   /** Durable raw x402 settlement-response input used to re-derive its receipt hash. */

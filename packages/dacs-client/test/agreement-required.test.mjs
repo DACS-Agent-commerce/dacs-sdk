@@ -11,6 +11,7 @@ const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld, transferContent, NOW, IDENTITY } = await import('./helpers/retained-native-lane-world.mjs');
 const { OFFLINE_AGREEMENT_MODE, createPurchaseChallenges, createSqlitePurchaseStore } = await import('../src/index.mjs');
 const { approvalBinding } = await import('../src/purchases.mjs');
+const { withTransaction } = await import('../src/dacs/transfer-record.mjs');
 const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transactions.mjs');
 
 const TERMS_HASH = 'd'.repeat(64), PAYMENT_HASH = 'b'.repeat(64), KEY = 'TEST-stored';
@@ -153,8 +154,10 @@ test('prepareHandoff answers a stored broadcast_reported or payment_uncertain pa
 // The node reports the handed-out payment as included under PAYMENT_HASH.
 function paymentLands(w, purchase) {
   const coords = w.coordinates.get(purchase.operationId);
-  w.node.answer(PAYMENT_HASH, { observation: { status: 'included', txHash: PAYMENT_HASH, payer: coords.from, payee: coords.target, amountOs: coords.amountOs, blockNumber: 7 },
-    body: { hash: PAYMENT_HASH, status: 'confirmed', blockNumber: 7, content: transferContent(coords) } });
+  const body = { hash: PAYMENT_HASH, status: 'confirmed', blockNumber: 7, content: transferContent(coords) };
+  const observation = withTransaction({ status: 'included', execution: 'executed', nonce: coords.expectedNonce,
+    txHash: PAYMENT_HASH, payer: coords.from, payee: coords.target, amountOs: coords.amountOs, blockNumber: 7 }, body);
+  w.node.answer(PAYMENT_HASH, { observation, body });
 }
 const REPORTS = [
   ['reportWalletResult', (w, purchase) => w.service.reportWalletResult({ ...purchase, txHash: PAYMENT_HASH })],

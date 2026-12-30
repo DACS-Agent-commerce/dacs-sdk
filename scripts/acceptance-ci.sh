@@ -32,13 +32,20 @@ case "${1-}" in
     ;;
   drift)
     if ! test -f "$summary"; then
-      echo '::warning title=Registry audit advisory drift::No acceptance summary; advisory-ID drift was not evaluated.'
-      if [ "$DACS_UNLISTED_ADVISORIES" = fail ]; then exit 1; fi
+      missing='title=Registry audit advisory drift::No acceptance summary; advisory-ID drift was not evaluated.'
+      if [ "$DACS_UNLISTED_ADVISORIES" = fail ]; then
+        echo "::error $missing"
+        exit 1
+      fi
+      echo "::warning $missing"
       exit 0
     fi
     status=0
     node scripts/registry-container-disposition.mjs --audit-drift "$summary" || status=$?
-    if [ "$DACS_UNLISTED_ADVISORIES" = fail ]; then exit "$status"; fi
+    if [ "$DACS_UNLISTED_ADVISORIES" = fail ] && [ "$status" -ne 0 ]; then
+      echo "::error title=Registry audit advisory drift::The enforced advisory-ID drift check failed (exit $status)."
+      exit "$status"
+    fi
     ;;
   summary)
     node --input-type=module - "$summary" <<'NODE'

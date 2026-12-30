@@ -1,9 +1,11 @@
+import { networkInfo } from './helpers/network-info.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { nodeInclusionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { createEffectHistory, nativeWalletLaneKey } from '../src/wallet/effect-history.mjs';
 import { createDemosChainReader } from '../src/dacs/chain.mjs';
@@ -96,8 +98,8 @@ for (const [name, edit] of [
 
 // The retained transfer read starts from the signed bytes the wallet's history kept for one saved payload, not from a hash.
 test('the retained transfer read writes nothing and refuses a row with other bytes', async t => {
-  const w = durableWorld(t), { transaction: { content } } = w, { pins } = w.source, bound = await w.source.observeBinding();
-  const lane = address => nativeWalletLaneKey(pins, address), tx = { hash: HASH, content: structuredClone(content) }, text = JSON.stringify(tx);
+  const w = durableWorld(t), { signed: { content } } = w, { pins } = w.source, bound = await w.source.observeBinding();
+  const lane = address => nativeWalletLaneKey(pins, address), tx = w.signed, text = JSON.stringify(tx);
   const record = address => createEffectHistory({ journal: w.journal }).append({ lane: lane(address), artifactHash: createHash('sha256').update(text).digest('hex'), passId: 'p1', state: 'signed',
     operationId: 'TEST-lease', pinVersion: pins.pinVersion, bytes: Buffer.from(text).toString('base64') });
   const read = (from = content.from, options) => w.source.chainReader().observeRetainedTransfer({ from, payload: { content: structuredClone(content) } }, options);
@@ -274,11 +276,14 @@ test('passive readback rejects a corrupted retained network binding and releases
 });
 
 // Non-included results need no intent.
-for (const [name, options, status] of [['pending', { state: 'pending' }, 'pending'], ['unknown', { state: 'unknown' }, 'not-found'],
-  ['failed', { state: 'failed' }, 'failed'], ['failed status and body', { state: 'failed', status: 'failed' }, 'failed'],
+for (const [name, options, status, committed] of [['pending', { state: 'pending' }, 'pending'], ['unknown', { state: 'unknown' }, 'not-found'],
+  ['failed', { state: 'failed', status: 'failed' }, 'failed', true],
+  ['failed status and confirmed body', { state: 'failed', status: 'confirmed' }, 'unavailable'],
+  ['failed status and body', { state: 'failed', status: 'failed' }, 'failed'],
   ['included status and failed body', { state: 'included', status: 'failed' }, 'invalid']]) {
   test(`passive ${name} readback returns the core result with no intent`, async t => {
     const w = await memoryWorld(t, options, { seed: false });
+    if (committed) w.statusAnswer = nodeInclusionAnswer(w.transaction, { state: 'failed' });
     assert.equal((await passive(w)).status, status);
     await assertUnchanged(w, []);
   });
@@ -298,11 +303,13 @@ for (const stage of ['broadcast-started', 'broadcast-accepted', 'broadcast-answe
 // The shared transfer reader keeps per-request timeouts only.
 test('the shared reader has no whole-observation deadline over slow healthy requests', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
+  const payment = await memoryWorld(t, {}, { seed: false });
   const reader = createDemosChainReader({ rpcUrl: 'https://rpc.invalid/', network: 'testnet', timeoutMs: 1000, fetchImpl: async (_url, options) => {
     const { message } = JSON.parse(options.body).params[0];
     await new Promise(resolve => setTimeout(resolve, 600));
     if (message === 'getTransactionStatus') return json({ state: 'included', blockNumber: 7 });
-    if (message === 'getTxByHash') return json({ hash: HASH, status: 'confirmed', blockNumber: 7, content: { type: 'native', from: OTHER, from_ed25519_address: OTHER, nonce: 7, to: PAYEE, amount: '1000000000', data: ['native', { nativeOperation: 'send', args: [PAYEE, '1000000000'] }] } });
+    if (message === 'getTxByHash') return json(payment.transaction);
+    if (message === 'getNetworkInfo') return json(networkInfo());
     return json({ number: 7, status: 'confirmed', content: { ordered_transactions: [HASH], timestamp: NOW / 1000 } });
   } });
   const outcome = await drive(t, reader.observeTransfer(HASH), 600);
@@ -530,7 +537,7 @@ test('close aborts an in-flight passive read and waits for it', async t => {
 test('close ends a running retained transfer read at once and waits for it', async t => {
   let reached; const arrived = new Promise(resolve => { reached = resolve; });
   const w = durableWorld(t, { onFetch: message => { if (message === 'getTransactionStatus') { reached(); return new Promise(() => {}); } } });
-  const { content } = w.transaction, { pins } = w.source, text = JSON.stringify({ hash: HASH, content });
+  const { content } = w.signed, { pins } = w.source, text = JSON.stringify(w.signed);
   await createEffectHistory({ journal: w.journal }).append({ lane: nativeWalletLaneKey(pins, content.from), artifactHash: createHash('sha256').update(text).digest('hex'),
     passId: 'p1', state: 'signed', operationId: 'TEST-lease', pinVersion: pins.pinVersion, bytes: Buffer.from(text).toString('base64') });
   const before = await w.journal.entries(), retained = () => w.source.chainReader().observeRetainedTransfer({ from: content.from, payload: { content } });

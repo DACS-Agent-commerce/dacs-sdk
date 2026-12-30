@@ -409,3 +409,20 @@ test('a session is dropped at lookup for each of terminal purchase, abandoned pu
   await control.start();
   assert.equal(control.p.discovery.reads.length, 1, 'active control');
 });
+
+for (const restart of [false, true]) {
+  test(`a seller that is not ready after begin leaves the purchase pending ${restart ? 'after restart' : 'on the first answer'}`, async t => {
+    const s = await startWorld(t), before = s.p.get();
+    assert.ok(before.state.protocol.sessionBegin.claim);
+    s.w.state.discoveryReady = false;
+    await assert.rejects(s.start(), { code: 'seller_not_ready' });
+    if (restart) {
+      s.p.reopen();
+      assert.deepEqual(s.p.get(), before);
+      await assert.rejects(s.start(), { code: 'seller_not_ready' });
+    }
+    assert.equal(s.p.get().status, 'agreement_pending');
+    assert.deepEqual(s.p.get(), before);
+    assert.deepEqual([s.posts.length, s.w.state.signs.length], [0, 0]);
+  });
+}

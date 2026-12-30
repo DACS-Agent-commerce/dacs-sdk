@@ -105,10 +105,80 @@ for (const [label, signed, expected] of [
   const { receipt } = await read(f);
   assert.equal(await f.adapter.verifyReceipt(verifyInput(f, receipt, { deliveryBinding: expected })), 'invalid');
 });
+test('a readback without the expected delivery binding is refused by code', async () => {
+  const f = readbackFixture();
+  await assert.rejects(f.adapter.read(f.logicalAddress, { expectedWriter: seller.claim, expectedDeliveryBinding: binding }),
+    { code: 'invalid', message: 'native readback binds no delivery scope' });
+});
+test('verifyReceipt answers invalid for a missing or non-object input', async () => {
+  const f = readbackFixture();
+  assert.equal(await f.adapter.verifyReceipt(), 'invalid');
+  for (const input of [null, 7, {}]) assert.equal(await f.adapter.verifyReceipt(input), 'invalid');
+  assert.equal(f.calls.length, 0);
+});
 test('the signed delivery binding is valid', async () => {
   const f = readbackFixture({ metadata: { deliveryBinding: binding } });
   const { receipt } = await read(f);
   assert.equal(await f.adapter.verifyReceipt(verifyInput(f, receipt, { deliveryBinding: structuredClone(binding) })), 'valid');
+});
+
+test('the seller rechecks both fresh and retained receipts after a block gains a signature', async () => {
+  const f = readbackFixture();
+  const initial = { ...f.block.validation_data, round: 2, signatures: { a: 'one', b: 'two' } };
+  f.block.validation_data = structuredClone(initial);
+  const { receipt } = await read(f), saved = JSON.stringify(receipt);
+  const verify = value => f.adapter.verifyReceipt(verifyInput(f, value));
+  const recheck = () => f.adapter.recheck(receipt, { expectedWriter: seller.claim });
+  assert.equal(await verify(receipt), 'valid');
+  assert.equal((await recheck()).status, 'present');
+  for (const [key, value] of [['c', 'three'], ['d', 'four']]) {
+    f.block.validation_data.signatures[key] = value;
+    assert.equal(await verify(receipt), 'valid');
+    assert.equal((await recheck()).status, 'present');
+    const restarted = readbackFixture({ signedTransaction: f.signed });
+    restarted.block.validation_data = structuredClone(f.block.validation_data);
+    const restored = JSON.parse(saved);
+    assert.equal(await restarted.adapter.verifyReceipt(verifyInput(restarted, restored)), 'valid');
+    assert.equal((await restarted.adapter.recheck(restored, { expectedWriter: seller.claim })).status, 'present');
+    assert.equal(JSON.stringify(restored), saved);
+  }
+  const grown = structuredClone(f.block.validation_data);
+  const reject = async value => {
+    assert.equal(await verify(value), 'invalid');
+    await assert.rejects(f.adapter.recheck(value, { expectedWriter: seller.claim }), { code: 'invalid' });
+  };
+  const proof = JSON.parse(Buffer.from(receipt.evidence.value, 'base64url'));
+  for (const changed of [
+    { ...proof, finalityProofHash: '0'.repeat(64) },
+    { ...proof, finalityProofHash: sha256Hex(canonicalize({ ...initial, signatures: {} })) },
+    { ...proof, signedTransactionHash: '0'.repeat(64) }, { ...proof, extra: true },
+  ]) {
+    const value = Buffer.from(canonicalize(changed)).toString('base64url');
+    await reject({ ...receipt, evidence: { ...receipt.evidence, value } });
+  }
+  for (const [field, other] of [['number', 2], ['hash', 'b'.repeat(64)]]) {
+    const original = f.block[field];
+    f.block[field] = other;
+    await reject(receipt);
+    f.block[field] = original;
+  }
+  const fresh = await read(f);
+  assert.deepEqual(fresh.receipt.blockRef, receipt.blockRef);
+  assert.notEqual(fresh.receipt.evidence.value, receipt.evidence.value);
+  assert.equal(await verify(fresh.receipt), 'valid');
+  const extra = Object.fromEntries(Array.from({ length: 63 }, (_, i) => ['extra' + i, 'sig']));
+  for (const proof of [
+    { ...grown, signatures: { a: 'one', renamed: 'two', c: 'three' } }, { ...grown, signatures: {} },
+    { ...grown, signatures: { ...initial.signatures, ...extra } }, { ...grown, extra: true }, { ...grown, round: 3 },
+    { ...initial, signatures: { b: 'two' } }, { ...initial, signatures: { a: 'one', b: 'other' } },
+    { ...initial, round: 3 }, { ...initial, chainIdentity: 'different' }, { ...initial, extra: true }, {}, null,
+  ]) {
+    f.block.validation_data = proof;
+    assert.equal(await verify(receipt), 'invalid');
+  }
+  f.block.validation_data = initial;
+  assert.equal(await verify(receipt), 'valid');
+  assert.equal(JSON.stringify(receipt), saved);
 });
 
 test('the original signed projection verifies a receipt and a projection for another transaction does not', async () => {

@@ -1,4 +1,9 @@
 import { admitRawJson, RawJsonAdmissionError } from '@kynesyslabs/dacs/canonical';
+
+// Count the original response bytes across pages, including whitespace and escapes.
+const responseBytes = new WeakMap();
+export const responseBytesOf = answer => responseBytes.get(answer);
+
 // Bounded outbound JSON requests: fixed origin, no redirects, hard timeout,
 // post-decompression byte cap, no ambient credentials. Failures are typed so
 // callers can distinguish "timeout" and "unavailable" from "invalid". A
@@ -14,6 +19,10 @@ export class OutboundError extends Error {
     if (code !== undefined) this.code = code;
   }
 }
+
+// A program GET received a reply. A lost connection or a timeout cannot be settled by listing.
+export const isStorageProgramReply = error => error instanceof OutboundError && (error.status === 404 || error.status === 500 ||
+  (error.kind === 'invalid' && error.status === undefined));
 
 /** The `code` of the OutboundError for a reply whose declared or streamed size passes the request's byte limit. */
 export const RESPONSE_BYTE_LIMIT = 'response_byte_limit';
@@ -135,7 +144,9 @@ export async function fetchBoundedJson(url, { fetchImpl = globalThis.fetch, meth
   try {
     // Use the same budget for the stream and exact-byte CF-5 admission:
     // Directory permits 10,000,000 bytes; RPC and other reads use less.
-    return admitRawJson(bytes, { maxBytes });
+    const answer = admitRawJson(bytes, { maxBytes });
+    if (answer !== null && typeof answer === 'object') responseBytes.set(answer, bytes.byteLength);
+    return answer;
   } catch (cause) {
     if (cause instanceof RawJsonAdmissionError) {
       const error = new OutboundError('invalid', cause.message);

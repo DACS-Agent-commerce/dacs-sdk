@@ -8,6 +8,7 @@ import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, openWireEnvelope, wir
 import { DELEGATED_COMMAND_ROUTES } from './seller-delegated-capabilities.mjs';
 import { delegatedSessionRows } from './seller-delegated-keys.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
+import { checkStoredSuspension } from './stored-payment-suspension.mjs';
 
 const { refuse, isPlainObject, exactKeys } = delegatedSessionRows;
 
@@ -19,6 +20,12 @@ export const SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH = 8192;
 export const REPLAY_ONLY_HEADER = 'x-dacs-replay-only';
 const DERIVED_REQUEST_HEADER = 'x-dacs-derived-request';
 const ANSWER_KEYS = ['status', 'text', 'derivedHeader', 'peerHeader'];
+const SESSION_ANSWER_HEADER = 'x-dacs-session-answer';
+// The answer of a late payment report, which no session key signed a request for: it carries the seller's session proof alone.
+const LATE_ANSWER_KEYS = ['status', 'text', 'sessionAnswer'];
+const isLateAnswer = (result) => exactKeys(result, LATE_ANSWER_KEYS) && result.status === 200 && typeof result.text === 'string'
+  && Buffer.byteLength(result.text) <= DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes
+  && typeof result.sessionAnswer === 'string' && result.sessionAnswer.length <= DACS_SELLER_HTTP_LIMITS.maxHeaderLength;
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
@@ -60,11 +67,13 @@ function writableAnswer(result, freshPass) {
  * unsigned answer `{ status, text, creditOk, pass }`, `assertAnswerable(res, request)` is a co-signature pass's recheck, `write(res,
  * status, headers, text)` writes an answer and `refuseUnsigned(res, error)` writes a refusal. `command` is null (every command is
  * refused) or `command(ctx)`, resolving with `{ status, text, derivedHeader, peerHeader }` and, on a replayed answer that carries the
- * Agreement co-signature, `answerPass`. `handlers` maps delegated Base paths to `handler(ctx) -> { status, text }`. Returns a frozen
+ * Agreement co-signature, `answerPass`; for a payment reported after its session ended it resolves with `{ status, text, sessionAnswer }`,
+ * written with that proof and neither of the two headers. `handlers` maps delegated Base paths to `handler(ctx) -> { status, text }`. Returns a frozen
  * `{ admitDelegatedBasePath({ path, dispatch }), serve(res, rawBody, body, { explicitResumeScope, replayOnly }) }`: the first refuses
  * a Base path unless `dispatch` is the spent grant of that path, and the second answers one admitted command, whose frozen context is
  * `{ rawBody, body, wire, agent, dispatchSellerCommand, signCommandAnswer, explicitResumeScope }` (the request's decoded scope
- * pointer, or null). A lookup's context also has `replayOnly: true`, and this mount signs its answer again (`lookupAnswer`). `routes`
+ * pointer, or null). A lookup's context also has `replayOnly: true`. `lookupAnswer` reuses an unexpired stored proof,
+ * signing the answer again only when the proof is absent or expired. `routes`
  * (default `DELEGATED_COMMAND_ROUTES`) lists the Base paths a handler may serve and a command may dispatch to. Throws a TypeError for
  * a malformed `delegatedCommands`.
  */
@@ -143,8 +152,14 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
     return { status, text, openedRequest: state.openedRequest };
   };
 
-  // Signs the final answer of this request's one opened request, once; a 200 only when its route's credit check passed.
-  const signCommandAnswer = async (state, { openedRequest, status, text }) => {
+  // Signs the final answer of this request's one opened request, once; a 200 only when its route's credit check passed. A final refusal
+  // (`refusal`, seller-delegated-command.mjs) is signed under the command's capability and with the `contextScopeHash` of its verified
+  // scope; one stored before (`refusal` has its row's `derivedHeader` and `peerHeader` too) is signed for its archived request, as a
+  // lookup's answer is.
+  const signCommandAnswer = async (state, body, { openedRequest, status, text, refusal }) => {
+    const { contextScopeHash, ...stored } = refusal ?? {};
+    const evidence = refusal === undefined ? undefined : { capabilityDigest: sha256Hex(body.capability), contextScopeHash };
+    if (refusal !== undefined && openedRequest === undefined) return (await lookupAnswer(body, { status, text, ...stored }, evidence)).peerHeader;
     const opened = openedRequests.get(openedRequest);
     if (openedRequest !== state.openedRequest || opened === undefined || opened.signed || openedRequest.path !== opened.path
       || (status === 200 && (opened.status !== 200 || !opened.creditOk))) identityRequired();
@@ -154,16 +169,16 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
     passes.delete(openedRequest);
     // The answer signer reads the job's parties from the request's bootstrap scope, as the route did.
     const scope = wire.bootstrap?.enter(opened.header, opened.path);
-    try { return await auth.sign(openedRequest, status, text); } finally { scope?.end(); }
+    try { return await auth.sign(openedRequest, status, text, evidence); } finally { scope?.end(); }
   };
 
-  // `result`, the stored answer of a payment lookup, with a signature the buyer can still verify. The archived signed request, and the
-  // answer's archived signature if it has one, are authenticated first. The same answer is then signed again for that request, with a
-  // new life, although the request itself has run out: that is what a lookup is for. An answer the payment stored after its command
-  // was answered has no archived signature (`peerHeader` is null). Neither the request nor any CREATE is signed again.
-  const lookupAnswer = async (body, result) => {
+  // Authenticate the archived request on its own route and check any stored response proof.
+  // Reuse a current proof. For a missing or expired proof, sign the same answer for that request
+  // even after the request expires, passing the key's evidence for a stored final refusal.
+  // Neither the request nor any CREATE is signed again.
+  const lookupAnswer = async (body, result, evidence) => {
     const { envelope, request } = JSON.parse(Buffer.from(result.derivedHeader, 'base64url').toString('utf8'));
-    const { header } = encodeEnvelope(envelope), scope = wire.bootstrap?.enter(header);
+    const { header } = encodeEnvelope(envelope), scope = wire.bootstrap?.enter(header, body.body.route);
     try {
       const context = { binding: wire.binding, local: wire.local(), purchaseProfile: wire.tuple(body.scope.jobId) };
       const { payload } = await openWireEnvelope(header, 'request', { ...context, principal: body.scope.buyer, requireDelegation: true });
@@ -175,14 +190,23 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
         if (canonicalize(proof) !== canonicalize(expected)) identityRequired();
         if (proof.expiresAt > wire.now()) return result;
       }
-      return { ...result, peerHeader: await auth.sign(payload, result.status, result.text) };
+      checkStoredSuspension(result, payload);
+      return { ...result, peerHeader: await auth.sign(payload, result.status, result.text, evidence) };
     } finally { scope?.end(); }
+  };
+
+  // A read can time out while opening the request, checking its endpoint proof or signing the answer.
+  // None of those failures establishes an outcome for the buyer.
+  const unsignedFailure = (res, error) => {
+    const timedOut = SellerTransportError.isAuthorityTimeout(error);
+    return refuseUnsigned(res, timedOut ? new SellerTransportError('operation_uncertain', 503, { cause: error }) : error);
   };
 
   // Writes `result` once: directly, or inside the co-signature pass it carries (a replay's `answerPass`, or the fresh answer's pass
   // its signature took). A pass that refuses, or resolves without writing, gets only its refusal written.
   const writeAnswer = async (res, result, state) => {
-    const headers = { 'content-type': 'application/json', 'cache-control': 'no-store', [DACS_SELLER_HTTP_HEADER]: result.peerHeader, [DERIVED_REQUEST_HEADER]: result.derivedHeader };
+    const proof = isLateAnswer(result) ? { [SESSION_ANSWER_HEADER]: result.sessionAnswer } : { [DACS_SELLER_HTTP_HEADER]: result.peerHeader, [DERIVED_REQUEST_HEADER]: result.derivedHeader };
+    const headers = { 'content-type': 'application/json', 'cache-control': 'no-store', ...proof };
     const pass = result.answerPass ?? state.freshPass;
     if (pass === null) return write(res, result.status, headers, result.text);
     let written = false;
@@ -191,7 +215,7 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
       await pass.send({ recheck, write: () => { write(res, result.status, headers, result.text); written = true; } });
       if (!written) refuse('operation_uncertain', 503);
     } catch (error) {
-      if (!written) await refuseUnsigned(res, error);
+      if (!written) await unsignedFailure(res, error);
     }
   };
 
@@ -203,12 +227,14 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
       if (command === null) identityRequired();
       result = await command(Object.freeze({ rawBody, body, wire, agent,
         dispatchSellerCommand: (input) => dispatchSellerCommand(state, body.requestId, input),
-        signCommandAnswer: (input) => signCommandAnswer(state, input), explicitResumeScope, ...(replayOnly ? { replayOnly } : {}) }));
-      if (replayOnly) result = await lookupAnswer(body, result);
+        signCommandAnswer: (input) => signCommandAnswer(state, body, input), explicitResumeScope, ...(replayOnly ? { replayOnly } : {}) }));
+      const stored = result;
+      if (replayOnly) result = await lookupAnswer(body, stored);
+      checkStoredSuspension(stored);
     } catch (error) {
-      return await refuseUnsigned(res, error?.code === 'session_scope_refused' ? new SellerTransportError(error.code, 403) : error);
+      return await unsignedFailure(res, error?.code === 'session_scope_refused' ? new SellerTransportError(error.code, 403) : error);
     }
-    if (!writableAnswer(result, state.freshPass)) return res.destroy();
+    if (!isLateAnswer(result) && !writableAnswer(result, state.freshPass)) return res.destroy();
     return await writeAnswer(res, result, state);
   };
 

@@ -100,12 +100,27 @@ test('`readEvidence` keeps the retained payment projection and payment state on 
     ['a hash that is not of the signed bytes', () => {}, { ...structuredClone(created), content: { ...structuredClone(created.content), amount: 1 } }],
     ['an unrelated node transaction', () => { node.facts.tx = executedAnswer(signedCreate({ TEST: 'other' }, { writer: sellerWriter, logicalAddress: evidenceAddress, artifactKind: 'SettlementEvidence' })); }],
     ['an unconfirmed block', () => { node.facts.block.status = 'pending'; }],
+    ['a signature added between the payment evidence read and receipt check', () => {
+      node.trace.length = 0;
+      const proof = { ...node.facts.block.validation_data, round: 2, signatures: { a: 'one', b: 'two' } };
+      let first = true;
+      Object.defineProperty(node.facts.block, 'validation_data', { configurable: true, enumerable: true, get() {
+        if (!first) return { ...proof, signatures: { ...proof.signatures, c: 'three' } };
+        first = false;
+        return proof;
+      } });
+    }, created, true],
     ['a foreign error', () => { node.fail('getBlockByNumber', 500); }],
   ];
-  for (const [label, change, projection = created] of cases) await t.test(label, async () => {
+  for (const [label, change, projection = created, late] of cases) await t.test(label, async () => {
     const block = structuredClone(node.facts.block);
     change();
-    try { unestablished(await read(projection)); } finally { node.facts.tx = restoredTx(); node.facts.block = block; node.fail('getBlockByNumber', undefined); }
+    try {
+      const result = await read(projection);
+      unestablished(result);
+      // The CREATE passes, but this fixture has no matching DEM transfer.
+      if (late) assert.match(result.nativeReadStatus, /^payment-/);
+    } finally { node.facts.tx = restoredTx(); node.facts.block = block; node.fail('getBlockByNumber', undefined); }
   });
   for (const attribution of ['retained-payment-projection', 'seller-answer']) await t.test(`an injected source lookup error with the ${attribution} attribution`, async () => {
     const injected = new Error('TEST source read down');
@@ -119,7 +134,7 @@ test('`readEvidence` keeps the retained payment projection and payment state on 
   });
   // The same failures through the payment caller: a paid purchase keeps its
   // stored payment state and is never offered another payment.
-  for (const [label, change, projection = created] of cases) await t.test(`the payment caller keeps the paid purchase on ${label}`, async (t) => {
+  for (const [label, change, projection = created, late] of cases) await t.test(`the payment caller keeps the paid purchase on ${label}`, async (t) => {
     const world = designateCaller(t, { node, consumer, agreement, sellerWriter, paymentProjection: projection, tx: TX, observedAt: FIRST_OBSERVATION_MS });
     const block = structuredClone(node.facts.block);
     change();
@@ -127,6 +142,7 @@ test('`readEvidence` keeps the retained payment projection and payment state on 
       await world.service.recheck(world.operation, { verifiedAt: 'TEST', reportedTxHash: TX.txHash, observation: { observation: { blockNumber: TX.blockNumber } } });
       const stored = world.ops.get(world.operation.accountId, world.operation.id), before = world.operation.state.protocol;
       const reads = world.ops.history(world.operation.id).filter((event) => event.type === 'protocol_chain-readback');
+      if (late) assert.ok(node.sites().filter(site => site === 'getTransactionStatus').length > 2, 'the transfer was checked after the two CREATE reads');
       assert.equal(reads.length, 1, 'the caller reached the payment evidence read once');
       assert.equal(reads[0].data.outcome, 'indeterminate', 'the failure is indeterminate, not a seller contradiction');
       assert.equal(stored.status, 'settled_verified', 'the paid purchase keeps its status');

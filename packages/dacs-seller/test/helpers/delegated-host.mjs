@@ -15,11 +15,13 @@ import { listingPin } from '../../src/dacs/purchase-protocol.mjs';
 import { DELEGATED_COMMANDS_PATH } from '../../src/dacs/seller-delegated-commands.mjs';
 import { sellerContextScopeHash } from '../../src/dacs/seller-transport-auth.mjs';
 import { commandOf, derivedOf } from './delegated-command-world.mjs';
-import { KEY, seamedSellerHost } from './delegated-custody-fixture.mjs';
+import { KEY, seamedSellerHost, transportPath } from './delegated-custody-fixture.mjs';
 import { BEGIN_PATH, BOOTSTRAP_PATH, IDENTITY_PATH, LIFETIME_MS, PROOF_DOMAIN, jobOf } from './delegated-session-routes-world.mjs';
 import { fetchAsHost } from './listener-host.mjs';
-import { demToOs, nativePaymentWorld } from './native-payment-wire-fixture.mjs';
+import { nativePaymentWorld } from './native-payment-wire-fixture.mjs';
+import { demToOs } from './party-identity.mjs';
 import { signatureCommitmentSource, withCommitmentOnSignature } from './signature-commitment-options.mjs';
+import { askedToSign, orderState } from './undecided-answer.mjs';
 import { FIXTURE_PROFILE, TEST_CONNECTION, authorityReader } from './wire-authority-fixture.mjs';
 
 const DERIVED_HEADER = 'x-dacs-derived-request';
@@ -43,7 +45,8 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * of every host start before its routes are built, so a test may wrap its methods; `capabilities(built)` (none by default),
  * which returns the capabilities each host start takes in place of the world's own `built` ones; `ticking` (default false) as the native
  * world takes it, true for a clock that moves with real time; `stampedAt` (its default when absent) as
- * the native world takes it; `nativeOptions` (none by default), more options of the native world as it takes them; and `commitOnSignature` (default
+ * the native world takes it, and so does `deadlineSecAfterCommit`, the Listing's term; `nativeOptions` (none by default), more options of the native
+ * world as it takes them; and `commitOnSignature` (default
  * false), true to compose every start of the host with commitment on signature, so its capabilities and command path offer the
  * signature commitment route.
  *
@@ -78,22 +81,32 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * - `interceptNextBaseCall(method, replacement)`: the next call to the agent method `method` of `BASE_METHODS`, on this host or a
  *   restarted one, is counted in `counts.baseCalls` and answered by `replacement(...args)` (a throw propagates) in place of the method;
  *   every later call runs the method;
- * - `native`: the native payment world;
+ * - `native`: the native payment world, and `seller` its seller's claim;
+ * - `asked`: what the command path asked the key to sign, signed or not, in order (askedToSign), each with `state`, the job's `order` when
+ *   the key was asked;
+ * - `order(jobId)`: the state of a job's order at the seller, with the seller wallet's number and the CREATEs at the node (orderState);
  * - `agent()`: the seller agent of the host started last.
  * A session of another world is refused with a `TEST` error.
  */
 export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, listingNotAfterMs, maxReservationUnits, storeAgreement = true, vettedContext = null, sourceBinding = null,
-  onAgent, capabilities = (built) => built, ticking = false, stampedAt, commitOnSignature = false, nativeOptions = {} } = {}) {
+  commitmentDispatches,
+  onAgent, capabilities = (built) => built, ticking = false, stampedAt, commitOnSignature = false, deadlineSecAfterCommit, nativeOptions = {} } = {}) {
   if (typeof commitOnSignature !== 'boolean') throw new TypeError('TEST commitOnSignature is a boolean');
   if (commitOnSignature) withCommitmentOnSignature(t);
   let native = null, failing = null, pausing = null, intercepting = null, binding = null, sessionCount = 0, hostAgent = null, ordinary = false;
+  const asked = [];
   const counts = { proofReads: 0, discoveryReady: null, delegatedSignatures: 0, responseSignatures: 0, contextChallenges: 0, commandScopes: [], signatureCommitments: 0,
     baseCalls: Object.fromEntries(BASE_METHODS.map((name) => [name, 0])),
     get buyerTransfers() { return native.node.retain().transactions.filter(([, { content }]) => content.type === 'native' && content.from === native.buyerKey.address).length; },
     get evidenceSignatures() { return native.counts.evidenceSignatures; },
     get journalRows() { return readdirSync(join(native.dataDirectory, 'wire-journal')).filter((name) => JOURNAL_ATTEMPT.test(name)).length; } };
+  // Two independent passes can race over the same commands and wire journal under the host's single directory lease.
   const wrap = {
-    ...(commitOnSignature ? { hostSource: signatureCommitmentSource } : {}),
+    hostSource: (source) => (commitOnSignature ? signatureCommitmentSource(source) : source)
+      // A test that moves the clock after restart can wait for the real startup pass first.
+      .replace('    finishOpenPayments();', '    agent.initialPaymentPass = finishOpenPayments();')
+      .replace('createOpenPaymentPass({ agent, wire,', 'makePaymentPass({ agent, wire,')
+      .replace('const finishOpenPayments =', 'const makePaymentPass = options => { agent.newPaymentPass = () => createOpenPaymentPass(options); return agent.newPaymentPass(); }; const finishOpenPayments ='),
     endpointProof: (create, options) => create({ ...options,
       readDiscovery: async () => { counts.proofReads++; const bytes = await options.readDiscovery(); counts.discoveryReady = readyOf(bytes); return bytes; },
       handle: { ...options.handle, signDelegatedRequest: (input) => { const signed = options.handle.signDelegatedRequest(input); counts.delegatedSignatures++; return signed; } } }),
@@ -102,7 +115,16 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
       return { handlers: made.handlers, command: async (ctx) => {
         counts.commandScopes.push(ctx.explicitResumeScope);
         const answer = await made.command({ ...ctx,
-          signCommandAnswer: async (input) => { const header = await ctx.signCommandAnswer(input); counts.responseSignatures++; return header; } });
+          // A replay can stop before the command asks the key to sign the Base answer.
+          ...(commitmentDispatches && { dispatchSellerCommand: async (input) => {
+            const result = await ctx.dispatchSellerCommand(input);
+            if (input.path === COMMITMENTS) commitmentDispatches.push({
+              request: { route: input.path, requestId: input.requestId }, status: result.status,
+              answer: JSON.parse(result.text), state: order(input.jobId),
+            });
+            return result;
+          } }),
+          signCommandAnswer: async (input) => { const ask = askedToSign(input); asked.push({ ...ask, state: order(ask.request.jobId) }); const header = await ctx.signCommandAnswer(input); counts.responseSignatures++; return header; } });
         if (pausing === null) return answer;
         const held = pausing;
         pausing = null;
@@ -152,7 +174,7 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
     armed.resolve(running);
     throw new Error('TEST the host start failed after it started');
   };
-  native = await nativePaymentWorld(t, { publishSignedCreates, listingNotAfterMs, startHost, vettedContext, sourceBinding, ticking, stampedAt, ...nativeOptions });
+  native = await nativePaymentWorld(t, { publishSignedCreates, listingNotAfterMs, startHost, vettedContext, sourceBinding, ticking, stampedAt, deadlineSecAfterCommit, ...nativeOptions });
   const { listing, buyerKey: buyer } = native, seller = listing.seller.identity.presentedBy, pin = listingPin(listing);
   const fetch = fetchAsHost({ authority: new URL(listing.seller.publicEndpoint).host });
 
@@ -291,6 +313,7 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
     ordinary = true;
     try { await native.restart(); } finally { ordinary = false; }
   };
-  return { restart: () => native.restart(), restartOrdinary, session, payload, paymentTransfer, command, verifyPeer, lookupWith: native.lookupWith, createsAt: native.createsAt, counts,
+  const order = (jobId) => orderState(transportPath(native.dataDirectory), jobId, { number: native.node.accountNonce(native.sellerKey.address), creates: native.node.applied.length });
+  return { seller, asked, order, restart: () => native.restart(), restartOrdinary, session, payload, paymentTransfer, command, verifyPeer, lookupWith: native.lookupWith, createsAt: native.createsAt, counts,
     advance: native.advance, native, failNextStart, holdAfterCompletion, interceptNextBaseCall, agent: () => hostAgent };
 }

@@ -1,18 +1,16 @@
 // A seller CREATE the node may include after the wallet's own inclusion wait is
 // read back, never sent again, until a verified outcome, a closed authorization,
-// proven exclusion or 30 minutes after the wallet's answer. Exclusion is proven
-// only from the reference block R the transport keeps for this exact CREATE:
-// blocks R+1 and R+2 do not list it, the account nonce has not reached its nonce
-// and a last status read no longer knows it. Loopback fixtures only: the clock
-// moves only when the anchor waits between readbacks, and the chain's head moves
-// with that clock.
+// a completed window check or 30 minutes after the wallet's answer. The watch
+// checks every block from signed R through 11 past the higher reference, then
+// the account nonce and a last status read. The clock moves only when the
+// anchor waits between readbacks, and the chain's head moves with that clock.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { finalityCommitmentAddress } from '@kynesyslabs/dacs';
-import { anchorFixture, signSdkCreate } from './helpers/anchor-isolated-fixture.mjs';
+import { anchorFixture, recordCommitmentApprovals, signSdkCreate } from './helpers/anchor-isolated-fixture.mjs';
 
 const T0 = 1800000000000, JOB_ID = '01ARZ3NDEKTSV4RRFFQ69G5FAW';
-const WATCH_MS = 30 * 60_000, BLOCK_MS = 10_000, R = 100;
+const WATCH_MS = 30 * 60_000, BLOCK_MS = 10_000, R = 100, WINDOW = 11, LAST = R + WINDOW;
 const OTHER_HASH = 'e'.repeat(64);
 
 // One CREATE the wallet signs and the node accepts. Its readback answers pending,
@@ -28,6 +26,8 @@ async function lateWriteWorld({ blockMs = BLOCK_MS, onSleep = () => {}, onRecove
   const head = () => chain.start + Math.floor((clock - T0) / blockMs);
   const w = await anchorFixture({ signRpc: async () => 'TEST rpc authentication', now: () => clock,
     sleep: async (ms) => { sleeps.push(ms); clock += ms; onSleep(sleeps.length); } });
+  // The approval ledger keeps the operator's yes to this CREATE, as every real seller's does.
+  recordCommitmentApprovals(w);
   w.source.observeBinding = async () => {};
   w.source.binding = async ({ hash }) => {
     reads.push(hash);
@@ -42,6 +42,7 @@ async function lateWriteWorld({ blockMs = BLOCK_MS, onSleep = () => {}, onRecove
     if (rawReplaced !== undefined) return rawReplaced;
     const replaced = chain.answer?.(message, data);
     const response = replaced !== undefined ? replaced
+      : message === 'getNetworkInfo' ? { forks: { referenceBlockRoom10: { activated: true } } }
       : message === 'getAddressNonce' ? chain.accountNonce
       : message === 'getTransactionStatus' ? chain.status
       : message === 'getBlockByNumber' && data.blockNumber <= head()
@@ -55,7 +56,9 @@ async function lateWriteWorld({ blockMs = BLOCK_MS, onSleep = () => {}, onRecove
   };
   w.controls.reader.verifyReceipt = async () => 'valid';
   w.controls.request = async (request) => {
-    const signed = await signSdkCreate(request.transaction);
+    const tx = structuredClone(request.transaction);
+    tx.content.reference_block = R;
+    const signed = await signSdkCreate(tx);
     written = signed.hash;
     await w.journal.put('demo/wallet/lane', { stage: 'broadcast-accepted', hash: signed.hash, signedTransaction: signed });
     await w.sourceJournal.put(`source/${signed.hash}`, { stage: 'signed', hash: signed.hash, signedTransaction: signed });
@@ -73,20 +76,29 @@ async function lateWriteWorld({ blockMs = BLOCK_MS, onSleep = () => {}, onRecove
 const EXCLUDED = /no authenticated inclusion readback \(excluded: /;
 const UNRESOLVED = /no authenticated inclusion readback \(pending/;
 
-test('a CREATE whose blocks R+1 and R+2 do not list it is reported excluded once the chain reaches R+2, after one last status read', async () => {
+test('a CREATE whose blocks R to R+11 do not list it is reported excluded once the chain reaches R+11, after one last status read', async () => {
   const w = await lateWriteWorld();
   const out = await w.publish();
   assert.equal(out.status, 'indeterminate');
   assert.match(out.reason, EXCLUDED);
-  assert.equal(w.elapsed(), 2 * BLOCK_MS, 'the wait ends when block R+2 is confirmed');
-  assert.deepEqual(w.rpc.slice(-4), [R + 2, R + 1, 'getAddressNonce', 'getTransactionStatus'], 'the status read is the last read before exclusion');
-  assert.deepEqual([...new Set(w.rpc.filter((entry) => typeof entry === 'string'))].sort(), ['getAddressNonce', 'getTransactionStatus']);
+  assert.equal(w.elapsed(), WINDOW * BLOCK_MS, 'the wait ends when block R+11 is confirmed');
+  assert.deepEqual(w.rpc.slice(-WINDOW - 3), [...Array.from({ length: WINDOW + 1 }, (_, index) => LAST - index), 'getAddressNonce', 'getTransactionStatus'], 'the status read is the last read before exclusion');
+  assert.deepEqual([...new Set(w.rpc.filter((entry) => typeof entry === 'string'))].sort(), ['getAddressNonce', 'getNetworkInfo', 'getTransactionStatus']);
   assert.equal(w.captured.length, 1, 'one wallet request');
   assert.equal(w.recoveries.length, 1, 'only the first readback\'s existing recovery check');
   assert.equal(w.stage(), 'issued', 'the retained intent is unchanged');
 });
 
-test('a CREATE listed in block R+1 is not excluded when block R+2 does not list it', async () => {
+test('without a reported window the watch keeps reading until the CREATE is included', async () => {
+  const w = await lateWriteWorld({ onSleep: () => { if (w.elapsed() > WINDOW * BLOCK_MS) w.chain.included = true; } });
+  w.chain.answer = (message) => (message === 'getNetworkInfo' ? { forks: {} } : undefined);
+  const out = await w.publish();
+  assert.equal(out.status, 'present');
+  assert.equal(w.captured.length, 1);
+  assert.equal(w.recoveries.length, 1);
+});
+
+test('a CREATE listed in block R+1 is not excluded when no later block lists it', async () => {
   const w = await lateWriteWorld();
   w.chain.listsWrite.add(R + 1);
   const out = await w.publish();
@@ -97,17 +109,17 @@ test('a CREATE listed in block R+1 is not excluded when block R+2 does not list 
 });
 
 test('an inclusion seen once is remembered: a later read whose blocks no longer list the CREATE does not prove exclusion', async () => {
-  const w = await lateWriteWorld({ onSleep: (count) => { if (count === 5) w.chain.listsWrite.clear(); } });
-  w.chain.listsWrite.add(R + 2);
+  const w = await lateWriteWorld({ onSleep: () => { if (w.elapsed() > WINDOW * BLOCK_MS) w.chain.listsWrite.clear(); } });
+  w.chain.listsWrite.add(LAST);
   const out = await w.publish();
   assert.match(out.reason, UNRESOLVED);
   assert.equal(w.elapsed(), WATCH_MS);
-  assert.ok(w.reads.length > 5, 'read back after the listing went away');
+  assert.equal(w.chain.listsWrite.size, 0, 'read back after the listing went away');
 });
 
 test('the last status read turns a would-be exclusion into an inclusion, and the CREATE answers present once it reads back included', async () => {
-  const w = await lateWriteWorld({ onSleep: (count) => { if (count === 8) w.chain.included = true; } });
-  w.chain.status = { state: 'included', blockNumber: R + 2 };
+  const w = await lateWriteWorld({ onSleep: () => { if (w.elapsed() > (WINDOW + 1) * BLOCK_MS) w.chain.included = true; } });
+  w.chain.status = { state: 'included', blockNumber: LAST };
   const out = await w.publish();
   assert.equal(out.status, 'present', JSON.stringify(out));
   assert.equal(w.rpc.filter((entry) => entry === 'getTransactionStatus').length, 1, 'the inclusion is remembered after the status read');
@@ -123,7 +135,17 @@ test("after a recovery reconfirms the same bytes, exclusion is judged from the r
   const out = await w.publish();
   assert.equal(out.status, 'present', JSON.stringify(out));
   assert.equal(w.recoveries.length, 1);
-  assert.deepEqual([...new Set(w.blockReads())], [later + 2], 'blocks R+1 and R+2 of the first confirmation are never read');
+  assert.deepEqual([...new Set(w.blockReads())], [later + WINDOW], 'no block of the first confirmation\'s window is read');
+});
+
+test('a lower confirmation keeps the watch open through the signed reference plus 11', async () => {
+  const w = await lateWriteWorld();
+  w.chain.reference = R - 3;
+  const out = await w.publish();
+  assert.match(out.reason, EXCLUDED);
+  assert.equal(w.elapsed(), WINDOW * BLOCK_MS);
+  assert.equal(w.blockReads()[0], LAST);
+  assert.equal(w.stage(), 'issued');
 });
 
 test('a CREATE with no usable reference block is never reported excluded and ends unresolved at the bound', async () => {
@@ -159,16 +181,16 @@ test('a node read that fails or is oversized during the exclusion check proves n
   let checks = 0;
   const w = await lateWriteWorld();
   w.chain.answer = (message, data) => {
-    if (message !== 'getBlockByNumber' || data.blockNumber !== R + 2 || w.elapsed() < 2 * BLOCK_MS) return undefined;
+    if (message !== 'getBlockByNumber' || data.blockNumber !== LAST || w.elapsed() < WINDOW * BLOCK_MS) return undefined;
     checks++;
     if (checks === 1) throw new Error('TEST node read failed');
-    if (checks === 2) return { number: R + 2, status: 'confirmed', content: { ordered_transactions: Array.from({ length: 20_000 }, () => OTHER_HASH) } };
+    if (checks === 2) return { number: LAST, status: 'confirmed', content: { ordered_transactions: Array.from({ length: 20_000 }, () => OTHER_HASH) } };
     return undefined;
   };
   const out = await w.publish();
   assert.match(out.reason, EXCLUDED);
   assert.equal(checks, 3);
-  assert.equal(w.elapsed(), 2 * BLOCK_MS + 2 * 5_000, 'excluded at the first check whose reads succeed');
+  assert.equal(w.elapsed(), WINDOW * BLOCK_MS + 2 * 5_000, 'excluded at the first check whose reads succeed');
   assert.equal(w.captured.length, 1);
 });
 
@@ -253,20 +275,20 @@ const currentUnknownStatus = (checkedThroughBlock) => ({
   require_reply: false,
 });
 
-test('a current 404 unknown status excludes the CREATE only when checkedThroughBlock reaches R+2', async () => {
+test('a current 404 unknown status excludes the CREATE only when checkedThroughBlock reaches R+11', async () => {
   const w = await lateWriteWorld();
-  w.chain.rawAnswer = (message) => (message === 'getTransactionStatus' ? currentUnknownStatus(R + 2) : undefined);
+  w.chain.rawAnswer = (message) => (message === 'getTransactionStatus' ? currentUnknownStatus(LAST) : undefined);
   const out = await w.publish();
   assert.equal(out.status, 'indeterminate');
   assert.match(out.reason, EXCLUDED);
-  assert.equal(w.elapsed(), 2 * BLOCK_MS);
+  assert.equal(w.elapsed(), WINDOW * BLOCK_MS);
   assert.equal(w.captured.length, 1);
   assert.equal(w.stage(), 'issued');
 });
 
-test('a current 404 unknown status with checkedThroughBlock below R+2 does not exclude the CREATE', async () => {
+test('a current 404 unknown status with checkedThroughBlock below R+11 does not exclude the CREATE', async () => {
   const w = await lateWriteWorld();
-  w.chain.rawAnswer = (message) => (message === 'getTransactionStatus' ? currentUnknownStatus(R + 1) : undefined);
+  w.chain.rawAnswer = (message) => (message === 'getTransactionStatus' ? currentUnknownStatus(LAST - 1) : undefined);
   const out = await w.publish();
   assert.equal(out.status, 'indeterminate');
   assert.match(out.reason, UNRESOLVED);
@@ -275,11 +297,11 @@ test('a current 404 unknown status with checkedThroughBlock below R+2 does not e
 });
 
 for (const [label, badStatus] of [
-  ['extra member', { ...currentUnknownStatus(R + 2), unexpected: true }],
-  ['checkedThroughBlock as text', currentUnknownStatus(String(R + 2))],
+  ['extra member', { ...currentUnknownStatus(LAST), unexpected: true }],
+  ['checkedThroughBlock as text', currentUnknownStatus(String(LAST))],
   ['negative checkedThroughBlock', currentUnknownStatus(-1)],
-  ['another reason', { ...currentUnknownStatus(R + 2), extra: { reason: 'other' } }],
-  ['result 200 with checkedThroughBlock', { result: 200, response: { state: 'unknown', checkedThroughBlock: R + 2 }, extra: '', require_reply: false }],
+  ['another reason', { ...currentUnknownStatus(LAST), extra: { reason: 'other' } }],
+  ['result 200 with checkedThroughBlock', { result: 200, response: { state: 'unknown', checkedThroughBlock: LAST }, extra: '', require_reply: false }],
   ['result 404 with null', { result: 404, response: null, extra: { reason: 'not_found' }, require_reply: false }],
 ]) {
   test(`a malformed unknown status (${label}) never excludes the CREATE`, async () => {
@@ -293,14 +315,14 @@ for (const [label, badStatus] of [
   });
 }
 
-test('a CREATE that appears after two current 404 misses below R+2 is found present once', async () => {
+test('a CREATE that appears after two current 404 misses below R+11 is found present once', async () => {
   let statusMisses = 0;
   const w = await lateWriteWorld();
   w.chain.rawAnswer = (message) => {
     if (message !== 'getTransactionStatus') return undefined;
     statusMisses += 1;
     if (statusMisses === 2) w.chain.included = true;
-    return currentUnknownStatus(R + 1);
+    return currentUnknownStatus(LAST - 1);
   };
   const out = await w.publish();
   assert.equal(out.status, 'present', JSON.stringify(out));

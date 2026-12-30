@@ -38,8 +38,23 @@ test('a broadcast cut after the answer and before its intent record leaves both 
   await assertReadbackOnly(w, tx, [['intent', 'broadcast-started'], ['lane', 'broadcast-started']]);
 });
 
-test('a broadcast cut after its intent record and before its lane record leaves the answered intent and a started lane readback-only', async t => {
+test('a lane fault during the paired answer leaves both starts readback-only', async t => {
   const { w, tx, confirmation } = await broadcastCutAfterAnswer(t, answered('devnet/native-wallet/'));
+  await assert.rejects(w.broadcast(confirmation), cut);
+  await assertReadbackOnly(w, tx, [['intent', 'broadcast-started'], ['lane', 'broadcast-started']]);
+});
+
+test('a broadcast cut after its intent record and before its lane record leaves the answered intent and a started lane readback-only', async t => {
+  const { w, tx, confirmation } = await broadcastCutAfterAnswer(t);
+  const journal = w.journal(), pair = journal.putPaymentPair;
+  journal.putPaymentPair = async (lane, key, value, expected) => {
+    if (answered('devnet/native-wallet/')(lane, value)) {
+      // The old answer committed the intent before attempting the lane.
+      await journal.put(key, value);
+      throw new Error('TEST-journal-cut');
+    }
+    await pair(lane, key, value, expected);
+  };
   await assert.rejects(w.broadcast(confirmation), cut);
   await assertReadbackOnly(w, tx, [['intent', 'broadcast-accepted'], ['lane', 'broadcast-started']]);
 });

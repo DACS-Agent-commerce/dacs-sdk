@@ -105,43 +105,87 @@ export function selectedEffectEntry(p, route, payload) {
 const requestExpired = (refusal) => refusal?.status === 408 && refusal.error === 'peer_expired';
 // The seller's refusal when it already took this request under its nonce; its result is asked for under a new ID.
 const requestReplayed = (refusal) => refusal?.status === 409 && refusal.error === 'peer_request_replayed';
+// Closing the context does not decide a payment the buyer already made.
+const paymentContextClosed = (route, refusal) => route === DACS_SELLER_HTTP_PATHS.payments && refusal.status === 409
+  && (refusal.error === 'context_session_terminal' || refusal.error === 'context_job_closed');
 // The seller's refusal when its read of the buyer's anchored Agreement finds nothing yet. That request wrote no commitment.
 const agreementNotAnchored = (route, refusal) => route === DACS_SELLER_HTTP_PATHS.commitments && refusal?.status === 422 && refusal.error === 'agreement_not_anchored';
 
 /** The routes whose command is asked again after an answer without a result: the commitment and the payment. */
 const REASKED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.payments]);
-/** The shortest time from one send of a command the seller answered without a result to the next ask. */
+/** The shortest time from one send of a command the seller answered without a result, signed or not, to the next ask. */
 export const REASK_GAP_MS = 5_000;
+// Every ask `[requestId, entry]` of the command first saved under `firstId`, the latest saved first, and the request record of one.
+const asksOf = (p, firstId) => Object.entries(p.delegatedCommandHandoffs).filter(([requestId, entry]) => requestId === firstId || entry.reaskOf === firstId)
+  .sort(([, a], [, b]) => b.revision - a.revision);
+const requestRecord = (p, requestId) => p.sellerRequests?.[sessionRequestKey(requestId)];
 
 /**
  * Whether the seller's signed `refusal` of a command on `route` says only that the request got no result: any status of 500 or
  * higher, whatever its code, the 408 `peer_expired` or 409 `peer_request_replayed` of a commitment or a payment (the seller
- * already took that request, so its result is asked for under a new ID), and the 422 `agreement_not_anchored` of a commitment.
+ * already took that request), a payment's 409 `context_session_terminal` or `context_job_closed`, any payment 429, and the 422
+ * `agreement_not_anchored` of a commitment.
  * The command is then asked again under a new request ID. Any other refusal is final, and a withheld payment (cause
  * `explicit_resume_required`) waits for the buyer's own act.
  */
 export const refusedWithoutResult = (route, refusal) => REASKED_ROUTES.has(route) && refusal !== undefined && refusal.cause !== EXPLICIT_RESUME_REQUIRED
-  && (refusal.status >= 500 || requestExpired(refusal) || requestReplayed(refusal) || agreementNotAnchored(route, refusal));
+  && (refusal.status >= 500 || requestExpired(refusal) || requestReplayed(refusal) || paymentContextClosed(route, refusal)
+    || agreementNotAnchored(route, refusal) || (route === DACS_SELLER_HTTP_PATHS.payments && refusal.status === 429));
 
 /**
  * The answered handoff entry that holds back another ask of the command first saved under `firstId` on protocol state `p` at `time`,
- * or null when it may be asked now. An ask is held back while the latest answer to any of them gave no result and the latest send of
- * any of them is less than `REASK_GAP_MS` old. A send with no saved time, or with one later than `time`, holds nothing back.
+ * or null when it may be asked now. An ask is held back while the latest answer awaits evidence or gave no result and the latest send of
+ * any of them is less than `REASK_GAP_MS` old. With a save callback, use the check time as the start of the gap for
+ * sends in this group dated ahead of the clock. Requests without a saved time contribute no wait.
  */
-export function reaskHeldBack(p, firstId, time) {
-  const asks = Object.entries(p.delegatedCommandHandoffs).filter(([requestId, entry]) => requestId === firstId || entry.reaskOf === firstId)
-    .sort(([, a], [, b]) => b.revision - a.revision);
-  const [, answered] = asks.find(([, entry]) => entry.stage === 'answered') ?? [];
-  const sinceSent = time - Math.max(...asks.map(([requestId]) => p.sellerRequests?.[sessionRequestKey(requestId)]?.sentAt ?? 0));
-  return answered && refusedWithoutResult(answered.route, answered.refusal) && sinceSent >= 0 && sinceSent < REASK_GAP_MS ? answered : null;
+export function reaskHeldBack(p, firstId, time, remember) {
+  const asks = asksOf(p, firstId), [, answered] = asks.find(([, entry]) => entry.stage === 'answered') ?? [];
+  const delivery = answered?.answer?.result.answer?.delivery;
+  const waiting = answered?.route === DACS_SELLER_HTTP_PATHS.payments && delivery?.status === 'delivery-ready'
+    && delivery.evidencePublication === 'held-readback-only';
+  if (!answered || !(waiting || refusedWithoutResult(answered.route, answered.refusal))) return null;
+  const keys = asks.map(([id]) => sessionRequestKey(id));
+  const latest = Math.max(...keys.map((key) => p.sellerRequests?.[key]?.sentAt ?? -Infinity));
+  if (latest > time) {
+    const sellerRequests = { ...p.sellerRequests };
+    for (const key of keys) {
+      const record = sellerRequests[key];
+      if (record?.sentAt > time) sellerRequests[key] = { ...record, sentAt: time };
+    }
+    remember?.(sellerRequests);
+  }
+  return time - latest < REASK_GAP_MS ? answered : null;
 }
+
+/**
+ * How many milliseconds the next ask of the command first saved under `firstId` still waits at `time` because the answer to the latest
+ * send of any of its asks was the seller's unsigned undecided one, or null when it was not: a lost answer is not waited for. A send
+ * later than `time` leaves nothing to wait for.
+ */
+export function undecidedWait(p, firstId, time) {
+  const sends = asksOf(p, firstId).map(([requestId]) => requestRecord(p, requestId)).filter((record) => record?.sentAt !== undefined);
+  const [last] = sends.sort((a, b) => b.sentAt - a.sentAt);
+  if (!last?.undecided) return null;
+  return time < last.sentAt ? 0 : Math.max(0, last.sentAt + REASK_GAP_MS - time);
+}
+/** Whether the command saved under `requestId` was already sent again and that answer was undecided as well, so a new request ID asks next. */
+export function undecidedAgain(p, requestId) {
+  const record = requestRecord(p, requestId);
+  if (record?.undecided !== true) return false;
+  if (p.delegatedCommandHandoffs[requestId].route === DACS_SELLER_HTTP_PATHS.proposals) return record.previousUndecided === true;
+  return record.attempts - record.clearAttempts > 2;
+}
+/** The refusal of an ask made before the wait after an undecided answer is over: that answer's own code and status, with nothing sent. */
+export const stillUndecided = () => Object.assign(
+  new OperationError('seller_command_answer_invalid', 'the seller has not decided this command yet; a later check asks again and nothing was sent now', { unsignedStatus: 503 }),
+  { localWait: true });
 
 /**
  * Whether the command saved under `requestId` on protocol state `p` may have reached the seller. Saving a command counts one attempt
  * on its request record and each send one more; a send that ended before its first byte is cleared again.
  */
 export function mayHaveReachedSeller(p, requestId) {
-  const record = p.sellerRequests?.[sessionRequestKey(requestId)];
+  const record = requestRecord(p, requestId);
   return record === undefined || record.attempts - record.clearAttempts > 1;
 }
 
@@ -167,8 +211,52 @@ export async function runOrAskAgain({ requestId, run, refusalOf, sentBefore, adm
   return run(admitAgain(requestId));
 }
 
-/** What the buyer is told while its payment has no final answer; `why` says what the last ask came to. */
-export const paidAndOpen = (why) => `paid, delivery not confirmed yet; do not pay again (${why})`;
+// What a refusal says about the payment. Once it was handed out, nothing in the purchase's own rows proves that it was not sent.
+export const HANDED_OUT = 'this payment was already handed out and may have been sent: do not pay again';
+const HANDED_OUT_STATUSES = ['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'payment_mismatch', 'settled_verified'];
+/** What a refusal may say about the payment of `operation`: that it may have been sent once it was handed out, else `before`. */
+export const paymentSoFar = (operation, before = 'nothing was signed or sent') => (HANDED_OUT_STATUSES.includes(operation?.status) ? HANDED_OUT : before);
+
+const PAID_HELD = 'paid. This program verified the payment on the chain. Its block came at or after the end of this approval. A person at the seller must release the delivery. Send no second payment. Keep the transaction hash and ask the seller.';
+const PAID_OPEN = 'paid, delivery not confirmed yet; do not pay again', HELD_HERE = `${PAID_OPEN} (held: `;
+/** The text of a paid purchase that this program holds and does not ask the seller about, with `why` in plain words. */
+export const paidHeldText = (why) => `${HELD_HERE}${why})`;
+// Why the approval check holds a paid purchase, by the code of its refusal.
+const APPROVAL_HOLDS = {
+  approval_missing: 'no approval of it is saved here',
+  approval_withdrawn: 'its approval was withdrawn',
+  approval_terminal: 'its approval is closed',
+  approval_unreadable: 'its approval could not be read; ask again later',
+  approval_scope_changed: 'this program does not have the values of its approval, or they were not saved: buyer, amount, wallet journal, network, seller connection, fee limits',
+  approval_revision_changed: 'its saved approval is not the one the wallet signed',
+  approval_deadline_changed: 'the end of its approval is not the saved one',
+  session_key_expired: 'its approval or seller session has ended',
+};
+/** What a refusal `code` of the approval check says of the paid purchase it holds. */
+export const approvalHoldText = (code) => paidHeldText(APPROVAL_HOLDS[code]);
+/** What is said of a paid purchase whose payment has to be read again from the chain before it goes on, and does not read back. */
+export const PAYMENT_NOT_READ_BACK = paidHeldText('the payment does not read back as the approved one with the result of its block recorded; ask again later');
+/** What is said of a paid purchase whose saved commitment of the seller does not read back before the payment is reported. */
+export const COMMITMENT_NOT_READ_BACK = paidHeldText('the commitment of the seller does not read back from the chain as it was saved; ask again later');
+const HOLD_TEXTS = new Set([...Object.keys(APPROVAL_HOLDS).map(approvalHoldText), PAYMENT_NOT_READ_BACK, COMMITMENT_NOT_READ_BACK]);
+/**
+ * What the last check of a paid purchase, the last of its saved `attempts`, says when it held it, or undefined when it did not. The
+ * reason of a failed read may carry the words of the node, so it is only pointed to.
+ */
+export function lastHoldText({ attempts }) {
+  const reason = attempts?.at(-1)?.reason;
+  if (typeof reason !== 'string' || !reason.startsWith(HELD_HERE)) return undefined;
+  return HOLD_TEXTS.has(reason) ? reason : paidHeldText('the last check failed for the reason in lastAttempt; ask again later');
+}
+/**
+ * The text of a paid purchase, protocol state `p`, whose delivery is not confirmed: that it is open, with `why`, or, when the block the
+ * buyer read lies at or after the end its wallet signed, that it has arrived and waits for a person at the seller. A `why` that is
+ * the text of a held purchase is the whole answer.
+ */
+export function paidText(p, why = 'the seller has not confirmed the delivery; ask again later') {
+  if (why.startsWith(HELD_HERE)) return why;
+  return Number.isSafeInteger(p.transfer?.includedAt) && p.transfer.includedAt >= p.sessionDelegation?.payload?.expiresAt ? PAID_HELD : `${PAID_OPEN} (${why})`;
+}
 
 const answerInvalid = () => { throw new OperationError('seller_command_answer_invalid', 'the seller command answer does not match the saved command'); };
 // The signed CREATE that `text`, its exact signed JSON text, holds; JSON.parse keeps the key order it was signed in.
@@ -215,12 +303,12 @@ export function answeredHandoffEntry(entry, request, bodyBytes, status) {
 /**
  * The answer saved on answered handoff entry `entry`, with each signed CREATE read from its text; a saved seller refusal is thrown
  * as OperationError with its code, message and `{status}`, and a signed CREATE that is not the JSON text of an object as
- * seller_command_answer_invalid. A payment refused without a result is thrown with the buyer's own message, that the order is still open.
+ * seller_command_answer_invalid.
  */
 export function savedAnswer(entry) {
   if (entry.refusal) {
-    const { status, error, message } = entry.refusal, open = entry.route === DACS_SELLER_HTTP_PATHS.payments && refusedWithoutResult(entry.route, entry.refusal);
-    throw new OperationError(error, open ? paidAndOpen(`the seller answered ${status} ${error}; a later check asks it again about the same payment`) : message, { status });
+    const { status, error, message } = entry.refusal;
+    throw new OperationError(error, message, { status });
   }
   return withSignedCreates(entry.answer.result.answer);
 }

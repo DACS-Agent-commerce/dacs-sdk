@@ -1,5 +1,6 @@
 // Owner-first storage-program lookup on the client SR-2 adapter: known addresses are read before the name index,
 // each candidate's exact owner is checked before its payload, and unresolved lookups never report absence.
+import { ordersForReview } from './helpers/order-review.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -12,6 +13,7 @@ import { createAuthenticatedReceiptReader } from '../src/dacs/sr2-receipts.mjs';
 import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
 import { nodeInclusionAnswer, nodeStorageAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 import { agreementCreateWorld } from './helpers/agreement-create-world.mjs';
+import { buildNativeTransferPayload } from '../src/dacs/wallet-transactions.mjs';
 
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/sr2-public-creates.json', import.meta.url)));
 const NOW = 1790000020000;
@@ -62,6 +64,7 @@ function createNodeWorld({ includeOwnInList = true, ownPresent = true } = {}) {
     sends: 0,
     signatures: 0,
     nonceReads: 0,
+    ownerReads: 0,
   };
   const fetchImpl = async (url, options = {}) => {
     const body = options.body ? JSON.parse(options.body) : null;
@@ -86,6 +89,10 @@ function createNodeWorld({ includeOwnInList = true, ownPresent = true } = {}) {
       value = data.blockNumber === 0
         ? { number: 0, status: 'confirmed', hash: fixture.pins.chainIdentity, content: {} }
         : block;
+    } else if (message === 'getStorageProgramsByOwner') {
+      state.ownerReads += 1;
+      if (state.ownerRows) return Response.json({ result: 200, response: state.ownerRows.slice(data.offset, data.offset + data.limit) });
+      return Response.json({ result: 404, response: 'Unknown method getStorageProgramsByOwner' });
     } else if (message === 'searchStoragePrograms') {
       if (state.searchOverride) {
         const reply = await state.searchOverride(data, options);
@@ -250,6 +257,8 @@ test('known-address lookup returns present and absent-chain lookup stays undecid
     });
     assert.equal(rRecheck.status, 'present', `recheck receipt.nativeAddress: ${label}`);
 
+    for (const w of [wProj, wPublic, wRetained, wRecheck]) assert.equal(w.state.ownerReads, 0, label);
+
     // Without an own record: undecided, 0 signatures, 0 sends, planWrite saves nothing.
     const wNone = createNodeWorld({ includeOwnInList: false, ownPresent: false });
     populate(wNone);
@@ -260,11 +269,13 @@ test('known-address lookup returns present and absent-chain lookup stays undecid
       (error) => UNDECIDED_CODES.has(error?.code),
       `no own read: ${label}`,
     );
+    assert.equal(wNone.state.ownerReads, 1, label);
     await assert.rejects(
       adapter.planWrite({ logicalAddress: fixture.logical, artifact: clone(fixture.artifact), writer: WRITER, artifactKind: 'Agreement' }),
       (error) => UNDECIDED_CODES.has(error?.code),
       `no own planWrite: ${label}`,
     );
+    assert.equal(wNone.state.ownerReads, 2, label);
     assert.equal(wNone.state.nonceReads, 0, `no nonce read when undecided: ${label}`);
     assert.equal((await journal.records()).length, 0, `no plan retained when undecided: ${label}`);
     assert.equal(wNone.state.signatures, 0, `0 signatures: ${label}`);
@@ -278,6 +289,7 @@ test('unknown-address lookup returns present past unreadable or oversized foreig
     addUnreadableForeign(w, mode);
     const result = await w.adapter({ signal: new AbortController().signal }).read(fixture.logical, { expectedWriter: WRITER });
     assert.equal(result.status, 'present', `unknown address with ${mode}`);
+    assert.equal(w.state.ownerReads, 0, mode);
   }
 
   const wMany = createNodeWorld();
@@ -287,6 +299,7 @@ test('unknown-address lookup returns present past unreadable or oversized foreig
     (error) => UNDECIDED_CODES.has(error?.code),
     'unknown address with 400 foreign rows stays undecided',
   );
+  assert.equal(wMany.state.ownerReads, 1);
 });
 
 test('foreign programs with readable other owner are skipped regardless of data, metadata, name or in-limit size, proving absence when no own record exists', async () => {
@@ -309,6 +322,8 @@ test('foreign programs with readable other owner are skipped regardless of data,
     });
     assert.equal(readResult.status, 'absent', `read absent: ${label}`);
 
+    assert.equal(w.state.ownerReads, 0, label);
+
     // retireDeniedHandoff also proves absence using the same owner-first rule.
     const handoffJournal = createInMemoryDemosSr2Journal([w.retainedRecord({
       stage: 'handoff-issued',
@@ -323,25 +338,26 @@ test('foreign programs with readable other owner are skipped regardless of data,
       provesUnsigned: async () => true,
     });
     assert.equal(retired.stage, DENIED_UNSIGNED, `retireDeniedHandoff: ${label}`);
+    assert.equal(w.state.ownerReads, 0, label);
   }
 });
 
 test('a CREATE is planned only when every listed program was read and none is the wallet\'s own; a denied hold also needs at most 32 listed', async () => {
   const ownElsewhere = (w, address) => { w.state.programs.set(address, () => ({ ...clone(w.ownNative), storageAddress: address })); };
   const answers500 = (w, address) => { w.state.programs.set(address, () => new Response('{}', { status: 500, headers: { 'content-type': 'application/json' } })); };
-  // Label, whether the hold ends, whether the CREATE is planned, and the node's programs.
+  // Label, whether the hold ends, whether the CREATE is planned, the node's programs and any owner RPCs for planning.
   const cases = [
     ['32 others, all read', true, true, (w) => addManyForeign(w, 32)],
     ['33 others, all read', false, true, (w) => addManyForeign(w, 33)],
     ['399 others, all read', false, true, (w) => addManyForeign(w, 399)],
-    ['400 others, the list cut off at its limit', false, false, (w) => addManyForeign(w, 400)],
-    ['one unread among 5', false, false, (w) => { addManyForeign(w, 5); answers500(w, addressOf(3)); }],
-    ['one unread among 33', false, false, (w) => { addManyForeign(w, 33); answers500(w, addressOf(33)); }],
+    ['400 others, the list cut off at its limit', false, false, (w) => addManyForeign(w, 400), 1],
+    ['one unread among 5', false, false, (w) => { addManyForeign(w, 5); answers500(w, addressOf(3)); }, 1],
+    ['one unread among 33', false, false, (w) => { addManyForeign(w, 33); answers500(w, addressOf(33)); }, 1],
     ['a row with another name that holds the own program', false, false, (w) => { w.state.rows = [listRow(addressOf(8), 'another-name')]; ownElsewhere(w, addressOf(8)); }],
     ['a row with another name that answers 500', false, false, (w) => { w.state.rows = [listRow(addressOf(8), 'another-name')]; answers500(w, addressOf(8)); }],
     ['the own program beside 32 others, all read', false, false, (w) => { addManyForeign(w, 32); w.state.rows.push(listRow(addressOf(88), w.op.programName)); ownElsewhere(w, addressOf(88)); }],
   ];
-  for (const [label, holdEnds, planned, populate] of cases) {
+  for (const [label, holdEnds, planned, populate, ownerReads = 0] of cases) {
     const held = createNodeWorld({ includeOwnInList: false, ownPresent: false });
     populate(held);
     const journal = createInMemoryDemosSr2Journal([held.retainedRecord({ stage: 'handoff-issued', authorizedTransaction: undefined, authorizationMessage: undefined })]);
@@ -350,6 +366,7 @@ test('a CREATE is planned only when every listed program was read and none is th
     else await assert.rejects(retire, { code: 'indeterminate', message: 'the name index does not prove the program absent' }, label);
     assert.equal((await journal.records())[0].stage, holdEnds ? DENIED_UNSIGNED : 'handoff-issued', `hold: ${label}`);
 
+    assert.equal(held.state.ownerReads, 0, label);
     if (label.startsWith('the own program')) continue;
     const free = createNodeWorld({ includeOwnInList: false, ownPresent: false }), plans = createInMemoryDemosSr2Journal();
     populate(free);
@@ -357,14 +374,16 @@ test('a CREATE is planned only when every listed program was read and none is th
     if (planned) assert.equal((await plan).stage, 'prepared', label);
     else await assert.rejects(plan, { code: 'indeterminate' }, label);
     assert.deepEqual([(await plans.records()).length, free.state.nonceReads, free.state.sends], planned ? [1, 1, 0] : [0, 0, 0], `CREATE: ${label}`);
+    assert.equal(free.state.ownerReads, ownerReads, label);
     if (planned) assert.equal(free.state.calls.filter((call) => call.kind === 'program').length, free.state.rows.length, `every listed program read: ${label}`);
   }
 });
 
 test('an own program found only by the list beside one that was not read is present, ends no denied hold and allows no CREATE, whether or not the other one is the wallet\'s own', async () => {
-  const unread = addressOf(7);
+  const unread = addressOf(7), worlds = [];
   const world = (other) => {
     const w = createNodeWorld();
+    worlds.push(w);
     w.state.rows.unshift(listRow(unread, w.op.programName));
     w.state.programs.set(unread, other === 'unread' ? () => new Response('{}', { status: 500, headers: { 'content-type': 'application/json' } }) : () => ({ ...clone(w.ownNative), storageAddress: unread }));
     return w;
@@ -390,6 +409,7 @@ test('an own program found only by the list beside one that was not read is pres
   await assert.rejects(world('own').adapter().read(fixture.logical, { expectedWriter: WRITER }), { code: 'indeterminate' });
   assert.equal(await hold(world('own')), 'handoff-issued');
   assert.deepEqual(await plan(world('own'), clone(fixture.artifact)), ['indeterminate', [], 0, 0]);
+  for (const w of worlds) assert.equal(w.state.ownerReads, 0);
 });
 
 test('malformed row, 51-row page and unreadable list return present with a known own record and undecided without one', async () => {
@@ -663,6 +683,24 @@ test('full client purchase succeeds and frees the wallet when an unreadable fore
     });
   };
 
+  async function nextPurchase(w, first) {
+    const { network, buyer, seller, price } = w.row(first).terms;
+    const nonceFence = w.node.nonce, expectedNonce = nonceFence + 1;
+    const payload = buildNativeTransferPayload({ from: buyer.wallet, to: seller.payee, amountOs: price.amountOs,
+      nonce: expectedNonce, timestamp: Date.now(), encoding: 'os-string' });
+    w.coordinates.save({ operationId: first, kind: 'dem-transfer', network, from: buyer.wallet, nonceFence, expectedNonce,
+      target: seller.payee, amountOs: price.amountOs, payload });
+    assert.deepEqual(await w.reachGuard(first), { offered: 'offered', guard: 'broadcast-accepted', issued: true });
+
+    const next = w.purchase(), before = [w.wallet.requests, w.node.broadcasts];
+    await assert.rejects(w.submit(next), { code: 'unresolved_payment' });
+    assert.equal((await w.cancel(first)).cancelled, true);
+    assert.equal(await w.source.nativeTransferCancelled(buyer.wallet, payload), true);
+    assert.deepEqual(ordersForReview(w, next), [], 'a payment closed with its proof leaves nothing to acknowledge');
+    assert.deepEqual([w.wallet.requests, w.node.broadcasts], before);
+    return next;
+  }
+
   // Path 1: single run without restart.
   const w1 = agreementCreateWorld(t);
   const first1 = w1.purchase();
@@ -672,10 +710,8 @@ test('full client purchase succeeds and frees the wallet when an unreadable fore
   await w1.submit(first1);
   assert.equal(w1.row(first1).state.protocol.stage, 'agreement-anchored', 'purchase continues past unreadable foreign program');
   assert.equal((await w1.planOf(first1)).stage, 'verified', 'Agreement plan reaches verified');
-  assert.deepEqual(await w1.reachGuard(first1), { offered: 'offered', guard: 'broadcast-accepted', issued: true });
-  // Wallet is free afterwards: a second purchase anchors and reaches its payment guard.
   w1.at = undefined;
-  const second1 = w1.purchase();
+  const second1 = await nextPurchase(w1, first1);
   await w1.submit(second1);
   assert.equal(w1.row(second1).state.protocol.stage, 'agreement-anchored', 'wallet is free for a later purchase');
   assert.deepEqual(await w1.reachGuard(second1), { offered: 'offered', guard: 'broadcast-accepted', issued: true });
@@ -696,10 +732,23 @@ test('full client purchase succeeds and frees the wallet when an unreadable fore
   assert.equal(w2.node.broadcasts, 1, 'no second Agreement CREATE is broadcast after restart');
   assert.equal(w2.row(first2).state.protocol.stage, 'agreement-anchored', 'resumed purchase completes after restart');
   assert.equal((await w2.planOf(first2)).stage, 'verified', 'resumed Agreement plan reaches verified');
-  assert.deepEqual(await w2.reachGuard(first2), { offered: 'offered', guard: 'broadcast-accepted', issued: true });
-  // Wallet is free afterwards after restart too.
-  const second2 = w2.purchase();
+  const second2 = await nextPurchase(w2, first2);
   await w2.submit(second2);
   assert.equal(w2.row(second2).state.protocol.stage, 'agreement-anchored', 'wallet is free after restart');
   assert.deepEqual(await w2.reachGuard(second2), { offered: 'offered', guard: 'broadcast-accepted', issued: true });
+});
+
+test('after a failed namesake only the matching listed CREATE is authenticated, with no new nonce', async t => {
+  const w = createNodeWorld({ includeOwnInList: false });
+  t.after(() => w.source.close());
+  addUnreadableForeign(w, 'error-500');
+  w.state.ownerRows = [listRow(addressOf(2), 'other'), listRow(w.op.storageAddress, w.op.programName)];
+  const journal = createInMemoryDemosSr2Journal(), adapter = w.adapter({ journal });
+  const plan = () => adapter.planWrite({ logicalAddress: fixture.logical, artifact: clone(fixture.artifact), writer: WRITER, artifactKind: 'Agreement' });
+  assert.equal((await plan()).stage, 'verified');
+  assert.equal((await plan()).stage, 'verified');
+  assert.equal(w.state.calls.filter(call => call.message === 'searchStoragePrograms').length, 1);
+  assert.deepEqual(w.state.calls.filter(call => call.message === 'getStorageProgramsByOwner').map(call => call.data.offset), [0, 1, 2]);
+  assert.deepEqual(w.state.calls.filter(call => call.kind === 'program').map(call => call.address), [addressOf(1), w.op.storageAddress]);
+  assert.deepEqual([w.state.nonceReads, w.state.signatures, w.state.sends], [0, 0, 0]);
 });

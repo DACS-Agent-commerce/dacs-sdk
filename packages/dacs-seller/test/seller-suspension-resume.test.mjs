@@ -8,6 +8,7 @@ import test from 'node:test';
 import { canonicalize, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
 // First, so that every artifact anchor assembled below records its runCreate inputs and answers.
 import { runCreateAnswers, runCreateHooks } from './helpers/anchor-run-create-spy.mjs';
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 
 const { ebWorld } = await import('./helpers/effect-boundary-fixture.mjs');
 const { suspensionLines, storeOver } = await import('./helpers/suspension-world.mjs');
@@ -15,7 +16,7 @@ const { COMPOSITION_JOURNAL, privateDataDirectory, T0 } = await import('./helper
 const { createEffectHistoryReader } = await import('@kynesyslabs/dacs-client/wallet/effect-history');
 const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
 const { forkWithheldChild, listingResumeWorld, reopenedWorld } = await import('./helpers/seller-withheld-world.mjs');
-const { PAST_LEASE_MS, forkResumeChild, resumeHostWorld, resumeJob, sharedFiles } = await import('./helpers/seller-resume-host-world.mjs');
+const { PAST_LEASE_MS, forkResumeChild, ownKeyWorld, resumeHostWorld, resumeJob, sharedFiles } = await import('./helpers/seller-resume-host-world.mjs');
 const { jobPassContext } = await import('../src/dacs/effect-boundary.mjs');
 const { createOperationSuspensions, suspensionState } = await import('../src/dacs/operation-suspension.mjs');
 const { DEFAULT_HISTORY_IO, SUSPENSIONS_ROOT } = await import('../src/dacs/effect-history.mjs');
@@ -28,6 +29,7 @@ const { fixtureListing } = await import('./fixtures/listings.mjs');
 const RESUME_TEST = { timeout: 300_000 };
 // How often the running host sweeps unfinished work (host.mjs), and one millisecond.
 const SWEEP_INTERVAL_MS = 60_001;
+const CONFIRMATION_INTERVAL_MS = 600_000;
 const REQUEST_HASH = 'a'.repeat(64), RETAINED_HASH = 'b'.repeat(64);
 const SUSPENDED = { code: 'seller_stopped', cause: 'operation_suspended' };
 const NODE_ANSWER = { 'content-type': 'application/json' };
@@ -306,7 +308,7 @@ async function stoppedCommitment(r, jobId, send) {
 }
 
 test('KILL observed by an EB pass suspends the operation durably; removing KILL and restarting resumes nothing until a new explicit buyer request', RESUME_TEST, async (t) => {
-  const r = await resumeHostWorld(t), jobId = resumeJob(31);
+  const r = await resumeHostWorld(t, { deployment: windowDeployment(t) }), jobId = resumeJob(31);
   const { operationId, suspended, retained } = await stoppedCommitment(r, jobId, () => r.commit(jobId));
   const before = r.effects();
   // The restart's sweeps, a running sweep timer and an ordinary freshly authenticated retry send nothing and clear nothing.
@@ -342,7 +344,7 @@ test('a new explicit authorized request resumes a suspended operation once by co
   assert.deepEqual(await suspensions.latest(held), record, 'the suspension is unchanged');
 
   // The job: a commitment CREATE stopped after its signature, through HTTP, then both peers restart with KILL cleared.
-  const r = await resumeHostWorld(t), jobId = resumeJob(41), dataDirectory = r.files.dataDirectory;
+  const r = await ownKeyWorld(t, { deployment: windowDeployment(t) }), jobId = resumeJob(41), dataDirectory = r.files.dataDirectory;
   const { operationId, suspended, retained } = await stoppedCommitment(r, jobId, () => r.commit(jobId));
   const history = (await r.history(jobId)).map((entry) => entry.state), lane = laneBytes(dataDirectory, operationId), before = r.effects();
   const unchanged = async (label) => {
@@ -386,8 +388,9 @@ test('a new explicit authorized request resumes a suspended operation once by co
   assert.deepEqual([refusedReplay.body.cause, r.broadcasts(jobId)], ['explicit_resume_used', []], 'its replay registers and sends nothing');
   assert.deepEqual(laneBytes(dataDirectory, operationId), lane);
 
+  // The refused pass reserved its attempt. Its next interval is twice the first.
+  r.clock.advance(2 * CONFIRMATION_INTERVAL_MS - PAST_LEASE_MS);
   // Two concurrent explicit requests with separate valid proofs: one sends the retained CREATE and clears the suspension once.
-  r.clock.advance(PAST_LEASE_MS);
   const [first, second] = await Promise.all([r.commit(jobId, { resume: true }), r.commit(jobId, { resume: true })]);
   assert.deepEqual([first.status, second.status].filter((status) => status === 200).length >= 1, true, JSON.stringify([first.body, second.body]));
   assert.deepEqual(r.broadcasts(jobId), [retained], 'one broadcast of the retained CREATE');
@@ -402,7 +405,7 @@ test('a new explicit authorized request resumes a suspended operation once by co
   assert.equal((await r.state(jobId)).status, 200, 'the Agreement state read');
   assert.equal((await states(dataDirectory, operationId)).length, 2, 'neither appended a record');
   // The positive control, in a new host: an ordinary request for a job never suspended or withheld sends its CREATE once.
-  const fresh = await resumeHostWorld(t), control = resumeJob(42), sent = await fresh.commit(control);
+  const fresh = await ownKeyWorld(t), control = resumeJob(42), sent = await fresh.commit(control);
   assert.equal(sent.status, 200, JSON.stringify(sent.body));
   assert.equal(fresh.broadcasts(control).length, 1);
 
@@ -418,26 +421,27 @@ test('a new explicit authorized request resumes a suspended operation once by co
 });
 
 test('a crash after proof consumption, after an accepted reopened broadcast or before the resumed-record write keeps the proof consumed; each restart leaves the suspension and prior dispatch history intact, makes no automatic send, and passively reads back an already sent CREATE without resending it', RESUME_TEST, async (t) => {
+  const deployment = windowDeployment(t);
   let suffix = 50;
   for (const [cut, mode, killed] of [['after the durable claim', 'claim-then-die', undefined], ['after the accepted answer', 'acknowledged-then-die', 'acknowledged'],
     ['before the resumed write', 'resumed-write-die', 'resumed-write']]) {
     const shared = sharedFiles(t), jobId = resumeJob(++suffix);
     // A seller process sees KILL after the commitment CREATE's signature and dies; the restarted host has KILL cleared.
-    const stopped = await forkResumeChild(t, 'host-stop', shared, { jobId });
+    const stopped = await forkResumeChild(t, 'host-stop', shared, { jobId, windowed: true });
     assert.deepEqual([stopped.code, stopped.signal, stopped.report?.stopped], [null, 'SIGKILL', true], `${cut}: ${stopped.stderr}`);
     rmSync(join(shared.files.dataDirectory, 'KILL'));
-    const first = await resumeHostWorld(t, { files: shared.files, stateFile: shared.stateFile, kept: stopped.report.kept });
+    const first = await ownKeyWorld(t, { files: shared.files, stateFile: shared.stateFile, kept: stopped.report.kept, deployment });
     const scope = await first.scope(jobId), { operationId } = scope, suspended = await storeOver(shared.files.dataDirectory).latest(operationId);
     assert.equal(suspended?.state, 'suspended', cut);
-    first.clock.advance(PAST_LEASE_MS);
+    first.clock.advance(CONFIRMATION_INTERVAL_MS);
     const history = (await first.history(jobId)).map((record) => record.state), kept = first.snapshot();
     await first.world.close();
     const nonce = Buffer.from(sha256Hex(`TEST-crash-${mode}`).slice(0, 32), 'hex').toString('base64url');
-    const child = await forkResumeChild(t, mode, shared, { kept, jobId, nonce });
+    const child = await forkResumeChild(t, mode, shared, { kept, jobId, nonce, windowed: true });
     assert.deepEqual([child.code, child.signal], [null, 'SIGKILL'], `${cut}: ${child.stderr} ${JSON.stringify(child.report)}`);
     if (killed !== undefined) assert.equal(child.report?.killed, killed, `${cut}: the child died at its cut, after the original check accepted the answer`);
 
-    const r = await resumeHostWorld(t, { files: shared.files, stateFile: shared.stateFile, kept });
+    const r = await ownKeyWorld(t, { files: shared.files, stateFile: shared.stateFile, kept, deployment });
     assert.deepEqual(await states(shared.files.dataDirectory, operationId), [{ ...suspended }], `${cut}: the lane still ends in the same suspended record`);
     assert.equal(r.ledgerFiles().length, 1, `${cut}: the proof is consumed`);
     const sent = r.broadcasts(jobId).length, after = (await dispatchHistory(shared.files.dataDirectory, scope)).map((record) => record.state);

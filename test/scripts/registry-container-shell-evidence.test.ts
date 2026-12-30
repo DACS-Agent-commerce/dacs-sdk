@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import ts from "typescript";
+import { shellQuote } from "./helpers/workflow.js";
 import { liveProjectTemplates } from "../../packages/create-dacs-agent/src/liveTemplates.js";
 import { dirname } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -278,7 +279,7 @@ require("node:module").syncBuiltinESMExports();
   const bin = join(project, "bin"); mkdirSync(bin);
   writeFileSync(join(bin, "node"), `#!/bin/sh
 printf 'started\n' >> "$DACS_NODE_START_LOG"
-exec '${process.execPath.replaceAll("'", "'\\''")}' "$@"
+exec ${shellQuote(process.execPath)} "$@"
 `, { mode: 0o700 });
   const checks = source().split("stage=image-checks\n")[1]?.split("stage=evidence-collect\n")[0]; expect(checks).toBeTruthy();
   // Default ports are irrelevant to these filesystem tests; ephemeral ports
@@ -395,4 +396,20 @@ it("stops before Node when role directory initialization fails", async () => {
   expect(existsSync(join(fixture.project, "node-started"))).toBe(false);
   expect(existsSync(join(fixture.project, "bootstrap-doctor.json"))).toBe(false);
   expect(existsSync(join(fixture.project, "doctor.json"))).toBe(false);
+});
+
+it("names a missing required command before it creates anything", () => {
+  const work = scratch(), bin = join(work, "bin"), output = join(work, "output");
+  mkdirSync(bin);
+  const run = () => spawnSync("/bin/bash", ["--norc", "--noprofile", join(root, "scripts/verify-registry-container-consumer.sh"), "--output-dir", output],
+    { cwd: work, encoding: "utf8", env: { PATH: bin } });
+  const dirnamePath = spawnSync("/bin/bash", ["--norc", "--noprofile", "-c", "command -v dirname"], { encoding: "utf8" }).stdout.trim();
+  symlinkSync(dirnamePath, join(bin, "dirname"));
+  for (const missing of ["curl", "docker", "npm", "node"]) {
+    const result = run();
+    expect(result.stderr).toBe(`required command not found: ${missing}\n`);
+    expect(result.status).toBe(2);
+    expect(existsSync(output)).toBe(false);
+    symlinkSync("/bin/false", join(bin, missing));
+  }
 });

@@ -4,6 +4,10 @@
 // `sign`:   the wallet signs the first CREATE and the node never answers its confirmation; `confirming` is sent once the node has it.
 // `next`:   anchors the second CREATE and sends its outcome. With `hold` the node answers its confirmation, announced by `confirming`,
 //           only after a `go` message.
+import { canonicalize } from '@kynesyslabs/dacs';
+import { createKeyRows } from '../../src/wallet/create-key-row.mjs';
+import { createJournals } from '../../src/wallet/journal-identity.mjs';
+import { createWalletLaneView } from '../../src/wallet/wallet-lane.mjs';
 import { once } from 'node:events';
 import { agreementConfiguration, agreementInput, readableNode, SECOND_JOB } from './agreement-bridge-world.mjs';
 import { finalizedWorld } from './finalized-node-world.mjs';
@@ -26,6 +30,15 @@ const atConfirm = work => { w.node.intercept = async row => {
 }; };
 
 const operations = {
+  async saveCall({ row, pins, content }) {
+    const { journal } = w;
+    const rows = createKeyRows({ pins }, code => Object.assign(new Error(code), { code }), value => canonicalize(value ?? null));
+    const record = { row, journals: createJournals(journal), transportStore: journal, rowStore: journal };
+    try {
+      await rows.saveKeyCall(record, createWalletLaneView({ journal }), content);
+      process.send({ saved: record.savedCall });
+    } catch (error) { process.send({ code: error.code }); }
+  },
   async refuse() {
     reads.networkFee = 2;
     await bridge(answer => { process.send({ event: 'refused', code: answer.error.code }); return forever(); }).anchor(await agreementInput(w), '2000000000');

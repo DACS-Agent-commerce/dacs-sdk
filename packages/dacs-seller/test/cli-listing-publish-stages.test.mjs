@@ -3,6 +3,7 @@
 // the real command, key, approval, publisher, port and stages over the client's scripted TP-1 node, which confirms, applies and
 // serves what it is sent. The world that builds the client wallet is imported first: it installs the client's purchase-hold hook
 // before any client module links, and the wallet loads the chain SDK before anything else in this process does.
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -12,7 +13,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chainFile, commandWorld, fixtureIdentity, openedPublication, stopCallKind, storeDraft, storeIntent } from './helpers/listing-publish-command-world.mjs';
-import { losingNode } from './helpers/lost-write-node.mjs';
+import { losingNode, reportDropped } from './helpers/lost-write-node.mjs';
 import { jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
 
 const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
@@ -487,7 +488,7 @@ test('with the guard admitted and a publication branch selected, the real dispat
   assert.deepEqual(directorySnapshot(w.dataDirectory), before, 'no key, wallet journal, effect history or approval ledger was opened');
   const unqualified = Object.assign(new OperationError('deployment_unqualified', 'TEST the node build drifted', 'node_build_drift'), { cause: new Error('TEST drift') });
   const run = (input) => runListingPublish({ ...input, readPackagedListingEvidence: async () => { throw unqualified; } });
-  const refused = await dispatch(['listing', 'publish', '--data-dir', w.dataDirectory], { commands: { 'listing publish': { run, effect: true } } });
+  const refused = await dispatch(['listing', 'publish', '--data-dir', w.dataDirectory], { commands: { 'listing publish': { run } } });
   assert.deepEqual(JSON.parse(refused.stderr), { code: 'deployment_unqualified', detail: 'node_build_drift' });
   assert.deepEqual(directorySnapshot(w.dataDirectory), before, 'the refused deployment opened nothing');
 });
@@ -645,10 +646,12 @@ test('a receiver that accepts the CREATE and loses the answer leads to readback,
 });
 
 test('listing publish sends a lost Listing again when it is due, with no new signature or approval', async (t) => {
-  const realNow = Date.now, MINUTE = 60_000;
+  const realNow = Date.now, MINUTE = 60_000, deployment = windowDeployment(t);
   for (const lost of ['forgotten', 'refused']) {
     let offset = 0;
-    const clock = t.mock.method(Date, 'now', () => realNow() + offset), w = await commandWorld(t), control = losingNode(w, { next: lost });
+    const clock = t.mock.method(Date, 'now', () => realNow() + offset), w = await commandWorld(t, { deployment });
+    Object.assign(w.node, { version: '1.0.0-rc.33', room10: true });
+    const control = losingNode(w, { next: lost });
     // The node lists no program for a write it does not have.
     const losing = w.node.reply;
     w.node.reply = (row) => (w.node.applied.size === 0 && row.body?.params?.[0]?.message === 'searchStoragePrograms' ? jsonResponse(ok([])) : losing(row));
@@ -666,6 +669,10 @@ test('listing publish sends a lost Listing again when it is due, with no new sig
     assert.ok(wait > 9 * MINUTE && wait <= 10 * MINUTE, `${lost}: ten minutes after the first send`);
     assert.deepEqual(effectsOf(w), ONE_OF_EACH, `${lost}: nothing is signed or sent before that`);
     offset = 10 * MINUTE;
+    // Unknown is insufficient even when due. Only a drop with a search through this head permits the resend.
+    assert.equal((await runCommand(w)).error?.code, 'listing_publication_unresolved');
+    assert.deepEqual(effectsOf(w), ONE_OF_EACH, lost);
+    reportDropped(w.node, first.hash);
     control.next = 'lands';
     const landed = await runCommand(w);
     assert.equal(landed.error, null, lost);
@@ -1111,15 +1118,26 @@ export default function produce({ agreement }) {
 });
 
 test('when a Listing was not sent and the wallet is free a new listingId publishes; when a withheld broadcast\'s later confirmation fails, the command says the wallet stays held and a new listingId is refused', async (t) => {
-  // Case 1: first-run confirmation-unknown leaves the wallet free, so publishing a new listingId succeeds.
-  const free = await commandWorld(t);
-  free.node.reply = (row) => { if (row.body?.params[0].extra === 'confirmTx') throw new Error('TEST confirm lost'); };
+  // Case 1: after a first-run confirmation-unknown the chain proves the unsent write over, so the wallet is free and a new listingId publishes.
+  const free = await commandWorld(t, { deployment: windowDeployment(t) });
+  Object.assign(free.node, { version: '1.0.0-rc.33', room10: true });
+  losingNode(free, { next: 'lands' });
+  const { reply } = free.node;
+  free.node.reply = (row) => { if (row.body?.params[0].extra === 'confirmTx') throw new Error('TEST confirm lost'); return reply(row); };
   assert.notEqual((await runCommand(free)).error, null);
-  free.node.reply = null;
+  // The node names the block through which it searched for the write that never reached it.
+  free.node.reply = reply;
+  losingNode(free, { next: 'lands', unsent: free.node.confirms.at(-1).hash });
   const unresolvedFree = await runCommand(free);
   assert.deepEqual({ code: unresolvedFree.error?.code, detail: unresolvedFree.error?.detail, stdout: unresolvedFree.stdout },
     { code: 'listing_publication_unresolved', detail: 'confirmation-unknown', stdout: NOT_SENT });
   writeConfig(free.dataDirectory, { ...free.config, listing: { ...free.config.listing, listingId: `${LISTING_ID}-next` } });
+  // Block 12 closes the unsent write's window and block 28 ends its proof; until then its account number stays taken.
+  const unsent = effectsOf(free);
+  free.node.head = 12;
+  assert.equal((await runCommand(free)).error?.code, 'listing_publication_unresolved');
+  assert.deepEqual({ creates: effectsOf(free).creates, broadcasts: effectsOf(free).broadcasts }, { creates: unsent.creates, broadcasts: unsent.broadcasts });
+  free.node.head = 28;
   const publishedNext = await runCommand(free);
   assert.equal(publishedNext.error, null, `a new listingId publishes when the wallet is free: ${publishedNext.error?.message}`);
 
@@ -1166,10 +1184,11 @@ test('when a Listing was not sent and the held-write check itself fails, the com
   assert.notEqual((await runCommand(w)).error, null);
   w.node.reply = null;
   const { all } = StatementSync.prototype;
-  let tripped = 0;
+  let reads = 0, tripped = 0;
   t.mock.method(StatementSync.prototype, 'all', function failArtifactEntries(...args) {
     const rows = Reflect.apply(all, this, args);
-    if (this.sourceSQL === 'SELECT key, value, digest, bytes FROM records ORDER BY seq' && rows.every((row) => !String(row.key).startsWith('eb/'))) {
+    if (this.sourceSQL === 'SELECT key, value, digest, bytes FROM records ORDER BY seq' && rows.every((row) => !String(row.key).startsWith('eb/')) && ++reads === 2) {
+      // The first read is the Listing's own history, the second the held-write check.
       tripped += 1;
       throw new Error('TEST artifact journal read failed');
     }

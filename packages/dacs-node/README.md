@@ -31,16 +31,19 @@ the live doctor will fail closed when that adapter is unavailable, and a live
 role runtime reports `role-database-open-failed` with the driver error as its
 `cause`.
 
-Three more subpaths expose single modules for consumers that need only one
-capability: `@kynesyslabs/dacs-node/secrets` (the role-local secret loader,
+Three more subpaths each expose one capability for consumers that do not need
+the rest of the kit: `@kynesyslabs/dacs-node/secrets` (the role-local secret loader,
 `loadDacsSecretV1`), `@kynesyslabs/dacs-node/public-json` (bounded public JSON
 reads, `readDacsPublicJsonV1`) and `@kynesyslabs/dacs-node/public-fetch` (the
 public HTTPS fetch, `createDacsPublicHttpsFetchV1`). They are the same objects
-the root exports, and none of them loads the SQLite driver.
+the root exports, and none of them loads the SQLite driver. `public-json` and
+`public-fetch` also load the `@kynesyslabs/dacs` core package; `secrets` does not.
 
 `@kynesyslabs/dacs-node/demos-loader` is the live host's bounded Node import
-hook for `@kynesyslabs/demosdk@4.0.16`. It resolves only that release's one
-published extensionless `demoswork/operations/` directory import. Generated
+hook for `@kynesyslabs/demosdk`. Older releases publish one extensionless
+`demoswork/operations/` directory import, which Node cannot resolve, and the
+hook resolves only that import. The release these packages pin has no such
+import, so the hook changes nothing for it. Generated
 compiled services use this hook instead of shipping a general TypeScript/esbuild
 transformer in production; all unrelated resolution failures remain unchanged.
 
@@ -418,6 +421,19 @@ indeterminate reconciliation remains reconciliation-only; only an authoritative
 absence proof permits another perform attempt with the original effect and
 idempotency identities. The native DEM buyer payment accepts no absence proof:
 once sending began, it stays held until the payment is found.
+
+Before the first DEM payment, the buyer checks the agreed Listing. It waits with
+`pay-dem-listing-recheck-unavailable` while the read is inconclusive, including
+when the Listing is outside its validity window. An authenticated revocation
+gives `pay-dem-listing-revoked`. An authenticated change to the agreed terms
+gives `pay-dem-listing-terms-changed`.
+
+If a hold exists before the payment is saved, the wallet must confirm it is
+unsigned and unbegun before ending it for a Listing refusal. An unresolved
+hold keeps the order open with `wallet-spend-reconciliation-required`.
+The Agreement deadline still applies while waiting. The buyer reports
+`pay-dem-deadline-passed-unpaid` only after the wallet records the unpaid end.
+A saved payment resumes with its original authority.
 
 `createSqliteRatingPublicationEffectStore(database)` narrows that generic
 generation-fenced effect API to the SDK's DACS-5 RatingRecord publisher. It

@@ -1,6 +1,7 @@
 // Unshipped test helper: a seller's payment evidence from the paid order to the record on the chain. The real evidence journal and pass
 // run over the client's real adapter and signer reservations and a scripted chain (dacs-client's evidence-write-chain.mjs). `ask` stands
 // for the agent's part of one buyer request: it reads the record back, asks the journal while no record is there, and keeps its answer.
+import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,10 +20,32 @@ export const overAt = (closingBlock) => closingBlock + EXECUTION_WINDOW_BLOCKS +
 export const FIRST_BLOCK = 100;
 const READ_TIMEOUT_MS = 5_000;
 
+export function assertReplacementReads(calls, hashes) {
+  const ask = calls.findIndex(c => c.message === 'approval');
+  assert.ok(ask >= 0);
+  for (const phase of [calls.slice(0, ask), calls.slice(ask + 1)]) for (const hash of hashes) {
+    for (const message of ['getTransactionStatus', 'getTxByHash']) {
+      assert.ok(phase.some(c => c.message === message && c.data.hash === hash), `${message} for ${hash}`);
+    }
+  }
+  assert.equal(calls.slice(ask).filter(c => c.message === 'getTransactionHistory').length, 0);
+}
+
 /** The evidence journal over `wallet`'s adapter through the payment-evidence pass; `operations` collects the passes it ran. */
 export function openEvidenceJournal({ directory, wallet, operations = [], readTimeoutMs = READ_TIMEOUT_MS }) {
   const pass = createPaymentEvidencePass({ adapter: wallet.adapter, runCreate: async (operation, work) => { operations.push(operation); return work(); } });
   return createPaymentEvidenceWalletJournal({ path: join(directory, 'evidence.sqlite'), ...pass, readNetworkInfo: () => wallet.readNetworkInfo(), readTimeoutMs });
+}
+
+// The scripted chain never applies a hash again that already stands in a block; its network answer names the fork for that rule too.
+function chainOfSeller() {
+  const chain = evidenceChain({ head: FIRST_BLOCK }), { handle } = chain;
+  chain.handle = async (body) => {
+    const answer = await handle(body);
+    if (body.params[0].message === 'getNetworkInfo' && answer?.response?.forks) answer.response.forks.nonceEnforcement ??= { activated: true, activationHeight: 0 };
+    return answer;
+  };
+  return chain;
 }
 
 /**
@@ -37,7 +60,7 @@ export function openEvidenceJournal({ directory, wallet, operations = [], readTi
  */
 export async function evidenceSeller(t, { readTimeoutMs } = {}) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'evidence-replacement-')));
-  const stored = memoryJournal(), chain = evidenceChain({ head: FIRST_BLOCK }), approval = recordingApproval(), orders = new Map(), operations = [], wallets = [];
+  const stored = memoryJournal(), chain = chainOfSeller(), approval = recordingApproval(), orders = new Map(), operations = [], wallets = [];
   writeFileSync(join(directory, 'reservations'), '', { mode: 0o600 });
   let journal, stop = null, stopped = false, puts = 0;
   const die = () => { stopped = true; throw new Error('TEST-the process stopped'); };

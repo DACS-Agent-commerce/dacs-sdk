@@ -26,10 +26,12 @@ wallet journal's `broadcast` is the operator's own callback, so an
 operator-supplied anchor or broadcast can still reach a real Demos node: take
 them only from the reviewed, pinned TP-1 testnet composition. It is not
 qualified for mainnet. The standalone host preserves job ownership and refuses
-new jobs before admission at `maxJobs` (default 10,000) unless completed work
-can safely retire. Terminal DACS-5 bundle completion is not wired; slot retirement
-needs a terminal session state, which the `contextSessionState` capability or the
-host's own reading of abandoned purchases (described below) supplies.
+new jobs before admission at `maxJobs` (default 10,000) with `peer_job_capacity` (503) unless a job can safely retire.
+An ended order keeps its place until the seller can prove delivery or prove that it was unpaid and can no longer be paid.
+Review `maxJobs` together with `maxRecords` (default 10,000) and `maxReservationUnits` (defaults to `maxRecords`).
+Increasing the job limit alone leaves the record and reservation limits unchanged.
+The host can retire a job without a completed DACS-5 bundle. See
+[When a job closes](#when-a-job-closes) for the session and proof checks.
 Native writes refuse unless the serving node's build qualifies (see
 `createSellerNodeWallet` below).
 
@@ -119,9 +121,11 @@ sudo -u dacs-seller /opt/dacs-seller/node_modules/.bin/dacs-seller session-key -
 
 6. Fund the printed `address` with testnet DEM. Each write the seller makes
 debits at most 50 DEM, network fee included, and no setting raises that ceiling.
-With `sellerApproval` in `policy` mode the seller approves by default at most
-24 writes and 1,200 DEM in a rolling hour; `seller.json` may set other validated
-hourly amounts. These amounts are not the receipt fee ceilings of step 7.
+In `policy` mode the default rolling hour allows 24 writes and 1,200 DEM
+before payment and another 24 writes and 1,200 DEM after payment, up to
+48 writes and 2,400 DEM combined. The shipped seller admits up to twelve
+starts per rolling hour, five per buyer. See [Seller approval](#seller-approval)
+for configured limits. Step 7 sets separate receipt fee ceilings.
 
 7. As `dacs-seller`, merge these settings into the `seller.json` that `init`
 wrote, keeping its `format`, `dataDirectory` and `keyPath`. Replace each quoted
@@ -148,7 +152,11 @@ The placeholders:
 - `<listener-port>`: the loopback port the seller listens on behind Caddy.
 - `<listing-id>`, `<listing-display-name>`, `<listing-title>`, `<listing-description>`,
 `<listing-category>` and `<price-dem>`, with `tags`: the held Listing's terms as published.
-- `<deadline-seconds>`: the Listing's delivery deadline after commitment, in seconds.
+- `<deadline-seconds>` sets the Agreement deadline in whole seconds from the order timestamp.
+  The minimum is 61 seconds. The seller signs a fresh commitment only with more than
+  60 seconds left to record it. Allow time for both Vets, the Agreement and approval.
+  At the minimum those steps must finish in under one second. A published Listing
+  with a shorter deadline can still start and reports its deadline at startup.
 - `<service-text>`: the text the seller delivers.
 - `<enrollment-attestation-key>`: the 32-byte Ed25519 public key that the testnet node
 operator has published for enrollment attestations, as 43 characters of canonical
@@ -180,10 +188,14 @@ sample purchases that nobody made. The module is also called once for each new p
 before the seller signs its Agreement and again before the seller signs its first
 commitment (ordinary or early), and a differing size or failure refuses that purchase
 (`deliverable_unavailable`). While an order is open, a repeated commitment request may
-call it again, at most once in five minutes for each order; delivery calls it too. Once a
-commitment is already sent or possibly sent, the seller never refuses it and instead
-logs an operator diagnostic once per failure state so the module can be corrected and the
-open order delivered. A commitment that was signed but provably never sent is checked
+call it again, at most once in five minutes for each order. Delivery calls it too.
+
+Once a commitment has been sent or may have been sent, a report failure leaves it
+in place. The seller logs each kind of failure once per order. A size notice gives
+the first measurement. Later measurements share that notice, even after restart
+if the seller saved the notice in its store.
+
+A commitment that was signed but provably never sent is checked
 again before a buyer's explicit resume sends it: while the report is wrong the resume is
 refused (`seller_stopped`, cause `deliverable_unavailable`) and not used up, so the buyer
 can ask again once the module is corrected. The same holds while the seller cannot read
@@ -262,42 +274,72 @@ systemd stops restarting it and marks the unit failed; once the cause is fixed, 
 
 ## The seller host
 
-The optional `contextSessionState({ jobId })` host capability is synchronous and
-returns a DACS-5 state name or `null` (unknown). Only a terminal DACS-5 name lets
-the host retire that job's challenge and context slots. Completed answers and
-their admission proofs remain available for retries. A terminal name does not
-retire a job whose payment or commitment a retry must still finish. An unknown name,
-an agent stage name or an unreadable answer keeps them. A throw, Promise or
+### When a job closes
+
+A terminal session closes the job to new work. Start a new purchase with a new job ID.
+Keep the original order even after the deadline. The buyer may still report a payment
+included in time (see [Late payment reports](#late-payment-reports)).
+
+If you supply the synchronous `contextSessionState({ jobId })`, the host uses only that
+reader for new session observations. Return a DACS-5 state name or `null` for unknown.
+An unknown name, an agent stage name or an unreadable answer keeps the slots. A throw, Promise or
 non-null non-string refuses issuance and new work with `session_admission_unavailable`
 503 and its cause; only explicit `null` means unknown. Promise results are ignored
 and rejections observed. A source
 that is asynchronous must keep a synchronous view of its own outside SQLite
-transactions. A host given no capability reads one state itself: a purchase that
-settled its context step, retains no commitment work and holds no payment reads as `aborted-by-self`
-once an hour has passed since its admission and its Agreement's deadline has passed (a purchase whose
-proposal was refused or never made retains no Agreement and no deadline to wait for). Its units are
-given back and its job id cannot continue (the buyer starts again with a new job id).
-A purchase that retains commitment work, holds a payment or has a proposal, commitment or
-payment attempt still running stays open, because a payment included before the deadline
-is accepted however late it is claimed. A purchase whose retained Agreement has no
-readable deadline reads as unknown. A host
-given the capability uses only that. Context route
-compositions set the store's `contextStartLimits` to the route's own `limits`.
+transactions.
+
+Without that reader, the host waits until the context step has settled and at least an
+hour has passed since admission. It checks the proposal, commitment, commitment
+signature (`commitmentSignature`) and payment steps against the seller's records.
+
+- **Unpaid.** The state is `aborted-by-self` only when no purchase attempt is open,
+  no commitment work or payment remains and the Agreement deadline has been reached.
+  If there is no Agreement, the host checks the retained proposal draft instead.
+  With neither on record, there is no deadline to wait for.
+- **Paid.** The state is `finalised` only after a successful context step, with the
+  order, commitment and payment on record. The proposal and commitment must be
+  complete, as must the commitment signature if used. The deadline must be readable
+  but need not have passed. The payment needs a final answer or verified delivery
+  with no open payment attempt. If the seller publishes delivery evidence or has
+  started that work, the delivery record must include its receipt.
+
+Otherwise the state stays unknown. This includes an unreadable purchase step or
+an invalid deadline on a retained Agreement or draft. If the seller has no order
+record, any answered purchase step prevents a finding of nonpayment. For job
+retirement the same applies to a legacy effect in `peer_effect_jobs` other than
+the context admission's own effect. Completed answers and admission proofs remain
+available for retries.
+
+An answered commitment or commitment signature counts as closed for an unpaid order
+only with saved proof that the commitment cannot take effect or that the verified
+commitment went unpaid. For a pending attempt at either step, the lease must also
+have expired. Cleanup leaves the original attempt in the request journal for replay.
+
+If policy sends a commitment for manual review, the opening approval entry records
+the hold. To close a retained commitment as unsigned, the seller needs a decision
+for that address in its approval ledger and confirmation from its journals that
+nothing was signed.
+
+Context route compositions set the store's `contextStartLimits` to the route's own `limits`.
 
 Verified additive migration is forward-only: the unchanged format marker does not
 detect downgrade, so older code can open migrated data and ignore required metadata.
 Rollback requires restoring a coherent pre-upgrade backup.
 
+### When capacity returns
+
 The host has two separate record limits. `maxRecords` (default 10,000) is the transport store's limit on retained accounting rows, and it also sets the store's challenge and context-record caps. `maxReservationUnits` is the purchase capacity's reservation budget; it defaults to `maxRecords`
-and is set on its own to give the budget a different size. A purchase allocation holds 17 units of that budget for each of the
-context, proposals, commitments and payments routes (68 units, or 85 when
-commitments/signature is enabled), and admission allots one only while the whole
-allotment is free. A successful context completion returns only the context
-slot; an aborted start, a failed or non-validated context and a terminal DACS-5
-session return every open slot. Returned units never reduce what has been
-charged, but a charge stops counting against the budget once its request has
-expired and its job has been retired (the job has ended, all its work is finished and its retention windows have
-passed), unless a crash left it still reserving. Charges that no longer count stay in the store,
+and can be set independently. After closure and the retention windows, a committed order with a context, a proposal
+and one commitment route keeps three accounting rows until retirement. Each row uses one unit of the reservation
+budget as well. Count one more for each additional route with a settled charge. Unspent units in open slots also
+count against the budget. A new purchase needs a free job place and 68 free budget units, 17 each for context,
+proposals, commitments and payments. With `commitOnSignature: true`, allow 85 units for the five routes.
+A successful context step returns only its own slot. An aborted start or a failed or
+unvalidated context returns every open slot. Returning a slot leaves its charges in
+place. After the request retention window,
+only reservations still in progress and one settled charge per route of each unretired job count.
+Charges that no longer count stay in the store,
 and each admission still scans them; they are never pruned. The host
 composes a reservation coordinator: one
 in-process mutex per operation covers journal inspection, capacity classification,
@@ -316,7 +358,10 @@ runs at startup and when a store reader observes a terminal session through
 `contextSessionState`, and the host's 60-second sweep repeats it while the host
 runs. With no `contextSessionState` the units a purchase keeps after its context
 step are given back once it reads as abandoned (above; one that retains commitment work or holds a payment stays allocated); with an operator's
-`contextSessionState` they stay allocated until that reader names a terminal state.
+`contextSessionState` they stay allocated until that reader names a terminal state. A late payment
+report that ends with a final answer gives the order's unspent units back either way. A terminal name closes a job to new work, but
+not a committed order to its own payment: the cleanup keeps the order's purchase details, and a payment made
+inside the approval is still taken when the buyer reports it late (see "Late payment reports").
 
 The first terminal DACS-5 name any reader sees (challenge issuance and reclamation,
 the store's reservation accounting, startup cleanup and the coordinator) is kept as
@@ -325,16 +370,16 @@ its open slots. It commits with the work that saw it or, when that work is refus
 fails or is rolled back, in a transaction of its own before the answer leaves. A failed write keeps its error and the observation stays
 pending, so no later transaction or request passes it. A closure answers terminal
 after a restart whatever the port then says; an unknown, nonterminal or
-asynchronous answer creates none. The coordinator refuses a request for a closed job
-`context_session_terminal` (409) after inspecting its operation and before any
-accounting, with two exceptions. An operation that already completed under the
-request's binding is answered again. A payment retry under the request's binding
-goes on when the agent still holds a payment it recorded for the job and the
-operation has no stored answer yet, so that payment is finished once. Neither
-writes a closure. After the terminal check, the coordinator runs the synchronous,
-read-only gates registered with `addPreAccountingGate` in registration order.
-Completed operations skip the gates too; a payment retry that finishes a recorded
-payment does not. The host registers a gate that refuses a request with a fresh
+asynchronous answer creates none. The coordinator refuses fresh work on a closed job with
+`context_session_terminal` (409) before accounting. A completed operation under the same binding replays its answer.
+A retry can finish a recorded payment. A buyer can also submit a direct or delegated payment report for the
+order's retained, verified commitment and Agreement. An earlier attempt must have the same binding. The seller
+checks the parties, Listing pin, payer and inclusion by the Agreement deadline and accepts only one payment.
+An order retired by an earlier version can take this report after restart if the closed owner, Agreement binding
+and purchase profile remain and the job has no active place. The report uses reservation capacity without
+reopening the job or taking another place. A completed payment only replays.
+The coordinator runs the synchronous, read-only gates registered with `addPreAccountingGate` in registration order.
+Completed operations skip the gates. First payment reports and retries still pass through them. The host registers a gate that refuses a request with a fresh
 nonce under the binding of an operation whose unfinished attempt is still inside
 its lease `seller_effect_pending` (503), so that retry is not charged and its
 nonce is not published. `terminalSession(jobId)`, reached through `sellerStoreInternals(store)`,
@@ -351,9 +396,9 @@ repository checkout.
 ```js
 import { join } from 'node:path';
 import { startSellerHost, createOperatorBuyerAccess, createPaymentEvidenceWalletJournal, createDeliverableWalletJournal } from '@kynesyslabs/dacs-seller';
-// createNativePaymentEvidenceConsumer and createNativeDemDeliveryCapability are internal to the kit: in a repository
-// checkout they come from packages/dacs-seller/src/dacs/native-payment-evidence-consumer.mjs and
-// native-dem-delivery-consumer.mjs.
+// createNativePaymentEvidenceConsumer, createDemDeliveryContext and createNativeDemDeliveryCapability are internal to
+// the kit: in a repository checkout they come from native-payment-evidence-consumer.mjs, dem-delivery-context-consumer.mjs
+// and native-dem-delivery-consumer.mjs in packages/dacs-seller/src/dacs/.
 
 // Runs after the host holds the state lock: opens each journal the host writes through and registers it with the
 // lease, so the host closes it after its own state and before it releases the lock.
@@ -392,7 +437,8 @@ const capabilities = ({ lease, journal, deliveryJournal, artifactAnchor, walletS
                          // { mode: 'tls', host: <IP address>, port, publicOrigin, tls: { cert, key } };
                          // publicOrigin is the Listing's seller.publicEndpoint, byte for byte (see "Listener modes")
   now,                   // optional () -> epoch milliseconds; default Date.now
-  newOrdersUntil,        // optional epoch milliseconds: the last time a new purchase is taken; none by default
+  newOrdersUntil,        // last order time in epoch milliseconds, required with createSellerWalletSession
+                         // For DEM, the host caps it at the deployment record end minus the order deadline and 26 hours.
   observeDemosTransfer, // optional compatibility option; native intake uses nativePaymentEvidence's observer
   afterPaymentObservation, // optional async ({ jobId, txHash, observation }), default none: a payment claim waits
                          // for it after its transfer observation and before its settlement claim; one that
@@ -482,12 +528,10 @@ const host = await startSellerHost({
 // with a TypeError. deliveryJournal is a createDeliverableWalletJournal(...) (below); the host refuses any other pair.
 // host.url is the local listener (http://127.0.0.1:<port>, or https://<host>:<port> in tls mode) and host.publicOrigin
 // the origin the Listing advertises. With the production walletSession, host.close() first ends the
-// payment-evidence approvals the operator has not answered (operator_closing: nothing is signed or kept for
-// them, and the next start asks again) and makes no new payment-evidence signature; a send whose approval is
-// held still runs. Rarely a claim's evidence is signed just before the close: that claim does not send the
-// signed CREATE, its error says so (operator_closing, "this call did not send the signed, kept evidence
-// CREATE"), and the kept CREATE holds the seller wallet (other jobs' evidence and native sends are refused
-// until then) until that buyer sends the claim again. host.drain() refuses new purchases and ends pending manual asks
+// unanswered payment-evidence approvals (operator_closing) and makes no new payment-evidence
+// signature. A send already approved can finish. If close leaves signed payment evidence unsent,
+// the retained CREATE holds the wallet. See payment evidence recovery below.
+// host.drain() refuses new purchases and ends pending manual asks
 // while committed work continues. host.close() then waits for real outcomes with no overall deadline: a context step
 // already admitted runs to its own outcome (or its 240-second deadline) before the state closes. host.close({ deadlineMs })
 // closes the effect path at once and resolves { settled, cause }, so it can abort an admitted step (its uncertain outcome
@@ -495,6 +539,25 @@ const host = await startSellerHost({
 // A close that is not settled keeps the state lock. After a crash during a step, the next start ends that step or marks it uncertain.
 // A buyer gets its challenge from the host's signed challenge route and presents it on the context route.
 ```
+
+With `createSellerWalletSession`, return `newOrdersUntil` from `buildCapabilities` even when you use `afterFinalize`.
+Other wallet sessions may omit it. The CLI computes the limit with its internal `lastNewOrderAt` helper.
+
+In the raw JSON envelope, the observation time is `record.payload.observedAt`. The internal `verifyDeploymentRecord`
+function returns the verified payload itself, so the time is `evidence.observedAt`. The reader created by
+`createVerifiedDeploymentEvidenceReader` returns the same payload. In `buildCapabilities(lease)`, use the wallet
+session's `readDeploymentEvidence` function with the published Listing. This example assumes the reader returns
+the verified payload as an object.
+
+```js
+const evidence = await readDeploymentEvidence({ signal: lease.signal });
+const recordEnd = evidence.observedAt + 30 * 86_400_000;
+const newOrdersUntil = Math.max(0, recordEnd - 26 * 3_600_000 - listing.terms.deadlineSecAfterCommit * 1000);
+```
+
+The limit is a non-negative safe integer in epoch milliseconds. The seller accepts new orders through that millisecond.
+Zero or a past limit lets the host restart with new orders closed. It can still deliver paid orders while the
+[deployment record](#the-deployment-records-30-days) remains valid.
 
 `startSellerHost` takes two required options, `dataDirectory` and `buildCapabilities`, and four optional ones:
 `signal` with `abortDeadlineMs` for cancelling the start (see
@@ -559,7 +622,10 @@ reads the job's current context admission row on every call. It answers the buye
 that job, this seller and this exact Listing pin that is admitted, running, or settled with a successful context.
 Any other row answers `null`, as does no row: an intent, a compensating or aborted row, a row settled without
 success, or one whose buyer is not a well-formed claim. The buyer access then refuses that job
-`buyer_access_closed`. A compensating row still keeps its hold and its slot. `admissionBuyerLookupReady()` turns
+`buyer_access_closed`. A compensating row still keeps its hold and its slot; only the host's own cleanup reads that
+row's two Vet addresses then, through a passive reader no caller is given. It takes an address as never signed for
+only when the seller's journals and its approval ledger both show it. A host with an operator's own or wrapped
+artifact anchor has no such reader: its cleanup reads them like any other caller. `admissionBuyerLookupReady()` turns
 true once the host binds the reader, whatever a row answers. The host binds it as soon as its transport store is
 open, before the agent restores the sessions an earlier run kept and before it serves any request, so a restart
 can read a kept job's buyer.
@@ -588,12 +654,22 @@ row. A new transport store over a
 `wire-journal/` that already holds `k-` or `o-` files is refused with
 `kit_journal_accounting_mismatch`, and nothing in the journal is changed.
 A store that already exists is checked against the journal on every start,
-before the host listens: every nonce key must name an accounting row, a charge
-that a crash left reserving is marked with what the journal holds for it (its
-charge stays counted), and the slot of an operation that completed before the
-slot was returned is returned once. If the journal cannot be read whole, or a
-key names no row, the host starts not ready, changes nothing and records
-`kit_journal_accounting_mismatch` with its cause, and writes one line to stderr:
+before the host listens. Each nonce key must match an accounting row or a saved
+request on a retired order's indexed line. The seller reconciles charges left
+in progress and returns each completed operation's outstanding slot once.
+
+If stderr says `Seller order` followed by the job ID and `held`, keep the order's
+records and follow the message.
+
+- If cleanup asks for saved wire answers and commitment proof, restore that
+  evidence from a verified backup and retry cleanup. The seller checks the
+  order again before returning its place.
+- If startup names a saved request line, the order has already retired.
+  Restore the line and its matching index from a verified backup and restart.
+  Keep the accounting store and request journal together.
+
+If the journal cannot be read in full or a key has no matching record, the host
+starts unready and leaves the records unchanged. It writes the following to stderr.
 `seller-state: not accepting new purchases: kit_journal_accounting_mismatch: <cause>`.
 The cause is a code and a detail, for example
 `seller_replay_guard_invalid: STORE-ENUMERATION-INCOMPLETE`. It says the journal
@@ -605,9 +681,13 @@ host), then restarts; each start checks again. Only when the cause is an
 operating-system read error that names a file does the operator repair that file
 instead.
 
+If startup refuses with `seller_state_missing_database`, stop the seller, restore `seller/`,
+`transport/` and `wire-journal/` from one consistent copy and start again so the buyer can retry for the same delivery.
+
 Signed effect routes reserve through one reservation coordinator, which commits
 accounting before the wire journal publishes their attempt. A final answer
-completes the operation and returns its route slot; a later request is answered
+completes the operation and returns its route slot when its reservation holds one (a
+general unit has no slot to return); a later request is answered
 from it, after the existing source checks. A `waiting` proposal that kept no work
 ends the attempt without an outcome, and the next request recovers at once, the
 agent reconciling first. A payment answer that says the payment is in progress,
@@ -650,7 +730,7 @@ whose encoding or outer envelope shape is invalid, gets 401
 `peer_envelope_invalid`. A payload with exactly the other required fields but no
 profile gets 409 `tp1_profile_missing`; a payload with any other field missing
 or extra gets 401 `peer_envelope_invalid`. A header
-that decodes to something other than JSON 401 `wire_json_rejected`, a signature that is
+that decodes to something other than JSON gets 401 `wire_json_rejected`, a signature that is
 malformed or by another key 401 `peer_signature_invalid`, a header signed over
 a different body 401 `peer_request_mismatch`, and another buyer or Agreement
 hash 409 `peer_agreement_party_mismatch` or `peer_agreement_mismatch`. The
@@ -734,29 +814,58 @@ the producer, retry the same payment claim; do not collect another payment.
 Its `publish({ logicalAddress, artifact, artifactKind, authorize })` must check
 `authorize()` immediately before retaining a CREATE intent and must durably keep
 the signed transaction before sending it. The party Vet provider also passes
-`awaitInclusion: true`: a CREATE that call sends and that still reads back as
-pending is read again every five seconds while `authorize()` still answers
-`true`. The additional polls never sign, ask the wallet or send the CREATE
-again; the first pending read can still run a recovery send
-(`recoverStorageWrite`) of the retained CREATE when one is due, as without `awaitInclusion`. In
-the reference anchor the wait ends 30 minutes after the wallet's answer, or
-earlier once the node can no longer include the CREATE. That is decided only
-from the reference block R the transport hands back on the pending readback:
-blocks R+1 and R+2 are confirmed and do not list the CREATE, the seller's account
-nonce has not reached its nonce, and a last status read no longer knows it. The
-answer is then `indeterminate`, with a reason that says the CREATE is excluded.
-A readback with no reference block never proves exclusion. A `publish` after a
-restart within those 30 minutes resumes the wait with reads only. Meanwhile the
-seller's other writes wait behind the pending write, up to that bound, instead
-of failing at once with a retryable error. `readBackRecords({ jobId,
-buyer })` reads a job's two retained Vet records back without signing or
-sending anything; it answers `present` only when both records read back as
-included, and `indeterminate` when one is not written yet or does not read
-back. `readRetained({ logicalAddress,
-artifactKind })` must authenticate the exact retained artifact, receipt, native
-transaction reference and signed projection when returning `status: 'present'`;
-`verifyReceipt` independently checks those bindings. Retain one logical record
-per address; an uncertain send is reconciled from its original transaction.
+`awaitInclusion: true`, which requires an `authorize` callback. For a newly
+issued CREATE, the first pending readback can trigger `recoverStorageWrite`
+when a resend is authorized and due. While the result stays pending, the
+anchor waits up to five seconds between reads until 30 minutes from the
+saved `issuedAt`. It checks `authorize()` after each wait and skips the next
+read if the check throws or returns anything other than `true`.
+
+These polls never sign, ask the wallet or send the CREATE again. After a
+restart, `publish` with `awaitInclusion: true` resumes an issued CREATE's
+watch without resending only while that interval is open. The watch holds
+the publication locks, including the wallet nonce lock.
+
+The watch can stop polling a pending CREATE early. It needs the signed reference
+block `S` (`content.reference_block`) and the confirmation height `R`
+(`referenceBlock`) from a pending readback for the same hash. A clean, writable
+profile for the qualified legacy build (`e6af8f40`) has no last block for
+this check. On other profiles the watch asks `getNetworkInfo` at the start
+of each check. The reply must give a boolean (either value) for
+`forks.referenceBlockRoom10.activated` and no other `referenceBlockRoom*`
+entry.
+
+The watch reads confirmed blocks from `max(S, R) + 11` back through `S`,
+including both ends. If `R > S + 11`, it checks only the last block and
+leaves the decision to the full proof. Otherwise every block must omit the
+CREATE hash. `getAddressNonce` must report a seller nonce below the CREATE's
+nonce and the final `getTransactionStatus` must answer `unknown`. When present,
+the nonce's `blockHeight` and the status's `checkedThroughBlock` must each
+reach the last block. A missing reference, an unclear rule or a failed read
+leaves the check undecided. If the check sees the hash in a block, a nonce
+that has reached the CREATE's nonce, or an `included` or `failed` status,
+it leaves the rest of this watch to ordinary readback. An early exclusion
+stops polling and returns an indeterminate result. The write stays held.
+
+
+When the scan finds no listing and both final reads pass, `publish` returns
+`indeterminate` with `noResend: true`. The write remains held for readback.
+Ending the watch, even at the time limit, keeps the wallet and account number
+reserved and gives no authority to sign or send again.
+Release needs a separate saved proof. See
+[A write the node lost](#a-write-the-node-lost).
+
+`readBackRecords({ jobId, buyer })` checks both parties' Vet intents without
+signing or sending. It requests a fresh passive read for each retained intent.
+It answers `absent` when neither intent exists, `present` when both reads
+return `present`, and `indeterminate` for other combinations.
+
+`readRetained({ logicalAddress, artifactKind })` normally answers `absent`
+when there is no seller intent. It can also report absence for a closing
+intent or one classified as unsigned. A `present` answer binds the retained
+artifact, receipt, native transaction reference and signed projection.
+`verifyReceipt` checks those bindings independently. Retain one logical
+record per address and reconcile an uncertain send from its original transaction.
 `readRetained` takes an optional second argument `{ resend, authorizeResend }`
 (`resend` defaults to `false`: a plain read only reads back and never sends the
 retained transaction again). The seller passes `{ resend: true, authorizeResend }`
@@ -770,13 +879,34 @@ A passive read (the default) writes nothing before the source authenticates the
 transaction's inclusion: a seller intent that holds no hash keeps the hash and
 signed bytes it found in the journals as local values, and a pending or failed
 read leaves every journal row, including `demo/recovery`, as it was. Only an
-authenticated inclusion saves that checkpoint. An active read asks `authorizeResend`
-once, under the recovery lock and after the node qualification check, so authority that
+authenticated inclusion saves that checkpoint. An eligible active read asks `authorizeResend`
+under the recovery lock and after the node qualification check, so authority that
 closed during that check sends and records nothing.
 `read` takes the same options. The seller's restart of a submitted Deliverable
 passes them (with the same check) to the native delivery `read`, so a Deliverable
 CREATE kept before a crash that is still pending is sent again when it is due; every other
 read of it is passive. The agent durably records `commitmentPublishAsked` before calling `publish`.
+
+The watch can stop polling a pending CREATE early. It needs the signed reference
+block `S` (`content.reference_block`) and the confirmation height `R`
+(`referenceBlock`) from a pending readback for the same hash. A clean, writable
+profile for the qualified legacy build (`e6af8f40`) has no last block for
+this check. On other profiles the watch asks `getNetworkInfo` at the start
+of each check. The reply must give a boolean (either value) for
+`forks.referenceBlockRoom10.activated` and no other `referenceBlockRoom*`
+entry.
+
+The watch reads confirmed blocks from `max(S, R) + 11` back through `S`,
+including both ends. If `R > S + 11`, it checks only the last block and
+leaves the decision to the full proof. Otherwise every block must omit the
+CREATE hash. `getAddressNonce` must report a seller nonce below the CREATE's
+nonce and the final `getTransactionStatus` must answer `unknown`. When present,
+the nonce's `blockHeight` and the status's `checkedThroughBlock` must each
+reach the last block. A missing reference, an unclear rule or a failed read
+leaves the check undecided. If the check sees the hash in a block, a nonce
+that has reached the CREATE's nonce, or an `included` or `failed` status,
+it leaves the rest of this watch to ordinary readback. An early exclusion
+stops polling and returns an indeterminate result. The write stays held.
 
 `retainedSignedCreate({ logicalAddress, artifactKind })` is optional. It returns
 the original signed CREATE of one of the seller's own verified writes from the
@@ -806,19 +936,24 @@ entry, an RPC failure, or a copied/serialized proof is insufficient. A retained
 attempt from an older version without this marker is conservatively treated as
 already asked. Read-only recovery never initiates publication, even with proof.
 The same holds for a CREATE the node refused or lost: once an active read has
-proven that another transaction used its nonce (see
+proven that it never ran and its own execution window has passed (see
 [A write the node lost](#a-write-the-node-lost)), the read returns
 the object made by `deadRefusedCreate(reason)` (`isDeadRefusedCreate`, same module;
 `mayPublishAgain` accepts either proof). The seller then publishes the Deliverable,
-the delivery evidence (when publication is on) or the commitment again, once,
+the delivery evidence (when publication is on) or the commitment again,
 through the same authorization check as the first send, and the anchor records
-the replacement (`supersedes`), so it is never replaced again. Without that proof
+the replacement (`supersedes`). The original number must still be next.
+The seller can replace the write at that number up to three times. Without the proof
 the read stays `rejected` or `indeterminate` and signs nothing. The nonce there is
 a safe integer, not a numeric string. The replacement may differ from the lost intent only in the
 fields the seller stamps again on each attempt (the commitment's `createdAt`, and
 the signature over it); any other difference stays a `conflict`, as does a
 different artifact for the address while the refused CREATE is still live or
-uncertain.
+uncertain. The replacement of a commitment has one content from the moment its row is
+saved, before the wallet is asked. A later request publishes that saved record with its
+saved `createdAt`, and not its own. That request then ends `commitment_failed`; the next
+one reads the published record back and commits. A row that does not hold the whole
+content is held: its reason says that the content is not known, and nothing is signed.
 Keep both journals across restart; losing or rolling them back invalidates the
 proof. Without a valid proof after a failure before signing, the commitment
 remains held until the operator can reconcile it.
@@ -834,6 +969,18 @@ For `provenUnsignedAbsence` and `deadRefusedCreate`, that copy retains the
 process-local proof. Missing reasons become empty text; errors and
 message-bearing objects use their name and message; function and symbol
 reasons become text. Other reason values must pass the JSON reply limits.
+
+### Checking a storage write
+
+For a fresh read of a record the seller asks for the CREATE's status before and
+after it reads the block that includes it. When the node reports
+`resultCommittedInBlock`, it must name the following block, and the node must
+have checked through that height. A pending result, a block mismatch or an
+unreadable status leaves the read undecided; a later read checks again.
+
+A node that omits the field is accepted by the default policy when it reports
+inclusion in the expected block. A selected network profile can require the
+recorded result.
 
 ### Seller receipt
 
@@ -865,12 +1012,20 @@ With `commitOnSignature: true` in the factory's result, the host mounts
 commitment CREATE as soon as it holds the buyer's exact signed Agreement
 CREATE, before that CREATE is included. Any buyer the host admits can use the
 route. The agent keeps at most one unresolved early commitment per buyer. With
-the setting off (the default) the route answers an unsigned 404. The setting is
+the setting off (the default) the route answers an unsigned 404. The signature
+is checked in the form the node's network answer names, or as the bare hash when
+the agent has no reader for that answer; an answer that names no form refuses
+with `substrate_unavailable`. The setting is
 not stored, so start one data directory with the same value every time.
 
-The HTTP limiter is global (120 requests/minute, eight concurrent requests)
-and includes unauthenticated traffic. Put the host behind a front end with a
-per-client limiter so one client cannot exhaust the shared request budget.
+The HTTP handler defaults to 120 general requests per minute and eight concurrent general requests, public status checks included.
+Its limit options are `maxRequestsPerWindow`, `rateWindowMs`, `maxConcurrent` and `bodyTimeoutMs`.
+
+Use a front end with a per-client limiter for a public host.
+
+On a delegated host, each order with a signed Agreement has its own request allowance. After approval expires, its buyer
+can still report a payment, look up the report's answer and retrieve the delivery.
+The seller checks the purchase and the request, including after a restart.
 
 ## Listener modes
 
@@ -898,8 +1053,7 @@ letter case, and with `:443` added when the authority names no port). A missing,
 repeated `content-type`, `content-encoding` or peer header is answered 400 `duplicate_header` before the body is read.
 A reverse proxy must therefore pass the public `Host` through.
 
-In `tls` mode the host has no per-client limiter, and the global limiter described above (120 requests a minute, eight at once) is all that
-protects it from one client. Put a proxy with a per-client limiter in front of the host (proxy mode) for a public deployment.
+In `tls` mode the host has no per-client limiter. For a public deployment, use a front end with a per-client limiter.
 
 ## Readiness
 
@@ -913,13 +1067,14 @@ these causes holds:
   a cause a sweep recorded. A step that is still running under its job lease does not count. This
   holds for every buyer until the cleanup clears, including the moment between an ordinary completed context and the
   release of its hold. A compensating row does not count unless its policy call is pending: it holds back only its own
-  order, and its units and its slot stay taken until it is proven that nothing was signed or saved for that order.
+  order, and its units and its slot stay taken until it is proven that nothing was signed or saved for that order, or
+  that each record signed for it landed with a final receipt or can never land.
   `doctor` reports such a row under this name.
 - `kit_journal_accounting_mismatch`: the startup reconciliation found that the journal and the store disagree.
 - `kit_capacity_drain`: a new purchase's whole allotment does not fit, or the wallet journals have no room for all the
   records of one more order. `doctor` shows which journal is short.
-- `deployment_record_ending`: the time is past the factory's `newOrdersUntil`. `start` sets it from the deployment record
-  the package carries, see [The deployment record's 30 days](#the-deployment-records-30-days).
+- `deployment_record_ending`: the time is past `newOrdersUntil`. For a DEM Listing, `startSellerHost` (and `start`) caps it
+  at the deployment record end minus the deadline and 26 h, see [The deployment record's 30 days](#the-deployment-records-30-days).
 - `kit_operation_guard_off`: the operation guard was switched off after the host started.
 
 While one holds, a new purchase is refused `seller_not_ready` (503) and discovery says `ready: false`. Work the host
@@ -997,9 +1152,8 @@ answer `application/json` with `cache-control: no-store`, and refuse another met
 - `/status`: 200 `{ ready, causes, listingPin, discovery }`, where `discovery` is the kept document's
   `{ issuedAt, expiresAt }`, or `null` before one is signed.
 
-The health bodies stay under 1 KiB and name no job, buyer, path, key or count. Every public route counts against the
-global limit (120 requests a minute, eight at once), so a monitor should probe no more than once every 10 s. A local probe
-must send the public `Host`, or it is answered 421.
+The health bodies stay under 1 KiB and name no job, buyer, path, key or count. A monitor needs no more than one
+probe every 10 s. A local probe must send the public `Host`, or it is answered 421.
 
 ## What the host does and does not do
 
@@ -1029,30 +1183,43 @@ must send the public `Host`, or it is answered 421.
   resend, and a later claim sends the same bytes when they are due. A stop that comes after the transport has saved the try,
   before it transmits, uses up that try: the next one waits for its gap. Payment evidence is sent again at most once, so it is
   then only read back.
-  Removing KILL, restarting or switching the guard back on resumes nothing by itself: a suspended operation stays suspended until an
-  explicit resume, or the one claim named below, clears it, a withheld CREATE included. Passive readback stays available; an
-  Agreement co-signature read or replay that observed a stop stays refused.
-  An explicit resume clears a suspension at most once, and only for a CREATE that was signed and never sent:
-  - A suspended job CREATE resumes on the buyer's new explicit request, the public
-    `protocolRecheck({ operationId, token, resumeSuspensionId })`, whose request carries the scoped resume proof this host's
-    effect routes verify and use up once (below). Authentication, a retry, a timer or a restart clears nothing.
-  - A suspended Listing CREATE resumes only through `resumeDevnetDemoListingPublication({ anchor, logicalAddress })` from the
-    kit's `src/devnet-demo/listing.mjs`. This host exposes no operator command that supplies its anchor, so Listing resume is
-    unavailable in this host.
-  - The suspension is cleared only after the node accepted the resent CREATE. A refused broadcast, or a 200 answer with a failed
-    body or another hash, keeps it suspended, and the history of that send makes a second resume ineligible.
-  One suspension needs no explicit resume: a paid order's Deliverable or delivery evidence CREATE that stopped before its first
-  signature, and whose record says that nothing was signed. The buyer's next payment claim after the stop clears it, asks the
-  operator again where needed and signs once.
-  Nothing else resumes. A Listing stopped at its signature pass stays refused for that draft; change the draft to publish again.
-  Such suspensions, when recorded, stay: `answer-`, `vet-signature-`, `presentation-`, `signature-`, `payment-evidence-*` and
-  `demo/recovery/`. So does a CREATE stopped before its first signature, except a paid order's payment evidence, Deliverable and
+
+  Removing KILL, restarting or enabling the guard leaves suspensions in place. Passive readback stays available.
+  An ordinary request cannot resume a job stopped after signing, even if the stop came before confirmation
+  or during a later attempt. An Agreement co-signature read or replay that observed a stop stays refused.
+
+  - The buyer can explicitly resume one signed, unsent job CREATE with the scoped proof from
+    `protocolRecheck({ operationId, token, resumeSuspensionId })`. The host checks the route, job, Agreement,
+    operation, lane and transaction hash. A commitment or Vet withheld after confirmation requires this action,
+    including after a restart. A commitment must still be open for transmission.
+  - For a paid Deliverable or its settlement evidence, a verified late payment report or the seller's recovery
+    of that paid order may also resume the matching CREATE once the stop ends. A payment claim can clear a
+    stop before the first signature only when the suspension and the wallet history prove the write was unsigned.
+  - A suspended Listing CREATE requires `resumeDevnetDemoListingPublication({ anchor, logicalAddress })`
+    from `src/devnet-demo/listing.mjs`. This host exposes no command that supplies that anchor.
+
+  When a job CREATE lacks confirmation or the node refused it, the order's next eligible request checks
+  the original approval, signed bytes and complete dispatch history. If the wallet can prove it never sent
+  the transaction, it asks for a current decision on the same bytes. The first retry waits ten minutes,
+  the next twenty, then twice as long each time up to one day. The wait survives a restart. An earlier
+  request adds no confirmation attempt or approval. A possible broadcast stays on readback.
+
+  An accepted submission of the exact CREATE clears its suspension. A refusal or an ambiguous submission
+  leaves it held. Bytes given to the node for checking keep their account number until the chain establishes
+  the outcome. The order can advance the proof for an unused number by saving a closing block and checking
+  the subsequent window. Only proof that the last signed CREATE can never run permits a separately approved
+  replacement of an eligible job CREATE, up to three times. An original whose end stands only in the approval
+  record is replaced once. Paid recovery can acknowledge that proven end for the old suspension.
+  A closed commitment cannot be continued or replaced. Its own close must prove the number free.
+
+  A Listing stopped at its signature pass stays refused for that draft. Change the draft to publish again.
+  Suspensions recorded for `answer-`, `vet-signature-`, `presentation-`, `signature-`, `payment-evidence-*` and
+  `demo/recovery/` remain in place. So do stops before a first signature, except for a paid order's payment evidence, Deliverable and
   delivery evidence CREATEs. The CREATE that replaces a released one is suspended as `demo/replacement/<hash of the released one>`,
-  by the same rules. Leave `effects/suspensions/` as it is:
-  `suspensionState` lists what is suspended, and an edited lane counts as suspended too. Known fault in this version: a paid
-  job's CREATE whose resent broadcast the node refused, or that stopped after its signature and before the wallet kept the signed
-  bytes, stays suspended, and later publications on the same seller lane wait behind it; a job stopped before its first seller commitment (whose buyer has not
-  paid) keeps its capacity allocation. Plan for a manual stop and restart of that seller's publishing.
+  by the same rules. Leave `effects/suspensions/` as it is. Use `suspensionState` to list suspensions.
+  An edited lane counts as suspended too. If the seller stopped after signing and no record kept the signed
+  bytes, the job stays suspended. Later publications on that lane may have to wait. An unpaid job stopped
+  before its first seller commitment keeps its capacity allocation.
 - It fails closed on configuration. Top-level options other than `dataDirectory`,
   `buildCapabilities`, `signal`, `abortDeadlineMs`, `beforeListen` and `delegatedSessions`, and a
   relative, shared or symlinked data directory, are refused before any file.
@@ -1080,7 +1247,9 @@ must send the public `Host`, or it is answered 421.
   that no operator process runs, then remove `seller-state.lock` by hand.
   Holding that lock, the host recovers what a holder that is gone left before it
   serves: it releases every job lock row `releaseAbandonedLock` would release
-  (never a live holder, nor one on this boot whose lease cannot be checked),
+  (never a live holder, nor one it reads as of this boot whose lease cannot be
+  checked; after the clock step above, a holder of this boot reads as of another
+  boot, so its row can be released),
   logging one `seller-state: released the lock on job ...` line per row, closes
   the challenge validations it left as lost, and ends every context admission it
   left running: a row whose outcome the wire journal holds is settled from it,
@@ -1181,15 +1350,15 @@ must send the public `Host`, or it is answered 421.
   `503 seller_source_unavailable` with its cause (`absent`, `changed`,
   `timeout`, `too_large` or `unavailable`) and the stored outcome stays. The same
   check runs before a final answer is first stored. A completed payment answers
-  only its own claim: another transaction or payer is refused
-  (`payment_already_recorded`).
+  only its own claim: another transaction is refused 409 `payment_already_recorded`;
+  another payer is refused earlier by the transport check as 409 `peer_payment_mismatch`.
   The Deliverable is submitted again only on an absence that is
   authoritative (the agent never asked for it, or the delivery reader proved
   nothing was signed); a readback that misses or fails holds the delivery. A
   seller signature whose signer failed released nothing, so the next holder of
   the job signs the same bytes again.
 - The delivery capability owes that proof. The agent records a Deliverable
-  submission and its fulfilment binding before it asks `nativeDemDelivery.submit`.
+  submission and its fulfilment binding before it calls `nativeDemDelivery.submitAuthorized`.
   A present CREATE restores that binding during reconciliation, including for
   earlier checkpoints without it; its payload and receipt still need fresh
   authentication before delivery is ready. A submission that
@@ -1206,20 +1375,23 @@ must send the public `Host`, or it is answered 421.
   `read` that never returns the proof strands a paid order after one failed
   submission. An operator-supplied `artifactAnchor` must return it from `read`
   for an address with no stored intent (`readRetained` reports plain absence
-  there), and from both readers for a stored intent that carries no hash and
-  no signed transaction when neither the source nor the seller's wallet
-  retains a signed CREATE for the address: one a shutdown cut before it was
-  signed (`closing`), one the wallet answered without signing (`unsigned`),
-  and one the process died on while the wallet was asked (`intent`; the wallet
-  journals a signature before it sends anything, so a signature it made but
-  did not journal was never sent).
-  Publishing such an intent again replaces it under the address's lock and
-  asks the wallet once more. An operator's refusal (`denied`), a broadcast
-  rejection, or any row with a hash or a signed CREATE is only read back. The
-  proof rests on the artifact journal and the wallet journal being the ones
-  that recorded the attempt: a journal lost, or restored from an older copy,
-  after a Deliverable landed reads as never asked, and the order is submitted
-  again (an operator-induced limit). The package's reference implementation,
+  there). For a stored intent with no hash or signed transaction, both readers
+  must check the publication history before returning that proof. Keep the
+  original artifact and wallet journals together.
+
+  Before the last authorization checks for a publication, the seller marks the
+  intent to record that the wallet may have been asked. The mark proves neither
+  a signature nor a send. A later refusal for the same CREATE preserves that
+  history. If the operator declines the first approval before the wallet request,
+  the seller records the refusal without the mark.
+
+  After a shutdown the seller checks the retained transaction history before
+  deciding whether it can ask again. An `intent` without a mark is inconclusive.
+  The seller also checks the history for `closing` and `unsigned` records. A
+  refused Listing (`denied`) needs a new approval before publication can continue.
+  If the history is incomplete, wait for verification.
+
+  The package's reference implementation,
   `createDevnetDemoArtifactAnchor` (`src/devnet-demo/artifact-anchor.mjs`),
   is constructed only with the source capability of the seller's Node wallet
   (`createSellerNodeWallet`, below); `isDevnetDemoTransport`
@@ -1237,8 +1409,14 @@ must send the public `Host`, or it is answered 421.
   request the wallet presents, while no wallet lane or fence is held, so no
   other publication waits for a manual `APPROVE`. In a payment claim the ask
   ends before the claim's attempt does, and the buyer's next claim asks again.
-  The pass uses that approval once, and only for a request with the same bytes;
-  any other request is refused `not-authorized` before it is signed. A fee or
+  A fresh CREATE needs a decision less than one hour old when it is signed.
+  An open approval of a payment-evidence write is the exception and has no such
+  limit.
+  The hour starts at the answer and includes time spent waiting for locks.
+  An expired approval is recorded as `approval-expired`. A retry needs a fresh
+  decision and a commitment must still have more than 60 seconds left.
+  The pass uses the approval once, only for the same request bytes.
+  It refuses any other request as `not-authorized` before signing. A fee or
   fork change between the approval and the pass changes the bytes, so it is
   refused this way and the next publication asks the operator again. Publications of one seller
   wallet are prepared one at a time, but no lock is held while the operator
@@ -1278,9 +1456,8 @@ must send the public `Host`, or it is answered 421.
   again. The resume then applies the publisher's own authenticated receipt and
   fresh readback checks, in both approval modes. A repeated resume refuses
   `not_resumable` once the Listing is verified, or `resume_not_eligible` once
-  a broadcast may have been sent. A process killed while the node held the
-  first confirmation request leaves no signed CREATE the anchor retains, and
-  the resume refuses it `not_resumable`. A retained Vet intent kept under the
+  a broadcast may have been sent. If the process ends during a Listing's first confirmation
+  and the anchor has no signed Listing to resume, it refuses `not_resumable`. A Vet intent kept under the
   other Vet mode is refused `rejected`.
 - A job's commitment CREATE withheld that way is sent only by the buyer's explicit
   resume: a commitment request whose `x-dacs-seller-resume` proof names the CREATE the
@@ -1293,20 +1470,20 @@ must send the public `Host`, or it is answered 421.
   explicit_resume_mismatch` on discovery, the challenge, a signed read or the delegated
   command path (`/dacs/v1/sessions/commands`), whose buyer resumes with a scope pointer
   instead (below). The proposal and the two bundle routes ignore it. An `APPROVE` or policy sign line must match the signed CREATE and fees (else
-  `approval_bytes_mismatch`) but only names the request: the resume asks for a new approval of
-  it (a new `APPROVE` or policy decision in the ledger), and without one answers `503
-  seller_stopped` with cause `approval_required`, nothing registered.
-  Startup and resume reconcile open policy approvals against authenticated
-  inclusion of their retained CREATE's hash. Inclusion records one spent
-  completion, including after a crash before the send's completion was saved;
-  unreadable or uncertain inclusion keeps the approval held. Recovery sends nothing.
+  `approval_bytes_mismatch`). The resume asks for a current decision on that request. Without approval
+  it answers `503 seller_stopped` with cause `approval_required` and registers nothing.
+  Startup, active reads of the job and resume check open policy approvals. Authenticated inclusion records
+  one spent completion, including after a crash. A policy reservation for a write the wallet was asked to
+  sign stays open through a fresh decision until inclusion or proven non-execution. An unreadable or
+  uncertain outcome keeps it held. Checking the approval ledger sends nothing.
 - The payments route resumes a withheld Deliverable or delivery SettlementEvidence CREATE
   the same way, and the context route a withheld seller or buyer Vet. Before anything is
   registered the anchor compares the proof's signed Agreement with the one the lane holds:
   the Deliverable's current delivery binding (which must equal the retained one), the
-  job's Agreement for the evidence, the admitted context scope for a Vet. A payments
-  request for a job with such a CREATE gets the withheld answer instead of a pending
-  one. Another order's claim of the same transfer is refused and does not change this answer.
+  job's Agreement for the evidence, the admitted context scope for a Vet. An ordinary payment request
+  for a job with a withheld CREATE gets the withheld answer. Verified late reports and the seller's recovery
+  of the same paid order can also continue a withheld delivery or its evidence once the stop clears.
+  Another order's claim of the same transfer is refused.
 - A context start whose Vet is withheld keeps its admission running, until a resume or
   the admission sweep, only when `demDeliveryContext` is built with the provider's
   `withheldVet` and `resumeWithheldVet`; without them the failed start ends as before.
@@ -1315,6 +1492,16 @@ must send the public `Host`, or it is answered 421.
   buyer cannot send a Vet resume yet: the signed `state` read gives a `resumeHint` only
   once a proposal exists, which a withheld Vet precedes, so that purchase ends at the
   sweep and the buyer starts a new one.
+- A context start also keeps its admission running when the outcome of one of its Vet
+  writes is unknown after the signed CREATE may have left. The answer is the unsigned
+  `503 operation_uncertain`. The same request sent again only looks the kept write up; it
+  never signs or sends that write, or another in its place, again. Once the record reads
+  back with the kept bytes and hash, the start goes on: it writes what it has not written
+  yet and gives its normal answer. Proof that the CREATE never ran and its own
+  execution window has passed ends the start. A clock, a missing record or a
+  failed read proves nothing: such a start stays open until the admission sweep at its
+  deadline or at the next startup. It counts against the same limits as any other start.
+  A start that failed before anything could have left ends at once.
 - Without the next option, a Deliverable CREATE the capability signed but did
   not broadcast (or that the node dropped) reads back as a plain absence, and the
   order stays held: only the capability's own journal could send it again.
@@ -1330,16 +1517,8 @@ must send the public `Host`, or it is answered 421.
   or sent); the agent passes its job fence and settlement-credit check. Both
   also require the agent's own admission of the payment running now
   (`paymentCreateAdmission`, else `session_scope_refused`), so only the agent
-  calls them. A delegated payment's CREATE whose send stopped before any
-  broadcast (the operator declined the send approval, for example) is kept
-  withheld: only the buyer's explicit resume sends it, and the payment command
-  answers a signed `503 seller_stopped` with cause `explicit_resume_required`.
-  The signed `state` answer's `resumeHint` then names that CREATE on the payments
-  route. The buyer, who holds no session key to sign a resume proof, resumes with
-  a new payment command carrying the suspended body and the unsigned
-  `x-dacs-explicit-resume-scope` pointer to that hint, while its delegated
-  capability is live; the seller compares the pointer with the CREATE it kept and
-  sends those bytes once (`docs/dacs-seller-http-v1.md`, "Resuming a delegated payment").
+  calls them. For a withheld CREATE, see
+  [Delegated payment recovery](#delegated-payment-recovery).
   `submitAuthorized` is the capability's `submitAuthorized` (and `submit`): it
   signs once, keeps the exact signed CREATE before it broadcasts it, and
   answers `{ status: "accepted", reconciliationId }`. `signCreate` is asked for
@@ -1359,8 +1538,8 @@ must send the public `Host`, or it is answered 421.
     through the journal, which signs one new CREATE;
   - a throw (a withdrawn authorization included), another answer, or a journal
     that is not the one recorded for the order (a lost or replaced file, or none
-    recorded: `wallet_journal_changed`) keeps the delivery held with its cause;
-    an order recorded for a journal is signed only through it (held without one).
+    recorded) keeps the delivery held with its cause. For `wallet_journal_changed`,
+    restore the original Deliverable journal recorded for the order.
   A submission the SDK recorded as accepted and whose CREATE can no longer land
   (superseded) is not signed again: it stays held with that cause.
 - Payment evidence is anchored through `nativePaymentEvidence`'s
@@ -1374,22 +1553,22 @@ must send the public `Host`, or it is answered 421.
   signature come only from the journal's own records. With the production
   wallet session the host takes both from the session, whose journal and
   consumer are such a pair.
-  The agent keeps each attempt before it calls the wallet. It sends the same
-  evidence again on the buyer's next claim (or after a restart) only when no
-  attempt can have written it: the last attempt never reached the wallet
-  (a crash after the evidence checkpoint), or the wallet's journal answered
-  `{ status: "unsigned" }` (below). No answer of the anchor itself allows it.
-  It also needs a readback that finds nothing: at most once per request,
-  never in the request of the first attempt, and never once a readback has
-  authenticated it. A name-index miss is no proof that nothing landed
-  (CORE §5.1), and a readback miss alone allows no new signature or send.
-  After any other answer, a throw, or a crash during the call
-  (`anchorOutcome: "sent"` or `"unknown"`), the buyer's next claim asks the
-  journal's `ensureEvidence` under that claim's current authorization: it
-  sends the one kept CREATE again unchanged, or finds it applied, and signs
-  anew only when no kept CREATE can still land. The agent does not call
-  `reconcilePaymentEvidence`; it only checks that the function comes from the
-  same journal. Asked with `{ logicalAddress, artifact, writer, artifactKind,
+
+  **Payment evidence recovery.** The seller saves each attempt before it calls
+  the wallet. If the evidence has not been read back, the buyer can repeat the
+  same claim. Under the claim's current authorization, the original journal's
+  `ensureEvidence` checks for the saved CREATE. It can report an applied write
+  or continue with the same signed bytes. A readback miss alone never authorizes
+  a signature or send. A new signature needs proof that no earlier CREATE can
+  still take effect. If neither the journal nor the wallet can supply the signed
+  bytes, a signing request alone leaves the outcome unknown.
+
+  Once the wallet has been asked to sign, the seller's periodic check waits for
+  readback. A temporary wait on a buyer retry leaves any prior operator refusal
+  in force for automatic checks. See [Seller approval](#seller-approval).
+
+  The agent checks that `reconcilePaymentEvidence` belongs to the same journal.
+  It does not call it. If you call it with `{ logicalAddress, artifact, writer, artifactKind,
   jobId, receiptContentHash, attempt: { outcome, answer } }`, the journal answers:
   - `{ status: "unsigned" }`: no transaction the wallet signed for this address
     is or can still be executed;
@@ -1419,7 +1598,9 @@ must send the public `Host`, or it is answered 421.
   `storageAddress` the address the writer, the program name and the nonce
   derive, from the writer's address (`from` and `from_ed25519_address`), with
   the writer's Ed25519 signature as `0x` and lower-case hex, over the message
-  the node's `getNetworkInfo` answer selects: the bare hash while the node's
+  the node's `getNetworkInfo` answer selects. An answer that does not report
+  `forks.osDenomination.activated` as `true` selects none, and the read is
+  undecided. Otherwise it is the bare hash while the node's
   `signatureDomain` fork is inactive, and
   `demos-tx:v1:<chainId>:<hash>` once it is active, where `chainId` is the
   answer's safe nonnegative integer `chainId`; an active fork must also carry a
@@ -1481,8 +1662,9 @@ must send the public `Host`, or it is answered 421.
   delivery outcome, which starts with `write-fee-cap:`.
   To clear a held write, call `clearHeldWrite({ logicalAddress, txHash })` on
   the journal (the evidence journal or the Deliverable journal) with the
-  hash the `write-fee-cap` reason names and the address of the write,
-  `dacs4:evidence:<jobId>` on the payment evidence path and
+  hash the `write-fee-cap` reason names and the address of the write: the
+  `evidenceAddress` the held answer returns next to `anchorError`
+  (`dacs4:payment:<jobId>:<rail>:<phase>`) on the payment evidence path, and
   `dacs4:deliverable:<jobId>` on the Deliverable path:
   1. Check on the chain what became of the write. It must have been applied,
      or another transaction of the writer must have used its nonce.
@@ -1533,11 +1715,12 @@ must send the public `Host`, or it is answered 421.
   neither does any absence while the CREATE's own nonce is not reached.
   A reader that proves from the chain that the kept CREATE can never be executed
   answers `{ state: 'never-executed', numberUsedBy, sameLogicalAddress }`, as the
-  production wallet session's reader does. `numberUsedBy` is null while the
-  CREATE's account number is unused, otherwise the hash of the transaction that
-  used it. The journal then supersedes the CREATE, and the next anchor signs the
-  same evidence as `signCreate`'s next `attempt`, at the same number while it is
-  unused. A record is signed again at most three times; then the journal refuses
+  production wallet session's reader does. For that reader `sameLogicalAddress`
+  reports a program at the storage address. `numberUsedBy` is its creator's hash
+  when known, otherwise `null`. The journal requires `sameLogicalAddress: false`
+  and `numberUsedBy: null` to supersede the CREATE on this proof. The next anchor
+  signs the same evidence as `signCreate`'s next `attempt`, at the same number
+  while it is unused. A record is signed again at most three times; then the journal refuses
   with `payment_evidence_person_required`. It signs nothing when the other
   transaction writes the same address (`sameLogicalAddress`). If the chain
   executed a superseded CREATE after all, that one is the record again.
@@ -1581,6 +1764,10 @@ must send the public `Host`, or it is answered 421.
   the fixture substrate (`anchors`) only with `simulatedFixture: true`: that
   test profile signs over not-performed Vet references and an unsigned
   in-code rail, and is not covered by PROFILE.json.
+- `createSellerAgent` with `sessionAdmission` also needs `challengeLedger`, the
+  ledger that issues and admits the sessions' nonces, and throws a `TypeError`
+  without it. The ledger must provide `retained(nonce)` and `jobBinding(jobId)`;
+  `startSellerHost` passes its transport store's own.
 - It selects its rail only from `railAuthority` (DACS-4 9.4.3-9.4.4, DACS-1
   LRR-6): the complete `demos-native:DEM` RailDefinition signed by the steward
   key the operator gives, with `governance.anchoring: "in-code"` (PA-1). The
@@ -1737,10 +1924,12 @@ must send the public `Host`, or it is answered 421.
   A presence-only member must name a
   registered claim scheme and select no `maxAge` or `recipeVersion`
   (DACS-1 PCR-1/PCR-2); one that does is refused like any other invocation
-  mismatch. A presence-only requirement whose `primaryClaimSelector` names
-  a claim without a passing verified result is also refused: the SDK's
-  exact selector replay requires one, so the refusal reports
-  `(invalid: aggregation-mismatch)`, not a presence success.
+  mismatch. With a `primaryClaimSelector`, the SDK's exact selector replay also
+  needs proof that the presenter controls the bundle's `presentedBy` claim.
+  It takes a `key:` claim as proven by the presentation itself.
+  `vetRecordProblem` supplies no such proof for any other scheme, so a
+  presence-only requirement that selects one, such as `did`, is refused with
+  `(invalid: aggregation-mismatch)`.
   Each record must
   also pass the SDK's strict CompositeVerificationRecord check against its
   invocation: its `requirementHash` is the hash of that exact requirement
@@ -2147,7 +2336,8 @@ reached the node, as described below. A `KILL` entry is
 different: it is recorded as the operation's suspension, which stays after `KILL`
 is removed and follows the suspension rules above. A stop that lands after the
 CREATE was sent is reported the same way. A rerun signs a second CREATE only when
-another transaction used the first one's account number, and asks for its approval.
+the chain proves the first never ran and its execution window has passed.
+The account number must still be next. The rerun asks for approval of the replacement.
 When a send may have reached the node, it reads the Listing back and, if the node
 does not have it, sends the same signed bytes again once they are due (see
 [A write the node lost](#a-write-the-node-lost)). When nothing may have reached
@@ -2213,10 +2403,34 @@ orders stored in the data directory cannot be read; `doctor` names the cause.
 
 ### Seller approval
 
-`init` writes `"sellerApproval": null` to `seller.json`. Null is a complete choice: the
-seller policy decides each write, at most 50 DEM per write, 24 writes and 1,200 DEM per
-hour. Set `{ "mode": "policy", ... }` to change those limits, or `{ "mode": "manual" }` to
-approve every write by hand. Every decision is one line in `seller-approvals.jsonl` with
+`init` writes `"sellerApproval": null` to `seller.json`. Both null and
+`{ "mode": "policy" }` select the defaults. The policy allows six writes per
+job and up to 50 DEM per write. Across all jobs, each rolling hour allows
+24 writes and 1,200 DEM before payment and another 24 writes and 1,200 DEM
+after payment, up to 48 writes and 2,400 DEM combined.
+
+Setting any of `maxWriteTotalOs`, `maxWritesPerHour` or `maxTotalOsPerHour`
+in policy mode applies both of the following rules to new work before
+payment, including context holds. Omitted limits use their default values.
+
+- If the hourly write limit is at least six, subtract three writes.
+- If the hourly amount is at least six times the per-write cap, subtract
+  three times that cap.
+
+Each smaller limit applies in full. A Vet replacing a held slot counts once
+at its actual debit against the full before-payment limits. Paid writes use
+the full limits in their own rolling hour. For example, setting only
+`maxWritesPerHour` to 24 allows 21 writes and 1,050 DEM before payment and
+24 writes and 1,200 DEM after payment.
+
+The shipped seller allows up to twelve starts per rolling hour, five per
+buyer, and checks each Vet without reserving writes. Hosts using
+[context holds](ADMISSION.md) reserve two writes per start at the fee cap.
+Only when `maxWritesPerHour` is omitted do these holds also have a ten-job
+limit.
+
+Set `{ "mode": "manual" }` to approve every write by hand.
+Every decision is one line in `seller-approvals.jsonl` with
 the exact request bytes and their SHA-256 hash. A write the policy holds, and every write in
 manual mode, waits for the operator. When `dacs-seller start` runs with stdin and stderr on
 a terminal, it shows each such write there, one at a time, and only the line
@@ -2228,16 +2442,24 @@ answered in time is also left undecided, and the buyer's next claim asks again.
 
 A yes to a paid order's write can come too late: another write took its wallet number, or a limit was
 reached while you decided. That yes is not used, now or later. Nothing is signed, the order stays
-open, and a later claim asks you again with the new wallet number and price. A yes waives one limit,
-so while a second limit has no room you are not asked. Each time, the seller prints one line to
-stderr, `seller-policy-held-write not signed for now: {"reason":...}`:
+open, and a later claim asks you again with the current wallet number and price.
 
-- `sign-authorization-open`: another write has the wallet number.
-- `hourly-write-limit` or `hourly-dem-limit`: the write waits until the hour has room.
-- `job-write-limit`: the order has used its six writes. When the write is also above
-  `sellerApproval.maxWriteTotalOs`, it waits until you raise that limit.
+For a policy wait, look on stderr for `seller-policy-held-write not signed for now`.
+The line gives `reason`, `jobId` and `artifactKind`. The running seller prints each
+combination once. Authorization clears the wait. The seller remembers which
+notices it printed until it exits.
 
-Your no is final.
+- `sign-authorization-open` means an open approval holds the wallet number.
+- `operator-fee-budget` means the declared debit exceeds the operator's total fee budget for the write.
+- `hourly-write-limit` or `hourly-dem-limit` means the write needs room in the rolling
+  hour's write count or amount.
+- `job-write-limit` means the write would exceed the order's allowance.
+- `write-fee-cap` means the debit exceeds `sellerApproval.maxWriteTotalOs`.
+
+For a paid order, a manual approval can cover one policy limit for that write.
+If both the job allowance and the per-write cap apply, the seller waits until
+at least one is clear before asking you. All other checks still apply. Declining
+the write ends that approval.
 
 An approved write keeps its wallet number until the ledger shows how it ended. When the seller stops
 between an approval and the signature, the next start frees that number, as `never-signed`, once it
@@ -2250,8 +2472,9 @@ open, no other write uses the number, and the start prints one line to stderr,
   of its operation, or of another write at its number, that may still run. When it is of this operation, the
   approval ends once the chain shows the write. When it is of another write, the approval stays open.
 - `wallet-asked`, `chain-unproven` or `number-used`: the key was asked to sign, so the write may be
-  signed. If the wallet has sent it, it ends only once the chain shows the write. If not, see below. A
-  running seller keeps such an approval open too, once it has asked the node to confirm the signed write.
+  signed. On a node without a proven execution window, only a person can close this approval, even
+  if the wallet saved a signature or the chain shows the number as used. There is no seller command
+  to close it. Keep the data directory intact. The checks below describe nodes with a proven window.
 - `history-unreadable`: the wallet's history could not be read or judged. Stop the seller, keep the
   data directory as it is and find out why before you start it again.
 - `operation-unnamed`: the approval does not say which operation it was for, so nothing can be proven.
@@ -2262,16 +2485,19 @@ open, no other write uses the number, and the start prints one line to stderr,
 - `ledger-unwritable`: the end of the approval is proven, or a block of its proof was read, and the ledger
   could not be written, for example on a full disk. The seller still starts, and saves it at a later check.
 
-When the seller stopped after the key was asked and before the signature was saved, a signed write may
-exist that nobody can look up. When the node was asked to confirm a signed write that was then not sent,
-the node has it. The approval then ends only when the chain proves that nothing signed for it can run.
+On a node with a proven execution window, the following checks apply. If the seller stopped after
+the key was asked and before the signature was saved, a signed write may
+exist that nobody can look up. If the node was asked to confirm an unsent write, it may hold the signed bytes.
+The approval stays open until the chain proves inclusion or that nothing signed for it can run.
 Before the key is called, the ledger names the write's account number and the block its transaction
-refers to. The chain accepts a signed write only for a few blocks after that one. Once they have passed,
-the seller reads the last block and saves it. It then needs every block of the same span and a margin
-after the saved one, the account number still unused, and a node whose build it knows. That is at least
-27 blocks in all. A signature that another write saved at the same number does not stop this;
-when it refers to a later block, the count starts there. The printed line names the entry, the order and
-the account number, and says how many blocks must still pass. A second line,
+refers to. For this approval check the seller saves a confirmed block at least 11 blocks later, in one
+write with the node build it read the block on: the node's version and the states of its forks
+`referenceBlockRoom10` and `nonceEnforcement`. The block counts only while the node reports the same build.
+It needs 11 more confirmed blocks and five safety blocks after the saved one, an unused account
+number and a node whose build it knows. The head must therefore advance at least 27 blocks from the
+reference. If another signature saved at that number names a later block than the saved closing block,
+the seller waits for the head to reach 16 blocks past that later reference. The printed line names
+the entry, the order and the account number, and says how many blocks must still pass. A second line,
 `seller-policy-sign-line ended`, says when the number is free (`never-executed`). Nothing is signed for
 that entry by itself: a new write is approved as usual.
 
@@ -2280,35 +2506,49 @@ signed. Three writes have none:
 
 - A Listing, also in policy mode, and every write in manual mode. The ledger keeps only the operator's
   answer for them. It holds no account number for them, and does not check whether an open approval
-  holds theirs. The chain runs at most one write per number.
+  holds theirs. In both modes the wallet reads back every kept signed CREATE before asking for a new job CREATE.
 - A payment evidence write. In policy mode its approval holds the account number, but the ledger does not
   say that its key was asked: its own journal, `seller-payment-evidence.sqlite`, keeps what was signed
   and sent.
 
-There is no timer. The seller checks at each start and when another write needs the number. Until the
-proof is complete the approval stays open:
+Time alone never frees the number. The seller checks at startup, on an active read of the job and
+when another write needs the number. Until the proof is complete the approval stays open.
 
-- `wallet-asked`: blocks must still pass. An approval whose ledger line names no block, as earlier
+- `wallet-asked`: the number stays reserved. An approval whose ledger line names no block, as earlier
   versions wrote it, cannot be proven over and stays open.
-- `chain-unproven`: a read failed, the node's build is not known, or the chain no longer shows the saved
-  block. The line says what is missing.
-- `number-used`: a transaction used the account number, and it is not proven which one. Once it is
-  proven, the approval ends: as `never-executed` when it is another write of this wallet, or as spent when
+- `chain-unproven`: a read failed, the node's build is not known, the node reports another build than the
+  one saved with the closing block, or the chain no longer shows the saved block. The line says what is
+  missing. After a change of build, only a node with the saved build can complete the proof.
+- `number-used`: the number alone cannot close the approval. On a node with a proven window,
+  the seller checks which transaction used it. When it is another write of this wallet, the approval ends as
+  `never-executed` only if the wallet's history holds the hash of the transaction signed for it, and every
+  block of that transaction's whole window, up to 16 blocks past the saved closing block, was read without it.
+  Without that hash the approval stays open. It ends as spent when
   it is exactly the approved write. Ending as spent this way frees nothing: the write is on the chain, its
   number stays used, and it still counts towards the limits.
+
+Earlier versions saved the closing block without its node build. The file still reads, and such an approval stays
+open as `wallet-asked` or `number-used`. Its line says `Its saved closing block <number> does not name the node
+build it was read on`. Nothing is proven from that block and no other one is saved in its place, so waiting or
+restarting does not help. Unless the chain shows exactly the approved write, only a person can close it.
+
+If an unfinished unpaid mark lacks a node version or its block, version or fork state changes, the seller starts a full new window at a confirmed deadline block on a known build with a window. A lower buyer account number keeps the old mark. A finished proof that no longer matches keeps the place held.
 
 While such an approval holds the number, a new purchase is refused at its first request with
 `503 operation_uncertain`: no chain write is signed for it, and it gets no Agreement and no payment request. The
 host then closes that order: its cleanup reads the seller's own journals and `seller-approvals.jsonl`, and ends once
-they show that nothing was signed or saved for it. A row whose journals or approval file cannot be read, that has such
-a record, or for which the file names an approval, stays and keeps its units and its slot, but holds back no other
-order (see [Readiness](#readiness)). So does a row when the approval file is missing or empty and the journals hold
+they show that nothing was signed or saved for it. It also ends once a record signed for it landed with a final receipt
+that verifies, or was refused and can never land. A row whose journals or approval file cannot be read, whose signed
+record may still land, or for which the file names an approval without either of those ends, stays and keeps its units
+and its slot, but holds back no other order (see [Readiness](#readiness)). So does a row when the approval file is missing or empty and the journals hold
 any write: keep the file with the rest of the data directory. A row an earlier run left is read the same way at the
 next start. The buyer who asks for the closed order again gets a signed, final `409` (`context_job_closed`, or
 `context_admission_closed` for the same presentation) and starts a new order; the closed one never starts again. In a
 host with delegated sessions, a new session request for the closed order gets the same `409 context_job_closed`
 without a signature. An order whose commitment is already on the chain can still be paid. Its payment is answered
-`held`, and it is recorded and delivered from the same transfer when the buyer asks again after the number is free.
+`held`, and delivery stays on hold while the number is reserved. Without a proven execution window, a retry
+cannot by itself free the number or resume delivery. If the number becomes free, the buyer can ask again
+for delivery from the same transfer.
 
 In manual approval mode only a signed write that is saved holds the wallet's number: your yes alone does not, so after
 a stop between the two another order can be approved and signed at the same number, and the chain runs at most one.
@@ -2317,48 +2557,92 @@ a stop between the two another order can be approved and signed at the same numb
 
 A node can accept a signed write and forget it, refuse it, or never answer. The seller sends one
 storage write at a time, so a write whose result is not known holds the wallet: the seller's next
-Listing, Vet record, commitment or delivery waits for it. The seller then sends the same signed bytes
-again until the write is on the chain. It makes no new signature, approval or account number for that.
+Listing, Vet record, commitment or delivery waits for it. A resend uses the same signed bytes,
+approval and account number. A job CREATE awaiting its first send needs a current decision on the
+retained bytes when confirmation is due.
 
-There is no timer. A try starts only when something reads that write or needs the wallet: an order's
+A commitment needs more than 60 seconds left before the Agreement deadline for approval, an explicit
+resume or an automatic retry. Without the host's Agreement window the seller only reads the commitment
+back. If it holds the wallet, `dacs-seller listing publish` reports the pending commitment hash and leaves
+the Listing unpublished. Run the seller to reconcile the write, then retry publication.
+
+A commitment given to the node only for confirmation follows the approval proof above until the seller
+records a close. At the cutoff the host closes the retained signed commitment under the wallet lock,
+including when a broadcast may have reached the node. The timed sweep and the publisher of a pending
+confirmation both check the cutoff. Once the seller saves the close, only its proof can free the number.
+The wallet section of seller status gives the hold reason and the required and observed blocks when known.
+
+The seller saves the close mark once the send has settled, then records a confirmed block at or
+above the signed reference block. If a broadcast may have reached the node, the seller starts the
+count at the next confirmed block. It checks 11 execution blocks and five safety blocks after that.
+Reuse requires an unknown transaction hash, an unused account number, an empty storage address
+and a complete exact-name lookup on the bound connection. A failed transaction known to the node
+keeps the number held. The seller saves the proof before ending reservations.
+Inclusion and a used number go through readback. A restart, elapsed time or a failed read leaves the hold in place.
+The confirmed block is saved together with the node build it was read on. On another build the commitment waits, and
+seller status says `unknown or changed node version`. A commitment that an earlier version saved without that build stays
+held, also when its proof was saved already: status says `names no known node build`, the block is not replaced, and only a
+person can close it. A commitment that an earlier version had already ended completely stays ended.
+
+The seller checks open commitments every minute. A pass has 30 seconds and checks at most 16 orders that need the node.
+The next pass goes on with the order behind the last one. An order that makes no progress, or whose records cannot be
+checked, waits two minutes, then four, eight and up to fifteen. A saved proof is used at once. A restart resets these
+waits and keeps the recorded evidence. The node is read outside the wallet lock, so other work goes on meanwhile. The
+seller compares the retained records again under the lock before it saves a decision.
+
+A resend starts only when something reads that write or needs the wallet: an order's
 next request, the next write, or `dacs-seller listing publish`. The first try may start ten minutes after
 the first send, and each gap is twice as long as the one before, up to 24 hours. No setting shortens it.
-Each try asks the node again first. The node must clearly not know the write, the write's account number
-must be the next one, and the node must confirm the same bytes at the same fee. Otherwise nothing is
-sent. A stop or a crash during a try costs one gap. Payment evidence has its own rule: the same bytes are
-sent again at most once, and a record that can never land is replaced (below).
+Each try asks the node again first. `getTransactionStatus` must answer `unknown` and `getTxByHash`
+must report a miss. On every build, each numbered search must cover 11 blocks past the higher of the
+kept confirmation height and the signed reference block. A numbered reply needs the kept height.
+If the signed height is omitted, the retry uses the kept height alone. An explicit `null` signed
+height fails a numbered check. An unnumbered unknown status and the older `400` reply with body
+`"error"` can also satisfy this check.
 
-If another transaction of the wallet used the write's account number, the write can never land and is not
-sent again. The seller looks for that transaction in the wallet's last 500 transactions and proves from
-the chain that it is in a block, that the wallet signed it and that it used this number, and the node must
-clearly not know the lost write. A transaction that the seller's own journal does not hold must be signed in the
-form of its own block, whatever form the lost write has: over the transaction hash alone below the activation
-height of the node's `signatureDomain` fork, and with the node's chain id from that height on. From that
-height through 50 blocks above it, a signature over the hash alone cannot be decided from here, so the wallet
-stays held. One that its journal holds under another network or chain identity proves nothing, whatever form
-it is signed in. The seller saves this first; then the wallet is free. The record is signed again once,
-at a new account number and with a new approval: an order's record on the order's next request, a Listing
-only when you run `dacs-seller listing publish`. A replacement is never replaced again. Without the full proof
-the wallet stays held and `reason` says why; no command skips the proof.
+The write's account number must be next and the node must confirm the same signed bytes at the same
+fee. These checks permit only a retry of those bytes. The write stays held for readback.
+A stop or a crash during a try costs one gap. Payment evidence has its own rule: the same bytes are
+sent again at most once, tries at it that send nothing wait the same gaps, and a record that can never land
+is replaced (below).
 
-A payment record is replaced more often. The chain accepts a signed write only for a few blocks. Once it has
-passed them and a margin, the seller reads those blocks. If the record was not carried out and its account
-number is still unused, or if another transaction that the wallet provably signed used that number, the seller
-signs the record again on the order's next request, with a new approval. The order still gets one record and one delivery, and the wallet is
+For a lost seller artifact CREATE, a used account number alone leaves the write held. The transport
+checks the original hash. For a pending write with a retained intent and retry history, it can close
+the write to further sends once the node reports the reference block rule and confirms a head at least
+11 blocks past both the signed reference block and any higher confirmation. It saves the closing mark
+before it records a confirmed closing block. Closing stops resends and keeps the hold in place.
+
+The proof covers every confirmed block from the signed reference block through 11 execution blocks
+and five safety blocks after the saved closing block. It checks the original transaction, the storage
+address and the node's rule on the same connection. The wallet stays held until the seller has a
+verified outcome. A replacement needs the saved proof that the CREATE can never run, the same account
+number still next and a new approval. The seller can replace it up to three times while the write is still
+permitted, on the next request for an order or when you run `dacs-seller listing publish` for a Listing.
+
+A payment record has its own reservation. The wallet can close it once the chain is 11 blocks past
+the higher of the signed and retained confirmation heights, readback finds no execution and no send
+is running. It needs the original CREATE's proof from the signed block through 11 blocks and five
+safety blocks after the saved closing block. An account number in use cannot take the place of this proof. With the proof
+and a clear storage address, the seller can sign the record again on the order's next request with
+a new approval. The order still gets one record and one delivery, and the wallet is
 free for other orders. A refusal by the node or the time that passed is no proof: without a clear answer from
 the chain the record stays held. A record is signed again at most three times. After that, the payment answer
 has `anchorError.code: "payment_evidence_person_required"`, and nothing more is signed for that order: check
 the seller's node and wallet, then decide about the order.
 
-A stop can end a replacement on its way out. Stopped before its signature, it is never signed: the wallet is
-free, and a Listing needs a new `listingId`. Stopped after its signed bytes were saved and before they were
-sent, only an explicit resume sends those bytes, with a new approval. If the seller process ends after
-it recorded the signature and before the end of the save, a person must decide: the seller does not sign the
-record again. The record then either stays unpublished with the wallet free, and the answer names the write's
-hash, or keeps the wallet held. Look the write up by its hash, and do not edit or delete the journals. If the
-process ends before it recorded a signature, nothing was sent, and the next publish asks and signs. That can be a
-second signature of the same record with a new time; at most one of the two can be sent, because the first was never
-handed out. While the record of a signature cannot be read, nothing is signed.
+A stopped replacement follows the suspension rules above. If the seller kept the signed job CREATE
+and can prove it was never sent, a permitted resume uses those exact bytes with current approval.
+A Listing stopped before its signature needs a new `listingId`. If the seller process ends after it
+recorded a replacement's signature and before the end of the save, the seller does not sign that record
+again: it either stays unpublished with the wallet free, and the answer names the write's hash, or keeps
+the wallet held. If the seller cannot establish what
+was signed or sent, look up the write by its hash and leave the journals intact. A restart, a missing
+row or a failed read cannot free a number or authorize another signature.
+
+For an unsigned replacement commitment the seller checks the saved publication
+and wallet history. If the wallet may already have been asked, the write at that
+account number must match the saved write, including its timestamp. A recorded
+signature takes precedence over a different saved request.
 
 `dacs-seller status` shows the write in its last section:
 
@@ -2378,19 +2662,20 @@ the last try ended:
 | `write_not_clearly_unknown` | the node did not answer clearly, still holds the write, or the account number is not the next one | wait; if it stays, look the write up by its hash |
 | `resend_not_confirmed` | the node did not confirm the same bytes at the same fee | check the wallet's balance and the node's fees |
 | `not_sent_again` | something else ended the try, such as a stop, a changed connection or a failed read; payment evidence always shows this | read the host's log |
+| `closing_without_build` | the stored write counts as ended, but its closing block names no node build with an execution window, as earlier versions saved it; that proves nothing | waiting does not help and the block is not replaced; keep the data directory and look the write up by its hash; only a person can close it |
 | `failed_in_block` | the node recorded the write as failed in a confirmed block; nothing was applied and its bytes are not sent again | the wallet stays held; look the write up by its hash |
 | `saved_before_resend_rule` | the stored write does not say when it was sent, so its bytes are never sent again | look the write up by its hash; the wallet is free once it is on the chain |
 | `withheld_before_send` | the write was stopped at the last check before it was sent; its bytes are not sent again automatically | for a Listing that can still be dispatched, run `dacs-seller listing publish` again; for a paid order, resume it through the buyer's explicit resume once the stop is cleared; if a later confirmation also failed, the wallet stays held |
 | `stopped_before_send` | the write stopped after the wallet recorded it as started and before the transport recorded a send; its bytes are not sent again automatically | the wallet stays held by this unsent write |
 | `number_used_other_not_found` | the account number is used, but the wallet's last 500 history rows do not clearly show by what | wait if the node's index may be late; if the search ended at the 500-row limit, waiting does not help — look the write up by its hash, and if an explorer shows no transaction of yours with this number, someone else may have the key |
 | `write_seen_in_history` | the account number is used by the write itself | wait; it landed |
-| `number_used_proof_refused` | another transaction with this number was found, but its proof is not complete | wait; if it stays, report both hashes |
+| `number_used_proof_refused` | another transaction with this number was found, but its proof is not complete | wait; if it stays, report both hashes. If the two are signed in different forms, waiting does not help and no command of this version frees the wallet; that needs a version that knows the network's chain id |
 | `number_used_read_failed` | the node gave no usable answer for the account number, the history or the proof | wait, then run the command again |
 | `release_not_allowed` | the number is used, but the stored write does not say when it was sent, or is of a kind that is never released | look the write up by its hash |
 
 `wallet: free` means that neither the transport journal nor the wallet's own row in the artifact journal holds a
 write that blocks the next write (a write observed on the chain, or a failed write whose execution on the chain is
-proven, does not hold the wallet). `wallet: closed` means that no seller has the wallet
+proven, does not hold the wallet, unless its closing block names no node build). `wallet: closed` means that no seller has the wallet
 journals open: start the seller and run `status` again. `wallet: unreadable{<cause>}` means that a journal
 is damaged or cannot be read. The section reads the journals and changes nothing.
 
@@ -2405,7 +2690,44 @@ amount is missing or malformed. The seller answers `indeterminate` with reason
 `demos-amount-unreadable`. It delivers nothing, claims no settlement and does not call the payment
 paid, rejected or failed. A later request for the same transfer is judged on a new read.
 
-`dacs-seller status` lists these payments in its `payments-to-check` section, oldest first:
+An owner can sign the transaction hash just before the signature domain activates. If a
+confirmed block from activation through 50 blocks later includes that transfer, the seller
+records `demos-hash-only-signature` for the matching accounts. The order stays open for
+manual review. Restarting the seller does not settle it. Keep the receipt and do not pay again.
+Check the confirmed transfer against the order: hash, execution, payer, payee and amount. The SDK has no
+manual acceptance or refund for this case. If the payment is confirmed for this order and nothing was
+delivered or refunded, arrange one refund to the verified payer outside the SDK and record it with the
+order and the original transfer.
+
+The seller checks a signed Deliverable once more right before it is sent. A check that has to wait leaves
+the same signed bytes for a later report. A refused check needs an explicit resume by the buyer. Once
+sending begins, only the chain decides, also after a restart.
+
+The seller also lists refused transfers that may have reached it, completed payments whose delivery record is missing and
+verified payments whose delivery it cannot confirm yet.
+
+| Code | What to check |
+| --- | --- |
+| `payment-amount-mismatch` | Another amount than the order's price, paid to this seller |
+| `payment-after-deadline` | Included after the Agreement deadline |
+| `payment-before-finalized-commitment` | Included before the order's commitment was final |
+| `demos-transfer-party-or-identity-mismatch` | Another payer than the order's buyer, or accounts that could not be matched |
+| `late_payment_after_end` | Reported after the session ended and included at or after the end of the approval |
+| `delivery-record-missing` | The payment operation completed, but the saved order lacks its delivery. Stop the seller, restore `seller/`, `transport/` and `wire-journal/` from one consistent copy and start again. The buyer's retry then returns the one delivery. If another order claimed the hash first, this check has no entry for the second order under that hash. |
+| `delivery-reads-differ` | The payment is verified and the delivery was sent once, but two reads of it named different blocks or bytes. The order stays paid and open. Do not refund it or send the delivery again. The buyer's retry reads it again; the entry goes away once both reads agree. If it stays, check the node. |
+
+If the buyer sent another amount to this seller after the commitment, the history check keeps the order
+open even when the transfer is listed. The only exception is a verified payment for another order.
+The other transfer refusals keep the order open until a person settles it.
+
+`delivery-record-missing` is a startup warning only. Do not ask for another payment. Restoring the whole
+`seller/` directory from the good copy also restores its review list, removing the warning added after that copy.
+If the list was kept, starting again and replaying the completed answer leave the row in place. After checking
+the delivery, remove just that transfer from the order's file with the seller stopped, or remove the file if
+it was the only transfer. Leave any other entries intact.
+
+`dacs-seller status` lists these payments in its `payments-to-check` section, oldest first.
+`dacs-seller doctor` shows the same nonempty list without changing its verdict.
 
 ```text
 payments-to-check: ok
@@ -2414,13 +2736,16 @@ payments-to-check: ok
 
 A listed payment is not proof that this seller was paid. A person must look the transfer up on the
 chain by its hash, check its payer, payee and amount, and settle the order with the buyer. The
-records decide nothing: the seller accepts and refuses payments without reading them.
+seller accepts and refuses payments without reading the records. An unpaid order with a transfer of
+another amount can end only while its record lists that transfer and the history check passes.
 
-- An order's rows go away only when a payment of that order is verified.
+- Verifying a payment removes only that transfer from the order's review list. Other transfers stay listed.
 - Each transfer is kept once per order, and `last-seen` moves at most once an hour. An order keeps
   its first 8 transfers, and its rows then end with `order-limit-reached`.
 - The section shows up to 20 rows and the count of the rest, `incomplete{report_limit_exceeded}` over
   the bound of a report, and `unreadable{<cause>}` for a directory or record it cannot read.
+  A bad record leaves the other readable rows visible. A startup check that cannot read an order or
+  record its warning names the order and hash on stderr and continues with the next payment.
 - The records are private files in `<dataDirectory>/seller/payments-to-check/`, one for each order. A
   record that cannot be saved or removed prints one line `seller-payments: <diagnostic>` to stderr with
   code `seller_payment_record_failed` and changes no answer. When the removal fails and the payment is
@@ -2466,10 +2791,24 @@ require all three roles (a TypeError before anything of their own is opened; the
 the state lock and the factory, and releases the lock). The host signs the discovery
 document it serves at `/.well-known/dacs-seller.json`, each read answer and each refusal through
 `readOnlyAnswerSigner`, so a re-held host still answers them (its discovery document then says
-`ready: false`). A refusal body is exactly
-`{ error, message }`; a cause is at the end of the message as `(cause: <cause>)`. Every other
-answer is signed with `sign` inside a short pass of the host's effect boundary, so it waits behind
-any pass that holds the boundary's fence, for up to 10 seconds (`tp1_fence_timeout`).
+`ready: false`). A signed direct refusal has an `error` string and an optional
+`message` string. For admitted refusals on begin, bootstrap and identity, see
+[Session answers](#session-answers).
+
+A signed delegated command response carries the request fields and `result.answer`.
+For a final refusal, `result.answer` contains exactly two nonempty strings, `error`
+and `message`. The error must match the route and status. The wire request hash
+covers the Base request, including `wireBodyHash` as its body hash. The seller
+checks the format of `requestId`, `generation`, `contextScopeHash` and the command's
+`bodyHash`. The signature covers all four, and the buyer compares them with its
+saved command. For a final proposal decision based on the submitted body,
+the seller also checks the capability digest and its own context scope hash
+before signing the stored answer.
+
+For the signed payment suspension, see [Delegated payment recovery](#delegated-payment-recovery).
+A `payment_in_progress` answer also uses a single-use signer. Other successful effect answers
+use `sign` inside a short pass of the host's effect boundary and can wait up to
+10 seconds for its fence (`tp1_fence_timeout`).
 
 ### Delegated sessions for buyers
 
@@ -2553,7 +2892,8 @@ key and stores the signed answer before sending it. A retry with the same body r
 is refused 409 `seller_session_request_conflict`. A command for a job with no Agreement is refused 404 `peer_unknown_job`
 before anything is signed. A stored 200 is sent again only after the current agent checks it, and nothing is signed again. A
 payment answer is first checked as the payments route checks a cached one: a host not assembled for authenticated payment
-refuses it, and payment work the seller retains for another transaction or payer refuses 409 `payment_already_recorded`. A
+refuses it, and payment work the seller retains for another transaction refuses 409 `payment_already_recorded`.
+Another payer is refused earlier by the transport check as 409 `peer_payment_mismatch`. A
 proposal, commitment or payment answer is then read again from the seller's retained sources; a change there refuses 503
 `seller_source_unavailable`. Every replayed 200 then waits for the agent's credit check, and a failure or a wait over 10
 seconds refuses 503 `operation_uncertain`. A proposal answer that carries the Agreement co-signature is written only inside the
@@ -2569,21 +2909,22 @@ half of what its request has left: with the payment's own answer, or with the si
 command waiting. Another command for the same transaction and payer waits for the running payment within the same limit, and only then is
 its request opened and checked: it gets the stored result once the payment is done, else the in-progress answer. At most 4 commands of a
 host wait like that, one more is answered at once, and a host that stops or closes ends the wait. If the running payment ends without a
-result, for any reason, the waiting command starts nothing and gets the in-progress answer; the next command finds out why. Another transaction or payer is refused 409 `payment_already_recorded`. A command whose payment's sources cannot be read
+result, for any reason, the waiting command starts nothing and gets the in-progress answer; the next command
+finds out why. Another transaction is refused 409 `payment_already_recorded`; another payer is refused earlier
+by the transport check as 409 `peer_payment_mismatch`. A command whose payment's sources cannot be read
 again just then gets the in-progress answer too, not a refusal, and the host writes the cause's code to stderr. No answer is signed for a payment request that
 has expired, also when it expires while the answer waits for its signature: it is refused 408 `peer_expired`, unsigned, and a new
 command reads the result (`src/dacs/seller-payment-dispatch.mjs`).
 
-A payment the seller accepted can stay open: its delivery is on chain, but the work stopped before its evidence or its answer was stored,
-and the buyer's session is over. The host finishes such a payment itself, once it listens and with every sweep, after the attempt's lease
-has run out (`src/dacs/seller-open-payments.mjs`). It goes through the recovery a payment command uses, with the same reservation, claim,
-job lock, approval and journals, one payment at a time. It never pays, delivers or sends anything again, a CREATE of another order
-included. It signs the delivery evidence only when the payment and exactly this order's Deliverable are read back from the chain and its
-own records show that no such evidence was ever signed, approved or sent. Evidence that may have been signed is only read back. A record
-that is missing, unreadable or from an earlier version proves nothing. Whatever is not clear stays open for the buyer's next command. The
-operator's stop, the host's close and a lost lease are checked before the signature and the send. A run that did not finish waits a minute
-before the next, then twice as long each time, up to an hour. The seller uses at most half of the operation's attempts that end by a
-lapsed lease; the rest stay for the buyer.
+At startup and on each sweep, the seller checks open payments one at a time, even after the buyer's session ends.
+When payment, permit, approval and journal checks allow, it can finish publishing payment evidence, deliver the
+order and publish delivery evidence. A manual approval can delay later orders in the same pass.
+
+**If you settle by hand during an outage, create an empty file named `KILL` in the seller's data directory before
+startup.** This blocks automatic completion for all orders. While the seller is stopped, match the job ID and
+payment transaction to the receipt, delivery evidence, approvals and wallet journals. Deliver by hand only if you
+can verify delivery is still due, then record it. A missing record does not rule out a signature or send. Keep
+`KILL` in place while any outcome is uncertain or the manually settled order still appears open.
 
 A payment command sent with `x-dacs-replay-only: 1` is a lookup, and it also works after the session ended. It must be a command the
 seller stored during the session, sent again with the same ID and body, so it carries the job's capability and the buyer's
@@ -2591,11 +2932,111 @@ delegation. The ends of the session, the capability and the delegation don't cou
 refusal or `payment_in_progress`, signed for the archived request. It accepts no payment, signs and sends no transaction and writes
 nothing. A command the seller has no record of is refused 503 `operation_uncertain`, or 408 `seller_session_expired` after the session.
 
-`completeSessionAnswer` (`src/dacs/seller-session-answer.mjs`) signs the stored answer of a session request (begin, bootstrap
-or identity) and returns it with its `x-dacs-session-answer` proof. The proof is canonical JSON of `version`, `seller`,
+Once a payment attempt ends without a result or its lease expires, the host uses the payment command's reservation,
+claim, job lock and journals (`src/dacs/seller-open-payments.mjs`). It can reuse a recorded delivery evidence signature.
+If publication may have started, the sweep checks for a result without resending. The operator's stop, the host's close
+and a lost lease are checked before the signature and the send. For a temporary failure, an unfinished run waits a minute
+before the next attempt, then twice as long each time, up to an hour; a final error holds the payment for review and is
+not retried automatically. The seller uses at most half of the operation's attempts that
+end by a lapsed lease. The rest stay for the buyer.
+
+After the seller saves delivery evidence, the sweep can request its first storage write even after the buyer session
+ends. This covers a full hourly budget, another order holding the same wallet number, a stop before the request, or a
+temporary node outage. The sweep checks the saved evidence, payment and journal proof again under the claim. It asks
+only when the evidence has no receipt and the anchor proves nothing was signed for that write. Approval and hourly
+limits still apply.
+
+Only one attempt can hold the claim. The sweep reads back a signed write and leaves uncertain work open. A manual
+decline ends automatic requests. A clock change, a restart, a missing record or an unavailable reader cannot release a
+hold.
+
+A permit consumed by this job can resume its verified settlement before delivery submission when the seller proves
+both delivery writes are unsigned. If the journal is busy filing completed orders, the seller checks capacity with all
+unfiled rows still counted.
+
+#### Delegated payment recovery
+
+If a delegated payment's Deliverable CREATE was signed but its
+broadcast was withheld, the command can return a signed `503 seller_stopped`
+with cause `explicit_resume_required`.
+
+A command can also remain unanswered. A fresh signed state can identify its
+retained CREATE after the matching attempt ends. The seller checks the payment
+claim, the exact request and its current owner before resuming.
+
+The buyer keeps the purchase marked as paid. **Do not pay again.**
+Wait for the current attempt's lease to end. While the delegated capability is live, the buyer can explicitly
+resume with a new payment command. Use the same payment body and the unsigned
+`x-dacs-explicit-resume-scope` pointer from the signed `state` answer's
+`resumeHint`. The seller checks the scope against the retained CREATE and
+sends only those bytes (see “Resuming a delegated payment” in
+`docs/dacs-seller-http-v1.md`).
+
+If a resume stops before its signed request is stored, a new resume can take
+over only when the earlier request is idle and the seller verifies that its
+prepared request matches the payment, capability and CREATE scope.
+
+After the capability expires, the buyer can still check an outstanding resume
+for inclusion. A saved suspension alone does not start another report when the
+session ends. If the CREATE is still withheld, the operator must review the
+order (see [Late payment reports](#late-payment-reports)).
+
+A buyer can look up a payment even after the session ends. Resend a command
+stored during the session with the same ID, body, capability and delegation,
+plus `x-dacs-replay-only: 1` and no resume pointer. Expiry alone does not block
+this lookup. All other checks still apply.
+
+The seller can return the command's saved result or refusal, or `payment_in_progress`.
+Before returning a completed wire payment, it verifies the retained sources again.
+The seller checks its journal immediately before signing a suspension. It can
+return or refresh that suspension only while the same request remains suspended
+at the same revision and the journal confirms the CREATE is still withheld.
+
+A lookup accepts no payment and signs or sends no transaction. An uncertain lookup
+leaves the payment and its holds in place. If the seller has no stored request, it
+returns 503 `operation_uncertain`, or 408 `seller_session_expired` after the session.
+
+#### Late payment reports
+
+To report an existing payment after access ends, send the same payment command
+without the lookup header or a resume pointer. The seller still checks the capability,
+delegation, parties, scope and endpoint. It verifies the transfer's payer, payee and
+amount. The transfer must have been included by the Agreement deadline and strictly
+before the `expiresAt` of the delegation the buyer signed. The block time decides.
+The seller can finish missing payment evidence and delivery work.
+
+- The chain must show the payment within 8 seconds; after that the report starts nothing. A taken report is answered within 10 seconds,
+  with its result or with `payment_in_progress` while the work goes on in the host. One report runs per order at a time.
+- A committed order can have up to eight unresolved late payment hashes. Each keeps the unpaid order open.
+  The buyer can correct a report with another hash while there is room, or repeat any unresolved hash even at the limit.
+  Use 64 hexadecimal digits, optionally prefixed with `0x`.
+- The answer is the canonical `{"request":{"bodyHash","jobId","requestId","route"},"result":{"answer"}}` with an
+  `x-dacs-session-answer` proof and no other signature, because the session key signs nothing after its end.
+- A report that is not taken is refused 408 `seller_session_capability_expired`, unsigned and with the same bytes for every reason, and
+  starts no work for the order. The reason goes only to stderr, as the `code` of a refusal line: `late_payment_after_end` (included at or after the
+  end), `late_payment_unproven`, `late_payment_other_order` (the transfer is another order's), `late_payment_withheld`,
+  `late_payment_read_timeout`, `late_payment_busy`, or the code of the check that failed.
+
+Two cases need operator review.
+
+- For `late_payment_after_end`, look up the transfer by its hash in `payments-to-check`.
+  Check the order with the buyer before settling it. The agent's `submitPayment`
+  does not apply the delegation expiry check.
+- For `late_payment_withheld`, check the retained order and its delivery.
+  A verified late report can continue a withheld Deliverable or settlement
+  evidence write with current authority and proof that it was never sent.
+  Check any remaining stop or approval requirement. An uncertain dispatch
+  stays held for readback. After delivery, another report reads the delivery.
+
+#### Session answers
+
+`completeSessionAnswer` (`src/dacs/seller-session-answer.mjs`) returns the stored answer to an admitted
+begin, bootstrap or identity request, including a refusal, with its `x-dacs-session-answer` proof.
+The answer to a late payment report carries the same proof, signed by
+`signSessionAnswer` on every ask and stored nowhere. The proof is canonical JSON of `version`, `seller`,
 `endpoint`, `path`, `requestId`, `requestHash`, `status`, `bodyHash`, `issuedAt` and `expiresAt`, plus `signature`: the seller
 key's base64url Ed25519 signature over `dacs-session-answer:v1:` and the canonical JSON of those ten members. The two hashes are
-SHA-256 of the exact request and answer bytes, and the proof lasts 30 seconds. An answer is signed once and its proof stored in
+SHA-256 of the exact request and answer bytes, and the proof lasts 30 seconds. The answer of a session request is signed once and its proof stored in
 its row; a repeat of the request ID gets the same status, body and proof bytes without a new signature. The seller key signs a
 session success only while the kit operation guard admits, and may sign a refusal under a hold. Begin and identity precede
 job admission: their signatures recheck the seller's discovery authority after the routes authenticate the buyer's request.
@@ -2633,8 +3074,8 @@ fetches or builds the native binding. It writes `prepared.json` last. It
 refuses a path that already exists and leaves it untouched; a failed setup
 removes only the directory it created. Without a directory it creates a fresh
 temporary one and prints its path. Tests run every executable seller file in
-`test/` once, except the Node 20 test below, and use the prepared consumer offline; they fail with "prepare a fresh
-directory" when `prepared.json` does not match this checkout's packed files,
+`test/` once, except the Node 20 test below. The files that check the installed package use the prepared consumer
+offline; they fail with "prepare a fresh directory" when `prepared.json` does not match this checkout's packed files,
 lock or Node runtime. Root `npm test` runs the separate TypeScript suite.
 
 The template tests in `test/templates/` run Caddy in front of the installed seller,

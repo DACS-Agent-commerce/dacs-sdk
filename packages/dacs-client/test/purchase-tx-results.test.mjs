@@ -116,3 +116,24 @@ test('uniqueness uses native constraint codes, not error text', t => {
   ]) assert.throws(() => db.exec(sql), error => store.isUniqueViolation(error) === unique);
   assert.equal(store.isUniqueViolation(new Error('UNIQUE constraint failed')), false);
 });
+
+for (const [sql, expected] of [['SAVEPOINT own', /SQL statements in progress/], ["ATTACH ':memory:' AS own", { name: 'TypeError' }]]) {
+  test(`a callback that runs its own ${sql.split(' ')[0]} fails, is rolled back and keeps the connection`, t => {
+    const { db, path, store } = purchaseDatabase(t);
+    assert.throws(() => store.transaction(db, () => { db.exec("INSERT INTO records VALUES ('TEST-row')"); db.exec(sql); }), expected);
+    assert.deepEqual(durableIds(db, path), []);
+    store.transaction(db, () => db.exec("INSERT INTO records VALUES ('TEST-next')"));
+    assert.deepEqual(durableIds(db, path), ['TEST-next']);
+  });
+}
+for (const nested of [false, true]) {
+  test(`a transaction that SQLite ends inside a callback closes the connection only in a nested call: nested=${nested}`, t => {
+    const { db, path, store } = purchaseDatabase(t);
+    const body = () => db.exec('ROLLBACK');
+    assert.throws(() => store.transaction(db, () => { nested ? store.transaction(db, body) : body(); }), { code: 'purchase_store_transaction_ended' });
+    assert.equal(isSqliteHandleRetired(db), nested);
+    if (nested) assert.throws(() => store.transaction(db, () => {}), { code: 'purchase_store_retired_handle' });
+    else store.transaction(db, () => {});
+    assert.deepEqual(durableIds(db, path), []);
+  });
+}

@@ -2,6 +2,7 @@
 // reads as their signal and the time left, nothing starts after it, and the 1 MiB reply limit holds through the source.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { logicalToStorageProgramName } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { jsonResponse, ok, replyTo, sellerWalletWorld } from './helpers/seller-node-wallet-world.mjs';
 import { productionObserveIdentity } from './helpers/sr2-live-fixture.mjs';
@@ -134,4 +135,28 @@ test('through the real source readRpc, an SR-2 reply of 1 MiB is admitted and 1 
       await world.wallet.close();
     }
   }
+});
+
+for (const cancel of [false, true]) test('an overflow owner page stops at ' + (cancel ? 'caller cancellation' : 'the aggregate deadline'), async t => {
+  const { world, adapter, calls, expectedWriter } = await recordedSource(t);
+  const namesakes = FOREIGN_PAGE.slice(0, 33).map(row => ({ ...row, programName: logicalToStorageProgramName(LOGICAL_ADDRESS) }));
+  const controller = new AbortController();
+  const stalled = stallWhere(world.node, call => call.message === 'getStorageProgramsByOwner',
+    call => call.message === 'searchStoragePrograms' ? ok(namesakes) : node2Identity(call));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const reading = adapter.read(LOGICAL_ADDRESS, { expectedWriter, signal: controller.signal }).catch(error => error);
+  const row = await stalled.reached;
+  if (cancel) controller.abort(new Error('caller stopped'));
+  else t.mock.timers.tick(SR2_TIMEOUT_MS);
+  const error = await reading;
+  t.mock.timers.reset();
+  if (cancel) assert.equal(error, controller.signal.reason);
+  else assert.equal(error.code, 'indeterminate');
+  assert.deepEqual(calls.filter(call => call.member === 'readRpc').map(call => call.message), ['searchStoragePrograms', 'getStorageProgramsByOwner']);
+  assert.ok(calls.at(-1).options.signal.aborted && row.signal.aborted);
+  const requests = world.node.calls.length;
+  stalled.late();
+  await settle();
+  assert.equal(world.node.calls.length, requests);
+  await world.wallet.close();
 });

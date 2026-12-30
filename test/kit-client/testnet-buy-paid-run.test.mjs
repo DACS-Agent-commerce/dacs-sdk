@@ -7,6 +7,9 @@ const { buildCountingSigns } = await import('../../packages/dacs-client/test/hel
 const { jsonResponse, ok } = await import('../../packages/dacs-seller/test/helpers/seller-node-wallet-world.mjs');
 const { paymentFeeCeilingOs } = await import('@kynesyslabs/dacs-client');
 const { createRunLatch } = await import('../../scripts/testnet-buy/limits.mjs');
+const { createTerminalApproval } = await import('../../scripts/testnet-buy/approval.mjs');
+const { composeTestnetBuyer, createInRunPassiveReadback } = await import('../../scripts/testnet-buy/buyer.mjs');
+const { TOKEN_WINDOW_MS, createRunRecord, resumePurchase } = await import('../../scripts/testnet-buy/steps.mjs');
 const { createPaidWorld, stampBlocks, assertPaymentOnly, assertPaidResult } = await import('./paid-world.mjs');
 
 test('only complete approval lets the paid wallet sign and broadcast one native transfer', async (t) => {
@@ -48,6 +51,50 @@ test('one purchase runs from prepare to the verified Deliverable and readback, a
   assert.equal(routes[0].path, '/dacs/v1/sessions/begin');
   assert.ok(routes.every(({ path }) => path.startsWith('/dacs/v1/sessions/')));
   assertPaymentOnly(await world.readback(buyer));
+});
+
+test('a payment whose send answer was lost is read back and reported to the seller after its token ended, and is never sent again', async (t) => {
+  const world = await createPaidWorld(t, { seams }), native = (tx) => tx.content.type === 'native';
+  stampBlocks(world);
+  // The real Listing verifier always records how it read the chain, and the client's payment proof needs that record.
+  world.verification.evidence.chainMode = 'public-chain-read';
+  const open = world.open;
+  world.open = async () => {
+    const buyer = await open();
+    return { ...buyer, wallet: { ...buyer.wallet, async request(call, options) {
+      const answer = await buyer.wallet.request(call, options);
+      if (call.method === 'sendTransaction') throw Object.assign(new Error('TEST lost answer'), { code: 'test_lost' });
+      return answer;
+    } } };
+  };
+  const { buyer: first, record: lost } = await world.run();
+  assert.deepEqual(lost.stop, { reason: 'unknown-outcome', code: 'test_lost' });
+  const { operation: saved, ...retained } = first.soleRetainedOperation();
+  assert.equal(saved.status, 'payment_handoff');
+  await first.close();
+  const [payment] = world.node.broadcasts.filter(native), before = { signed: world.nativeSignatures.length, prompts: world.prompts.length };
+  assert.deepEqual(before.signed, 1);
+
+  world.wall.offsetMs += 16 * 60_000;
+  // The wall clock moves with each poll, because the client waits some seconds before it asks the seller again.
+  const latch = createRunLatch(), clock = { ...world.clock, setTimer(fn, ms) {
+    if (ms === 2_000) world.wall.offsetMs += ms;
+    return world.clock.setTimer(fn, ms);
+  } };
+  const buyer = await composeTestnetBuyer({ ...world.options, clock, mode: 'resume', latch, approval: createTerminalApproval({ ...world.terminal, latch }) });
+  t.after(() => buyer.close());
+  buyer.registerVerifiedSeller(world.verification, { publicOrigin: world.config.publicOrigin });
+  // An ended token still reads a payment back. It continues nothing.
+  await assert.rejects(buyer.service.protocolRecheck({ ...retained, resumeSuspensionId: 'none' }), { code: 'not_found' }, 'the handoff token has ended');
+  const record = createRunRecord(new Date().toISOString());
+  await resumePurchase({ buyer, passiveReadback: createInRunPassiveReadback(buyer), latch, record, selection: { ...world.selection(buyer), idempotencyKey: 'resume' },
+    clock, retained: buyer.soleRetainedOperation(), tokenWindowEnd: clock.now() + TOKEN_WINDOW_MS, late: true });
+  assert.equal(record.success, true, JSON.stringify(record));
+  assert.deepEqual(record.transactions, [{ step: 'payment-report', hash: payment.hash }]);
+  assert.deepEqual(record.readback, [{ read: 'verify-deal', result: 'verified', code: 'payment_only' }]);
+  assert.ok(['delivery-ready', 'delivered'].includes(buyer.soleRetainedOperation().operation.state.protocol.stage), 'the seller delivered');
+  assert.equal(world.node.broadcasts.filter(native).length, 1);
+  assert.deepEqual({ signed: world.nativeSignatures.length, prompts: world.prompts.length }, before);
 });
 
 const OS_PER_DEM = 1_000_000_000n;

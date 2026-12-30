@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { assertPurchaseRuntime } from '../src/public-admission.mjs';
+import { admitPublicFactory, assertPurchaseRuntime } from '../src/public-admission.mjs';
 import { createProtocolPurchases, createPurchaseService, createListingVerifier, createPublicSellerClient, createSqlitePurchaseStore, createCoordinateStore } from '../src/index.mjs';
 import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
 import { openDatabase } from './helpers/purchase-integrity-database.mjs';
@@ -76,6 +76,24 @@ test('under every ADMITTED version each public purchase factory gets past the ru
       assert.equal(typeof built, 'object', `${name} ${version}`);
     }
   }
+});
+
+test('a purchase action reads process.version on every call: an object constructed under an admitted version refuses each REFUSED one without running the action', async (t) => {
+  const { binding, currentLocal } = await bindFixture();
+  restoreProcessVersionAfter(t);
+  let runs = 0;
+  setProcessVersion(ADMITTED[0]);
+  const built = admitPublicFactory(() => ({ act: async () => { runs++; } }), { purchase: true })({ admission: { binding, currentLocal } });
+  await built.act();
+  assert.equal(runs, 1, 'the action runs under the admitted version');
+  for (const version of REFUSED) {
+    setProcessVersion(version);
+    await assert.rejects(built.act(), isUnsupported(version), version);
+  }
+  assert.equal(runs, 1);
+  setProcessVersion(ADMITTED[0]);
+  await built.act();
+  assert.equal(runs, 2, 'the action runs again once the version is admitted');
 });
 
 test('the public seller client refuses every REFUSED process.version with runtime_unsupported before reading its options, and constructs under every ADMITTED version', async (t) => {

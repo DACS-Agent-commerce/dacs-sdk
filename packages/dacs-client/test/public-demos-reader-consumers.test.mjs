@@ -1,6 +1,7 @@
 // The purchase service and the Listing verifier take the selected chain reader as it is:
 // the public reader when no native Agreement transport is composed, else the transport's own.
 import test from 'node:test';
+import { unprovedNativeSends } from '../../../test/helpers/unproved-native-sends.mjs';
 import assert from 'node:assert/strict';
 import { createListingVerifier } from '../src/dacs/verification.mjs';
 import { fakeNode, jsonResponse, TESTNET_IDENTITY } from './helpers/public-demos-reader-node.mjs';
@@ -37,8 +38,10 @@ test('one public reader serves both factories unchanged: the verifier reads the 
   assert.equal(verification.observer, chain.observer);
   assert.equal(verification.rpcOrigin, chain.rpcOrigin);
   assert.equal(world.state().consumed, 1);
+  assert.equal(verification.txHash, HASH);
+  assert.equal(verification.txNonce, world.state().coordinate.expectedNonce);
   assert.deepEqual(node.requests, ['getBlockByNumber', `GET /storage-program/${fixture.locator}`, 'getBlockByNumber',
-    'getTransactionStatus', 'getTxByHash', 'getBlockByNumber', 'getTxByHash'], 'one identity check, then the reads each factory asked for, plus the service\'s own fresh identity read');
+    'getTransactionStatus', 'getTxByHash', 'getBlockByNumber', 'getNetworkInfo'], 'the service checks identity and settles with the transaction read by the observer');
 });
 
 test('a non-native purchase cancelled after its nonce slot is used reads the slot with findTransferAtNonce and settles on the public reader', async (t) => {
@@ -54,7 +57,7 @@ test('a non-native purchase cancelled after its nonce slot is used reads the slo
 });
 
 test('a nonce slot taken by another transfer leaves the purchase open on the public reader', async (t) => {
-  const other = paymentBody('3'.repeat(64), { payee: WALLET });
+  const other = paymentBody({ payee: WALLET });
   const node = fakeNode({ answer: paymentAnswers({ body: other, history: [other] }) });
   const world = purchaseWorld(t, { chain: node.reader(), chainIdentity: TESTNET_IDENTITY, status: 'payment_handoff', reportedTxHash: null });
   const { operation, cancelled, slotTxHash } = await world.cancel();
@@ -79,3 +82,29 @@ test('a native composition keeps the transport\'s own reader at both factories a
   assert.equal(verification.observation.sourceDisposition, 'included');
   assert.equal(world.state().consumed, 1);
 });
+
+for (const [label, change] of unprovedNativeSends) {
+  test(`a retained payment with ${label} is observed by the wallet but does not settle the purchase`, async t => {
+    const amountOs = '2500000000';
+    const native = passiveNativeWorld({ amount: amountOs, change });
+    const { hash, content } = native.signed;
+    // Use the signed form even for a record with no edits to project.
+    native.transaction.content = structuredClone(content);
+    await native.seed();
+    const world = purchaseWorld(t, { chain: native.source.chainReader(), chainIdentity: NATIVE_IDENTITY,
+      native: true, protocol: NATIVE_PROTOCOL, reportedTxHash: hash, wallet: PAYER, payee: NATIVE_PAYEE, amountOs });
+    const { verification, operation } = await world.verify();
+    assert.equal(verification.outcome, 'transaction_unconfirmed');
+    assert.equal(verification.observation.status, 'included');
+    for (const key of ['execution', 'nonce', 'totalDebitOs']) assert.equal(Object.hasOwn(verification.observation, key), false);
+    assert.equal(operation.status, 'broadcast_reported');
+    const { coordinate, consumed } = world.state();
+    assert.equal(coordinate.reportedTxHash, hash);
+    assert.equal(coordinate.verifiedAt, null);
+    assert.equal(consumed, 0);
+    for (const prefix of ['devnet/native-wallet/', 'devnet/native-transfer/']) {
+      assert.equal([...native.records].find(([key]) => key.startsWith(prefix))[1].stage, 'observed');
+    }
+    assert.equal(native.calls.some(name => ['confirmTx', 'broadcastTx'].includes(name)), false);
+  });
+}

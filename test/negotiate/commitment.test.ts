@@ -381,6 +381,11 @@ function finalityRecord(
   return result.record;
 }
 
+function unsignedRecord(result: Parameters<typeof finalityRecord>[0]) {
+  const { signature: _signature, ...unsigned } = finalityRecord(result);
+  return unsigned;
+}
+
 describe("DACS-3 §8.6 finalized fixed-price commitment", () => {
   test("emits the new record and derives committedAt only from the finalized receipt", async () => {
     const fixture = await agreementFixture();
@@ -614,6 +619,26 @@ describe("DACS-3 §8.6 finalized fixed-price commitment", () => {
     expect(submits).toBe(0);
   });
 
+  test("requires the same Agreement hash when resuming the same jobId", async () => {
+    const fixture = await agreementFixture();
+    const first = await commitFixedPriceAgreement(commitmentInput(fixture), provider(), verifySignature);
+    const unsigned = unsignedRecord(first);
+    const other = await signComponentArtifact(
+      { ...unsigned, agreementHash: "a".repeat(64) },
+      FINALITY_COMMITMENT_SEPARATOR,
+      {
+        algorithm: "ed25519",
+        signer: ORCHESTRATOR,
+        sign: (bytes) => ed25519Sign(bytes, privateKeyFromSeed(ORCHESTRATOR_SEED)),
+      },
+    );
+    let submits = 0;
+    await expect(commitFixedPriceAgreement(
+      commitmentInput(fixture), provider({ present: anchored(other), onSubmit: () => { submits++; } }), verifySignature,
+    )).rejects.toThrow(/binds different .*session content/);
+    expect(submits).toBe(0);
+  });
+
   test("rejects a validly signed resumed record with buyer and seller positions swapped", async () => {
     const fixture = await agreementFixture();
     const first = await commitFixedPriceAgreement(
@@ -621,7 +646,7 @@ describe("DACS-3 §8.6 finalized fixed-price commitment", () => {
       provider(),
       verifySignature,
     );
-    const { signature: _signature, ...unsigned } = finalityRecord(first);
+    const unsigned = unsignedRecord(first);
     const swapped = await signComponentArtifact(
       { ...unsigned, parties: [SELLER, BUYER] },
       FINALITY_COMMITMENT_SEPARATOR,
@@ -720,6 +745,41 @@ describe("DACS-3 §8.6 finalized fixed-price commitment", () => {
       ),
     ).rejects.toThrow(/malformed or not a finality commitment/);
     expect(submits).toBe(0);
+
+    const first = await commitFixedPriceAgreement(
+      commitmentInput(fixture),
+      provider(),
+      verifySignature,
+    );
+    const { signature, ...unsigned } = finalityRecord(first);
+    const otherJob = await signComponentArtifact(
+      { ...unsigned, jobId: "01J8ME0SXKQ4T9V2RC5HJ6WX7F" },
+      FINALITY_COMMITMENT_SEPARATOR,
+      {
+        algorithm: "ed25519",
+        signer: ORCHESTRATOR,
+        sign: (bytes) =>
+          ed25519Sign(bytes, privateKeyFromSeed(ORCHESTRATOR_SEED)),
+      },
+    );
+    for (const [present, message] of [
+      [{ ...unsigned, signature, agreementHash: "not-a-hash" }, /malformed or not a finality commitment/],
+      [otherJob, /binds different .*session content/],
+    ] as const) {
+      await expect(
+        commitFixedPriceAgreement(
+          commitmentInput(fixture),
+          provider({
+            present: anchored(present as never),
+            onSubmit: () => {
+              submits += 1;
+            },
+          }),
+          verifySignature,
+        ),
+      ).rejects.toThrow(message);
+      expect(submits).toBe(0);
+    }
   });
 
   test("rejects non-final, indeterminate, or mismatched receipt bindings", async () => {

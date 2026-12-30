@@ -165,10 +165,10 @@ test('a claim of a kept transfer that another wallet paid is refused for its pay
 });
 
 test('a seller without a durable directory keeps a transfer for the first job and refuses the other', async (t) => {
-  const [{ agentFixture }, { JOBS: [first, second] }] = await Promise.all([import('./helpers/seller-agent-isolated-fixture.mjs'), import('./helpers/bilateral-vet-fixture.mjs')]);
+  const [{ agentFixture, firstPayment, secondPayment }, { JOBS: [first, second] }] = await Promise.all([import('./helpers/seller-agent-isolated-fixture.mjs'), import('./helpers/bilateral-vet-fixture.mjs')]);
   const w = await agentFixture({ memory: true });
   t.after(() => w.close());
-  const pay = (jobId, digit) => w.agent.submitPayment({ jobId, txHash: digit.repeat(64), payerPayingKey: w.buyer.claim });
+  const pay = (jobId, digit) => w.agent.submitPayment({ jobId, txHash: digit === 'a' ? firstPayment : secondPayment, payerPayingKey: w.buyer.claim });
   for (const jobId of [first, second]) assert.equal((await w.agent.commit({ jobId })).status, 'committed');
   assert.equal((await pay(first, 'a')).status, 'delivered');
   assertRefused(await pay(second, 'a'), first, 'the other job is refused');

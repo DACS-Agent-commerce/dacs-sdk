@@ -2,6 +2,7 @@
 // and the buyer opens Pay only when that declaration covers the Pay debit (price plus the chain's network fee) and stays
 // within both its own price plus Pay and anchor fee ceilings and its mandate cap. Every refusal counts zero native
 // payment payloads, wallet guards and wallet signatures.
+import { ordersForReview } from './helpers/order-review.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sha256Hex } from '@kynesyslabs/dacs';
@@ -105,6 +106,52 @@ test('a network fee that takes the Pay debit above the seller receipt and mandat
   over.hooks.networkFee = async () => payCeiling + anchorCeiling + 1n;
   await assertHandoffRefused(over, 'one OS over the receipt');
 });
+
+test('a seller session ending during the lane read leaves the handoff held without a guard or signature', async (t) => {
+  const world = await receiptWorld(t);
+  await world.commit();
+  assert.ok((await world.approve()).payload);
+  const before = world.get(), events = world.events(), { payment } = world.hooks;
+  const read = payment.readLane;
+  payment.readLane = async (...args) => {
+    const result = await read(...args);
+    world.w.state.time = before.state.protocol.sessionBegin.scope.expiresAt;
+    return result;
+  };
+  await assert.rejects(world.pay(), refused('session_key_expired'));
+  assert.deepEqual(world.get(), before);
+  assert.deepEqual(world.events(), events);
+  assert.equal(world.effects.signatures, 0);
+  assert.equal(world.coordinates(), 1);
+});
+
+for (const timing of ['before the payment lock', 'during the lane read']) {
+  test(`a cancellation ${timing} leaves the wallet guard unissued`, async (t) => {
+    const world = await receiptWorld(t);
+    await world.commit();
+    assert.ok((await world.approve()).payload);
+    const { payment } = world.hooks, beforeLock = timing === 'before the payment lock';
+    const step = beforeLock ? 'withPaymentLane' : 'readLane';
+    const enter = payment[step];
+    let cancelled, events;
+    payment[step] = async (...args) => {
+      await Promise.resolve();
+      const { id } = world.get();
+      world.p.ops.transition(id, 'payment_handoff', 'cancelled', { data: { reason: 'TEST buyer cancellation' } });
+      cancelled = world.get();
+      events = world.events();
+      return enter(...args);
+    };
+    await assert.rejects(world.pay(), refused(beforeLock ? 'native_payment_lane_held' : 'invalid_state'));
+    assert.equal(cancelled.status, 'cancelled');
+    assert.deepEqual(world.get(), cancelled);
+    assert.deepEqual(world.events(), events);
+    assert.equal(protocolOf(world).nativePaymentLaneIssued, undefined);
+    // The fixture counts internal lane reads. Only a guard returned to the caller reaches the signature.
+    assert.equal(world.effects.guards, beforeLock ? 0 : 1);
+    assert.equal(world.effects.signatures, 0);
+  });
+}
 
 test('a network fee that rises above the seller receipt after handoff refuses the one time wallet guard', async (t) => {
   const world = await receiptWorld(t);
@@ -373,11 +420,12 @@ function rehash(agreement) {
 test('another purchase of the same wallet is never counted', async (t) => {
   for (const delta of [0n, 1n]) {
     const world = await purchaseAt(t, 9n * DEM + delta);
-    const { terms, state, accountId, termsHash, expiresAt } = world.get();
+    const { id, terms, state, accountId, termsHash, expiresAt } = world.get();
     state.protocol.agreement.signedProjection.content.transaction_fee.network_fee = 15;
     rehash(state.protocol.agreement);
-    world.p.ops.createIdempotent({ accountId, kind: 'purchase', terms, state, termsHash, expiresAt,
+    const { operation: other } = world.p.ops.createIdempotent({ accountId, kind: 'purchase', terms, state, termsHash, expiresAt,
       idempotencyKey: 'TEST-ended', request: {}, status: 'cancelled' });
+    await world.service.acknowledgePaidOrders({ operationId: id, token: world.p.ops.handoffTokenFor(id), operationIds: [other.id] }, ordersForReview({ db: world.p.db, ops: world.p.ops, accountId }, id));
     await (delta ? assertNoOffer(world) : assertPaid(world));
   }
 });

@@ -5,12 +5,22 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createPurchaseService } from '../src/purchases.mjs';
+import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
+import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
+import { withTransaction } from '../src/dacs/transfer-record.mjs';
 import { createSqlitePurchaseStore } from '../src/seams/purchase-store-not-wired.mjs';
 import { createCoordinateStore } from '../src/dacs/wallet-transactions.mjs';
 import { PURCHASE_STATE_SCHEMA } from '../src/purchase-state-schema.mjs';
 import { openDatabase } from './helpers/purchase-integrity-database.mjs';
 import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
+
+installPurchaseAdmissionHook();
+const { setPurchaseAdmission } = await loadAdmissionDouble();
+const { createPurchaseService, recordStopRefusal } = await import('../src/purchases.mjs');
+const { admitPublicFactory } = await import('../src/public-admission.mjs');
+const { createHostStop } = await import('../src/host-stop.mjs');
+const { NATIVE_AGREEMENT_PAYMENT } = await import('../src/dacs/native-agreement-payment-consumer.mjs');
+const { SELLER_SR2_PUBLIC_PROJECTION } = await import('../src/dacs/seller-sr2-agreement-consumer.mjs');
 
 const WALL = Date.parse('2030-01-01T00:00:00.000Z');
 const LIFETIME = '2040-01-01T00:00:00.000Z';
@@ -52,9 +62,10 @@ function fixture(t, { path = ':memory:' } = {}) {
     assertBuyerAccess() { if (refusal) throw refusal; },
     async readIssued() { calls.readback++; return true; },
   };
-  const service = () => createPurchaseService({ db, config: {}, ops, coordinates, protocol, store,
+  const chain = { async networkIdentity() { throw new Error('TEST-unavailable'); } };
+  const service = (diagnostic = false) => createPurchaseService({ db, config: {}, ops, coordinates, protocol, store, chain,
     now: () => typeof businessClock === 'function' ? businessClock() : businessClock,
-    purposes: { APPROVE_PURCHASE: 'TEST-approve' } });
+    purposes: { APPROVE_PURCHASE: 'TEST-approve' } }, () => diagnostic);
   let purchases = service();
   const run = (method, id = op.id, supplied = token) => {
     refusal = method === 'protocolRecheck' ? closed : null;
@@ -67,7 +78,7 @@ function fixture(t, { path = ':memory:' } = {}) {
       .map(({ name }) => [name, db.prepare(`SELECT * FROM "${name}" ORDER BY rowid`).all()]),
     changes: db.prepare('SELECT total_changes() n').get().n,
   });
-  return { db, ops, op, token, coordinates, calls, run, snapshot, makeOperation,
+  return { db, ops, op, token, coordinates, calls, run, snapshot, makeOperation, protocol, service, chain,
     purchases: () => purchases, reopenService: () => { purchases = service(); },
     clock: value => { businessClock = value; }, host: value => { lookup = value; },
     buyerRefusal: value => { refusal = value; },
@@ -202,6 +213,8 @@ for (const method of METHODS) {
     ['missing buyer', op => ({ ...op, terms: {} })], ['null buyer', op => ({ ...op, terms: { buyer: null } })],
     ['missing wallet', op => ({ ...op, terms: { buyer: {} } })],
     ['empty wallet', op => ({ ...op, terms: { buyer: { wallet: '' } } })],
+    ['different buyer wallet', op => ({ ...op, terms: { buyer: { wallet: '0x' + 'b'.repeat(64) } } })],
+    ['stale payment status', op => ({ ...op, status: 'payment_handoff' })],
     ['non-string wallet', op => ({ ...op, terms: { buyer: { wallet: 42 } } })],
   ]) test(`${method}: host ${label} refuses before private reads`, async t => {
     const w = fixture(t);
@@ -215,8 +228,9 @@ for (const method of METHODS) {
   });
 
   for (const clock of ['business', 'wall']) {
-    test(`${method}: ${clock} expiry equality and stale business-clock boundary`, async t => {
+    test(`${method}: ${clock} expiry equality and stale business-clock boundary for approval`, async t => {
       const w = fixture(t);
+      w.patch('status', 'approved');
       await positive(w, method);
       const expiry = Date.parse(LIFETIME);
       if (clock === 'business') w.clock(expiry - 1);
@@ -249,6 +263,254 @@ for (const method of METHODS) {
     assert.equal(w.calls.readback, before.readback);
   });
 }
+
+for (const clock of ['business', 'wall']) {
+  for (const status of ['payment_handoff', 'broadcast_reported', 'payment_uncertain']) {
+    test(`${clock}: only payment readback remains for ${status} from the deadline`, async t => {
+      const w = fixture(t), passive = w.service(true);
+      const { id, accountId } = w.op, token = w.token, request = { operationId: id, token, accountId };
+      w.protocol.available = true;
+      w.patch('status', status);
+      const expiry = WALL + 7 * 86400000;
+      w.patch('handoff_expires_at', new Date(expiry).toISOString());
+      const before = w.snapshot();
+      for (const at of [expiry - 1, expiry, expiry + 14 * 86400000]) {
+        if (clock === 'business') w.clock(at);
+        else t.mock.timers.setTime(at);
+        assert.equal(w.purchases().portalOperation(id, token).status, status);
+        assert.equal(w.purchases().portalEvidence(id, token).actionable, at < expiry && status === 'payment_handoff');
+        assert.equal(passive.status(accountId, id, token).operation.status, status);
+        assert.equal((await passive.verifyDeal(request)).verification.outcome, 'readback_only');
+        assert.equal((await w.purchases().protocolRecheck(request)).operation.status, status);
+        if (at >= expiry) {
+          await assert.rejects(w.purchases().protocolRecheck({ ...request, resumeSuspensionId: 'TEST' }), denial);
+          await assert.rejects(w.purchases().protocolRecheck({ ...request, resume: true }), denial);
+          for (const action of ['issueApprovalChallenge', 'approve', 'prepareHandoff', 'nativePaymentLane', 'nativePaymentLaneRead', 'agreementSubmit']) {
+            await assert.rejects(w.purchases()[action](request), denial);
+          }
+          assert.throws(() => passive.status('TEST-other', id, token), { code: 'not_found' });
+          await assert.rejects(passive.verifyDeal({ ...request, token: 'wrong' }), denial);
+          await assert.rejects(passive.verifyDeal({ ...request, txHash: HASH }), {
+            code: 'invalid_state', details: { reason: 'no_recorded_payment_hash' },
+          });
+        }
+      }
+      assert.deepEqual(w.snapshot(), before);
+      const reported = await w.purchases().reportWalletResult({ ...request, walletError: 'TEST' });
+      assert.equal(reported.operation.status, status);
+      assert.equal(reported.verification, null);
+      assert.equal(w.ops.history(id).filter(e => e.type === 'wallet_error').length, 1);
+      w.patch('status', 'settled_verified');
+      const closed = w.snapshot();
+      for (const method of METHODS) await refused(w, method);
+      await assert.rejects(w.purchases().reportWalletResult({ ...request, walletError: 'TEST' }), denial);
+      assert.deepEqual(w.snapshot(), closed);
+    });
+  }
+}
+
+test('the same expired link reads the order after its plain recheck settles payment', async t => {
+  const w = fixture(t), service = w.purchases();
+  const { id, terms } = w.op, request = { operationId: id, token: w.token };
+  const { amountOs } = terms.price;
+  w.patch('terms', JSON.stringify({ ...terms, protocol: {
+    profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', nativePayment: NATIVE_AGREEMENT_PAYMENT,
+    sellerAgreementProjection: SELLER_SR2_PUBLIC_PROJECTION,
+  } }));
+  w.patch('state', JSON.stringify({ protocol: { stage: 'seller-committed' } }));
+  w.coordinates.save({ operationId: id, kind: 'native-dem-transfer', network: 'testnet', from: WALLET,
+    nonceFence: 6, expectedNonce: 7, target: WALLET, amountOs, payload: {} });
+  w.coordinates.reportHash(id, HASH);
+  w.ops.record(id, 'broadcast_reported', { txHash: HASH, source: 'portal' });
+  const body = { hash: HASH, status: 'confirmed', blockNumber: 8, content: { from: WALLET, from_ed25519_address: WALLET, nonce: 7 } };
+  Object.assign(w.chain, {
+    network: 'testnet', pinnedIdentity: HASH, networkIdentity: async () => ({ identity: HASH }),
+    observeTransfer: async hash => withTransaction({
+      status: 'included', execution: 'executed', nonce: 7, txHash: hash, payer: WALLET, payee: WALLET, amountOs, blockNumber: 8,
+    }, body),
+    getTransaction: async () => body,
+  });
+  w.protocol.available = true;
+  w.protocol.recheck = () => assert.fail('an expired link must not continue seller work');
+  w.clock(Date.parse(LIFETIME) + 1);
+
+  assert.equal(service.portalOperation(id, w.token).status, 'broadcast_reported');
+  const settled = await service.protocolRecheck(request);
+  assert.equal(settled.verification.outcome, 'verified');
+  assert.equal(settled.operation.status, 'settled_verified');
+  assert.equal(settled.operation.state.protocol.stage, 'seller-committed');
+
+  const before = w.snapshot();
+  assert.deepEqual(service.portalOperation(id, w.token), settled.operation);
+  assert.equal(service.portalEvidence(id, w.token).receipt.txHash, HASH);
+  assert.deepEqual((await service.protocolRecheck(request)).operation, settled.operation);
+  assert.equal(w.ops.history(id).filter(e => e.type === 'settled_verified').length, 1);
+  assert.deepEqual(w.snapshot(), before);
+});
+
+for (const protocol of [
+  { stage: 'seller-committed' },
+  { stage: 'payment-observed' },
+  { stage: 'native-payment-evidence-held' },
+  { stage: 'unknown' },
+  { stage: 'payment-evidenced' },
+  { stage: 'delivery-ready', delivery: { status: 'delivery-ready', report: { result: 'TEST' } } },
+]) {
+  test('an expired settled link permits only viewing and plain recheck at ' + protocol.stage, async t => {
+    const w = fixture(t), passive = w.service(true), service = w.purchases();
+    const { id, accountId } = w.op, token = w.token, request = { operationId: id, token };
+    w.protocol.available = true;
+    w.protocol.recheck = () => assert.fail('an expired link must not continue seller work');
+    w.patch('status', 'settled_verified');
+    w.patch('state', JSON.stringify({ protocol }));
+    if (protocol.stage === 'payment-evidenced') w.clock(Date.parse(LIFETIME));
+    else t.mock.timers.setTime(Date.parse(LIFETIME));
+
+    const before = w.snapshot();
+    assert.deepEqual(service.portalOperation(id, token).state.protocol, protocol);
+    assert.equal(service.portalEvidence(id, token).actionable, false);
+    assert.deepEqual((await service.protocolRecheck(request)).operation.state.protocol, protocol);
+    assert.equal(passive.status(accountId, id, token).operation.status, 'settled_verified');
+    assert.equal((await passive.verifyDeal({ accountId, ...request })).verification.outcome, 'readback_only');
+    assert.throws(() => passive.status('TEST-other', id, token), { code: 'not_found' });
+    assert.throws(() => service.portalOperation(id, 'wrong'), denial);
+    await assert.rejects(service.protocolRecheck({ ...request, token: 'wrong' }), denial);
+    for (const action of ['issueApprovalChallenge', 'approve', 'prepareHandoff', 'nativePaymentLane', 'nativePaymentLaneRead',
+      'agreementSubmit', 'completionRequest', 'completionCountersign']) {
+      await assert.rejects(service[action](request), denial);
+    }
+    await assert.rejects(service.cancel(request), { code: 'not_found' });
+    await assert.rejects(service.cancel({ ...request, accountId }), { code: 'invalid_state' });
+    await assert.rejects(service.protocolRecheck({ ...request, resume: true }), denial);
+    await assert.rejects(service.protocolRecheck({ ...request, resumeSuspensionId: 'TEST' }), denial);
+    await assert.rejects(service.reportWalletResult({ ...request, txHash: HASH }), denial);
+    await assert.rejects(service.reportWalletResult({ ...request, walletError: 'TEST' }), denial);
+    w.buyerRefusal({ code: 'buyer_access_closed' });
+    await assert.rejects(service.protocolRecheck(request), { code: 'buyer_access_closed' });
+    assert.equal(w.calls.readback, 0);
+    assert.deepEqual(w.snapshot(), before);
+
+    for (const stage of [undefined, '', 1, 'delivery-ready', 'delivered', 'awaiting-countersignature', 'completed',
+      'bundle-rejected', 'delivery-failed']) {
+      w.patch('state', JSON.stringify({ protocol: { ...protocol, stage, ...(stage === 'delivery-ready' ? { delivery: {} } : {}) } }));
+      const closed = w.snapshot();
+      for (const method of METHODS) await refused(w, method);
+      assert.throws(() => passive.status(accountId, id, token), denial);
+      await assert.rejects(passive.verifyDeal({ accountId, ...request }), denial);
+      assert.deepEqual(w.snapshot(), closed);
+    }
+  });
+}
+
+test('a late read requires the original buyer and canonical ordered dates on every call', async t => {
+  const w = fixture(t);
+  w.clock(Date.parse(LIFETIME));
+  await positive(w, 'portalOperation');
+  const refusal = Object.assign(new Error('TEST-closed'), { code: 'buyer_access_closed' });
+  w.buyerRefusal(refusal);
+  await assert.rejects(w.purchases().protocolRecheck({ operationId: w.op.id, token: w.token }), error => error === refusal);
+  assert.equal(w.calls.readback, 0);
+  for (const created of ['2030-01-01', 'bad', LIFETIME, '2041-01-01T00:00:00.000Z']) {
+    w.patch('created_at', created);
+    for (const method of METHODS) await refused(w, method);
+  }
+  w.patch('created_at', new Date(WALL).toISOString());
+  w.host(() => w.op);
+  w.patch('terms', JSON.stringify({ buyer: { wallet: 'TEST-other' } }));
+  assert.throws(() => w.purchases().portalOperation(w.op.id, w.token), denial);
+  w.patch('terms', 'unreadable');
+  await refused(w, 'portalOperation');
+});
+
+test('a late first report holds its hash through an unavailable read and refuses replacement', async t => {
+  const w = fixture(t), operationId = w.op.id, request = { operationId, token: w.token };
+  w.patch('status', 'payment_handoff');
+  w.coordinates.save({ operationId, kind: 'native-dem-transfer', network: 'testnet', from: WALLET,
+    nonceFence: 6, expectedNonce: 7, target: WALLET, amountOs: '2500000000', payload: {} });
+  w.clock(Date.parse(LIFETIME));
+  const result = await w.purchases().reportWalletResult({ ...request, txHash: HASH });
+  assert.equal(result.operation.status, 'broadcast_reported');
+  assert.equal(result.verification.outcome, 'chain_unavailable');
+  await assert.rejects(w.purchases().reportWalletResult({ ...request, txHash: 'f'.repeat(64) }), { code: 'hash_conflict' });
+  assert.equal(w.coordinates.get(operationId).reportedTxHash, HASH);
+  assert.ok(!w.coordinates.get(operationId).verifiedAt);
+  assert.equal(w.ops.history(operationId).filter(e => e.type === 'broadcast_reported').length, 1);
+});
+
+for (const action of ['protocolRecheck', 'reportWalletResult']) {
+  test('a stop records a suspension only with a live link for ' + action, t => {
+    const w = fixture(t), request = { operationId: w.op.id, token: w.token };
+    w.clock(Date.parse(LIFETIME));
+    w.patch('state', JSON.stringify({ protocol: {} }));
+    const stop = (name, args) => recordStopRefusal(w.purchases(), name, [args], { code: 'TEST-stop' });
+    stop('prepareHandoff', request);
+    stop('protocolRecheck', { ...request, resume: true });
+    stop(action, { ...request, token: 'wrong' });
+    const suspension = () => w.ops.get(w.op.accountId, w.op.id).state.protocol.sellerSuspension;
+    assert.equal(suspension(), undefined);
+    stop(action, request);
+    assert.equal(suspension(), undefined);
+    w.clock(WALL);
+    stop(action, request);
+    assert.ok(suspension());
+  });
+}
+
+test('a stopped late recheck refuses, then account verification settles and asks the seller for delivery', async t => {
+  const w = fixture(t), { id, accountId } = w.op;
+  const { binding, currentLocal } = await bindFixture();
+  setPurchaseAdmission('testnet-tp1');
+  t.after(() => setPurchaseAdmission('held'));
+  let stopped = true;
+  const service = admitPublicFactory(w.purchases, { hostStop: true, onStopRefused: recordStopRefusal })({
+    admission: { binding, currentLocal }, stopped: () => stopped,
+  });
+  const amountOs = w.op.terms.price.amountOs;
+  w.coordinates.save({ operationId: id, kind: 'native-dem-transfer', network: 'testnet', from: WALLET,
+    nonceFence: 6, expectedNonce: 7, target: WALLET, amountOs, payload: {} });
+  w.coordinates.reportHash(id, HASH);
+  w.patch('state', JSON.stringify({ protocol: { stage: 'seller-committed' } }));
+  Object.assign(w.chain, {
+    network: 'testnet', pinnedIdentity: HASH, networkIdentity: async () => ({ identity: HASH }),
+    observeTransfer: async hash => withTransaction({
+      status: 'included', execution: 'executed', nonce: 7, txHash: hash, payer: WALLET, payee: WALLET, amountOs, blockNumber: 8,
+    }, { hash, status: 'confirmed', blockNumber: 8, content: { from: WALLET, from_ed25519_address: WALLET, nonce: 7 } }),
+  });
+  const deliveries = [];
+  w.protocol.available = true;
+  w.protocol.recheck = async (operation, coords) => {
+    deliveries.push([operation.status, coords.reportedTxHash]);
+    return operation;
+  };
+  w.clock(Date.parse(LIFETIME));
+  await assert.rejects(service.protocolRecheck({ operationId: id, token: w.token }), { code: 'writes_stopped' });
+  assert.deepEqual(deliveries, []);
+  stopped = false;
+  const result = await service.verifyDeal({ accountId, operationId: id });
+  assert.equal(result.operation.status, 'settled_verified');
+  assert.deepEqual(deliveries, [['settled_verified', HASH]]);
+  assert.equal(result.operation.state.protocol.sellerSuspension, undefined);
+});
+
+test('a stop during native recovery refuses without suspending an expired recheck', async t => {
+  const w = fixture(t), request = { operationId: w.op.id, token: w.token };
+  w.patch('terms', JSON.stringify({ ...w.op.terms, protocol: {
+    profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', nativePayment: NATIVE_AGREEMENT_PAYMENT,
+    sellerAgreementProjection: SELLER_SR2_PUBLIC_PROJECTION,
+  } }));
+  w.patch('state', JSON.stringify({ protocol: { stage: 'seller-committed' } }));
+  w.coordinates.save({ operationId: w.op.id, kind: 'native-dem-transfer', network: 'testnet', from: WALLET,
+    nonceFence: 6, expectedNonce: 7, target: WALLET, amountOs: '2500000000', payload: {} });
+  w.protocol.available = true;
+  w.protocol.readIssuedPaymentForHandoff = async () => createHostStop(() => true).assert();
+  w.clock(Date.parse(LIFETIME));
+  const before = w.snapshot();
+  await assert.rejects(w.purchases().protocolRecheck(request), { code: 'writes_stopped' });
+  assert.deepEqual(w.snapshot(), before);
+  w.clock(WALL);
+  await assert.rejects(w.purchases().protocolRecheck(request), { code: 'writes_stopped' });
+  assert.ok(w.ops.get(w.op.accountId, w.op.id).state.protocol.sellerSuspension);
+});
 
 test('old evidence operation-object signature is refused', async t => {
   const w = fixture(t);

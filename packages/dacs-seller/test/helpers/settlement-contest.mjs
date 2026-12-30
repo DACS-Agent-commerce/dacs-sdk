@@ -1,5 +1,6 @@
 // A settlement contested while the seller runs. One job never claims a second payment phase over HTTP, and another job's claim is refused
 // without a trace, so a test that needs a job to lose its settlement credit writes the contest into the seller's store itself.
+import { join } from 'node:path';
 import { canonicalize } from '@kynesyslabs/dacs';
 import DatabaseSync from 'better-sqlite3';
 import { SELLER_STATE_SIGNING_DOMAIN } from '../../src/dacs/seller-durable-state.mjs';
@@ -25,5 +26,17 @@ export function contestSettlement({ path, sign }, jobId) {
     const { changes } = db.prepare('UPDATE seller_settlements SET value = ? WHERE id = ? AND value = ?').run(JSON.stringify({ payload, signature }), rows[0].id, rows[0].value);
     if (changes !== 1) throw new TypeError(`TEST the settlement of job ${jobId} changed before it was contested`);
     return payload.body;
+  } finally { db.close(); }
+}
+
+// The durable receipt claim can land before the job has any verified payment work.
+export function seedSettlement(r, jobId, txHash, sourceJob = jobId) {
+  const db = new DatabaseSync(join(r.files.dataDirectory, 'seller', 'seller-state.sqlite'));
+  try {
+    const { payload } = JSON.parse(db.prepare('SELECT value FROM seller_jobs WHERE job = ?').get(sourceJob).value);
+    const id = 'demos:' + txHash, claim = { jobId, phaseIndex: 0 };
+    Object.assign(payload, { kind: 'settlement', id, body: { job: jobId, claims: [{ ...claim, claim }] } });
+    const signature = Buffer.from(r.world.signer.sign(Buffer.from(SELLER_STATE_SIGNING_DOMAIN + canonicalize(payload)))).toString('base64url');
+    db.prepare('INSERT INTO seller_settlements VALUES (?, ?, ?)').run(id, jobId, JSON.stringify({ payload, signature }));
   } finally { db.close(); }
 }

@@ -90,7 +90,9 @@ test('the production authority reader bounds bytes before decode and lists after
   mock.timers.enable({ apis: ['setTimeout'] });
   let stalled = 'pending';
   try {
-    const starting = f.start({ walletSession: testWalletSession({ node }).walletSession, participantImplementations: enrollment() }).then(() => 'started', (error) => { stalled = error; });
+    const starting = f.start({ walletSession: testWalletSession({ node }).walletSession, participantImplementations: enrollment() }).then(() => { stalled = 'started'; }, (error) => { stalled = error; });
+    // The host reads its packaged deployment record from disk first, under a deadline of its own. Wait until the stalled read has begun.
+    while (lateReply === undefined && stalled === 'pending') await flush();
     await flush();
     assert.equal(stalled, 'pending');
     mock.timers.tick(AUTHORITY_DEADLINE_MS);

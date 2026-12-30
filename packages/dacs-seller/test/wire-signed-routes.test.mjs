@@ -432,7 +432,9 @@ test('the wire context is checked where it is made and where the handler takes i
   const w = await world(t);
   const { binding, signer, journal, store, readCommitmentReceipt } = w.handle.wire;
   const valid = { binding, tp1Network: { connection: () => ({ ...TEST_CONNECTION }) }, signer, effectBoundary: w.effectBoundary, journal, store, ready: () => true, stopped: () => false, now: w.clock, agent: w.agent, requireDelegation: false, readCommitmentReceipt };
+  const storeWith = (reservationAccounting) => ({ ...store, reservationAccounting });
   const wrongKinds = { connection: { tp1Network: { connection: 1 } }, ready: { ready: 'yes' }, now: { now: NOW }, signer: { signer: { claim: seller.claim } }, store: { store: {} },
+    'a store without reservation accounting': { store: storeWith(undefined) }, 'reservation accounting without reserveAccounted': { store: storeWith({}) },
     agent: { agent: {} }, continuationEvidence: { agent: { transportAgreementOf: () => null } }, readCommitmentReceipt: { readCommitmentReceipt: 'reader' },
     requireDelegation: { requireDelegation: 'no' }, binding: { binding: null }, journal: { journal: undefined },
     'a signer without the read-only role': { signer: { claim: seller.claim, sign: seller.signBytes } }, 'no effect boundary': { effectBoundary: undefined },
@@ -1004,7 +1006,7 @@ test('wire-payment-requires-assembled-settlement: a wire payment is refused whil
   assert.equal((await w.request(PATHS.bundleRequest)).status, answeredStatus(PATHS.bundleRequest));
 });
 
-test("P11a1-T28: table: route (payments with a cached completed answer, commitments, commitments/signature) × delegation (live, expired) × replay (the same body under a fresh request nonce) × live/restarted store, with counting agent, signer and publication doubles. A live delegation answers from the cache as today. An expired delegation's replay answers only its journaled answer (or a held refusal): zero agent, signer and publication calls and no new effect, with checked.readbackOnly read from the wire check, never from the absent old authentication; every counter equals its pre-replay value", async (t) => {
+test("a replay of a completed payment, commitment or signature commitment is answered from the cache under a live delegation and refused peer_delegation_expired under an expired one, with no agent call, signature, publication or new row, also after a restart", async (t) => {
   const w = await continuingWorld(t);
   // Commit refresh and payment refresh count real downstream work separately from HTTP response signing.
   let refresh = 0, publications = 0, effectSignatures = 0;

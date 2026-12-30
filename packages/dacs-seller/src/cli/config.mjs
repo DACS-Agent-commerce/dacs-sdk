@@ -4,7 +4,7 @@ import { isAbsolute, join, normalize } from 'node:path';
 import { types as nodeTypes } from 'node:util';
 import { admitRawJson, canonicalize, isCanonicalBase64Url } from '@kynesyslabs/dacs';
 import { isPublicEndpoint, selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
-import { buildListingDraft, normalizeDemAmount } from '../dacs/listing.mjs';
+import { rebuildListingDraft, normalizeDemAmount } from '../dacs/listing.mjs';
 import { MAX_STORAGE_ARTIFACT_BYTES } from '../dacs/wallet-transactions.mjs';
 import { purchasedReportSize } from '../devnet-demo/deliverable.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from '../dacs/seller-capacity-defaults.mjs';
@@ -192,6 +192,14 @@ function rigSelector(value) {
 
 /** Parses bounded closed seller.json bytes, returning validated settings and capacity defaults; throws field refusals with causes. */
 export function parseSellerConfig(bytes) {
+  const config = parseSettings(bytes);
+  if (shortDeadline(config)) fail('listing.deadlineSecAfterCommit');
+  return config;
+}
+
+const shortDeadline = ({ listing }) => listing?.deadlineSecAfterCommit != null && listing.deadlineSecAfterCommit < 61;
+
+function parseSettings(bytes) {
   if (nodeTypes.isUint8Array(bytes)) bytes = Buffer.copyBytesFrom(bytes, 0, CONFIG_MAX_BYTES + 1);
   let config;
   try { config = admitRawJson(bytes, { maxBytes: CONFIG_MAX_BYTES }); }
@@ -269,8 +277,15 @@ async function readConfigBytes(path) {
  * `keyPath`, and seller_data_directory_unavailable with the filesystem error as `cause` (ENOENT before init, ELOOP for a link).
  */
 export async function readBoundSellerConfig(dataDirectory) {
-  const config = parseSellerConfig(await readConfigBytes(join(dataDirectory, SELLER_CONFIG_FILE)));
+  const config = parseSettings(await readConfigBytes(join(dataDirectory, SELLER_CONFIG_FILE)));
   assertConfigBindsDirectory(config, dataDirectory);
+  // A published Listing keeps its exact terms for existing orders. Only a matching final stage permits this read.
+  if (shortDeadline(config)) {
+    const { listingId, deadlineSecAfterCommit } = config.listing;
+    const { readListingPublication } = await import('./listing-publication-record.mjs');
+    const stages = listingId === null ? [] : await readListingPublication(dataDirectory, listingId);
+    if (!stages.some(row => row.stage === 5 && row.listing.listingId === listingId && row.listing.terms.deadlineSecAfterCommit === deadlineSecAfterCommit)) fail('listing.deadlineSecAfterCommit');
+  }
   return config;
 }
 
@@ -358,7 +373,7 @@ export function listingTermsFromListing(listing) {
       category: listing.offering.category, tags: listing.offering.tags, priceDem: price(listing.pricing.price.amount),
       deadlineSecAfterCommit: listing.terms.deadlineSecAfterCommit,
       ...(expectedSizeBytes === undefined ? {} : { expectedSizeBytes }) };
-    const rebuilt = buildListingDraft({ ...terms, identityBundle: listing.seller.identity, listingVersion: listing.listingVersion,
+    const rebuilt = rebuildListingDraft({ ...terms, identityBundle: listing.seller.identity, listingVersion: listing.listingVersion,
       notBefore: listing.validity.notBefore, notAfter: listing.validity.notAfter });
     const unsigned = { ...listing }; delete unsigned.signature;
     matchesRebuiltDraft = canonicalize(rebuilt) === canonicalize(unsigned);

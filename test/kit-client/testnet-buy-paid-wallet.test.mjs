@@ -138,6 +138,39 @@ test('a paid native transfer above 18 DEM is previewed, shown, authorized on the
   assert.deepEqual(v.marks(), untouched);
 });
 
+test('synchronous checks of the approval run in the turn of the signature and of each request, a throwing one signs nothing, and without them the pass still has the one check of the stop, which refuses before the signature', async (t) => {
+  const plain = await paidWorld(t);
+  assert.equal((await plain.factory()().request(plain.native(), { agreedAmountOs: PRICE_OS })).success, true);
+  const [stopCheck, ...others] = plain.passes[0].synchronousChecks;
+  assert.deepEqual(others, []);
+  assert.equal(stopCheck({ phase: 'sign' }), undefined, 'it goes on while nothing is stopped');
+
+  // The stop comes after the pass was made, and this pass has no other check that sees it.
+  const s = await paidWorld(t), unsigned = s.marks();
+  let stopped = false;
+  s.spy.passWrap = (options, real) => { const pass = real({ ...options, finalStop: () => false }); stopped = true; return pass; };
+  refusedWith(await s.factory({ approval: { ...s.approval, stopped: () => stopped } })().request(s.native(), { agreedAmountOs: PRICE_OS }), 'writes_stopped');
+  assert.equal(stopped, true);
+  assert.deepEqual(s.marks(), unsigned, 'nothing is signed or sent');
+
+  const w = await paidWorld(t), before = w.marks(), steps = [];
+  const watched = { ...w.approval, synchronousChecks: [({ phase }) => { steps.push([phase, w.marks()]); }] };
+  assert.equal((await w.factory({ approval: watched })().request(w.native(), { agreedAmountOs: PRICE_OS })).success, true);
+  assert.deepEqual(steps[0], ['sign', before], 'the first check runs before the signature');
+  assert.deepEqual(steps.slice(1).map(([phase]) => phase), ['confirmTx', 'broadcastTx']);
+  assert.deepEqual(w.marks(), { signed: before.signed + 1, effects: before.effects + 2, broadcasts: before.broadcasts + 1 });
+
+  const v = await paidWorld(t), untouched = v.marks();
+  const refusing = { ...v.approval, synchronousChecks: [() => { throw codedError('TEST-too-late'); }] };
+  refusedWith(await v.factory({ approval: refusing })().request(v.native(), { agreedAmountOs: PRICE_OS }), 'TEST-too-late');
+  assert.deepEqual(v.marks(), untouched);
+  // One that is not a list of functions never opens a pass.
+  for (const synchronousChecks of [null, 'check', [undefined], {}]) {
+    refusedWith(await v.factory({ approval: { ...v.approval, synchronousChecks } })().request(v.native(), { agreedAmountOs: PRICE_OS }), 'effect_pass_invalid');
+  }
+  assert.deepEqual(v.marks(), untouched);
+});
+
 test('an approved payment reads back in either form a node returns, and one changed value in the answer is refused', async (t) => {
   for (const form of ['the reference block beside the content', 'the signed content as it is']) {
     const w = await paidWorld(t), wallet = w.factory()();
@@ -204,6 +237,31 @@ test('the effect pass deadline is accepted only inside the gate window of the se
     assert.deepEqual(outcomes, [code ?? 'admitted'], name);
     assert.deepEqual(w.marks(), before, name);
   }
+});
+
+test('the paid buyer releases an unused Agreement request when the pass expires before signing', async t => {
+  const w = await paidWorld(t), wallet = w.factory()(), before = w.marks();
+  const { put } = w.journal;
+  let taken;
+  t.mock.method(w.journal, 'put', async (key, row) => {
+    await put(key, row);
+    if (!taken && row.stage === 'request-taken') {
+      taken = { key, requestHash: row.requestHash };
+      w.clock.advance(10_001);
+    }
+  });
+  const answer = await wallet.request(await agreementRequest(w));
+  assert.equal(answer.success, false);
+  assert.ok(taken);
+  const closed = { stage: 'key-closed', requestHash: taken.requestHash };
+  assert.deepEqual(await w.journal.get(taken.key), closed);
+  assert.deepEqual(w.marks(), before);
+
+  const next = await agreementRequest(w, { jobId: '01M5YKPJG0248H248H248H248J' });
+  assert.equal((await wallet.request(next)).success, true);
+  assert.deepEqual(await w.journal.get(taken.key), closed);
+  assert.equal(w.marks().signed, before.signed + 1);
+  assert.equal(w.marks().broadcasts, before.broadcasts + 1);
 });
 
 test('a storage CREATE through the paid factory refuses user_rejected for no answer or another digest, sends once on the exact approval, and keeps the bounded clock window', async (t) => {

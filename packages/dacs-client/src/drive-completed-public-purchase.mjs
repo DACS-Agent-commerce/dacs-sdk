@@ -1,10 +1,11 @@
+import { isDeepStrictEqual } from 'node:util';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { OperationError } from './client-errors.mjs';
 import { refusedWithoutResult, routeEntries } from './dacs/delegated-commands.mjs';
 import { walletLane } from './wallet/wallet-lane.mjs';
 import { deepFreeze } from './util/deep-freeze.mjs';
-import { usesAgreementContext, OFFLINE_AGREEMENT_MODE, paymentPossibleBefore, sellerSessionEnd } from './dacs/protocol-purchases.mjs';
+import { usesAgreementContext, OFFLINE_AGREEMENT_MODE, paymentPossibleUntil, sellerSessionEnd } from './dacs/protocol-purchases.mjs';
 import { normalizeDemosAddress } from './dacs/read-only-address.mjs';
 import { sellerEndpointOrigin } from './dacs/seller-http.mjs';
 import { POSITIVE_OS_AMOUNT } from './public-admission.mjs';
@@ -81,7 +82,7 @@ async function start(input) {
   checkListing(input);
   const { listing: { listingId, version, seller }, accountId, purchaseService: service } = input;
   const idempotencyKey = sha256Hex(canonicalize(['dacs-completed-public-purchase/v1', accountId, address, listingId, version, seller]));
-  const { operation } = await service.prepare({ accountId, listingId, version, seller, idempotencyKey,
+  const { operation, openPaidOrders } = await service.prepare({ accountId, listingId, version, seller, idempotencyKey,
     walletAddress: address, protocol: OFFLINE_AGREEMENT_MODE });
   checkTerms(input, operation, address);
   const auth = { operationId: operation.id, token: input.handoffTokenFor(operation.id) };
@@ -89,6 +90,11 @@ async function start(input) {
   checkTerms(input, current, address);
   if (current.id !== operation.id || canonicalize(current.terms) !== canonicalize(operation.terms)) {
     refuse('invalid_state', 'the authenticated purchase differs from the prepared purchase');
+  }
+  const signing = current.status === 'awaiting_approval'
+    || (current.status === 'agreement_pending' && current.state.protocol.stage !== 'agreement-anchored');
+  if (signing && openPaidOrders?.length && !isDeepStrictEqual(openPaidOrders, current.state.acknowledgedPaidOrders)) {
+    throw new OperationError('open_paid_order', `Review the open orders before signing purchase ${current.id}.`, { operationId: current.id, openPaidOrders });
   }
   return { input, service, address, auth, current };
 }
@@ -182,7 +188,11 @@ async function submit(session) {
   const answer = await session.service.agreementSubmit({ ...session.auth, agreementSignature });
   if (answer.operation.status !== 'awaiting_approval') {
     const { status, state } = answer.operation;
-    refuse('agreement_create_unverified', 'the Agreement is still ' + status, state.protocol.attempts?.at(-1) ?? status);
+    const last = state.protocol.attempts?.at(-1);
+    if (status === 'agreement_pending' && state.protocol.stage === 'agreement-signing' && state.protocol.signatures?.agreement && last?.causeCode === 'timeout') {
+      refuse('agreement_create_unverified', 'The Agreement signature is saved and the result is still unknown. To check progress, run again for the same purchase.', last);
+    }
+    refuse('agreement_create_unverified', 'the Agreement is still ' + status, last ?? status);
   }
   receipt(answer.operation.state.protocol);
   return { operation: answer.operation, refs };
@@ -202,15 +212,15 @@ function commitmentMissing(before, operation) {
   if (lastAttempt(before) === lastAttempt(operation)) {
     refuse('commitment_unverified', 'this run asked the seller of ' + purchase + ' nothing; if its approval was withdrawn, it goes no further', last);
   }
-  const asked = Date.parse(last?.at), payBefore = paymentPossibleBefore(protocol);
+  const asked = Date.parse(last?.at), payUntil = paymentPossibleUntil(operation), until = Math.min(payUntil, sellerSessionEnd(protocol));
   if (asked >= sellerSessionEnd(protocol)) {
     refuse('session_key_expired', 'the seller session of ' + purchase + ' has ended, so the current purchase approval does not authorize another seller request', last);
   }
-  if (asked >= payBefore) {
-    refuse('session_key_expired', 'the seller session of ' + purchase + ' has ended for a payment: too little time is left for the seller to take its report. Nothing was paid', last);
+  if (asked > payUntil) {
+    refuse('payment_time_too_short', 'too little time is left for a payment of ' + purchase + ' before its approval ends. Nothing was paid', last);
   }
-  // Five minutes are named only when a payment is still possible after them.
-  const again = when => '; run again ' + (when === 'now' || asked + SELLER_HOLD_MS >= payBefore ? 'now' : when) + '; a payment is possible before ' + new Date(payBefore).toISOString();
+  // Five minutes are named only when the seller can still be asked and a payment started after them.
+  const again = when => '; run again ' + (when === 'now' || asked + SELLER_HOLD_MS >= until ? 'now' : when) + '; the seller can be asked and a payment started until ' + new Date(until).toISOString();
   const [latest] = last?.step === 'commitment' ? routeEntries(protocol, DACS_SELLER_HTTP_PATHS.commitments) : [];
   const answer = latest?.[1].refusal;
   if (answer) {
@@ -281,7 +291,8 @@ async function settle(session, operation) {
   if (operation.status === 'settled_verified') return { result: await verify() };
   const handoff = await offer(session, operation);
   if (HELD_HANDOFF.includes(handoff?.refused)) refuse(handoff.refused, 'the node gave no clear answer, so no payment was handed out; call again to go on with this purchase');
-  if (handoff?.refused === 'session_key_expired') refuse(handoff.refused, 'the time with the seller of purchase ' + operation.id + ' has run out, so no payment was handed out and nothing was paid; cancel this purchase, then prepare a new one');
+  if (handoff?.refused === 'payment_time_too_short') refuse(handoff.refused, 'too little time is left for a payment of purchase ' + operation.id + ', so no payment was handed out and nothing was paid; cancel this purchase, then prepare a new one');
+  if (handoff?.refused === 'approval_scope_changed') refuse(handoff.refused, handoff.refusal);
   const sent = handoff?.payload ? await send(session, handoff) : null;
   const result = await service.protocolRecheck(auth);
   const verification = result.verification ?? sent?.report.verification;

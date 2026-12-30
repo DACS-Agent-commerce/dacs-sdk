@@ -39,7 +39,8 @@ import {
   loadDacsLiveOrderInputForTrackV1,
   type DacsLiveOrderInputV1,
 } from "./orderInput.js";
-import { DacsPayDemDeadlinePassedError, payDemDeadlinePassed } from "./payDemOrderDeadline.js";
+import { isPayDemAuthorityStop, type PayDemAuthorityStop } from "./payDemListingRefusal.js";
+import { payDemDeadlinePassed } from "./payDemOrderDeadline.js";
 import { payDemNetworkFeeOs } from "./payDemPaidDebit.js";
 import { isDacsSdkPreparedPayDemRailV1 } from "./payDemRailCapabilities.js";
 import {
@@ -377,11 +378,10 @@ function recoveryContext(
 }
 
 /**
- * A reservation names the wallet in the policy's own spelling, and recovery
- * keeps the spelling it was stored under. Returns that spelling when it
- * canonically identifies the payer, or null when the policy names another wallet.
+ * Returns the wallet a reservation names, which is the captured policy's canonical
+ * wallet, when it identifies the payer, or null when the policy names another wallet.
  */
-function policyWalletSpelling(
+function reservationWallet(
   policy: Readonly<WalletSpendPolicyV1>,
   payment: Readonly<DacsPayDemBuyerPaymentInputV1>,
 ): string | null {
@@ -892,15 +892,13 @@ export function createDacsPayDemBuyerPaymentTrackV1(
 
   /** With the SDK's own rail, takes the hold of a payment that no worker has claimed; `execute` gets its permit. */
   const holdBeforeClaim = async (
-    input: unknown, { fence }: Readonly<FixedPricePayDemTrackOperationInput>, deadlineSeen = false,
+    input: unknown, { fence }: Readonly<FixedPricePayDemTrackOperationInput>, stop?: PayDemAuthorityStop,
   ): Promise<void> => {
     if (holds === undefined) return;
     const payment = capturePaymentInput(input);
-    const wallet = policyWalletSpelling(walletSpendAuthority.policy, payment);
-    if (wallet === null) {
-      throw new DacsLiveEffectInputControlError("operator-action", WALLET_POLICY_MISMATCH);
-    }
-    await holds.holdBeforeClaim(holdOrder(payment, wallet, fence.idempotencyKey), fence, deadlineSeen);
+    const wallet = reservationWallet(walletSpendAuthority.policy, payment);
+    if (wallet === null) throw new DacsLiveEffectInputControlError("operator-action", WALLET_POLICY_MISMATCH);
+    await holds.holdBeforeClaim(holdOrder(payment, wallet, fence.idempotencyKey), fence, stop);
   };
 
   const readChain = async (
@@ -938,13 +936,13 @@ export function createDacsPayDemBuyerPaymentTrackV1(
     async buildInput(operation) {
       const retained = loadDacsLiveOrderInputForTrackV1(operation, database);
       let resolved: unknown;
-      let deadlineSeen = false;
+      let stop: PayDemAuthorityStop | undefined;
       try {
         resolved = await options.resolveAuthority({ operation, retained });
       } catch (error) {
-        if (holds === undefined || !(error instanceof DacsPayDemDeadlinePassedError)) throw error;
+        if (!holds || !isPayDemAuthorityStop(error)) throw error;
         resolved = error.authority;
-        deadlineSeen = true;
+        stop = error;
       }
       const authority = captureAuthority(resolved, operation, rail);
       const payment = capturePaymentInput({
@@ -959,7 +957,7 @@ export function createDacsPayDemBuyerPaymentTrackV1(
         ),
       });
       if (holds === undefined) await requireFreeDemWallet(walletSpendAuthority);
-      await holdBeforeClaim(payment, operation, deadlineSeen);
+      await holdBeforeClaim(payment, operation, stop);
       return payment;
     },
     // The permit of the worker that stored this payment ended with that worker.
@@ -977,7 +975,7 @@ export function createDacsPayDemBuyerPaymentTrackV1(
             reasonCode: "pay-dem-earlier-transfer-unresolved",
           });
         }
-        const wallet = policyWalletSpelling(walletSpendAuthority.policy, payment);
+        const wallet = reservationWallet(walletSpendAuthority.policy, payment);
         if (wallet === null) return control(WALLET_POLICY_MISMATCH);
         const order = holdOrder(payment, wallet, fence.effectId);
         const { reservation } = order;
@@ -1105,7 +1103,7 @@ export function createDacsPayDemBuyerPaymentTrackV1(
       },
       async reconcile({ input, fence }) {
         const payment = capturePaymentInput(input);
-        const wallet = policyWalletSpelling(walletSpendAuthority.policy, payment);
+        const wallet = reservationWallet(walletSpendAuthority.policy, payment);
         if (wallet === null) {
           return Object.freeze({
             status: "operator-action" as const,

@@ -25,6 +25,18 @@ const auditPolicyRun = (audit: unknown, lock: unknown) => {
 };
 const graphPolicyRun = (vulnerabilities: Record<string, AuditFinding>) => auditPolicyRun(auditReport(vulnerabilities), auditLock(vulnerabilities));
 
+describe("the audit report version", () => {
+  it.each([undefined, null, 1, 3, 999, "2"])("refuses version %j and writes no report", auditReportVersion => {
+    const { result, output } = auditPolicyRun({ ...auditReport({}), auditReportVersion }, auditLock({}));
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("unsupported npm audit report version");
+    expect(existsSync(output)).toBe(false);
+  });
+  it("accepts version 2", () => {
+    expect(registryAuditPolicy(auditReport({}), auditLock({}), baseline)).toMatchObject({ passed: true });
+  });
+});
+
 // Real npm output (npm 10.9.9, loopback registry): the consumer installs
 // leaf@1 directly (a low advisory) and mid, which nests leaf@2 (a high one).
 // npm aggregates both under one `leaf` record marked isDirect.
@@ -47,6 +59,14 @@ function directLeaf(version: string, { field = "dependencies", alias }: { field?
 }
 
 describe("advisory applicability from the lock", () => {
+  it("records only the known severity counts of a report", () => {
+    const audit = auditReport({});
+    Object.assign(audit.metadata.vulnerabilities, { unknown: 7, note: "extra" });
+    const policy = registryAuditPolicy(audit, auditLock({}), baseline);
+    expect(policy.observed).toEqual(counts);
+    expect(Object.keys(policy.observed)).toEqual(Object.keys(counts));
+  });
+
   it("preserves the original audit-version error as the unevaluated cause", () => {
     const cause = new Error("cannot read the installed version");
     const lock = { lockfileVersion: 3, packages: {
@@ -288,7 +308,7 @@ describe("npm audit report admission", () => {
 
   it.each([{ ...counts, total: -1 }, { ...counts, total: 0.5 }, { ...counts, low: undefined }, { ...counts, high: 1 }])(
     "rejects inconsistent vulnerability counts %j", vulnerabilities => {
-      expect(() => registryAuditPolicy({ metadata: { vulnerabilities }, vulnerabilities: {} }, auditLock({}), baseline))
+      expect(() => registryAuditPolicy({ auditReportVersion: 2, metadata: { vulnerabilities }, vulnerabilities: {} }, auditLock({}), baseline))
         .toThrow("inconsistent npm audit vulnerability counts");
     });
 

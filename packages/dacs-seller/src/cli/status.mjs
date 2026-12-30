@@ -11,7 +11,7 @@ import { packagedDeploymentRecordEnd } from '../devnet-demo/deployment-qualifica
 import { SELLER_STATE_LOCK_FILE, sellerStateHolderState } from '../devnet-demo/seller-state-lock.mjs';
 import { kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { killState } from '../kill-switch.mjs';
-import { readBoundSellerConfig } from './config.mjs';
+import { SELLER_APPROVAL_LEDGER_FILE, readBoundSellerConfig } from './config.mjs';
 import { readHeldWrite } from './held-write-report.mjs';
 import { STATUS_ROW_LIMIT, readBoundedDirectory, readBoundedFile } from './report-limits.mjs';
 
@@ -117,24 +117,37 @@ async function paymentsSection(dataDirectory, now) {
   if (listed.state === 'missing') return listSection(name, []);
   if (listed.state !== 'ok') return boundedFailure(name, listed);
   const payments = [];
+  let failure;
   for (const entry of listed.entries) {
     if (entry.kind === 'file' && PAYMENT_TEMPORARY_NAME.test(entry.name)) continue;
     const read = await readBoundedFile(join(directory, entry.name));
     // Removed since the listing: the order's payment is verified.
     if (read.state === 'missing') continue;
-    if (read.state !== 'ok') return boundedFailure(name, read);
+    if (read.state !== 'ok') { failure ??= boundedFailure(name, read); continue; }
     const record = parsePaymentsToCheck(read.bytes, entry.name);
-    if (record === null) return [header(name, unreadable('record-invalid'))];
+    if (record === null) { failure ??= [header(name, unreadable('record-invalid'))]; continue; }
     payments.push(...record.payments.map((payment) => ({ ...payment, jobId: record.jobId, orderFull: record.payments.length === PAYMENTS_PER_ORDER })));
   }
   payments.sort((left, right) => left.firstSeenAt - right.firstSeenAt);
-  return listSection(name, payments.slice(0, STATUS_ROW_LIMIT).map((payment) => paymentRow(payment, now)), payments.length);
+  const lines = listSection(name, payments.slice(0, STATUS_ROW_LIMIT).map((payment) => paymentRow(payment, now)), payments.length);
+  return failure ? failure.concat(payments.length ? lines.slice(1) : []) : lines;
 }
+export const paymentReviewLines = (dataDirectory, now) => section('payments-to-check', () => paymentsSection(dataDirectory, now));
 
 async function walletSection(dataDirectory, now) {
-  const { state, write } = await readHeldWrite(dataDirectory);
-  return [header('wallet', state, write === undefined ? [] : [['write', text(write.hash)], ['kind', text(write.kind)], ['number', integer(write.nonce)],
-    ['tries', integer(write.tries)], ['last-try', ageOf(now, write.lastTryAt)], ['reason', text(write.reason)]])];
+  const { state, write, paymentWait, orderReviews } = await readHeldWrite(dataDirectory);
+  const lines = [header('wallet', state, write === undefined ? [] : [['write', text(write.hash)], ['kind', text(write.kind)], ['number', integer(write.nonce)],
+    ['tries', integer(write.tries)], ['last-try', ageOf(now, write.lastTryAt)], ['reason', text(write.reason)],
+    ...(paymentWait ? [['waiting-order', text(paymentWait.jobId)]] : [])])];
+  if (!orderReviews) return lines;
+  const { ledger, rows, total } = orderReviews;
+  lines.push(ledger ? `${boundedFailure('orders-to-review', ledger)[0]} source=${SELLER_APPROVAL_LEDGER_FILE}`
+    : header('orders-to-review', 'held'));
+  for (const { jobId, kind, hash, reason } of rows) {
+    lines.push(`  order ${text(jobId)} kind=${text(kind)} write=${text(hash)} ${reason} Check the seller's node and wallet. Do not request another payment.`);
+  }
+  if (total > rows.length) lines.push(`  ... and ${total - rows.length} more`);
+  return lines;
 }
 
 // A section whose source throws despite its contract shows unreadable, and the other sections still print.
@@ -148,7 +161,8 @@ async function section(name, produce) {
  * Prints the seller's state in `dataDirectory` (canonical) to `stdout` in one write: the `guard`, `kill`, `suspensions`, `lock`,
  * `deployment-record`, `approvals`, `payments-to-check` and `wallet` sections, each a header `<name>: <state>` and, for a complete list, at most
  * STATUS_ROW_LIMIT rows and an `... and <n> more` count. The `wallet` section is one line: `free`, `held` with the write that
- * holds the wallet, or `closed` while no seller has the wallet journals open (readHeldWrite). A source over its bound shows
+ * holds the wallet, or `closed` while no seller has the wallet journals open (readHeldWrite). The optional orders-to-review
+ * section keeps proven delivery ends visible even when the approval ledger is unreadable. A source over its bound shows
  * `incomplete{report_limit_exceeded}` and one that cannot be read `unreadable{<cause>}`, with no rows. It reads only: it creates no file, opens nothing for writing, takes no lock, makes no
  * network call and prints nothing from seller.json or the key. Rejects with readBoundSellerConfig's refusals before anything else
  * is read: seller_config_invalid, seller_config_directory_mismatch and seller_data_directory_unavailable (ENOENT before init).
@@ -163,7 +177,7 @@ export async function runStatus({ dataDirectory, stdout }) {
     section('lock', () => lockSection(dataDirectory, now)),
     section('deployment-record', () => deploymentRecordSection(now)),
     section('approvals', () => approvalsSection(dataDirectory, now)),
-    section('payments-to-check', () => paymentsSection(dataDirectory, now)),
+    paymentReviewLines(dataDirectory, now),
     section('wallet', () => walletSection(dataDirectory, now)),
   ]);
   stdout.write(`${sections.flat().join('\n')}\n`);

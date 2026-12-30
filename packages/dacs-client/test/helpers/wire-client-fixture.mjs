@@ -10,11 +10,11 @@ import { installPurchaseAdmissionHook, loadAdmissionDouble } from './purchase-ad
 import { LOCAL } from '../fixtures/tp1-authority-reader.mjs';
 import { fixtureListing } from '../fixtures/listings.mjs';
 import { readOnlyBoundary } from './read-only-boundary.mjs';
-import { requestBoundary } from './request-boundary.mjs';
 import { withSeller } from './seller-stand-in.mjs';
 import { answerDiscovery } from './discovery-connector-loader.mjs';
 installPurchaseAdmissionHook();
 export const { setPurchaseAdmission } = await loadAdmissionDouble();
+const { requestBoundary } = await import('./request-boundary.mjs');
 const { openDatabase } = await import('./purchase-integrity-database.mjs');
 const { createOperationStore } = await import('./purchase-integrity-operations.mjs');
 const { createSqlitePurchaseStore } = await import('../../src/seams/purchase-store-not-wired.mjs');

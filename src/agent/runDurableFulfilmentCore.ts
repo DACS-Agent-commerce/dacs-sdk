@@ -21,7 +21,7 @@ import {
 } from "../seller/paymentIntake.js";
 import {
   SELLER_FULFILMENT_AUDIT_SOURCE_COMMITMENT_SEPARATOR,
-  SELLER_FULFILMENT_VET_MODES,
+  DEFAULT_SELLER_FULFILMENT_VET_MODE,
   isSellerFulfilmentAuditSource,
   isSellerFulfilmentSessionRecord,
   sellerFulfilmentRetainedVetModeViolation,
@@ -29,7 +29,7 @@ import {
   type SellerFulfilmentAuditArtifactsV1,
   type SellerFulfilmentSessionRecord,
 } from "../seller/fulfilmentAuditSource.js";
-import { deliveryBlockIsInOrder } from "./deliveryBlockOrder.js";
+import { deliveryBlockIsInOrder, deliveryReadsAgree } from "./deliveryBlockOrder.js";
 import {
   VetModeMismatchError,
   runFulfilmentCore,
@@ -163,6 +163,9 @@ export const sellerFulfilmentCheckpointKey = {
   delivery: (phaseIndex: number) => `seller:delivery:${phaseIndex}`,
   deliveryReconciliation: (phaseIndex: number) =>
     `seller:delivery-reconciliation:${phaseIndex}`,
+  /** Takes the place of a first read saved by an earlier version that the second read did not confirm. */
+  deliveryReconciliationCorrected: (phaseIndex: number) =>
+    `seller:delivery-reconciliation-corrected:${phaseIndex}`,
   deliveryReadback: (phaseIndex: number) => `seller:delivery-readback:${phaseIndex}`,
   dpaTerminalFailure: (phaseIndex: number) => `seller:dpa-terminal-failure:${phaseIndex}`,
   terminalFailureSource: (phaseIndex: number) =>
@@ -427,7 +430,9 @@ function isDeliveryReconciliation(value: unknown): value is SellerDeliveryReconc
       "reconciliationId",
       "observedAt",
       ...(value.blockNumber === undefined ? [] : ["blockNumber"]),
+      ...(value.contentHash === undefined ? [] : ["contentHash"]),
     ]) && isNonEmpty(value.reconciliationId) && isSafeUint(value.observedAt) &&
+      (value.contentHash === undefined || isNonEmpty(value.contentHash)) &&
       (value.blockNumber === undefined || isSafeUint(value.blockNumber));
   }
   if (value.status === "failed") {
@@ -1603,7 +1608,19 @@ function nonDpaVerificationResult(value: unknown): unknown {
   return value;
 }
 
+/** The first read of the delivery as the session record keeps it, with the key it is saved under. */
+interface SavedDeliveryRead {
+  key: string;
+  stage: "intent" | "outcome";
+  data: Record<string, CheckpointValue>;
+  deliveryStateAtObservation: "missing" | "intent" | "outcome";
+  input: DeliveryReconciliationInput;
+  output: Extract<SellerDeliveryReconciliation, { status: "complete" | "failed" }>;
+}
+
 class DurableCoordinator {
+  /** This run's first read, kept in memory until the second read agrees. */
+  #unsavedDeliveryRead: Pick<SavedDeliveryRead, "input" | "output"> | undefined;
   readonly #request: SellerFulfilmentRequest;
   readonly #deps: DurableSellerFulfilmentDeps;
   readonly #durability: SellerFulfilmentDurability;
@@ -1727,7 +1744,7 @@ class DurableCoordinator {
     // Every replay, handle projection and resume runs after establishment, so one check here keeps
     // retained Vet provenance of the other mode from being continued.
     const vetModeViolation = sellerFulfilmentRetainedVetModeViolation(
-      authority.handoff.auditSource, this.#deps.vetMode ?? SELLER_FULFILMENT_VET_MODES.counterparty);
+      authority.handoff.auditSource, this.#deps.vetMode ?? DEFAULT_SELLER_FULFILMENT_VET_MODE);
     if (vetModeViolation) throw new VetModeMismatchError(vetModeViolation);
     if (this.#authority) {
       if (!exact(this.#authority.binding, authority.binding) ||
@@ -2823,6 +2840,7 @@ class DurableCoordinator {
       sellerFulfilmentCheckpointKey.payloadReadback(phaseIndex),
       sellerFulfilmentCheckpointKey.delivery(phaseIndex),
       sellerFulfilmentCheckpointKey.deliveryReconciliation(phaseIndex),
+      sellerFulfilmentCheckpointKey.deliveryReconciliationCorrected(phaseIndex),
       sellerFulfilmentCheckpointKey.deliveryReadback(phaseIndex),
       sellerFulfilmentCheckpointKey.dpaTerminalFailure(phaseIndex),
     ]);
@@ -4174,28 +4192,67 @@ class DurableCoordinator {
     input: Parameters<SellerFulfilmentDeps["resolveDelivery"]>[0],
   ): Promise<Awaited<ReturnType<SellerFulfilmentDeps["resolveDelivery"]>>> {
     if (!this.#authority) return this.#deps.resolveDelivery(clone(input));
-    return this.#readback({
-      key: sellerFulfilmentCheckpointKey.deliveryReadback(
-        this.#authority.binding.deliveryPhaseIndex,
-      ),
-      stage: phase("delivery-recovery", this.#authority.binding.deliveryPhaseIndex),
+    const authority = this.#authority;
+    const phaseIndex = authority.binding.deliveryPhaseIndex;
+    const key = sellerFulfilmentCheckpointKey.deliveryReadback(phaseIndex);
+    const resolve = async (value: typeof input): Promise<DeliveryReadback> => {
+      const output = clone(await this.#deps.resolveDelivery(value));
+      if (isRecord(output) && output.status === "rejected" &&
+          isNonEmpty(output.reason)) {
+        return {
+          ...output,
+          reason: nonDpaTerminalReason(output.reason),
+        } as Awaited<ReturnType<SellerFulfilmentDeps["resolveDelivery"]>>;
+      }
+      return output;
+    };
+    const readback = (invoke: typeof resolve): Promise<DeliveryReadback> => this.#readback({
+      key,
+      stage: phase("delivery-recovery", phaseIndex),
       input,
       identity: input,
-      invoke: async (value) => {
-        const output = clone(await this.#deps.resolveDelivery(value));
-        if (isRecord(output) && output.status === "rejected" &&
-            isNonEmpty(output.reason)) {
-          return {
-            ...output,
-            reason: nonDpaTerminalReason(output.reason),
-          } as Awaited<ReturnType<SellerFulfilmentDeps["resolveDelivery"]>>;
-        }
-        return output;
-      },
+      invoke,
       validate: (output): output is DeliveryReadback =>
         isDeliveryReadback(output, input.logicalAddress),
       persist: (output) => output.status !== "indeterminate",
     });
+    const record = await this.#load();
+    const unsaved = this.#unsavedDeliveryRead;
+    const retained = unsaved ? undefined : this.#readDeliveryReconciliationCheckpoint(record, {
+      fulfilmentId: authority.binding.fulfilmentId,
+      jobId: authority.handoff.jobId,
+      phaseIndex,
+      phase: authority.handoff.phase,
+    });
+    const first = (unsaved ?? retained)?.output;
+    if (first?.status !== "complete" || first.blockNumber === undefined) return readback(resolve);
+
+    // Neither read is saved before both name the same block, block time and content. A run that stops here reads both again.
+    let output: DeliveryReadback;
+    if (latestCheckpoint(record, key)?.stage === "outcome") {
+      output = await readback(resolve);
+    } else {
+      const callbackInput = clone(input);
+      const before = encodeDurable(callbackInput);
+      output = await resolve(callbackInput);
+      if (encodeDurable(callbackInput) !== before) {
+        throw new Error("delivery resolver mutated its exact input");
+      }
+      if (!isDeliveryReadback(output, input.logicalAddress)) {
+        throw new TypeError("delivery resolver returned a malformed result");
+      }
+    }
+    if (output.status === "indeterminate") return output;
+    if (output.status === "verified" && !deliveryReadsAgree(first, output.value.anchorReceipt)) {
+      if (retained) await this.#correctSavedDeliveryRead(retained, output.value.anchorReceipt);
+      return output;
+    }
+    if (unsaved) {
+      await this.#saveDeliveryRead(unsaved.input, unsaved.output);
+      this.#unsavedDeliveryRead = undefined;
+    }
+    const agreed = output;
+    return readback(async () => clone(agreed));
   }
 
   async evidenceReadback(
@@ -4399,24 +4456,15 @@ class DurableCoordinator {
   #readDeliveryReconciliationCheckpoint(
     record: SessionRecord,
     requestedInput: DeliveryReconciliationInput,
-  ):
-    | {
-        stage: "intent" | "outcome";
-        data: Record<string, CheckpointValue>;
-        deliveryStateAtObservation: "missing" | "intent" | "outcome";
-        input: DeliveryReconciliationInput;
-        output: Extract<
-          SellerDeliveryReconciliation,
-          { status: "complete" | "failed" }
-        >;
-      }
-    | undefined {
+  ): SavedDeliveryRead | undefined {
     if (!this.#authority) throw new Error("consumed authority is unavailable");
+    const phaseIndex = this.#authority.binding.deliveryPhaseIndex;
     const checkpoint = latestCheckpoint(
       record,
-      sellerFulfilmentCheckpointKey.deliveryReconciliation(
-        this.#authority.binding.deliveryPhaseIndex,
-      ),
+      sellerFulfilmentCheckpointKey.deliveryReconciliationCorrected(phaseIndex),
+    ) ?? latestCheckpoint(
+      record,
+      sellerFulfilmentCheckpointKey.deliveryReconciliation(phaseIndex),
     );
     if (!checkpoint) return undefined;
     const data = checkpoint.data;
@@ -4463,6 +4511,7 @@ class DurableCoordinator {
       data.deliveryCheckpointHash,
     );
     return {
+      key: checkpoint.key,
       stage: checkpoint.stage,
       data,
       deliveryStateAtObservation: data.deliveryStateAtObservation as
@@ -4912,16 +4961,14 @@ class DurableCoordinator {
       };
     }
 
-    const key = sellerFulfilmentCheckpointKey.deliveryReconciliation(
-      this.#authority.binding.deliveryPhaseIndex,
-    );
+    this.#unsavedDeliveryRead = undefined;
     const retained = this.#readDeliveryReconciliationCheckpoint(
       await this.#load(),
       input,
     );
     if (retained) {
       if (retained.stage === "intent") {
-        await this.#appendOutcome(key, retained.data, retained.data);
+        await this.#appendOutcome(retained.key, retained.data, retained.data);
       }
       await this.#closeAmbiguousDeliveryIntent(
         retained.output,
@@ -4967,6 +5014,23 @@ class DurableCoordinator {
     )) {
       return result;
     }
+    if (result.status === "complete" && result.blockNumber !== undefined) {
+      // A read that names its block is saved by `deliveryReadback`, together with the second read that agrees.
+      this.#unsavedDeliveryRead = { input: callbackInput, output: result };
+      return result;
+    }
+    return this.#saveDeliveryRead(callbackInput, result);
+  }
+
+  async #saveDeliveryRead(
+    input: DeliveryReconciliationInput,
+    result: Extract<SellerDeliveryReconciliation, { status: "complete" | "failed" }>,
+  ): Promise<SellerDeliveryReconciliation> {
+    if (!this.#authority) throw new Error("consumed authority is unavailable");
+    const key = sellerFulfilmentCheckpointKey.deliveryReconciliation(
+      this.#authority.binding.deliveryPhaseIndex,
+    );
+    const callbackInput = clone(input);
     // Reject a contradictory accepted id before retaining the observation.
     // A rejected acknowledgement is intentionally not contradictory:
     // `runFulfilmentCore` permits an authoritative complete/failed reconciliation to supersede it.
@@ -5021,6 +5085,43 @@ class DurableCoordinator {
     await this.#appendOutcome(key, claimed.data, claimed.data);
     await this.#closeAmbiguousDeliveryIntent(result, deliveryProvenance.state);
     return result;
+  }
+
+  /**
+   * The saved first read is not what the second read names. Reads the first one again and, when that agrees, saves it in
+   * place of the old one for the next run. The write names the exact revision in which no evidence was saved, so a run
+   * that saves signed evidence in between wins and nothing is replaced.
+   */
+  async #correctSavedDeliveryRead(
+    retained: SavedDeliveryRead,
+    receipt: unknown,
+  ): Promise<void> {
+    if (!this.#authority || !this.#leaseToken) throw new Error("durable lease is unavailable");
+    const phaseIndex = this.#authority.binding.deliveryPhaseIndex;
+    const key = sellerFulfilmentCheckpointKey.deliveryReconciliationCorrected(phaseIndex);
+    const fresh = clone(await this.#deps.reconcileDelivery(clone(retained.input)));
+    if (!isDeliveryReconciliation(fresh) || fresh.status !== "complete" ||
+        retained.output.status !== "complete" || fresh.blockNumber === undefined ||
+        fresh.reconciliationId !== retained.output.reconciliationId ||
+        !deliveryReadsAgree(fresh, receipt) ||
+        !this.#deliveryReconciliationTimeIsValid(fresh, Number.MAX_SAFE_INTEGER)) return;
+    const record = await this.#load();
+    if (latestCheckpoint(record, key) ||
+        latestCheckpoint(record, sellerFulfilmentCheckpointKey.evidencePublication(phaseIndex))) return;
+    const observation = encodeDurable(fresh);
+    const data = { ...retained.data, observation, observationHash: durableHash(observation) };
+    const written = await this.#durability.store.transition({
+      jobId: this.#authority.handoff.jobId,
+      expectedRevision: record.revision,
+      leaseToken: this.#leaseToken,
+      checkpoint: {
+        key,
+        stage: "intent",
+        data: { ...data, intentGeneration: this.#leaseToken.generation },
+      },
+      now: this.#now(),
+    });
+    if (written.ok) await this.#appendOutcome(key, data, data);
   }
 
   async notePayloadVerification<I>(
@@ -5320,6 +5421,10 @@ function assertFocusedProjectionClosure(
     expectedKeys.add(deliveryReadyKey);
     expectedKeys.add(finalisationStartedKey);
   }
+  const correctedKey = sellerFulfilmentCheckpointKey.deliveryReconciliationCorrected(phaseIndex);
+  if (record.checkpoints.some((checkpoint) => checkpoint.key === correctedKey)) {
+    expectedKeys.add(correctedKey);
+  }
   if (terminal.handoff.phase === "deliver-attested-payload") {
     expectedKeys.add(sellerFulfilmentCheckpointKey.payloadPublication(phaseIndex));
     expectedKeys.add(sellerFulfilmentCheckpointKey.payloadReadback(phaseIndex));
@@ -5417,7 +5522,8 @@ function assertFocusedProjectionClosure(
       sellerFulfilmentCheckpointKey.delivery(phaseIndex),
       sellerFulfilmentCheckpointKey.deliveryReconciliation(phaseIndex),
     ],
-    [sellerFulfilmentCheckpointKey.deliveryReadback(phaseIndex)],
+    // An earlier version could save an open second read before the first one was corrected.
+    [correctedKey, sellerFulfilmentCheckpointKey.deliveryReadback(phaseIndex)],
     hasDeferredFinalisation
       ? [
           sellerFulfilmentCheckpointKey.evidencePublication(phaseIndex),

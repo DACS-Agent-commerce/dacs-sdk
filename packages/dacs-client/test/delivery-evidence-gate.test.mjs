@@ -9,7 +9,9 @@ import { test } from 'node:test';
 import { ARTIFACT_SEPARATORS, canonicalize, contentHash, sha256Hex, signComponentArtifact, verifySettlementEvidence } from '@kynesyslabs/dacs';
 import { readDemDeliveryReady } from '../src/dacs/dem-delivery-consumer.mjs';
 import { createNativeDemDeliveryCapability } from '../src/dacs/native-dem-delivery-consumer.mjs';
-import { deliverableAddress, deliveryEvidenceAddress, ed25519Deps, listingPin, SUPPORTED_PIPELINE } from '../src/dacs/purchase-protocol.mjs';
+import { NATIVE_PAYMENT_EVIDENCE } from '../src/dacs/native-payment-evidence-consumer.mjs';
+import { OFFLINE_AGREEMENT_PROFILE, protocolStageHelp } from '../src/dacs/protocol-purchases.mjs';
+import { deliverableAddress, deliveryEvidenceAddress, deliveryIsFinal, ed25519Deps, listingPin, SUPPORTED_PIPELINE } from '../src/dacs/purchase-protocol.mjs';
 import { DEVNET_PURCHASED_REPORT_KIND } from '../src/devnet-demo/deliverable.mjs';
 
 const jobId = '01ARZ3NDEKTSV4RRFFQ69G5FAV', otherJobId = '01ARZ3NDEKTSV4RRFFQ69G5FAW';
@@ -28,22 +30,22 @@ const report = { reportVersion: '1', kind: DEVNET_PURCHASED_REPORT_KIND, jobId, 
   settlementId: 'TEST-settlement', title: 'TEST report', content: { mediaType: 'text/plain; charset=utf-8', text: 'TEST' } };
 const receipt = { receiptVersion: '1', substrate: 'demos', finalityProfile: 'TEST', logicalAddress: deliverableAddress(jobId), nativeAddress: 'stor-' + '0'.repeat(40),
   contentHash: contentHash(report), writer: seller, nonce: '1', state: 'finalized', observationDisposition: 'established', transactionRef: { kind: 'demos-storage-program', value: '1'.repeat(64) },
-  blockRef: { id: 'c'.repeat(64), height: '1', timestamp: 1 } };
+  blockRef: { id: 'c'.repeat(64), height: '1', timestamp: 1_780_000_000_000 } };
 
 // Seller-signed delivery evidence, built as seller-agent.mjs builds it.
 async function signedEvidence({ key = sellerKey, ...change } = {}) {
   const unsigned = { evidenceVersion: '1', jobId, phase: 'deliver-storage-program', outcome: 'success', deliverableContentHash: sha256Hex(canonicalize(report)),
-    deliverableAnchor: { kind: 'storage-program', locator: deliverableAddress(jobId) }, observedAt: 2, ...change };
+    deliverableAnchor: { kind: 'storage-program', locator: deliverableAddress(jobId) }, observedAt: receipt.blockRef.timestamp, ...change };
   return signComponentArtifact(unsigned, ARTIFACT_SEPARATORS.SettlementEvidence, { algorithm: 'ed25519', signer: key.claim, sign: (bytes) => new Uint8Array(sign(null, Buffer.from(bytes), key.privateKey)) });
 }
 
-function check(evidence, { writer = seller, evidenceHash = contentHash(evidence) } = {}) {
+function check(evidence, { writer = seller, evidenceHash = contentHash(evidence), receipt: reportReceipt = receipt } = {}) {
   const answer = { settlementId: 'TEST-settlement', delivery: { status: 'delivery-ready', logicalAddress: deliverableAddress(jobId), contentHash: contentHash(report), evidenceHash,
-    fulfilmentId: 'TEST-fulfilment', anchorReceipt: receipt } };
+    fulfilmentId: 'TEST-fulfilment', anchorReceipt: reportReceipt } };
   const unused = async () => { throw new Error('not used'); };
   const nativeDemDelivery = createNativeDemDeliveryCapability({ authority: 'TEST-dv1', submit: unused, reconcile: unused, read: unused, verifyReceipt: unused });
   const chainReadback = {
-    readDeliverable: async () => ({ status: 'present', artifact: structuredClone(report), receipt: structuredClone(receipt), signedProjection: {} }),
+    readDeliverable: async () => ({ status: 'present', artifact: structuredClone(report), receipt: structuredClone(reportReceipt), signedProjection: {} }),
     readDeliveryEvidence: async () => ({ status: 'present', artifact: structuredClone(evidence), receipt: { ...structuredClone(receipt), logicalAddress: deliveryEvidenceAddress(jobId), contentHash: contentHash(evidence), writer }, signedProjection: {} }),
   };
   return readDemDeliveryReady({ anchors: null, nativeDemDelivery, agreement, listing, seller, answer, chainReadback });
@@ -57,6 +59,44 @@ test('DV-1 control: seller-signed evidence over the exact Deliverable bytes reac
   assert.equal(result.delivery.evidencePublication, 'native-read-back');
   assert.equal(result.delivery.evidenceHold, undefined);
   assert.deepEqual(result.delivery.evidenceRef, { anchor: { kind: 'storage-program', locator: deliveryEvidenceAddress(jobId) }, contentHash: contentHash(evidence) });
+});
+
+for (const difference of [-60_000, -1, 1, 60_000]) {
+  test(`evidence whose time is ${difference} ms off the report's block keeps the report at delivery-ready`, async () => {
+    const evidence = await signedEvidence({ observedAt: receipt.blockRef.timestamp + difference });
+    assert.equal(await sdkVerdict(evidence), 'pass');
+    const { disposition, delivery } = await check(evidence);
+    assert.equal(disposition, 'present');
+    assert.equal(delivery.status, 'delivery-ready');
+    assert.equal(delivery.evidenceHold.status, 'rejected');
+    assert.match(delivery.evidenceHold.reason, /names another time than the block/);
+    assert.equal(delivery.evidenceRef, undefined);
+    assert.deepEqual(delivery.report, report);
+    assertHeldText(delivery);
+  });
+}
+
+// What the buyer reads while the evidence is held, and that such a delivery is still checked again.
+function assertHeldText(delivery) {
+  const protocol = { stage: 'delivery-ready', delivery };
+  const text = protocolStageHelp({ status: 'settled_verified', terms: { protocol: { profile: OFFLINE_AGREEMENT_PROFILE, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE } }, state: { protocol } });
+  assert.match(text, /^The purchased report .* verify\. .*Do not pay again\.$/);
+  assert.doesNotMatch(text, /not delivered/i);
+  assert.equal(deliveryIsFinal(protocol), false);
+}
+
+test('a report receipt without a readable block time leaves the evidence pending, then the same evidence passes', async () => {
+  const evidence = await signedEvidence();
+  const blockRef = { ...receipt.blockRef };
+  delete blockRef.timestamp;
+  const waiting = await check(evidence, { receipt: { ...receipt, blockRef } });
+  assert.equal(waiting.disposition, 'present');
+  assert.equal(waiting.delivery.status, 'delivery-ready');
+  assert.equal(waiting.delivery.evidenceHold.status, 'pending');
+  assert.equal(waiting.delivery.evidencePublication, 'pending-readback');
+  assert.equal(waiting.evidenceAuthenticated, undefined);
+  assertHeldText(waiting.delivery);
+  assert.equal((await check(evidence)).delivery.status, 'delivered');
 });
 
 // The SDK verdict on each broken record, given the gate's own context. Where

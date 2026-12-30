@@ -4,7 +4,7 @@
 import { randomBytes } from 'node:crypto';
 import { canonicalize, isCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
-import { deepFreeze } from './seller-challenge-ledger.mjs';
+import { deepFreeze } from '../util/plain-values.mjs';
 import { delegatedSessionRows } from './seller-delegated-keys.mjs';
 
 const { refuse, requestInvalid, rowInvalid, conflict, uint, isPlainObject, exactKeys, isClaim, isHash, isRequestId, isLeaseToken, canonicalText, storedJson,
