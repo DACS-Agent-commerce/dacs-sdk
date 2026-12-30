@@ -130,8 +130,8 @@ for (const fault of ['missing domain', 'missing chain id', 'changed domain']) {
     assert.equal(answer.error.code, changed ? 'paid_approval_mismatch' : 'upstream_unavailable');
     assert.deepEqual([w.takes.length, w.counts.inSign, w.node.broadcasts.length], [1, 0, 0]);
     const row = await w.journal.get(w.takes[0]);
-    assert.equal(row.stage, changed ? 'request-taken' : 'key-closed');
-    if (!changed) assert.equal(row.reason, 'key-never-called');
+    assert.equal(row.stage, 'key-closed');
+    assert.equal(row.reason, 'key-never-called');
   });
 }
 
