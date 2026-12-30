@@ -163,8 +163,10 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/operator-abort.mjs': { effect: {}, pure: ['createOperatorAbort'] },
   // Only the supplied finish port signs or writes. The returned end methods reach guarded compensation.
   'src/dacs/unpaid-reservation.mjs': { effect: {}, pure: ['createCheckEnd', 'createSellerVetRowState', 'createUnpaidReservation', 'createVetAddressEvidence', 'recoverSellerVetAtStartup', 'sellerPaymentFacts'] },
+  'src/dacs/buyer-credential-read.mjs': { effect: {}, pure: ['buyerDecisionPorts', 'buyerReadOptions', 'freshBuyerDecision', 'readBuyerCheck', 'saveBuyerCheck', 'timedRequirement'] },
   'src/dacs/seller-directed-vet.mjs': { effect: { createSellerDirectedVet: ['sellerDirectedVet'] }, pure: [] },
   'src/dacs/seller-admission-transaction.mjs': { effect: { createContextAdmissionTransaction: ['begin', 'runningCheck', 'reserveContext', 'complete', 'compensate'] }, pure: ['admissionCleanupRead', 'admissionRecordReader', 'admissionTransactionInternals', 'admissionVetRowReader', 'assertAdmissionJobLease', 'evidenceProof', 'storedCause'] },
+  'src/dacs/own-list-store.mjs': { effect: {}, pure: ['createOwnListStore'] },
   'src/dacs/seller-challenge-ledger.mjs': { effect: { createSellerChallengeLedger: ['issue'] }, pure: [] },
   'src/dacs/seller-completion-records.mjs': { effect: {  }, pure: ['createCompletionRecords'] },
   // The custody signs only through its returned handle's guarded signer.
@@ -497,6 +499,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/unpaid-reservation.mjs#createSellerVetRowState': { role: [], effect: {}, pure: ['()'] },
   'src/dacs/unpaid-reservation.mjs#createUnpaidReservation': { role: [], effect: { end: ['compensate'] }, pure: ['facts'] },
   'src/dacs/unpaid-reservation.mjs#createVetAddressEvidence': { role: [], effect: {}, pure: ['()'] },
+  'src/dacs/own-list-store.mjs#createOwnListStore': { role: [], effect: {}, pure: ['add', 'read', 'remove'] },
   'src/dacs/seller-reservation-accounting.mjs#createReservationCoordinator': { role: [], effect: { reserveCoordinated: ['reserveCoordinated'] }, pure: ['addPreAccountingGate'] },
   'src/dacs/seller-reservation-accounting.mjs#createReservationAccounting': { role: [], effect: { reserveAccounted: ['reserveAccounted'] }, pure: ['reservedRequest'] },
   'src/dacs/seller-reservation-accounting.mjs#createLiveAttemptGate': { role: [], effect: {}, pure: ['()'] },
