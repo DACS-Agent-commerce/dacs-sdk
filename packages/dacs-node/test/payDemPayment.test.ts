@@ -1,3 +1,4 @@
+import { nativeSendEdits } from "../../../test/support/payDemEdits.js";
 import { getNetworkInfo, payDemSigner } from "../../../test/support/payDemSigner.js";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -2469,6 +2470,7 @@ describe("native DEM buyer payment track", () => {
     const tx = owner.payment({
       type: "native", nonce: String(recordNonce), from: payment.payer, from_ed25519_address: payment.payer,
       to: PAYEE, amount: payment.amountOs, data: ["native", { nativeOperation: "send", args: [PAYEE, payment.amountOs] }],
+      gcr_edits: nativeSendEdits({ payer: payment.payer, payee: PAYEE, amount: payment.amountOs }),
     });
     const chain = await observePayDemTransferCore(tx.hash, {
       getNetworkInfo,

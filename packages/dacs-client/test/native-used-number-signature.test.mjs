@@ -91,7 +91,7 @@ const WRONG_ANSWERS = {
 // Genuine transactions that did not use the number, each shown with content that says it did.
 const WRONG_TRANSACTIONS = {
   'an older transaction of the wallet shown at the number': { genuine: { nonce: NUMBER - 1 }, shown: () => ({ nonce: String(NUMBER) }) },
-  'a transaction without a number edit shown with one': { genuine: { gcr_edits: [] }, shown: (from) => ({ gcr_edits: nativePaymentContent({ from }).gcr_edits }) },
+  'a transaction without a number edit shown with one': { genuine: { gcr_edits: [] }, shown: (from) => ({ gcr_edits: nativePaymentContent({ from }).gcr_edits.filter(edit => edit.type === 'nonce') }) },
   'a storage write shown as a payment': { genuine: { type: 'storageProgram', data: ['storageProgram', {}] }, shown: () => ({ type: 'native' }) },
   'a transaction of another wallet shown as its own': { genuine: { from: stranger.address, from_ed25519_address: stranger.address }, shown: (from) => ({ from, from_ed25519_address: from }),
     signature: ({ hash }) => ({ signature: ed25519(stranger.signHex(hash)), ed25519_signature: null }) },
@@ -323,7 +323,7 @@ for (const write of Object.keys(WRITES)) {
   for (const [condition, change, own = false] of [
     ['the named block omits the competing hash', ({ node }) => { node.block = block(BLOCK, []); }],
     ['the competing transaction is pending', ({ node }) => { node.status = { state: 'pending' }; }],
-    ['the number edit names another account', ({ node }) => { node.content.gcr_edits[0].account = STRANGER; }],
+    ['the number edit names another account', ({ node }) => { node.content.gcr_edits.find(edit => edit.type === 'nonce').account = STRANGER; }],
     ['the signed transaction names another number', ({ node }) => { node.content.nonce = NUMBER + 1; }],
     ['the edit is missing', ({ node }) => { node.content.gcr_edits = []; }],
     ['the account still has the preceding number', ({ node }) => { node.number = NUMBER - 1; }],

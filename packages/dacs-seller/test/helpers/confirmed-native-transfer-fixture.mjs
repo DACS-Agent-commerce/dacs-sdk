@@ -1,5 +1,6 @@
 // A confirmed native DEM transfer served by a fake node and read back through the real pay-DEM observer,
 // so the observation has the shape the stack under test produces for a transaction that carries a signed nonce.
+import { nativeSendEdits } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { observePayDemTransferCore, sha256Hex } from '@kynesyslabs/dacs';
 
 import { buyer, seller, NOW } from './protocol-fixture.mjs';
@@ -11,6 +12,7 @@ export function confirmedTransfer({ signer = buyer, payee = seller.address, amou
   blockNumber = 8, includedAt = NOW + 3000, nonce = FIXTURE_SIGNED_NONCE } = {}) {
   const payer = signer.address;
   const content = { type: 'native', from: payer, from_ed25519_address: payer, to: payee, amount: Number(amountOs), nonce: String(nonce),
+    gcr_edits: nativeSendEdits({ payer, payee, amount: amountOs }),
     data: ['native', { nativeOperation: 'send', args: [payee, amountOs] }] };
   const txHash = sha256Hex(JSON.stringify(content));
   const signature = { type: 'ed25519', data: Buffer.from(signer.signBytes(Buffer.from(txHash))).toString('hex') };

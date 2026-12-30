@@ -17,7 +17,7 @@ import { canonicalize, contentHash, createFixedPriceAgreementSignatureContributi
   finalityCommitmentAddress, finalizeFixedPriceAgreementContributions, listingAddress, logicalToStorageProgramName, privateKeyFromSeed, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS, TP1_APPROVED_IDENTITY_RECORD as RECORD } from '@kynesyslabs/dacs/wire';
 import { ENDPOINT, FIXTURE_MNEMONIC, T0, blockAfterPayments, jsonResponse, ok, setPurchaseAdmission, spyTransactionSignatures } from './seller-node-wallet-world.mjs';
-import { nodeSearchRow, nodeStorageAnswer, nodeTransactionAnswer, signedCreateContent } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { nativeSendEdits, nodeSearchRow, nodeStorageAnswer, nodeTransactionAnswer, signedCreateContent } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
 import { sessionBuilds, standInFor, walletSessionCalls } from './cli-start-factory-stand-ins.mjs';
 import { listeningOnFreePort } from './cli-start-hooks.mjs';
@@ -161,7 +161,8 @@ function transferReads(node) {
     const blockNumber = FIRST_PAYMENT_BLOCK + blocks.size;
     const content = { type: 'native', from: buyer.address, to: payee, amount: amountOs,
       data: ['native', { nativeOperation: 'send', args: [payee, amountOs] }], nonce: transfers.size + 1, timestamp: includedAt,
-      transaction_fee: { network_fee: '1000000000', rpc_fee: '0', additional_fee: '0', rpc_address: null }, from_ed25519_address: buyer.address, gcr_edits: [] };
+      transaction_fee: { network_fee: '1000000000', rpc_fee: '0', additional_fee: '0', rpc_address: null }, from_ed25519_address: buyer.address,
+      gcr_edits: nativeSendEdits({ payer: buyer.address, payee, amount: amountOs }) };
     const transfer = { content, blockNumber };
     signHash(buyer, transfer);
     const txHash = transfer.hash;

@@ -30,6 +30,7 @@ import {
   type SellerSupportedRailDefinition,
   type X402TransferObservation,
 } from "../../src/seller/index.js";
+import { nativeSendEdits } from "../support/payDemEdits.js";
 import { getNetworkInfo, payDemSigner } from "../support/payDemSigner.js";
 
 const BUYER_DEMOS = `did:demos:agent:${"aa".repeat(32)}`;
@@ -1078,6 +1079,7 @@ describe("verifySellerPaymentIntake", () => {
       from_ed25519_address: buyer.address,
       to: "bb".repeat(32),
       amount: projectedAmount,
+      gcr_edits: nativeSendEdits({ payer: buyer.address, payee: "bb".repeat(32), amount: String(sendAmount) }),
       data: ["native", { nativeOperation: "send", args: ["bb".repeat(32), sendAmount] }],
     });
     ctx.input.receipt = { kind: "pay-dem", txHash: `0x${payment.hash}` };

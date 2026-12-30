@@ -598,10 +598,8 @@ export async function observePayDemTransferCore(
     return unreadable("signed nonce");
   }
 
-  // Only the confirmed transaction record proves execution. The other
-  // accepted inclusion labels retain their legacy observation shape.
-  const executed = transaction.status === "confirmed" && nonce !== null;
-  const totalDebitOs = executed
+  // Confirmation proves inclusion. Execution also needs the payment's balance edits.
+  const totalDebitOs = transaction.status === "confirmed"
     ? confirmedEditDebitOs(transaction, {
       payer,
       payee,
@@ -611,8 +609,9 @@ export async function observePayDemTransferCore(
     : null;
   return {
     status: "included",
-    ...(executed ? { execution: "executed" as const, nonce } : {}),
-    ...(totalDebitOs === null ? {} : { totalDebitOs: totalDebitOs.toString() }),
+    ...(totalDebitOs !== null && nonce !== null
+      ? { execution: "executed" as const, nonce, totalDebitOs: totalDebitOs.toString() }
+      : {}),
     txHash: requestedHash,
     payer,
     payee,

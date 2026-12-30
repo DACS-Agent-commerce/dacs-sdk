@@ -1,3 +1,4 @@
+import { nativeSendEdits } from '../helpers/node-transaction-answer.mjs';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -317,7 +318,8 @@ test('payDemObserver enforces rig status reply form and committed inclusion unde
   const rig = await makeRigFixture(t, { signatureDomainActivationHeight: 5 });
   const payer = keyPair(), from = `0x${payer.hex}`, to = '0x' + '22'.repeat(32);
   const content = { type: 'native', from, from_ed25519_address: from, to, amount: '1000000000',
-    nonce: 1, data: ['native', { nativeOperation: 'send', args: [to, '1000000000'] }] };
+    nonce: 1, data: ['native', { nativeOperation: 'send', args: [to, '1000000000'] }],
+    gcr_edits: nativeSendEdits({ payer: from, payee: to, amount: '1000000000' }) };
   const txHash = sha256Hex(JSON.stringify(content));
   const signature = { type: 'ed25519', data: sign(null, Buffer.from(`demos-tx:v1:7:${txHash}`), payer.privateKey).toString('hex') };
   const makeClient = (statusReply, status = 'confirmed') => ({
@@ -573,7 +575,8 @@ test('a rig requires the domain signature even inside the hash-only review windo
   const rig = await makeRigFixture(t, { signatureDomainActivationHeight: 5 });
   const payer = keyPair(), from = `0x${payer.hex}`, to = '0x' + '22'.repeat(32);
   const content = { type: 'native', from, from_ed25519_address: from, to, amount: '1', nonce: 1,
-    data: ['native', { nativeOperation: 'send', args: [to, '1'] }] };
+    data: ['native', { nativeOperation: 'send', args: [to, '1'] }],
+    gcr_edits: nativeSendEdits({ payer: from, payee: to, amount: '1' }) };
   const hash = sha256Hex(JSON.stringify(content));
   const signature = { type: 'ed25519', data: sign(null, Buffer.from(hash), payer.privateKey).toString('hex') };
   const observe = () => observePayDemTransferCore(hash, {
