@@ -535,7 +535,7 @@ for (const [name, seed] of [
     assert.equal((await cancel(w, p)).cancelled, true);
     const coords = w.coordinates.get(p.operationId);
     assert.ok(await w.native.source.nativeTransferRefused(coords.from, coords.payload), 'the source refuses the cancelled transfer');
-    const next = await w.issue('TEST-wallet-error-next', { createNonce: p.expectedNonce }, p);
+    const next = await w.issue('TEST-wallet-error-next', { createNonce: p.expectedNonce });
     assert.equal(w.operation(next).status, 'payment_handoff');
     assert.equal(w.sends(), 0);
   });
@@ -584,7 +584,7 @@ for (const [name, seed] of [
       assert.equal((await w.recheck(p)).verification.outcome, 'no_transaction_reported');
       await assert.rejects(w.handOff('TEST-late-claim-early', { createNonce: p.createNonce }), code('unresolved_payment'));
       assert.equal((await cancel(w, p)).cancelled, true);
-      assert.equal(w.operation(await w.issue('TEST-late-claim-next', { createNonce: p.expectedNonce }, p)).status, 'payment_handoff');
+      assert.equal(w.operation(await w.issue('TEST-late-claim-next', { createNonce: p.expectedNonce })).status, 'payment_handoff');
       assert.equal(w.sends(), 0);
     });
   }
