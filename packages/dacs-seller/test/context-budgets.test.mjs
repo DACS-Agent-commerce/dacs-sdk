@@ -100,6 +100,11 @@ test('bad clocks and unreadable ledgers fail before appending with their cause',
   await assert.rejects(f.admission.reserve(f.reserve), error => error.code === 'seller_context_ledger_unreadable' && error.cause instanceof SyntaxError); assert.equal(await text(f), before);
   await writeFile(f.evidencePath, ''); const bad = createSellerContextAdmission({ ...f.config, now: () => -1 }); await assert.rejects(bad.reserve(f.reserve)); assert.equal(await text(f), '');
 });
+test('a bad clock refuses the exact retry of a retained hold too', async t => {
+  const f = await fixture(t); await f.admission.reserve(f.reserve); const before = await text(f);
+  for (const at of [-1, 1.5, NaN]) await assert.rejects(createSellerContextAdmission({ ...f.config, now: () => at }).reserve(f.reserve), RangeError);
+  assert.equal(await text(f), before); assert.equal(await f.admission.reserve(f.reserve), null);
+});
 test('backward release clock cannot append an invalid completion', async t => {
   const f = await fixture(t); await f.admission.reserve(f.reserve); const before = await text(f);
   await assert.rejects(releaseSellerContextHolds({ evidencePath: f.evidencePath, jobId: JOB, now: () => 299 })); assert.equal(await text(f), before);

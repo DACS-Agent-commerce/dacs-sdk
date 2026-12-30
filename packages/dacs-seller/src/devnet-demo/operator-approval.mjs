@@ -955,7 +955,10 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   const decide=(request,{attempt=true}={})=>locked(async()=>{
     const previous=records.get(request);
     if(previous&&!previous.reservation&&(previous.attemptId||previous.signIds))throw pendingError();
-    const bytes=JSON.stringify(request),copy=JSON.parse(bytes),snapshot=await readableLedger(copy);
+    // Nothing to hash or log: undefined, a function and a symbol have no JSON text.
+    const bytes=JSON.stringify(request);
+    if(bytes===undefined)return{outcome:'refused',reason:'request-shape',attemptId:null};
+    const copy=JSON.parse(bytes),snapshot=await readableLedger(copy);
     const record={bytes,attemptId:null,reason:null,reservation:null},line=resumeLine(request,snapshot);
     const reason=await testnetWaiver(copy,bytes,await signRefusal(copy,snapshot),'sign-refusal')
       ??await testnetWaiver(copy,bytes,await reread(request,record),'sign-reread');
@@ -1410,13 +1413,13 @@ export function createSellerContextAdmission({evidencePath,sellerApproval,transp
       try{snapshot=await readPolicyLedger(evidencePath);}
       catch(cause){throw Object.assign(new Error('seller context approval ledger cannot be read',{cause}),{code:'seller_context_ledger_unreadable'});}
       const retained=snapshot.rows.find(row=>row.contextHold===hold);
+      const at=now();
+      if(!Number.isSafeInteger(at)||at<0)throw new RangeError('context hold time must be a nonnegative safe integer');
       if(retained){
         if(retained.jobId!==jobId||retained.effect!==effect||retained.writes!==writes||retained.totalOs!==settings.maxWriteTotalOs)return 'hold-conflict';
         if(retained.released)return 'hold-released';
         syncContextLedger(evidencePath);return null;
       }
-      const at=now();
-      if(!Number.isSafeInteger(at)||at<0)throw new RangeError('context hold time must be a nonnegative safe integer');
       const refusal=budgetRefusal({jobId,totalOs:BigInt(settings.maxWriteTotalOs)*BigInt(writes),at,limits:settings,writes,snapshot});
       if(refusal)return refusal;
       await append({event:'hold',holdId:hold,jobId,effect,writes,totalOs:settings.maxWriteTotalOs,recordedAt:at});
@@ -1518,6 +1521,8 @@ const isPaymentEvidence=(request)=>{
   return (adapter||c?.kind===SETTLEMENT_EVIDENCE_KIND)&&c.artifactKind==='SettlementEvidence'&&exact(request,REQUEST_KEYS)
     &&exact(c,[...(adapter?PAYMENT_EVIDENCE_CONTENT_KEYS:REQUEST_CONTENT_KEYS),...(hasRigReference(c)?['referenceBlock']:[])])&&(!adapter||exact(c.debit,PAYMENT_EVIDENCE_DEBIT_KEYS));
 };
+// isSettlementEvidence takes any finite number; the packaged wallet signs only a whole nonnegative time.
+const isEvidenceTime=(at)=>Number.isSafeInteger(at)&&at>=0;
 const WRITE_KINDS=new Map([
   ['CompositeVerificationRecord',{kind:DEVNET_DEMO_ARTIFACT_KIND,
     artifact:(a,c,policy)=>isCompositeVerificationRecord(a)&&a.signature.signer===policy.seller,
@@ -1533,11 +1538,11 @@ const WRITE_KINDS=new Map([
     address:c=>`dacs4:deliverable:${c.jobId}`}],
   ['SettlementEvidence:pay-dem',{kind:SETTLEMENT_EVIDENCE_KIND,
     artifact:(a,c,policy)=>exact(a,PAYMENT_EVIDENCE_KEYS)&&isSettlementEvidence(a)&&a.outcome==='success'&&a.paymentTxRefs.length===1&&exact(a.paymentTxRefs[0],['kind','txHash','blockNumber'])&&a.paymentTxRefs[0].kind==='demos'
-      &&a.settlementFinality.model==='bft-final'&&a.settlementFinality.finalityObservedAt===a.observedAt&&a.signature.signer===policy.seller,
+      &&a.settlementFinality.model==='bft-final'&&isEvidenceTime(a.observedAt)&&a.settlementFinality.finalityObservedAt===a.observedAt&&a.signature.signer===policy.seller,
     bound:(a,p)=>!same(a.paymentAmount,{amount:demString(BigInt(p.amountOs)),currency:'DEM'})?'payment-amount':same(a.paymentTxRefs[0],p.paymentTxRef)?null:'payment-tx',
     address:(c,a,policy)=>{const index=listingPhaseIndex(policy.paymentPhaseIndex);return index===null?null:paymentEvidenceAddress(c.jobId,'demos-native:DEM',index);}}],
   ['SettlementEvidence:deliver-storage-program',{kind:DEVNET_DEMO_ARTIFACT_KIND,
-    artifact:(a,c,policy)=>exact(a,DELIVERY_EVIDENCE_KEYS)&&isSettlementEvidence(a)&&a.outcome==='success'&&HASH.test(a.dacsSdkAuditSourceHash)&&HASH.test(a.deliverableContentHash)
+    artifact:(a,c,policy)=>exact(a,DELIVERY_EVIDENCE_KEYS)&&isSettlementEvidence(a)&&isEvidenceTime(a.observedAt)&&a.outcome==='success'&&HASH.test(a.dacsSdkAuditSourceHash)&&HASH.test(a.deliverableContentHash)
       &&same(a.deliverableAnchor,{kind:'storage-program',locator:`dacs4:deliverable:${c.jobId}`})&&a.signature.signer===policy.seller,
     bound:(a,p,c,policy)=>deliveredHash(policy,c.jobId)===a.deliverableContentHash?null:'deliverable',
     address:c=>`dacs4:evidence:${c.jobId}`}],

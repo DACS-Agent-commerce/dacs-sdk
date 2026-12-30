@@ -183,6 +183,10 @@ for(const [label,write] of WRITES)test(`${label} under the other request kind re
 for(const [label,write,artifact,reason='artifact'] of [
   ['a finality record with no listing (D-6, C-2)',{artifactKind:'FinalityCommitmentRecord'},{listingRef:undefined},'artifact-structure'],
   ['a finality record with no Agreement hash (D-7, C-2)',{artifactKind:'FinalityCommitmentRecord'},{agreementHash:undefined},'artifact-structure'],
+  ...[-1,1.5].flatMap(at=>[
+    [`payment evidence observed at ${at}`,payment,{observedAt:at,settlementFinality:{model:'bft-final',finalityObservedAt:at}}],
+    [`delivery evidence observed at ${at}`,{artifactKind:'SettlementEvidence'},{observedAt:at}],
+  ]),
   ['a Deliverable with a null listing (D-6)',{artifactKind:'Deliverable'},{listing:null},'artifact-structure'],
   ['a Deliverable with no Agreement hash (D-7)',{artifactKind:'Deliverable'},{agreementHash:undefined},'artifact-structure'],
   ['a Deliverable produced by the buyer (D-8)',{artifactKind:'Deliverable'},{producer:buyer}],
