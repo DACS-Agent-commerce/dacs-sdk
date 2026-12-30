@@ -2238,6 +2238,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     + 'write of this wallet is still open. The payment stays held and the wallet cannot start another purchase. No second payment is sent for this purchase.';
 
 
+  const recordClose = (id, { payloadHash, nonceFence }) => ops.record(id, 'payment_close_checked', { payloadHash, nonceFence });
+
   // Ends a purchase whose payment is closed, or was never taken by its relay, and whose transfer the source refuses from now on (`held`, from
   // cancelNativePayment). One transaction reads its rows again, has that confirmed on them, and saves the `closed` check and the status, or nothing.
   function endClosed({ accountId, id }, held, data, closed = null) {
@@ -2251,7 +2253,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         }
         finishPaymentClose(held, { operation, coordinates: saved, events });
       });
-      if (closed) storeCall(() => ops.record(id, 'payment_close_checked', closed));
+      if (closed || held.cancelled) storeCall(() => recordClose(id, closed ?? saved));
       const ended = storeCall(() => ops.transition(id, operation.status, 'cancelled', { data }));
       return { operation: ended, cancelled: true };
     });
@@ -2341,9 +2343,13 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
           if (!claimed) {
             if (held.cancelled) {
               // A hash reported, or a used number saved, while the source decided keeps the purchase open; the source refuses its own send of it either way.
-              const kept = () => [purchaseShowsPayment, usedOnRecord].some((shows) => shows(coordsForCancel(operation.id), storeCall(() => ops.history(operation.id))));
-              const ended = transaction(db, () => (kept() ? getForCancel(operation.accountId, operation.id)
-                : moveOnCancel('cancelled', { reason: CANCELLED_UNISSUED, nonceFence: coords.nonceFence })));
+              const ended = transaction(db, () => {
+                const { id, status } = operation, current = getForCancel(operation.accountId, id);
+                const saved = coordsForCancel(id), events = storeCall(() => ops.history(id));
+                if (current.status !== status || purchaseShowsPayment(saved, events) || usedOnRecord(saved, events)) return current;
+                recordClose(id, coords);
+                return ops.transition(id, status, 'cancelled', { data: { reason: CANCELLED_UNISSUED, nonceFence: coords.nonceFence } });
+              });
               return { operation: ended, cancelled: ended.status === 'cancelled' };
             }
             claimed = held.claimed;

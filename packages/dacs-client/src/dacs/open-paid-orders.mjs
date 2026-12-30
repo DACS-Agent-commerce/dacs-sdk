@@ -1,8 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
 import { OperationError } from '../client-errors.mjs';
+import { purchaseShowsPayment } from '../devnet-demo/issued-readback.mjs';
 import { maybeSameDemosAddress, sameDemosAddress } from './read-only-address.mjs';
 
 const unresolved = new Set(['payment_handoff', 'broadcast_reported', 'payment_uncertain']);
+const paymentOrUse = new Set(['broadcast_reported', 'settled_verified', 'payment_mismatch', 'payment_nonce_used', 'handoff_nonce_consumed']);
 const delivered = new Set(['delivery-ready', 'delivered', 'awaiting-countersignature', 'completed', 'bundle-rejected']);
 export const serviceVerified = stage => delivered.has(stage);
 
@@ -15,7 +17,8 @@ function readStore(read) {
 
 // A saved confirmation must match the handoff. Its number alone does not account for the payment.
 function couldLand(row, events, terms) {
-  const end = events.findLast(event => event.type === 'cancelled')?.data;
+  const index = events.findLastIndex(event => event.type === 'cancelled');
+  const end = events[index]?.data;
   const proof = end?.confirmedConsumption;
   if (proof && !( typeof end.consumedBy === 'string' && /^(?:0x)?[0-9a-f]{64}$/i.test(end.consumedBy) && proof.txHash === end.consumedBy
     && row.transfer === 'dem-transfer' && Number.isSafeInteger(row.fence) && row.fence >= 0 && end.nonceFence === row.fence
@@ -25,6 +28,16 @@ function couldLand(row, events, terms) {
   if (end?.txHash && end.txHash === row.txHash && Number.isSafeInteger(row.fence) && row.fence >= 0 && end.nonceFence === row.fence
     && (events.some(event => event.type === 'payment_failure_checked' && event.data.txHash === end.txHash && event.data.nonceFence === row.fence)
       || (row.failed === 'failed' && row.observedHash === end.txHash))) return false;
+  // The check and the cancellation are written together. A later report, even one since detached, still counts.
+  const check = events[index - 1];
+  if (check?.type === 'payment_close_checked' && row.transfer === 'dem-transfer'
+    && Number.isSafeInteger(row.fence) && row.fence >= 0 && row.expected === row.fence + 1
+    && end?.nonceFence === row.fence && check.data?.nonceFence === row.fence
+    && row.payloadHash && check.data.payloadHash === row.payloadHash
+    && row.txHash === null && row.reportedAt === null && row.observation === null && row.paidAt === null
+    && !purchaseShowsPayment({ nonceFence: row.fence }, events)
+    && !events.some(({ type, data }) => paymentOrUse.has(type) || paymentOrUse.has(data?.status)
+      || data?.usedNonce > row.fence || data?.consumedBy)) return false;
   if (!end || row.transfer !== null || end.nonceFence != null) return true;
   if (!events.some(event => event.type === 'created' && ['agreement_pending', 'awaiting_approval', 'approved'].includes(event.data?.status))) return true;
   return events.some(event => unresolved.has(event.type) || unresolved.has(event.data?.status));
@@ -53,7 +66,7 @@ export function createPaidOrderCheck({ db, ops, chain }) {
         o.terms, o.status, json_extract(o.state, '$.protocol.stage') AS stage,
         json_extract(w.observation, '$.txStatus') AS failed, json_extract(w.observation, '$.txHash') AS observedHash,
         w.kind AS transfer, w.network, w.from_address AS sender, w.nonce_fence AS fence, w.expected_nonce AS expected,
-        w.verified_at AS paidAt, w.reported_tx_hash AS txHash
+        w.verified_at AS paidAt, w.reported_tx_hash AS txHash, w.reported_at AS reportedAt, w.observation, w.payload_hash AS payloadHash
       FROM operations o LEFT JOIN write_coordinates w ON w.operation_id = o.id
       WHERE o.kind = 'purchase' AND o.id != ? AND o.status IN
         ('settled_verified','payment_mismatch','payment_handoff','broadcast_reported','payment_uncertain','cancelled')
