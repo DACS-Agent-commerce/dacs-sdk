@@ -68,9 +68,12 @@ const severityRank = severity => AUDIT_SEVERITIES.indexOf(severity);
 /** The advisory ID part of a GitHub advisory URL; any other URL is returned unchanged. */
 export const advisoryUrlId = url => url.replace(/^https:\/\/github\.com\/advisories\//, "");
 
+const AUDIT_COUNT_KEYS = [...AUDIT_SEVERITIES, "total"];
+const knownAuditCounts = counts => Object.fromEntries(AUDIT_COUNT_KEYS.map(key => [key, counts[key]]));
+
 function validateAuditCounts(counts) {
   const valid = isPlainObject(counts) &&
-    [...AUDIT_SEVERITIES, "total"].every(key => Number.isSafeInteger(counts[key]) && counts[key] >= 0) &&
+    AUDIT_COUNT_KEYS.every(key => Number.isSafeInteger(counts[key]) && counts[key] >= 0) &&
     AUDIT_SEVERITIES.reduce((sum, key) => sum + counts[key], 0) === counts.total;
   if (!valid) throw new Error("inconsistent npm audit vulnerability counts");
 }
@@ -209,6 +212,7 @@ export function directAdvisoryIds(advisories, versions) {
 /** The audit policy of an `npm audit --json` report and the lock it audited:
  * its counts and observed advisory IDs classified against `baseline`, with the
  * high/critical IDs whose range covers a direct dependency's locked version.
+ * `observed` holds only the severity counts and their total.
  * `passed` when every observed ID is an assessed transitive one. Throws when
  * the report is malformed, or ("advisory applicability unevaluated") when the
  * lock, a range or a version cannot be read. */
@@ -217,7 +221,7 @@ export function registryAuditPolicy(audit, lock, baseline) {
   const policy = classifyRegistryAudit([...new Set(advisories.map(advisory => advisoryUrlId(advisory.url)))], baseline,
     directAdvisoryIds(advisories, directVersions(lock)));
   const passed = policy.assessedAdvisories.length === policy.observedAdvisories.length && policy.directAdvisories.length === 0;
-  return { schema: AUDIT_POLICY_SCHEMA, observed: audit.metadata.vulnerabilities, ...policy, passed };
+  return { schema: AUDIT_POLICY_SCHEMA, observed: knownAuditCounts(audit.metadata.vulnerabilities), ...policy, passed };
 }
 
 /** npm audit's exit code for `counts` at its default audit level, low: 1 when
@@ -1073,7 +1077,8 @@ function requiredRuntimePackages(packages) {
     const entry = packages[location];
     const dependencies = entry.dependencies === undefined ? {} : entry.dependencies;
     const optional = entry.optionalDependencies === undefined ? {} : entry.optionalDependencies;
-    if (!isPlainObject(dependencies) || !isPlainObject(optional)) {
+    const development = location !== "" || entry.devDependencies === undefined ? {} : entry.devDependencies;
+    if (!isPlainObject(dependencies) || !isPlainObject(optional) || !isPlainObject(development)) {
       errors.push(`malformed generated lock dependencies: ${location || "<root>"}`);
       continue;
     }
@@ -1084,7 +1089,8 @@ function requiredRuntimePackages(packages) {
         continue;
       }
       // npm lets optionalDependencies override a same-named dependencies entry.
-      if (Object.hasOwn(optional, name)) continue;
+      // A root devDependencies entry does too: the lock marks the package dev, and --omit=dev leaves it out.
+      if (Object.hasOwn(optional, name) || Object.hasOwn(development, name)) continue;
       const target = resolveLockedDependency(packages, location, name);
       if (target === null || packages[target].dev === true || packages[target].link === true) {
         errors.push(`unresolved required dependency ${name} from ${location || "<root>"}`);
@@ -1220,7 +1226,11 @@ function policySourceReader(read) {
 // A generated lock names its packages, with the root project's entry; one
 // without them describes no installation for any gate it feeds.
 const generatedLock = lock => isPlainObject(lock?.packages) && isPlainObject(lock.packages[""]);
+// A violation as registryDependencyViolations records it; its value is the offending JSON value, or null.
+const dependencyViolation = violation => isPlainObject(violation) && typeof violation.location === "string" &&
+  typeof violation.field === "string" && Object.hasOwn(violation, "value");
 const closedDependencyPolicy = report => report?.schema === DEPENDENCY_POLICY_SCHEMA && Array.isArray(report.violations) &&
+  report.violations.every(dependencyViolation) &&
   report.passed === (report.violations.length === 0);
 // The problems an `npm sbom` error log reports: every `npm error` line except
 // the first error code, empty lines and the log-location footer. A line outside
@@ -1356,8 +1366,36 @@ export function classifyPolicyChecks(summary, baseline) {
   };
 }
 
+const exited = ({ exitCode, code }) => `exited ${JSON.stringify(exitCode)} with error code ${JSON.stringify(code)}`;
+
+// Why engineState blocks other than by a listed violation; [] when only the violations decide.
+function engineBlockers(engine) {
+  if (!engine || Array.isArray(engine.incomplete)) return [];
+  if (engine.scanComplete !== true || !Array.isArray(engine.violations)) return ["engine scan of the lock incomplete"];
+  const count = engine.violations.length, listed = `the lock scan lists ${count} engine ${count === 1 ? "violation" : "violations"}`;
+  if (engine.exitCode === 1 && engine.code === "EBADENGINE") {
+    return engine.violations.some(violation => violation?.package === engine.reportedPackage) ? []
+      : [`npm ci reported package ${JSON.stringify(engine.reportedPackage ?? null)}, which the lock scan does not list`];
+  }
+  const lockSync = engine.exitCode === 1 && engine.code === "EUSAGE";
+  if (lockSync && engine.lockSyncFailed !== true) return [`npm ci ${exited(engine)}, without its lock sync error`];
+  if (!lockSync && !(engine.exitCode === 0 && engine.code === null)) return [`npm ci ${exited(engine)}`];
+  return count === 0 ? [] : [`npm ci ${exited(engine)}, but ${listed}`];
+}
+
+// Why sbomState blocks other than by a listed problem; [] when only the problems decide.
+function sbomBlockers(sbom) {
+  if (!sbom || Array.isArray(sbom.incomplete)) return [];
+  if (!Array.isArray(sbom.problems)) return ["npm sbom problem list missing"];
+  const count = sbom.problems.length;
+  if (sbom.exitCode === 1 && sbom.code === "ESBOMPROBLEMS") return count > 0 ? [] : [`npm sbom ${exited(sbom)}, but lists no problem`];
+  if (sbom.exitCode === 0 && sbom.code === null) return count === 0 ? [] : [`npm sbom ${exited(sbom)}, but lists ${count} ${count === 1 ? "problem" : "problems"}`];
+  return [`npm sbom ${exited(sbom)}`];
+}
+
 /** The findings of each blocked gate in `blocked` that the #191 baseline does
- * not record, and the sources it lacks, so a blocked run's log names them.
+ * not record, the sources it lacks, and for the engine and SBOM gates an npm
+ * result that blocks by itself, so a blocked run's log names them.
  * Diagnostic only: it decides nothing. */
 export function unlistedPolicyFindings(summary, baseline, blocked) {
   const findings = summary?.securityGate?.findings ?? {};
@@ -1374,10 +1412,11 @@ export function unlistedPolicyFindings(summary, baseline, blocked) {
       ...(Array.isArray(inventory.errors) ? inventory.errors.map(error => `inventory error: ${String(error)}`) : []),
       ...(Array.isArray(inventory.missing) ? inventory.missing.map(item => `missing: ${JSON.stringify(item)}`) : []),
       ...outside(findings.productionImageDependencies, known.productionImageDependencies, imageIdentity)],
-    engineStrict: () => [...incomplete(findings.engine),
+    engineStrict: () => [...incomplete(findings.engine), ...engineBlockers(findings.engine),
       ...outside(findings.engine?.violations, known.engineViolations, engineIdentity)],
-    lockSbom: () => [...incomplete(findings.lockSbom), ...outside(findings.lockSbom?.problems, known.lockSbomProblems, sbomIdentity)],
-    physicalSbom: () => [...incomplete(findings.physicalSbom),
+    lockSbom: () => [...incomplete(findings.lockSbom), ...sbomBlockers(findings.lockSbom),
+      ...outside(findings.lockSbom?.problems, known.lockSbomProblems, sbomIdentity)],
+    physicalSbom: () => [...incomplete(findings.physicalSbom), ...sbomBlockers(findings.physicalSbom),
       ...outside(findings.physicalSbom?.problems, known.physicalSbomProblems, sbomIdentity)],
   };
   return Object.fromEntries(blocked.filter(name => name in named).map(name => [name, named[name]()]));

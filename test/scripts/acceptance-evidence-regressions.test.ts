@@ -82,6 +82,9 @@ describe("closed acceptance sources", () => {
     { schema: "dacs-registry-dependency-policy/v1", passed: false, violations: [] },
     { schema: "dacs-registry-dependency-policy/v1", passed: true, violations: [{ location: "node_modules/a" }] },
     { schema: "dacs-registry-dependency-policy/v1", violations: [] },
+    ...[null, "node_modules/a", ["node_modules/a"], {}, { location: 1, field: "resolved", value: null }, { location: "node_modules/a", value: null },
+      { location: "node_modules/a", field: "resolved" }].map(violation =>
+      ({ schema: "dacs-registry-dependency-policy/v1", passed: false, violations: [violation] })),
   ])("refuses a dependency policy outside its schema %j", report => {
     const findings = extracted({ ...passingSources(), "dependency-policy.json": JSON.stringify(report) });
     expect(findings.gitDependencies).toEqual({ incomplete: ["dependency-policy.json"] });
@@ -231,6 +234,51 @@ describe("complete acceptance evidence regressions", () => {
       const sbom = { exitCode: 1, code: "ESBOMPROBLEMS", problems: [] };
       expect(classifyPolicyChecks(withFindings({ [key]: sbom }), baseline)[gate]).toBe("blocked");
     });
+
+  describe("reasons a gate blocks without an unlisted finding", () => {
+    const violation = { package: "a@1.0.0", location: "node_modules/a", integrity: null, required: { node: ">=22" } };
+    const engine = { exitCode: 0, code: null, scanComplete: true, reportedPackage: null, lockSyncFailed: false, violations: [] };
+    const listed = { ...baseline, policyFindings: { ...baseline.policyFindings, engineViolations: [violation],
+      lockSbomProblems: ["missing: a@1"], physicalSbomProblems: ["missing: a@1"] } };
+    it.each([
+      [{ exitCode: 7 }, 'npm ci exited 7 with error code null'],
+      [{ exitCode: 1, code: "EOTHER", violations: [violation] }, 'npm ci exited 1 with error code "EOTHER"'],
+      [{ code: "EBADENGINE" }, 'npm ci exited 0 with error code "EBADENGINE"'],
+      [{ violations: [violation] }, "npm ci exited 0 with error code null, but the lock scan lists 1 engine violation"],
+      [{ exitCode: 1, code: "EUSAGE" }, 'npm ci exited 1 with error code "EUSAGE", without its lock sync error'],
+      [{ exitCode: 1, code: "EUSAGE", lockSyncFailed: true, violations: [violation, violation] },
+        'npm ci exited 1 with error code "EUSAGE", but the lock scan lists 2 engine violations'],
+      [{ exitCode: 1, code: "EBADENGINE", reportedPackage: "b@1.0.0", violations: [violation] },
+        'npm ci reported package "b@1.0.0", which the lock scan does not list'],
+      [{ exitCode: 1, code: "EBADENGINE" }, "npm ci reported package null, which the lock scan does not list"],
+      [{ scanComplete: false }, "engine scan of the lock incomplete"],
+    ])("names why engineStrict blocks for %j", (change, reason) => {
+      const summary = withFindings({ engine: { ...engine, ...change } });
+      expect(classifyPolicyChecks(summary, listed).engineStrict).toBe("blocked");
+      expect(unlistedPolicyFindings(summary, listed, ["engineStrict"]).engineStrict).toEqual([reason]);
+      expect(registryContainerDisposition(summary, listed).message).toContain(`engineStrict: ${reason}`);
+    });
+
+    it.each(["lockSbom", "physicalSbom"].flatMap(gate => [
+      [gate, { exitCode: 7, code: null, problems: [] }, "npm sbom exited 7 with error code null"],
+      [gate, { exitCode: 1, code: "EOTHER", problems: ["missing: a@1"] }, 'npm sbom exited 1 with error code "EOTHER"'],
+      [gate, { exitCode: 1, code: "ESBOMPROBLEMS", problems: [] }, 'npm sbom exited 1 with error code "ESBOMPROBLEMS", but lists no problem'],
+      [gate, { exitCode: 0, code: null, problems: ["missing: a@1"] }, "npm sbom exited 0 with error code null, but lists 1 problem"],
+      [gate, { exitCode: 0, code: null }, "npm sbom problem list missing"],
+    ] as const))("names why %s blocks for %j", (gate, sbom, reason) => {
+      const summary = withFindings({ [gate]: sbom });
+      expect(classifyPolicyChecks(summary, listed)[gate]).toBe("blocked");
+      expect(unlistedPolicyFindings(summary, listed, [gate])[gate]).toEqual([reason]);
+      expect(registryContainerDisposition(summary, listed).message).toContain(`${gate}: ${reason}`);
+    });
+
+    it("adds no reason when only an unlisted finding blocks", () => {
+      const other = { ...violation, package: "b@1.0.0" };
+      const summary = withFindings({ engine: { ...engine, exitCode: 1, code: "EBADENGINE", reportedPackage: "b@1.0.0", violations: [other] },
+        lockSbom: { exitCode: 1, code: "ESBOMPROBLEMS", problems: ["missing: b@1"] } });
+      expect(unlistedPolicyFindings(summary, listed, ["engineStrict", "lockSbom"])).toEqual({ engineStrict: [other], lockSbom: ["missing: b@1"] });
+    });
+  });
 
   describe("SBOM stderr extraction", () => {
     const sbomSources = [["lockSbom", "consumer-lock-sbom", "lockSbomProblems"],

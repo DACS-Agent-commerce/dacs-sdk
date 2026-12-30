@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { Dir, chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 const sealModule = "../../scripts/acceptance-seal.mjs";
 const { collectEvidence, sealProject } = await import(sealModule);
 const buildModule = "../../scripts/bounded-build.mjs";
@@ -181,6 +181,17 @@ describe("sealed generated project", () => {
       expect(readFileSync(join(root, "host-secret"), "utf8")).toBe("host-only value\n");
       expect(spawnSync("grep", ["-r", "host-only value", join(root, "sealed")]).status).not.toBe(0);
     }
+  });
+  it("refuses at the first unexpected entry without reading the rest of a directory", () => {
+    const { project, context, names } = generatedProject(scratch());
+    for (let index = 0; index < 500; index++) writeFileSync(join(project, `extra-${index}`), "");
+    const read = vi.spyOn(Dir.prototype, "readSync"), closed = vi.spyOn(Dir.prototype, "closeSync");
+    try {
+      expect(() => sealProject(project, context, names)).toThrow("unexpected project entry: extra-");
+      expect(read).toHaveBeenCalled();
+      expect(read.mock.calls.length).toBeLessThan(100);
+      expect(closed).toHaveBeenCalledTimes(new Set(read.mock.contexts).size);
+    } finally { read.mockRestore(); closed.mockRestore(); }
   });
   it("refuses a linked project root and an existing context", () => {
     const root = scratch(); const { project, context, names } = generatedProject(root);
