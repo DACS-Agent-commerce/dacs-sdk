@@ -3,7 +3,7 @@
 // The seven routes, commit-on-signature and the context route are the buyer
 // plugins' (taken from the plugin implementation; test/wire/wire.test.ts pins
 // them here); the context challenge route and discovery are new.
-// The four session routes' requests carry no signed envelope header: the
+// The five session routes' requests carry no signed envelope header: the
 // table lists them so the buyer's connector admits them, and the seller's
 // session handlers authenticate each request themselves.
 // Paths are matched exactly against the raw request target: no query string,
@@ -57,6 +57,7 @@ export const DACS_SELLER_SESSION_PATHS = Object.freeze({
   bootstrap: "/dacs/v1/sessions/bootstrap",
   identity: "/dacs/v1/sessions/identity",
   commands: "/dacs/v1/sessions/commands",
+  replies: "/dacs/v1/sessions/replies",
 } as const);
 
 export type DacsSellerSessionPath = (typeof DACS_SELLER_SESSION_PATHS)[keyof typeof DACS_SELLER_SESSION_PATHS];
@@ -112,6 +113,7 @@ export const DACS_SELLER_HTTP_ROUTES: readonly DacsSellerHttpRoute[] = Object.fr
   sessionRoute(DACS_SELLER_SESSION_PATHS.bootstrap),
   sessionRoute(DACS_SELLER_SESSION_PATHS.identity),
   sessionRoute(DACS_SELLER_SESSION_PATHS.commands),
+  sessionRoute(DACS_SELLER_SESSION_PATHS.replies),
 ]);
 
 /** Find the route for an exact method and raw request target, or null. */

@@ -16,7 +16,7 @@ import { isCanonicalJobId } from "../negotiate/jobId.js";
 import { commitmentReceiptTime, type CommitmentReceiptReader } from "./commitment.js";
 import { inspectWireOperation, journalStore, reserveEffect, type WireEffect, type WireRequestJournal } from "./journal.js";
 import { assertEndpointProof, isCommittedRoute, isContinuingRoute, isStageRoute, type EndpointProof, type RetainedPurchaseContinuation } from "./discovery.js";
-import { assertPeerProfile, assertPurchaseProfile, assertTp1Binding, assertTp1Authority, isTp1WireProfile, type Tp1Binding, type Tp1WireProfile } from "./profile.js";
+import { isKnownProfile, assertPeerProfile, assertPurchaseProfile, assertTp1Binding, assertTp1Authority, isTp1WireProfile, type Tp1Binding, type Tp1WireProfile } from "./profile.js";
 import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, isPreAgreementRoute, isReadRoute } from "./routes.js";
 import { verifySellerSessionDelegation, type SellerSessionDelegation, type SellerSessionDelegationPayload } from "./delegation.js";
 import {
@@ -113,10 +113,8 @@ export interface EnvelopeSigningContext extends SigningContext {
   /** Retained purchase work signed under a `ready: false` proof: the capability for this exact request (WireRequestInput.continuation). */
   continuation?: RetainedPurchaseContinuation;
   /**
-   * Required: the tuple the signer kept for this purchase, exactly the
-   * binding's profile. `null` (none kept yet) only for a seller's answer to a
-   * new purchase; a request is always signed under a kept tuple. Omitted is
-   * refused.
+   * Supply the known tuple kept for this purchase. Only a seller
+   * answering a new purchase can pass the required field as `null`.
    */
   purchaseProfile: Tp1WireProfile | null;
 }
@@ -142,7 +140,7 @@ export async function signWireEnvelope(supplied: WirePayload, context: EnvelopeS
   const delegation = suppliedDelegation ? ownedArtifact(suppliedDelegation, "peer_delegation_invalid", 500) : null;
   // Only a request carries a delegation; every receiver refuses a response header that has one.
   if (delegation !== null && payload.kind !== "request") fail("peer_envelope_invalid", 500);
-  await assertPeerProfile(payload.profile, binding, 500);
+  await assertPeerProfile(payload.profile, binding, 500, purchaseProfile ?? undefined);
   // A payload this signer built, such as an answer status outside 200-599, is its own fault.
   if (!payloadShape(payload, payload.kind)) fail("peer_envelope_invalid", 500);
   const signingBytes = wireEnvelopeSigningBytes(payload as unknown as WirePayload);
@@ -153,20 +151,20 @@ export async function signWireEnvelope(supplied: WirePayload, context: EnvelopeS
   // A delegation is verified against this request's scope and clock before a request signature is spent on it. Expiry is the receiver's call: it
   // reads back an operation already started under a lapsed delegation, and refuses every effect route.
   const verifiedDelegation = delegation === null ? null : await verifySellerSessionDelegation(Buffer.from(canonicalize(delegation)), {
-    binding, local, buyer: payload.buyer as string, seller: payload.seller as string, listingPin: payload.listingPin as ListingPin, jobId: payload.jobId as string, time: now,
+    binding, local, profile: payload.profile as Tp1WireProfile, buyer: payload.buyer as string, seller: payload.seller as string, listingPin: payload.listingPin as ListingPin, jobId: payload.jobId as string, time: now,
     allowExpired: true,
   });
   if (payload.kind === "request") await assertEndpointProof(endpointProof, {
     binding, seller: payload.seller as string, listingPin: payload.listingPin as ListingPin,
     publicEndpoint: publicEndpoint as string, now: now as number, request: payload as unknown as WireRequestPayload, commitment, agreement, signedListing, continuation,
   });
-  await assertTp1Authority(binding, local, [payload.buyer as string, payload.seller as string], payload.jobId as string);
+  await assertTp1Authority(binding, local, [payload.buyer as string, payload.seller as string], payload.jobId as string, payload.profile as Tp1WireProfile);
   const signatureBytes = envelopeSignatureBytes(await (signer as WireSigner).sign(signingBytes), "peer_signature_invalid", 500);
   // The receiver verifies under the delegated session key, or else the key of the actor the payload names.
   const verifyingKey = verifiedDelegation?.sessionPublicKey ?? claimKey((payload.kind === "request" ? payload.buyer : payload.seller) as string);
   if (!verifyEd25519(signingBytes, signatureBytes, verifyingKey)) fail("peer_signature_invalid", 500);
   const signature = signatureBytes.toString("base64url");
-  await assertTp1Authority(binding, local, [payload.buyer as string, payload.seller as string], payload.jobId as string);
+  await assertTp1Authority(binding, local, [payload.buyer as string, payload.seller as string], payload.jobId as string, payload.profile as Tp1WireProfile);
   return Buffer.from(canonicalize({ payload, signature, ...(delegation ? { delegation } : {}) })).toString("base64url");
 }
 
@@ -189,8 +187,7 @@ export interface OpenEnvelopeOptions {
   /** The verifier's connection right now; it must be the one the binding was made with. */
   local: unknown;
   /**
-   * Required: the tuple the verifier kept for this purchase, exactly the
-   * binding's profile. The seller opening a request passes the tuple kept for
+   * The seller must pass the known tuple kept for
    * the job, or `null` when it keeps none yet (a new purchase); the buyer
    * opening a response passes the tuple its request carries. Omitted, or
    * `null` for a response, is refused.
@@ -232,7 +229,10 @@ export async function openWireEnvelope<K extends WireKind>(header: unknown, kind
   const p = envelope.payload as JsonRecord;
   if (lacksProfile(p, kind === "response" ? RESPONSE_FIELDS : REQUEST_FIELDS)) fail("tp1_profile_missing", 409);
   // With exactly the wire's members, the profile gate comes before every other payload check, so a revision fault is named as one.
-  if (hasKeys(p, kind === "response" ? RESPONSE_FIELDS : REQUEST_FIELDS)) await assertPeerProfile(p.profile, binding);
+  if (hasKeys(p, kind === "response" ? RESPONSE_FIELDS : REQUEST_FIELDS)) {
+    const needed = purchaseProfile ?? (isKnownProfile(p.profile, binding.profile) ? p.profile : undefined);
+    await assertPeerProfile(p.profile, binding, 409, needed);
+  }
   // DACS-1 reader rule: a `DID:` scheme resolves as `did:` and is canonicalised before hashing, signing or comparison (CF-2): every check, the signature and the authentication hash below read the canonical copy.
   const canonical = withCanonicalClaims(p, ["buyer", "seller"]);
   if (!payloadShape(canonical, kind)) fail("peer_envelope_invalid");
@@ -241,11 +241,11 @@ export async function openWireEnvelope<K extends WireKind>(header: unknown, kind
   const actor = kind === "request" ? payload.buyer : payload.seller;
   if (principal !== undefined && actor !== principal) fail("peer_signer_wrong");
   // The opener has no clock: whether the delegation is still live is the admitting caller's decision.
-  const delegation = delegated ? await verifySellerSessionDelegation(envelope.delegation, { binding, local, buyer: payload.buyer, seller: payload.seller, listingPin: payload.listingPin, jobId: payload.jobId, allowExpired: true }) : null;
+  const delegation = delegated ? await verifySellerSessionDelegation(envelope.delegation, { binding, local, profile: payload.profile, buyer: payload.buyer, seller: payload.seller, listingPin: payload.listingPin, jobId: payload.jobId, allowExpired: true }) : null;
   const key = delegation?.sessionPublicKey ?? claimKey(actor);
   if (!verifyEd25519(wireEnvelopeSigningBytes(payload as unknown as WirePayload), envelopeSignatureBytes(envelope.signature), key)) fail("peer_signature_invalid");
   // The trusted reader is asked about these participants and this job only once a signature authenticates them.
-  await assertTp1Authority(binding, local, [payload.buyer, payload.seller], payload.jobId);
+  await assertTp1Authority(binding, local, [payload.buyer, payload.seller], payload.jobId, payload.profile);
   const normalizedDelegation = delegated ? {
     payload: delegation,
     signature: walletSignatureBytes((envelope.delegation as SellerSessionDelegation).signature).toString("base64url"),
@@ -519,7 +519,7 @@ export function reserveEffectRequest(request: WireRequestPayload, store: object,
  * then both expiries at the check's start plus all elapsed time, just before reservation.
  */
 async function assertStillAuthorized(request: WireRequestPayload, c: RequestCheck, delegationExpiresAt: number | null, startedAt: number): Promise<void> {
-  await assertTp1Authority(c.binding, c.local, [request.buyer, request.seller], request.jobId);
+  await assertTp1Authority(c.binding, c.local, [request.buyer, request.seller], request.jobId, request.profile);
   const at = c.now + (performance.now() - startedAt);
   if (request.expiresAt <= at) fail("peer_expired", 408);
   if (delegationExpiresAt !== null && delegationExpiresAt <= at) fail("peer_delegation_expired", 408);
@@ -605,7 +605,8 @@ async function requestAdmissionPrefix(envelope: OpenedEnvelope<WireRequestPayloa
   // openWireEnvelope checked the kept tuple and the request's own; the tuple kept now is checked again.
   if (c.purchaseProfile !== null) await assertPurchaseProfile(c.purchaseProfile, c.binding, 500);
   const { payload: request, delegation } = envelope;
-  await assertTp1Authority(c.binding, c.local, [request.buyer, request.seller], request.jobId);
+  await assertPeerProfile(request.profile, c.binding, 409, c.purchaseProfile ?? undefined);
+  await assertTp1Authority(c.binding, c.local, [request.buyer, request.seller], request.jobId, request.profile);
   const maxLifetimeMs = messageLifetime(c.maxLifetimeMs, "seller_configuration_invalid");
   if (preAgreement && (!isPreAgreementRouteName(c.route) || DACS_SELLER_HTTP_PATHS[c.route] !== request.path)) fail("wire_input_invalid", 500);
   if (request.seller !== c.seller) fail("peer_audience_wrong");
@@ -673,7 +674,7 @@ async function admitWireRequest(envelope: OpenedEnvelope<WireRequestPayload>, ch
   if (retainedArtifacts.length === 0) fail("peer_delegation_agreement_required", 409);
   // This frozen copy came only from an authenticated, CF-5-admitted envelope.
   const admittedDelegation = readmittedDelegation(delegation);
-  const scope = { binding: c.binding, local: c.local, buyer: request.buyer, seller: request.seller, listingPin, jobId: request.jobId, time: c.now, allowExpired: true };
+  const scope = { binding: c.binding, local: c.local, profile: request.profile, buyer: request.buyer, seller: request.seller, listingPin, jobId: request.jobId, time: c.now, allowExpired: true };
   for (const artifact of retainedArtifacts) {
     const deadline = (artifact.terms as JsonRecord | undefined)?.deadline;
     if (!isUint(deadline)) fail("peer_delegation_deadline", 409);
@@ -700,7 +701,7 @@ async function admitWireRequest(envelope: OpenedEnvelope<WireRequestPayload>, ch
  */
 async function admitPreAgreementDelegation({ c, request, delegation, listingPin }: RequestAdmissionPrefix): Promise<number | null> {
   if (!delegation) return null;
-  const scope = { binding: c.binding, local: c.local, buyer: request.buyer, seller: request.seller, listingPin, jobId: request.jobId, time: c.now, allowExpired: false };
+  const scope = { binding: c.binding, local: c.local, profile: request.profile, buyer: request.buyer, seller: request.seller, listingPin, jobId: request.jobId, time: c.now, allowExpired: false };
   const { expiresAt } = await verifySellerSessionDelegation(readmittedDelegation(delegation), scope);
   if (request.expiresAt > expiresAt) fail("peer_delegation_expired", 408);
   return expiresAt;

@@ -29,7 +29,7 @@ const mainnetLabelledTestnet = { ...syntheticIdentityRecord("MOCKED-MAINNET"), r
 const digest = (r) => sha256Hex(canonicalize(r));
 const approved = [digest(record)];
 // The profile member a binding for `record` carries (bindTp1Profile, src/wire/profile.ts).
-const profile = { id: wire.TP1_PROFILE_ID, revision: wire.TP1_PROFILE_REVISION, base: wire.TP1_BASE_REVISION, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion };
+const profile = { id: wire.TP1_PROFILE_ID, revision: wire.TP1_PROFILE_REVISION, base: wire.TP1_BASE_REVISION, modules: wire.TESTNET_PROFILE_TP1.tuple, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion };
 // A well-formed profile naming the mocked mainnet identity: what a changing payload answers after its first reads.
 const mainnetProfile = { ...profile, chainIdentity: mainnetLabelledTestnet.chainIdentity };
 // The tuple (identifier, revision, base). These profiles match the identifier and base, and differ only in the revision.
@@ -75,7 +75,7 @@ const delegatedResponse = headerOf({ payload: response, signature: signedText(D.
 const envelopeText = (p) => JSON.stringify({ payload: p, signature: signedText(D.request, p, buyer.signer) });
 const duplicateHeader = b64(Buffer.from(envelopeText(request).replace(`"nonce":"${NONCE}"`, `"nonce":"${NONCE}","nonce":"${NONCE}"`), "utf8"));
 // A reordered, whitespace-rich header is still admitted (CF-5 does not require JCS form).
-const reorderedHeader = b64(Buffer.from(`{ "signature" : "${signedText(D.request, request, buyer.signer)}",\n  "payload" : ${JSON.stringify(Object.fromEntries(Object.entries(request).reverse()), null, 1)} }`, "utf8"));
+const reorderedHeader = b64(Buffer.from(`{ "signature" : "${signedText(D.request, request, buyer.signer)}",\n  "payload" : ${JSON.stringify(Object.fromEntries(Object.entries(request).reverse()))} }`, "utf8"));
 // Malformed UTF-8 / non-NFC in a signed header string that canonicalization would otherwise accept.
 const pinWith = (listingId) => ({ ...request, listingPin: { ...LISTING_PIN, listingId } });
 const malformedHeader = (() => {
@@ -89,8 +89,9 @@ const bigNumberHeader = b64(Buffer.from(envelopeText(request).replace(`"expiresA
 // The revision given twice, the signed value first: a parser keeping the last member would read "TP-2".
 const duplicateRevisionHeader = (() => {
   const text = envelopeText(request);
-  if (text.split('"revision":"TP-1"').length !== 2) throw new Error("the request must carry its revision once");
-  return b64(Buffer.from(text.replace('"revision":"TP-1"', '"revision":"TP-1","revision":"TP-2"'), "utf8"));
+  const revision = '"revision":' + JSON.stringify(profile.revision);
+  if (text.split(revision).length !== 2) throw new Error("the request must carry its revision once");
+  return b64(Buffer.from(text.replace(revision, revision + ',"revision":"TP-2"'), "utf8"));
 })();
 const nfdHeader = (() => {
   const p = pinWith("wire-fixture-café");

@@ -14,7 +14,7 @@ import { sha256Hex } from "../canonical/hash.js";
 import { isCanonicalJobId } from "../negotiate/jobId.js";
 import type { SellerSessionDelegationPayload } from "./delegation.js";
 import { wireRequestHash, type WireRequestPayload } from "./envelope.js";
-import { assertPeerProfile, assertTp1Authority, assertTp1Binding, isTp1WireProfile, type Tp1Binding, type Tp1WireProfile } from "./profile.js";
+import { assertPeerProfile, assertPurchaseProfile, assertTp1Authority, assertTp1Binding, isTp1WireProfile, type Tp1Binding, type Tp1WireProfile } from "./profile.js";
 import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_ROUTES } from "./routes.js";
 import {
   admitWireJson, claimKey, cloneJson, envelopeSignatureBytes, fail, hasKeys, isClaim, isHash, isListingPin, isUint, NONCE, ownedArtifact, ownedConfig,
@@ -112,13 +112,13 @@ export async function signExplicitCreateResume(supplied: ExplicitCreateResumePay
   const payload = ownedArtifact(supplied, INVALID, 500) as ExplicitCreateResumePayload;
   await assertTp1Binding(binding, local);
   const bytes = resumeBytes(payload, 500);
-  await assertPeerProfile(payload.profile, binding, 500);
+  await assertPurchaseProfile(payload.profile, binding, 500);
   if (signer.claim !== payload.buyer) fail(INVALID, 500, "SIGNER");
   if (!isUint(now) || payload.expiresAt <= now || payload.expiresAt - now > DACS_SELLER_HTTP_LIMITS.maxSignedLifetimeMs) fail(INVALID, 500, "LIFETIME");
   const participants = [payload.buyer, payload.seller];
-  await assertTp1Authority(binding, local, participants, payload.jobId);
+  await assertTp1Authority(binding, local, participants, payload.jobId, payload.profile);
   const signature = envelopeSignatureBytes(await signer.sign(bytes), SIGNATURE_INVALID, 500).toString("base64url");
-  await assertTp1Authority(binding, local, participants, payload.jobId);
+  await assertTp1Authority(binding, local, participants, payload.jobId, payload.profile);
   const header = encodeHeader(payload, signature);
   if (header.length > DACS_SELLER_HTTP_LIMITS.maxHeaderLength) fail(INVALID, 500, "HEADER-TOO-LONG");
   return header;
@@ -248,12 +248,12 @@ export async function verifyExplicitCreateResume(header: unknown, scope: Explici
   const received = admitHeader(header);
   try { assertNewText(received); } catch (cause) { fail(INVALID, 401, undefined, cause); }
   const p = received.payload as JsonRecord;
-  if (hasKeys(p, FIELDS)) await assertPeerProfile(p.profile, binding);
+  if (hasKeys(p, FIELDS)) await assertPeerProfile(p.profile, binding, 409, request.profile);
   if (!isResumePayload(p)) return fail(INVALID);
   const signature = envelopeSignatureBytes(received.signature, SIGNATURE_INVALID);
   if (encodeHeader(p, signature.toString("base64url")) !== header) fail(INVALID);
   if (!verifyEd25519(resumeBytes(p, 401), signature, delegation === null ? claimKey(p.buyer) : delegation.sessionPublicKey)) fail(SIGNATURE_INVALID);
-  await assertTp1Authority(binding, local, [p.buyer, p.seller], p.jobId);
+  await assertTp1Authority(binding, local, [p.buyer, p.seller], p.jobId, p.profile);
   assertMatchesRequest(p, request, delegation);
   if (p.expiresAt <= time) fail("explicit_resume_expired", 408);
   if (p.expiresAt - time > DACS_SELLER_HTTP_LIMITS.maxMessageLifetimeMs) fail(INVALID, 401, "LIFETIME");

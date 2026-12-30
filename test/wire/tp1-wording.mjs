@@ -24,7 +24,7 @@ const CHECKED = { sellerNode: SELLER_CHECKED, clientNode: CLIENT_CHECKED };
 const SEND_PATHS = ['listing-publication', 'vet-create'];
 const SELLER_SENDS_UNPROVED = " The seller's Listing and Vet CREATE sends are not proved by repository tests; this path stays Blocked until a testnet send run for them is recorded.";
 const G4_GAP = "The wire requires a verifier/orchestrator-owned `readAuthority` for the active connection and each authenticated participant's exact profile and six-module tuple, bound to the job.";
-const G4_TP1 = 'Every signed dacs-seller-http/v1 message carries {id, revision, base, chainIdentity, pinVersion}. A trusted local readAuthority independently authenticates the active connection and every participant profile and complete six-module tuple for the exact job before signing or acceptance; evidence is rechecked on reuse. Wire bytes are unchanged.';
+const G4_TP1 = 'Every signed dacs-seller-http/v1 message carries {id, revision, base, chainIdentity, pinVersion}. A trusted local readAuthority independently authenticates the active connection and every participant profile and complete six-module tuple for the exact job before signing or acceptance; evidence is rechecked on reuse.';
 const G4_CLOSED_BY = 'Qualify the composition; any path marked Blocked also needs the evidence its state names';
 
 const DECLARATION = 'docs/testnet-profile-tp1.md', REGISTER = 'conformance/tp1-register.json', PROFILE = 'src/wire/profile.ts', PAGE = 'docs/about-the-testnet-release.md';
