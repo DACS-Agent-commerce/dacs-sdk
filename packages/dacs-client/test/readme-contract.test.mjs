@@ -590,6 +590,9 @@ probe('README approval channel: one child at a time, only the answer true approv
   assert.deepEqual(JSON.parse(await run(refusing.attach(spawn))).slice(0, 2), [false, false], 'without answer every request is refused');
   await refusing.close();
 });
+test('README names no unpublished test helper, commit-pinned path or source-only service anywhere', () => {
+  assert.doesNotMatch(readme, /test\/helpers\/|\b[0-9a-f]{7,40}:[\w.-]+\/|\bsource service\b/i);
+});
 test('README public contract has no private or coverage claims and closes every inline identifier', () => {
   // The word, not a method name that contains it (readRetainedNativePaymentLane).
   assert.doesNotMatch(contract, /\bretained\b|SIGKILL|\bCI\b|test.coverage|tests cover|tests also|fixture records/i);

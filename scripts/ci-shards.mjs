@@ -876,6 +876,7 @@ export const WEIGHTS = {
     "test/sqlite-floor-iterators.test.mjs": 1,
     "test/sqlite-iterator-own-methods.test.mjs": 1,
     "test/sqlite-iterator-own-next-refusal.test.mjs": 1,
+    "test/sqlite-iterator-statement-lifetime.test.mjs": 1,
     "test/sqlite-lease-result-options.test.mjs": 1,
     "test/sqlite-purchase-journal.test.mjs": 1,
     "test/sqlite-purchase-result-options.test.mjs": 1,

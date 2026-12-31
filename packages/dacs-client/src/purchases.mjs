@@ -143,6 +143,8 @@ export const isPurchaseInProgress = (status) => typeof status === 'string' && !T
 // receive an approval link, so nothing invites a duplicate payment. A DACS
 // purchase after settled_verified keeps its link only for the counter-signature.
 export const ACTIONABLE = new Set(['agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff']);
+// A transaction hash exactly as written, without surrounding text.
+const HASH_TEXT = /^(?:0x)?([0-9a-fA-F]{64})$/;
 const linkable = (operation) => ACTIONABLE.has(operation.status) || (operation.status === 'settled_verified' && operation.state?.protocol?.stage === 'awaiting-countersignature');
 // Approval and handout need a native Agreement purchase; any other stored purchase is refused, whatever its status.
 function assertNativeAgreement(operation) {
@@ -389,6 +391,15 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return `${config.publicOrigin}/portal/purchase/${operation.id}#t=${token}`;
   }
 
+  // The link of a stored purchase, or null when the stored portal capability is invalid or expired, for example because its lifetime is missing or past.
+  function usablePortalUrl(operation) {
+    if (!linkable(operation)) return null;
+    const token = ops.handoffTokenFor(operation.id);
+    try { handoffPurchase(operation.id, token); }
+    catch (error) { if (error instanceof OperationError && error.code === 'not_found') return null; throw error; }
+    return portalUrl(operation, token);
+  }
+
   const expireIfNeeded = (operation) => expireElapsed(ops, operation, now);
 
   // Read-side projection: reads show an elapsed approval as expired without
@@ -511,7 +522,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       if (existing.requestHash !== requestHashOf(request)) throw new OperationError('idempotency_conflict', 'this idempotency key was already used for a different request');
       const openPaidOrders = paidOrders.list(existing);
       const operation = expireIfNeeded(existing);
-      return { operation, openPaidOrders, created: false, approvalUrl: linkable(operation) ? portalUrl(operation, ops.handoffTokenFor(operation.id)) : null, verification: null };
+      return { operation, openPaidOrders, created: false, approvalUrl: usablePortalUrl(operation), verification: null };
     };
     const existing = replay();
     if (existing) return existing;
@@ -672,7 +683,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       operation: diagnostic() ? projectDiagnosticOperation(operation) : operation,
       approval: approval ? { signer: approval.signer_address, approvedAt: approval.approved_at, termsHash: approval.terms_hash } : null,
       coordinates: diagnostic() ? diagnosticCoordinates(coords) : coords,
-      approvalUrl: !diagnostic() && linkable(operation) ? portalUrl(operation, ops.handoffTokenFor(operation.id)) : null,
+      approvalUrl: diagnostic() ? null : usablePortalUrl(operation),
       ...guidanceFor(operation, coords),
       ...(operation.terms.protocol ? { protocol: protocolStatus(operation, coords, history) } : {}),
       history: diagnostic() ? history.slice(-DIAGNOSTIC_LIMITS.collectionItems) : history,
@@ -1123,7 +1134,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     } catch { return; }
     if (stored?.terms?.protocol && !stored.state?.protocol?.sellerSuspension) suspendPurchase(stored, refusal);
   }
-  const namedHash = value => /^(?:0x)?([0-9a-fA-F]{64})$/.exec(String(value ?? '').trim())?.[1].toLowerCase();
+  const namedHash = value => HASH_TEXT.exec(String(value ?? '').trim())?.[1].toLowerCase();
   function canonicalHash(value) {
     const hash = namedHash(value);
     if (!hash) throw new OperationError('invalid_tx_hash', 'transaction hash must be 32-byte hex');
@@ -1363,9 +1374,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       if ([payer, payee].some(address => typeof address !== 'string' || address.length > MAX_TRANSFER_IDENTIFIER_LENGTH || !readableAddress(address))) return invalid('included payer and payee must be readable Demos addresses');
       if (!Number.isSafeInteger(blockNumber) || blockNumber < 0) return invalid('included blockNumber must be a nonnegative safe integer');
       if (Object.hasOwn(fields, 'includedAt') && !validIncludedAt(includedAt)) return invalid('included includedAt must be valid nonnegative integer epoch milliseconds');
-      try {
-        if (typeof txHash !== 'string' || txHash.length > MAX_TRANSFER_IDENTIFIER_LENGTH || canonicalHash(txHash) !== hash) return invalid('included txHash differs from the requested hash');
-      } catch { return invalid('included txHash must be a transaction hash'); }
+      if (typeof txHash !== 'string' || txHash.length > MAX_TRANSFER_IDENTIFIER_LENGTH || !HASH_TEXT.test(txHash)) return invalid('included txHash must be a transaction hash');
+      if (canonicalHash(txHash) !== hash) return invalid('included txHash differs from the requested hash');
       if (fields.execution !== undefined) {
         if (fields.execution !== 'executed' || !Number.isSafeInteger(fields.nonce) || nodeProjectedNonce(fields.nonce) === null) return invalid('execution requires a validated nonce');
         Object.assign(record, { execution: fields.execution, nonce: fields.nonce });
