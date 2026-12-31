@@ -240,7 +240,9 @@ test('a missing replacement without a drop waits for its own window, then delive
   assert.equal(new Set(s.chain.broadcasts.map(tx => tx.hash)).size, 3);
 });
 
-test('two seller processes that replace the same record at once sign one replacement', { timeout: 60_000 }, async (t) => {
+// Two seller processes replace the record of the order `a`. With `forced` the second one is held at its first block read, which it asks
+// while the kept record is the live one, until the first one has ended, and one short read meets the commit of the first one's new row.
+async function replaceTogether(t, forced) {
   const s = await evidenceSeller(t), { directory, chain, approval } = s;
   const reservations = openDurableWalletJournal({ path: join(directory, 'reservations.sqlite'), mode: 'create' });
   const first = evidenceAdapter({ chain, journal: reservations, approval }), evidence = openEvidenceJournal({ directory, wallet: first });
@@ -253,25 +255,39 @@ test('two seller processes that replace the same record at once sign one replace
   chain.head = OVER;
   lands(chain);
   const targets = { ...approval, handle: chain.handle, program: async (url) => { const answer = await chain.fetchImpl(url); return { status: answer.status, body: await answer.json() }; } };
-  const sellers = [0, 1].map(() => {
-    const child = fork(CHILD, [directory]), seller = { child };
+  const reading = Promise.withResolvers();
+  let held = false;
+  const sellers = [0, 1].map((index) => {
+    const child = fork(CHILD, forced ? [directory, '20000', index === 0 ? 'row-once' : 'none'] : [directory]), seller = { child };
     seller.ready = new Promise((resolve) => { seller.isReady = resolve; });
     seller.done = new Promise((resolve, reject) => { seller.isDone = resolve; child.once('exit', (code) => reject(new Error(`TEST-the seller process exited with ${code}`))); });
     child.on('message', async ({ id, target, args = [] }) => {
       if (target === 'ready') { seller.isReady(); return; }
       if (target === 'done') { seller.isDone(args[0]); return; }
+      if (forced && index === 1 && !held && target === 'handle' && args[0].params[0].message === 'getBlockByNumber') {
+        held = true;
+        reading.resolve();
+        await sellers[0].done;
+      }
       try { child.send({ id, value: await targets[target](...args) }); } catch (error) { child.send({ id, error: { code: error.code, message: error.message } }); }
     });
     return seller;
   });
   await Promise.all(sellers.map(({ ready }) => ready));
-  for (const { child } of sellers) child.send({ id: 'go' });
+  sellers[1].child.send({ id: 'go' });
+  if (forced) await Promise.race([reading.promise, sellers[1].done]);
+  sellers[0].child.send({ id: 'go' });
   const answers = await Promise.all(sellers.map(({ done }) => done)), hashes = new Set(chain.broadcasts.map(({ hash }) => hash));
   assert.equal(answers[0].signatures + answers[1].signatures, 1, JSON.stringify(answers));
-  assert.deepEqual([hashes.size, s.records().length], [2, 1]);
+  assert.deepEqual([hashes.size, s.records().length], [2, 1], JSON.stringify(answers));
+  if (forced) assert.deepEqual([held, answers[0].status, answers[0].signatures, chain.broadcasts.length], [true, 'submitted', 1, 2], JSON.stringify(answers));
   await s.ask();
   assert.deepEqual([s.order('a').deliveries.size, s.records()], [1, [[...hashes][1]]]);
-});
+}
+
+test('two seller processes that replace the same record at once sign one replacement', { timeout: 60_000 }, (t) => replaceTogether(t, false));
+
+test('a replacement whose commit meets a short read of the other seller is kept and sent once', { timeout: 60_000 }, (t) => replaceTogether(t, true));
 
 test('a record that lands after its replacement was sent is the one record of the order, and nothing more is signed', async (t) => {
   const s = await evidenceSeller(t);

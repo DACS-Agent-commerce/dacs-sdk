@@ -2725,7 +2725,10 @@ If the buyer sent another amount to this seller after the commitment, the histor
 open even when the transfer is listed. The only exception is a verified payment for another order.
 The other transfer refusals keep the order open until a person settles it.
 
-`delivery-record-missing` is a startup warning only. Do not ask for another payment. Restoring the whole
+`delivery-record-missing` is a startup warning only. Do not ask for another payment. When the completed
+answer identifies the DEM transfer, the warning covers only that transfer. An earlier refusal keeps
+its own reason. A late report without a completed payment operation is outside this startup check.
+Restoring the whole
 `seller/` directory from the good copy also restores its review list, removing the warning added after that copy.
 If the list was kept, starting again and replaying the completed answer leave the row in place. After checking
 the delivery, remove just that transfer from the order's file with the seller stopped, or remove the file if

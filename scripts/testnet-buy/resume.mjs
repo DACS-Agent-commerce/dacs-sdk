@@ -4,6 +4,7 @@ import { constants } from 'node:fs';
 import * as nodeFs from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
 import { normalizeDemosAddress } from '../../packages/dacs-client/src/dacs/read-only-address.mjs';
 
 // Preserve invalid input for the existing mismatch and wallet checks.
@@ -168,12 +169,17 @@ async function lockFile(path, shared = false) {
   });
 }
 
+function paymentLockFile(wallet) {
+  let payer;
+  try { payer = normalizeDemosAddress(wallet).slice(2); }
+  catch { throw refusal('wallet_address_invalid', 'the buyer address must be a Demos address'); }
+  return '.testnet-buy-' + createHash('sha256').update(payer).digest('hex') + '.sqlite';
+}
+
 // Serialize unpaid starts sharing a state parent or a keystore directory. The keystore directory also remembers
 // handoffs across parents. A reference is never itself evidence of payment or of a safe release.
 export async function acquirePaymentGuard({ stateDir, keystore, intent }) {
-  let payer;
-  try { payer = normalizeDemosAddress(intent.terms.buyer.wallet).slice(2); }
-  catch { throw refusal('wallet_address_invalid', 'the buyer address must be a Demos address'); }
+  const file = paymentLockFile(intent.terms.buyer.wallet);
   const dir = await nodeFs.realpath(stateDir).catch(async (error) => {
     if (error?.code === 'ENOTDIR') throw refusal('state_dir_invalid', 'the state directory parent is not a directory', { cause: error });
     if (error?.code !== 'ENOENT') throw error;
@@ -182,9 +188,10 @@ export async function acquirePaymentGuard({ stateDir, keystore, intent }) {
     });
     return join(root, basename(stateDir));
   });
-  const home = await nodeFs.realpath(dirname(keystore));
+  const home = await nodeFs.realpath(dirname(keystore)).catch(cause => {
+    throw refusal('keystore_dir_invalid', 'the keystore directory could not be resolved', { cause });
+  });
   const parent = dirname(dir);
-  const file = '.testnet-buy-' + createHash('sha256').update(payer).digest('hex') + '.sqlite';
   const locks = [];
   const release = () => { for (const lock of locks) lock.release(); };
   try {
@@ -212,6 +219,37 @@ export async function acquirePaymentGuard({ stateDir, keystore, intent }) {
     release();
     throw error;
   }
+}
+
+// Paid recovery runs without the new-purchase guard. While still holding the run
+// lock, retire only this handoff after verified payment and delivery. A saved
+// status by itself (including an already-delivered startup) is insufficient.
+export async function finishPaidResume({ stateDir, keystore, retained, record }) {
+  if (!record.success || record.purchaseId !== retained.id || record.stop?.reason !== 'none'
+    || !PAID_PURCHASE_STATUSES.has(retained.status)
+    || !record.readback.some(row => row.read === 'verify-deal' && row.result === 'verified')
+    || record.readback.some(row => row.result === 'incomplete')) return false;
+  const dir = await nodeFs.realpath(stateDir);
+  const home = await nodeFs.realpath(dirname(keystore));
+  const path = join(home, paymentLockFile(retained.terms.buyer.wallet));
+  if (!(await isRegularFile(path))) return false;
+  const { db, release } = await lockFile(path, true);
+  try {
+    if (!db.prepare('SELECT 1 FROM purchases WHERE dir = ? AND id = ?').get(dir, retained.id)) return false;
+    const file = join(dir, DATABASE_FILE);
+    if (!(await isRegularFile(file))) return false;
+    const store = new DatabaseSync(file, { readOnly: true });
+    try {
+      store.exec('BEGIN');
+      const [row, extra] = store.prepare("SELECT id, account_id, status, state, terms FROM operations WHERE kind = 'purchase' LIMIT 2").all();
+      if (!row || extra || row.id !== retained.id || row.account_id !== retained.accountId
+        || !isDeepStrictEqual(JSON.parse(row.terms), retained.terms)
+        || classifySavedPurchase({ status: row.status, state: JSON.parse(row.state) }).code !== 'purchase_already_delivered') return false;
+      db.prepare('DELETE FROM purchases WHERE dir = ? AND id = ?').run(dir, retained.id);
+      db.exec('COMMIT');
+      return true;
+    } finally { store.close(); }
+  } finally { release(); }
 }
 
 /**

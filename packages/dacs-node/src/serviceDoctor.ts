@@ -30,7 +30,7 @@ export interface DacsRoleServiceStatusSummaryV1 {
     outboxPending: boolean;
     outboxOperatorAction: boolean;
   }>;
-  sessions: Readonly<{ runnable: number; truncated: boolean }>;
+  sessions: Readonly<{ runnable: number; truncated: boolean; reasonCode?: "delivery-reads-differ" }>;
   worker: Readonly<{
     running: boolean;
     lastCycleAt?: number;
@@ -182,11 +182,15 @@ function commerceSummary(
   return Object.freeze({ status: "blocked" as const, reasonCode: item.reasonCode });
 }
 
-function sessionSummary(value: unknown): DacsRoleServiceStatusSummaryV1["sessions"] | undefined {
+function sessionSummary(value: unknown, role: DacsLiveRole): DacsRoleServiceStatusSummaryV1["sessions"] | undefined {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
   const item = value as Record<string, unknown>;
   if (!nonNegativeInteger(item.runnable) || typeof item.truncated !== "boolean") return undefined;
-  return Object.freeze({ runnable: item.runnable, truncated: item.truncated });
+  return Object.freeze({
+    runnable: item.runnable, truncated: item.truncated,
+    ...(role === "seller" && item.reasonCode === "delivery-reads-differ"
+      ? { reasonCode: "delivery-reads-differ" as const } : {}),
+  });
 }
 
 function workerSummary(value: unknown): DacsRoleServiceStatusSummaryV1["worker"] | undefined {
@@ -214,7 +218,7 @@ function statusSummary(
   const lifecycles = new Set(["stopped", "starting", "running", "stopping"]);
   const queues = queueSummary(value.queues);
   const commerce = commerceSummary(value.commerce);
-  const sessions = sessionSummary(value.sessions);
+  const sessions = sessionSummary(value.sessions, role);
   const worker = workerSummary(value.worker);
   if (value.version !== 1 || value.role !== role ||
       typeof value.lifecycle !== "string" || !lifecycles.has(value.lifecycle) ||

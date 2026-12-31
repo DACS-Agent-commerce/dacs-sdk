@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
+import { serviceProgress } from "./serviceProgress.js";
 import {
   createFixedPricePayDemBuyerCoordinator,
   createFixedPricePayDemSellerCoordinator,
@@ -126,6 +127,7 @@ export interface DacsLiveRoleServiceStatusV1 {
   sessions: Readonly<{
     runnable: number;
     truncated: boolean;
+    reasonCode?: "delivery-reads-differ";
   }>;
   worker: Readonly<{
     running: boolean;
@@ -716,7 +718,7 @@ export function createDacsLiveRoleServiceV1(
   let lastCycleAt: number | undefined;
   let lastSuccessAt: number | undefined;
   let lastWorkerReasonCode: string | undefined;
-  const retainedProgressEvents = new Map<string, string>();
+  const progress = serviceProgress(MAX_RETAINED_PROGRESS_EVENTS);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let workerAbort = new AbortController();
   let cycleTask: Promise<Readonly<DacsLiveRoleCycleReportV1>> | undefined;
@@ -1094,14 +1096,7 @@ export function createDacsLiveRoleServiceV1(
         ...(item.reasonCode === undefined ? {} : { reasonCode: item.reasonCode }),
       };
       const progressKey = `${item.jobId}:${item.track}`;
-      const progressValue = canonicalize(details);
-      if (retainedProgressEvents.get(progressKey) !== progressValue) {
-        retainedProgressEvents.delete(progressKey);
-        retainedProgressEvents.set(progressKey, progressValue);
-        if (retainedProgressEvents.size > MAX_RETAINED_PROGRESS_EVENTS) {
-          const oldest = retainedProgressEvents.keys().next().value as string | undefined;
-          if (oldest !== undefined) retainedProgressEvents.delete(oldest);
-        }
+      if (progress.changed(progressKey, details)) {
         await emit("info", "order-progress", "order-track-processed", {
           jobId: item.jobId,
           details,
@@ -1257,6 +1252,7 @@ export function createDacsLiveRoleServiceV1(
       sessions: Object.freeze({
         runnable: runnableSessions,
         truncated: sessionsTruncated,
+        ...(role === "seller" ? progress.deliveryStatus() : {}),
       }),
       worker: Object.freeze({
         running: cycleTask !== undefined,

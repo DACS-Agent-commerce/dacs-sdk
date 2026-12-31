@@ -46,15 +46,17 @@ export function writeProgress(
 ) {
   const digest = (prefix: Prefix) => sha256Hex(canonicalize({ writeBinding, prefix }));
   return {
-    resume(first: number, closing: number, build: string, head: number) {
+    resume(first: number, closing: number, _build: string, head: number) {
       const saved = record.proofProgress;
       if (saved === undefined) return;
       if (!checkedPrefix(saved, closing)) throw new DacsError("The saved block range cannot be read");
       const { binding, ...prefix } = saved;
-      if (binding !== digest(prefix) || prefix.build !== build || prefix.head > head ||
+      if (binding !== digest(prefix) || prefix.head > head ||
           prefix.number < first || (prefix.listed !== null && prefix.listed < first)) {
         throw new DacsError("The saved block range cannot be verified for this write and node");
       }
+      // The reader must recheck the entire prefix under changed fork rules.
+      // Keep its boundary and listing as constraints on that fresh read.
       return prefix;
     },
     async save(prefix: Prefix) {

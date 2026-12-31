@@ -275,7 +275,7 @@ async function resumePublication(run, version, { railAuthority, readDeploymentEv
 // The publication stage 5 holds after this run: a stored one read back again, an adopted one, or one this run published.
 async function settlePublication(run) {
   const { dataDirectory, config, claim, reader } = run, { listingId } = config.listing;
-  const stages = await readListingPublication(dataDirectory, listingId);
+  const stages = await readListingPublication(dataDirectory, listingId, { expectedSeller: claim });
   const laneHoldsCreate = await laneHoldsListingCreate(dataDirectory, claim, listingId);
   assertTp1ListingTerms(listingTermsFromConfig(config, claim));
   const published = stages.find((record) => record.stage === PUBLISHED_STAGE);

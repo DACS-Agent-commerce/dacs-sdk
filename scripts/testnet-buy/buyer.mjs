@@ -29,6 +29,7 @@ import { paymentToClose } from '../../packages/dacs-client/src/devnet-demo/issue
 import { createPaidApprovedWalletFactory } from './approval.mjs';
 import { assertWalletJournalAllowsEmptyStore, classifyPurchaseStoreEmptiness } from './empty-store.mjs';
 import { PAID_PURCHASE_STATUSES, resumableHostSuspensionId } from './resume.mjs';
+import { TOKEN_WINDOW_MS } from './windows.mjs';
 
 const SECRET_FILE = 'handoff-secret';
 const DATABASE_FILE = 'purchases.sqlite';
@@ -363,9 +364,7 @@ export function verifyDiscovery({ bytes, verified, binding, local, now, readList
   return verifyEndpointProof(bytes, { listing, binding, local, now, readListingEligibility, ...(readCommitmentReceipt ? { readCommitmentReceipt } : {}) });
 }
 
-// The two independent windows of a live buy: the 14-minute token-bearing purchase window and the
-// 840-second seller delegation it renews. Both are fixed here; no option, file or environment changes them.
-const TOKEN_WINDOW_MS = 840_000;
+// Seller delegation has its own lifetime, independent of the shared purchase token window.
 const DELEGATION_WINDOW_MS = 840_000;
 // The composer reads the held chain's fee answer within five seconds of the injected monotonic clock.
 const FEE_READ_DEADLINE_MS = 5_000;

@@ -55,8 +55,8 @@ export function demosFinalityProofMatches(
   fresh: string,
 ): boolean {
   if ("text" in saved ? saved.text === fresh : saved.hash === sha256Hex(fresh)) return true;
-  // Real proofs take a few kilobytes. The bound keeps 5,000 digests short enough for a reader's deadline.
-  if (Buffer.byteLength(fresh) > 128 * 1024) return false;
+  const bytes = Buffer.byteLength(fresh);
+  if (bytes > 128 * 1024) return false;
   const proof: unknown = JSON.parse(fresh);
   if (!isRecord(proof) || !isRecord(proof.signatures)) return false;
   const signatures = proof.signatures;
@@ -82,7 +82,9 @@ export function demosFinalityProofMatches(
   const parts = fields.map(key => key === "signatures" ? "" : member(key, proof[key]));
   const hash = saved.hash;
   const removed = new Set<number>();
-  let remaining = 5_000 - 1; // The exact digest was first.
+  // Charge each candidate the full canonical input size, including the first digest.
+  // Small proofs retain 5,000 attempts. At 128 KiB allow 256, independent of CPU speed.
+  let remaining = Math.min(5_000, Math.floor(32 * 1024 * 1024 / bytes)) - 1;
   function matches(start: number, count: number): boolean {
     if (count === 0) {
       remaining--;

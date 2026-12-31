@@ -70,7 +70,12 @@ test('pending payments hold the wallet and open paid orders hold the same seller
   await check();
 });
 
-test('a prior handoff needs matching cancellation history, coordinates and the exact source refusal', async (t) => {
+for (const nonceFence of [4, 0, -1]) {
+  test('a prior handoff needs matching history, source refusal and a valid fence: ' + nonceFence,
+    t => checkCancellation(t, nonceFence));
+}
+
+async function checkCancellation(t, nonceFence) {
   const { db, check } = await setup(t, 'cancelled');
   await assert.rejects(check(), refused);
   const event = db.prepare("INSERT INTO operation_events VALUES ('first', ?, 'now', ?, ?)");
@@ -79,22 +84,24 @@ test('a prior handoff needs matching cancellation history, coordinates and the e
   await check();
   db.exec("DELETE FROM operation_events WHERE seq = 2");
   const amount = terms.price.amountOs;
-  const content = { from: wallet, to: payee, nonce: 5, timestamp: 100, type: 'native', amount, data: ['native', { args: [payee, amount] }] };
+  const expectedNonce = nonceFence + 1;
+  const content = { from: wallet, to: payee, nonce: expectedNonce, timestamp: 100, type: 'native', amount, data: ['native', { args: [payee, amount] }] };
   const coords = createCoordinateStore({ db }).save({ operationId: 'first', kind: 'dem-transfer', network: terms.network, from: wallet,
-    target: payee, amountOs: amount, nonceFence: 4, expectedNonce: 5, payload: { content } });
-  event.run(2, 'payment_handoff', JSON.stringify({ payloadHash: coords.payloadHash, nonceFence: 4, expectedNonce: 5 }));
-  event.run(3, 'cancelled', JSON.stringify({ nonceFence: 4 }));
+    target: payee, amountOs: amount, nonceFence, expectedNonce, payload: { content } });
+  event.run(2, 'payment_handoff', JSON.stringify({ payloadHash: coords.payloadHash, nonceFence, expectedNonce }));
+  event.run(3, 'cancelled', JSON.stringify({ nonceFence }));
   await assert.rejects(check(), refused);
-  const transfer = { operationId: 'first', cancelledAt: '2026-11-01T12:20:00.000Z', payloadDigest: 'aa'.repeat(32), amountOs: amount, to: payee, nonce: 5 };
+  const transfer = { operationId: 'first', cancelledAt: '2026-11-01T12:20:00.000Z', payloadDigest: 'aa'.repeat(32), amountOs: amount, to: payee, nonce: expectedNonce };
   rows = [[cancelledPaymentsKey({ ...terms.domain, network: terms.network }, wallet),
     { cancelledPayments: 'dacs-chatgpt-plugin/cancelled-native-payments/v2', transfers: [transfer] }]];
   t.after(() => { rows = []; });
   await assert.rejects(check(), refused);
   transfer.payloadDigest = await nativePayloadDigest(content);
+  if (nonceFence < 0) return assert.rejects(check(), refused);
   await check();
   db.prepare('UPDATE write_coordinates SET reported_tx_hash = ?').run('bb'.repeat(32));
   await assert.rejects(check(), refused);
-});
+}
 
 test('the guard rejects a missing state parent and a malformed payer before making a file', async t => {
   const root = await fs.mkdtemp(join(tmpdir(), 'buy-guard-inputs-'));
@@ -157,4 +164,18 @@ test('the lock spans approval and a durable handoff holds across state parents a
   db.close();
   await fs.rm(join(dir, 'purchases.sqlite'));
   await assert.rejects(start(second), refused);
+});
+
+test('matching cancellation and handoff copies still need a valid saved nonce fence', async () => {
+  const { matchesHandoffNonce } = await import('../../scripts/testnet-buy/paid-orders.mjs');
+  const matches = (nonceFence, expectedNonce) => matchesHandoffNonce(
+    { nonceFence, expectedNonce }, { nonceFence, expectedNonce }, { nonceFence });
+  assert.equal(matches(0, 1), true);
+  assert.equal(matches(4, 5), true);
+  assert.equal(matches(4, 6), false);
+  for (const fence of [null, -1, 0.5, '4', Number.MAX_SAFE_INTEGER]) {
+    assert.equal(matches(fence, fence + 1), false);
+  }
+  assert.equal(matchesHandoffNonce({ nonceFence: 4, expectedNonce: 5 },
+    { nonceFence: 4, expectedNonce: 5 }, { nonceFence: 3 }), false);
 });

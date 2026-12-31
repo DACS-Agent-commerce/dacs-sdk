@@ -13,8 +13,9 @@
 //
 // Files are assigned by weight (seconds per file from a recent CI run), heaviest first, each to the shard with the
 // least weight so far; ties go to the lower shard, then to the earlier file name. A file with no recorded weight gets
-// DEFAULT_WEIGHTS[suite] (DEFAULT_WEIGHT for a suite with none), so a new test file always lands in some shard. The weights only balance the shards: a stale weight
-// makes the split uneven, never incomplete.
+// DEFAULT_WEIGHTS[suite] (DEFAULT_WEIGHT for a suite with none). Assignment includes every file.
+// Validation rejects missing seller weights for whole files and any shard over budget.
+// Stale times can make the split uneven.
 //
 // A file in SPLIT_FILES is not assigned whole: each of its top-level tests is assigned on its own, by the same rule,
 // alongside the whole files. Its test names are listed by loading it without running any test
@@ -53,8 +54,7 @@ const WEIGHTS_REQUIRED = ["seller"];
 export const SPLIT_FILES = { seller: ["seller-delivery-resume.test.mjs", "seller-host-native-delivery.test.mjs"], client: [], unit: [], "kit-client": [] };
 
 // Seconds per file on a hosted runner with node 22. Both Node legs use the same split, and node 24 runs the seller
-// suite faster, so the node 22 times are the ones that must fit. The weights only balance the shards; a missing or stale
-// entry never drops a file (see check).
+// suite faster, so the node 22 times are the ones that must fit. The same validation rules apply to both legs.
 // - client: the time between consecutive "[client-tests] <file>" lines in a client shard job's log, mean of seven runs.
 // - seller: from node 22 seller jobs of the two-shard layout. Files of the old shard 1: the sum of their tests'
 //   duration_ms (mean of two jobs) plus half a second to start the file's process. Files of the old shard 2 (that log
@@ -230,6 +230,7 @@ export const WEIGHTS = {
     "host-wire-state.test.mjs": 25.5,
     "http-command-boundaries.test.mjs": 0.6,
     "installed-package.test.mjs": 66,
+    "job-create-transport-end.test.mjs": 4,
     "journal-directory-state.test.mjs": 0.5,
     "journal-filing-readback.test.mjs": 6,
     "journal-filing-store.test.mjs": 6,
@@ -246,6 +247,7 @@ export const WEIGHTS = {
     "listing-create-pass-check.test.mjs": 0.5,
     "listing-deadline.test.mjs": 2.5,
     "listing-history-lanes.test.mjs": 2.5,
+    "listing-publication-agreement.test.mjs": 5.5,
     "listing-publish-session.test.mjs": 1.1,
     "listing-publish-stop.test.mjs": 3.2,
     "listing-stop-after-approval.test.mjs": 0.9,
@@ -311,6 +313,7 @@ export const WEIGHTS = {
     "payment-evidence-wallet-journal.test.mjs": 9.3,
     "payment-record-never-executed.test.mjs": 445,
     "payment-recovery.test.mjs": 580,
+    "payment-review-records.test.mjs": 4,
     "prepare-consumer.test.mjs": 5.8,
     "presentation-signing.test.mjs": 3.3,
     "prior-source-proofs.test.mjs": 1,
@@ -459,6 +462,7 @@ export const WEIGHTS = {
     "sr2-program-name.test.mjs": 0.5,
     "sr2-readback.test.mjs": 0.7,
     "sr2-receipt-verification.test.mjs": 1.1,
+    "sweep-report-problem.test.mjs": 3,
     "terminal-approval.test.mjs": 22.4,
     "terminal-session-payment.test.mjs": 11.3,
     "testnet-admission-binder.test.mjs": 0.5,
@@ -467,10 +471,12 @@ export const WEIGHTS = {
     "transport-readback.test.mjs": 8.7,
     "transport-reconciliation.test.mjs": 19.9,
     "transport-session-restore.test.mjs": 1.5,
+    "unpaid-assignment-records.test.mjs": 3,
     "unpaid-assignment.test.mjs": 166,
     "unpaid-commitment.test.mjs": 876,
     "unpaid-history.test.mjs": 6,
     "unpaid-line-retirement.test.mjs": 8,
+    "unpaid-recovery-rows.test.mjs": 2.5,
     "verified-payment-review.test.mjs": 19.1,
     "unsigned-commitment-save.test.mjs": 3.5,
     "unsigned-vet.test.mjs": 0.5,
@@ -559,8 +565,8 @@ export const WEIGHTS = {
     "seller-producers.test.mjs": 84,
     "stored-request.test.mjs": 1,
     "testnet-buy-buyer.test.mjs": 5,
-    // The cancel, guard, orders, proof, recovery and transfer weights come from a later complete hosted run and a run on
-    // our own server, where none of these files took more than 26 s.
+    // Cancel, guard, orders, proof, recovery and transfer use estimates based on a later
+    // complete hosted run and a local run. The guard weight includes extra time for CI.
     "testnet-buy-cancel.test.mjs": 10,
     "testnet-buy-cli.test.mjs": 2,
     "testnet-buy-command.test.mjs": 13,

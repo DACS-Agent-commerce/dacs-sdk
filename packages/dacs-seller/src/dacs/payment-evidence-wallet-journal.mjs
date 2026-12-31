@@ -139,6 +139,8 @@ import { paymentScopeRefused } from './seller-payment-resume.mjs';
 import { MAX_SIGNED_TRANSACTION_BYTES, TX_HASH, FEE_CEILING, object, nonceOf, heldDebitOs, signedCreateProblem } from './payment-evidence-signed-create.mjs';
 
 const LOCK_POLL_MS = 5;
+// How long a commit is tried again while another process reads the file.
+const COMMIT_WAIT_MS = 1_000;
 // One table per kind of journal; a file made for the other kind is refused.
 const TABLE_NAME = /^[a-z]+_creates$/;
 const EVIDENCE_TABLE = 'evidence_creates';
@@ -269,7 +271,19 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   // A crash releases it. Commit the signed bytes before any broadcast.
   db.exec('PRAGMA busy_timeout=0');
   let queue;
-  async function locked(change, wait, progress) {
+  // SQLite refuses a COMMIT as busy while another process reads the file, and keeps the transaction open. Only the COMMIT is tried
+  // again, so nothing is signed or sent twice. An immediate call waits here only once its request went out (`requested`).
+  async function commit(patient, checkWait) {
+    const deadline = performance.now() + COMMIT_WAIT_MS;
+    for (;;) {
+      try { db.exec('COMMIT'); return; }
+      catch (cause) { if (cause.code !== 'SQLITE_BUSY' || !patient || performance.now() >= deadline) throw cause; }
+      await delay(LOCK_POLL_MS);
+      // Ask after the wait, so that no commit follows a stop or a time limit that passed during it.
+      checkWait?.();
+    }
+  }
+  async function locked(change, wait, progress, requested) {
     const immediate = wait === true, checkWait = typeof wait === 'function' ? wait : undefined;
     network.assertWrite();
     if (immediate && queue) throw journalBusy();
@@ -291,7 +305,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
         }
       }
       const answer = await change();
-      db.exec('COMMIT'); begun = false;
+      await commit(!immediate || requested?.() === true, checkWait); begun = false;
       return answer;
     } catch (error) {
       if (begun) db.exec('ROLLBACK');
