@@ -1,4 +1,4 @@
-import { RESTAMPED_FIELDS, artifactValid, deliveryBindingValid, publicationScope, restampedOnly } from './artifact-publication-input.mjs';
+import { RESTAMPED_FIELDS, artifactValid, deliveryBindingValid, isDirectedVetMode, publicationScope, restampedOnly } from './artifact-publication-input.mjs';
 import { resolveWithDeadline } from '../util/bounded-resolution.mjs';
 import { createImmutableReadbacks } from '../util/immutable-readbacks.mjs';
 import { reportNativeRefusal } from '../dacs/native-observation-evidence.mjs';
@@ -89,6 +89,8 @@ export function createDevnetDemoArtifactAnchor(options) {
 function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,signer,buyerAccess=null,now=()=>Date.now(),vetMode:vetModeOption,binding,observeIdentity,runCreate,stopped,qualify,withheldReopen,evidenceResend,approvedCreateRequests=null,reconcileApprovals=null,proveUnanswered=async()=>null,journalRoom=null,passiveSource=null,readNetworkInfo=null,domainLatch},ports={}) {
   const vetMode=sellerFulfilmentVetModeOf(vetModeOption);
   if(vetMode===null) throw new TypeError('unsupported Vet mode');
+  // An ordinary seller trusts the wallet's journal: a signature is saved before the node sees it, so a request without one sent nothing.
+  const directed=isDirectedVetMode(vetModeOption);
   if(typeof runCreate!=='function') throw new TypeError('runCreate from createSellerCreatePass is required');
   if(typeof qualify!=='function') throw new TypeError('qualify from the seller composition is required');
   if(typeof stopped!=='function') throw new TypeError('stopped, the host\'s stop check, is required');
@@ -573,7 +575,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       const stored=await journal.get(keyFor(logicalAddress));
       if(!stored||canonicalize(stored)!==canonicalize(intent)) fail('approval_request_changed','the publication changed while its approval was asked; nothing was signed');
       let answer=ahead.answer, issueDomain=checker.domainFromRow(intent), entered=false;
-      const keyOpen=()=>keyMayHaveSigned(ahead.approval,entered,async()=>{const state=await snapshot();return state.addresses.has(logicalAddress)||Boolean(await signedIn(state,logicalAddress,intent.supersedes,NOT_SAID));});
+      const keyOpen=async()=>directed&&keyMayHaveSigned(ahead.approval,entered,async()=>{const state=await snapshot();return state.addresses.has(logicalAddress)||Boolean(await signedIn(state,logicalAddress,intent.supersedes,NOT_SAID));});
       if(answer?.error?.code==='sign-authorization-open') {
         await journal.put(keyFor(logicalAddress),{...intent,stage:unaskedStage,error:'sign-authorization-open'});
         return {status:'indeterminate',reason:`sign-authorization-open: ${answer.error.message ?? 'another write holds this wallet nonce'}`.slice(0,240),noResend:true};
@@ -620,7 +622,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
         const operation=operationOf(keyFor(logicalAddress),intent.supersedes), resumesUnsigned=resumeRouteKinds(DACS_SELLER_HTTP_PATHS.payments).includes(artifactKind)
           &&(await judgeSigned(await readHistory(),{lane:nativeWalletLaneKey(sourceCapability.pins,owner),address:owner,operationId:operation.operationId,neverAsked:true})).verdict===UNSIGNED;
         networkGuard.assertWrite();
-        const marked=reconcileApprovals===null||artifactKind==='Listing'; // The policy ledger has no line of these key calls (unanswered).
+        const marked=directed&&(reconcileApprovals===null||artifactKind==='Listing'); // The policy ledger has no line of these key calls (unanswered).
         answer=await runCreate({...operation,lane:SELLER_WALLET_LANE,operationClass,currentAuthorization,approvalRef:ahead.approval,resumesUnsigned},
           async()=>{
             if(recheck) {

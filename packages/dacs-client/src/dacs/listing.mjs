@@ -78,7 +78,7 @@ function assertListingDraft(draft) {
 
 /**
  * Whether `value` is a whole signed Listing. It says nothing about who signed it or whether its signature verifies.
- * An ordinary order takes the Phase 0 shape, within the size limit. `twoSided: true` checks the whole envelope, at any size.
+ * An ordinary order takes the Phase 0 check of the draft, which sets no size limit. `twoSided: true` checks the whole envelope.
  */
 export function isSignedListing(value, { twoSided = false } = {}) {
   if (!twoSided) {

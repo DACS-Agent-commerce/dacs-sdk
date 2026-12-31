@@ -48,27 +48,41 @@ test('completed wire payment alone holds the allocation until verified delivery'
   assert.equal(w.current().state, 'released');
 });
 
-for (const [label, frees, change = {}, state = 'refused', claim = false] of [
-  ['an ended order with the full unpaid proof', true],
-  ['an order whose session is still open', false, { contextSessionState: () => null }],
-  ['no wire reader', false, { wireOperationView: () => null }],
-  ['a payment that the seller recorded', false, { holdsPayment: () => true }],
-  ['a paid order', false, { readPaymentState: () => ({ started: true, paid: true }) }],
-  ['an unfinished report', false, {}, 'reserving'],
-  ['a claimed transfer', false, {}, 'refused', true],
-]) test('a refused payment report beside ' + label + (frees ? ' does not keep the place' : ' frees nothing'), t => {
+for (const [label, proven, released, change = {}, state = 'refused', claim = false] of [
+  ['an ended order with the full unpaid proof', true, true],
+  ['an order whose session is still open', false, false, { contextSessionState: () => null }],
+  ['no wire reader', false, true, { wireOperationView: () => null }],
+  ['a payment that the seller recorded', false, true, { holdsPayment: () => true }],
+  ['a paid order', false, true, { readPaymentState: () => ({ started: true, paid: true }) }],
+  ['an unfinished report', false, true, {}, 'reserving'],
+  ['a claimed transfer', false, true, {}, 'refused', true],
+]) {
+  const title = 'a refused payment report beside ' + label;
+  test(title + (released ? ' returns the ordinary allocation' : ' keeps the ordinary allocation'), t => {
+    const w = paymentReport(t, 'ordinary', change, state, claim);
+    assert.equal(w.finished(), proven);
+    w.cleanup();
+    assert.equal(w.current().state, released ? 'released' : 'live');
+  });
+  test(title + ' frees nothing on a two-sided order', t => {
+    const w = paymentReport(t, 'two-sided', change, state, claim);
+    assert.equal(w.finished(), false);
+    w.cleanup();
+    assert.deepEqual(w.current(), w.allocation);
+  });
+}
+
+function paymentReport(t, kind, change, state, claim) {
   const w = fixture(t, { contextSessionState: () => 'aborted-by-self', wireOperationView: () => ({ state: 'none' }),
-    retainsCommitmentWork: () => false, holdsPayment: () => false, retainsOrder: () => true, ...change });
+    retainsCommitmentWork: () => false, holdsPayment: () => false, retainsOrder: () => true, ...change }, kind);
   const { db } = sellerStoreInternals(w.store);
   db.prepare('INSERT INTO kit_job_owners(job, buyer, seller, pin) VALUES (?, ?, ?, ?)').run(w.jobId, 'buyer', 'seller', canonicalize(listingPin));
   db.prepare('INSERT INTO kit_job_holds VALUES (?, ?, ?, ?, 0)').run(w.jobId, 'buyer', 'seller', canonicalize(listingPin));
   db.prepare('INSERT INTO kit_reservations VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 1, ?, NULL, 1)')
     .run('report', 'buyer', w.jobId, 'a'.repeat(64), paths.payments, 'general', 'a'.repeat(64), state);
   if (claim) db.prepare('INSERT INTO kit_payment_transactions VALUES (?, ?, ?)').run('c'.repeat(64), w.jobId, 'a'.repeat(64));
-  assert.equal(w.finished(), frees);
-  w.cleanup();
-  assert.equal(w.current().state === 'released', frees);
-});
+  return w;
+}
 
 test('a return after the final payment answer gives the place of an ordinary order back, and of no other order', t => {
   for (const [kind, freed] of [['ordinary', true], ['two-sided', false], ['unreadable', false]]) {
@@ -116,13 +130,13 @@ test('an exact allocation id and revision cannot return units while work remains
   assert.deepEqual(w.current(), w.allocation);
 });
 
-for (const [label, frees, { operator = true, twoSided = false, paid = false, answered = false } = {}] of [
-  ['an ordinary order on the operator\'s own word', true],
-  ['an ordinary order whose reader is not the operator\'s', false, { operator: false }],
-  ['a two-sided order', false, { twoSided: true }],
-  ['a paid ordinary order', false, { paid: true }],
-  ['an ordinary order with an answered commitment', false, { answered: true }],
-]) test(`after its closure is saved and the reader names nothing more, ${label} ${frees ? 'gives back' : 'keeps'} its place`, t => {
+for (const [label, ended, released, { operator = true, twoSided = false, paid = false, answered = false } = {}] of [
+  ['an ordinary order on the operator\'s own word', true, true],
+  ['an ordinary order whose reader is not the operator\'s', false, true, { operator: false }],
+  ['a two-sided order', false, false, { twoSided: true }],
+  ['a paid ordinary order', false, true, { paid: true }],
+  ['an ordinary order with an answered commitment', false, false, { answered: true }],
+]) test(`after its closure is saved and the reader names nothing more, ${label} ${released ? 'gives back' : 'keeps'} its place`, t => {
   const session = { state: 'aborted-by-self' };
   let committed = true;
   const w = fixture(t, { operatorEndsSessions: operator, contextSessionState: () => session.state,
@@ -134,7 +148,7 @@ for (const [label, frees, { operator = true, twoSided = false, paid = false, ans
   assert.equal(sessionState({ jobId: w.jobId }), 'aborted-by-self');
   assert.deepEqual(w.current(), w.allocation, 'commitment work keeps the units when the closure is saved');
   committed = false; session.state = null;
-  assert.equal(paymentMayBeOpen(w.jobId), !frees);
+  assert.equal(paymentMayBeOpen(w.jobId), !ended);
   w.cleanup();
-  assert.equal(w.current().state === 'released', frees);
+  assert.equal(w.current().state, released ? 'released' : 'live');
 });

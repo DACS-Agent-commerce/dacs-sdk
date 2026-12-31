@@ -194,16 +194,17 @@ test('buyer resumes an unmarked approved order beside a peer row without asking 
       reads.push(hash);
       return { ...seen, txHash: hash };
     }, 6) } }));
-  await assert.rejects(service.issueApprovalChallenge({ ...reopened.args(waiting), address: wallet }), { code: 'payment_state_unknown' });
+  await assert.rejects(service.issueApprovalChallenge({ ...reopened.args(waiting), address: wallet }), { code: 'unresolved_payment' });
   const operation = reopened.get(id);
   assert.equal(operation.status, 'approved');
-  assert.match(purchaseNext(operation), /do(n't| not) pay again/i);
+  // An unmarked order is an ordinary one: it has Phase 0's texts and waits for the wallet's earlier payment.
+  const preparing = /^Approved; the portal is preparing the wallet transaction/;
+  assert.match(purchaseNext(operation), preparing);
   const status = service.status('account', id);
-  assert.match(status.next, /do(n't| not) pay again/i);
-  assert.match(status.protocol.next, /do(n't| not) pay again/i);
-  assert.equal(status.approvalUrl, null);
-  const answer = await service.prepareHandoff(reopened.args(id));
-  assert.equal(answer.payload, null);
+  assert.match(status.next, preparing);
+  assert.match(status.protocol.next, /The handoff is issued once/);
+  assert.ok(status.approvalUrl.includes(`/portal/purchase/${id}#`), 'the approved order keeps its link');
+  await assert.rejects(service.prepareHandoff(reopened.args(id)), { code: 'unresolved_payment' });
   assert.equal(reopened.coordinates.get(id), null);
   assert.equal(reopened.event(id, 'payment_handoff').length, 0);
   assert.equal(reopened.stats.nonce, 0);

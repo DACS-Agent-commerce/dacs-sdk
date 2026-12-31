@@ -51,28 +51,15 @@ async function runChild(directory, { waitExit = true, expectKill = false, onRead
   return { child, exit, message };
 }
 
-async function setupPreProposal(t) {
-  const { directory, file, directories } = makeDir(t);
-  saveStart(file, { mode: 'setup-pre-proposal', stage: 'setup', directories });
-  const { message } = await runChild(directory, { expectKill: true, t });
-  return { directory, file, directories, ...message };
+// A two-sided order whose checks both passed and whose Agreement is not planned yet, opened by the next program.
+async function updatedBeforeProposal(t, step) {
+  const { directory } = makeDir(t), start = (name) => once(fork(new URL('./helpers/two-sided-update-child.mjs', import.meta.url), [directory, name]), 'exit');
+  assert.deepEqual(await start('context'), [null, 'SIGKILL'], 'context');
+  assert.deepEqual(await start(step), [0, null], step);
 }
 
-test('both sides updated before proposal continue a kept TP-2 admission to paid and delivered with one signature', async (t) => {
-  const s = await setupPreProposal(t);
-  saveStart(s.file, { mode: 'both', stage: 'pre-proposal', keepEarlier: true, killAtEnd: true, earlier: s.earlier, railAuthority: s.railAuthority,
-    sourceBinding: s.sourceBinding, now: s.now, order: s.order, directories: s.directories, presentationSignature: s.presentationSignature, answers: s.answers });
-  const { message } = await runChild(s.directory, { expectKill: true, t });
-  assert.equal(message.delivered, true);
-});
-
-test('both sides updated before proposal refuse an unkept TP-2 admission and leave purchase unchanged', async (t) => {
-  const s = await setupPreProposal(t);
-  saveStart(s.file, { mode: 'both', stage: 'pre-proposal', keepEarlier: false, earlier: s.earlier, railAuthority: s.railAuthority,
-    sourceBinding: s.sourceBinding, now: s.now, order: s.order, directories: s.directories, presentationSignature: s.presentationSignature, answers: s.answers });
-  const { message } = await runChild(s.directory, { t });
-  assert.equal(message.refused, true);
-});
+test('an update before proposal closes a kept TP-2 order unpaid, with no plan and no signature', (t) => updatedBeforeProposal(t, 'updated'));
+test('an update before proposal refuses an unkept TP-2 order and leaves the purchase unchanged', (t) => updatedBeforeProposal(t, 'not kept'));
 
 test('sessionAdmissionProblem binds saved admissions only to active or kept purchase profiles', () => {
   const buyer = 'did:demos:agent:' + 'a'.repeat(64), seller = 'did:demos:agent:' + 'b'.repeat(64);

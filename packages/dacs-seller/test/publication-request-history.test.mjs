@@ -14,8 +14,8 @@ async function publications() {
   return [listingRecord(seller), buyerVet, commitment, delivery, evidence];
 }
 
-async function publication(input) {
-  const w = await anchorFixture({ artifactKinds: [input.artifactKind] });
+async function publication(input, vetMode) {
+  const w = await anchorFixture({ artifactKinds: [input.artifactKind], vetMode });
   const publish = (options) => w.open().publish({ ...input, ...options });
   const row = async () => (await w.journal.entries()).find(([key]) => key.startsWith('demo/artifact/'))[1];
   w.controls.request = () => assert.fail('the approval ended before the wallet request');
@@ -77,22 +77,24 @@ test('each publication records a possible wallet request before the call and kee
   }
 });
 
-test('a Listing approval waits for the current intent across overlapping publications', async () => {
-  const w = await publication(listingRecord(seller));
+for (const vetMode of [undefined, 'counterparty']) test(`a Listing approval waits for the current intent across overlapping publications${vetMode ? ' of a two-sided seller' : ''}`, async () => {
+  const w = await publication(listingRecord(seller), vetMode);
   let calls = 0;
   w.controls.request = () => { calls++; throw new Error('TEST request interrupted'); };
   w.controls.approval = async () => {
     w.controls.approval = undefined;
     await assert.rejects(w.publish(), /TEST request interrupted/);
     w.controls.approval = () => { throw new Error('TEST approval interrupted'); };
-    const { status, reason } = await w.publish();
-    assert.equal(status, 'indeterminate');
-    assert.match(reason, /^the wallet did not answer for Listing /);
+    if (vetMode) {
+      const { status, reason } = await w.publish();
+      assert.equal(status, 'indeterminate');
+      assert.match(reason, /^the wallet did not answer for Listing /);
+    } else await assert.rejects(w.publish(), /TEST approval interrupted/);
     w.controls.approvalAnswer = refusal('user_rejected');
   };
   await assert.rejects(w.publish(), { code: 'approval_request_changed' });
   const retained = await w.row();
-  assert.deepEqual([calls, retained.stage, retained.asked, askedOf(retained)], [1, 'intent', true, 'unanswered']);
+  assert.deepEqual([calls, retained.stage, retained.asked, askedOf(retained)], [1, 'intent', true, vetMode ? 'unanswered' : NOT_SAID]);
 });
 
 test('a Listing waits for the request mark to be saved before calling the wallet', async () => {

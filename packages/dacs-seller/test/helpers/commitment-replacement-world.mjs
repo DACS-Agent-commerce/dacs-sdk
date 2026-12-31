@@ -46,10 +46,11 @@ function writesIn(file) {
  * throws by default. `w.row()` is the order's saved row as [key, row]. `lost: false` leaves the first commitment unmade. `journals`
  * replaces the memory journals; `recorded` signs with the SDK's edits and keeps the approvals; with `directory`, what was signed and sent is kept there, and a world whose `journals` already hold the
  * refused commitment goes on from it. `policy` opens the anchor as a seller in policy mode does, whose ledger and not the saved row says that
- * the key was asked: a row left by a stop at the key then has no request mark and is asked for again.
+ * the key was asked: a row left by a stop at the key then has no request mark and is asked for again. `vetMode` 'counterparty' opens it as the
+ * two-sided seller does, which marks its request; an ordinary seller, the default, does not.
  */
-export async function replacementWorld({ lost = true, journals = {}, time = START, directory = null, recorded = false, policy = false, stop = (point) => { throw new Error(`TEST the process ended: ${point}`); } } = {}) {
-  const clock = { time }, w = await anchorFixture({ signRpc: async () => 'TEST rpc authentication', now: () => clock.time, ...journals });
+export async function replacementWorld({ lost = true, journals = {}, time = START, directory = null, recorded = false, policy = false, vetMode, stop = (point) => { throw new Error(`TEST the process ended: ${point}`); } } = {}) {
+  const clock = { time }, w = await anchorFixture({ signRpc: async () => 'TEST rpc authentication', now: () => clock.time, vetMode, ...journals });
   const { writes: keyed, add: addKeyed } = writesIn(directory && join(directory, 'keyed.jsonl')), { writes: chain, add: addSent } = writesIn(directory && join(directory, 'chain.jsonl'));
   const row = async () => (await w.journal.entries()).find(([, value]) => value?.input?.logicalAddress === ADDRESS);
   const kept = (await row())?.[1], keptHash = kept?.supersedes?.hash ?? kept?.hash ?? (await w.journal.get('demo/wallet/lane'))?.hash;

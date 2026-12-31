@@ -38,6 +38,8 @@ const imports = {
   watchDelivery: (_, work) => work(),
   createRefusalDiagnostics: () => () => null, writeDiagnosticLine: undefined, boundedCall: (fn) => Promise.resolve(fn()),
   COSIGNATURE_ANSWER: undefined, isFinalPaymentAnswer: undefined, paymentTxHash: undefined, signSessionAnswer: undefined,
+  // These sellers keep no two-sided order.
+  twoSidedProfile: () => false,
   LatePaymentRefusal: class LatePaymentRefusal extends Error {},
 };
 const modules = new Map();

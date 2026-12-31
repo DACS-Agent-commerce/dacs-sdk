@@ -454,8 +454,8 @@ const signaturesIn = (file) => eventsIn(file).at(-1).events.filter((event) => ev
 // the address stays unpublished and that signature holds the wallet even before a transport row exists.
 const CUTS = {
   blocks: {}, proof: {}, 'between the rows': {}, released: {}, prepared: {}, approved: {},
-  // The key signed and the history does not say so: a signed transaction may exist, so the write is held and nothing is signed again.
-  unrecorded: { signed: 2, sends: 1, wait: 1000, end: 'indeterminate', state: 'free', recorded: 0 },
+  // The key signed and the history does not say so: the bytes never left the process, and the next publish signs.
+  unrecorded: { signed: 2, signatures: 3, wait: 1000 },
   signed: { signed: 2, sends: 1, wait: GAP, end: 'indeterminate', state: 'held' },
   kept: { signed: 2, sends: 1, wait: GAP, end: 'indeterminate', state: 'held' },
   // Read back as included: the wallet row it left is finished by the next write, and the status names it until then.
@@ -477,12 +477,17 @@ const databasesIn = (directory) => filesIn(directory).filter((path) => readFileS
 const signedIn = (row) => { const { bytes } = JSON.parse(row); return { bytes, ...JSON.parse(Buffer.from(bytes, 'base64').toString()) }; };
 // Whether `text` holds anything of the signed transaction `tx`: its hash, its signature or its recorded bytes.
 const holdsAny = (text, tx) => [tx.hash, tx.signature.data.replace(/^0x/, ''), tx.bytes].some((part) => text.includes(part));
-const UNANSWERED = /^the wallet did not answer for Listing .* so a signed transaction may exist\. It is held and nothing is signed again/;
-// The saved intent without the closing block that the hold's own proof may save beside it.
-const heldIntent = async (w) => { const intent = { ...await w.intent() }; delete intent.unansweredBlock; return intent; };
+// What a second signature of a write must repeat: everything but the time and, after another write of the wallet, the account number
+// with the storage address derived from it, which its edits name too.
+const repeated = (signed, { renumbered = false } = {}) => {
+  const { nonce, to, ...content } = signed;
+  delete content.timestamp;
+  const [kind, { storageAddress, ...write }] = content.data, same = { ...content, data: [kind, write] };
+  return renumbered ? JSON.parse(JSON.stringify(same).replaceAll(storageAddress, 'TEST-its-address')) : { ...same, nonce, to, storageAddress };
+};
 
 test('a crash at any point of a release makes one replacement', { timeout: 5 * ROW_TIMEOUT_MS }, async (t) => {
-  for (const [cut, { signed = 1, signatures = 2, sends = 2, wait = 0, end = 'present', state = 'free', recorded = 1 }] of Object.entries(CUTS)) {
+  for (const [cut, { signed = 1, signatures = 2, sends = 2, wait = 0, end = 'present', state = 'free' }] of Object.entries(CUTS)) {
     const { directory, stateFile, logFile } = await crashAt(t, cut);
     assert.equal(signaturesIn(logFile), signed, `${cut}: signed before the crash`);
     const w = await lostWorld(t, { next: 'lands', directory, node: replayNode(stateFile), options: { journalMode: 'open' },
@@ -492,7 +497,6 @@ test('a crash at any point of a release makes one replacement', { timeout: 5 * R
     for (let run = 0; run < 2; run += 1) {
       const { status, reason } = await w.publish();
       assert.equal(status, end, `${cut}: run ${run}`);
-      if (cut === 'unrecorded') assert.match(reason, UNANSWERED);
       if (cut === 'kept') assert.match(reason, /\(pending: it was signed and no record says that it was sent\)/);
       if (cut === 'signed') assert.match(reason, /^the replacement [0-9a-f]{64} was signed and no record says that it was sent; it is not signed again, a person must decide$/);
     }
@@ -506,7 +510,7 @@ test('a crash at any point of a release makes one replacement', { timeout: 5 * R
       assert.deepEqual([report.write.kind, report.write.hash, report.write.nonce], ['Listing', tx.hash, tx.content.nonce]);
     }
     if (cut === 'sent') assert.equal(w.approvals(), 0, 'the recorded approval covers the exact resend');
-    assert.equal(await w.signedAs(`demo/replacement/${lost.hash}`), recorded, `${cut}: the recorded signatures of the replacement`);
+    assert.equal(await w.signedAs(`demo/replacement/${lost.hash}`), 1, `${cut}: one signed replacement`);
     if (end === 'present') await assertReplacedOnce(w, lost, cut);
     else assert.equal((await w.intent()).supersedes.hash, lost.hash, cut);
     for (const row of await w.rows(lost.hash)) assert.equal(row.stage, 'failed', `${cut}: both rows are finished`);
@@ -514,56 +518,34 @@ test('a crash at any point of a release makes one replacement', { timeout: 5 * R
   }
 });
 
-test('a replacement whose signature nobody has after a crash is held at its account number and not signed again', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+test('a replacement signed again after a crash takes the same account number as the signature nobody has', { timeout: ROW_TIMEOUT_MS }, async (t) => {
   const { directory, stateFile, logFile, output } = await crashAt(t, 'unrecorded'), row = eventsIn(logFile).at(-1).row.find((text) => text.startsWith('{')), first = signedIn(row);
   for (const path of [...filesIn(directory), stateFile]) assert.equal(holdsAny(readFileSync(path, 'latin1'), first), false, `${path} holds nothing of the first signature`);
   assert.equal(holdsAny(output, first), false, 'nothing of it was printed');
   const w = await lostWorld(t, { next: 'lands', directory, node: replayNode(stateFile), options: { journalMode: 'open' } }), [lost] = w.node.broadcasts;
   w.clock.time += 1000;
-  for (let run = 0; run < 2; run += 1) {
-    const { status, reason } = await w.publish();
-    assert.equal(status, 'indeterminate');
-    assert.match(reason, UNANSWERED);
-    w.clock.time += 1000;
-  }
+  assert.equal((await w.publish()).status, 'present');
+  const second = w.node.broadcasts[1];
   assert.equal(JSON.parse(row).operationId, `demo/replacement/${lost.hash}`);
-  assert.equal((await w.intent()).transaction.content.nonce, first.content.nonce);
-  assert.deepEqual([w.approvals(), w.effects(), await w.signedAs(`demo/replacement/${lost.hash}`)], [0, [0, 1], 0], 'nothing is asked, signed or sent');
+  assert.equal(await w.signedAs(`demo/replacement/${lost.hash}`), 1, 'the same operation signed it');
+  assert.notEqual(second.hash, first.hash);
+  assert.equal(second.content.nonce, first.content.nonce, 'the chain can only ever execute one of the two');
+  assert.deepEqual(repeated(second.content), repeated(first.content), 'only the time of the write differs');
 });
 
-test('a crash before recording a replacement signature cannot move the operation to another number', { timeout: ROW_TIMEOUT_MS }, async t => {
-  const { directory, stateFile, logFile } = await crashAt(t, 'unrecorded');
-  const { operationId } = JSON.parse(eventsIn(logFile).at(-1).row.find(text => text.startsWith('{')));
-  const w = await lostWorld(t, { next: 'lands', directory, node: replayNode(stateFile), options: { journalMode: 'open' } });
-  const intent = await w.intent();
-  assert.equal(operationId, `demo/replacement/${intent.supersedes.hash}`);
-  w.spend();
-  await w.world.restart();
-  w.clock.time += 1000;
-  assert.equal((await w.publish()).status, 'indeterminate');
-  assert.deepEqual(await heldIntent(w), intent);
-  assert.deepEqual([w.approvals(), w.effects(), await w.signedAs(operationId)], [0, [0, 1], 0]);
-});
-
-test('after a crash with an unrecorded signature a different Listing conflicts and the original stays held when its number is spent', { timeout: ROW_TIMEOUT_MS }, async (t) => {
-  const { directory, stateFile, logFile } = await crashAt(t, 'unrecorded');
-  const row = eventsIn(logFile).at(-1).row.find(text => text.startsWith('{'));
-  const { operationId } = JSON.parse(row), first = signedIn(row);
+test('after a crash with an unrecorded signature the same Listing is signed under the next free number and another one is not', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+  const { directory, stateFile, logFile } = await crashAt(t, 'unrecorded'), first = signedIn(eventsIn(logFile).at(-1).row.find((text) => text.startsWith('{')));
   const w = await lostWorld(t, { next: 'lands', directory, node: replayNode(stateFile), options: { journalMode: 'open' } }), [lost] = w.node.broadcasts;
-  const intent = await w.intent();
-  assert.equal(operationId, `demo/replacement/${lost.hash}`);
-  assert.equal(intent.supersedes.hash, lost.hash);
-  assert.equal(intent.transaction.content.nonce, first.content.nonce);
   w.clock.time += 1000;
   const other = await settled(publishListing(w.world, { ...w.listing, artifact: fixtureListing(w.world.signer, { now: T0 + 1000 }) }, () => true));
   assert.equal(other.code, 'conflict');
   assert.deepEqual([w.effects(), w.approvals()], [[0, 1], 0], 'another Listing asks and signs nothing');
   w.spend();
-  assert.equal(w.node.nonce, first.content.nonce);
-  await w.world.restart();
-  assert.equal((await w.publish()).status, 'indeterminate');
-  assert.deepEqual(await heldIntent(w), intent);
-  assert.deepEqual([w.approvals(), w.effects(), await w.signedAs(operationId)], [0, [0, 1], 0]);
+  assert.equal((await w.publish()).status, 'present');
+  const second = w.node.broadcasts[1];
+  assert.equal(second.content.nonce, first.content.nonce + 1);
+  assert.equal(await w.signedAs(`demo/replacement/${lost.hash}`), 1, 'the same operation signed it');
+  assert.deepEqual(repeated(second.content, { renumbered: true }), repeated(first.content, { renumbered: true }), 'only the time and the number of the write differ');
 });
 
 // The transactions the transport's journal in `directory` records as signed, read by a connection of its own.

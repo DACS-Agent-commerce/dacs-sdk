@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
+import { register } from 'node:module';
+import '../../../test/wire/privateProfile.mjs';
 import { nodeTests } from '../../../test/ingress/consumers/node-tests.mjs';
 import { prepareSdk } from '../../../test/ingress/consumers/sdk.mjs';
-import { resultsDir } from '../../../test/ingress/result-rows.mjs';
+import { resultRun } from '../../../test/ingress/result-rows.mjs';
 
-if (!resultsDir()) await import('../../../test/ingress/consumers/source-client.mjs');
+// The seller doctor selects its profile check independently of the SDK's wire revision.
+const run = resultRun('sdk-seller');
+register('../../../test/kit-client/whole-purchase-mode.mjs', import.meta.url, {
+  data: { only: 'host', sellerRoot: run?.packageRoot },
+});
+if (!run) await import('../../../test/ingress/consumers/source-client.mjs');
 const { createSellerAgentClient, SellerRefusedError } = await import('../src/dacs/seller-http.mjs');
 const { exchange } = await import('./helpers/d5-http-fixture.mjs');
 const { PATHS, proposeJob, world } = await import('./helpers/wire-routes-world.mjs');

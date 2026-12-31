@@ -213,7 +213,7 @@ Two more active methods exist only on a service built with the two-sided check.
 `issueContinueChallenge` gives the buyer the text to sign to go on with a two-sided purchase after a restart.
 `continuePurchase` takes that signature once, lets the restarted program go on with the purchase and pays nothing.
 
-Active: `sendApprovedStep`, `prepare`, `acknowledgePaidOrders`, `issueApprovalChallenge`, `approve`, `prepareHandoff`, `closeBeforePayment`, `nativePaymentLane`, `reportWalletResult`, `cancel`, `retireUnsentAgreementPlan`, `agreementBeginRequest`, `agreementBeginAccept`, `agreementIdentity`, `agreementDelegation`, `agreementIdentityAccept`, `agreementContextAccept`, `vetStep`, `agreementPlan`, `agreementSubmit`, `completionRequest`, `completionCountersign`, `protocolRecheck`, `settleRetainedPayment`, `settleRetainedAgreement`
+Active: `sendApprovedStep`, `prepare`, `acknowledgePaidOrders`, `issueApprovalChallenge`, `approve`, `prepareHandoff`, `closeBeforePayment`, `nativePaymentLane`, `reportWalletResult`, `cancel`, `retireUnsentAgreementPlan`, `agreementBeginRequest`, `agreementBeginAccept`, `agreementIdentity`, `agreementDelegation`, `agreementIdentityAccept`, `agreementContextAccept`, `vetStep`, `agreementPlan`, `agreementSubmit`, `completionRequest`, `completionCountersign`, `protocolRecheck`, `settleRetainedPayment`, `settleRetainedAgreement`, `issueContinueChallenge` and `continuePurchase` (two-sided service only)
 
 
 Give `protocol` the very object that `createProtocolPurchases` returned, not a copy, a spread or a wrapper of it. With any other object,

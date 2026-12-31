@@ -28,7 +28,7 @@ async function assertSentOnce(w, createdAt) {
 }
 
 // What the key signed before the stop.
-for (const [point, signed] of Object.entries({ 'after the save': 0, 'while the operator is asked': 0 })) {
+for (const [point, signed] of Object.entries({ 'after the save': 0, 'while the operator is asked': 0, 'when the key is asked': 0, 'after the signature': 1 })) {
   test(`a commitment's replacement stopped ${point} goes out once with its saved content an hour later`, async () => {
     const w = await replacementWorld();
     w.cut(point);
@@ -56,8 +56,8 @@ for (const [point, signed] of Object.entries({ 'after the save': 0, 'while the o
 }
 
 for (const [point, signed] of Object.entries({ 'when the key is asked': 0, 'after the signature': 1 })) {
-  test(`a commitment's replacement stopped ${point} is held at its number, and the key is not asked again`, async () => {
-    const w = await replacementWorld();
+  test(`a two-sided commitment's replacement stopped ${point} is held at its number, and the key is not asked again`, async () => {
+    const w = await replacementWorld({ vetMode: 'counterparty' });
     w.cut(point);
     assert.match((await settled(w.publish())).error?.message, /TEST the process ended/);
     const [, saved] = await w.row();
@@ -83,7 +83,7 @@ test('a replacement whose save fails asks nobody, and the next request makes it 
 
 test('a request with the saved record publishes the saved write too, and is answered with it', async () => {
   const w = await replacementWorld(), artifact = await w.artifact('01ARZ3NDEKTSV4RRFFQ69G5FAW');
-  w.cut('while the operator is asked');
+  w.cut('after the signature');
   await settled(w.publish());
   w.clock.time += HOUR_MS;
   const [, { input }] = await w.row();
@@ -199,20 +199,12 @@ for (const [beside, [held, rowsOf]] of Object.entries(BESIDE)) {
   });
 }
 
-/** The saved row as releases before the request mark left it: at most `asked` says that the wallet may have been asked. */
-async function savedBeforeMark(w) {
-  const [key, { requestState, ...row }] = await w.row();
-  assert.equal(requestState, 'entered');
-  await w.journal.put(key, row);
-  return [key, row];
-}
-
 test('a row of an older release is published when it holds the content, and held when it does not', async () => {
   const stopped = async (change) => {
     const w = await replacementWorld();
     w.cut('when the key is asked');
     await settled(w.publish());
-    const [key, value] = await savedBeforeMark(w);
+    const [key, value] = await w.row();
     delete value.signatureDomain;
     delete value.asked;
     change(value);
@@ -248,7 +240,7 @@ test('a saved write that cannot be built again as it was is held, and a used num
   const held = await replacementWorld();
   held.cut('when the key is asked');
   await settled(held.publish());
-  const [key, value] = await savedBeforeMark(held);
+  const [key, value] = await held.row();
   value.transaction.content.amount = 1;
   await held.journal.put(key, value);
   const { error } = await settled(held.publish());
@@ -258,7 +250,7 @@ test('a saved write that cannot be built again as it was is held, and a used num
   const w = await replacementWorld();
   w.cut('after the signature');
   await settled(w.publish());
-  const [, saved] = await savedBeforeMark(w);
+  const [, saved] = await w.row();
   w.controls.nonce = 1;
   w.clock.time += HOUR_MS;
   const used = await settled(w.publish());
@@ -274,7 +266,7 @@ test('a used number gives the saved record a new write (Phase 0)', async () => {
   await settled(w.publish());
   // A node that is behind gives an earlier number: nothing is saved over the write at the later one.
   w.controls.nonce = 0;
-  const [, saved] = await savedBeforeMark(w), behind = await settled(w.publish());
+  const [, saved] = await w.row(), behind = await settled(w.publish());
   assert.deepEqual([behind.error?.code, w.asked.length, (await w.row())[1]], ['indeterminate', 1, saved], behind.error?.message);
   w.controls.nonce = 2;
   w.clock.time += HOUR_MS;
@@ -285,7 +277,7 @@ test('a used number gives the saved record a new write (Phase 0)', async () => {
 
 test('a first commitment that was never signed still takes the time of the request', async () => {
   const w = await replacementWorld({ lost: false });
-  w.cut('while the operator is asked');
+  w.cut('when the key is asked');
   await settled(w.publish());
   w.clock.time += HOUR_MS;
   assert.equal((await w.publish()).status, 'present');
@@ -312,7 +304,7 @@ for (const stage of ['closing', 'unsigned', 'intent']) {
     const w = await replacementWorld();
     w.cut(stage === 'intent' ? 'when the key is asked' : 'while the operator is asked');
     await settled(w.publish());
-    const [key, saved] = stage === 'intent' ? await savedBeforeMark(w) : await w.row();
+    const [key, saved] = await w.row();
     if (stage !== 'intent') await w.journal.put(key, { ...saved, stage, error: stage === 'closing' ? 'operator_closing' : 'wallet-refused' });
     w.source.transportBinding = { endpoint: 'https://other.invalid' };
     w.clock.time += HOUR_MS;
@@ -400,7 +392,7 @@ for (const stop of ['signature-domain-changed', 'nonce-lane-changed-issue', 'non
     w.controls.readNetworkInfo = async () => info(false);
     w.cut('when the key is asked');
     assert.match((await settled(w.publish())).error?.message, /TEST the process ended/);
-    const [key, saved] = await savedBeforeMark(w);
+    const [key, saved] = await w.row();
     assert.deepEqual([saved.stage, saved.transaction.content.nonce], ['intent', 1]);
     let bOutcome, restore = () => {};
     if (stop === 'signature-domain-changed') {
@@ -517,7 +509,7 @@ test('the wallet request stays recorded through preparation, issue and verificat
   const w = await replacementWorld(), { put } = w.journal, stages = [];
   w.cut('when the key is asked');
   await assert.rejects(w.publish(), /TEST the process ended/);
-  assert.equal((await savedBeforeMark(w))[1].asked, true);
+  assert.equal((await w.row())[1].asked, true);
   w.journal.put = async (key, row) => {
     if (row.supersedes) {
       assert.equal(row.asked, true, row.stage);
@@ -547,7 +539,7 @@ test('a declined replacement retains the earlier intent and the operator decisio
   const w = await replacementWorld();
   w.cut('after the signature');
   await assert.rejects(w.publish(), /TEST the process ended/);
-  const [key, row] = await savedBeforeMark(w);
+  const [key, row] = await w.row();
   delete row.asked;
   await w.journal.put(key, row);
   w.controls.approvalAnswer = { success: false, error: { code: 'user_rejected' } };

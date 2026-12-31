@@ -119,7 +119,7 @@ export { TWO_SIDED_PURCHASE_SCHEMA } from './purchase-state-schema.mjs';
 export { composePurchaseChecks } from './host/purchase-checks.mjs';
 /** returns the existing transfer journal key string for a pinned buyer network and wallet; it performs no reads or writes. */
 export { transferClaimsKey } from './wallet/devnet-native-transport.mjs';
-/** composeBuyerTwoSided(input) resolves to { purchaseChecks, twoSidedVet, close, startCatchUp } and rejects with OperationError for missing or mismatched local inputs. Composition sends no payment and signs nothing. */
+/** composeBuyerTwoSided(input) returns a promise of { purchaseChecks, twoSidedVet, close, startCatchUp } and rejects with OperationError for missing or mismatched local inputs. Composition sends no payment and signs nothing. */
 export { composeBuyerTwoSided } from './host/two-sided-composition.mjs';
 /** SEND_FOUND_PAYMENT_CLAIM, CREDENTIAL_TIME_UNKNOWN and OWN_LIST_UNREADABLE are constant values for found-payment claim sending (false) and buyer refusal messages; reading them has no side effects. */
 export { SEND_FOUND_PAYMENT_CLAIM, CREDENTIAL_TIME_UNKNOWN, OWN_LIST_UNREADABLE } from './purchases.mjs';

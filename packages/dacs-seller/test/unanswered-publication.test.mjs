@@ -18,7 +18,7 @@ const { buyerVet, commitment, delivery, evidence } = await jobRecords(seller, JO
 const listing = listingRecord(seller), KINDS = [listing, buyerVet, commitment, delivery, evidence];
 
 async function world(options) {
-  const w = await anchorFixture({ artifactKinds: KINDS.map(({ artifactKind }) => artifactKind), ...options }), asked = [];
+  const w = await anchorFixture({ artifactKinds: KINDS.map(({ artifactKind }) => artifactKind), vetMode: 'counterparty', ...options }), asked = [];
   w.controls.request = (request) => { asked.push(request.transaction.content.nonce); return w.answer?.() ?? refusal('wallet-refused'); };
   const rowOf = async (input) => (await w.journal.entries()).map(([, row]) => row).find((row) => row.input?.logicalAddress === input.logicalAddress);
   return Object.assign(w, { asked, rowOf, publish: (input) => w.open().publish(input) });
@@ -40,6 +40,19 @@ for (const input of KINDS) test(`a ${input.artifactKind} whose wallet request ne
   await assert.rejects(w.publish(other), { code: 'indeterminate' });
   assert.deepEqual([w.asked, w.captured.length], [[1], approvals], 'neither the operator nor the key is asked again');
   assert.deepEqual(await w.rowOf(input), row);
+});
+
+for (const vetMode of [undefined, 'tp1-g3-orchestrator']) test(`an ordinary seller asks again for a write whose request never answered, as in Phase 0 (mode ${vetMode ?? 'not named'})`, async () => {
+  for (const input of KINDS) {
+    const w = await world({ vetMode });
+    interrupted(w);
+    await assert.rejects(w.publish(input), /TEST the process ended/);
+    const row = await w.rowOf(input);
+    assert.deepEqual([row.stage, row.requestState, w.asked], ['intent', undefined, [1]], input.artifactKind);
+    w.answer = undefined;
+    assert.equal((await w.publish(input)).status, 'indeterminate');
+    assert.deepEqual([w.asked, (await w.rowOf(input)).requestState], [[1, 1], undefined], input.artifactKind);
+  }
 });
 
 test('the mark of an unanswered request holds its own write and says nothing of the one that replaces it', () => {

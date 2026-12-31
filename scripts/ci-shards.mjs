@@ -72,6 +72,7 @@ export const WEIGHTS = {
   seller: {
     "ingress-cli.test.mjs": 11,
     "ingress-directory-hint.test.mjs": 2,
+    "ingress-ordinary.test.mjs": 2.5,
     "abandoned-purchase.test.mjs": 1,
     "admission-docs.test.mjs": 0.5,
     "agent-construction.test.mjs": 5.9,
@@ -296,6 +297,7 @@ export const WEIGHTS = {
     "listing-stored-attempt-ordinary.test.mjs": 4,
     "lost-write-release.test.mjs": 114,
     "lost-write-resend.test.mjs": 3.6,
+    "lost-write-unanswered-two-sided.test.mjs": 14,
     "mutant-helper-verdicts.test.mjs": 133,
     "native-delivery-read-bounds.test.mjs": 0.9,
     "native-payment-evidence-consumer.test.mjs": 1,
@@ -738,6 +740,7 @@ export const WEIGHTS = {
     "session-replies-dispatch.test.mjs": 2,
     "session-replies-orders.test.mjs": 2,
     "two-sided-start-retention.test.mjs": 1,
+    "unanswered-default-two-sided.test.mjs": 2,
     "unanswered-publication.test.mjs": 6,
     "unreadable-order-budget.test.mjs": 1,
     // Files both lines timed carry the larger of the two weights.

@@ -325,7 +325,8 @@ test('seller doctor checks the profile at index 1 before seller-key and opens no
     import { runDoctor } from ${JSON.stringify(new URL('../src/cli/doctor.mjs', import.meta.url).href)};
     import { identityDouble } from ${JSON.stringify(new URL('./helpers/init-identity-fixture.mjs', import.meta.url).href)};
     import { SELLER_SEED } from ${JSON.stringify(new URL('./helpers/listing-publish-world.mjs', import.meta.url).href)};
-    const res = await runDoctor({ dataDirectory: ${JSON.stringify(healthyWorld.dataDirectory)}, stdout: { write() {} }, identity: identityDouble(SELLER_SEED) });
+    import { runDoctorWith } from ${JSON.stringify(new URL('./helpers/doctor-world.mjs', import.meta.url).href)};
+    const res = await runDoctorWith({ dataDirectory: ${JSON.stringify(healthyWorld.dataDirectory)}, runDoctor, identity: identityDouble(SELLER_SEED) });
     process.stdout.write(JSON.stringify(res.context.checks.map((c) => c.name)));
   `], { encoding: 'utf8' });
   assert.equal(ordinaryChild.status, 0, ordinaryChild.stderr);

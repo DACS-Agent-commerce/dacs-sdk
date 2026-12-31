@@ -52,12 +52,12 @@ export async function nodeReader(load, digest) {
   };
 }
 
-function sellerHandler(http, wire, boundary, receive) {
+function sellerHandler(http, wire, boundary, profile, receive) {
   const agent = {
     claim: "reader", transportAgreementOf: unused, continuationEvidenceOf: unused,
     retainsPaymentWork: unused, assertSettlementCredit: unused,
   };
-  const binding = { profile: { pinVersion: "reader" }, localDigest: "reader" };
+  const binding = { profile, localDigest: "reader" };
   const stopped = () => false;
   const effectBoundary = boundary.createEffectBoundary({
     binding, stopped, currentLocal: unused, assertLocalEffectAdmission: unused,
@@ -100,6 +100,7 @@ async function sellerReply(http, url, bytes, result, id) {
 }
 
 export async function sellerReader(load, digest) {
+  const { FIXTURE_PROFILE } = await import("../../../packages/dacs-seller/test/helpers/wire-authority-fixture.mjs");
   const http = await load("src/dacs/seller-http.mjs");
   const wire = await load("src/dacs/seller-wire-requests.mjs");
   const boundary = await load("src/dacs/effect-boundary.mjs");
@@ -125,7 +126,7 @@ export async function sellerReader(load, digest) {
     }
     if (side === "reply") return sellerReply(http, "http://127.0.0.1:8080", bytes, result, id);
     let received;
-    const server = createServer(sellerHandler(http, wire, boundary, ({ body }) => {
+    const server = createServer(sellerHandler(http, wire, boundary, FIXTURE_PROFILE, ({ body }) => {
       received = result(body);
       return { status: 200, bodyBytes: "{}", proofHeader: "reader" };
     }));

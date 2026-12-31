@@ -143,7 +143,7 @@ test('a route with no saved evaluation can issue a challenge and leaves the firs
   const { store, clock } = await custodyWorld(t), now = () => clock.time, ledger = store.challenges;
   const listing = fixtureListing(seller, { now: now() }), savedEvaluation = null;
   const route = createWireSellerContextRoute({ listing, store, ledger, savedEvaluation, capacity: store.boundCapacity,
-    wire: { journal: {}, admitPresentation() {}, bindPlannedAgreementReader() {} }, coordinator: { reserveCoordinated() {} },
+    wire: { binding: { profile: FIXTURE_PROFILE }, journal: {}, admitPresentation() {}, bindPlannedAgreementReader() {} }, coordinator: { reserveCoordinated() {} },
     provider: { resolveBuyer() {}, bindRetainedScope: () => ({ sellerBundlePresentedBy: seller.claim }) },
     admissionTransaction: { begin() {}, addAcceptanceHook() {}, admissionRecord: () => null },
     assertBuyerAccess() {}, knownJob: null, ready: () => true, stopped: () => false, now, monotonicNow: now, trackContextWork() {} });

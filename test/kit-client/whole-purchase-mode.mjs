@@ -1,12 +1,16 @@
 // The kit has no runtime mode option at this revision. Select the requested
 // build constant only, before either the factory or the host imports it.
-const host = new URL('../../packages/dacs-seller/src/host.mjs', import.meta.url).href;
-const listing = new URL('../../packages/dacs-seller/src/dacs/listing.mjs', import.meta.url).href;
+let host, listing;
 const declaration = 'export const KIT_TP1_VET_MODE = SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator;';
 
 // `only` switches one of the two constants, for the test of the start that refuses this.
 let only;
-export function initialize(data) { only = data?.only; }
+export function initialize(data) {
+  const root = data?.sellerRoot ?? new URL('../../packages/dacs-seller/', import.meta.url);
+  host = new URL('src/host.mjs', root).href;
+  listing = new URL('src/dacs/listing.mjs', root).href;
+  only = data?.only;
+}
 
 export async function load(url, context, nextLoad) {
   const loaded = await nextLoad(url, context);

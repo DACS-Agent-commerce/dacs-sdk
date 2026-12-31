@@ -21,13 +21,17 @@ export const restampedOnly=(retainedInput,input)=>{
   return stable(retainedInput)===stable(input);
 };
 
+/** Whether a seller of `vetMode` serves two-sided orders. A caller that names no mode takes the one of its build, so a two-sided build never
+ * falls back to the ordinary rules. */
+export const isDirectedVetMode=(vetMode)=>vetMode===undefined?TP1_PROFILE_REVISION!=='TP-1':vetMode===SELLER_FULFILMENT_VET_MODES.counterparty;
+
 // The caller authenticates expectedSigner: the Vet verifier or commitment
 // orchestrator, which may differ from the native storage owner. In the
 // counterparty Vet mode the seller's own record is signed by the buyer; in the
 // orchestrator mode the writer signs both records, so only the writer is
 // accepted as signer. The anchor's own mode is passed, never a caller's.
 export function artifactValid(kind,value,writer,expectedSigner=writer,vetMode) {
-  const directed=vetMode===undefined?TP1_PROFILE_REVISION!=='TP-1':vetMode===SELLER_FULFILMENT_VET_MODES.counterparty;
+  const directed=isDirectedVetMode(vetMode);
   if(!directed && kind!=='Listing' && !isCanonicalJobId(value?.jobId))return false;
   const signed=(passes,signer,check)=>{
     if(!directed){

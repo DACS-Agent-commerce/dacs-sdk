@@ -168,7 +168,8 @@ export function installPackedPair(t, { clientDir = packageDir, installedDependen
     writeFileSync(join(app, 'package-lock.json'), JSON.stringify(recomputed));
   }
   assert.deepEqual(lockMissingEntries(JSON.parse(readFileSync(join(app, 'package-lock.json')))), []);
-  installStep('npm', ['ci', '--offline', '--ignore-scripts', '--omit=dev', '--omit=optional', '--no-audit', '--no-fund'], app);
+  // The lock is a cut of the repository's own. npm 11 would resolve the peers of its packages again and refuse it; npm 10 takes it either way.
+  installStep('npm', ['ci', '--legacy-peer-deps', '--offline', '--ignore-scripts', '--omit=dev', '--omit=optional', '--no-audit', '--no-fund'], app);
   if (ingressRoot) {
     const artifacts = Object.fromEntries(packedPackages.map(([name, packed]) => [
       name, createHash('sha256').update(readFileSync(join(directory, packed.filename))).digest('hex'),

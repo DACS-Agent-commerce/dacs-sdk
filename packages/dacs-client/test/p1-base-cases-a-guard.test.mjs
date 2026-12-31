@@ -14,7 +14,7 @@ test('P1.1 The one-time wallet guard waits for fresh delegated approval after th
   const p = await w.handOff('TEST-delegated-guard');
   const operation = w.operation(p);
   const requestId = 'TEST-begin', expiresAt = Date.parse(operation.expiresAt);
-  operation.terms.protocol.sellerTransport = { delegation: {} };
+  Object.assign(operation.terms.protocol, { partyCheck: 'two-sided', sellerTransport: { delegation: {} } });
   w.db.prepare('UPDATE operations SET terms = ?, terms_hash = ? WHERE id = ?')
     .run(JSON.stringify(operation.terms), contentHash(operation.terms), operation.id);
   Object.assign(operation.state.protocol, {
