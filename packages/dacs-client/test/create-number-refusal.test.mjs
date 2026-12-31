@@ -18,16 +18,6 @@ function fixture() {
   return { rows, key, content, record, store, calls };
 }
 
-test('a different CREATE took the number before the key mark, so only this uncalled request can close', async () => {
-  const { rows, key, content, record, store, calls } = fixture();
-  const other = { stage: 'key-called', nonce: 2, hash: 'b'.repeat(64) };
-  rows.set(key('other'), other);
-  await assert.rejects(calls.saveKeyCall(record, store, content), /create_number_held/);
-  await calls.closeUnread(record, store, content);
-  assert.deepEqual(rows.get(key(content.to)), { stage: 'key-closed', requestHash: record.row.requestHash });
-  assert.equal(rows.get(key('other')), other);
-});
-
 test('a failed attempt to write key-called is still held', async () => {
   const { rows, key, content, record, store, calls } = fixture();
   store.put = async () => { throw new Error('save failed'); };

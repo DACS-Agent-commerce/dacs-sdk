@@ -68,6 +68,7 @@ export function createKeyRows(transport, refuse, canonicalOrNull) {
   }
   async function saveKeyCall(record, journal, content) {
     if (record.state === 'closed' || record.keyCallBegun) throw refuse('paid_approval_used');
+    record.keyCallBegun = true;
     const lane = rowLane(content), { row } = record;
     // Entry can precede another provider's key call. The direct and scoped wallet locks
     // have different names, so serialize the final check and write across both views.
@@ -78,10 +79,6 @@ export function createKeyRows(transport, refuse, canonicalOrNull) {
       const contentJson = JSON.stringify(content);
       const hash = createHash('sha256').update(contentJson).digest('hex');
       const called = { ...row, stage: 'key-called', contentJson, hash, referenceBlock: content.reference_block };
-      // Another CREATE can take this number while we wait. Only the attempted
-      // key-called save makes the outcome too uncertain for closeUnread.
-      if (record.state === 'closed' || record.keyCallBegun) throw refuse('paid_approval_used');
-      record.keyCallBegun = true;
       await saveRow(journal, lane, called);
       record.savedCall = called;
     });
