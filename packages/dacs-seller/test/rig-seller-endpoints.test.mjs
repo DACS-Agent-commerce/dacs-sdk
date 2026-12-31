@@ -79,8 +79,8 @@ test('directory-hint enforces exact rig directoryOrigins and forbids writes in r
   }, silentErr());
 });
 
-test('deployment qualification enforces 256 unselected vs 320 under rig and refuses build or chain drift', async (t) => {
-  // 1. Unselected: 256 values passes, 257 values is refused.
+test('deployment qualification reads 320 values with and without a rig profile and refuses build or chain drift', async (t) => {
+  // 1. Unselected: 320 values passes, 321 values is refused.
   const tp1Build = QUALIFIED_NODE_BUILDS[0];
   const tp1RecordBytes = readFileSync(new URL('../vectors/testnet-records/deployment-record.json', import.meta.url));
   const tp1Payload = JSON.parse(tp1RecordBytes.toString('utf8')).payload;
@@ -104,10 +104,10 @@ test('deployment qualification enforces 256 unselected vs 320 under rig and refu
     return { binding, currentLocal, observer, readDeploymentEvidence: tp1ReadEvidence, source, clock: tp1Clock };
   };
 
-  const obs256 = await readQualificationObservation(await makeTp1Inputs(256));
-  assert.equal(obs256.reportedVersion, tp1Build.reportedVersion);
-  const tp1Inputs257 = await makeTp1Inputs(257);
-  await assert.rejects(() => readQualificationObservation(tp1Inputs257), (err) => err.code === 'deployment_unqualified' && err.details === 'node_build_unverified');
+  const unselectedObs320 = await readQualificationObservation(await makeTp1Inputs(320));
+  assert.equal(unselectedObs320.reportedVersion, tp1Build.reportedVersion);
+  const tp1Inputs321 = await makeTp1Inputs(321);
+  await assert.rejects(() => readQualificationObservation(tp1Inputs321), (err) => err.code === 'deployment_unqualified' && err.details === 'node_build_unverified');
 
   // 2. Under a rig profile: 320 values passes, 321 refused; commit/dirty/chainId 1 drift refused; recovery forbids write.
   const node = await fakeHttpsRigNode(t);

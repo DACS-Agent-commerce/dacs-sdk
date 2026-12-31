@@ -116,6 +116,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/host-start-options.mjs': { effect: {}, pure: ['admitCapabilityNames', 'admitFinalizedCapabilities', 'admitStartOptions', 'connectionIdentityObserver', 'newOrdersUntilOption', 'productionPaymentPairOptionError'] },
   'src/dacs/inline-delivery.mjs': { effect: {}, pure: ['inlineDeliverySizeProblem'] },
   'src/dacs/host-stages.mjs': { effect: {}, pure: ['openSellerStages'] },
+  'src/dacs/order-window.mjs': { effect: {}, pure: ['orderReadiness', 'orderWindowOf', 'refuseUnprovenWindow'] },
   'src/dacs/kit-answer-text.mjs': { effect: {}, pure: ['assertKitAnswerText', 'isPaymentOrLaterRoute'] },
   'src/dacs/storage-text.mjs': { effect: {}, pure: ['checkStorageText'] },
   'src/dacs/coded-error.mjs': { effect: {}, pure: ['codedError'] },
@@ -286,10 +287,12 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/deliverable.mjs': { effect: {  }, pure: ['createDevnetPurchasedReportProducer', 'isDevnetPurchasedReport', 'purchasedReportSize'] },
   // Node qualification reads the host's deployment evidence, the packaged signed record and the node; it signs and sends nothing.
   'src/devnet-demo/deployment-qualification.mjs': { effect: {  }, pure: ['assertQualifiedDeployment', 'assertReleaseQualification', 'createVerifiedDeploymentEvidenceReader',
-    'lastNewOrderAt', 'packagedDeploymentRecordEnd', 'readPackagedDeploymentRecord', 'readQualificationObservation'] },
+    'lastNewOrderAt', 'packagedDeploymentRecordEnd', 'readOrderDeployment', 'readPackagedDeploymentRecord', 'readQualificationObservation'] },
   'src/devnet-demo/deployment-record-verifier.mjs': { effect: {  }, pure: ['deploymentEvidenceProblem', 'verifyDeploymentRecord'] },
   'src/devnet-demo/doctor-node.mjs': { effect: {}, pure: ['openDoctorNode', 'readSellerBalance'] },
-  'src/devnet-demo/never-signed-line.mjs': { effect: {}, pure: ['closedCommitmentProof', 'createNeverSignedProof'] },
+  'src/devnet-demo/closing-build.mjs': { effect: {}, pure: ['canReplaceClosingBuild', 'needsReplacement', 'savedOn', 'withoutBuild'] },
+  // checkChainRoute reads the proof connection or asks its owner to verify the route. Neither path signs or dispatches.
+  'src/devnet-demo/never-signed-line.mjs': { effect: {}, pure: ['checkChainRoute', 'closedCommitmentProof', 'createNeverSignedProof'] },
   // Filing delivered orders saves two lists of row digests in the transport journal; it signs, sends and deletes nothing.
   'src/devnet-demo/journal-filing.mjs': { effect: {}, pure: ['commitMembership', 'completedGroups', 'deliveredOrder', 'fileDeliveredOrders', 'fullWindowEnd', 'historyFor', 'unpaidOrder'] },
   'src/devnet-demo/signed-judge.mjs': { effect: {}, pure: ['isWalletMessage', 'judgeSigned', 'odd', 'signedContent', 'signedHistoryReader'] },
@@ -434,7 +437,8 @@ export const SIGNED_RELAY_CLASSIFICATION = Object.freeze({
 const prefixed = (prefix, names) => names.map((name) => `${prefix}.${name}`);
 // The client transport facade: its active members run the purchase hold, its passive members only read or observe.
 const TRANSPORT_ACTIVE = ['rpc', 'walletBinding', 'recoverStorageWrite', 'cancelNativeTransfer', 'withWalletNonceLock', 'binding'];
-const TRANSPORT_PASSIVE = ['readRpc', 'observeBinding', 'chainReader', 'nativeTransferClaimed', 'nativeTransferCancelled', 'nativeTransferRefused', 'nativeNonceConsumer',
+// checkRoute reads local context or checks the node build with the owner. It never uses the key or submits a transaction.
+const TRANSPORT_PASSIVE = ['readRpc', 'observeBinding', 'checkRoute', 'chainReader', 'nativeTransferClaimed', 'nativeTransferCancelled', 'nativeTransferRefused', 'nativeNonceConsumer',
   'isWalletIdle', 'profile', 'onPurchaseStep', 'onStorageWriteResend', 'reserveRpcAuth', 'close'];
 const LOCAL_JOURNAL = ['appendUnderLock', 'close', 'compareAndPut', 'entries', 'entriesSync', 'get', 'inspectLocks', 'put', 'putPaymentPair', 'releaseAbandonedLock', 'usage', 'withOwnedOrAcquiredLane', 'withWalletLock'];
 const JOURNAL_ROOM = ['bindFiling', 'bindOpenOrders', 'checkPublication', 'fitsNewOrder', 'report', 'takePass'];
@@ -729,9 +733,10 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/cli/testnet-admission.mjs#createTestnetAdmission': { role: [], effect: {},
     pure: ['admit', 'readRevocationMarker', 'readRevocationSurfaces', 'readVetAnchorReceipt', 'resolveVetRecord', 'verifyVetAnchorReceipt'] },
   'src/devnet-demo/connection-authority.mjs#createConnectionAuthorityReader': CONNECTION_PAIR,
-  // The doctor's read-only owner, connection reader and observer: the owner's fence is a read-ordering lease, and nothing signs or sends.
+  // The doctor's read-only owner, connection reader and observer: the owner's fence is a read-ordering lease, its route check reads the
+  // node's build and chain, and nothing signs or sends.
   'src/devnet-demo/doctor-node.mjs#openDoctorNode': { role: [], effect: {},
-    pure: ['close', 'readAuthority', 'owner.acquireConnectionFence', 'owner.close', 'owner.currentLocal', 'owner.fetchImpl', 'owner.getContext', 'observer.observe',
+    pure: ['close', 'readAuthority', 'owner.acquireConnectionFence', 'owner.checkRoute', 'owner.close', 'owner.currentLocal', 'owner.fetchImpl', 'owner.getContext', 'observer.observe',
       'observer.provenance', 'observer.readNodeInfo'] },
   'src/devnet-demo/passive-listing-reader.mjs#createPassiveListingReader': { role: [], effect: {}, pure: ['close', 'readPublishedListing'] },
   'src/cli/listing-history-scan.mjs#createListingHistoryScanner': { role: [], effect: {}, pure: ['()'] },

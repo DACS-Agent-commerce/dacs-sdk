@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './helpers/order-deployment.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -114,7 +115,7 @@ async function hostFixture(t, edit = source => source) {
   // directory read must keep the host ready.
   const api = await privateModule(new URL('../src/host.mjs', import.meta.url), ['testStore', 'setStartupFailure'], source => edit(
     foundOnce(source, JOURNAL_OPEN).replace("const generation = randomBytes(16).toString('hex');", "if (failStartup) throw new Error('TEST generation source failed'); const generation = randomBytes(16).toString('hex');").replace(JOURNAL_OPEN, FAKE_JOURNAL_STATE).replace('const KIT_JOURNAL_LEASE_MS =', 'let testStore; let failStartup = false; function setStartupFailure(value) { failStartup = value; }\nconst KIT_JOURNAL_LEASE_MS =').replace("ownership.adopt('store', () => store.close());", "testStore = store; ownership.adopt('store', () => store.close());")));
-  const start = async changes => current = await api.startSellerHost({ dataDirectory, buildCapabilities: async (lease) => ({ ...withoutPaymentEvidence(config),
+  const start = async changes => current = await onWindowDeployment(api.startSellerHost, { dataDirectory, buildCapabilities: async (lease) => ({ ...withoutPaymentEvidence(config),
     ...paymentEvidenceFor(lease), artifactAnchor: nativeArtifactAnchor, ...hostAuthority(), listener: proxyListener(), now: () => NOW, ...changes }) });
   t.after(async () => { await current?.close(); await rm(dataDirectory, { recursive: true, force: true }); });
   return { start, api, close: () => current.close(), path: join(dataDirectory, 'transport', 'transport.sqlite') };

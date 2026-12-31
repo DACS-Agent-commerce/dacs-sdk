@@ -14,7 +14,7 @@ import { admitRawJson } from '@kynesyslabs/dacs';
 // The client never signs: it refuses an `authentication` adapter, and a buyer that signs its requests uses the client package.
 import { checkRequestText } from './request-text.mjs';
 import { assertKitAnswerText, isPaymentOrLaterRoute } from './kit-answer-text.mjs';
-import { completeWireEffect, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, inspectWireOperation, isReadRoute, TP1_PROFILE_REVISION, WireError } from '@kynesyslabs/dacs/wire';
+import { completeWireEffect, DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, inspectWireOperation, isReadRoute, TP1_PROFILE_REVISION, WireError } from '@kynesyslabs/dacs/wire';
 import { transportOutcome, UNCERTAIN } from './seller-agent.mjs';
 import { createRefusalDiagnostics, writeDiagnosticLine } from '../seller-diagnostics.mjs';
 import { boundedCall } from './bounded-call.mjs';
@@ -310,7 +310,10 @@ export function createSellerHttpHandler(agent, options = {}) {
     if (req.method !== 'GET') return await send(res, 405, { error: 'method_not_allowed' }, null, { close: true });
     if ((req.headers['content-length'] ?? '0') !== '0' || req.headers['transfer-encoding'] !== undefined) return await send(res, 413, { error: 'body_too_large' }, null, { close: true });
     const { status, bytes } = await publicRoutes.answer(req.url);
-    write(res, status, await signedHeaders(status, bytes, null), bytes);
+    const headers = await signedHeaders(status, bytes, null);
+    // Let a begun session distinguish the deployment hold from a drain. Discovery stays signed as not ready.
+    if (req.url === DACS_SELLER_DISCOVERY_PATH && delegated && context?.orderRefusal && wire.ready()) headers['dacs-order-refusal'] = 'execution_window_unproven';
+    write(res, status, headers, bytes);
   };
   // A session route's answer and proof within their bounds, or its refusal unsigned; the handler's signal aborts if the connection closes first.
   const serveSession = async (handler, res, rawBody, body, connection) => {
@@ -587,6 +590,9 @@ export function createSellerHttpHandler(agent, options = {}) {
       // A delegated host serves a Base route only to a dispatched command, never to a direct request; the refusal leaves the body unread.
       if (delegated !== null && sessionHandler === null && !commandRoute) {
         try { delegated.admitDelegatedBasePath({ path: req.url, dispatch: null }); } catch (error) { return await refuseUnsigned(res, error, { close: true }); }
+      }
+      if (contextChallenge) {
+        try { context.orderRefusal?.(); } catch (error) { return await refuseUnsigned(res, error, { close: true }); }
       }
       // A command's buyer holds no session key to sign a resume proof, so the command path refuses one and reads only the unsigned
       // scope pointer, before the command is admitted.

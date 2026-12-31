@@ -390,6 +390,57 @@ for (const legacy of [false, true]) {
   });
 }
 
+test('a node change inside the closing window keeps the unpaid place, the new node ends it, and the next order waits for a node of the recorded build', async t => {
+  const f = await shop(t), { r } = f, job = resumeJob(215), commit = '6efbaae1d337adc89009955b59585dc25bee568a';
+  await f.begin(job);
+  const remove = f.reads();
+  await f.mark(job);
+  assert.equal((await f.proof(job)).closingBlock.build, WINDOW_BUILD);
+  // The same node comes back as another known build before the old window ends.
+  const changed = message => {
+    if (message !== 'getNetworkInfo') return undefined;
+    const info = networkInfo({ version: '1.0.0-rc.35', room10: r.node.room10 ?? true, reportedHeight: r.node.head });
+    info.response.nodeVersion = { ...info.response.nodeVersion, commit, dirty: false };
+    return jsonResponse(info);
+  };
+  f.override = changed;
+  r.node.head = MARK + 8;
+  f.advanceTo(f.admitted(job) + HOUR);
+  let time = performance.now();
+  const steady = t.mock.method(performance, 'now', () => time);
+  await f.sweep();
+  const renewed = await f.proof(job);
+  assert.equal(renewed.closingBlock.number, MARK + 8);
+  assert.equal(renewed.closingBlock.build, WINDOW_BUILD.replace('1.0.0-rc.33', '1.0.0-rc.35@' + commit));
+  // Block MARK + 16 would have ended the window of the old build.
+  r.node.head += 15;
+  time += 900_000;
+  await f.sweep();
+  await f.refresh();
+  assert.equal((await f.proof(job)).digest, undefined);
+  assert.equal(f.places(), 1);
+  r.node.head++;
+  time += 900_000;
+  await f.sweep();
+  assert.ok((await f.proof(job)).digest);
+  await f.refresh();
+  assert.equal(f.places(), 0);
+  remove();
+  // The new order runs on a clock that moves.
+  steady.mock.restore();
+  r.node.blockAt = r.clock.now();
+  // The seller's deployment record still names the old build, so on the new node it writes nothing for a new order.
+  const back = r.world.addReply(({ body }) => changed(body?.params?.[0]?.message)), refused = resumeJob(216), sent = r.effects();
+  await assert.rejects(r.pay(refused), error => error.answer?.status === 503 && error.answer.body.error === 'operation_uncertain');
+  assert.deepEqual(r.effects(), sent);
+  assert.equal(r.broadcasts(refused, deliverableAddress(refused)).length, 0);
+  // On a node of the build in the record it takes the next order.
+  back();
+  const paid = resumeJob(217);
+  assert.equal((await r.pay(paid)).status, 200);
+  assert.equal(r.broadcasts(paid, deliverableAddress(paid)).length, 1);
+});
+
 test('the closing mark, proof and slot retirement survive separate restarts and concurrent sweeps', async t => {
   const f = await shop(t), { r } = f, job = resumeJob(201);
   await f.begin(job);
@@ -826,6 +877,7 @@ for (const [label, change, outcome] of [
   await f.sweep();
   clock.mock.restore();
   const partial = await f.proof(job);
+  assert.match(partial.progress.route, /^[a-f0-9]{64}$/);
   assert.deepEqual([partial.progress.through, partial.progress.agreementBlock, partial.progress.below], [2, 1, false]);
   assert.equal(partial.digest, undefined);
   assert.match(lines.at(-1), /timed out: 1\n$/);

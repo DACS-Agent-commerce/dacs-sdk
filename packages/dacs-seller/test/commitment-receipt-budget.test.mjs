@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './helpers/order-deployment.mjs';
 // The seller receipt on an ordinary committed answer: the Agreement hash and the most the buyer reserves for this purchase (the Agreement
 // price plus the seller's two explicit fee ceilings), signed with the answer by the wire. The agents are the real durable native agent;
 // the wire handler, its response signer and the buyer's response verifier are the real ones.
@@ -153,7 +154,7 @@ test('a native seller host without either explicit receipt fee ceiling refuses b
   for (const name of ['durableDirectory', 'commitOnSignature', 'vetMode', 'challengeLedger']) delete config[name];
   const dataDirectory = await mkdtemp(join(tmpdir(), 'TEST-receipt-ceilings-host-'));
   t.after(() => rm(dataDirectory, { recursive: true, force: true }));
-  const hostStart = (changes = {}) => startSellerHost({ dataDirectory, buildCapabilities: async (lease) => ({ ...config, artifactAnchor: nativeArtifactAnchor,
+  const hostStart = (changes = {}) => onWindowDeployment(startSellerHost, { dataDirectory, buildCapabilities: async (lease) => ({ ...config, artifactAnchor: nativeArtifactAnchor,
     ...hostAuthority(), ...paymentEvidenceFor(lease), listener: proxyListener(), ...changes }) });
   // A refusal comes after the state lock and before any state of the host's own; the lock's holders entry and the factory's journal may remain.
   const hostState = ['seller-state.lock', 'kit-format.json', 'seller', 'transport', 'wire-journal', 'effects'];

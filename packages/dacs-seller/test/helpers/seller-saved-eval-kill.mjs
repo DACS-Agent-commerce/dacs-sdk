@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './order-deployment.mjs';
 // Child helper for seller-saved-evaluation.test.mjs: starts a real seller host
 // and sends SIGKILL to itself immediately after the challenge acceptance commits,
 // before the context reservation or HTTP answer runs.
@@ -37,7 +38,7 @@ Database.prototype.exec = function (sql) {
   return result;
 };
 
-const host = await startSellerHost({
+const host = await onWindowDeployment(startSellerHost, {
   dataDirectory,
   buildCapabilities: async (lease) => ({
     ...config,

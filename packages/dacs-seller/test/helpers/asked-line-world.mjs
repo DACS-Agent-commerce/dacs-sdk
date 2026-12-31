@@ -1,3 +1,4 @@
+import { windowBuild } from './order-deployment.mjs';
 // Unshipped test helper: an open sign line whose key was asked and whose signature nobody saved, as a process that is gone left it,
 // over the real policy ledger and the real seller lock, and a scripted chain that answers the reads of its proof.
 import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
@@ -17,7 +18,7 @@ export const NONCE = 1, REFERENCE_BLOCK = 100;
 const inOperation = (work, operationId) => runAheadOperation({ operationId, operationClass: 'job-create', currentAuthorization: () => true }, work);
 const RECEIVER = `0x${'5'.repeat(64)}`;
 const FATE_FORKS = Object.freeze({ osDenomination: { activated: true }, signatureDomain: { activated: false }, referenceBlockRoom10: { activated: true } });
-export const windowNetworkInfo = () => ({ chainId: 1, forks: FATE_FORKS, nodeVersion: { version: '1.0.0-rc.33' } });
+export const windowNetworkInfo = () => ({ chainId: 1, forks: FATE_FORKS, nodeVersion: { version: windowBuild.reportedVersion } });
 /** The build the seller saves of a node that answers windowNetworkInfo(). */
 export const WINDOW_BUILD = '1.0.0-rc.33 [[true,null],[null,null]]';
 /** Makes `version` one more known build with the rules of 1.0.0-rc.33 until the test ends. */

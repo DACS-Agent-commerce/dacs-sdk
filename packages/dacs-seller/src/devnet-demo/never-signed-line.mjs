@@ -18,9 +18,11 @@ import { TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
 //   it: every block of its window shows that it never ran. Otherwise the hash is unknown and the line stays open. The ledger keeps every
 //   value of the approved write, but not the member order of the signed content, which the hash depends on and nothing kept can confirm.
 // A clock, a restart, a missing row and a failed read prove nothing: the line stays open.
+import { canReplaceClosingBuild, needsReplacement, OTHER_BUILD, savedOn, withoutBuild } from './closing-build.mjs';
+import { activeRig } from '@kynesyslabs/dacs/rig';
 import { realpathSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { EXECUTION_WINDOW_BLOCKS, FATE_UNPROVEN, QUALIFIED_LEGACY_ROOM1_COMMIT, REFERENCE_BLOCK_WINDOW_RULES, SAFETY_MARGIN_BLOCKS, StorageWriteFateError, decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, includedInBlock, knownNode, onStorageWriteChain,
+import { EXECUTION_WINDOW_BLOCKS, FATE_UNPROVEN, QUALIFIED_LEGACY_ROOM1_COMMIT, REFERENCE_BLOCK_WINDOW_RULES, SAFETY_MARGIN_BLOCKS, StorageWriteFateError, decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, includedInBlock, closingVersion, knownNode, onStorageWriteChain,
   proveNeverExecuted, resolveOwnedStorageProgram, rpcEnvelope, sellerWriteDroppedThrough, storageWriteAbsentThrough, storageWriteAccountNonce, usedAccountNumber, windowVersion, withoutDemosFailureText, writesSameLogicalAddress } from '@kynesyslabs/dacs/substrate';
 import { signedContentOf } from '@kynesyslabs/dacs-client/node-wallet';
 import { createDemosPublicChainReader } from '@kynesyslabs/dacs-client/substrate/demos';
@@ -53,16 +55,12 @@ const HASH_UNKNOWN = 'The hash of a transaction signed for it is unknown, so the
 const OWN_SAVED = 'the wallet\'s history holds a signature of its operation, so the signed transaction may run. It is held and nothing is signed again for it. It ends once the chain shows this write on a node with a proven execution window. Without a proven execution window on this node, only a person can close it.';
 const OTHER_SAVED = `the key was not asked to sign it, but the wallet's history holds a signature of another write at this number, which may still run. It is held and nothing is signed for it. ${CHECKED_AGAIN}`;
 export const NO_UNPAID_VERSION = 'the unpaid mark has no node version';
-export const OTHER_BUILD = 'the node reports another build than the one its saved closing block was read on';
+export { OTHER_BUILD };
 const unproven = (what) => new StorageWriteFateError(what);
 
 // The states of the forks the execution window rests on, and with the node's version the build a closing block is saved with.
 const forkStates = ({ forks }) => JSON.stringify([WINDOW_FORK, 'nonceEnforcement'].map(name => [forks[name]?.activated, forks[name]?.activationHeight]));
-const buildOf = (info) => `${info.nodeVersion.version} ${forkStates(info)}`;
-// Whether the node's build `now` is the one a closing block was saved with. A transport row keeps the `version` alone.
-const savedOn = ({ build, version }, now) => (build ?? version) !== undefined && (build === undefined || build === now) && (version === undefined || now.startsWith(`${version} `));
-const withoutBuild = ({ number, build, version }) => (build ?? version) === undefined
-  ? `Its saved closing block ${number} does not name the node build it was read on, so nothing is proven from it and it is not replaced. Only a person can close it.` : null;
+const buildOf = (info) => `${closingVersion(info)} ${forkStates(info)}`;
 
 // Whether the signer of the payment evidence, which keeps its transaction outside the dispatch history, keeps a signature at `nonce` of
 // `address`. A reservation with none waits for the number: its bytes are saved before they are sent, and its approval is in the ledger.
@@ -98,7 +96,13 @@ const onlyConfirmed = (records, { request: { content }, referenceBlock }, rows) 
 
 // The bounded reads of one proof over the session's own connection, without its fence or its journal lock: an approval can be asked
 // inside a pass that holds them. `call` answers the node's reply as it is, `node` the response of a successful one.
-function chainReads({ source, readQualifiedBuild }, { pins, address, signal, unpaid, observeBlock, pending }) {
+export function checkChainRoute(chain, signal, info) {
+  if (chain.checkRoute || activeRig()) return chain.checkRoute(signal, info);
+  return chain.source.currentLocal().connectionId;
+}
+
+function chainReads(chain, { pins, address, signal, unpaid, observeBlock, pending }) {
+  const { source, readQualifiedBuild } = chain;
   const { origin } = new URL(pins.endpoint);
   const withSignal = (options) => ({ ...options, signal: AbortSignal.any([signal, ...(options?.signal ? [options.signal] : [])]) });
   const fetchImpl = (url, options) => source.fetchImpl(url, withSignal(options));
@@ -117,6 +121,7 @@ function chainReads({ source, readQualifiedBuild }, { pins, address, signal, unp
   const node = async (message, data, observeHash) => {
     const reply = await call(message, data);
     observeHash?.(reply?.response?.hash);
+    if (message === 'getNetworkInfo' && await checkChainRoute(chain, signal, reply?.response) !== await connection()) throw unproven(OTHER_BUILD);
     if (!rpcEnvelope(reply, 200, (extra) => extra === null || extra === '')) throw unproven(`the node did not answer ${message}`);
     if (unpaid && message === 'getBlockByNumber') {
       const block = reply.response, hashes = block?.content?.ordered_transactions;
@@ -141,6 +146,7 @@ function chainReads({ source, readQualifiedBuild }, { pins, address, signal, unp
   };
   const connection = async () => source.currentLocal().connectionId;
   const onBoundChain = async () => {
+    if (await checkChainRoute(chain, signal) !== await connection()) throw unproven('the proof connection changed');
     if (await source.observeIdentity({ signal, timeoutMs: READ_LIMITS.timeoutMs }) !== pins.chainIdentity) throw unproven('the node is not shown to be on the bound chain');
   };
   const qualifiedBuild = async () => {
@@ -153,7 +159,7 @@ function chainReads({ source, readQualifiedBuild }, { pins, address, signal, unp
   // Answers the version and fork states, or the commit of the build without an execution window.
   const onKnownBuild = async (connectionId) => {
     const info = await node('getNetworkInfo', {}), forks = info?.forks;
-    const heights = knownNode(info?.nodeVersion?.version)?.heights;
+    const heights = knownNode(info?.nodeVersion)?.heights;
     if (forks === null || typeof forks !== 'object' || Array.isArray(forks)) throw unproven('the node does not report a reference block window');
     const named = Object.keys(forks).filter((name) => name.startsWith(WINDOW_FORK_PREFIX)), unknown = named.find((name) => name !== WINDOW_FORK);
     if (unknown !== undefined) throw unproven(`the node reports an unknown reference block window fork (${unknown})`);
@@ -171,11 +177,12 @@ function chainReads({ source, readQualifiedBuild }, { pins, address, signal, unp
   const transactionAt = (nonce, observeHash, failed = false) => createDemosPublicChainReader({ rpcUrl: `${origin}/`, network: 'testnet', pinnedIdentity: pins.chainIdentity, timeoutMs: READ_LIMITS.timeoutMs, fetchImpl })
     .findTransferAtNonce(address, nonce, { ...NUMBER_SEARCH, signal, observeHash, failed });
   // A known commitment hash in any state keeps its reservation, including a failed execution.
-  const fate = { call, connection, transactionAt, failedMatches: () => false, qualifiedBuild };
+  const fate = { call, connection, transactionAt, failedMatches: () => false, qualifiedBuild,
+    endpoint: pins.endpoint, checkRoute: info => checkChainRoute(chain, signal, info) };
   // The proof's reads for a saved closing block: every build the proof reads must be the saved one. It refuses a build without a window itself.
   const fateOn = (closingBlock, fresh = false) => ({ ...fate, call: async (message, data) => {
     const reply = await rpc(message, data, fresh && message === 'getBlockByNumber' ? fetchBlock : fetchImpl), info = reply?.response;
-    if (message === 'getNetworkInfo' && windowVersion(info?.nodeVersion?.version) && info.forks && !savedOn(closingBlock, buildOf(info))) throw unproven(OTHER_BUILD);
+    if (message === 'getNetworkInfo' && windowVersion(info?.nodeVersion) && info.forks && !savedOn(closingBlock, buildOf(info))) throw unproven(OTHER_BUILD);
     return reply;
   } });
   const program = (address) => fetchBoundedJson(`${origin}/storage-program/${encodeURIComponent(address)}`, { ...READ_LIMITS, expectedOrigin: origin, fetchImpl });
@@ -222,12 +229,12 @@ async function endUnused({ line, progressJournal, locked, timeoutProgress, signe
   const unnamed = closingBlock && withoutBuild(closingBlock);
   if (unnamed) return { reason: 'wallet-asked', says: `${ASKED_ONCE} ${unnamed}` };
   if (closingBlock && closingBlock.number < referenceBlock + EXECUTION_WINDOW_BLOCKS) throw unproven('the saved closing block is too close to the reference block');
-  const needsClose = closingBlock === null || closingBlock.number < closes;
+  const build = await reads.onKnownBuild(connection);
+  if (build === QUALIFIED_LEGACY_ROOM1_COMMIT) return legacyHold();
+  const renew = needsReplacement(closingBlock, build, head);
+  const needsClose = closingBlock === null || closingBlock.number < closes || renew;
   const end = Math.max(closingBlock?.number ?? 0, closes) + PROOF_BLOCKS;
   if (needsClose || head < end) {
-    const build = await reads.onKnownBuild(connection);
-    if (build === QUALIFIED_LEGACY_ROOM1_COMMIT) return legacyHold();
-    if (closingBlock && !savedOn(closingBlock, build)) throw unproven(OTHER_BUILD);
     if (!needsClose) return waiting(end);
     if (head < closes) return waiting(closes + PROOF_BLOCKS);
     return { ...waiting(head + PROOF_BLOCKS), closingBlock: await closingBlockOn(reads, connection, build, head) };
@@ -244,7 +251,7 @@ async function endUnused({ line, progressJournal, locked, timeoutProgress, signe
 
 // Whether a transaction that failed in block `blockNumber` surely used its number and is never applied again, by the node's own version and forks.
 function failureKeepsNumber({ nodeVersion, forks }, blockNumber) {
-  const { failedNumber, listedHash } = knownNode(nodeVersion?.version) ?? {};
+  const { failedNumber, listedHash } = knownNode(nodeVersion) ?? {};
   const from = name => name && forks?.[name]?.activated === true && Number.isSafeInteger(forks[name].activationHeight) ? forks[name].activationHeight : Infinity;
   return blockNumber > from(failedNumber) && blockNumber >= from(listedHash);
 }
@@ -281,9 +288,9 @@ async function endByHash({ line, progressJournal, locked, timeoutProgress, saved
   const unnamed = closingBlock && withoutBuild(closingBlock);
   if (unnamed) return { reason: 'number-used', says: `${ASKED_ONCE} Its account number is used, which does not prove its end. ${unnamed}` };
   if (build === QUALIFIED_LEGACY_ROOM1_COMMIT) return { reason: 'number-used', says: `${ASKED_ONCE} Its account number is used, which does not prove its end. Signed writes have no last block here. On this node only a person can close it.` };
-  if (closingBlock && !savedOn(closingBlock, build)) throw unproven(OTHER_BUILD);
+  const renew = needsReplacement(closingBlock, build, head);
   if (closingBlock && closingBlock.number < referenceBlock + EXECUTION_WINDOW_BLOCKS) throw unproven('the saved closing block is too close to the reference block');
-  if (closingBlock === null || closingBlock.number < closes) {
+  if (closingBlock === null || closingBlock.number < closes || renew) {
     if (head < closes) return held(closes + PROOF_BLOCKS);
     return { ...held(head + PROOF_BLOCKS), closingBlock: await closingBlockOn(reads, connection, build, head) };
   }
@@ -366,6 +373,7 @@ async function askedLineEnd({ line, progressJournal, locked, artifactJournal, si
     signal.throwIfAborted();
     // The lookup of the used number reads a block too. One that lists this hash rules out a release by the same proof.
     if (observed && end.outcome === 'released') throw unproven(`block ${observed.number} lists the write`);
+    if (end.outcome || end.closingBlock) await reads.onBoundChain();
     return end;
   } catch (error) {
     const held = heldBecause(error, used, signed ?? null, signal);
@@ -468,11 +476,45 @@ export function createNeverSignedProof({ journal, artifactJournal, pins, address
       }
       if (heldKey !== key) return 'history-unreadable';
     }
+    // Keep the transport end and the ledger's matching block as evidence. Only
+    // the proof under both publication locks may advance its own closing mark.
+    const transport = proofLine !== line && proofLine.closingBlock;
+    const key = transport && 'dacs/approval-closing/v1/' + signed.hash;
+    const scope = transport && JSON.stringify([lane, line.operationId, line.reservationId, line.approvalHash, signed.confirmed, transport]);
+    let saved;
+    if (transport && heldKey) {
+      try {
+        saved = await artifactJournal.get(key);
+        if (saved !== undefined) {
+          const mark = saved.block;
+          if (saved.scope !== scope || !Number.isSafeInteger(mark.number) || mark.number < transport.number ||
+              typeof mark.hash !== 'string' || !BLOCK_HASH.test(mark.hash) || typeof mark.build !== 'string') return 'history-unreadable';
+          proofLine.closingBlock = { ...mark, version: mark.build.split(' ')[0] };
+        }
+      } catch { return 'history-unreadable'; }
+    }
     const progressJournal = signed && !locked ? artifactJournal : undefined;
+    const connection = line.walletAsked && chain.source.currentLocal().connectionId;
     const end = line.walletAsked ? await askedLineEnd({ line: proofLine, locked, artifactJournal, signed, signedBlocks, beside, chain, pins, address, progressJournal }) : null;
+    if (transport && end?.closingBlock && (saved || !savedOn(transport, end.closingBlock.build))) {
+      if (!heldKey || !lockCovers(ledgerPath)) return 'wallet-asked';
+      const { closingBlock, ...waiting } = end;
+      try {
+        if (await checkChainRoute(chain) !== connection || !lockCovers(ledgerPath)) return 'wallet-asked';
+        await artifactJournal.compareAndPut(key, saved, { scope, block: closingBlock });
+      }
+      catch { return 'history-unreadable'; }
+      return waiting;
+    }
     if (commitment && end?.outcome) {
       try { if ((await artifactJournal.get(commitment))?.commitmentClose) return 'wallet-asked'; }
       catch { return 'history-unreadable'; }
+    }
+    if (line.walletAsked && (end?.outcome || end?.closingBlock)) {
+      Object.defineProperty(end, 'checkRoute', { value: async () => {
+        if (await checkChainRoute(chain) !== connection) throw unproven(OTHER_BUILD);
+        if (!lockCovers(ledgerPath)) throw unproven('seller lock lost');
+      } });
     }
     return lockCovers(ledgerPath) ? end : 'seller-lock-not-held';
   };
@@ -557,8 +599,17 @@ export async function closedCommitmentProof({ chain, pins, address, tx, referenc
       signal.throwIfAborted();
       return result;
     }
-    // A saved block counts, and is replaced, only on the build it was saved with.
-    if (closingBlock && closingBlock.build !== build) return wait('unknown or changed node version');
+    if (closingBlock && closingBlock.build !== build) {
+      if (!canReplaceClosingBuild(closingBlock.build, build)) return wait('unknown or changed node version');
+      if (head < last || head <= closingBlock.number) return await waiting();
+      const mark = await closingBlockOn(reads, connection, build, head);
+      if (await reads.head() < head) return wait('chain observation changed');
+      await bound();
+      needed = head + distance;
+      if (!Number.isSafeInteger(needed)) return wait('invalid closing block');
+      await save(mark, needed);
+      return wait('waiting for confirmed blocks');
+    }
     if (!closingBlock || closingBlock.number < last) {
       needed = last + distance;
       if (head < last) return await waiting();

@@ -177,7 +177,7 @@ async function twoJobs(t, agreementAnchor) {
   const chain = scriptedChain({ head: 116 });
   let version = '1.0.0-rc.33', through = 116, checks = 0;
   chain.answer = message => message === 'getNetworkInfo' ? { nodeVersion: { version }, forks: chain.forks, chainId: 1 } : undefined;
-  const source = { ...chain.proof.source, async fetchImpl(url, options) {
+  const source = { ...chain.proof.source, checkRoute: async () => chain.connectionId, async fetchImpl(url, options) {
     const { message, data } = JSON.parse(options.body).params[0];
     if (message === 'getTransactionStatus' && data.hash === first.signedProjection.hash) {
       return Response.json({ result: 404, require_reply: false, extra: { reason: 'not_found' }, response: { state: 'unknown', checkedThroughBlock: through } });
@@ -452,9 +452,9 @@ test('a different final transaction never frees the place without a complete roo
   const content = nativePaymentContent({ from: buyer.address, to: seller.address, amount: '1', nonce: 1, timestamp: T0 });
   const other = signedTransaction(content, bytes => '0x' + buyer.signBytes(Buffer.from(bytes)).toString('hex'));
   chain.include(other, 104);
-  let version = 'unknown', through = 116, statusReply;
-  chain.answer = message => message === 'getNetworkInfo' ? { nodeVersion: { version }, forks: chain.forks, chainId: 1 } : undefined;
-  const source = { ...chain.proof.source, async fetchImpl(url, options) {
+  let version = 'unknown', through = 116, statusReply, build = {};
+  chain.answer = message => message === 'getNetworkInfo' ? { nodeVersion: { version, ...build }, forks: chain.forks, chainId: 1 } : undefined;
+  const source = { ...chain.proof.source, checkRoute: async () => chain.connectionId, async fetchImpl(url, options) {
     const { message, data } = JSON.parse(options.body).params[0];
     if (message === 'getTransactionStatus' && data.hash === signed.hash) {
       return Response.json(statusReply ?? { result: 404, require_reply: false, extra: { reason: 'not_found' }, response: { state: 'unknown', checkedThroughBlock: through } });
@@ -485,6 +485,19 @@ test('a different final transaction never frees the place without a complete roo
   statusReply = { result: 200, require_reply: false, extra: '', response: { state: 'included', blockNumber: 104 } };
   assert.equal(await agreementExclusion(source, sourceBinding, signed), null);
   statusReply = undefined;
+  const reviewed = { commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false };
+  version = '1.0.0-rc.35';
+  for (build of [{}, { ...reviewed, dirty: true }, { ...reviewed, commit: '0'.repeat(40) },
+    { commit: reviewed.commit }, { dirty: false }, { ...reviewed, commit: reviewed.commit.slice(0, 7) }, { dirty: false, commitShort: reviewed.commit.slice(0, 7) }]) {
+    assert.equal(await agreementExclusion(source, sourceBinding, signed), null);
+  }
+  build = reviewed;
+  assert.equal((await agreementExclusion(source, sourceBinding, signed))?.hash, signed.hash);
+  let routes = 0;
+  assert.equal(await agreementExclusion({ ...source, checkRoute: async () => ++routes === 1 ? chain.connectionId : 'changed' }, sourceBinding, signed), null);
+  assert.equal(routes, 2);
+  version = '1.0.0-rc.33';
+  build = {};
   assert.deepEqual(await agreementExclusion(source, sourceBinding, signed), {
     kind: 'room-10', hash: signed.hash, blockNumber: 116, blockHash: chain.blockHash(116), checkedThroughBlock: 116,
   });

@@ -2,7 +2,7 @@
 // capture, never with defaults from the machine running this program.
 import { pathToFileURL } from 'node:url';
 import { privateRpcOrigin as origin } from '@kynesyslabs/dacs/rig';
-import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS } from '@kynesyslabs/dacs/substrate';
+import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS, windowVersion } from '@kynesyslabs/dacs/substrate';
 import { TP1_APPROVED_IDENTITY_RECORD, TP1_REFUSED_CHAIN_IDENTITIES, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
 import { PAID_WRITE_FEE_CEILING_OS } from '@kynesyslabs/dacs-client';
 import { PAYMENT_START_MIN_LEFT_MS, SELLER_DELEGATION_SAFETY_MARGIN_MS } from '../../packages/dacs-client/src/dacs/protocol-purchases.mjs';
@@ -16,7 +16,6 @@ const CLOCK_MARGIN_MS = 2_000;
 const excludedGenesis = new Set([
   TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ...TP1_REFUSED_CHAIN_IDENTITIES, ...TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES,
 ]);
-const RC = '1.0.0-rc.33';
 export const CREATE_RESERVE_OS = BigInt(CREATE_STORAGE_RESERVE_OS);
 // Count from prepare as the driver does. Allow one minute for the first CREATE before payment handoff.
 const STEPS = ['prepare', 'agreement', 'commitment', 'approval', 'payment'];
@@ -111,7 +110,7 @@ export function check(input, now = Date.now()) {
     uint(head) && uint(forks[name]?.activationHeight) ? head >= forks[name].activationHeight : null);
   add('signatureDomain', equal(p.chainId, info.chainId, n => positive(n) && n !== 1),
     active('signatureDomain'), equal(p.domainHeight, forks.signatureDomain?.activationHeight, uint));
-  const window = all(expect(build.version, RC), test(room, x => typeof x === 'boolean'),
+  const window = all(test(build.version, () => windowVersion(build)), test(room, x => typeof x === 'boolean'),
     !Object.keys(forks).some(k => k.startsWith('referenceBlockRoom') && k !== 'referenceBlockRoom10'));
   add('executionWindow', window, equal(p.room10, room, x => typeof x === 'boolean'), yes(o.windowProven));
   add('failureRules', window, active('nonceEnforcement'), active('nonceIntegrity'),

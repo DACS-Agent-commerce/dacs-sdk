@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './order-deployment.mjs';
 // Unshipped test helper: the production seller host, started by startSellerHost over the registered wallet-session port on the
 // client's scripted node, and a buyer that drives its jobs over loopback HTTP. The host takes the port and its own anchor handle
 // and no payment-evidence pair, so it runs its production branch. One seller key, the port's, signs everything: the host's three
@@ -722,7 +723,7 @@ export async function createSellerSessionHostWorld(t, settings = {}) {
     others.push(another);
     return another;
   };
-  host = await startHost({ dataDirectory, buildCapabilities });
+  host = await onWindowDeployment(startHost, { dataDirectory, buildCapabilities });
   holds = authorityHolds({ addresses, trace: publishTrace, replies });
   const driverInputs = { host, listing, signer, now, port, anchored, payments, addresses, evidence: paid.evidence };
   // The buyer's jobs; renewBuyer() starts them again, with a fresh discovery proof, once the test clock has moved on.

@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './helpers/order-deployment.mjs';
 // The KILL file at every seller boundary: the composed host's routes, the challenge ledger, the effect boundary, the wallet's
 // signature-to-broadcast span and a read-time CREATE recovery. Each stop is a real `<dataDirectory>/KILL` entry read by the kit's
 // check; a step is reached with the barrier hooks the effect-boundary tests use (a parked read, a node read, a signer callback).
@@ -125,7 +126,7 @@ async function killHost(t) {
     try { return db.prepare(sql).all(...args); } finally { db.close(); }
   };
   return { f, counts, node, anchor, dataDirectory, storeRead, isStopped,
-    start: async () => { const host = await startSellerHost(options); hosts.push(host); return host; },
+    start: async () => { const host = await onWindowDeployment(startSellerHost, options); hosts.push(host); return host; },
     createKill: () => writeFileSync(kill, ''),
     removeKill: () => rmSync(kill, { recursive: true, force: true }),
     reservation: (jobId, route = PROPOSALS) => storeRead('SELECT state FROM kit_reservations WHERE jobId = ? AND route = ?', jobId, route)[0] ?? null,

@@ -1,5 +1,6 @@
 import { beforePaymentLimits, hourlyShare, sellerApprovalSettings, sellerPurchaseSource, SELLER_POLICY_MAX_WRITES } from './approval-settings.mjs';
 export { hourlyShare, sellerApprovalSettings, sellerPurchaseSource, sellerStartsPerHour, SELLER_POLICY_DEFAULTS, SELLER_POLICY_MAX_WRITES } from './approval-settings.mjs';
+import { canReplaceClosingBuild } from './closing-build.mjs';
 import { activeRig, readEvidence } from '@kynesyslabs/dacs/rig';
 import { rememberNetwork, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
 import { PHASE1_PROFILE_REVISION } from '@kynesyslabs/dacs/ingress/v1';
@@ -106,7 +107,7 @@ function advancesClosingBlock(line,block,legacy=false){
   const built=Object.hasOwn(Object(block),'build'),prior=line.closingBlock;
   return exact(block,['number','hash',...(built?['build']:[])])&&count(block.number)&&HASH.test(block.hash)
     &&block.number>(prior?.number??line.referenceBlock)
-    &&(built?typeof block.build==='string'&&block.build.length>0&&(!prior||prior.build===block.build):legacy&&!prior);
+    &&(built?typeof block.build==='string'&&block.build.length>0&&(!prior||prior.build===block.build||canReplaceClosingBuild(prior.build,block.build)):legacy&&!prior);
 }
 
 // Seller records: a sign-authorized line is retained, and synced, before the
@@ -123,7 +124,7 @@ function advancesClosingBlock(line,block,legacy=false){
 // transaction the key is asked for (referenceBlock; null for a line without
 // them or whose number is not the approved one, which nothing can prove over),
 // and wallet-closed lines can advance the closing block (number, hash and build)
-// used for the proof only on the same node build.
+// used for the proof on the same build or after a compatible change.
 // Reads decisions, held attempts and exact attempt completions for the policy
 // limits. Lines written before request bytes
 // were retained (older manual approvals) carry no requestBytes: they cannot be
@@ -174,7 +175,7 @@ export function parsePolicyLedger(text,saved=undefined){
       continue;
     }
     if(row?.format===CLOSED_FORMAT){
-      // Only a higher block on the same build can advance an open line.
+      // A compatible build change needs a higher block and a fresh proof.
       // An earlier version saved it without the node build it was read on: the line reads, and its proof keeps it held.
       const line=byReservationId.get(row.reservationId),block=row.closingBlock;
       if(!exact(row,['format','reservationId','approvalHash','closingBlock','recordedAt'])||!count(row.recordedAt)||line?.walletAsked!==true||line.referenceBlock===null||line.approvalHash!==row.approvalHash
@@ -912,6 +913,10 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     live();
     const{outcome=null,reason,says=null,until=null,closingBlock=null,numberUsed=false,sent=false}=answer===null?{outcome:'released',reason:'never-signed'}:typeof answer==='string'?{reason:answer}:answer;
     if(closingBlock!==null&&(!row.walletAsked||row.referenceBlock===null||!advancesClosingBlock(row,closingBlock)))return 'chain-unproven';
+    if(row.walletAsked&&(closingBlock!==null||outcome!==null)){
+      try{await untilStopped(()=>answer.checkRoute());}catch{return 'chain-unproven';}
+      live();
+    }
     const unsaved=saveProven(row,()=>{
       if(closingBlock!==null)appendApprovalLedgerLine(evidencePath,{format:CLOSED_FORMAT,reservationId:row.reservationId,approvalHash:row.approvalHash,closingBlock,recordedAt:clock()});
       if(outcome!==null)Object.assign(row,{completedAt:appendCompletion(row,outcome,reason,lineIds(row)),outcome,numberUsed});

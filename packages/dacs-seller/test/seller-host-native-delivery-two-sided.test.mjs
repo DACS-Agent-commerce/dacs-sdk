@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './helpers/order-deployment.mjs';
 // The shipped standalone host on its native path, from payment evidence to
 // delivery: startSellerHost with the package's wallet journal over scripted
 // wallet primitives and every other operator capability scripted, and the
@@ -658,7 +659,7 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
     ...(journalInUse ? { resumeDeliverableCreate: deliveryJournalWallet.resume } : {}) });
   const start = async () => {
     // The factory builds the capabilities, the wallet-session port among them, once the host holds the state lock.
-    const host = await startHost({ dataDirectory, buildCapabilities: async () => ({ ...capabilities(), artifactAnchor, ...hostOptions }) });
+    const host = await onWindowDeployment(startHost, { dataDirectory, buildCapabilities: async () => ({ ...capabilities(), artifactAnchor, ...hostOptions }) });
     hosts.push(host);
     return host;
   };
@@ -749,7 +750,7 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
   const endFinishCut = () => { lostBeforeCompletion = false; };
   // startSellerHost over these capabilities with `changes` (for refusals).
   const startShipped = async ({ dataDirectory: directory = dataDirectory, ...changes } = {}) => {
-    const running = await startHost({ dataDirectory: directory, buildCapabilities: async () => ({ ...capabilities(), artifactAnchor, ...changes }) });
+    const running = await onWindowDeployment(startHost, { dataDirectory: directory, buildCapabilities: async () => ({ ...capabilities(), artifactAnchor, ...changes }) });
     hosts.push(running);
     return running;
   };

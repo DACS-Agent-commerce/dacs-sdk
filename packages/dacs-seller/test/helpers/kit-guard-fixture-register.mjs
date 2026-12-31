@@ -2,6 +2,7 @@
 // admitted preload (kit-guard-fixture.mjs) and the held preload (kit-guard-fixture-held.mjs) call
 // registerKitGuardFixture, and so does a test that loads another copy of the guard, such as the installed package's.
 import { register } from 'node:module';
+register('./order-deployment-hook.mjs', import.meta.url);
 
 /** URL of the checkout's guard module, which every registration serves. */
 export const CHECKOUT_GUARD_URL = new URL('../../src/kit-operation-guard.mjs', import.meta.url).href;

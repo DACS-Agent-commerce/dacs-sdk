@@ -42,6 +42,10 @@ export function provableEnds({ source, sourceJournal, journal, controls }) {
   // The proof keeps the blocks and the build it read of a connection, so each double is a connection of its own.
   const { binding, observeBinding, readRpc } = source, ended = new Map(), ownConnection = `TEST-connection-${randomUUID()}`;
   source.observeBinding = async (...args) => ({ ...await observeBinding?.(...args), connectionId: controls.connectionId ?? ownConnection });
+  // As the transport's own: the route check answers the connection, and its durable journal answers undefined for a row it does not hold.
+  source.checkRoute ??= async () => (await source.observeBinding()).connectionId;
+  const { get } = sourceJournal;
+  sourceJournal.get = async (...args) => await get.apply(sourceJournal, args) ?? undefined;
   source.binding = async (query) => {
     const answer = await binding(query), { hash } = query;
     if (answer?.disposition !== 'pending') return answer;

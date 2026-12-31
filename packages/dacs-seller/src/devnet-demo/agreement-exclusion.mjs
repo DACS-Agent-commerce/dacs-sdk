@@ -1,5 +1,5 @@
 import { fetchBoundedJson } from '../util/http.mjs';
-import { EXECUTION_WINDOW_BLOCKS, QUALIFIED_LEGACY_ROOM1_COMMIT, REFERENCE_BLOCK_WINDOW_RULES, SAFETY_MARGIN_BLOCKS, StorageWriteFateError, rpcEnvelope } from '@kynesyslabs/dacs/substrate';
+import { EXECUTION_WINDOW_BLOCKS, QUALIFIED_LEGACY_ROOM1_COMMIT, REFERENCE_BLOCK_WINDOW_RULES, SAFETY_MARGIN_BLOCKS, StorageWriteFateError, knownNode, rpcEnvelope } from '@kynesyslabs/dacs/substrate';
 import { decodeDemosUnknownTransactionStatus } from '@kynesyslabs/dacs';
 const [{ build: WINDOW_FORK }] = REFERENCE_BLOCK_WINDOW_RULES, WINDOW_FORK_PREFIX = 'referenceBlockRoom';
 const BLOCK_HASH = /^[0-9a-f]{64}$/;
@@ -67,10 +67,11 @@ export async function agreementExclusion(source, pins, signed) {
   const connection = await reads.connection();
   await reads.onBoundChain();
   const info = await reads.node('getNetworkInfo', {});
-  const version = info?.nodeVersion?.version, forks = info?.forks;
+  const forks = info?.forks;
   if (!forks || typeof forks !== 'object' || Array.isArray(forks)) return null;
   const room10 = forks.referenceBlockRoom10?.activated;
-  if (version !== '1.0.0-rc.33' || room10 !== true) return null;
+  if (room10 !== true || knownNode(info?.nodeVersion)?.heights.active !== 'room-10') return null;
+  if (await source.checkRoute({ chainIdentity: pins.chainIdentity, signal }, info) !== connection) return null;
   await reads.onKnownBuild(connection, info);
   if (!Number.isSafeInteger(height) || height < 0 || !Number.isSafeInteger(height + PROOF_BLOCKS)) return null;
   const end = height + PROOF_BLOCKS;
@@ -79,7 +80,8 @@ export async function agreementExclusion(source, pins, signed) {
   const status = decodeDemosUnknownTransactionStatus(await reads.call('getTransactionStatus', { hash }));
   if (!status || status.checkedThroughBlock === null || status.checkedThroughBlock < end) return null;
   const proof = { kind: 'room-10', hash, blockNumber: end, blockHash: block.hash, checkedThroughBlock: status.checkedThroughBlock };
-  if (await reads.connection() !== connection) return null;
+  if (await source.checkRoute({ chainIdentity: pins.chainIdentity, signal }) !== connection ||
+      await reads.connection() !== connection) return null;
   signal.throwIfAborted();
   return proof;
 }

@@ -2,6 +2,7 @@
 // chain has proven that line over. A child process (asked-line-host-child.mjs) runs the host with the real capability factory and is killed
 // between the wallet's key and the first saved row of the second order's commitment; this process starts the host again over the same
 // files and chain, whose last block a test moves. The purchase world's stand-ins are the ones cli-start-purchase-world.mjs lists.
+import { onPackagedDeployment } from './helpers/order-deployment.mjs';
 import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import './helpers/seller-node-wallet-world.mjs';
 import test from 'node:test';
@@ -268,6 +269,44 @@ test('on the old build a purchase still waits for the asked number without signi
   await assert.rejects(buyer.agree(newJobId()), /the context request was refused: 503 .*operation_uncertain/);
   assert.equal(told()[0].reason, 'wallet-asked');
   assert.match(told()[0].says, /only a person can close it/);
+  assert.deepEqual([line().outcome, world.signatures.length, sent()], [null, 0, []]);
+  await started.close();
+});
+
+test('a seller on the packaged build refuses the first challenge unsigned, even when the node claims a bounded version', { timeout: HOST_TEST_TIMEOUT_MS }, async t => {
+  const world = await purchaseWorld(t);
+  const started = await onPackagedDeployment(world.start);
+  scriptHead(world.node, { head: OVER_AT }, true);
+  const post = fetchAsHost({ authority: new URL(world.listing.seller.publicEndpoint).host });
+  const unsigned = await post(started.host.url + PATHS.contextChallenge, { method: 'POST' });
+  assert.equal(unsigned.status, 503);
+  assert.match((await unsigned.json()).message, /no proven execution window/);
+  const unread = await post(started.host.url + PATHS.contextChallenge, {
+    method: 'POST', headers: { connection: 'keep-alive', 'content-type': 'application/json' }, body: '{}',
+  });
+  assert.equal(unread.status, 503);
+  assert.equal(unread.headers.get('connection'), 'close');
+  assert.equal((await unread.json()).error, 'seller_not_ready');
+  const client = await clientOf(world, started), jobId = started.buyer.newJobId();
+  const answer = await client.challenge(jobId);
+  assert.deepEqual([answer.status, answer.body.error, answer.signed], [503, 'seller_not_ready', false]);
+  assert.match(answer.body.message, /no proven execution window/);
+  assert.deepEqual(await readyOf(world, started), [503, ['execution_window_unproven']]);
+  assert.equal(admissionState(world, jobId), null);
+  assert.deepEqual([world.signatures.length, world.node.broadcasts.length, world.manual.asked.length], [0, 0, 0]);
+  await started.close();
+});
+
+test('on reopening the old crash state the committed payment remains held and the seller issues no new challenge', { timeout: HOST_TEST_TIMEOUT_MS }, async t => {
+  const told = toldLines(t);
+  const { world, chain, orders, started, buyer, newJobId, sent, line } = await onPackagedDeployment(restartedHost, t, false);
+  const committed = buyer.adopt(orders.committed);
+  assert.equal((await buyer.pay(committed.jobId)).body.status, 'held');
+  chain.head = OVER_AT;
+  assert.equal((await buyer.pay(committed.jobId, { txHash: committed.txHash })).body.status, 'held');
+  assert.equal(told()[0].reason, 'wallet-asked');
+  const answer = await (await clientOf(world, started)).challenge(newJobId());
+  assert.deepEqual([answer.status, answer.body.error, answer.signed], [503, 'seller_not_ready', false]);
   assert.deepEqual([line().outcome, world.signatures.length, sent()], [null, 0, []]);
   await started.close();
 });
