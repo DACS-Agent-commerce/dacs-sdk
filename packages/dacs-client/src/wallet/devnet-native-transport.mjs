@@ -27,7 +27,7 @@ import { executionWindow, lastRunBlock, namesReferenceBlockRule, neverAppliesAga
 import { canonicalChainIdentity, createEffectHistory, isNativeWalletLaneKey, matchesPaymentPair, nativeWalletLaneKey } from './effect-history.mjs';
 import { createRecoveryHistoryReady } from './effect-boundary.mjs';
 import { assertCurrentAuthorization, currentPassContext, insideEffectPass, notifyConnectionReleased, runInPassContext } from './pass-context.mjs';
-import { classifyDispatchHistory, keepsUnsentNumber, validClosing, interruptedClose, closedEnd, isSignedHeldSendHistory, nothingSent, provenEnd, stoppedAtItsRows, interruptedWithholdHistory, withheldBroadcast, withheldRow, completePaymentPasses, highestConfirmation, highestConfirmedForHash, referenceBlockOf } from './native-dispatch-history.mjs';
+import { classifyDispatchHistory, keepsUnsentNumber, validClosing, interruptedClose, closedEnd, isSignedHeldSendHistory, nothingSent, provenEnd, stoppedAtItsRows, interruptedWithholdHistory, withheldBroadcast, withheldRow, completePaymentPasses, highestConfirmation, highestConfirmedForHash, referenceBlockOf, unansweredConfirmation, unansweredClose } from './native-dispatch-history.mjs';
 import { wasNotSent, requirePaymentPair, saveBroadcastRows } from './not-sent-refusal.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
 import { FATE_UNPROVEN, includedInBlock, noteHeld, proveNeverExecuted, writeAtAddress } from './storage-write-fate.mjs';
@@ -1771,6 +1771,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       const ref=Number.isSafeInteger(referenceBlock) && referenceBlock!==row.storageWriteReferenceBlock ? { storageWriteReferenceBlock:referenceBlock } : {};
       const last=lastRunBlock(content.reference_block,referenceBlock);
       if(last===null) throw unproven(`the signed write ${row.hash} names no reference block, so it stays held`);
+      const unanswered=native && unsent && await unissuedWrite(address,row.hash,unansweredConfirmation);
+      if(row.closing?.head!==undefined && !unanswered) return null;
+      if(unanswered && row.closing && (!unansweredClose(row.closing,last) || row.storageWriteReferenceBlock!==content.reference_block)) return null;
       if(!row.closing?.block || row.closing.block.number<last) {
         if(replacing) return null;
         if(!binding.connectionId || (await context()).connectionId!==binding.connectionId) return null;
@@ -1778,7 +1781,17 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         if(!namesReferenceBlockRule(info)) throw unproven(`the node build ${referenceBlockWindow(info).version ?? 'is unknown and'} names no last block for a signed write, so ${row.hash} stays held there`);
         const build=closingVersion(info);
         if(row.closing?.block && row.closing.build!==build) return null;
-        if(!(await confirmedHead(last))) return null;
+        const seen=await confirmedHead(last);
+        if(!seen) return null;
+        if(unanswered) {
+          // The lane lock covers both the intent read and the first mark. Later reads keep its head and build.
+          const closing=row.closing ?? { ...mark(null),head:seen.number,build };
+          if(!unansweredClose(closing,last) || closing.build!==build || seen.number<closing.head
+            || closingVersion(await node('getNetworkInfo',{}))!==build || (await context()).connectionId!==binding.connectionId) return null;
+          await save({ ...changes,storageWriteReferenceBlock:content.reference_block,networkBinding:binding,
+            closing:row.closing ? { ...closing,block:seen } : closing });
+          return saved;
+        }
         if(verify) await verify();
         if(!row.closing) await save({ ...changes,...ref,networkBinding:binding,closing:mark(null) });
         const held=(unsent || supersededRow(row)) && await unissuedWrite(address,row.hash,

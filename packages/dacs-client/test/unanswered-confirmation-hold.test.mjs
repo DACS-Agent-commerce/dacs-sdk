@@ -1,7 +1,7 @@
 // A payment that stops before its broadcast is saved: the answer to its confirmation is lost, or the wallet's process ends during the
 // confirmation or just before the broadcast rows are saved. No case here sent a broadcast. The node answers normally again afterwards.
 // Only the calls a buyer has are used: recheck, cancel, the next purchase. A payment whose confirmation was answered ends by the
-// whole-window proof of its own signed bytes. One whose confirmation was never answered stays held far past every window.
+// whole-window proof. An unanswered one needs the first closing head and a node known to enforce the signed height.
 import { BOUND_PIN_VERSION, NOW, confirmPayment, leasePayment, openPaymentRelay, releasePayment, sendPayment, signPayment } from './helpers/native-payment-relay.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -121,32 +121,192 @@ async function stopped(t, { stop, states }) {
 const REFUSED = { refused: 'payment_recovery_uncertain' }, WAITING = { status: 'broadcast_reported', outcome: 'awaiting_inclusion' };
 const ENDED = { status: 'payment_uncertain', outcome: 'never_executed' }, SETTLED = { status: 'settled_verified', outcome: 'verified' };
 
-for (const entry of CASES.filter(({ ends }) => !ends)) {
-  test(`${entry.name}: never included, the wallet stays held far past every window`, async (t) => {
-    const s = await stopped(t, entry), { w, p, chain } = s;
-    const say = (when, seen) => t.diagnostic(`${when}: ${JSON.stringify(seen)}`);
-    // Without a hash: the end of the signed window, the end of the proof's window, and far past both, also over a restart.
-    for (const [when, blocks] of [['closing height', 11], ['whole window', 16], ['1000 blocks later', 1000]]) {
-      chain.later(blocks);
-      const seen = { head: chain.head, recheck: await s.recheck(), cancel: await s.cancel(), next: await s.next() };
-      say(when, seen);
-      assert.deepEqual(seen, { head: chain.head, recheck: REFUSED, cancel: { status: 'payment_uncertain', cancelled: false }, next: 'unresolved_payment' });
+const BUILD = '1.0.0-rc.33';
+const BLOCKED = { refused: 'invalid_state' };
+const unansweredCases = CASES.filter(({ ends }) => !ends);
+
+test('the first closing head survives both a shorter chain and a later head', async (t) => {
+  const s = await stopped(t, CASES[0]), { chain, request, hash, w } = s;
+  chain.later(11);
+  assert.deepEqual(chain.makeBlock([request.tx]).dropped, [hash]);
+  const head = chain.head;
+  assert.deepEqual(await s.recheck(), WAITING);
+  const mark = (await s.row()).closing;
+  assert.deepEqual(mark, { head, build: BUILD, block: null });
+  await s.restart();
+  chain.head = head - 1; // The same node temporarily reports a shorter prefix.
+  assert.deepEqual(await s.recheck(), WAITING);
+  assert.deepEqual((await s.row()).closing, mark);
+  await s.restart();
+  chain.later(4);
+  const number = chain.head;
+  assert.deepEqual(await s.recheck(), WAITING);
+  assert.deepEqual((await s.row()).closing, { ...mark, block: { number, hash: chain.blockHash(number) } });
+  chain.later(15);
+  assert.deepEqual(await s.recheck(), WAITING);
+  await s.assertHeld();
+  chain.later(1);
+  const { readNode } = w, blocks = new Set();
+  w.readNode = (message, data) => {
+    if (message === 'getBlockByNumber') blocks.add(data.blockNumber);
+    return readNode(message, data);
+  };
+  assert.deepEqual(await s.recheck(), ENDED);
+  for (let h = SIGNED_AT; h <= number + 16; h++) assert.ok(blocks.has(h), `missing block ${h}`);
+  assert.equal((await s.row()).closing.head, head);
+});
+
+for (const entry of unansweredCases) {
+  for (const reported of [false, true]) {
+    test(`${entry.name}: the whole window ends it ${reported ? 'with' : 'without'} a reported hash`, async (t) => {
+      const s = await stopped(t, entry), { w, p, chain } = s;
+      if (entry.states.length === 3) assert.deepEqual((await s.records())[2].cause, { code: 'effect_failed' });
+      if (reported) await w.reportWalletError(p, s.hash);
+      const waiting = async () => {
+        assert.deepEqual(await s.recheck(), WAITING);
+        assert.deepEqual(await s.cancel(), BLOCKED);
+        assert.equal(await s.next(), 'unresolved_payment');
+        assert.equal(w.sends(), 0);
+      };
+      chain.later(10);
+      await waiting();
+      assert.equal(await s.row(), undefined);
       await s.restart();
-    }
-    // With the hash named by the wallet the chain is asked for it, and nothing ends either.
-    await w.reportWalletError(p, s.hash);
-    for (const blocks of [11, 16, 1000]) {
-      chain.later(blocks);
-      const seen = { head: chain.head, recheck: await s.recheck(), cancel: await s.cancel(), next: await s.next() };
-      say('hash reported', seen);
-      assert.deepEqual(seen, { head: chain.head, recheck: WAITING, cancel: { refused: 'invalid_state' }, next: 'unresolved_payment' });
+      chain.later(1);
+      await waiting();
+      const mark = { head: CLOSING, build: BUILD, block: null };
+      assert.deepEqual((await s.row())?.closing, mark);
       await s.restart();
+      await s.assertClosed(['outcome_unknown', 'outcome_unknown']);
+      await waiting();
+      const closing = { ...mark, block: { number: CLOSING, hash: chain.blockHash(CLOSING) } };
+      assert.deepEqual((await s.row()).closing, closing);
+      await s.restart();
+      chain.later(15);
+      await waiting();
+      assert.deepEqual((await s.row()).closing, closing);
+      await s.restart();
+      chain.later(1);
+      assert.deepEqual(await s.recheck(), ENDED);
+      assert.deepEqual((await s.row()).failure, { blockNumber: CLOSING, nonceFence: 1 });
+      assert.equal(await s.next(), 'unresolved_payment');
+      await s.restart();
+      await s.assertClosed(['outcome_unknown', 'outcome_unknown']);
+      assert.deepEqual(await s.cancel(), { status: 'cancelled', cancelled: true });
+      await s.restart();
+      await s.assertClosed(['outcome_unknown', 'payment_cancelled']);
+      assert.deepEqual(await s.cancel(), BLOCKED);
+      assert.equal(w.history(p).filter(({ type }) => type === 'cancelled').length, 1);
+      assert.deepEqual((await s.records()).map(({ state }) => state), entry.states);
+      assert.equal(w.sends(), 0);
+      await w.handOff('TEST-next', { createNonce: 2 });
+    });
+  }
+}
+
+for (const [entry, height, afterBlock] of [[CASES[0], CLOSING, false], [CASES[2], SIGNED_AT + 5, true]]) {
+  test(`${entry.name}: the payment appears in block ${height} after the first close`, async (t) => {
+    const s = await stopped(t, entry), { w, p, chain, request, hash } = s;
+    chain.later(11);
+    assert.deepEqual(await s.recheck(), WAITING);
+    assert.equal((await s.row()).closing.head, CLOSING);
+    if (afterBlock) {
+      assert.deepEqual(await s.recheck(), WAITING);
+      assert.equal((await s.row()).closing.block.number, CLOSING);
     }
-    assert.equal(await s.row(), undefined, 'no closing began');
-    assert.deepEqual((await s.records()).map(({ state }) => state), entry.states);
-    assert.equal(w.sends(), 0);
+    await s.restart();
+    // A competing branch now includes the bytes. Its block builder checks the signed height.
+    chain.reorg(height - 1);
+    assert.deepEqual(chain.makeBlock([request.tx]).executed, [hash]);
+    w.chainNonce = 2;
+    chain.later(END - height);
+    assert.deepEqual(await s.recheck(), REFUSED);
+    assert.equal((await s.row()).stage, 'observed');
+    await s.assertHeld();
+    assert.deepEqual(await s.recheck(), SETTLED);
+    assert.deepEqual(await s.cancel(), BLOCKED);
+    s.assertPaidOnce();
+    assert.equal((await s.row()).failure, undefined);
+    assert.equal(w.history(p).some(({ type }) => type === 'never_executed'), false);
+    const next = await w.issue('TEST-next', { createNonce: 2 }, p);
+    assert.equal(next.expectedNonce, 3);
   });
 }
+
+for (const [what, edit] of [
+  ['missing', (mark) => { delete mark.head; }],
+  ['fractional', (mark) => { mark.head += 0.1; }],
+  ['early', (mark) => { mark.head--; }],
+  ['above the closing block', (mark) => { mark.head++; }],
+  ['wrongly versioned', (mark) => { mark.build = 'unread'; }],
+]) {
+  test(`${what} first head cannot end the payment`, async (t) => {
+    const s = await stopped(t, CASES[2]), { chain, w } = s;
+    chain.later(11);
+    assert.deepEqual(await s.recheck(), WAITING);
+    assert.deepEqual(await s.recheck(), WAITING);
+    const row = await s.row();
+    edit(row.closing);
+    await w.durable.put(s.intent, row);
+    await s.restart();
+    chain.later(100);
+    assert.notEqual((await s.recheck()).outcome, 'never_executed');
+    assert.deepEqual(await s.row(), row);
+    await s.assertHeld();
+  });
+}
+
+for (const version of ['0.9.8', 'unread', null, 'changed']) {
+  test(`a node version of ${version} cannot prove an unanswered payment`, async (t) => {
+    const s = await stopped(t, CASES[0]), { chain, w } = s;
+    const { readNode } = w;
+    chain.later(11);
+    assert.deepEqual(await s.recheck(), WAITING);
+    assert.deepEqual(await s.recheck(), WAITING);
+    const row = await s.row();
+    assert.equal(row.closing.block.number, CLOSING);
+    await s.restart();
+    chain.later(16);
+    let count = 0;
+    w.readNode = async (message, data) => {
+      const result = await readNode(message, data);
+      if (message !== 'getNetworkInfo') return result;
+      count++;
+      const info = await result.json();
+      if (version === null) return Response.json({ result: 500, response: null });
+      info.response.nodeVersion.version = version === 'changed' ? (count === 1 ? BUILD : '0.9.8') : version;
+      return Response.json(info);
+    };
+    assert.notEqual((await s.recheck()).outcome, 'never_executed');
+    assert.ok(count >= (version === 'changed' ? 2 : 1));
+    assert.deepEqual(await s.row(), row);
+    await s.assertHeld();
+  });
+}
+
+test('a later number, a dropped payment or an incomplete window supplies no end', async (t) => {
+  const s = await stopped(t, CASES[0]), { w, chain, hash } = s;
+  chain.later(11);
+  assert.deepEqual(await s.recheck(), WAITING);
+  assert.deepEqual(await s.recheck(), WAITING);
+  const row = await s.row();
+  chain.later(16);
+  chain.number = 8;
+  for (const [asked, result, response] of [
+    ['getTransactionStatus', 200, { state: 'dropped' }],
+    ['getTransactionStatus', 200, { state: 'pending' }],
+    ['getTxByHash', 500, null],
+    ['getBlockByNumber', 500, null],
+  ]) {
+    chain.reply = (message, data) => (message === asked && (data?.hash === hash || data?.blockNumber === SIGNED_AT)
+      ? { result, response, extra: null, require_reply: false } : undefined);
+    assert.notEqual((await s.recheck()).outcome, 'never_executed');
+    assert.deepEqual(await s.row(), row);
+    await s.assertHeld();
+    await s.restart();
+  }
+  assert.equal(w.sends(), 0);
+});
 
 for (const entry of CASES) {
   test(`${entry.name}: the reopen of the same bytes ${entry.reopens ? 'is a way out that sends them' : 'is refused'}`, async (t) => {
@@ -159,8 +319,8 @@ for (const entry of CASES) {
   test(`${entry.name}: a late inclusion settles the purchase as paid`, async (t) => {
     const s = await stopped(t, entry), { w, p, chain } = s;
     chain.later(5);
-    assert.deepEqual(await s.recheck(), entry.ends ? WAITING : REFUSED);
-    chain.makeBlock([s.request.tx]);
+    assert.deepEqual(await s.recheck(), WAITING);
+    assert.deepEqual(chain.makeBlock([s.request.tx]).executed, [s.hash]);
     w.chainNonce = 2;
     const { operation, verification } = await w.service.settleRetainedPayment({ accountId: w.accountId, operationId: p.operationId });
     assert.deepEqual([operation.status, verification.outcome, verification.txHash], ['settled_verified', 'verified', s.hash]);
@@ -307,14 +467,22 @@ for (const entry of CASES.filter(({ ends }) => ends)) {
     assert.deepEqual(await s.recheck(), ENDED);
   });
 
+}
+
+for (const entry of CASES) {
   // `spoil` changes one part of the saved history. Nothing closes then, however far the chain goes.
   const history = async ({ w }) => (await w.durable.entries()).filter(([key]) => key.startsWith('eb/'));
   const change = (state, edit) => async (s) => { const [key, record] = (await history(s)).findLast(([, row]) => row.state === state); await s.w.durable.put(key, edit(structuredClone(record))); };
   for (const [what, spoil] of [
     ['under another pin version', change('confirm-started', (row) => ({ ...row, pinVersion: 'TEST-other-pin' }))],
     ['with an unreadable signed record', change('signed', (row) => ({ ...row, bytes: 'TEST-unreadable' }))],
-    ['with a refused confirmation', change('confirm-acknowledged', (row) => { row.confirmation.response.data.valid = false; return row; })],
-    ['with a confirmation that names no height', change('confirm-acknowledged', (row) => { delete row.confirmation.response.data.reference_block; return row; })],
+    ...(entry.ends ? [
+      ['with a refused confirmation', change('confirm-acknowledged', (row) => { row.confirmation.response.data.valid = false; return row; })],
+      ['with a confirmation that names no height', change('confirm-acknowledged', (row) => { delete row.confirmation.response.data.reference_block; return row; })],
+    ] : [
+      ['with another signed record', ({ w, request }) => w.recordPasses(request.tx, [['late', 'signed']])],
+      ['with a second confirmation', ({ w, request }) => w.recordPasses(request.tx, [['late', 'signed'], ['late', 'confirm-started']])],
+    ]),
     ['with a later broadcast of unknown outcome', ({ w, request }) => w.recordPasses(request.tx, [['late', 'signed'], ['late', 'dispatch-started'], ['late', 'dispatch-unknown']])],
     ['with a record of another operation', ({ w, request }) => w.recordPasses(request.tx, [['late', 'signed']], { operationId: 'TEST-other' })],
     ['with a second signature for its number', async ({ w, p }) => w.recordPasses((await signPayment(w, p, { change: { reference_block: SIGNED_AT + 1 } })).tx, [['p1', 'signed']], { operationId: 'TEST-second' })],

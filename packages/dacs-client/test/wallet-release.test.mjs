@@ -1,6 +1,7 @@
 // What frees a buyer's wallet once a native payment was handed to it, and what keeps the purchase open: through the real
 // purchase service, protocol, stores, wallet journal, native transport and effect boundary. Keys, funds, the seller, the listing
 // and the node are synthetic, and nothing leaves this process or the child processes it starts.
+import { createReferenceBlockNode } from '../../../test/helpers/reference-block-node.mjs';
 import { BOUND_PIN_VERSION, NOW, confirmPayment, leasePayment, openPaymentRelay, releasePayment, sendPayment, signPayment } from './helpers/native-payment-relay.mjs'; // first: it installs the purchase-admission hook
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -169,6 +170,7 @@ for (const confirm of ['silent', 'refuse']) {
     assert.equal((await w.reportWalletError(p)).operation.status, 'payment_uncertain');
     await staysOpen(w, p);
     await w.restart();
+    assert.equal(w.operation(p).status, 'payment_uncertain');
     assert.equal(await recheck(w, p), 'payment_recovery_uncertain');
     await staysOpen(w, p);
   });
@@ -225,10 +227,59 @@ test('a wallet process killed while the node was confirming its payment leaves t
   const { signal, stderr } = await relayChild({ journalPath: w.journalPath, clock, request, killAt: 'confirm-started' });
   assert.equal(signal, 'SIGKILL', stderr);
   await w.restart();
+  assert.equal(w.operation(p).status, 'payment_handoff');
   w.node.set(p, { hash: request.hash, mode: 'not-found' });
   assert.equal(await recheck(w, p), 'payment_recovery_uncertain');
   await staysOpen(w, p);
 });
+
+// The cases above lack a signed reference height. With one, only a missing reply can enter the proof.
+for (const confirm of ['silent', 'refuse', 'stopped']) {
+  test(`a signed payment at height 100 after the confirmation was ${confirm}: exact restart, cancel and proof results`, async t => {
+    const { w, p } = await issued(t), clock = NOW - LEASE_AGE_MS;
+    const request = await signPayment(w, p, { clock, change: { reference_block: 100 } });
+    if (confirm === 'stopped') {
+      const { signal, stderr } = await relayChild({ journalPath: w.journalPath, clock, request, killAt: 'confirm-started' });
+      assert.equal(signal, 'SIGKILL', stderr);
+    } else {
+      const relay = openPaymentRelay(w.durable, { confirm, now: () => clock, nonce: () => 1 });
+      try { await assert.rejects(sendPayment(relay, request)); } finally { await relay.transport.close(); }
+      assert.deepEqual([relay.confirms, relay.broadcasts], [[request.hash], []]);
+      assert.equal((await w.reportWalletError(p)).operation.status, 'payment_uncertain');
+      await staysOpen(w, p);
+    }
+    await w.restart();
+    assert.equal(w.operation(p).status, confirm === 'stopped' ? 'payment_handoff' : 'payment_uncertain');
+    const chain = createReferenceBlockNode({ address: request.address, signHex: w.wallet.signHex, notFoundMode: '404', head: 111 });
+    chain.number = 1;
+    w.readNode = async (message, data) => {
+      if (message === 'getBlockByNumber' && data.blockNumber === 0) return;
+      const answer = await chain.handle({ method: 'nodeCall', params: [{ message, data }] });
+      if (message === 'getBlockByNumber' && answer.response) answer.response.content.timestamp = NOW / 1000 + data.blockNumber;
+      return Response.json(answer);
+    };
+    for (const advance of [0, 0, 15, 1]) {
+      chain.later(advance);
+      if (confirm === 'refuse') {
+        assert.equal(await recheck(w, p), 'payment_recovery_uncertain');
+        await staysOpen(w, p);
+        assert.equal(await w.durable.get(`devnet/native-transfer/${request.hash}`), undefined);
+      } else if (advance === 1) {
+        assert.equal(await recheck(w, p), 'never_executed');
+        assert.equal(w.operation(p).status, 'payment_uncertain');
+        await assert.rejects(w.handOff(nextKey(), { createNonce: w.chainNonce }), code('unresolved_payment'));
+        const ended = await cancel(w, p);
+        assert.deepEqual([ended.cancelled, ended.operation.status], [true, 'cancelled']);
+      } else {
+        assert.equal(await recheck(w, p), 'awaiting_inclusion');
+        assert.equal(w.operation(p).status, 'broadcast_reported');
+        await assert.rejects(cancel(w, p), code('invalid_state'));
+        await assert.rejects(w.handOff(nextKey(), { createNonce: w.chainNonce }), code('unresolved_payment'));
+      }
+      assert.equal(w.sends(), 0);
+    }
+  });
+}
 
 // ---- one doubt at a time about bytes that were only signed ----
 

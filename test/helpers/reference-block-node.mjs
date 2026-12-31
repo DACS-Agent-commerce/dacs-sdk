@@ -109,6 +109,15 @@ export function createReferenceBlockNode({
         if (blockNumber > toHead) blockEpochs.delete(blockNumber);
       }
     },
+    /** Replace a suffix with a branch that executes this payment in its last legal block. */
+    includeOnNewBranch(transaction) {
+      const previous = chain.head;
+      chain.reorg(chain.lastExecutableBlock(transaction.content.reference_block) - 1);
+      const { executed } = chain.makeBlock([transaction]);
+      if (executed[0] !== transaction.hash) throw new Error('test payment missed the replacement block');
+      chain.later(previous - chain.head);
+    },
+    // Inject a node reply, including contradictory records used to test the reader.
     record(transaction, status, blockNumber = chain.head) {
       records.set(transaction.hash, { transaction: structuredClone(transaction), status, blockNumber });
     },
@@ -123,9 +132,13 @@ export function createReferenceBlockNode({
         const hash = transaction.hash;
         if (records.has(hash)) { refused.push(hash); continue; }
         const sender = String(transaction.content?.from ?? defaultAccount).toLowerCase();
-        const isStorage = transaction.content?.type === 'storageProgram';
+        const payment = transaction.content?.type === 'native' && chain.rule === 'new';
         const ref = effectiveReference(transaction, confirmedUnder.get(hash));
-        if (isStorage && !chain.inRoom(ref)) {
+        if (payment && !chain.inRoom(transaction.content.reference_block)) {
+          dropped.push(hash);
+          continue;
+        }
+        if (transaction.content?.type === 'storageProgram' && !chain.inRoom(ref)) {
           if (mode === 'fail' && chain.inFailedListingRange(ref)) {
             chain.record(transaction, 'failed', targetBlock);
             failed.push(hash);
