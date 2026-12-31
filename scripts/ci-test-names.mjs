@@ -53,6 +53,9 @@ export function listTests(file, cwd = process.cwd()) {
 
 const escaped = (name) => name.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
 
+/** A --test-name-pattern value that matches exactly this test name. */
+export const exactPattern = (name) => `^${escaped(name)}$`;
+
 /**
  * A --test-name-pattern value that matches every test name except exactly these. Node runs every test below one that
  * matches, and the parent of all top-level tests has the names "<root>" and "", so those two never match either.

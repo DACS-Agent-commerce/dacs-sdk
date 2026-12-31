@@ -5,7 +5,7 @@
 // process per file from the package directory; a file fails on a non-zero exit, no `# tests` line, zero tests, or
 // no registered test cases). File discovery is the package runner's discoverTests, so both see the same files.
 // A file in SPLIT_FILES runs in every shard that holds some of its tests, with the other tests skipped by exact name
-// (--test-skip-pattern); the shard then fails unless the tests that ran are exactly the ones it was given.
+// (allExcept in ci-test-names.mjs); the shard then fails unless the tests that ran are exactly the ones it was given.
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";

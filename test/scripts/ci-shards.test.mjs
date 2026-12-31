@@ -12,7 +12,7 @@ import {
   DEFAULT_TEST_WEIGHT, EVENTS, SHARDS, SHARD_BUDGET_MINUTES, SPLIT_FILES, TEST_WEIGHTS, WEIGHTS, assign, assignUnits, checkPartition,
   checkPlan, checkWeights, clientDir, clientFiles, kitClientDir, kitClientFiles, plan, sellerDir, sellerFiles, splitTests, unitDir, unitFiles,
 } from "../../scripts/ci-shards.mjs";
-import { allExcept, listTests, runSome } from "../../scripts/ci-test-names.mjs";
+import { allExcept, exactPattern, listTests, runSome } from "../../scripts/ci-test-names.mjs";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -61,6 +61,13 @@ test("listTests lists a file that default-imports node:test, and runSome runs pa
   const { result, wrong } = runSome("a.test.mjs", SAMPLE_NAMES, ["gamma 2"], { cwd: dir });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.equal(wrong, null);
+});
+
+test("exactPattern matches only its own name", () => {
+  for (const name of SAMPLE_NAMES) {
+    const re = new RegExp(exactPattern(name));
+    for (const other of [...SAMPLE_NAMES, `${name} `, `a ${name}`]) assert.equal(re.test(other), other === name, `${name} vs ${other}`);
+  }
 });
 
 test("allExcept matches every name but the given ones and node's root", () => {
