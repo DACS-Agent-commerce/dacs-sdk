@@ -138,7 +138,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/payments-to-check.mjs': { effect: {}, pure: ['parsePaymentsToCheck', 'recordPaymentToCheck', 'removePaymentsToCheck', 'reviewMissingDeliveries'] },
   'src/dacs/request-text.mjs': { effect: {  }, pure: ['checkRequestText', 'savedSessionBytes'] },
   // How a payment command is answered while its payment runs: it runs the Base route and the answer writer it is given.
-  'src/dacs/seller-payment-dispatch.mjs': { effect: {}, pure: ['DispatchedAnswer', 'createPaymentDispatch', 'isPaymentInProgress', 'paymentProgress'] },
+  'src/dacs/seller-payment-dispatch.mjs': { effect: {}, pure: ['DispatchedAnswer', 'createPaymentDispatch', 'isPaymentInProgress', 'paymentProgress', 'rebuiltEarlyAnswer', 'sameEarlyAnswer', 'savedPaymentOutcome'] },
   // The seller's own finish of open payments: it runs the handler's payment route and the agent's recovery it is given.
   // The price rules and the Unicode check only judge the values they are given; no shipped module imports the price rules yet.
   'src/dacs/negotiation-rules.mjs': { effect: {}, pure: ['answerOffer', 'checkAnswer'] },

@@ -112,6 +112,18 @@ function samePaymentConfirmed(row, pins, coords) {
     && row.signedTransaction.hash === row.hash && sha256Hex(JSON.stringify(row.signedTransaction.content)) === row.hash;
 }
 
+// An ordinary payment confirmed after an earlier failure must still carry that failure's exact proof, as in Phase 0.
+function observedAfterFailure(row, pins, coords) {
+  const block = row.closing?.block;
+  return row.nonce === coords.expectedNonce && samePins(row.networkBinding, pins)
+    && nonnegative(block?.number) && hashText(block.hash) && typeof row.failure?.usedByFailure === 'boolean'
+    && isDeepStrictEqual(row.failure, {
+      blockNumber: block.number, blockHash: block.hash, nonceFence: row.nonce - 1, usedByFailure: row.failure.usedByFailure,
+    });
+}
+const confirmedRow = (operation, ...input) =>
+  (operation?.terms?.protocol?.partyCheck === 'two-sided' ? samePaymentConfirmed : observedAfterFailure)(...input);
+
 function checkLane(rows, coords, fail, operation, pins, confirmed = false) {
   if (!relevantLane(rows, coords)) return;
   const { laneRow } = rows;
@@ -126,7 +138,7 @@ function checkLane(rows, coords, fail, operation, pins, confirmed = false) {
     if (!intent && !rows.laneMatches && operation?.status === 'cancelled' && rows.intents.length === 1
       && coords.reportedTxHash === own.hash && key === INTENT_PREFIX + own.hash && laneRow.nonce === coords.expectedNonce
       && (provenEnd(own, own.signedTransaction, pins, coords.expectedNonce)
-        || (confirmed && samePaymentConfirmed(own, pins, coords)))) {
+        || (confirmed && confirmedRow(operation, own, pins, coords)))) {
       const other = rows.rows.find(([id]) => id === INTENT_PREFIX + laneRow.hash)?.[1];
       if (other && other.hash === laneRow.hash && other.signedTransaction.hash === other.hash && samePins(other.networkBinding, pins)
         && sha256Hex(JSON.stringify(other.signedTransaction.content)) === other.hash && sameBytes(other, laneRow)) return;
@@ -185,7 +197,7 @@ function recordsOf(rows, coords, confirmed = null) {
     const { hash, signedTransaction, nonce, networkBinding, closing, failure } = row;
     const signed = [hash, signedTransaction, nonce, networkBinding?.network, networkBinding?.chainIdentity, networkBinding?.pinVersion,
       networkBinding?.endpoint];
-    return hash === confirmed ? signed : [...signed, withheldRow(row), { closing, failure }];
+    return confirmed !== null && hash === confirmed ? signed : [...signed, withheldRow(row), { closing, failure }];
   };
   return JSON.stringify([intents.map(([key, row]) => [key, identity(row), rows.withheld?.get(row.hash)]).sort(([a], [b]) => a.localeCompare(b)),
     relevantLane(rows, coords) ? identity(laneRow) : null]);
@@ -239,9 +251,12 @@ export async function readIssuedRows(source, operation, coords, events) {
       const prior = alone ? { ...rows, intents: [[INTENT_PREFIX + hash, rows.laneRow]] } : rows;
       if (operation.terms?.protocol?.partyCheck !== 'two-sided') {
         // An ordinary payment read after an earlier close or failure settles on the next, stable read.
-        const row = prior.intents[0]?.[1], observed = row => (row?.hash === hash ? { ...row, stage: 'observed' } : row);
-        if (row?.hash === hash && (alone || withheldRow(row))
-          && snapshotOf({ ...prior, intents: [[prior.intents[0][0], observed(row)]], laneRow: observed(rows.laneRow) }) === snapshotOf(current)) return;
+        const row = rows.intents[0]?.[1] ?? (rows.laneMatches ? rows.laneRow : null);
+        if (row?.hash === hash && (!rows.intents.length || withheldRow(row))) {
+          const observed = { ...row, stage: 'observed' };
+          if (snapshotOf({ ...rows, intents: [[INTENT_PREFIX + hash, observed]], laneRow: rows.laneRow?.hash === hash ? observed : rows.laneRow })
+            === snapshotOf(current)) return;
+        }
       } else if (snapshotOf(prior, hash) === snapshotOf(current, hash)) return;
     }
     // A concurrent cancellation can finish the proof for this same signed payment.
@@ -249,7 +264,7 @@ export async function readIssuedRows(source, operation, coords, events) {
     if (rows.intents.length === 1 && current.intents.length === 1 && coords.reportedTxHash === prior.hash
       && current.intents[0][0] === INTENT_PREFIX + prior.hash && rows.intents[0][0] === current.intents[0][0]
       && !prior.closing && !prior.failure && rows.laneRow?.hash === prior.hash && current.laneRow?.hash === prior.hash
-      && (provenEnd(now, prior.signedTransaction, source.pins, coords.expectedNonce) || (confirmed && samePaymentConfirmed(now, source.pins, coords)))
+      && (provenEnd(now, prior.signedTransaction, source.pins, coords.expectedNonce) || (confirmed && confirmedRow(operation, now, source.pins, coords)))
       && sameBytes({ ...prior, closing: now.closing, failure: now.failure }, now)) return;
     throw fail('the retained transactions changed during readback');
   };

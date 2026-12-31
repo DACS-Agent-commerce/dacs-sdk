@@ -3,34 +3,30 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { mock } from 'node:test';
 import { deserialize, serialize } from 'node:v8';
-import { lateSellerCreatePass } from '../../src/devnet-demo/create-pass.mjs';
-import { priorPaymentCheckpoint } from './prior-payment-checkpoint.mjs';
-import { testRunCreate } from './agent-signing.mjs';
-import { paidDelegatedHostWorld } from './delegated-host.mjs';
-import { assertInProgress, attempts, effectsOf, expiryWorld, ONE_OF_EACH, PAYMENT_ANSWER_WAIT_MS, workEnded } from './payment-expiry-world.mjs';
+import 'better-sqlite3';
+// Only a two-sided order delivers before its payment evidence. Its private build and host are chosen before the SDK is loaded.
+import { twoSidedHostSource as hostSource } from './two-sided-own-run.mjs';
+const { sha256Hex } = await import('@kynesyslabs/dacs');
+const { lateSellerCreatePass } = await import('../../src/devnet-demo/create-pass.mjs');
+const { testRunCreate } = await import('./agent-signing.mjs');
+const { paidDelegatedHostWorld } = await import('./delegated-host.mjs');
+const { assertInProgress, attempts, effectsOf, expiryWorld, ONE_OF_EACH, PAYMENT_ANSWER_WAIT_MS, workEnded } = await import('./payment-expiry-world.mjs');
 
 const [root, phase] = process.argv.slice(2);
 const file = join(root, 'node'), directories = { data: join(root, 'data'), wallet: join(root, 'wallet') };
 const cleanup = [], t = { mock, after: fn => cleanup.push(fn) };
 const deliveredOnly = { ...ONE_OF_EACH, evidenceSigned: 0, evidenceSent: 0, evidence: 0, deliveryEvidence: 0 };
 let runCreate;
-const nativeOptions = { directories, runCreate: lateSellerCreatePass(() => runCreate) };
+const nativeOptions = { vetMode: 'counterparty', policyDigest: sha256Hex('TEST policy'), directories, runCreate: lateSellerCreatePass(() => runCreate) };
 const bind = boundary => { ({ runCreate } = testRunCreate({ effectBoundary: boundary })); };
 
 async function submit() {
   const settled = Promise.withResolvers();
-  let prior, savePriorPayment;
-  const w = await expiryWorld(t, { nativeOptions, capabilities(built) {
-    prior = priorPaymentCheckpoint(built.signer.integritySigner);
-    return { ...built, signer: { ...built.signer, integritySigner: prior.integritySigner } };
-  }, async beforePurchase({ native }) {
-    savePriorPayment = await prior.open(native.dataDirectory, native.listing);
-  }, onAgent(agent, boundary) {
+  const w = await expiryWorld(t, { hostSource, nativeOptions, onAgent(agent, boundary) {
     bind(boundary);
     const submitPayment = agent.submitDelegatedPayment;
     agent.submitDelegatedPayment = (...args) => submitPayment(...args).finally(settled.resolve);
   } });
-  await savePriorPayment(w.native, w.agent(), w.body);
   const held = w.native.hold('deliverableBlock'), first = w.pay('first');
   await held.reached;
   w.advance(PAYMENT_ANSWER_WAIT_MS);
@@ -52,10 +48,14 @@ async function reopen() {
   const { jobId, lease, retained } = deserialize(readFileSync(file)), s = { jobId };
   const checked = Promise.withResolvers();
   let reads = 0;
-  const w = await paidDelegatedHostWorld(t, { nativeOptions: { ...nativeOptions, retained }, onAgent(agent, boundary) {
+  const w = await paidDelegatedHostWorld(t, { hostSource, nativeOptions: { ...nativeOptions, retained }, onAgent(agent, boundary) {
     bind(boundary);
     const check = agent.openDeliveryProblem;
-    agent.openDeliveryProblem = async id => { reads++; const result = await check(id); checked.resolve(result); return result; };
+    agent.openDeliveryProblem = async id => {
+      reads++;
+      try { const result = await check(id); checked.resolve(result); return result; }
+      catch (error) { checked.resolve(error); throw error; }
+    };
   } });
   const { native } = w, early = phase === 'before';
   const delivery = native.node.applied.find(entry => entry.logicalAddress === `dacs4:deliverable:${jobId}`);
@@ -66,9 +66,9 @@ async function reopen() {
   };
   native.setClock(early ? lease - 1 : lease + 1);
   await w.restart();
-  if (early) assert.equal(reads, 0);
-  else assert.notEqual(await checked.promise, null);
-  assert.equal(blocked, !early);
+  // The stopped process is proven gone, so its attempt may be followed before its lease ends. The delivery is read back first, either way.
+  assert.equal((await checked.promise).code, 'indeterminate');
+  assert.ok(blocked && reads > 0);
   assert.deepEqual(attempts({ ...w, s }), [null]);
   assert.deepEqual(effectsOf(w, s), deliveredOnly);
   assert.deepEqual([w.counts.evidenceSignatures, native.counts.resends], [0, 0]);

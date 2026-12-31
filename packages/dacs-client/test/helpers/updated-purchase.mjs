@@ -1,7 +1,8 @@
 // A separate program for each start. The chain fixture and the test's counters outlive the seller.
 import { twoSidedHostSource as hostSource } from '../../../dacs-seller/test/helpers/two-sided-own-run.mjs';
 import assert from 'node:assert/strict';
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { appendFileSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { sourceText, useNextProfile } from './next-profile.mjs';
 import { join } from 'node:path';
@@ -18,8 +19,13 @@ function saved(point) {
   if (!native || !stops || stops.includes(point)) return;
   stop(point);
 }
+function shareChain() {
+  // A crash checkpoint can follow a signed progress answer while the buyer reads its blocks.
+  writeFileSync(file('next-chain'), serialize(native.retain()));
+  renameSync(file('next-chain'), file('chain'));
+}
 function stop(point) {
-  writeFileSync(file('chain'), serialize(native.retain()));
+  shareChain();
   record({ stop: point });
   process.kill(process.pid, 'SIGKILL');
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
@@ -55,9 +61,12 @@ globalThis.watchFulfilment = (store) => {
 useNextProfile(earlier);
 registerHooks({ load(url, context, next) {
   const loaded = next(url, context);
-  if (url.endsWith('/seller-agent.mjs')) {
-    const source = sourceText(loaded.source)
-      .replace('durable?.saveSession(session, releaseSignaturePlace);', '$& globalThis.purchaseSaved(session);')
+  if (url.endsWith('/dacs-seller/src/dacs/seller-agent.mjs')) {
+    const original = sourceText(loaded.source);
+    const save = 'durable?.saveSession(session, publicationProof, releaseSignaturePlace, directed);';
+    assert.ok(original.includes(save), 'observe the completed seller session write');
+    const source = original
+      .replace(save, '$& globalThis.purchaseSaved(session);')
       .replace('if (keptByAnother(id, jobId))', "if (candidate && retained) globalThis.savedStep('settlement bound'); if (keptByAnother(id, jobId))")
       .replace("step = 'evidence-signing';", "globalThis.savedStep('receipt granted'); step = 'evidence-signing';")
       .replace('rawReceiptStore.consumePermit(permitId, handoff)', "Promise.resolve(rawReceiptStore.consumePermit(permitId, handoff)).then(result => { globalThis.savedStep('permit consumed'); return result; })")
@@ -71,6 +80,13 @@ registerHooks({ load(url, context, next) {
   return loaded;
 } });
 
+// The new buyer has its own approved policy. The seller retains the digest from the purchase.
+let checked;
+if (buyerUpdated) {
+  const { approved, digestOf, policy } = await import('./approved-policy.mjs');
+  approved.push(digestOf(policy));
+  checked = policy;
+}
 await import('../../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { delegatedBuyerWorld } = await import('./delegated-buyer-world.mjs');
 const { paidDelegatedHostWorld } = await import('../../../dacs-seller/test/helpers/delegated-host.mjs');
@@ -104,16 +120,12 @@ function capabilities(built) {
     assert.equal(Buffer.from(input.evidence.requestBytes).toString(), request);
     assert.deepEqual(input.binding.profile, FIXTURE_PROFILE);
     const interim = ['payment_evidence_pending', 'payment_in_progress'].includes(JSON.parse(input.body).result.answer.reason);
-    if (interim) {
-      record(buyerMissing ? { unsigned: input.body } : { interim: input.body });
-      return { claim: role.claim, async sign(bytes) { return role.sign(bytes); } };
-    }
-    record(buyerMissing ? { unsigned: input.body } : { pending: input.body });
-    saved('answer prepared');
+    record(buyerMissing ? { unsigned: input.body } : interim ? { interim: input.body } : { pending: input.body });
+    if (!interim) saved('answer prepared');
     return { claim: role.claim, async sign(bytes) {
       const signature = await role.sign(bytes);
-      writeFileSync(file('chain'), serialize(native.retain()));
-      record({ signed: Buffer.from(bytes).toString(), receipts: native.grantedReceipts() });
+      shareChain();
+      if (!interim) record({ signed: Buffer.from(bytes).toString(), receipts: native.grantedReceipts() });
       return signature;
     } };
   } } };
@@ -129,7 +141,7 @@ const cleanups = [], t = { mock, after: (fn) => cleanups.push(fn) };
 const paidHost = { hostSource, vettedContext: 'seller', deadlineSecAfterCommit: 3600, capabilities, sourceBinding,
   nativeOptions: { retained, policyDigest, vetMode: 'counterparty', onEvent, directories: { data: file('data'), wallet: file('wallet') } } };
 try {
-  const b = buyerUpdated && await delegatedBuyerWorld(t, { paid: true, paidHost, savedBuyer: file('buyer.sqlite') });
+  const b = buyerUpdated && await delegatedBuyerWorld(t, { paid: true, checked, paidHost, savedBuyer: file('buyer.sqlite') });
   const host = b ? b.host : await paidDelegatedHostWorld(t, paidHost);
   native = host.native;
   native.setClock(now);
@@ -139,6 +151,8 @@ try {
     const { workEnded } = await import('../../../dacs-seller/test/helpers/payment-expiry-world.mjs');
     const p = { ...purchase, call: (method) => b.service[method]({ operationId: purchase.id, token: purchase.token }) };
     assert.deepEqual(b.admission.binding.profile, FIXTURE_PROFILE);
+    assert.deepEqual(b.stored(p.id).terms.protocol.wireProfile, earlier);
+    assert.equal(b.stored(p.id).terms.protocol.partyCheck, 'two-sided');
     await recheck(b, p);
     for (let turn = 0; turn < 10 && ['delivered-evidence-pending', 'native-payment-evidence-held'].includes(protocolOf(b, p).stage); turn++) {
       await workEnded({ native: { dataDirectory: file('data'), listing: b.native.listing }, s: { jobId: p.jobId } });
@@ -152,7 +166,13 @@ try {
   } else {
     const submission = buyerMissing && mock.method(host.agent(), 'submitLatePayment');
     process.send(native.host().url);
-    await new Promise((resolve) => process.once('message', resolve));
+    for (;;) {
+      const [message] = await once(process, 'message');
+      if (message === 'close') break;
+      assert.ok(Number.isSafeInteger(message.now));
+      native.setClock(message.now);
+      process.send(native.clock());
+    }
     if (buyerMissing) {
       // The unsigned response can arrive while delivery is still running.
       assert.equal(submission.mock.calls.length, 1);

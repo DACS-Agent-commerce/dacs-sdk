@@ -1944,9 +1944,16 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
   async function readPaidAgain(operation) {
     const { status, terms, state: { protocol } } = operation, saved = protocol.sessionBegin?.approvalSnapshot, { txHash, blockNumber } = protocol.transfer ?? {};
     if (!needsPaidReadback(operation, admission.binding)) return undefined;
-    const held = (cause) => recoversHere(saved, admission.binding, walletConfig?.journal)
-      ? new OperationError('approval_scope_changed', PAYMENT_NOT_READ_BACK, undefined, { cause })
-      : approvalError('approval_scope_changed', cause);
+    const held = (cause) => {
+      // A paid two-sided order may still have its approval under the signed profile.
+      // This only selects the hold text. Sending still requires the fresh read.
+      const { sessionDelegation } = protocol;
+      const kept = isTwoSided(operation) && validPair(sessionDelegation) && saved.signedRev === approvalDigest(sessionDelegation)
+        && approvedUnderProfile(operation, saved, admission.binding, walletConfig?.journal, feeLimits, sessionDelegation.payload.profile);
+      return recoversHere(saved, admission.binding, walletConfig?.journal) || kept
+        ? new OperationError('approval_scope_changed', PAYMENT_NOT_READ_BACK, undefined, { cause })
+        : approvalError('approval_scope_changed', cause);
+    };
     const coords = coordinates.get(operation.id);
     if (status !== 'settled_verified' || !coords?.verifiedAt || !txHash || coords.reportedTxHash !== txHash) throw held();
     let same;

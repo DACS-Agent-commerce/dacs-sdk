@@ -8,6 +8,8 @@ import { FIXED_PRICE_X402_STANDARD_REVISION } from "@kynesyslabs/dacs/commerce";
 import {
   DemosAdapter,
   createInMemoryDemosWriteJournal,
+  type DemosWriteJournal,
+  type DemosWriteJournalLease,
 } from "@kynesyslabs/dacs/substrate";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -495,9 +497,19 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
     readable: boolean;
     signs: boolean;
   }) {
+    const kept = createInMemoryDemosWriteJournal();
+    // The leases of the running process. A sent write keeps its lease until the chain decides it, or its process ends.
+    const leases = new Set<DemosWriteJournalLease>();
+    const journal: DemosWriteJournal = {
+      async acquire(key) {
+        const lease = await kept.acquire(key);
+        leases.add(lease);
+        return lease;
+      },
+    };
     const state = {
       ...first,
-      journal: createInMemoryDemosWriteJournal(),
+      journal,
       signed: [] as string[],
       broadcast: [] as string[],
       writeCalls: 0,
@@ -509,6 +521,11 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
     }))));
     return {
       state,
+      /** The process of the first run ends, and its wallet lease with it. The journal's records stay. */
+      async end() {
+        for (const lease of leases) await lease.release();
+        leases.clear();
+      },
       /** The first run is over: later reads and broadcasts land at once. */
       land() {
         state.included = true;
@@ -745,6 +762,7 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
     const { invoke } = await runs();
     await expect(invoke(await process(scenario, { deadlineMs: 60 })))
       .resolves.toMatchObject({ status: "reconciliation-required" });
+    await scenario.end();
     expect(await journalStages(scenario)).toEqual(["write-1:broadcast-intent"]);
     scenario.land();
     await expect(invoke(await process(scenario)))
@@ -766,6 +784,7 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
     const { invoke } = await runs();
     await expect(invoke(await process(scenario, { deadlineMs: 60 })))
       .resolves.toMatchObject({ status: "reconciliation-required" });
+    await scenario.end();
     expect(await journalStages(scenario)).toEqual(["write-1:canonical-confirmed"]);
     scenario.land();
     await expect(invoke(await process(scenario)))

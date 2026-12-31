@@ -117,9 +117,11 @@ for (const way of Object.keys(WAYS)) {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const w = await heldPlace(t, way);
     await w.release();
-    let answer;
-    const signing = w.sign(() => true, () => new Promise((resolve) => { answer = resolve; }), { inMs: 1_000, error: () => new Error('TEST ended') });
-    await turns();
+    let answer, called;
+    // A retained signature first reads and syncs its history on the disk, so the call itself is awaited, not a number of turns.
+    const asked = new Promise((resolve) => { called = resolve; });
+    const signing = w.sign(() => true, () => new Promise((resolve) => { answer = resolve; called(); }), { inMs: 1_000, error: () => new Error('TEST ended') });
+    await Promise.race([asked, signing]);
     assert.equal(w.state.calls, 1);
     t.mock.timers.tick(1_000);
     await turns();

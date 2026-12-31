@@ -8,6 +8,7 @@ import { requestNonceKey } from '../src/dacs/refused-payment-reports.mjs';
 import { buyer as customer, seller as host, NOW, JOB as jobId } from './helpers/protocol-fixture.mjs';
 import { inCodeSessionRegistry } from './helpers/session-registry-fixture.mjs';
 import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
+import { receiptFor } from './helpers/vet-receipt.mjs';
 
 test('a restarted context needs proof of no write and finishes only its saved decision once', async t => {
   const seller = host.claim, buyer = customer.claim, path = DACS_SELLER_HTTP_PATHS.context;
@@ -18,13 +19,15 @@ test('a restarted context needs proof of no write and finishes only its saved de
     claims: [{ ref: buyer }], presentation: { kind: 'per-claim', signatures: [{ ref: buyer, signature: 'A'.repeat(86) }] } };
   let mark = null, row = null, unsigned = false;
   const calls = [];
+  let finality = null;
+  const writtenReceipt = ({ logicalAddress, record }) => finality && { ...receiptFor(record), logicalAddress, state: finality };
   const open = () => createOwnRecord('sellerAboutBuyer', {
     rows: { update: (_key, change) => (row = change(row) ?? row) },
     mark: { read: () => mark, keep: (_job, id) => { mark = id; } },
     now: () => NOW, allowed() {}, jobOpen() {},
     signatures: { resolvePublicKey: () => seller, verify: () => true },
     sign({ operationId, lastCheck }) { lastCheck(); calls.push(operationId); return new Uint8Array(64); },
-    write({ record }) { calls.push(record.jobId); return null; }, recover: () => null,
+    write({ record }) { calls.push(record.jobId); return null; }, recover: writtenReceipt,
   });
   const { row: original } = await open().decide({ session, requirements, registry: await inCodeSessionRegistry(jobId),
     presented: { for: expectedEvaluations(session, requirements).evaluations.sellerAboutBuyer, challenge: sha256Hex('challenge'), bundle } });
@@ -62,5 +65,13 @@ test('a restarted context needs proof of no write and finishes only its saved de
   assert.equal(await retry(request, admitted, view), null);
   assert.deepEqual((await directedVet.finish(seller, jobId)).body, original.body);
   await assert.rejects(restart()(request, admitted, view), held);
+  assert.deepEqual(calls, [original.operationId, jobId]);
+  // Written, but its receipt is not final: held. Once the receipt is final the order goes on, with no second signature or write.
+  finality = 'included';
+  assert.equal((await directedVet.finish(seller, jobId)).receipt, null);
+  await assert.rejects(restart()(request, admitted, view), held);
+  finality = 'finalized';
+  assert.equal((await directedVet.finish(seller, jobId)).receipt.state, finality);
+  assert.deepEqual(await restart()(request, admitted, view), { state: 'recover', attempt: 0 });
   assert.deepEqual(calls, [original.operationId, jobId]);
 });

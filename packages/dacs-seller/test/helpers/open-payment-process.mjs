@@ -11,7 +11,6 @@ import { createNativeDemDeliveryCapability, nativeDemDeliverySubmitsOf, provenUn
 import { createOpenPaymentPass } from '../../src/dacs/seller-open-payments.mjs';
 import { owesPaymentEvidence } from '../../src/dacs/payment-phase.mjs';
 import { listingPin } from '../../src/dacs/purchase-protocol.mjs';
-import { priorPaymentCheckpoint } from './prior-payment-checkpoint.mjs';
 import { createSellerDurableState } from '../../src/dacs/seller-durable-state.mjs';
 import { sellerStoreInternals } from '../../src/dacs/seller-transport-auth.mjs';
 import { createSellerTransportStore, keepPurchaseProfileIfMissing } from './bound-transport-store.mjs';
@@ -42,7 +41,7 @@ const writes = previous?.writes ?? [], signed = previous?.signed ?? [];
 const check = phase && !phase.startsWith('differs-') && deliveryPaymentCheck({ phase, directory: directories.wallet, current: () => world, signed, writes,
   onKept: () => stop(format ? cut : 'check'), state: previous?.check });
 if (check) t.after(() => check.wallet.close());
-let ledger, stateStoreParams, savePriorPayment;
+let ledger, stateStoreParams;
 const warningRun = cut === 'warning' || cut === 'repeat warning';
 const ambiguous = cut === 'unclear delivery' || cut === 'unclear delivery after receipt' || warningRun;
 let awaitingRead = false;
@@ -77,14 +76,11 @@ const startHost = async ({ dataDirectory, buildCapabilities }) => {
   ledger = store.challenges;
   const signing = agentSigning(built.signer, { historyDirectory: dataDirectory });
   stateStoreParams = { dir: join(dataDirectory, 'seller'), integritySigner: signing.integritySigner, listingPin: listingPin(built.listing) };
-  const prior = cut && priorPaymentCheckpoint(signing.integritySigner, vetMode === 'counterparty');
-  const integritySigner = prior ? prior.integritySigner : signing.integritySigner;
-  const agent = await createSellerAgent({ ...built, ...signing, integritySigner,
+  const agent = await createSellerAgent({ ...built, ...signing,
     durableDirectory: join(dataDirectory, 'seller'), nativeArtifactAnchor: built.artifactAnchor, vetMode,
     // `finalResultFrom` as the host's own checks state it.
     twoSided: () => ({ beforeSigning() {}, commitmentStart: () => ({ height: 0 }), finalResultFrom: 'not-active', listed: async () => true }),
     challengeLedger: ledger, closedBootstrapGate: () => null });
-  if (prior) savePriorPayment = await prior.open(dataDirectory, built.listing);
   // The product saves an order's profile with its first signed request. This world has no request route, and the seller's start reads it.
   sellerStoreInternals(store.boundStore).transaction(() => keepPurchaseProfileIfMissing(store.boundStore, JOB, PUBLIC_PROFILE, built.now()));
   if (output === 'next') sellerStoreInternals(store.boundStore).transaction(() => keepPurchaseProfileIfMissing(store.boundStore, nextJob, PUBLIC_PROFILE, built.now()));
@@ -154,7 +150,6 @@ try {
     const { txHash } = paymentRequest;
     const ask = () => agent.submitPayment(paymentRequest);
     if (!check) observeSaves();
-    await savePriorPayment(world, agent, paymentRequest);
     assert.deepEqual([writes, signed], [[], []]);
     if (check) await checkPayment(txHash);
     if (cut === 'differs' || cut === 'differs closed' || cut === 'differs legacy') {

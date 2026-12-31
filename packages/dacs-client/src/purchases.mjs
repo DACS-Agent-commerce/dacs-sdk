@@ -1782,6 +1782,17 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       throw error;
     }
   }
+  // Runs only inside the transaction that also decides the settlement (verifySettlement).
+  function replaceReport(operation, { hash, pointer, source, unplaced }) {
+    hashTransaction(operation, hash, () => {
+      const current = ops.get(operation.accountId, operation.id);
+      if (!isDeepStrictEqual(current, operation) || !isDeepStrictEqual(coordinates.get(operation.id), pointer)) throw replacementConflict();
+      if (!coordinates.replaceUnobservedHash(operation.id, hash)
+        && !(unplaced && coordinates.replaceUnplacedHash(operation.id, hash))) throw replacementConflict();
+      ops.record(operation.id, 'reported_hash_replaced', { txHash: hash, previous: pointer.reportedTxHash, source });
+      if (['payment_handoff', 'payment_uncertain'].includes(current.status)) move(current, 'broadcast_reported', { txHash: hash, source });
+    });
+  }
   // attachOnly (the portal's automatic report): the hash is attached only
   // where none is recorded, atomically; a recorded pointer is never replaced
   // and null is returned so the caller reads that pointer back instead.
@@ -1816,16 +1827,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         if (paid?.sourceDisposition !== 'included' || !same(paid.payee, seller.payee) || paid.amountOs !== price.amountOs) throw replacementConflict();
       }
       const unplaced = pointer.reportedTxHash && pointer.observation?.slotConsumed && await readsAsOwnTransfer(operation, hash);
+      if (pointer.reportedTxHash) return verifySettlement(operation, false, handout, { hash, pointer, source, unplaced });
       hashTransaction(operation, hash, () => {
         if (!isDeepStrictEqual(ops.get(operation.accountId, operation.id), operation)
-          || !isDeepStrictEqual(coordinates.get(operation.id), pointer)) throw replacementConflict();
-        if (!pointer.reportedTxHash) {
-          if (!coordinates.reportHash(operation.id, hash)) throw replacementConflict();
-          return;
-        }
-        if (!coordinates.replaceUnobservedHash(operation.id, hash)
-          && !(unplaced && coordinates.replaceUnplacedHash(operation.id, hash))) throw replacementConflict();
-        ops.record(operation.id, 'reported_hash_replaced', { txHash: hash, previous, source });
+          || !isDeepStrictEqual(coordinates.get(operation.id), pointer)
+          || !coordinates.reportHash(operation.id, hash)) throw replacementConflict();
       }, !previous && !attachOnly);
     } else if (!coordinates.reportHash(operation.id, hash)) {
       if (attachOnly) return null;
@@ -1958,6 +1964,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     try {
       if (!['settled_verified', 'payment_mismatch'].includes(operation.status) || coords?.observation?.slotConsumed !== true || coords.observation.txHash !== coords.reportedTxHash) {
         throw new OperationError('invalid_state', 'native nonce reconciliation lacks this purchase\'s confirmed slot');
+      }
+      // A replacement settles from a passive read. The wallet's journal records the payment here, also after a restart.
+      if (!resolved && coords.observation.replacedTxHash) {
+        const { observation: seen } = await readTransfer(operation, coords.reportedTxHash);
+        if (seen.status !== 'included' || seen.sourceDisposition === 'failed') throw new OperationError('native_lane_unresolved', 'the settled payment could not be read back');
       }
       if (!await protocol?.nativePaymentSuperseded?.(operation, coords)) throw new OperationError('native_lane_unresolved', 'the source intent could not be resolved');
       const ended = new Map();
@@ -2255,10 +2266,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   }
 
   // The final native read must corroborate the signed transaction. Only the authenticated body can prove a slot.
-  async function readTransfer(operation, hash) {
+  async function readTransfer(operation, hash, passive = false) {
     const native = usesNativeAgreementPayment(operation);
     let answer;
-    try { answer = await (native && chain.observePurchaseTransfer ? chain.observePurchaseTransfer(hash) : chain.observeTransfer(hash)); }
+    try { answer = await (passive ? chain.observePassiveTransfer(hash) : native && chain.observePurchaseTransfer ? chain.observePurchaseTransfer(hash) : chain.observeTransfer(hash)); }
     catch (error) { answer = { status: 'unavailable', reason: errorText(error) }; }
     const observation = transferObservationRecord(answer, hash), body = observedTransaction(answer);
     if (!native || !body) return { observation, body };
@@ -2303,7 +2314,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     });
   }
 
-  async function verifySettlement(operation, cancelling = false, handout) {
+  // `replacement` (attachHashAndVerify) reads its hash while the earlier report stays saved, then replaces it only together with the settlement.
+  async function verifySettlement(operation, cancelling = false, handout, replacement) {
     if (diagnostic()) return diagnosticReadback(operation);
     const readStore = cancelling ? storeCall : (run) => run();
     const get = cancelling ? getForCancel : getRow;
@@ -2331,7 +2343,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       }, false);
       if (payment) observation.unconfirmedPayment = payment;
     };
-    const coords = savedCoords();
+    const coords = replacement?.pointer ?? savedCoords();
     const two = isTwoSided(operation), rule = two ? checks?.finalResultFrom : 'not-active';
     const savedHeight = coords?.observation?.observation?.blockNumber;
     const height = value => Number.isSafeInteger(value) && value >= 0;
@@ -2354,7 +2366,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       };
       const proof = await checks.provePayment({ txHash, blockNumber, proofStart, reached, onReached });
       if (proof?.state === 'further') onReached(proof.last);
-      if (last !== reached && savedCoords()?.reportedTxHash === txHash) {
+      if (last !== reached && savedCoords()?.reportedTxHash === coords.reportedTxHash) {
         ops.record(operation.id, 'payment_look_up_reached', last);
       }
       return proof?.state === 'listed' && proof.txHash === txHash && knownBlock(proof.block) && proof.block.height === blockNumber;
@@ -2376,7 +2388,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     }
     if (!coords?.reportedTxHash) return { operation, verification: { outcome: operation.status === 'payment_uncertain' ? 'hash_required' : 'no_transaction_reported',
       ...(isTwoSided(operation) && alternatePaymentFields(operation)) } };
-    const hash = coords.reportedTxHash;
+    const hash = replacement?.hash ?? coords.reportedTxHash;
     const t = operation.terms;
     const scope = { ...OBSERVATION_LIMITS, rpcOrigin: chain.rpcOrigin, domain: t.domain ?? null, purchaseCommitment: { value: purchaseCommitment(operation), carriedOnChain: false } };
     // An answer counts only for the hash its check was started with: once the purchase has another one, it is stale.
@@ -2391,6 +2403,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       await assertBoundDomain(operation, undefined, cancelling);
     } catch (error) {
       if (cancelling && isPurchaseStoreFailure(error)) throw error;
+      if (replacement) throw admissionRefused(error) || isHostStopRefusal(error) ? error : replacementConflict();
       return transaction(db, () => {
         const current = currentRow(), stale = overtaken(current, savedCoords());
         if (stale) return stale;
@@ -2400,8 +2413,12 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         return { operation: current, verification: { outcome: 'network_identity_mismatch', reason: error.code, mismatches: [error.message], ...refused } };
       });
     }
-    const { observation, body, proof, bodyFailed, bodyReason, historyUnavailable } = await broadcastWindow.observe(operation, coords, readTransfer, readStore);
-    if (two && observation.status === 'included' && !await confirmed(hash, observation.blockNumber)) return held;
+    const { observation, body, proof, bodyFailed, bodyReason, historyUnavailable } = await broadcastWindow.observe(operation, { ...coords, reportedTxHash: hash },
+      replacement ? (row, id) => readTransfer(row, id, true) : readTransfer, readStore, replacement?.pointer.reportedTxHash);
+    if (two && observation.status === 'included' && !await confirmed(hash, observation.blockNumber)) {
+      if (replacement) throw replacementConflict();
+      return held;
+    }
     // Another purchase's transaction, or one with other terms, ends this purchase only with the proof for its own payment.
     const holder = ownerOf(hash), foreign = body && observation.status === 'included' && ((holder && holder !== operation.id)
       || !same(observation.payer, t.buyer.wallet) || !same(observation.payee, t.seller.payee) || observation.amountOs !== t.price.amountOs);
@@ -2412,7 +2429,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const signatureDomain = signed && readableAddress(signer) && !same(signer, t.buyer.wallet)
       ? await protocol?.readSignatureDomain?.() : null;
     const recordOwnNumber = () => coordinates.recordWalletNonceConsumption({ from: coords.from, network: coords.network, nonce: coords.expectedNonce, txHash: hash, operationId: operation.id });
-    const decided = transaction(db, () => {
+    const decide = () => {
       // BEGIN IMMEDIATE serializes the pointer check with nonce consumption,
       // observation/status changes and every other purchase's lane update.
       const current = currentRow();
@@ -2438,7 +2455,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
           ...(retained.verifiedAt ? { verifiedAt: retained.verifiedAt } : {}) },
       };
       operation = current;
-      const result = { txHash: hash, observedAt: new Date(now()).toISOString(), chainMode: chain.evidenceMode, observer: typeof chain.observer === 'string' && chain.observer.trim() ? chain.observer : 'host-supplied chain reader (observer not declared)', ...scope, observation, slotConsumed: false };
+      const result = { txHash: hash, observedAt: new Date(now()).toISOString(), chainMode: chain.evidenceMode, observer: typeof chain.observer === 'string' && chain.observer.trim() ? chain.observer : 'host-supplied chain reader (observer not declared)', ...scope, observation, slotConsumed: false,
+        ...(replacement && { replacedTxHash: coords.reportedTxHash }) };
       if (observation.status === 'malformed') {
         recordUnverified(result);
         return { operation, verification: { outcome: 'invalid_observation', ...result } };
@@ -2634,7 +2652,15 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       }
       recordUnverified(result);
       return { operation: moveUnverified('payment_uncertain', { reason: observation.reason }), verification: { outcome: 'invalid_observation', ...result } };
-      });
+    };
+    const decided = transaction(db, () => {
+      if (!replacement) return decide();
+      replaceReport(operation, replacement);
+      const answer = decide();
+      // Without a settlement the whole transaction rolls back, and the earlier report stays.
+      if (answer.verification.outcome !== 'verified') throw replacementConflict();
+      return answer;
+    });
     // External journal reconciliation happens only after the current pointer's
     // decision commits. A stale read never enters these native followups.
     if (cancelling && decided.verification.outcome === 'never_executed') return { ...decided, closing: proof.closing };

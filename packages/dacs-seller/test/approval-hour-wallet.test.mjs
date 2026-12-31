@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { T0, api, inWalletPass, outcomes, preparedWrite, settlingWorld } from './helpers/seller-node-wallet-world.mjs';
+import { T0, api, inWalletPass, outcomes, preparedWrite, settlingWorld, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 
 test('the wallet refuses a fresh CREATE after an hour waiting to enter its pass', async t => {
   let at = T0;
@@ -64,6 +64,33 @@ test('a recorded write uses the hour of its new decision even when the first is 
   assert.equal(answer.success, true);
   assert.deepEqual([world.node.confirms.length, world.node.broadcasts.length], [1, 1]);
 });
+
+for (const [label, pass, failsAtKey, reached] of [
+  ['a write refused by the last content check never reached its key', { feeCeilingOs: '1' }, false, false],
+  ['a write whose key call fails may have been signed', {}, true, true],
+  ['a signed write reached its key', {}, false, true],
+]) {
+  test(`the approval says whether the key may have signed: ${label}`, async t => {
+    let keyCalls = 0;
+    const signatures = await spyTransactionSignatures(t.mock, () => {}, { onInnerSign: ({ inTransaction }) => {
+      if (!inTransaction) return;
+      keyCalls++;
+      // Asked in the same step as the key call, so nothing can still say that the key was not used.
+      assert.equal(approval.keyReached(), true);
+      if (failsAtKey) throw new Error('TEST key failed');
+    } });
+    const world = await settlingWorld(t);
+    const { wallet, request } = await preparedWrite(world);
+    const { approval } = await wallet.approveAhead(request);
+    assert.equal(approval.keyReached(), false);
+    const context = api.passContext({ operationClass: 'job-create', currentAuthorization: () => true });
+    const answer = await inWalletPass(world, () => wallet.request(request, { approval }), { context, ...pass });
+    assert.equal(answer.success, reached && !failsAtKey, JSON.stringify(answer));
+    if (!reached) assert.equal(answer.error.code, 'write-fee-cap', 'the fee check after the seller\'s own last check refused it');
+    assert.deepEqual([keyCalls, signatures.length, world.node.broadcasts.length], [reached ? 1 : 0, answer.success ? 1 : 0, answer.success ? 1 : 0]);
+    assert.equal(approval.keyReached(), reached);
+  });
+}
 
 for (const fault of ['throw', 'hour']) {
   test(`wallet approval expiry persists after the clock recovers (${fault})`, async t => {

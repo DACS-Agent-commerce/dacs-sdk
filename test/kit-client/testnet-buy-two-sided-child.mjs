@@ -63,12 +63,22 @@ async function purchase() {
     return fetch(url, init);
   };
 
+  // The world's clock jumps over the driver's poll delays. While the seller still writes its payment record, these jumps would use up the
+  // purchase's time window at the machine's speed, so there the delay lasts until the shared clock has run that long.
+  let buyer;
+  const { clock } = world, { setTimer } = clock;
+  clock.setTimer = (fn, ms) => {
+    if (ms !== 2_000 || world.prepared.length === 0 || buyer?.soleRetainedOperation().operation.state.protocol.stage !== 'delivered-evidence-pending') return setTimer(fn, ms);
+    clock.timers.set(fn, clock.now() + ms);
+    return fn;
+  };
+
   const runs = [];
   for (const stopAfter of [...stops, null]) {
     const latch = world.latch = createRunLatch(), mode = runs.length === 0 ? 'buy' : 'resume';
     // The command asks this of the saved files at each start, before anything else opens.
     if (mode === 'resume') await checkBuyerDirectory(stateDir);
-    const buyer = observeBuyer(world, await composeTestnetBuyer({ ...world.options, mode, twoSided, latch,
+    buyer = observeBuyer(world, await composeTestnetBuyer({ ...world.options, mode, twoSided, latch,
       approval: createTerminalApproval({ ...world.terminal, latch }) }));
     try {
       buyer.registerVerifiedSeller(world.verification, { publicOrigin: world.config.publicOrigin });
@@ -90,7 +100,7 @@ async function purchase() {
       const { operation } = buyer.soleRetainedOperation();
       runs.push({ stopAfter, steps: record.steps, stop: record.stop, success: record.success, readback: record.readback,
         status: operation.status, stage: operation.state.protocol.stage, partyCheck: operation.terms.protocol.partyCheck, ...count() });
-    } finally { await buyer.close(); }
+    } finally { await buyer.close(); buyer = null; }
     // The person waits out the previous start's hold on the recipe snapshot before going on.
     world.clock.advance(REGISTRY_LEASE_MS);
   }

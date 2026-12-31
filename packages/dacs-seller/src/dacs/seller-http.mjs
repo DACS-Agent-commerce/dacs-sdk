@@ -632,7 +632,7 @@ export function createSellerHttpHandler(agent, options = {}) {
       // A session route carries no wire envelope: its buyer proof is in the body, and its answer's proof is the session answer header.
       beforeReply = false;
       if (sessionHandler !== null) return await serveSession(sessionHandler, res, rawBody, body, req.socket.remoteAddress);
-      // A place shares a running command only for an order saved as two-sided.
+      // An equal command joins the running one only when the order is saved as two-sided by then (seller-request-places.mjs).
       const shareCommand = commandRoute ? place?.shareCommand : undefined;
       if (shareCommand) return await asOneRequest(() => delegated.serve(res, rawBody, body, { explicitResumeScope, replayOnly, shareCommand }));
       if (commandRoute) return await asOneRequest(() => delegated.serve(res, rawBody, body, { explicitResumeScope, replayOnly }));

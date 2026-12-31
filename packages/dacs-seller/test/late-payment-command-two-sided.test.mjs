@@ -124,7 +124,8 @@ function savedCommand(api, index, answer, marked = false, rows = {}) {
   const checks = [];
   const agent = { retainsPaymentWork: () => true, retainsPaymentClaim: () => true, assertSettlementCredit() {},
     durableSessionOf: () => ({ nativeEvidenceWork: work }), revalidateCompletedAnswer: (input) => checks.push(input.outcome.text) };
-  const wire = { journal: { inspect: () => ({ state: 'none' }) } };
+  // The saved order names no two-sided profile. A two-sided early answer is rebuilt instead (seller-payment-expiry-two-sided.test.mjs).
+  const wire = { journal: { inspect: () => ({ state: 'none' }) }, store: { challenges: { purchaseProfile() {} } } };
   const ask = (replayOnly) => command({ rawBody: Buffer.from(canonicalize(body)), body, agent, wire, replayOnly });
   return { ask, stored, agent, checks };
 }

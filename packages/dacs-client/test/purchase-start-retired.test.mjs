@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { canonicalize, contentHash, generateCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { buyer, seller } from '../../dacs-seller/test/helpers/protocol-fixture.mjs';
 import { createTwoSidedStore, startTwoSidedOrder } from '../../dacs-seller/test/helpers/two-sided-order.mjs';
 import { FIXTURE_PROFILE } from '../../dacs-seller/test/helpers/wire-authority-fixture.mjs';
@@ -164,7 +165,7 @@ test('an ordinary unpaid retirement and a conflicting payment row do not stop th
 });
 
 // Use the release's SDK, host, wallet fixture, journals and retirement code. Only
-// third-party dependencies come from this checkout (the lockfile is identical).
+// third-party dependencies come from this checkout.
 async function releaseHost(t) {
   const revision = '9c5c3cb057cf08e1ab9f1cb00e9786723bd82987';
   const repo = fileURLToPath(new URL('../../../', import.meta.url));
@@ -177,6 +178,9 @@ async function releaseHost(t) {
   mkdirSync(scope, { recursive: true });
   symlinkSync(cwd, join(scope, 'dacs'), 'junction');
   for (const name of ['dacs-client', 'dacs-seller', 'dacs-node']) symlinkSync(join(cwd, 'packages', name), join(scope, name), 'junction');
+  // Each wallet loader must see its own first import of demosdk. Sharing the checkout's
+  // cached modules makes the release refuse node_wallet_sdk_preloaded on the first CREATE.
+  cpSync(join(repo, 'node_modules/@kynesyslabs/demosdk'), join(scope, 'demosdk'), { recursive: true });
   // The released seller imports @kynesyslabs/dacs-node/secrets from the archived host build.
   for (const project of ['tsconfig.build.json', 'packages/dacs-node/tsconfig.build.json']) {
     execFileSync(process.execPath, [join(repo, 'node_modules/typescript/bin/tsc'), '-p', project, '--sourceMap', 'false', '--declarationMap', 'false'], { cwd });
@@ -374,4 +378,133 @@ for (const retired of [false, true]) test('missing flow marks stop a two-sided p
   assert.ok(!expected.message.includes(job), 'the name is shortened');
   assert.throws(read, expected);
   assert.deepEqual(digest(dir), before);
+});
+
+// Real two-sided order with a signed opening, settled Vet admission, and optional paid/delivered/deferred/retired records.
+async function twoSidedOrder(t, { paid = true, retired = true, deferred = false } = {}) {
+  const dir = directory(t), job = generateCanonicalJobId(), profile = twoSidedProfile(FIXTURE_PROFILE);
+  const listingPin = { contentHash: contentHash({ test: 'listing' }) };
+  const order = { jobId: job, buyer: buyer.claim, seller: seller.claim, listingPin, profile };
+  mkdirSync(join(dir, 'transport'), { mode: 0o700 });
+  const store = createTwoSidedStore({ path: transport(dir) });
+  try { startTwoSidedOrder(store, order, Date.now()); } finally { store.close(); }
+  const durable = await createSellerDurableState({ dir: join(dir, 'seller'), listingPin, signaturesNameJob: true,
+    integritySigner: { claim: seller.claim, sign: seller.signBytes } });
+  let agreementHash, beforeDelivery, deliverySigningKey;
+  try {
+    await durable.withJob(job, () => {
+      const bytes = Buffer.from('TEST-proposal-' + job), key = 'signature:' + sha256Hex(bytes);
+      durable.signOnce(key, bytes, seller.signBytes);
+      if (paid) {
+        const claim = finish(dir, durable, job, key, deferred ? 'finish' : 'delivered', deferred ? undefined : 'delivery', { recordPayment: true });
+        agreementHash = claim.authorization.agreementHash;
+        deliverySigningKey = deferred ? key : 'signature:' + sha256Hex(Buffer.from(['delivery', job].join('-')));
+      } else {
+        const sellerContribution = { signature: { algorithm: 'ed25519', signer: seller.claim, value: durable.signature(key).value } };
+        const agreement = { jobId: job, sellerContribution };
+        agreementHash = contentHash(agreement);
+        durable.saveSession({ jobId: job, stage: 'proposed', buyerBundle: { presentedBy: buyer.claim }, agreement, sellerContribution });
+      }
+    });
+  } finally { durable.close(); }
+  const twoSidedResigned = (table, targetJob, change) => resigned({ sellerKey: { sign: seller.signBytes } }, table, targetJob, change);
+  if (paid) {
+    const row = edit(state(dir), db => db.prepare('SELECT revision, value FROM seller_jobs WHERE job = ?').get(job));
+    const held = JSON.parse(row.value);
+    delete held.payload.body.session.deliveryReady;
+    delete held.payload.body.session.deliveryEvidenceWork;
+    held.payload.body.session.stage = 'native-payment-evidence-held';
+    held.signature = Buffer.from(seller.signBytes(Buffer.from(SELLER_STATE_SIGNING_DOMAIN + canonicalize(held.payload)))).toString('base64url');
+    beforeDelivery = { revision: row.revision, value: JSON.stringify(held) };
+    let txHash;
+    twoSidedResigned('seller_jobs', job, ({ session }) => {
+      txHash = session.nativeEvidenceWork.txHash;
+      session.deliveryEvidenceSigning = { bytesHash: deliverySigningKey.slice('signature:'.length) };
+      if (session.deliveryEvidenceWork?.receipt) {
+        session.deliveryEvidenceWork.receipt.evidence = { value: Buffer.from(canonicalize({ chainIdentity: profile.chainIdentity })).toString('base64url') };
+      }
+    })(dir);
+    const opId = wireOperationId({ seller: seller.claim, jobId: job, path: DACS_SELLER_HTTP_PATHS.payments });
+    edit(transport(dir), db => {
+      db.prepare('INSERT INTO kit_payment_transactions (tx, jobId, operationId) VALUES (?, ?, ?)').run(txHash, job, opId);
+    });
+    changePaymentAnswer(answer => {
+      answer.delivery.evidencePublication = deferred ? 'deferred-to-explicit-sdk-finaliser' : 'native-read-back';
+    })(dir);
+  }
+  edit(transport(dir), db => {
+    if (retired) {
+      db.prepare('INSERT INTO kit_slot_retirements (job, job_retired) VALUES (?, 1)').run(job);
+      db.prepare('INSERT INTO kit_terminal_closures VALUES (?, ?, ?, ?)').run(job, paid ? 'finalised' : 'aborted-by-self', 0, 'cleanup');
+    } else {
+      db.prepare('INSERT INTO peer_jobs VALUES (?, ?)').run(job, canonicalize(requestIdentity({ ...order, agreementHash })));
+    }
+  });
+  const check = (kept, change, label, expected) => {
+    const target = directory(t);
+    cpSync(dir, target, { recursive: true });
+    change?.(target);
+    const before = digest(target);
+    try {
+      if (expected === undefined) assert.deepEqual(checkSellerStart(target, kept), new Set(), label);
+      else assert.throws(() => checkSellerStart(target, kept), expected, label);
+    } finally { assert.deepEqual(digest(target), before, label); }
+  };
+  return { dir, job, profile, beforeDelivery, resigned: twoSidedResigned,
+    starts: (kept, change, label) => check(kept, change, label, undefined),
+    refuses: (expected, change, label, kept = [profile.revision]) => check(kept, change, label, expected) };
+}
+
+test('a retired, delivered two-sided order refuses damaged records with its name', { timeout: 300_000 }, async t => {
+  const order = await twoSidedOrder(t, { paid: true, retired: true });
+  const { job, profile, beforeDelivery, starts, refuses } = order, expected = named(job);
+  assert.ok(!expected.message.includes(job), 'the name is shortened');
+  starts([profile.revision]);
+  const change = fn => order.resigned('seller_jobs', job, ({ session }) => fn(session));
+
+  // Damages restored from the delivered retirement table.
+  refuses(expected, inTransport('DELETE FROM kit_terminal_closures WHERE jobId = ?', job), 'no closure');
+  refuses(expected, inTransport("UPDATE kit_terminal_closures SET state = 'aborted-by-other' WHERE jobId = ?", job), 'another closure');
+  refuses(expected, inState('DELETE FROM seller_jobs WHERE job = ?', job), 'a payment row and no delivery');
+  refuses(expected, inState('DELETE FROM seller_settlements WHERE job = ?', job), 'no settlement');
+  refuses(expected, inState("UPDATE seller_jobs SET value = replace(value, 'delivered', 'delivery') WHERE job = ?", job), 'an unreadable session');
+  refuses(expected, inState("UPDATE seller_settlements SET value = '{}' WHERE job = ?", job), 'an unreadable settlement');
+  refuses(expected, dir => rmSync(state(dir)), 'no seller state');
+  refuses(expected, dir => { for (const { path } of paymentAnswerFiles(dir)) if (path.endsWith('.done')) rmSync(path); }, 'no saved answer');
+  refuses(expected, order.resigned('seller_jobs', job, body => { body.session.stage = 'delivery-ready'; }), 'the session says less than the answer');
+  refuses(expected, order.resigned('seller_jobs', job, body => { delete body.session.deliveryReady; }), 'the session has no delivery');
+  refuses(expected, order.resigned('seller_settlements', job, body => { body.contested = true; }), 'the settlement is contested');
+  refuses(expected, changePaymentAnswer(answer => { answer.delivery.contentHash = '0'.repeat(64); }), 'the answer names another delivery');
+
+  // Damages restored from the published receipt table (no closure and missing settlement covered above).
+  refuses(expected, change(s => { delete s.nativeEvidenceWork.nativeReceipt; }), 'missing payment receipt');
+  refuses(expected, change(s => { delete s.deliveryReady.anchorReceipt; }), 'missing Deliverable receipt');
+  refuses(expected, change(s => { delete s.deliveryEvidenceWork.receipt; }), 'missing publication receipt');
+  refuses(expected, change(s => { delete s.deliveryEvidenceWork; s.stage = 'delivery-ready'; }), 'discarded publication');
+  refuses(expected, inState('UPDATE seller_jobs SET revision=?, value=? WHERE job=?', beforeDelivery.revision, beforeDelivery.value, job), 'paid without delivery');
+  refuses(expected, change(s => { delete s.nativeEvidenceWork.deliveryEvidenceRequired; }), 'only one flow mark');
+  refuses(expected, change(s => { s.nativeEvidenceWork.deliveryEvidenceRequired = null; }), 'null is not absence');
+  refuses(expected, change(s => { delete s.nativeEvidenceWork.deliveryEvidenceRecord; }), 'wrong release marker');
+  refuses(expected, dir => rmSync(join(dir, 'seller/sdk-receipts/seller-receipts.json')), 'no permit store');
+});
+
+test('a retired, unpaid two-sided order refuses missing retirement, missing closure, payment rows and commitment work', { timeout: 300_000 }, async t => {
+  const order = await twoSidedOrder(t, { paid: false, retired: true });
+  const { job, profile, starts, refuses } = order, expected = named(job);
+  starts([profile.revision]);
+  // Check upgrade (empty kept list excludes the two-sided revision) so an unretired unpaid order cannot slip through as current.
+  refuses(refusal, inTransport('DELETE FROM kit_slot_retirements WHERE job = ?', job), 'not retired', []);
+  refuses(expected, inTransport('DELETE FROM kit_terminal_closures WHERE jobId = ?', job), 'no closure');
+  const paid = inTransport('INSERT INTO kit_payment_transactions(jobId, tx, operationId) VALUES (?, ?, ?)', job, '1'.repeat(64), 'TEST-operation');
+  refuses(expected, paid, 'a payment row and no delivery');
+  refuses(expected, dir => { paid(dir); inTransport("UPDATE kit_terminal_closures SET state = 'finalised' WHERE jobId = ?", job)(dir); }, 'only the closure says finalised');
+  refuses(expected, order.resigned('seller_jobs', job, body => { body.session.commitCreatedAt = 1; }), 'the session has commitment work');
+});
+
+test('a retired, deferred two-sided order refuses held or unfinished publication', { timeout: 300_000 }, async t => {
+  const order = await twoSidedOrder(t, { paid: true, retired: true, deferred: true });
+  const { job, profile, starts, refuses } = order, expected = named(job);
+  starts([profile.revision]);
+  refuses(expected, changePaymentAnswer(answer => { answer.delivery.evidencePublication = 'held-readback-only'; }), 'held');
+  refuses(expected, order.resigned('seller_jobs', job, ({ session }) => { session.deliveryEvidenceWork = {}; }), 'unfinished publication');
 });

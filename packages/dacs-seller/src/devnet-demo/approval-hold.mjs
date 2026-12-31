@@ -39,7 +39,8 @@ export function assertNotStoppedNow(stopped) {
  * - `approvalHash` is the sha256 hex of `requestText`, the hash the approval ledger records for those bytes;
  * - `revision()` answers `approvalHash` while the hold is held or taken and current, and `stopped()` answers exactly false, otherwise
  *   null; it never throws;
- * - `keyReached()` answers whether the wallet passed its last check right before the key signs these bytes;
+ * - `keyReached()` answers whether the key may have signed these bytes: the wallet passed its last check before the key, and the gate does
+ *   not say of every such signature that it was refused without the key call;
  * - `release()` ends a hold that is still held and resolves `settle(attempt)`'s promise; it resolves at once for a hold
  *   already taken or ended, and never rejects;
  * - `finish(result)` ends a hold that is still held, for a pass that sent without taking it, and resolves `settleSent(attempt,
@@ -54,7 +55,7 @@ export function createApprovalHold({ requestText, attempt, stopped, settle, sett
       if (holds.get(hold).stage === ENDED || readStop(stopped) !== false) return null;
       try { return attempt.expired?.() ? null : approvalHash; } catch { return null; }
     },
-    keyReached: () => attempt.signing === true,
+    keyReached: () => attempt.signing === true && !(attempt.keyChecks?.length > 0 && attempt.keyChecks.every(keyUnused => keyUnused?.() === true)),
     release: async () => {
       const state = holds.get(hold);
       if (state.stage !== HELD) return;

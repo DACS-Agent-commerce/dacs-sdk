@@ -119,3 +119,16 @@ for (const deliveryEvidenceRequired of [false, true]) {
     await payment.finish();
   });
 }
+
+test('an early answer is the same with or without its signed CREATE, never with another one or another delivery', async () => {
+  const { sameEarlyAnswer } = await import('../src/dacs/seller-payment-dispatch.mjs');
+  const answer = { status: 'held', reason: 'payment_evidence_pending', deliveredEvidencePending: { settlementId: 'one' } };
+  const withCreate = (create) => ({ ...answer, publicSignedCreates: { delivery: JSON.stringify(create) } });
+  const saved = withCreate({ hash: 'a', content: { nonce: 1 } });
+  for (const same of [saved, answer, withCreate({ content: { nonce: 1 }, hash: 'a' })]) {
+    assert.equal(sameEarlyAnswer(saved, same), true);
+    assert.equal(sameEarlyAnswer(same, saved), true);
+  }
+  for (const other of [withCreate({ hash: 'b', content: { nonce: 1 } }), { ...saved, deliveredEvidencePending: { settlementId: 'two' } },
+    { ...answer, reason: 'payment_in_progress' }]) assert.equal(sameEarlyAnswer(saved, other), false);
+});

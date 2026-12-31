@@ -39,7 +39,7 @@ const imports = {
   createRefusalDiagnostics: () => () => null, writeDiagnosticLine: undefined, boundedCall: (fn) => Promise.resolve(fn()),
   COSIGNATURE_ANSWER: undefined, isFinalPaymentAnswer: undefined, paymentTxHash: undefined, signSessionAnswer: undefined,
   // These sellers keep no two-sided order.
-  twoSidedProfile: () => false,
+  twoSidedProfile: () => false, savedPaymentOutcome: () => null, sameEarlyAnswer: undefined, rebuiltEarlyAnswer: undefined,
   LatePaymentRefusal: class LatePaymentRefusal extends Error {},
 };
 const modules = new Map();

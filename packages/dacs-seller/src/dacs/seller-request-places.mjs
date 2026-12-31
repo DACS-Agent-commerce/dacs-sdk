@@ -183,6 +183,11 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
     }
   };
 
+  // Only an order saved as two-sided shares its running command; an ordinary order, or one whose profile cannot be read, does not.
+  const savedTwoSided = (twoSidedCommand, jobId) => {
+    try { return twoSidedCommand(jobId) === true; } catch { return false; }
+  };
+
   const take = (rawBody, path, twoSidedCommand = null) => {
     const job = known(rawBody, path);
     const total = job === null ? general : totals[job.stage];
@@ -199,7 +204,7 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
       overflow = entry.overflow;
       // Only a run that passed the capability and session checks can share. Each
       // arrival still spends its rate allowance and faces the same checks again.
-      const joining = command && entry.commands?.some(bytes => bytes.equals(rawBody)) && twoSidedCommand(job.jobId);
+      const joining = command && entry.commands?.some(bytes => bytes.equals(rawBody)) && savedTwoSided(twoSidedCommand, job.jobId);
       if (!joining && ((total && total.active >= total.limit) || entry.active >= entry.atOnce || (overflow && overflow.active >= overflow.atOnce))) return null;
       const needed = [entry.requests];
       if (overflow) needed.push(overflow.requests);
@@ -214,9 +219,8 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
     }
     if (total) total.active++;
     let ended = false;
-    // Only an order saved as two-sided shares its running command; an ordinary order, or one whose profile cannot be read, does not.
-    let shares = false;
-    try { shares = command && twoSidedCommand(job.jobId) === true; } catch { /* The command itself reports the unreadable order. */ }
+    // An order's first command saves its kind only while it runs. So every command names its run here, and `savedTwoSided`
+    // decides when an equal one arrives.
     const shareCommand = id => {
       if (ended || id !== job.jobId) return;
       const bytes = Buffer.from(rawBody);
@@ -224,7 +228,7 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
       return () => { entry.commands = entry.commands.filter(item => item !== bytes); };
     };
     return Object.freeze({
-      ...(shares && { shareCommand }),
+      ...(command && { shareCommand }),
       end() {
         if (ended) return;
         ended = true;

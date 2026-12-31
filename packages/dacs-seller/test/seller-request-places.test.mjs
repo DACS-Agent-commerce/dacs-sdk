@@ -229,6 +229,25 @@ test('a running two-sided command keeps one place for its repeats when the order
   for (const other of others) other.end();
 });
 
+test('the first command of a two-sided order is joined once the order is saved, and never while its kind is ordinary or unreadable', (t) => {
+  const { open } = lookup(t);
+  const { places } = harness({ jobOf: open() });
+  let kind = () => false;
+  const take = () => places.take(raw(command), paths.commands, () => kind());
+  const running = take(), others = [take(), take()];
+  assert.ok(others.every(Boolean));
+  const stopSharing = running.shareCommand(jobId);
+  assert.equal(take(), null, 'the kind is not saved yet');
+  kind = () => { throw new Error('unreadable'); };
+  assert.equal(take(), null);
+  kind = () => true;
+  const repeat = take();
+  assert.ok(repeat, 'the run started before the kind was saved');
+  repeat.end();
+  stopSharing();
+  for (const place of [running, ...others]) place.end();
+});
+
 test('one open order uses three places and sixty requests without spending another order’s allowance', () => {
   const { ask, places } = harness();
   const order = { jobId, stage: 'open' }, other = { jobId: 'other', stage: 'open' };

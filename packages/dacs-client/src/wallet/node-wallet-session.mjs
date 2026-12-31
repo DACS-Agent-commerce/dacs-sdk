@@ -404,10 +404,14 @@ function guardedCrypto(inner, signScope, gate, approvedContent = (_content, debi
     }
     const { signing, transaction: { content } } = scope;
     // Both read the transaction again in the gate's synchronous run: the pass's checks get its numbers, then its whole content is compared with the message.
-    const askedTransaction = () => ({ nonce: scope.transaction.content?.nonce, referenceBlock: scope.transaction.content?.reference_block });
+    // `keyUnused()` answers true only once this signature was refused without its key call; while it runs, or after the call, false.
+    let called = false, refused = false;
+    const keyUnused = () => refused && !called;
+    const askedTransaction = () => ({ nonce: scope.transaction.content?.nonce, referenceBlock: scope.transaction.content?.reference_block, keyUnused });
     const approved = head => { const { transaction } = scope, debit = approvedContent(transaction.content, checkFinalContent(scope, message, refuseForm)); return signing ? signing.checkContent(transaction.content, debit, head, { hash: transaction.hash, message }) : debit; };
     const checkContent = head => { try { return approved(head); } catch (cause) { throw cause instanceof EmbeddedWalletError ? cause : refuseContent(cause); } };
-    return gate.pass({ phase: 'sign', askedTransaction, checkContent, signing, content }, () => { signing?.keyCallStarts(); keyCallStarts(scope.transaction.content); return inner.sign(algorithm, message); });
+    return gate.pass({ phase: 'sign', askedTransaction, checkContent, signing, content }, () => { signing?.keyCallStarts(); keyCallStarts(scope.transaction.content); called = true; return inner.sign(algorithm, message); })
+      .catch(error => { refused = true; throw error; });
   };
   const wrapper = new Proxy(inner, { get(target, key) {
     if (key === 'sign') return sign;

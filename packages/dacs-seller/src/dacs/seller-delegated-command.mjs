@@ -20,7 +20,7 @@ import { commandNonce, isFinalRefusal } from './final-command-refusal.mjs';
 import { recordLateRefusal, startLateReport } from './refused-payment-reports.mjs';
 import { isFinalPaymentAnswer, LatePaymentRefusal, paymentTxHash } from './seller-agent.mjs';
 import { DELEGATED_COMMANDS_PATH, SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
-import { isPaymentInProgress, PAYMENT_ANSWER_WAIT_MS, paymentProgress } from './seller-payment-dispatch.mjs';
+import { isPaymentInProgress, PAYMENT_ANSWER_WAIT_MS, paymentProgress, rebuiltEarlyAnswer, sameEarlyAnswer, savedPaymentOutcome } from './seller-payment-dispatch.mjs';
 import { BIND_SQL, OWNS_PAYMENT_SQL, RESUMING_SQL, REBIND_PROGRESS_SQL } from './seller-resume-rows.mjs';
 import { signSessionAnswer } from './seller-session-answer.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
@@ -228,23 +228,6 @@ async function replayCompleted(agent, row, live, scope, offerDelivery, stored = 
   if (pass !== undefined) return { ...answer, answerPass: answerPassFor(agent, row, pass, live) };
   await creditHeld(agent, row.jobId);
   return answer;
-}
-
-// A sweep can finish a saved delivery after its wire attempt ended. The lookup verifies all its sources before use.
-function savedPaymentOutcome(agent, jobId) {
-  const session = agent.durableSessionOf?.(jobId), work = session?.nativeEvidenceWork, ready = session?.deliveryReady;
-  if (!work?.deliveryFirst || !work.nativeReceipt || !ready || work.evidenceDiffers || !work.publicSignedProjectionJson) return null;
-  const evidence = session.deliveryEvidenceWork;
-  if ((work.deliveryEvidenceRequired || evidence) && !evidence?.receipt) return null;
-  const { fulfilmentId, logicalAddress, contentHash, anchorReceipt, evidenceHash, deliveryBinding, substrate } = ready;
-  const delivery = { fulfilmentId, logicalAddress, contentHash, anchorReceipt, evidenceHash, deliveryBinding, substrate,
-    ...(evidence ? { status: 'delivered', evidencePublication: 'native-read-back', evidenceReceipt: evidence.receipt,
-      evidenceRef: { anchor: { kind: 'storage-program', locator: evidence.address }, contentHash: evidenceHash, signer: agent.claim } }
-      : { status: 'delivery-ready', evidencePublication: 'deferred-to-explicit-sdk-finaliser' }) };
-  return { status: 200, text: JSON.stringify({ status: 'payment-evidenced', settlementId: work.intake.settlementId,
-    evidenceAddress: work.address, evidenceHash: work.intake.evidenceHash, anchorReceipt: work.nativeReceipt,
-    signedProjection: JSON.parse(work.publicSignedProjectionJson), anchorAttempts: work.anchorAttempts,
-    finality: 'one-node-included-view-not-independent', delivery }) };
 }
 
 const ROW_SQL = 'SELECT * FROM delegated_command_requests WHERE capabilityDigest = ? AND requestId = ?';
@@ -581,7 +564,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     // A row another run already took past prepared is never signed again.
     if (SUSPENSIONS.has(row.state)) return repeatSuspension(row, ctx.agent);
     if (row.state === 'pending') return dispatchStored(ctx, row, hookCtx, row.route === DACS_SELLER_HTTP_PATHS.commitments);
-    if (row.state !== 'prepared') return replayCompleted(ctx.agent, row, live, gate.scope, offerDelivery);
+    if (row.state !== 'prepared') return replay(ctx, row, live, gate.scope);
     if (agreementHash === null) refuse('peer_unknown_job', 404);
     // The handle repeats the live, generation, lease and expiry checks in the same synchronous turn as its signature.
     const liveNow = liveSession(jobId, gate.generation);
@@ -597,6 +580,12 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     });
     return dispatchStored(ctx, pending, hookCtx);
   };
+
+  const pendingDeliveryAnswer = (wire, row, answer) => row.route === DACS_SELLER_HTTP_PATHS.payments && row.status === 200 &&
+    answer?.status === 'held' && answer.reason === 'payment_evidence_pending' && twoSidedProfile(wire.store.challenges.purchaseProfile(row.jobId));
+  // A delivery-first reply can outlive the payment work. Use the same read-only sources and final receipt checks as a lookup.
+  const replay = (ctx, row, live, scope, answer = storedAnswer(row)) => pendingDeliveryAnswer(ctx.wire, row, answer)
+    ? readPayment(ctx) : replayCompleted(ctx.agent, row, live, scope, offerDelivery, answer);
 
   // A buyer's lookup of a payment it reported during its session, which may have ended since. The buyer proves itself as for any
   // command: the capability, the wallet delegation and the scope of this job, and the exact body stored under this request ID. The
@@ -633,7 +622,14 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
       const { text } = await hookRowOf(row.route)?.afterEffect?.({ jobId: row.jobId, payload: body.payload }, outcome) ?? outcome;
       answer = withSignedCreateTexts(JSON.parse(text));
     } else if (SUSPENSIONS.has(row.state)) return repeatSuspension(row, agent);
-    else if (own !== null && !isPaymentInProgress(own)) answer = progressUpdate(agent, row, own) ?? own;
+    else if (pendingDeliveryAnswer(wire, row, own)) {
+      // Rebuild the exact claim's delivery and retained CREATE before reusing the signed reply.
+      answer = await offerDelivery(row, rebuiltEarlyAnswer(agent, row.jobId, JSON.parse(row.wireBody)));
+      if (answer.reason !== 'payment_evidence_differs') {
+        if (!sameEarlyAnswer(own, answer)) throw new SellerTransportError('seller_source_unavailable', 503, { cause: 'changed' });
+        answer = own;
+      }
+    } else if (own !== null && !isPaymentInProgress(own)) answer = progressUpdate(agent, row, own) ?? own;
     else {
       // Accepted and still running with nothing of the payment recorded yet: the job's live attempt is this command's own, or the
       // command was answered in progress, which checked its transaction and payer against the running one.
@@ -779,7 +775,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
       if (isFinalRefusal(stored.route, stored.status, answer)) {
         return signRefusal(ctx.signCommandAnswer, stored, gate.scope);
       }
-      return replayCompleted(ctx.agent, stored, live, gate.scope, offerDelivery, answer);
+      return replay(ctx, stored, live, gate.scope, answer);
     }
     // A repeat may carry the stored suspension only while the same payment is still withheld.
     if (SUSPENSIONS.has(stored?.state)) return repeatSuspension(stored, ctx.agent);

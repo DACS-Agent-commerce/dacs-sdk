@@ -38,6 +38,8 @@ const COMMAND_LIFETIME_MS = 30_000;
 const PAYMENT_ANSWER_WAIT_MS = 10_000;
 // A resume's deadline: the command's lifetime and five seconds, so a seller still waiting on its send approval answers on the call.
 const RESUME_DEADLINE_MS = 35_000;
+// The world moves `Date` and `performance` itself, so a case that waits in real time reads this clock.
+const realMs = () => Number(process.hrtime.bigint() / 1_000_000n);
 const HEADER_MAX = 4096;
 
 const scopeText = (scope) => Buffer.from(canonicalize(scope), 'utf8').toString('base64url');
@@ -736,9 +738,9 @@ test('a saved suspended handoff requires its matching buyer act across crash and
     await act(p, id);
     const [[, head]] = resumeEntries(w, p), { hash } = head.explicitResumeScope;
     const stalledRecheck = async () => {
-      const started = Date.now(), revision = w.stored(p.id).state.protocol.revision;
+      const started = realMs(), revision = w.stored(p.id).state.protocol.revision;
       await p.call('protocolRecheck');
-      const elapsed = Date.now() - started;
+      const elapsed = realMs() - started;
       assert.ok(elapsed >= 9_000 && elapsed < 20_000, `the read ended after ${elapsed} ms`);
       assert.deepEqual([w.stored(p.id).state.protocol.revision, suspensionOf(w, p).id, resumeEntries(w, p)[0][1].resumeReadback], [revision, id, undefined]);
     };
@@ -932,13 +934,13 @@ test('a saved suspended handoff requires its matching buyer act across crash and
     hold = holdApproval(w, { declined });
     w.changeNext(PAYMENTS, (answer) => new Promise((resolve) => { dropAnswer = () => resolve(answer); }));
     // The state read's answer arms the hook, so it times the resume's own connect, just before its bytes leave.
-    w.changeNext(STATE, (answer) => { w.beforeConnect(() => { sentAt = Date.now(); }); return answer; });
+    w.changeNext(STATE, (answer) => { w.beforeConnect(() => { sentAt = realMs(); }); return answer; });
     const acting = act(p, id);
     await hold.reached;
     w.advanceBoth(PAYMENT_ANSWER_WAIT_MS);
     await acting;
     assert.ok(dropAnswer, 'the seller\'s answer was dropped');
-    const elapsed = Date.now() - sentAt, [[a, head]] = resumeEntries(w, p);
+    const elapsed = realMs() - sentAt, [[a, head]] = resumeEntries(w, p);
     assert.ok(elapsed >= RESUME_DEADLINE_MS && elapsed < RESUME_DEADLINE_MS + 10_000, `the resume call ended after ${elapsed} ms`);
     assert.deepEqual([head.stage, head.unresolved, suspensionOf(w, p).id, w.deadlines(PAYMENTS).at(-1)], ['pending', true, id, RESUME_DEADLINE_MS]);
     // A saved scope that differs from the one the seller is resuming is refused unsigned and resolves nothing.

@@ -46,7 +46,8 @@ test('the private close ends an ordinary approval only once it is proven unpaid'
 test('a damaged party marker refuses closure on the live service and refuses startup', async t => {
   const { w, fresh } = setup(t, 'approved');
   const second = fresh();
-  w.db.exec("UPDATE operations SET terms = json_set(terms, '$.protocol.partyCheck', 'broken')");
+  // A two-sided order also keeps the terms of its check. Another marker value alone, as an older version could save, is an ordinary order.
+  w.db.exec("UPDATE operations SET terms = json_set(terms, '$.protocol.partyCheck', 'broken', '$.protocol.requirementHash', 'TEST')");
   for (const other of [w, second]) {
     await assert.rejects(close(other), { code: 'unresolved_payment' });
     assert.equal(other.get().status, 'approved');

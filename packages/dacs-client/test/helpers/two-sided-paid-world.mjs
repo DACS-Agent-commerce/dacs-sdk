@@ -243,6 +243,25 @@ export async function twoSidedBuyerWorld(t, side, { paidHost, ...options } = {})
   return side.b;
 }
 
+/** Takes a two-sided order through both Vet checks to its signed Agreement plan. */
+export async function planTwoSidedPurchase(world, side, p = world.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE })) {
+  const begin = await p.call('agreementBeginRequest', { address: world.address });
+  await p.call('agreementBeginAccept', { buyerProofSignature: world.walletSign(begin.message) });
+  const identity = await p.call('agreementIdentity', { address: world.address });
+  const delegation = await p.call('agreementDelegation', { delegationSignature: world.walletSign(identity.delegation.message) });
+  const signature = world.walletSign(delegation.message);
+  await p.call('agreementIdentityAccept', { presentationSignature: signature });
+  // The context waits for the buyer's record, so the buyer signs it between the two calls.
+  await p.call('agreementContextAccept');
+  const { message } = await p.call('vetStep');
+  await p.call('vetStep', { signature: world.walletSign(message) });
+  if (!protocolOf(world, p).contextAcceptance.resolved) await p.call('agreementContextAccept');
+  assert.equal(protocolOf(world, p).contextAcceptance.resolved?.disposition, 'present', protocolOf(world, p).attempts.at(-1)?.reason);
+  side.job(p.jobId).snapshotHash = protocolOf(world, p).recipeSnapshotHash;
+  const { request } = await p.call('agreementPlan', { signature });
+  return { p, request, signature: { agreementSignature: world.walletSign(request.agreementMessage) } };
+}
+
 /**
  * `committedPurchase` of `paid-access-world.mjs` for a two-sided order: both sides signed their Vet record and the seller committed at minute
  * 0. Returns `{ b, p, minute, side }`. `b.buyerPays` also keeps the wallet's record of the payment, as a wallet does before the node has it.
@@ -260,21 +279,8 @@ export async function committedTwoSidedPurchase(t, { paidHost } = {}) {
   const approvalExpiresAt = new Date(start + APPROVAL_MS).toISOString(), limited = { ...world.stored(p.id).terms, approvalExpiresAt };
   world.writeStore('UPDATE operations SET terms = ?, terms_hash = ?, expires_at = ? WHERE id = ?', JSON.stringify(limited), contentHash(limited), approvalExpiresAt, p.id);
 
-  const begin = await p.call('agreementBeginRequest', { address: world.address });
-  await p.call('agreementBeginAccept', { buyerProofSignature: world.walletSign(begin.message) });
-  const identity = await p.call('agreementIdentity', { address: world.address });
-  const delegation = await p.call('agreementDelegation', { delegationSignature: world.walletSign(identity.delegation.message) });
-  const signature = world.walletSign(delegation.message);
-  await p.call('agreementIdentityAccept', { presentationSignature: signature });
-  // The context waits for the buyer's record, so the buyer signs it between the two calls.
-  await p.call('agreementContextAccept');
-  const { message } = await p.call('vetStep');
-  await p.call('vetStep', { signature: world.walletSign(message) });
-  if (!protocolOf(world, p).contextAcceptance.resolved) await p.call('agreementContextAccept');
-  assert.equal(protocolOf(world, p).contextAcceptance.resolved?.disposition, 'present', protocolOf(world, p).attempts.at(-1)?.reason);
-  side.job(p.jobId).snapshotHash = protocolOf(world, p).recipeSnapshotHash;
-  const { request } = await p.call('agreementPlan', { signature });
-  await p.call('agreementSubmit', { agreementSignature: world.walletSign(request.agreementMessage) });
+  const { signature } = await planTwoSidedPurchase(world, side, p);
+  await p.call('agreementSubmit', signature);
   for (let turn = 0; turn < 10 && world.stored(p.id).status === 'agreement_pending'; turn++) { await new Promise((resolve) => { setTimeout(resolve, 1000); }); await p.call('protocolRecheck'); }
   const { stage, attempts, agreement } = protocolOf(world, p), { status, terms } = world.stored(p.id);
   assert.deepEqual([status, stage, terms.protocol.partyCheck], ['awaiting_approval', 'seller-committed', 'two-sided'], `the seller committed (last result was ${attempts.at(-1)?.reason ?? stage})`);

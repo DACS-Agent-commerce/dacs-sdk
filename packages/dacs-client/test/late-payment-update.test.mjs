@@ -16,7 +16,7 @@ const policyDigest = digestOf(policy);
 approved.push(policyDigest);
 const { committedPurchase, loseReport, protocolOf, savedReport, PAYMENTS, effectsOf, ONE_OF_EACH, REFUSED, IN_PROGRESS, viewOf } = await import('./helpers/paid-access-world.mjs');
 const { acceptedReceipt } = await import('./helpers/purchase-receipt.mjs');
-const { workEnded } = await import('../../dacs-seller/test/helpers/payment-expiry-world.mjs');
+const { REASK_GAP_MS } = await import('../src/dacs/delegated-commands.mjs');
 
 async function purchase(t, { buyerUpdated = false, restart = false, restoreBuyer = false } = {}) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-versions-')));
@@ -70,40 +70,63 @@ async function purchase(t, { buyerUpdated = false, restart = false, restoreBuyer
       break;
     }
     b.native.host = () => ({ url: first });
+    const stopped = () => events().slice(offset).some((event) => event.stop);
     // A report can be answered in progress. Share the latest blocks on every signed answer.
-    const shareBlocks = (answer) => {
+    const shareBlocks = async (answer) => {
       b.changeNext(PAYMENTS, shareBlocks);
       if (answer.headers['x-dacs-session-answer']) restoreNode();
+      // An unsigned 408 can trigger another report in the same recheck. End this seller
+      // after its first refusal, once the submission behind that refusal has delivered.
+      if (buyerMissing && answer.status === REFUSED.status && events().slice(offset).some((event) => event.missing)) {
+        child.send('close');
+        await exit;
+      }
       return answer;
     };
-    b.changeNext(PAYMENTS, shareBlocks);
+    const advanceTo = async (at) => {
+      b.advanceBoth(at - b.now());
+      const reply = once(child, 'message');
+      child.send({ now: b.now() });
+      const [sellerNow] = await Promise.race([reply, exit]);
+      if (stopped()) return;
+      assert.ok(Number.isSafeInteger(sellerNow) && sellerNow >= at, 'the seller reached the buyer retry time');
+    };
     try {
       const receiptLock = join(directories.data, 'seller', 'sdk-receipts', 'seller-receipts.lock');
       let waitedLock = false;
-      for (let turn = 0; turn < 20; turn++) {
+      for (let turn = 0; turn < 20 && !stopped(); turn++) {
+        b.changeNext(PAYMENTS, shareBlocks);
         await p.call('protocolRecheck');
-        if (events().slice(offset).some((event) => event.stop)) break;
+        if (stopped()) break;
         const protocol = protocolOf(b, p), reason = protocol.attempts.at(-1).reason;
+        if (protocol.paymentProgress?.lateAfterLookup) {
+          await advanceTo(b.now() + REASK_GAP_MS);
+          continue;
+        }
         if (reason === IN_PROGRESS.reason) { await new Promise((resolve) => setTimeout(resolve, 1000)); continue; }
         if (protocol.stage === 'payment-observed' && !waitedLock && existsSync(receiptLock)) {
           waitedLock = true;
           const waitMs = Math.max(0, 31_000 - (Date.now() - statSync(receiptLock).mtimeMs));
           if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
-          b.changeNext(PAYMENTS, shareBlocks);
           continue;
         }
         if (['delivered-evidence-pending', 'native-payment-evidence-held'].includes(protocol.stage) || reason === 'payment_evidence_pending') {
-          await workEnded({ native: { dataDirectory: directories.data, listing: b.native.listing }, s: { jobId: p.jobId } }).catch(() => {});
+          // Late reports hold the seller's job lock without opening a wire journal attempt.
+          const until = performance.now() + 120_000;
+          while (!stopped() && b.native.lockedJobs().includes(p.jobId)) {
+            assert.ok(performance.now() < until, 'the seller finished the late report');
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
+          if (stopped()) break;
           const retryAt = protocol.deliveredPending?.retryAt;
-          if (retryAt && retryAt > b.now()) b.advanceBoth(retryAt - b.now());
+          if (retryAt && retryAt > b.now()) await advanceTo(retryAt);
           else await new Promise((resolve) => setTimeout(resolve, 250));
-          b.changeNext(PAYMENTS, shareBlocks);
           continue;
         }
         break;
       }
     } finally {
-      if (child.connected && !events().slice(offset).some((event) => event.stop)) child.send('close');
+      if (child.connected && !stopped()) child.send('close');
       await exit;
     }
     const [code, signal] = await exit;

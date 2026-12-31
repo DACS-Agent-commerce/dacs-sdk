@@ -8,7 +8,7 @@ import '../../dacs-seller/test/helpers/kit-guard-fixture.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-const { COMMANDS, ask, committedPurchase: commit, effectsOf, outcomeOf, recordPayment, loseReport, PAYMENTS, protocolOf,
+const { COMMANDS, answerOf, ask, committedPurchase: commit, effectsOf, outcomeOf, recordPayment, loseReport, PAYMENTS, protocolOf,
   recheck, REFUSED, savedReport, viewOf } = await import('./helpers/paid-access-world.mjs');
 
 const { assertReceiptHeld, paymentHeaders } = await import('./helpers/paid-receipt-steps.mjs');
@@ -105,7 +105,7 @@ test('a late report receives the delivery while the payment evidence is pending,
   assertReceiptHeld(b, p);
 });
 
-test('a payment the seller withheld, whose answer was lost, is only looked up after the session, and a late report of it is refused and sends nothing', async (t) => {
+test('a payment the seller withheld, whose answer was lost, is only looked up after the session, and a verified late report sends it once', async (t) => {
   const w = await committedPurchase(t, { world: { sendControl: true } }), { b, p } = w;
   w.minute(3);
   await b.handOff(p);
@@ -120,85 +120,95 @@ test('a payment the seller withheld, whose answer was lost, is only looked up af
   // The lookup returns the seller's stored signed 503, so the buyer reports nothing again.
   assert.deepEqual([b.relayed(PAYMENTS).at(-1).host.status, paymentHeaders(b).slice(before).map((headers) => headers['x-dacs-replay-only'])], [503, ['1']]);
   assert.match(viewOf(b, p).next, /^paid, delivery not confirmed yet; do not pay again \(/);
-  assert.deepEqual(await ask(b, savedReport(b)), REFUSED);
+  const report = savedReport(b);
+  const { script } = b.native.node;
+  script.transferRead = () => null;
+  try { assert.deepEqual(await ask(b, report), REFUSED); } finally { script.transferRead = null; }
   assert.deepEqual([await b.withheldScope(p.jobId), effectsOf(b, p).deliverable], [kept, 0]);
+  // As for an ordinary order: once the payment is verified again, the seller's approver is asked again for the same bytes.
+  let sent;
+  for (let turn = 0; turn < 60; turn++) {
+    sent = await ask(b, report);
+    if (sent.status !== 200 || answerOf(sent).delivery?.status === 'delivery-ready') break;
+    await new Promise((resolve) => { setTimeout(resolve, 1000); });
+  }
+  assert.deepEqual([sent.status, sent.peer, typeof sent.proof], [200, null, 'string']);
+  assert.deepEqual([await b.withheldScope(p.jobId), effectsOf(b, p).deliverable], [null, 1]);
+  assert.equal(answerOf(sent).delivery.status, 'delivery-ready');
+  assert.deepEqual(b.approval.prepared, [{ txHash: kept.hash }, { txHash: kept.hash }]);
+  assert.deepEqual([effectsOf(b, p).transfers, effectsOf(b, p).deliverable], [1, 1]);
 });
 
 test('a late payment_evidence_pending retries the saved payment across seller and buyer session ends and restarts', async (t) => {
   const w = await paidReportLost(t, { approved: 8, paid: 9 }), { b, p } = w;
   const { script } = b.native.node;
   script.programRead = (record) => { if (record?.metadata.logicalAddress.startsWith('dacs4:payment:')) throw new Error('TEST evidence held'); return record; };
+  const saved = savedReport(b), before = b.sent(COMMANDS).length;
   w.minute(11);
   await p.call('protocolRecheck');
-  assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage], ['settled_verified', 'delivered-evidence-pending']);
-  assert.deepEqual({ deliverable: effectsOf(b, p).deliverable, evidence: effectsOf(b, p).evidence, evidenceSigned: effectsOf(b, p).evidenceSigned, transfers: effectsOf(b, p).transfers },
-    { deliverable: 1, evidence: 0, evidenceSigned: 0, transfers: 1 });
-  const headersAfterFirst = paymentHeaders(b).length;
+  const lookup = b.sent(COMMANDS).slice(before);
+  assert.equal(lookup.length, 1);
+  assert.equal(lookup[0].headers['x-dacs-replay-only'], '1');
+  assert.equal(lookup[0].body.toString('utf8'), saved);
+  assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage], ['settled_verified', 'payment-observed']);
+  assert.deepEqual(effectsOf(b, p), { transfers: 1, evidenceSigned: 0, evidenceSent: 0, evidence: 0, deliverable: 0, deliveryEvidence: 0 });
+
   await b.host.restart();
-  w.minute(12);
-  const retryAt = protocolOf(b, p).deliveredPending?.retryAt;
-  if (retryAt && retryAt > b.now()) b.advanceBoth(retryAt - b.now());
+  w.minute(31);
+  const sent = paymentSends(b).length;
   await p.call('protocolRecheck');
-  const midHeaders = paymentHeaders(b).slice(headersAfterFirst);
+  await paymentEnded(b, p);
+  // A slow seller can answer payment_in_progress before the delivery is ready.
+  if (!protocolOf(b, p).deliveredPending) {
+    w.minute(32);
+    await p.call('protocolRecheck');
+    await paymentEnded(b, p);
+  }
+  const late = paymentSends(b).slice(sent).filter(request => request.headers['x-dacs-replay-only'] !== '1');
+  assert.ok(late.length > 0);
+  for (const request of late) assert.equal(request.body.toString('utf8'), saved);
   assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage, protocolOf(b, p).attempts.at(-1).reason],
     ['settled_verified', 'delivered-evidence-pending', 'payment_evidence_pending']);
-  assert.ok(midHeaders.some((headers) => headers['x-dacs-replay-only'] !== '1'), 'the saved payment command is retried late after unsigned 408/503');
-  assert.deepEqual({ deliverable: effectsOf(b, p).deliverable, transfers: effectsOf(b, p).transfers },
-    { deliverable: 1, transfers: 1 });
-  assert.ok(effectsOf(b, p).evidenceSigned <= 1, 'at most one payment evidence signature before buyer session end');
+  const effects = effectsOf(b, p);
+  assert.deepEqual([effects.deliverable, effects.transfers], [1, 1]);
+  assert.ok(effects.evidenceSigned <= 1);
   b.restart();
-  w.minute(31);
+  w.minute(33);
   script.programRead = null;
-  await recheck(b, p);
+  await recheckForReceipt(b, p);
   assertReceiptHeld(b, p);
 });
 
-for (const [status, error] of [[408, 'seller_session_expired'], [503, 'seller_unavailable']]) {
-  test(`inside the session a pending delivery whose lookup gets unsigned ${status} retries the saved payment late and settles`, async (t) => {
+const invalidAnswer = /the seller command answer does not match the saved command/;
+for (const [reply, change, reason] of [
+  ['unsigned 408', () => unsignedReply(408, 'seller_session_expired'), invalidAnswer],
+  ['unsigned 503', () => unsignedReply(503, 'seller_unavailable'), invalidAnswer],
+  ['unsigned 502', () => unsignedReply(502, 'seller_unavailable'), invalidAnswer],
+  ['a signed refusal', b => resignedAnswer(b, () => ({ error: 'seller_stopped', message: 'TEST refused' }), 503), /the seller answered 503 seller_stopped/],
+]) {
+  test(`inside the session a pending delivery whose linked ask gets ${reply} keeps the delivery and later gets the receipt`, async (t) => {
     const { b, p } = await insidePending(t);
-    const saved = savedReport(b), savedId = JSON.parse(saved).requestId;
-    const before = paymentSends(b).length, transfers = effectsOf(b, p).transfers, signed = b.signatures(), approvals = b.approvalSignatures();
-    b.changeNext(PAYMENTS, unsignedReply(status, error));
+    const first = JSON.parse(savedReport(b)), before = b.sent(COMMANDS).length;
+    const wallet = () => [effectsOf(b, p).transfers, b.signatures(), b.approvalSignatures()];
+    const paid = wallet();
+    b.changeNext(PAYMENTS, change(b));
     await p.call('protocolRecheck');
-    const sent = paymentSends(b).slice(before);
-    assert.equal(sent.length, 2, 'lookup followed by same-command late retry');
-    assert.equal(sent[0].headers['x-dacs-replay-only'], '1');
-    assert.equal(sent[1].headers['x-dacs-replay-only'], undefined);
-    assert.equal(sent[0].body.toString('utf8'), saved);
-    assert.equal(sent[1].body.toString('utf8'), saved);
-    assert.equal(JSON.parse(sent[1].body.toString('utf8')).requestId, savedId);
-    assert.deepEqual([effectsOf(b, p).transfers, b.signatures(), b.approvalSignatures()], [transfers, signed, approvals], 'no new payment and no new wallet signature');
-    await recheck(b, p);
+    const sent = b.sent(COMMANDS).slice(before);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].headers['x-dacs-replay-only'], undefined);
+    const linked = JSON.parse(sent[0].body.toString('utf8')), protocol = protocolOf(b, p);
+    assert.notEqual(linked.requestId, first.requestId);
+    assert.equal(protocol.delegatedCommandHandoffs[linked.requestId].reaskOf, first.requestId);
+    assert.deepEqual(linked.body, first.body);
+    assert.deepEqual(wallet(), paid, 'no new payment and no new wallet signature');
+    const last = protocol.attempts.at(-1);
+    assert.deepEqual([b.stored(p.id).status, protocol.stage, last.outcome], ['settled_verified', 'delivered-evidence-pending', 'held']);
+    assert.match(last.reason, reason);
+
+    await paymentEnded(b, p);
+    b.advanceBoth(Math.max(0, protocol.deliveredPending.retryAt - b.now()));
+    await recheckForReceipt(b, p);
     assertReceiptHeld(b, p);
+    assert.deepEqual(wallet(), paid);
   });
 }
-
-test('inside the session a pending delivery whose lookup gets unsigned 502 throws and sends nothing more', async (t) => {
-  const { b, p } = await insidePending(t);
-  const before = paymentSends(b).length, transfers = effectsOf(b, p).transfers, signed = b.signatures(), approvals = b.approvalSignatures();
-  b.changeNext(PAYMENTS, unsignedReply(502, 'seller_unavailable'));
-  await p.call('protocolRecheck');
-  const sent = paymentSends(b).slice(before);
-  assert.equal(sent.length, 1, 'no retry after unsigned 502');
-  assert.equal(sent[0].headers['x-dacs-replay-only'], '1');
-  const last = protocolOf(b, p).attempts.at(-1);
-  assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage, last.outcome],
-    ['settled_verified', 'delivered-evidence-pending', 'held']);
-  assert.match(last.reason, /the seller command answer does not match the saved command/);
-  assert.deepEqual([effectsOf(b, p).transfers, b.signatures(), b.approvalSignatures()], [transfers, signed, approvals]);
-});
-
-test('inside the session a pending delivery whose lookup gets a signed refusal throws and sends nothing more', async (t) => {
-  const { b, p } = await insidePending(t);
-  const before = paymentSends(b).length, transfers = effectsOf(b, p).transfers, signed = b.signatures(), approvals = b.approvalSignatures();
-  b.changeNext(PAYMENTS, resignedAnswer(b, () => ({ error: 'seller_stopped', message: 'TEST refused' }), 503));
-  await p.call('protocolRecheck');
-  const sent = paymentSends(b).slice(before);
-  assert.equal(sent.length, 1, 'no retry after signed refusal');
-  assert.equal(sent[0].headers['x-dacs-replay-only'], '1');
-  const last = protocolOf(b, p).attempts.at(-1);
-  assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage, last.outcome],
-    ['settled_verified', 'delivered-evidence-pending', 'held']);
-  assert.match(last.reason, /the seller answered 503 seller_stopped/);
-  assert.deepEqual([effectsOf(b, p).transfers, b.signatures(), b.approvalSignatures()], [transfers, signed, approvals]);
-});

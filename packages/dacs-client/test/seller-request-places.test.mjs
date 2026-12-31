@@ -3,6 +3,7 @@ import test from 'node:test';
 import { DACS_SELLER_HTTP_PATHS as base, DACS_SELLER_SESSION_PATHS as sessions } from '@kynesyslabs/dacs/wire';
 
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
+const { REASK_GAP_MS } = await import('../src/dacs/delegated-commands.mjs');
 const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
 const { approvedPaidPurchase, assertReceiptHeld, effectsOf, ONE_OF_EACH, paymentHeaders, protocolOf } = await import('./helpers/paid-receipt-steps.mjs');
 const { fetchAsHost } = await import('../../dacs-seller/test/helpers/listener-host.mjs');
@@ -128,7 +129,15 @@ test('two delegated orders at the job limit refuse a third and keep the first pa
   const { host } = b.relayed(b.commandSends().at(-1).route).at(-1);
   assert.deepEqual([host.status, JSON.parse(host.body.toString('utf8')).error], [503, 'operation_uncertain']);
   assert.equal(protocolOf(b, other).stage, 'seller-committed');
+  // The lost report has no stored answer. The first lookup is too early to resend it.
+  const report = savedReport(b);
+  await recheck(b, p);
+  const { stage, paymentProgress } = protocolOf(b, p);
+  assert.deepEqual([stage, paymentProgress?.lookup, paymentProgress?.pause], ['payment-observed', true, REASK_GAP_MS]);
+  assert.deepEqual(paymentHeaders(b).map(h => h['x-dacs-replay-only']), [undefined, '1']);
+  b.advanceBoth(REASK_GAP_MS);
   await recheckForReceipt(b, p);
+  assert.equal(savedReport(b), report);
   assertReceiptHeld(b, p);
   assert.deepEqual(effectsOf(b, p), ONE_OF_EACH);
 });

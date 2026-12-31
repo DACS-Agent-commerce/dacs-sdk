@@ -16,6 +16,11 @@ export async function savedContextDecision(directedVet, seller, jobId) {
   return saved;
 }
 
+// A final receipt proves that the check was written once, so the order goes on without a second write. A check that may have been sent
+// without that receipt stays held.
+const written = saved => saved.signature !== null && saved.receipt?.state === 'finalized';
+const unsent = saved => saved.signature === null && saved.writing === false && saved.receipt === null;
+
 // The host holds the exclusive state lock before it builds the route. Only
 // attempts already running then can belong to a previous host. A disconnect
 // in this host cannot add a job to this set.
@@ -44,8 +49,7 @@ export function createContextRestart({ db, directedVet, checkUnsigned }) {
       const saved = await directedVet.saved(seller, jobId);
       if (!saved || saved.operationId !== row.vetOperationId || saved.evaluator !== seller ||
           saved.body.jobId !== jobId || saved.body.evaluatedParty !== buyer || saved.body.overallDecision !== 'pass' ||
-          saved.signature !== null || saved.writing !== false || saved.receipt !== null ||
-          await checkUnsigned(jobId, buyer) !== true) throw held();
+          !(written(saved) || (unsent(saved) && await checkUnsigned(jobId, buyer) === true))) throw held();
       const effect = await admitted.restoreContext(view.attempt);
       previous.delete(jobId);
       return effect;

@@ -77,7 +77,7 @@ export async function expiryWorld(t, { onAgent, hostSource, beforePurchase, befo
 // A paid host world that uses the host's own boundary for the fixture anchor, just as a wallet session does, with the next Deliverable
 // held in its block: `held` is `{ reached, release }`. `beforeCreate(act)` runs `act()` once, after the next CREATE's approval and right
 // before its pass opens, whose last checks come before the signature and the send.
-export async function fencedWorld(t, { onAgent, ...options } = {}) {
+export async function fencedWorld(t, { onAgent, nativeOptions, ...options } = {}) {
   let runCreate, before = null;
   const opening = () => { const act = before; before = null; act?.(); return runCreate; };
   const w = await expiryWorld(t, {
@@ -85,7 +85,7 @@ export async function fencedWorld(t, { onAgent, ...options } = {}) {
       ({ runCreate } = testRunCreate({ effectBoundary }));
       onAgent?.(agent, effectBoundary, handlerOptions);
     },
-    nativeOptions: { runCreate: lateSellerCreatePass(opening) }, ...options,
+    nativeOptions: { ...nativeOptions, runCreate: lateSellerCreatePass(opening) }, ...options,
   });
   return { ...w, held: w.native.hold('deliverableBlock'), beforeCreate: (act) => { before = act; } };
 }

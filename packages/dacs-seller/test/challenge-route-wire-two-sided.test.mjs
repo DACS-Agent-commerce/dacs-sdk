@@ -58,7 +58,7 @@ test('challenge issue ignores delegation expiry and context requires a live dele
 const otherRequirement = { requirementVersion: '1', required: [{ scheme: 'lei', verificationRequired: true }] };
 const otherProfile = profile => ({ ...profile, chainIdentity: 'c'.repeat(64), pinVersion: 'alternate' });
 
-function stopAtChallenge(code, { twoSided = true } = {}) {
+function stopAtChallenge(code, { twoSided = true, resume = null } = {}) {
   const fixture = new URL('./helpers/challenge-route-fixture.mjs', import.meta.url);
   const child = spawnSync(process.execPath, ['--import', new URL('./helpers/kit-guard-fixture.mjs', import.meta.url).href,
     ...twoSided ? ['--import', privateProfile] : [], '--input-type=module', '-e', `
@@ -66,12 +66,14 @@ function stopAtChallenge(code, { twoSided = true } = {}) {
     import { challengeWorld, CHALLENGE_PATH, JOB, JOB2 } from '${fixture.href}';
     import { savedEvaluationFor } from '${new URL('../src/dacs/seller-context-route.mjs', import.meta.url).href}';
     import { sellerStoreInternals } from '${new URL('../src/dacs/seller-transport-auth.mjs', import.meta.url).href}';
-    const w = await challengeWorld({ after() {} }, { challengeOnly: true });
-    const answer = await w.post(await w.sign());
+    const w = await challengeWorld({ after() {} }, { challengeOnly: true, resume: ${JSON.stringify(resume)} });
+    // A restarted seller only reads what the stopped one saved.
+    const answer = ${resume === null} ? await w.post(await w.sign()) : { status: 200, body: { sessionNonce: null } };
     if (answer.status !== 200) throw new Error(String(answer.status));
     function stop(job) {
       const read = savedEvaluationFor({ store: w.store, listing: w.listing, profile: w.wire.binding.profile });
-      writeSync(1, JSON.stringify({ directory: w.directory, generation: w.state.generation, nonce: answer.body.sessionNonce, evaluation: read(job) }));
+      writeSync(1, JSON.stringify({ directory: w.directory, generation: w.state.generation, nonce: answer.body.sessionNonce, evaluation: read(job),
+        rows: w.rows().map(row => [row.nonce, row.evaluationInputs]) }));
       process.kill(process.pid, 'SIGKILL');
     }
     ${code}
@@ -80,12 +82,12 @@ function stopAtChallenge(code, { twoSided = true } = {}) {
   return JSON.parse(child.stdout);
 }
 
-test('an ordinary challenge keeps its nonce without a saved evaluation after a restart', async t => {
-  const saved = stopAtChallenge('stop(JOB);', { twoSided: false });
-  const w = await challengeWorld(t, { resume: saved, challengeOnly: true });
-  assert.equal(saved.evaluation, null);
-  assert.deepEqual(w.rows().map(row => [row.nonce, row.evaluationInputs]), [[saved.nonce, null]]);
-  assert.equal(savedEvaluationFor({ store: w.store })(JOB), null);
+test('an ordinary challenge keeps its nonce without a saved evaluation after a restart', async () => {
+  // This test runs the two-sided build, so an ordinary seller is stopped and started again in processes of its own.
+  const { directory, generation, ...saved } = stopAtChallenge('stop(JOB);', { twoSided: false });
+  assert.deepEqual([saved.evaluation, saved.rows], [null, [[saved.nonce, null]]]);
+  const restarted = stopAtChallenge('stop(JOB);', { twoSided: false, resume: { directory, generation } });
+  assert.deepEqual([restarted.evaluation, restarted.rows], [null, saved.rows]);
 });
 
 test('the saved evaluation reads the same challenge after a stop and refuses unavailable evidence', async t => {

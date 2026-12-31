@@ -206,7 +206,8 @@ test('missing handoff coordinates keep the wallet held after restart', async t =
 });
 
 test('replacement and settlement survive process stops as a single decision', async t => {
-  const { w, p, hash } = await issued(t);
+  const { w, p, hash } = await checkedPayment(t);
+  assert.equal(w.operation(p).terms.protocol.partyCheck, 'two-sided');
   const kill = async cut => {
     const child = spawnSync(process.execPath, [fileURLToPath(new URL('./fixtures/release-readback-child.mjs', import.meta.url)),
       w.directory, w.wallet.address, p.operationId, hash, cut, other], { encoding: 'utf8' });
@@ -241,6 +242,6 @@ test('replacement and settlement survive process stops as a single decision', as
   assert.deepEqual(events('reported_hash_replaced').map(e => [e.data.previous, e.data.txHash]), [[other, hash]]);
   assert.equal(events('settled_verified').length, 1);
   assert.deepEqual(await stages(w, hash), ['observed', 'observed']);
-  await w.handOff(['TEST', 'next'].join('-'), { createNonce: 3 });
+  await w.handOff(['TEST', 'next'].join('-'), { createNonce: 3 }, p);
   assert.equal(w.sends(), 0);
 });
