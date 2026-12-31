@@ -157,7 +157,7 @@ test('a payment the chain ran all the same is read back as included, also when i
   const { w, tx } = await stoppedSend(t);
   w.chain.later(11);
   await w.read(tx);
-  w.chain.makeBlock([tx]);
+  w.chain.includeOnNewBranch(tx);
   assert.equal((await outcome(w.read(tx))).disposition, 'included');
 });
 

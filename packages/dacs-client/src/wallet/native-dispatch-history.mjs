@@ -2,7 +2,7 @@
 // classifyDispatchHistory is also exported from the package's `./wallet/effect-history` entry.
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { windowVersion } from '@kynesyslabs/dacs/substrate';
+import { knownNode, windowVersion } from '@kynesyslabs/dacs/substrate';
 import { canonicalize } from '@kynesyslabs/dacs/canonical';
 import { unprovenCreate } from './create-end.mjs';
 import { createEffectHistory, operationMetadata } from './effect-history.mjs';
@@ -121,6 +121,32 @@ export function stoppedAtItsRows(records) {
     && classifyDispatchHistory(open ? records.slice(0, -1) : records).status === 'never-transmitted';
 }
 
+// The states, in order, of a payment whose confirmation was answered and that stopped before its broadcast rows were saved.
+const CONFIRMED_BEFORE_ROWS = ['signed', 'confirm-started', 'confirm-acknowledged', 'signed', 'dispatch-started'];
+
+/**
+ * Whether `records`, all records of one payment in commit order, are one answered confirmation, alone or followed by one dispatch
+ * pass that stopped at its signed record or its start. The transport saves both broadcast rows after that start and before it
+ * sends, so the caller must also find neither row. This only admits the payment to its whole-window proof. It ends nothing itself.
+ */
+export function confirmedBeforeRows(records) {
+  return records.length >= 3 && records.length <= CONFIRMED_BEFORE_ROWS.length
+    && records.every((record, i) => record.state === CONFIRMED_BEFORE_ROWS[i] && sameOperation(record, records[0]))
+    && (records.length < 5 || records[4].passId === records[3].passId);
+}
+
+// A returned refusal records stage_answer_not_accepted. Only a transport loss or the open first pass qualifies.
+export function unansweredConfirmation(records) {
+  const [signed, start, lost] = records;
+  return (records.length === 2 || (records.length === 3 && lost.state === 'confirm-unknown'
+      && isDeepStrictEqual(lost.cause, { code: 'effect_failed' })))
+    && signed.state === 'signed' && signed.cause === undefined && start.state === 'confirm-started' && start.cause === undefined
+    && records.every(r => r.passId === 'p1' && r.confirmation === undefined && sameOperation(r, signed));
+}
+export function unansweredClose(closing, last) {
+  return knownNode(closing?.build)?.paymentCountsFromSignedHeight === true && validClosing(closing)
+    && Number.isSafeInteger(closing.head) && closing.head >= last && (closing.block === null || closing.block.number >= closing.head);
+}
 // The old intent-first refusal could stop before its history append. An open
 // dispatch identifies the split for readback only, never a proven refusal.
 export function interruptedWithholdHistory(records, pinVersion) {

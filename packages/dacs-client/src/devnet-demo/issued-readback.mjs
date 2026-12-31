@@ -8,7 +8,7 @@ import { cancelledPaymentsKey, decodeSignedTransaction, isClaimRow, nativeTransf
 import { cancelledAtNumber } from '../wallet/cancelled-at-number.mjs';
 import { endedWrite, provedFailure, unprovenCreate } from '../wallet/create-end.mjs';
 import { lastRunBlock } from '../wallet/reference-block-window.mjs';
-import { closedEnd, provenEnd, interruptedClose, referenceBlockOf } from '../wallet/native-dispatch-history.mjs';
+import { closedEnd, confirmedBeforeRows, unansweredConfirmation, unansweredClose, provenEnd, interruptedClose, referenceBlockOf } from '../wallet/native-dispatch-history.mjs';
 import { nativePayloadDigest } from '../wallet/payload-helpers.mjs';
 import { paymentArtifacts } from './payment-dispatch-proof.mjs';
 import { createEffectHistory } from '../wallet/effect-history.mjs';
@@ -355,13 +355,15 @@ export async function confirmedOnly(source, operation, coords, intent, snapshot,
   const [{ records, transaction: tx }] = matches, { hash, content } = tx;
   if (laneRow !== undefined && !earlierPayment(rows, laneRow, coords, pins, hash, operation)) return null;
   if (payerWriteUnread(rows, from, expectedNonce, laneRow)) return null;
-  if (!isDeepStrictEqual(records.map(r => r.state), ['signed', 'confirm-started', 'confirm-acknowledged'])
+  const unanswered = unansweredConfirmation(records);
+  if (!(unanswered || confirmedBeforeRows(records))
       || records.some(r => r.pinVersion !== pins.pinVersion || r.kind !== 'native' || r.paidWrite !== true)
       || (reportedTxHash && reportedTxHash !== hash) || sha256Hex(JSON.stringify(content)) !== hash
       || tx.signature?.type !== 'ed25519' || !tx.signature.data || content.type !== 'native' || content.data?.[1]?.nativeOperation !== 'send'
       || !paysHandoff(content, coords) || await nativePayloadDigest(content) !== await nativePayloadDigest(payload.content)) return null;
-  const reply = records[2].confirmation, reference = referenceBlockOf(reply);
-  if (reference === null || reply.result !== 200 || reply.response.data.valid !== true
+  const reply = records[2]?.confirmation, reference = unanswered ? content.reference_block : referenceBlockOf(reply);
+  if (unanswered ? lastRunBlock(reference) === null || (intent && !unansweredClose(intent.closing, lastRunBlock(reference)))
+    : reference === null || reply.result !== 200 || reply.response.data.valid !== true
       || JSON.stringify(reply.response.data.transaction) !== JSON.stringify(tx)) return null;
   if (intent && (intents[0][0] !== INTENT_PREFIX + hash || !isDeepStrictEqual(intents[0][1], intent)
       || intent.hash !== hash || intent.nonce !== expectedNonce || !samePins(intent.networkBinding, pins)

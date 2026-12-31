@@ -613,7 +613,7 @@ for (const stage of ['broadcast-started', 'broadcast-answered']) {
     chain.later(11);
     await w.recheck(p);
     assert.ok((await rows()).every(row => row.closing.block.number === 111));
-    chain.makeBlock([request.tx]);
+    chain.includeOnNewBranch(request.tx);
     w.chainNonce = 2;
     const result = await w.recheck(p);
     assert.equal(result.operation.status, 'settled_verified');
@@ -890,7 +890,7 @@ test('a payment stays held while another signed transfer at its number has no pr
   const { w, p, chain, first, request, rows, outcome } = await signedTwice(t, 'confirmed');
   chain.later(11);
   assert.equal(await outcome(), 'awaiting_inclusion');
-  chain.makeBlock([first.tx]);
+  chain.includeOnNewBranch(first.tx);
   w.chainNonce = 2;
   for (const blocks of [0, 11, 16]) {
     chain.later(blocks);

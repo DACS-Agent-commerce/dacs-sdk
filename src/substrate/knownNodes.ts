@@ -3,6 +3,8 @@ import { isRecord } from "../internal/isRecord.js";
 
 interface NodeRules {
   readonly heights: Readonly<Partial<Record<"active" | "inactive" | "unlisted", "room-10" | "room-1" | "height-unchecked">>>;
+  // Reviewed block construction and acceptance both enforce the signed payment reference height.
+  readonly paymentCountsFromSignedHeight: boolean;
   readonly failedNumber: string | null;
   readonly listedHash: string | null;
 }
@@ -12,11 +14,13 @@ interface NodeRules {
 const KNOWN_NODES = new Map<string, NodeRules>([
   ["0.9.8", Object.freeze({
     heights: Object.freeze({ unlisted: "height-unchecked" }),
+    paymentCountsFromSignedHeight: false,
     failedNumber: null,
     listedHash: null,
   })],
   ["1.0.0-rc.33", Object.freeze({
     heights: Object.freeze({ active: "room-10", inactive: "room-1" }),
+    paymentCountsFromSignedHeight: true,
     failedNumber: "nonceIntegrity",
     listedHash: "nonceEnforcement",
   })],
