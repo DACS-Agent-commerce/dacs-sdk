@@ -8,7 +8,7 @@ import { cancelledPaymentsKey, decodeSignedTransaction, isClaimRow, nativeTransf
 import { cancelledAtNumber } from '../wallet/cancelled-at-number.mjs';
 import { endedWrite, provedFailure, unprovenCreate } from '../wallet/create-end.mjs';
 import { lastRunBlock } from '../wallet/reference-block-window.mjs';
-import { closedEnd, provenEnd, interruptedClose, referenceBlockOf } from '../wallet/native-dispatch-history.mjs';
+import { closedEnd, confirmedBeforeRows, provenEnd, interruptedClose, referenceBlockOf } from '../wallet/native-dispatch-history.mjs';
 import { nativePayloadDigest } from '../wallet/payload-helpers.mjs';
 import { paymentArtifacts } from './payment-dispatch-proof.mjs';
 import { createEffectHistory } from '../wallet/effect-history.mjs';
@@ -355,7 +355,7 @@ export async function confirmedOnly(source, operation, coords, intent, snapshot,
   const [{ records, transaction: tx }] = matches, { hash, content } = tx;
   if (laneRow !== undefined && !earlierPayment(rows, laneRow, coords, pins, hash, operation)) return null;
   if (payerWriteUnread(rows, from, expectedNonce, laneRow)) return null;
-  if (!isDeepStrictEqual(records.map(r => r.state), ['signed', 'confirm-started', 'confirm-acknowledged'])
+  if (!confirmedBeforeRows(records)
       || records.some(r => r.pinVersion !== pins.pinVersion || r.kind !== 'native' || r.paidWrite !== true)
       || (reportedTxHash && reportedTxHash !== hash) || sha256Hex(JSON.stringify(content)) !== hash
       || tx.signature?.type !== 'ed25519' || !tx.signature.data || content.type !== 'native' || content.data?.[1]?.nativeOperation !== 'send'

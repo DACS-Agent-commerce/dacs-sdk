@@ -121,6 +121,20 @@ export function stoppedAtItsRows(records) {
     && classifyDispatchHistory(open ? records.slice(0, -1) : records).status === 'never-transmitted';
 }
 
+// The states, in order, of a payment whose confirmation was answered and that stopped before its broadcast rows were saved.
+const CONFIRMED_BEFORE_ROWS = ['signed', 'confirm-started', 'confirm-acknowledged', 'signed', 'dispatch-started'];
+
+/**
+ * Whether `records`, all records of one payment in commit order, are one answered confirmation, alone or followed by one dispatch
+ * pass that stopped at its signed record or its start. The transport saves both broadcast rows after that start and before it
+ * sends, so the caller must also find neither row. This only admits the payment to its whole-window proof. It ends nothing itself.
+ */
+export function confirmedBeforeRows(records) {
+  return records.length >= 3 && records.length <= CONFIRMED_BEFORE_ROWS.length
+    && records.every((record, i) => record.state === CONFIRMED_BEFORE_ROWS[i] && sameOperation(record, records[0]))
+    && (records.length < 5 || records[4].passId === records[3].passId);
+}
+
 // The old intent-first refusal could stop before its history append. An open
 // dispatch identifies the split for readback only, never a proven refusal.
 export function interruptedWithholdHistory(records, pinVersion) {

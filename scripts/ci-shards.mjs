@@ -913,6 +913,7 @@ export const WEIGHTS = {
     "test/sweep-contracts.test.mjs": 1,
     "test/tp1-authority.test.mjs": 1,
     "test/tp1-node-recorded-reads.test.mjs": 2,
+    "test/unanswered-confirmation-hold.test.mjs": 300,
     "test/undecided-answer-wait.test.mjs": 110,
     "test/unreadable-payment-signature.test.mjs": 2,
     "test/unsent-write-number.test.mjs": 6,

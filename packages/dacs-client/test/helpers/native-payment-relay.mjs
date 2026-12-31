@@ -36,11 +36,12 @@ const neverAnswered = (signal) => new Promise((_resolve, reject) => {
 });
 
 /**
- * Opens the relay over `journal`. `nonce()` is the payer nonce the node answers, `confirm` how it answers confirmTx (`accept`, `refuse`
- * or `silent`), `stopped()` the host's stop, and `onWrite(key, value)` runs after each durable write. Returns the `transport` and the hashes
- * the node received, as `confirms` and `broadcasts`.
+ * Opens the relay over `journal`. `nonce()` is the payer nonce the node answers, `confirm` how it answers confirmTx (`accept`, `refuse`,
+ * `silent`, or `lost`: the request reaches the node and its answer does not arrive), `stopped()` the host's stop, and
+ * `onWrite(key, value)` runs after each durable write. `timeoutMs` is how long it waits for the node. Returns the `transport` and
+ * the hashes the node received, as `confirms` and `broadcasts`.
  */
-export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, confirm = 'accept', stopped = () => false, onWrite = () => {}, broadcastReply, readNode, connectionId, reopenGrants = null } = {}) {
+export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, confirm = 'accept', stopped = () => false, onWrite = () => {}, broadcastReply, readNode, connectionId, reopenGrants = null, timeoutMs = NODE_DEADLINE_MS } = {}) {
   const confirms = [], broadcasts = [], owner = relayOwner(connectionId);
   const reads = { getBlockByNumber: ({ blockNumber }) => (blockNumber === 0 ? { number: 0, status: 'confirmed', hash: IDENTITY, content: {} }
     : { number: blockNumber, status: 'confirmed', hash: 'b'.repeat(64), content: { ordered_transactions: [] } }),
@@ -51,6 +52,7 @@ export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, co
     if (call.extra === 'confirmTx') {
       confirms.push(call.data.hash);
       if (confirm === 'silent') return neverAnswered(signal);
+      if (confirm === 'lost') throw new Error('TEST-no-reply');
       return answer({ data: { valid: confirm === 'accept', reference_block: call.data.content.reference_block, gas_operation: null, transaction: call.data } });
     }
     if (call.extra === 'broadcastTx') {
@@ -72,7 +74,7 @@ export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, co
       onWrite(lane, value);
     } }),
     appendUnderLock: async (lane, key, value) => { await journal.appendUnderLock(lane, key, value); onWrite(key, value); } };
-  const transport = createDevnetAgreementTransport({ expected: PINS, journal: view, fetchImpl, now, timeoutMs: NODE_DEADLINE_MS, inclusionWaitMs: 0, inclusionPollMs: 1,
+  const transport = createDevnetAgreementTransport({ expected: PINS, journal: view, fetchImpl, now, timeoutMs, inclusionWaitMs: 0, inclusionPollMs: 1,
     stamps: { next: () => now() + stamps++ }, reopenGrants, boundary: writingBoundary({ owner, journal: view, stopped: async () => stopped() }), transportOwner: owner });
   return { transport, confirms, broadcasts };
 }
