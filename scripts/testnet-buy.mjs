@@ -17,7 +17,7 @@ import { startSellerProcess, fetchSellerReady } from './testnet-buy/seller-proce
 import { createTerminalApproval } from './testnet-buy/approval.mjs';
 import { composeTestnetBuyer, createInRunPassiveReadback, openBuyerReadback, openBuyerState, readSellerEnrollment, soleRetainedPurchase } from './testnet-buy/buyer.mjs';
 import { TOKEN_WINDOW_MS, AGREEMENT_COMMIT_PENDING_MESSAGE, createRunRecord, readbackPurchase, resumePurchase, runPurchase } from './testnet-buy/steps.mjs';
-import { PAID_PURCHASE_STATUSES, PURCHASE_SUSPENDED_MESSAGE, acquirePaymentGuard, acquireRunLock, buyerWallet, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage, formatTokenWindowElapsedMessage, hasRunLockFile, hasSavedPurchaseDb, paymentPending, readSavedPurchaseMeta } from './testnet-buy/resume.mjs';
+import { PAID_PURCHASE_STATUSES, PURCHASE_SUSPENDED_MESSAGE, acquirePaymentGuard, acquireRunLock, buyerWallet, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, finishPaidResume, formatMismatchMessage, formatTokenWindowElapsedMessage, hasRunLockFile, hasSavedPurchaseDb, paymentPending, readSavedPurchaseMeta } from './testnet-buy/resume.mjs';
 
 /** RUN_USAGE_EXIT and RUN_REFUSAL_EXIT are the two failure exits; 0 is `--help`, a delivered buy, or a delivered re-run from saved status. */
 export const RUN_USAGE_EXIT = 2;
@@ -437,6 +437,10 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
       await runPurchase({ buyer, paymentGuard, passiveReadback, latch, record, selection: handoff, clock, onHeld });
     }
     if (record.success) paymentGuard?.delivered(record.purchaseId);
+    if (record.success && isPaidResume && !paymentGuard) {
+      // A busy or unreadable reference remains for the next guarded check.
+      await finishPaidResume({ stateDir, keystore: values.keystore, retained: resumeOp, record }).catch(() => false);
+    }
   } finally {
     try {
       if (seller !== null) {
