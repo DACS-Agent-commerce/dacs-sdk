@@ -136,18 +136,19 @@ async function bindSellerIssuanceJournals({directory,names,evidenceDirectory,bin
   // The header is found line by line, so that the header faults below are
   // named as such; a ledger with a matching header must then read whole.
   const headers=[],lines=(ledger??'').split('\n');
-  for(const line of lines){
+  let headerAt=-1;
+  for(const [index,line] of lines.entries()){
     let row;try{row=JSON.parse(line);}catch{continue;}
     if(row?.format!==SELLER_LEDGER_HEADER_FORMAT)continue;
     row=readEvidence(row);
     if(!exact(row,['format','journals','recordedAt'])||!sellerIssuanceJournalIds(row.journals)||!Number.isSafeInteger(row.recordedAt)||row.recordedAt<0)throw new Error(SELLER_JOURNAL_REFUSALS.headerMalformed);
-    headers.push(row);
+    headers.push(row);headerAt=index;
   }
   if(headers.length>1)throw new Error(SELLER_JOURNAL_REFUSALS.headerMalformed);
   // The same append may have been written whole after other rows: the ledger's only header, naming this binding's
   // journals, as its last line. It is cut off like a torn one, and the header written at the top below.
   const last=lines.findLastIndex(line=>line!=='');
-  if(headers.length===1&&binding&&last>0&&last>=lines.length-2&&lines[last].startsWith(`{"format":${JSON.stringify(SELLER_LEDGER_HEADER_FORMAT)}`)&&canonicalize(headers[0].journals)===canonicalize(binding.journals)){
+  if(headers.length===1&&binding&&headerAt===last&&last>0&&last>=lines.length-2&&canonicalize(headers[0].journals)===canonicalize(binding.journals)){
     kept=kept.subarray(0,kept.lastIndexOf(0x0a,kept.length-2)+1);ledger=kept.toString('utf8');headers.pop();
   }
   if(headers.length===1){

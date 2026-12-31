@@ -104,6 +104,9 @@ test('a header after other rows is not moved when it names other journals, is re
   [`${legacyRow}\n${JSON.stringify(other)}\n`,/names other issuance journals/],
   [`${header}\n${legacyRow}\n${header}\n`,/malformed or repeated/],
   [`${legacyRow}\n${header}\n${legacyRow}\n`,/cannot be read/],
+  // The last line only starts like a header; the valid one is the first line.
+  [`${header}\n${legacyRow}\n${header.slice(0,-1)}\n`,/cannot be read/],
+  [`${header}\n${header.slice(0,-1)}\n`,/cannot be read/],
  ]){
   await writeFile(ledgerPath(directory),ledger);
   await assert.rejects(start(directory,openJournal),refusal);
