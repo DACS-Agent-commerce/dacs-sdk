@@ -301,6 +301,21 @@ test('status gives an approval link only while its stored lifetime lets the port
   lifetime(stored);
 });
 
+test('a repeated prepare gives an approval link only while its stored lifetime lets the portal accept it', async (t) => {
+  const { w, prepare } = await prepareWorld(t);
+  const { operation: { id } } = await prepare();
+  // The link is given only once the purchase waits for its approval.
+  w.db.prepare("UPDATE operations SET status = 'awaiting_approval' WHERE id = ?").run(id);
+  const lifetime = (value) => w.db.prepare('UPDATE operations SET handoff_expires_at = ? WHERE id = ?').run(value, id);
+  lifetime(iso(NOW + 60_000));
+  assert.match((await prepare()).approvalUrl, new RegExp(`/portal/purchase/${id}#t=`));
+  for (const value of [null, '', 'TEST-malformed-time', iso(NOW)]) {
+    lifetime(value);
+    const { approvalUrl, operation, created } = await prepare();
+    assert.deepEqual([approvalUrl, operation.id, created], [null, id, false], String(value));
+  }
+});
+
 test('from the end of the approval window no challenge is issued, a signature given in time approves nothing, and a read shows expired without saving it', async (t) => {
   const w = await retainedLaneWorld(t, standIns);
   const late = await w.seedCommitted('TEST-late', { expiresAt: iso(NOW) }), before = w.rows();
