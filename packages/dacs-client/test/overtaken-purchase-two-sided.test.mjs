@@ -8,8 +8,8 @@ import { registerDurableJournal, registeredJournal } from '../src/wallet/journal
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './helpers/wire-client-fixture.mjs';
-import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
+import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
+import { nativeSendEdits, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 const standIns = installRetainedReadbackStandIns();
 const { overtakenWorld, intentKey, NUMBER } = await import('./helpers/overtaken-purchase-world-two-sided.mjs');
@@ -17,6 +17,11 @@ await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 
 const { retainedLaneWorld, NOW } = await import('./helpers/retained-native-lane-world-two-sided.mjs');
 const { BLOCKS_PURCHASE } = await import('../src/purchases.mjs');
+const { checkpoint } = await import('./helpers/payment-proof-world.mjs');
+const { timedLane } = await import('./helpers/two-sided-order.mjs');
+const { purchaseCommitment } = await import('../src/dacs/retained-native-lane-proof.mjs');
+const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
+const { HANDED_TO_WALLET } = await import('../src/dacs/unpaid-closing.mjs');
 
 const [, OTHER] = ['b2', 'c3'].map((byte) => byte.repeat(32)), OTHER_CHAIN = 'e5'.repeat(32);
 const FENCED = { blockNumber: 5, nonceFence: NUMBER - 1 };
@@ -29,12 +34,12 @@ async function assertWalletFree(s, one) {
   assert.deepEqual(blocking(s, one), []);
   await one.release(await one.lease((await s.reserve('TEST-next', { nonce: NUMBER + 1 })).payload));
 }
-// An earlier purchase, cancelled, and the purchase that took its number after it. The earlier payment lands at that number.
+// An earlier ordinary purchase, cancelled, and the two-sided purchase that took its number after it. The earlier payment lands at that number.
 async function overtaken(t) {
   const s = await overtakenWorld(t, standIns);
   s.node.notFoundMode = '404';
   s.earlier = await s.reserve('TEST-earlier', { status: 'cancelled', amountOs: '1500000000' });
-  s.p = await s.reserve('TEST-overtaken');
+  s.p = await s.reserve('TEST-overtaken', { twoSided: true });
   s.one = await s.open();
   s.lands = (hash, content) => { s.node.lands(hash, content); s.node.nonce = NUMBER; };
   return s;
@@ -43,11 +48,16 @@ async function overtaken(t) {
 
 // The purchase ended once and unpaid. Its own transfer, if one was sent, is closed with its signed bytes kept; nothing goes out.
 
-// The other transaction at its number ends nothing: the purchase is open and blocks the wallet, and the wallet's lane is as it was.
-async function assertOpen(s, one, lane, status = 'payment_handoff') {
-  assert.deepEqual([one.operation(s.p).status, one.coordinates.get(s.p.operationId).observation, blocking(s, one).includes(s.p.operationId)], [status, null, true]);
-  const now = await one.lane();
-  assert.deepEqual([now?.hash, now?.stage, one.events(s.p, 'native_supersession_resolved'), s.node.broadcasts], [lane?.hash, lane?.stage, [], []]);
+// The other transaction at its number ends nothing: the purchase is open and blocks the wallet, and its own kept transfer has its signed bytes
+// and only the `failure` it was saved with.
+async function assertOpen(s, one, failure, status = 'payment_handoff') {
+  const { observation, verifiedAt } = one.coordinates.get(s.p.operationId);
+  assert.deepEqual([one.operation(s.p).status, blocking(s, one).includes(s.p.operationId)], [status, true]);
+  if (status === 'payment_handoff') assert.equal(observation, null);
+  assert.deepEqual([observation?.supersededBy, observation?.nativeLaneResolved, verifiedAt], [undefined, undefined, null]);
+  assert.deepEqual([one.events(s.p, 'superseded'), one.events(s.p, 'native_supersession_resolved'), s.node.broadcasts], [[], [], []]);
+  const row = await one.journal.get(intentKey(s.p.hash));
+  if (row) assert.deepEqual([row.failure, row.signedTransaction], [failure, { hash: s.p.hash, content: s.p.content, signature: s.p.signature, status: '', blockNumber: null }]);
 }
 const mayBroadcast = (s, lease, tx) => s.one.source.binding({ phase: 'broadcast', address: s.w.wallet.address, leaseId: lease.leaseId, hash: tx.hash });
 // A purchase whose payment the wallet's source refuses, as another purchase's payment with the same terms was cancelled. The
@@ -60,7 +70,8 @@ async function refused(t) {
   await assert.rejects((await s.open()).lease(s.p.payload), code('payment_cancelled'));
   await s.one.keepCancelled(await s.reserve('TEST-later', { status: 'cancelled', amountOs: '9', nonce: NUMBER + 1 }));
   assert.equal((await s.one.reportRefused(s.p)).operation.status, 'payment_handoff');
-  s.other = { ...s.p.content, amount: '7', data: ['native', { nativeOperation: 'send', args: [s.p.content.to, '7'] }] };
+  s.other = { ...s.p.content, amount: '7', data: ['native', { nativeOperation: 'send', args: [s.p.content.to, '7'] }],
+    gcr_edits: nativeSendEdits({ payer: s.p.content.from, payee: s.p.content.to, amount: '7' }) };
   return s;
 }
 // The other write that used the refused payment's number, really signed: the node confirms only a hash that is its content's own.
@@ -72,6 +83,22 @@ const seedSession = (w, p, { permission = NOW + 1_800_000, session = NOW + 1_800
   w.db.prepare(`UPDATE operations SET terms = json_set(terms, '$.protocol.sellerTransport', json('{"delegation":{}}')), state = json_set(state, '$.protocol.sessionDelegation', json(?), '$.protocol.sessionCommandCapability', json(?), '$.protocol.sessionBegin', json(?)) WHERE id = ?`)
     .run(...[{ payload: { expiresAt: permission } }, { expiresAt: session }, { scope: { expiresAt: session }, approvalSnapshot }].map((value) => JSON.stringify(value)), p.operationId);
 };
+// Gives a purchase with a seller session the saved marks of a two-sided one: the party check in the terms that its approval names, the begin request,
+// and at a handoff the start of the payment proof.
+function saveTwoSided(w, p) {
+  const { terms, state } = w.operation(p), handoff = w.history(p).find(({ type }) => type === 'payment_handoff'), requestId = 'TEST-begin';
+  terms.protocol.partyCheck = 'two-sided';
+  state.protocol.sessionBegin.requestId = requestId;
+  state.protocol.sellerRequests = { [sessionRequestKey(requestId)]: {} };
+  if (handoff) state.protocol.paymentRequest = HANDED_TO_WALLET;
+  const termsHash = contentHash(terms);
+  w.db.prepare('UPDATE operations SET terms = ?, terms_hash = ?, state = ? WHERE id = ?').run(JSON.stringify(terms), termsHash, JSON.stringify(state), p.operationId);
+  w.db.prepare('UPDATE approvals SET terms_hash = ? WHERE operation_id = ?').run(termsHash, p.operationId);
+  if (handoff) {
+    w.db.prepare("UPDATE operation_events SET data = ? WHERE operation_id = ? AND type = 'payment_handoff'")
+      .run(JSON.stringify({ ...handoff.data, commitment: purchaseCommitment(w.operation(p)), proofStart: checkpoint(0) }), p.operationId);
+  }
+}
 
 // The read below moves the clock from eight minutes before the end to one millisecond too late, so only the check after it can refuse.
 
@@ -89,9 +116,11 @@ async function assertUnresolved(s, one, lane) {
   assert.deepEqual([await one.lane(), one.events(s.p, 'native_supersession_resolved'), s.node.broadcasts], [lane, [], []]);
 }
 
+// Only a two-sided purchase has a separate approval.
 async function separateApproval(t) {
-  const w = await retainedLaneWorld(t, standIns, { fileBacked: true }), p = await w.seedCommitted(['TEST', 'separate'].join('-'));
+  const w = await timedLane(await retainedLaneWorld(t, standIns, { fileBacked: true })), p = await w.seedCommitted(['TEST', 'separate'].join('-'));
   seedSession(w, p, {});
+  saveTwoSided(w, p);
   const { terms, state } = structuredClone(w.operation(p)), buyer = w.wallet.claim;
   terms.protocol.approvalFormat = 'separate-start/v1';
   const digest = value => sha256Hex(canonicalize(value)), termsHash = digest(terms);
@@ -127,20 +156,22 @@ for (const [label, rows, { writes = ['native-transfer', 'native-wallet'], failur
       s.w.ops.transition(s.p.operationId, 'payment_handoff', 'cancelled');
       s.lands(s.earlier.hash, s.earlier.content);
       await s.one.verify(s.earlier, s.earlier.hash);
-      s.p = await s.reserve('TEST-late', { status: 'payment_uncertain' });
+      s.p = await s.reserve('TEST-late', { status: 'payment_uncertain', twoSided: true });
     }
     if (rows) await s.retain(s.p.hash, s.p.content, rows);
     if (writes.length > 0) await assertLaneHeld(s, s.one);
+    const lane = await s.one.lane(), status = late ? 'payment_uncertain' : 'payment_handoff';
     s.lands(s.earlier.hash, s.earlier.content);
     await s.one.verify(late ? s.p : s.earlier, s.earlier.hash);
-    await assertOpen(s, s.one, failure);
+    await assertOpen(s, s.one, failure, status);
     // Group (a): s.earlier settles on its own confirmed signed bytes while s.p stays open.
     assert.deepEqual([s.one.operation(s.earlier).status, transferWrites(s.one)], ['settled_verified', []]);
     assert.ok(s.one.coordinates.get(s.earlier.operationId).verifiedAt);
     const second = await s.open();
     for (const p of [s.earlier, s.p, s.earlier]) await second.verify(p);
-    await assertOpen(s, second, failure);
-    assert.deepEqual(transferWrites(second), [], 'another process releases nothing again');
+    // Its number is used and no hash is known, so reading the purchase itself leaves it uncertain, as phase 0 does. That ends nothing.
+    await assertOpen(s, second, failure, 'payment_uncertain');
+    assert.deepEqual([transferWrites(second), await second.lane()], [[], lane], 'another process releases nothing again');
     assert.ok(blocking(s, second).includes(s.p.operationId));
   });
 }
@@ -204,6 +235,8 @@ test('a claimed payment whose observation carries no source verdict stays held u
   assert.deepEqual([held.operation.status, held.verification.nativeNonceResolved, transferWrites(s.one), s.node.broadcasts], ['broadcast_reported', undefined, [], []]);
   assert.deepEqual(blocking(s, second), [s.p.operationId]);
   s.node.observe = s.node.defaultObserve;
+  // The wallet reads its own payment back, as it does after each one it sent. Only then does the settled two-sided payment count as proven.
+  assert.equal((await second.source.binding({ phase: 'readback', address: s.w.wallet.address, hash: s.p.hash })).disposition, 'included');
   const settled = await second.verify(s.p);
   assert.deepEqual([settled.operation.status, settled.verification.outcome, s.node.broadcasts], ['settled_verified', 'verified', []]);
 });
@@ -211,18 +244,21 @@ test('an open earlier payment whose observation carries no source verdict stays 
   const s = await overtakenWorld(t, standIns);
   s.earlier = await s.reserve('TEST-earlier-open', { amountOs: '1500000000' });
   await s.retain(s.earlier.hash, s.earlier.content);
-  s.p = await s.reserve('TEST-overtaken-open');
+  s.p = await s.reserve('TEST-overtaken-open', { twoSided: true });
   s.one = await s.open();
+  const lane = await s.one.lane();
   s.node.lands(s.earlier.hash, s.earlier.content);
   s.node.nonce = NUMBER;
   s.node.observe = async (hash) => ({ status: 'included', txHash: hash, payer: s.earlier.content.from, payee: s.earlier.content.to, amountOs: s.earlier.content.amount, blockNumber: 7 });
   const held = await s.one.verify(s.earlier, s.earlier.hash);
   assert.deepEqual([held.operation.status, held.verification.outcome, s.one.coordinates.get(s.earlier.operationId).verifiedAt, transferWrites(s.one)], ['broadcast_reported', 'transaction_unconfirmed', null, []]);
   await assertOpen(s, s.one);
+  assert.deepEqual(await s.one.lane(), lane);
   s.node.observe = s.node.defaultObserve;
   const settled = await s.one.verify(s.earlier);
   assert.deepEqual([settled.operation.status, settled.verification.outcome], ['settled_verified', 'verified']);
   await assertOpen(s, s.one);
+  assert.deepEqual(await s.one.lane(), lane);
 });
 for (const [label, end, held] of [
   ['the wallet gives its lease back', (s, lease) => s.one.release(lease)],
@@ -259,7 +295,7 @@ for (const [label, end, held] of [
     await end(s, lease, tx, confirming, letGo);
     await s.one.verify(s.earlier);
     await assertOpen(s, s.one);
-    assert.deepEqual([await s.one.journal.get(intentKey(tx.hash)), transferWrites(s.one)], [undefined, []]);
+    assert.deepEqual([await s.one.journal.get(intentKey(tx.hash)), await s.one.lane(), transferWrites(s.one)], [undefined, undefined, []]);
     assert.ok(blocking(s, s.one).includes(s.p.operationId));
   });
 }
@@ -393,6 +429,8 @@ test('a payment that was handed out is read while the permission lasts, and afte
   const handedOut = async (key) => {
     const w = await retainedLaneWorld(t, standIns), p = await w.handOff(key, { createNonce: 1 }), request = { operationId: p.operationId, token: p.token, key: p.key };
     seedSession(w, p, { permission: NOW + 600_000 });
+    saveTwoSided(w, p);
+    w.service = w.serviceWith(w.protocol, { purchaseChecks: { finalResultFrom: 'not-active' } });
     return { w, p, end: NOW + 600_000, read: () => w.service.nativePaymentLane(request), saved: () => canonicalize([w.operation(p).status, w.operation(p).state, w.coordinates.get(p.operationId)]) };
   };
   for (const left of [240_000, 180_001, 180_000, 1]) {
@@ -400,7 +438,8 @@ test('a payment that was handed out is read while the permission lasts, and afte
     w.clock = end - left;
     if (left > 180_000) assert.equal((await read()).record.hash, p.txHash, `${left} ms left`);
     else {
-      await assert.rejects(read(), code('pay_time_over'));
+      // Phase 0's two-minute minimum is checked first, for every kind of order (e796241cd8ec protocol-purchases.mjs:3755).
+      await assert.rejects(read(), code(left < 120_000 ? 'payment_time_too_short' : 'pay_time_over'));
       assert.deepEqual([w.operation(p).status, w.sends()], ['payment_handoff', 0]);
     }
   }
@@ -428,6 +467,7 @@ test('the guard needs the saved begin request through the final lane read', asyn
   w.db.prepare('UPDATE operations SET terms_hash = ? WHERE id = ?').run(sha256Hex(canonicalize(w.operation(p).terms)), p.operationId);
   const { challengeId, message } = await w.service.issueApprovalChallenge({ operationId: p.operationId, token: p.token, address: w.wallet.address });
   killedAfter('approve', w, p, { answer: { challengeId, signature: w.wallet.signHex(message) } });
+  saveTwoSided(w, p);
   w.clock = NOW + 60_000;
   killedAfter('begin', w, p);
   await w.restart();
@@ -533,12 +573,8 @@ for (const reason of ['a changed journal', 'a missing reader']) {
   test(`a separate approval stays unused with ${reason} through restart`, async t => {
     const { w, p, request, answer } = await separateApproval(t), unused = w.table('challenges');
     if (reason === 'a changed journal') {
-      const owner = journalHolders.get(w.durable);
-      journalHolders.set(w.journal, { ...owner, holderState(saved) {
-        const status = owner.holderState(saved);
-        registerWalletBinding(w.binding, w.durable, w.wallet.claim);
-        return status;
-      } });
+      // The approval is checked and used in one synchronous transaction, so a change comes before it or after it, never between.
+      registerWalletBinding(w.binding, w.durable, w.wallet.claim);
       await assert.rejects(w.service.approve({ ...request, ...answer }), code('approval_scope_changed'));
     } else {
       killedAfter('reader', w, p, { answer });
@@ -550,9 +586,25 @@ for (const reason of ['a changed journal', 'a missing reader']) {
   });
 }
 
+test('a journal that changes right after a separate approval was checked hands out no payment, also after restart', async t => {
+  const { w, p, request, answer } = await separateApproval(t), owner = journalHolders.get(w.durable);
+  journalHolders.set(w.journal, { ...owner, holderState(saved) {
+    const status = owner.holderState(saved);
+    registerWalletBinding(w.binding, w.durable, w.wallet.claim);
+    return status;
+  } });
+  const { operation, payload, refused: why } = await w.service.approve({ ...request, ...answer });
+  assert.deepEqual([operation.status, payload, why], ['approved', null, 'payment_state_unknown']);
+  await w.restart();
+  assert.equal((await w.service.prepareHandoff(request)).payload, null);
+  assert.deepEqual([w.operation(p).status, w.coordinates.get(p.operationId), w.sends()], ['approved', null, 0]);
+});
+
 test('a deferred relay cancellation needs the same answer when it ends after restart', async t => {
+  // Another write at its number ends a purchase only once the payment that the wallet signed for it is proven over.
   for (const step of ['taken', 'close']) {
-    const s = await refused(t), options = { chainNonce: NUMBER, relay: true };
+    const s = await refused(t), options = { chainNonce: NUMBER, relay: true, provenOver: s.p.hash };
+    await s.w.recordPasses({ hash: s.p.hash, content: s.p.content, signature: s.p.signature }, [['TEST-pass', 'signed']]);
     await s.retain(OTHER, s.other);
     killedAfter('defer', s.w, s.p, options);
     const pending = await s.open();

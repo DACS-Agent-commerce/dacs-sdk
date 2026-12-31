@@ -4,6 +4,7 @@ import { registerHooks } from 'node:module';
 import { advanceStart } from '../../../../dist/substrate/evidence/start.js';
 import { canonicalize, contentHash, generateCanonicalJobId, ed25519Sign, privateKeyFromSeed, publicKeyFromSeed, rawPublicKey, sha256Hex } from '@kynesyslabs/dacs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './purchase-admission-hook.mjs';
+import { inTransaction } from './sqlite-engine-floor.mjs';
 import { bindFixture } from '../fixtures/tp1-authority-reader.mjs';
 
 installPurchaseAdmissionHook();
@@ -151,7 +152,11 @@ export async function connect(path, { address, sign, terms, committed }, effects
       calls.push('plan');
       return { operation: saveStage(op, { planned: {} }, 'plan'), request: { agreementMessage: 'agreement' } };
     },
-    submitAgreement(op) { calls.push('submit'); return saveStage(op, committed, 'submit', config.pending ? op.status : 'awaiting_approval'); },
+    submitAgreement(op) {
+      calls.push('submit');
+      if (config.pending) return saveStage(op, committed, 'submit', op.status);
+      return saveStage(op, { ...committed, stage: 'seller-committed' }, 'submit', 'awaiting_approval');
+    },
   };
   bindHostStop(protocol, stopped);
   const purposes = { APPROVE_PURCHASE: 'approve-purchase' };
@@ -173,7 +178,7 @@ export async function connect(path, { address, sign, terms, committed }, effects
     getAddressBalance: () => 100000000000n, getTransactionFees() { effects.checkpoint?.('approved'); return 0n; } };
   const unexpected = () => { throw new Error('an approval review must not open the payment proof reader'); };
   function requireHandoff(op = handoff.getStore()) {
-    if (!db.isTransaction || !op || op.id !== handoff.getStore()?.id || op.status !== 'approved') unexpected();
+    if (!inTransaction(db) || !op || op.id !== handoff.getStore()?.id || op.status !== 'approved') unexpected();
   }
   const purchaseChecks = { ...emptyWalletChecks(db),
     admission(op) { requireHandoff(op); return { status: config.version === 'matched' ? 'ok' : config.version === 'ended' ? 'ended' : 'unknown' }; },

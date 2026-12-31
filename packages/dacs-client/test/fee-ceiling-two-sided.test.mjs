@@ -48,14 +48,14 @@ async function worldWithFee(t, fee, options) {
 
 test('a cancel above the fee ceiling leaves an issued payment held without a release transfer', async (t) => {
   const world = await worldWithFee(t, 3n, { feeCeilingOs: TINY_CEILING_OS });
-  const purchase = world.seed({ status: 'payment_handoff', key: 'TEST-cancel', handoff: true, protocolTerms: world.nativeTerms });
+  const purchase = await world.issuedPayment('TEST-cancel');
   const result = await world.service.cancel({ accountId: ACCOUNT_ID, operationId: purchase.operation.id });
   assert.deepEqual([result.cancelled, result.release, result.operation.status], [false, undefined, 'payment_uncertain']);
 });
 
 test('a cancel at the per-write limit and one OS over both keep the original transfer', async (t) => {
   const world = await worldWithFee(t, 18_000_000_000n);
-  const purchase = world.seed({ status: 'payment_handoff', key: 'TEST-release', handoff: true, protocolTerms: world.nativeTerms });
+  const purchase = await world.issuedPayment('TEST-release');
   const request = { accountId: ACCOUNT_ID, operationId: purchase.operation.id };
   const saved = world.coordinates.get(request.operationId);
   for (const fee of [18_000_000_001n, 18_000_000_000n]) {
@@ -68,7 +68,14 @@ test('a cancel at the per-write limit and one OS over both keep the original tra
 
 test('a cancel at a small fee ceiling offers no other transfer', async (t) => {
   const world = await worldWithFee(t, 2n, { feeCeilingOs: TINY_CEILING_OS });
-  const purchase = world.seed({ status: 'payment_handoff', key: 'TEST-cancel-allowed', handoff: true, protocolTerms: world.nativeTerms });
+  const purchase = await world.issuedPayment('TEST-cancel-allowed');
   const result = await world.service.cancel({ accountId: ACCOUNT_ID, operationId: purchase.operation.id });
   assert.deepEqual([result.cancelled, result.release, result.operation.status], [false, undefined, 'payment_uncertain']);
+});
+
+test('an ordinary unclaimed handoff cancels without a release even above the fee ceiling', async t => {
+  const world = await worldWithFee(t, 3n, { feeCeilingOs: TINY_CEILING_OS });
+  const { operation } = world.seed({ status: 'payment_handoff', key: 'TEST-ordinary', handoff: true, protocolTerms: world.nativeTerms });
+  const result = await world.service.cancel({ accountId: ACCOUNT_ID, operationId: operation.id });
+  assert.deepEqual([result.cancelled, result.release, result.operation.status], [true, undefined, 'cancelled']);
 });

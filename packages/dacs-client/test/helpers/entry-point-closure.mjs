@@ -14,7 +14,7 @@ const PACKED_UNREACHED_MODULES = [
   // The own list store ships ahead of its entry-point import.
   'src/host/own-list-store.mjs',
   // The two-sided order and the offer rules ship switched off, so no entry point imports them; seller replies are required only when used.
-  'src/host/two-sided-composition.mjs', 'src/dacs/negotiation-buyer-rules.mjs', 'src/dacs/attested-read.mjs', 'src/dacs/paid-order-create.mjs', 'src/dacs/seller-replies.mjs',
+  'src/host/two-sided-composition.mjs', 'src/dacs/negotiation-buyer-rules.mjs', 'src/dacs/paid-order-create.mjs', 'src/dacs/seller-replies.mjs',
 ];
 
 /** Package-relative paths of every module reachable from the given modules, sorted. Throws if an import leaves `src/`. */

@@ -12,7 +12,7 @@ import { phaseOneReader } from './helpers/phase-one-seller-reader.mjs';
 
 test('private minimum buys a whole purchase and an odd write and OS stay on the paid side', async () => {
   const { sellerApprovalSettings: privateSettings, sellerStartsPerHour } =
-    await phaseOneReader('../../src/devnet-demo/operator-approval.mjs');
+    await phaseOneReader('../../src/devnet-demo/approval-settings.mjs');
   const limits = { mode: 'policy', maxWritesPerHour: 6, maxWriteTotalOs: '50', maxTotalOsPerHour: '300' };
   for (const change of [{ maxWritesPerHour: 5 }, { maxTotalOsPerHour: '299' }]) {
     const input = { ...limits, ...change };

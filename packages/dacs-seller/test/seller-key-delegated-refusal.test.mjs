@@ -255,8 +255,10 @@ test('only the cases about the buyer\'s explicit resume after a signed suspensio
     'packages/dacs-seller/test/wire-effect-routes.test.mjs': 1 + 1,
     'packages/dacs-seller/test/seller-delegated-payment-resume.test.mjs': 2 + 9 + 2, // Repeated suspension and sweep during resume approval.
     'packages/dacs-client/test/paid-access.test.mjs': 1 + 2,
+    'packages/dacs-client/test/paid-access-two-sided.test.mjs': 1 + 1, // The two-sided form of the file above.
     'packages/dacs-client/test/seller-session-command-handoff.test.mjs': 1 + 1,
     'packages/dacs-client/test/seller-session-resume.test.mjs': 2 + 38,
+    'packages/dacs-client/test/seller-session-resume-two-sided.test.mjs': 1 + 1, // The two-sided form of the file above.
     'packages/dacs-client/test/seller-signer-removal.test.mjs': 2 + 2,
     'packages/dacs-client/test/seller-suspension.test.mjs': 1 + 1,
   });

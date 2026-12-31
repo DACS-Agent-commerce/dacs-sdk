@@ -34,11 +34,10 @@ test('stop at the first commit with the challenge answer, then continue without 
 
 test('a failed peer write propagates and rolls back the handoff answer', async t => {
   const { purchase, accept, sent } = await pendingChallenge(t);
-  const { transition } = purchase.ops;
-  purchase.ops.transition = (id, from, to, change) => {
-    if (change.state?.protocol.peer) throw new Error('peer write failed');
-    return transition(id, from, to, change);
-  };
+  // The two-sided operations object is frozen. Fail the write itself until this connection closes.
+  purchase.db.exec(`CREATE TEMP TRIGGER fail_peer BEFORE UPDATE OF state ON operations
+    WHEN json_extract(NEW.state, '$.protocol.peer') IS NOT NULL
+    BEGIN SELECT RAISE(ABORT, 'peer write failed'); END`);
   await assert.rejects(accept(), /peer write failed/);
   purchase.reopen();
   const p = purchase.get().state.protocol;

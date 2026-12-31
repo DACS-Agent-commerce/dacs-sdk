@@ -2,6 +2,7 @@
 // so the order is taken to the seller's commitment first and is then saved with what the check leaves: the mark, the requirement and the
 // admission of the seller from the buyer's own list. From there on the purchase service, the wallet lane and the seller are the real ones.
 import assert from 'node:assert/strict';
+import { NO_PAYMENT_REQUEST } from '../../src/dacs/unpaid-closing.mjs';
 import { contentHash } from '@kynesyslabs/dacs';
 import { timedHost } from './pay-order.mjs';
 
@@ -37,6 +38,7 @@ export function checkedDelegatedOrders({ accountId, identity, chain, nodeOf, sou
       assert.deepEqual([status, state.protocol.stage], ['awaiting_approval', 'seller-committed']);
       const { wireProfile } = terms.protocol;
       host.seed(terms, state, now());
+      state.protocol.paymentRequest = NO_PAYMENT_REQUEST;
       terms.protocol.wireProfile = wireProfile;
       terms.buyer.accountId = accountId;
       const { changes } = db.prepare('UPDATE operations SET terms = ?, terms_hash = ?, state = ? WHERE id = ?').run(JSON.stringify(terms), contentHash(terms), JSON.stringify(state), id);

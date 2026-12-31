@@ -1,3 +1,5 @@
+import '../../../test/wire/privateProfile.mjs';
+import { handoff } from './helpers/two-sided-order.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -49,7 +51,7 @@ function purchases(w) {
         wireProfile, nativePayment: NATIVE_AGREEMENT_PAYMENT, sellerAgreementProjection: 'public-signed-create' },
         state: { stage: 'identity', attempts: [], paymentRequest: 'no payment request yet' } }),
       readIssuedPaymentForHandoff: () => ({ status: 'issued', hash: transfer.hash, signedTransaction: transfer }) },
-    purchaseChecks: { admission: () => ({ status: 'ok' }), requiredCredentials: () => 'current',
+    purchaseChecks: { finalResultFrom: 'not-active', admission: () => ({ status: 'ok' }), requiredCredentials: () => 'current',
       provenUnpaid: op => !coordinates.get(op.id), walletFactsSync: () => ({ signed: 'none', claim: 'none' }),
       closeUnpaid: assert.fail, closingText: () => null, proofStart: assert.fail, provePayment: assert.fail },
   });
@@ -69,7 +71,7 @@ function purchases(w) {
     transfer.signature = { type: 'ed25519', data: buyer.sign(transfer.hash) };
     coordinates.save({ operationId: id, kind: 'dem-transfer', network: chain.network, from: buyer.address,
       target: seller.address, amountOs: price.amountOs, nonceFence: 5, expectedNonce: seen.nonce, payload: { content: transfer.content } });
-    ops.transition(id, 'approved', 'payment_handoff');
+    ops.transition(id, 'approved', 'payment_handoff', handoff(ops.get(accountId, id), {}));
     const result = await service.verifyDeal({ accountId, operationId: id, txHash: transfer.hash });
     assert.equal(result.verification.outcome, 'verified');
     assert.equal(ops.get(accountId, id).status, 'settled_verified');

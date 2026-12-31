@@ -870,7 +870,7 @@ test('without its saved coordinates a purchase that was never handed over is can
     // Phase 0 cancelled the handed-over one. It stays held because the buyer could then confirm a second payment while the first may still land.
     const held = 'closePayment' in options, answer = await cancel(w, p);
     assert.equal(answer.cancelled, !held, status);
-    if (held) assert.match(answer.message, /handed to your wallet and its saved details are missing.*Do not pay again.*until a payment close/);
+    if (held) assert.match(answer.message, /handed to your wallet and its saved details are missing.*Do not pay again.*until it is proven that the payment was never signed/);
     assert.equal(w.operation(p).status, held ? status : 'cancelled');
     if (!held) await w.handOff('TEST-next', { createNonce: p.createNonce }, p);
   }

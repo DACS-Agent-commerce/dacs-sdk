@@ -233,7 +233,7 @@ for (const commitOnSignature of MODES) {
     await recheck(world, a);
     assert.equal(stage(a), 'seller-committed', JSON.stringify(a.purchase.get().state.protocol.attempts?.slice(-3)));
     await pay(world, a);
-    await deliver(t, world, a);
+    await deliver(world, a);
     assert.deepEqual([asked, creates(), world.chain.transfers(world.buyer.address, world.payee).length], [0, 1, 1]);
   });
 
@@ -245,7 +245,7 @@ for (const commitOnSignature of MODES) {
     await submit(world, a);
     assert.equal(stage(a), 'seller-committed', JSON.stringify(a.purchase.get().state.protocol.attempts?.slice(-3)));
     await pay(world, a);
-    await deliver(t, world, a);
+    await deliver(world, a);
     assert.equal(world.chain.creates({ writer: world.buyer, artifactKind: 'Agreement' }).length, 1, 'one Agreement CREATE by the buyer');
     assert.equal(world.chain.creates({ writer: world.seller, artifactKind: 'FinalityCommitmentRecord' }).length, 1, 'one commitment CREATE by the seller');
     assert.equal(world.chain.transfers(world.buyer.address, world.payee).length, 1, 'one native transfer to the payee');
@@ -269,14 +269,18 @@ for (const commitOnSignature of MODES) {
     assert.deepEqual(contexts[1].envelope, contexts[0].envelope, 'the cached context keeps its authenticated request');
     assert.deepEqual(kindsOn(world, PATHS.context), [], 'replaying the cached context mints no continuation');
 
-    // The advertised wait exceeds the start limit, so B stops before the first signature.
+    // This host runs ordinary sessions. The start is local and the readiness
+    // check refuses delegation. seller-start-waiting.test.mjs covers the two-sided hint.
     const b = await world.purchase(['TEST', 'b'].join('-'));
-    const before = b.get(), startMark = world.requests.length;
-    await assert.rejects(world.protocol().sessionBeginRequest(before, world.buyer.address), { code: 'seller_start_waiting', httpStatus: 202 });
-    assert.deepEqual(since(world, startMark).map(({ init, path }) => [init.method, path]), [['GET', '/status']]);
+    const startMark = world.requests.length;
+    const request = await world.protocol().sessionBeginRequest(b.get(), world.buyer.address);
+    assert.deepEqual(since(world, startMark), []);
+    assert.equal(b.get().state.protocol.sessionBegin.buyerProofMessage, request.message);
+    await world.protocol().sessionBeginAccept(b.get(), walletSign(request.message));
+    const before = b.get();
+    await assert.rejects(world.protocol().identityRequest(before, world.buyer.address), NOT_READY);
     assert.deepEqual(b.get(), before);
     assert.equal(b.get().status, 'agreement_pending');
-    assert.equal(b.get().state.protocol.sessionBegin, undefined);
     assert.equal(b.get().state.protocol.delegationMessage, undefined, 'B holds no wallet message');
     assert.deepEqual([world.counts.buyerAgreementSignatures, world.counts.buyerTransferSignatures], [0, 0]);
     assert.equal(world.chain.transfers(world.buyer.address, world.payee).length, 0);
@@ -331,7 +335,7 @@ for (const commitOnSignature of MODES) {
     const paymentId = wireOperationId({ seller: world.seller.claim, jobId: a.purchase.jobId, path: PATHS.payments });
     await t.waitFor(() => assert.ok(world.journalFiles().includes(`o-${paymentId}.done`), 'the seller saved the payment outcome'), { timeout: 60_000 });
     await restartBoth(world);
-    await deliver(t, world, a);
+    await deliver(world, a);
 
     // The slot frees once A is delivered and its rows are old enough to retire.
     world.finished.add(a.purchase.jobId);
@@ -359,7 +363,7 @@ for (const commitOnSignature of MODES) {
     assertOneContribution(world);
   });
 
-  test(`seventeen alternating reservation cuts retain a recorded refusal without another charge (${modeName(commitOnSignature)})`, { timeout: TEST_TIMEOUT_MS }, async (t) => {
+  test(`seventeen alternating reservation cuts keep an undecided proposal pending without another charge (${modeName(commitOnSignature)})`, { timeout: TEST_TIMEOUT_MS }, async (t) => {
     for (let i = 1; i <= CUTS; i++) {
       const kind = i % 2 === 1 ? 'accounting' : 'nonce';
       await t.test(`cut ${i}: ${kind}`, async (t) => {
@@ -380,11 +384,14 @@ for (const commitOnSignature of MODES) {
         assert.equal(proposals[1].body, proposals[0].body, 'recovery sends the saved command bytes');
         const entries = Object.values(a.purchase.get().state.protocol.delegatedCommandHandoffs).filter((entry) => entry.route === PATHS.proposals);
         assert.equal(entries.length, 1);
-        assert.deepEqual([entries[0].stage, entries[0].refusal?.status, entries[0].refusal?.error], ['answered', 409, 'peer_request_replayed']);
+        assert.deepEqual([proposals[1].status, answerOf(proposals[1]).error, proposals[1].envelope], [503, 'operation_uncertain', undefined]);
+        assert.deepEqual([entries[0].stage, entries[0].answer, entries[0].refusal], ['pending', undefined, undefined]);
+        assert.equal(a.purchase.get().status, 'agreement_pending');
+        assert.equal(stage(a), 'agreement-signing');
         const saved = canonicalize(entries[0]);
         await restartBoth(world);
         await recheck(world, a);
-        assert.equal(world.sent(PATHS.proposals).length, 2, 'the recorded refusal is never sent again');
+        assert.equal(world.sent(PATHS.proposals).length, 2, 'restart preserves the wait for the pending proposal');
         assert.equal(canonicalize(Object.values(a.purchase.get().state.protocol.delegatedCommandHandoffs).find((entry) => entry.route === PATHS.proposals)), saved);
         const capacity = await world.sellerCapacity(), allocation = allocationOf(capacity, jobId);
         assert.equal(allocation.slots[PATHS.proposals].spent, 1, 'a recovered proposal spends one reservation slot');

@@ -40,7 +40,7 @@ function profile(dir, revision) {
 
 async function stop(dir, step, revision = 'TP-2', part = '', checkLocked = false) {
   const job = profile(dir, revision);
-  const child = spawnSync(process.execPath, [worker('write'), dir, job, step, part, JSON.stringify(kept)], { encoding: 'utf8' });
+  const child = spawnSync(process.execPath, [worker('write'), dir, job, step, part, JSON.stringify(kept), 'two-sided'], { encoding: 'utf8' });
   assert.equal(child.signal, 'SIGKILL', child.stderr);
   if (checkLocked) {
     start(dir, kept, true);
@@ -98,7 +98,7 @@ for (const step of ['intent', 'complete', 'bound', 'paid', 'delivered']) test('s
     edit(state(dir), db => db.prepare('UPDATE seller_settlements SET value=? WHERE id=?').run(JSON.stringify(tampered), saved.id));
     assert.throws(() => checkSellerStart(dir, kept), refusal);
     edit(state(dir), db => db.prepare('UPDATE seller_settlements SET value=? WHERE id=?').run(saved.value, saved.id));
-    const durable = await createSellerDurableState({ dir: join(dir, 'seller'), integritySigner: { claim: seller.claim, sign: seller.signBytes },
+    const durable = await createSellerDurableState({ twoSided: true, dir: join(dir, 'seller'), integritySigner: { claim: seller.claim, sign: seller.signBytes },
       listingPin: { contentHash: contentHash({ test: 'listing' }) } });
     try {
       const other = profile(dir, 'TP-2');
@@ -116,7 +116,25 @@ for (const step of ['intent', 'complete', 'bound', 'paid', 'delivered']) test('s
   changeOwner(dir, job, undefined);
   if (step === 'delivered') checkSellerStart(dir, []);
   else assert.throws(() => checkSellerStart(dir, []), refusal);
-  assert.throws(() => checkSellerStart(dir, kept), refusal);
+  // Without a saved session nothing tells this record from the unnamed one that an old ordinary order leaves, which never stops a start.
+  if (step === 'intent' || step === 'complete') assert.deepEqual(checkSellerStart(dir, kept), new Set());
+  else assert.throws(() => checkSellerStart(dir, kept), refusal);
+});
+
+test('an ended ordinary order can leave an unnamed signature beside an open two-sided order', async t => {
+  const dir = directory(t), ended = generateCanonicalJobId();
+  const durable = await createSellerDurableState({ dir: join(dir, 'seller'), integritySigner: { claim: seller.claim, sign: seller.signBytes },
+    listingPin: { contentHash: contentHash({ test: 'listing' }) } });
+  try {
+    await durable.withJob(ended, () => {
+      durable.signOnce(effectId(ended), bytes(ended), seller.signBytes);
+      finish(dir, durable, ended, effectId(ended), 'delivered');
+    });
+  } finally { durable.close(); }
+  const row = edit(state(dir), db => db.prepare('SELECT value FROM seller_effects WHERE id=?').get(effectId(ended)));
+  assert.equal(Object.hasOwn(JSON.parse(row.value).payload.body, 'jobId'), false);
+  profile(dir, 'TP-2');
+  assert.deepEqual(checkSellerStart(dir, kept), new Set());
 });
 
 for (const revision of ['TP-2', 'TP-1']) test('seller lock acquisition follows holder exit and profile for ' + revision, async t => {
@@ -175,9 +193,11 @@ for (const part of ['handoff', 'anchor', 'commitment', 'payment', 'delivery']) t
 
 test('seller verifies the job inside the signature record', async t => {
   const dir = directory(t);
-  const job = await stop(dir, 'complete');
-  changeOwner(dir, job, profile(dir, 'TP-2'), false);
-  assert.throws(() => checkSellerStart(dir, kept), refusal);
+  const job = await stop(dir, 'complete'), other = profile(dir, 'TP-2');
+  changeOwner(dir, job, other, false);
+  // The record's own signature does not cover the changed name. The order it names is set aside; the seller's other orders go on.
+  assert.deepEqual(checkSellerStart(dir, kept), new Set([other]));
+  assert.throws(() => checkSellerStart(dir, []), refusal);
 });
 
 test('seller requires the effect and the session to name the same job', async t => {

@@ -212,6 +212,19 @@ test('each delegated command keeps its own request through the handler', async t
   assert.notEqual(seen[0][0], seen[1][0]);
 });
 
+test('an ordinary order is never held: its proposal and state commands are answered and signed', async (t) => {
+  const w = await purchaseWorld(t), s = await mint(w);
+  await openContext(w, s);
+  const request = await proposalOf(w, s);
+  w.reset();
+  w.base.agent.refuseHeldJob = () => { throw new SellerTransportError('PROFILE-JOB-HELD', 503); };
+  for (const [path, payload, agreementHash] of [[PROPOSALS_PATH, request, null], [STATE_PATH, { transportIdentity: request.transportIdentity }, request.transportIdentity.agreementHash]]) {
+    const answer = await send(w, effectCommand(s, path, `TEST-ordinary-${path.split('/').pop()}`, payload, agreementHash));
+    assert.deepEqual([answer.status, typeof answer.peer, typeof answer.derived], [200, 'string', 'string'], answer.text);
+  }
+  assert.deepEqual([w.base.calls.filter((call) => call !== 'evidence'), w.spy.answerSigns], [['proposal', 'state'], 2]);
+});
+
 test('a handler given delegated commands needs a wire that requires delegation', async (t) => {
   const w = await beginWorld(t, { handlerOptions: (agent, options) => ({ ...options, delegatedCommands: { command: null, handlers: {} } }) });
   await assert.rejects(w.start({ withoutCustody: true }), (error) => error instanceof TypeError && /requireDelegation/.test(error.message));

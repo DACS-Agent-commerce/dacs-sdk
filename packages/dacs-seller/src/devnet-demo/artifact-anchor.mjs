@@ -486,15 +486,17 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     // ({ intent, transaction, nonce }) with its intent stored.
     let unaskedStage='unsigned';
     const prepare=async()=>{
-      await endUnanswered({journal,owner,snapshot,prove:proveUnanswered,heldKey:keyFor(logicalAddress)});
-      const retained=await journal.get(keyFor(logicalAddress));
+      let retained=await journal.get(keyFor(logicalAddress)), state=await snapshot();
+      if(state.walletRows.some(([,row])=>unanswered(row))) {
+        await endUnanswered({journal,owner,snapshot,prove:proveUnanswered,heldKey:keyFor(logicalAddress)});
+        retained=await journal.get(keyFor(logicalAddress)); state=await snapshot();
+      }
       let supersedes=retained?.supersedes, saved=null;
-      if(retained) {
-        authorizeRetained(retained);
+      if(retained) { authorizeRetained(retained);
         // With no recorded signature, a replacement commitment still checks its saved write before asking again.
         // Only a Listing can be asked again after an operator refusal, and only at the caller's request.
         const deniedListing=reaskDenied===true&&artifactKind==='Listing'&&retained.stage==='denied'&&retained.error==='user_rejected';
-        const state=await snapshot(), unsigned=state.classify(logicalAddress,retained,{reaskDenied:deniedListing})==='unsigned';
+        const unsigned=state.classify(logicalAddress,retained,{reaskDenied:deniedListing})==='unsigned';
         // The unsigned replacement of an order's commitment is published with the content its row saved (saved-replacement.mjs).
         if(unsigned&&supersedes&&RESTAMPED_FIELDS[artifactKind]) saved=savedReplacementInput(retained,input,{restampedOnly,valid:(kept)=>artifactValid(artifactKind,kept,writer,verifier,vetMode)});
         if(saved) ({artifact:value,receiptContentHash}=input=saved);
@@ -524,7 +526,6 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
         if(askedOf(retained,supersedes)!==NEVER_ASKED) unaskedStage='intent';
       }
       if(!retained) {
-        const state=await snapshot();
         if(state.addresses.has(logicalAddress)) return {answer:{status:'indeterminate',reason:'signed CREATE retained without an intent',noResend:true}};
         if(await signedIn(state,logicalAddress,undefined,askedOf(null))) fail('indeterminate','signed CREATE retained without an intent; it is not signed again');
       }

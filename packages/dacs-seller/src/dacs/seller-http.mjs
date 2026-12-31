@@ -632,7 +632,10 @@ export function createSellerHttpHandler(agent, options = {}) {
       // A session route carries no wire envelope: its buyer proof is in the body, and its answer's proof is the session answer header.
       beforeReply = false;
       if (sessionHandler !== null) return await serveSession(sessionHandler, res, rawBody, body, req.socket.remoteAddress);
-      if (commandRoute) return await asOneRequest(() => delegated.serve(res, rawBody, body, { explicitResumeScope, replayOnly, shareCommand: place?.shareCommand }));
+      // A place shares a running command only for an order saved as two-sided.
+      const shareCommand = commandRoute ? place?.shareCommand : undefined;
+      if (shareCommand) return await asOneRequest(() => delegated.serve(res, rawBody, body, { explicitResumeScope, replayOnly, shareCommand }));
+      if (commandRoute) return await asOneRequest(() => delegated.serve(res, rawBody, body, { explicitResumeScope, replayOnly }));
       return await asOneRequest(() => runRoute(res, { path: req.url, method: req.method, header: req.headers[DACS_SELLER_HTTP_HEADER], rawBody, body, resumeHeader, onOpened: () => {} }));
     } catch (error) {
       if (awaitingLookup) {

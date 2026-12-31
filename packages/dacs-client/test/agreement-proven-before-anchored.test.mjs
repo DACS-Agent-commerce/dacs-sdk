@@ -33,7 +33,7 @@ function asSentTwoSided(w, id) {
 }
 
 test('a two-sided Agreement stays open without its storage proof, sends nothing again, and is anchored once it is proven', async t => {
-  const w = agreementCreateWorld(t), id = w.purchase(), asked = [];
+  const w = agreementCreateWorld(t, { twoSidedStore: true }), id = w.purchase(), asked = [];
   await w.submit(id);
   const { agreement } = w.row(id).state.protocol;
   assert.equal(agreement.anchorReceipt.transactionRef.value, w.node.created[0].hash);
@@ -63,7 +63,7 @@ test('a two-sided Agreement stays open without its storage proof, sends nothing 
 });
 
 test('an ordinary one-sided Agreement is anchored without asking for that proof', async t => {
-  const w = agreementCreateWorld(t);
+  const w = agreementCreateWorld(t, { twoSidedStore: true });
   w.reopen(undefined, { twoSidedVet: vetWith(w.accountId, unused), purchaseChecks });
   const id = w.purchase();
   await w.submit(id);

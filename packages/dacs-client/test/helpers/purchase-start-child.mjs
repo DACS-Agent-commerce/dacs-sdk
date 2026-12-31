@@ -77,7 +77,16 @@ if (side === 'lock') {
   };
 }
 
-if (side === 'seller') {
+if (side === 'seller-orders') {
+  // Run the same reader as the state lock, without requiring the CLI's separate seller.json.
+  const { checkStoredOrders } = await import('../../../dacs-seller/src/dacs/seller-start.mjs');
+  try { checkStoredOrders(root); }
+  catch (error) {
+    if (error.code !== 'previous_purchase_open') throw error;
+    writeSync(2, error.message + '\n');
+    process.exitCode = 1;
+  }
+} else if (side === 'seller') {
   const { main } = await import('../../../dacs-seller/src/cli/main.mjs');
   process.exitCode = await main(['start', '--data-dir', root]);
 } else if (side === 'buyer' || side === 'buyer-ordinary') {

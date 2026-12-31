@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ARTIFACT_SEPARATORS, FINALITY_COMMITMENT_SEPARATOR, signComponentArtifact, contentHash } from '@kynesyslabs/dacs';
+import { ARTIFACT_SEPARATORS, FINALITY_COMMITMENT_SEPARATOR, SELLER_FULFILMENT_VET_MODES, signComponentArtifact, contentHash } from '@kynesyslabs/dacs';
 import { createDevnetDemoArtifactAnchor } from '../src/devnet-demo/artifact-anchor.mjs';
 import { classifyStorageWriteSubmission, storageWriteAbsent, storageWriteAccountNonce, storageWriteConfirmationMatches, storageWriteIdentityMatches, storageWriteRpcSigner } from '../src/devnet-demo/storage-write-recovery.mjs';
 import { privateModule } from './helpers/private-module.mjs';
@@ -11,6 +11,8 @@ import { EVIDENCE_MAX_AGE_MS, qualificationInputs } from './helpers/qualificatio
 import { shippedBuildEvidence } from './helpers/shipped-build-evidence.mjs';
 const { assertQualifiedDeployment } = await import('../src/devnet-demo/deployment-qualification.mjs');
 const rpc = (result, response, extra = null) => ({ result, response, extra, require_reply: false });
+// The two-sided Vet mode, whose validation refuses a changing object. An ordinary seller's mode reads the record as phase 0 did.
+const TWO_SIDED = SELLER_FULFILMENT_VET_MODES.counterparty;
 
 test('qualified deployment requires a reviewed build entry, verified current evidence, the exact operation list and a current build answer', async (t) => {
   const node = replayNode(), { inputs } = await qualificationInputs(t, { node });
@@ -42,7 +44,7 @@ test('commitment signer is the authenticated orchestrator independent of storage
   const unsigned = { finalityCommitmentVersion: '1', jobId: JOB, agreementHash: 'a'.repeat(64), listingRef: { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) }, parties: [buyer.claim, seller.claim], pattern: 'fixed-price', createdAt: NOW };
   const record = await signComponentArtifact(unsigned, FINALITY_COMMITMENT_SEPARATOR, { signer: buyer.claim, algorithm: 'ed25519', sign: buyer.signBytes });
   assert.equal(artifactValid('FinalityCommitmentRecord', record, seller.claim, buyer.claim), true);
-  assert.equal(artifactValid('FinalityCommitmentRecord', new Proxy(record, {}), seller.claim, buyer.claim), false);
+  assert.equal(artifactValid('FinalityCommitmentRecord', new Proxy(record, {}), seller.claim, buyer.claim, TWO_SIDED), false);
   assert.equal(artifactValid('FinalityCommitmentRecord', record, seller.claim, seller.claim), false);
   const bad = structuredClone(record); bad.signature.value = Buffer.alloc(64).toString('base64url'); assert.equal(artifactValid('FinalityCommitmentRecord', bad, seller.claim, buyer.claim), false);
 });
@@ -85,7 +87,7 @@ test('Vet artifact signature verifies against the expected counterparty', async 
   const unsigned = { recordVersion:'1',jobId:JOB,evaluatedParty:buyer.claim,bundleHash:'a'.repeat(64),requirementHash:'b'.repeat(64),freshness:[],supplementary:[],dealSpecific:[],overallDecision:'pass',generatedAt:NOW };
   const record = await signComponentArtifact(unsigned, ARTIFACT_SEPARATORS.CompositeVerificationRecord, {signer:seller.claim,algorithm:'ed25519',sign:seller.signBytes});
   assert.equal(artifactValid('CompositeVerificationRecord',record,seller.claim,seller.claim),true);
-  assert.equal(artifactValid('CompositeVerificationRecord',new Proxy(record, {}),seller.claim,seller.claim),false);
+  assert.equal(artifactValid('CompositeVerificationRecord',new Proxy(record, {}),seller.claim,seller.claim,TWO_SIDED),false);
   assert.equal(artifactValid('CompositeVerificationRecord',record,seller.claim,buyer.claim),false);
   record.signature.value=Buffer.alloc(64).toString('base64url');assert.equal(artifactValid('CompositeVerificationRecord',record,seller.claim,seller.claim),false);
 });
@@ -104,7 +106,7 @@ test('SettlementEvidence and Deliverable validation capture one copy before read
   for (const [kind, base] of [['SettlementEvidence', evidence], ['Deliverable', report]]) {
     const throwing = { ...base };
     Object.defineProperty(throwing, 'jobId', { enumerable: true, get() { throw new Error('TEST getter boom'); } });
-    assert.equal(artifactValid(kind, throwing, seller.claim), false, `${kind} throwing getter`);
+    assert.equal(artifactValid(kind, throwing, seller.claim, seller.claim, TWO_SIDED), false, `${kind} throwing getter`);
     let reads = 0;
     const changing = new Proxy(base, {
       get(target, prop, receiver) {
@@ -112,6 +114,6 @@ test('SettlementEvidence and Deliverable validation capture one copy before read
         return Reflect.get(target, prop, receiver);
       },
     });
-    assert.equal(artifactValid(kind, changing, seller.claim), false, `${kind} changing jobId`);
+    assert.equal(artifactValid(kind, changing, seller.claim, seller.claim, TWO_SIDED), false, `${kind} changing jobId`);
   }
 });

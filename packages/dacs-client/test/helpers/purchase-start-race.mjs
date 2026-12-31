@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { registerHooks, syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import { inTransaction } from './sqlite-engine-floor.mjs';
 import { DatabaseSync } from 'node:sqlite';
 
 const [, file, side, root, action, message] = process.argv;
@@ -41,7 +42,7 @@ async function openBuyer() {
   DatabaseSync.prototype.exec = function (sql) {
     if (sql.includes('CREATE TABLE IF NOT EXISTS accounts')) {
       if (side !== 'create' && side !== 'resume') assert.fail('unexpected schema write');
-      assert.equal(this.isTransaction, true);
+      assert.equal(inTransaction(this), true);
       schema = true;
     }
     if (side === 'switch' && sql.includes('synchronous=FULL')) pay();
@@ -57,7 +58,7 @@ async function openBuyer() {
     if (side === 'testnet' && sql === 'PRAGMA synchronous = EXTRA' || side === 'mode' && sql.includes('synchronous=FULL')) pay();
     if (['create', 'resume'].includes(side) && sql.includes('journal_mode=WAL')) {
       assert.equal(schema, true);
-      assert.equal(this.isTransaction, false);
+      assert.equal(inTransaction(this), false);
       process.kill(process.pid, 'SIGKILL');
     }
     return result;

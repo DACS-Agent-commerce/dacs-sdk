@@ -1,4 +1,5 @@
 import { partyCheck, twoSidedProfile } from './two-sided-order.mjs';
+import { inTransaction } from './sqlite-engine-floor.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { OperationError } from '../../src/client-errors.mjs';
 import { ageLimits, canonicalize, challengeDigest, contentHash, expectedEvaluations, generateCanonicalJobId,
@@ -81,7 +82,7 @@ export function world(t, path = ':memory:', { single = false, reopen = false, re
   const ops = createPurchaseOperations({ db, store, handoffSecret: 'test-only-'.repeat(5), handoffTtlMs: 86400000, now });
   const coordinates = createCoordinateStore({ db, now });
   const get = () => ops.get(accountId, w.request.operationId);
-  const seen = name => w.calls.push([name, db.isTransaction]);
+  const seen = name => w.calls.push([name, inTransaction(db)]);
   const chain = { network: domain.network, pinnedIdentity: identity, evidenceMode: domain.mode,
     networkIdentity: () => ({ identity, mode: domain.mode }), getTransactionFees: () => 1n, getAddressNonce: () => w.nonce, getAddressBalance: () => 10n ** 15n };
   const savedChecks = parties && !single && composePurchaseChecks({
@@ -219,7 +220,7 @@ export function interruptRead(w, port, answer) {
   if (['walletFactsSync', 'closeUnpaid', 'closingText'].includes(port)) w.admission = 'ended';
   const asyncRead = ['getAddressNonce', 'nativePaymentTermsCancelled', 'nativePaymentClaimed', 'nativePaymentRefused'].includes(port);
   host[name] = (...args) => {
-    if (receipt && (port === 'savedReceipt') !== w.db.isTransaction) return read(...args);
+    if (receipt && (port === 'savedReceipt') !== inTransaction(w.db)) return read(...args);
     w.interrupted = true;
     if (answer === 'unreadable') return { status: 'unreadable' };
     if (answer === 'throw') throw new Error('unreadable');

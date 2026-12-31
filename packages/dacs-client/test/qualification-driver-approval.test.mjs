@@ -28,7 +28,7 @@ test('the client driver gives each delegated purchase its Listing endpoint and a
   writeFileSync(file('passphrase'), 'TEST', { mode: 0o600 });
   const listing = { listingId: 'TEST-listing', version: 1, seller: 'TEST-seller', contentHash: 'c'.repeat(64), endpoint: SELLER_ORIGIN, provenance: 'TEST' };
   writeFileSync(file('config.json'), JSON.stringify({ buyerKeystorePath: file('keystore.json'), buyerAddress: `0x${BUYER}`, buyerPassphraseFd: '3', durableStoreDir: file('store'), chainRpcOrigin: 'https://node.invalid',
-    directoryOrigin: 'https://directory.invalid', publicOrigin: PUBLIC_ORIGIN, listingId: listing.listingId, trustedNode: trustedNodeFor(testOnlyNodeKey()), buyerMandateCapOs: '100000000000', paymentInclusionMarginMs: 180_000 }));
+    directoryOrigin: 'https://directory.invalid', publicOrigin: PUBLIC_ORIGIN, listingId: listing.listingId, trustedNode: trustedNodeFor(testOnlyNodeKey()), buyerMandateCapOs: '100000000000' }));
   const answer = runChild([file('config.json'), JSON.stringify({ sellerOrigin: SELLER_ORIGIN, buyerPublicOrigin: PUBLIC_ORIGIN, pinnedIdentity: 'f'.repeat(64), listing })], file('passphrase'));
   assert.deepEqual(answer.members, ['endpoint', 'approval']);
   assert.equal(answer.endpoint, SELLER_ORIGIN);

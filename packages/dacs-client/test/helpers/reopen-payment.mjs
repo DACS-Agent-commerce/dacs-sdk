@@ -30,17 +30,21 @@ export async function paymentWorld(t, read = (key, value) => value) {
     db.close();
     bind(await w.restart({}, extra));
   }
-  async function seed(nonce, { paired = true, ordinary = false, lease } = {}) {
-    const tx = w.signedTransfer(nonce);
-    const { from, to, amount } = tx.content;
+  function saveHandoff(tx, { ordinary = false } = {}) {
+    const { from, to, amount, nonce } = tx.content;
     const terms = { network: 'testnet', buyer: { wallet: from }, seller: { payee: to }, price: { amountOs: amount },
       ...(!ordinary && { protocol: { partyCheck: 'two-sided' } }) };
     const { operation } = ops.createIdempotent({ accountId: 'local', kind: 'purchase', request: {}, idempotencyKey: 'order-' + nonce,
       status: 'payment_handoff', terms, termsHash: contentHash(terms), expiresAt: new Date(Date.now() + 600000).toISOString() });
-    // A wallet lease of an ordinary purchase has its own random operation id.
-    const operationId = lease ?? operation.id;
     coordinates.save({ operationId: operation.id, kind: 'dem-transfer', network: 'testnet', from, nonceFence: nonce - 1,
       expectedNonce: nonce, target: to, amountOs: amount, payload: { content: tx.content } });
+    return operation.id;
+  }
+  async function seed(nonce, { paired = true, ordinary = false, lease } = {}) {
+    const tx = w.signedTransfer(nonce);
+    const id = saveHandoff(tx, { ordinary });
+    // A wallet lease of an ordinary purchase has its own random operation id.
+    const operationId = lease ?? id;
     const debitOs = String(signedGasAndFeesOs(tx.content.transaction_fee));
     const pass = { operationId, lane, kind: 'native', paidWrite: true, debitOs, pinVersion: w.bound.binding.profile.pinVersion };
     const bytes = JSON.stringify(tx);
@@ -74,5 +78,5 @@ export async function paymentWorld(t, read = (key, value) => value) {
     await assert.rejects(order.reopen(), { code: 'outcome_unknown' });
     assert.equal(w.node.broadcasts.length, 1);
   }
-  return { w, lane, restart, seed, refused, next, extra, store: () => db };
+  return { w, lane, restart, seed, saveHandoff, grants, refused, next, extra, store: () => db };
 }

@@ -1,3 +1,4 @@
+import { twoSidedHostSource as hostSource } from '../../dacs-seller/test/helpers/two-sided-own-run.mjs';
 import '../../dacs-seller/test/helpers/kit-guard-fixture.mjs';
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
@@ -10,7 +11,10 @@ import { deserialize, serialize } from 'node:v8';
 import { useTP2 } from './helpers/next-profile.mjs';
 
 useTP2();
-const { paidReportLost, protocolOf, savedReport, PAYMENTS, effectsOf, ONE_OF_EACH, REFUSED, IN_PROGRESS, viewOf } = await import('./helpers/paid-access-world.mjs');
+const { approved, digestOf, policy } = await import('./helpers/approved-policy.mjs');
+const policyDigest = digestOf(policy);
+approved.push(policyDigest);
+const { committedPurchase, loseReport, protocolOf, savedReport, PAYMENTS, effectsOf, ONE_OF_EACH, REFUSED, IN_PROGRESS, viewOf } = await import('./helpers/paid-access-world.mjs');
 const { acceptedReceipt } = await import('./helpers/purchase-receipt.mjs');
 const { workEnded } = await import('../../dacs-seller/test/helpers/payment-expiry-world.mjs');
 
@@ -21,11 +25,16 @@ async function purchase(t, { buyerUpdated = false, restart = false, restoreBuyer
   const directories = { data: file('data'), wallet: file('wallet') };
   for (const dir of Object.values(directories)) mkdirSync(dir, { mode: 0o700 });
   let railAuthority;
-  const paidHost = { nativeOptions: { directories }, capabilities(built) {
+  const { AGREEMENT_CONTEXT_SOURCE } = await import('../src/dacs/agreement-context-consumer.mjs');
+  const paidHost = { hostSource, nativeOptions: { directories, vetMode: 'counterparty', policyDigest }, capabilities(built) {
     railAuthority = built.railAuthority;
     return built;
   } };
-  const { b, p, minute } = await paidReportLost(t, { world: { paidHost } });
+  const world = await committedPurchase(t, { agreementContext: AGREEMENT_CONTEXT_SOURCE, world: { checked: policy, paidHost } });
+  const { b, p, minute } = world;
+  await b.savedAsChecked(p);
+  assert.equal(b.stored(p.id).terms.protocol.partyCheck, 'two-sided');
+  await loseReport(world, p, { approved: 20, paid: 21 });
   assert.ok(railAuthority);
   const request = savedReport(b), { terms } = b.stored(p.id), earlier = terms.protocol.wireProfile;
   assert.deepEqual(JSON.parse(request).delegation.payload.profile, earlier);
@@ -47,7 +56,7 @@ async function purchase(t, { buyerUpdated = false, restart = false, restoreBuyer
   const stops = restart ? [] : null;
   let accepted, buyerMissing = restoreBuyer;
   for (;;) {
-    writeFileSync(file('start'), serialize({ earlier, railAuthority, sourceBinding, now: b.now(), buyerUpdated, buyerMissing, stops, purchase: order, request }));
+    writeFileSync(file('start'), serialize({ earlier, policyDigest, railAuthority, sourceBinding, now: b.now(), buyerUpdated, buyerMissing, stops, purchase: order, request }));
     const offset = events().length;
     const child = fork(new URL('./helpers/updated-purchase.mjs', import.meta.url), [directory], { execArgv: [] });
     const exit = once(child, 'exit');

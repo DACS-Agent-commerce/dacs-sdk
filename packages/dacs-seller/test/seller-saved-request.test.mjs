@@ -33,7 +33,8 @@ const { contextWireWorld, JOB: CONTEXT_JOB } = await import('./helpers/context-w
 const { world, continuingWorld, proposeJob, PATHS, identityBody } = await import('./helpers/wire-routes-world.mjs');
 const { wireOperationBinding, wireOperationId } = await import('@kynesyslabs/dacs/wire');
 const { PIN, OTHER } = await import('./helpers/reservation-accounting-fixture.mjs');
-const { FIXTURE_PROFILE } = await import('./helpers/wire-authority-fixture.mjs');
+const { FIXTURE_PROFILE, ORDINARY_PROFILE } = await import('./helpers/wire-authority-fixture.mjs');
+const { buyerAdmission, settledStart } = await import('./helpers/two-sided-order.mjs');
 
 // The gate with a policy of the test's own: the shipped policy declares no profile yet, so it admits no purchase.
 const { createProfileGate } = await import('../../../dist/ingress/v1/profile/gate.js');
@@ -704,8 +705,29 @@ test('an initial proposal keeps the signed request with no participant admission
   });
 });
 
+// The proposal fixture has no opening copy. The settled context's Vet operation still identifies its two-sided order.
+function retainedStart(w, { jobId, agreementHash } = w) {
+  const { db, orderKind } = sellerStoreInternals(w.handle.store);
+  const { buyer, seller, listingPin } = w.payloadFor(PATHS.context, '{}', { jobId, agreementHash });
+  const start = settledStart({ jobId, buyer, seller, listingPin }, w.clock());
+  db.prepare('INSERT INTO kit_context_admissions VALUES (?, ?, ?, ?, ?, ?)')
+    .run(jobId, buyer, start.admittedAt, start.state, start.rev, JSON.stringify(start));
+  assert.equal(orderKind(jobId), 'two-sided');
+}
+
+test('ordinary state and payment requests are signed without the saved opening gate', async t => {
+  const w = await continuingWorld(t);
+  w.agent.refuseHeldJob = assert.fail;
+  for (const path of [PATHS.state, PATHS.payments]) {
+    const answer = await w.request(path);
+    assert.deepEqual([answer.status, answer.signed], [200, true]);
+  }
+  assert.equal(w.agent.calls.payments, 1);
+});
+
 test('held state and payment requests are unsigned and leave the payment available after restart', async (t) => {
   const w = await continuingWorld(t), { jobId } = w;
+  retainedStart(w);
   const owner = w.bodyFor(PATHS.state).transportIdentity.buyer;
   const seen = [];
   w.agent.refuseHeldJob = (id, buyer, log) => {
@@ -732,6 +754,7 @@ test('held state and payment requests are unsigned and leave the payment availab
   const healthy = await world(t);
   const other = await proposeJob(healthy, 'other');
   assert.equal((await other.post()).status, 200);
+  retainedStart(healthy, other);
   healthy.agent.refuseHeldJob = id => { if (id === jobId) throw heldJobRefusal(id); };
   const ok = await healthy.post(PATHS.state, identityBody(other.jobId, other.agreementHash), { jobId: other.jobId, agreementHash: other.agreementHash });
   assert.deepEqual([ok.status, ok.signed], [200, true]);
@@ -745,6 +768,7 @@ test('held state and payment requests are unsigned and leave the payment availab
 
 test('an unreadable owner holds payment before the agent or signer runs', async t => {
   const w = await continuingWorld(t);
+  retainedStart(w);
   const { db } = sellerStoreInternals(w.handle.store);
   const seen = [];
   w.agent.refuseHeldJob = (id, buyer) => { seen.push([id, buyer]); };
@@ -824,7 +848,7 @@ for (const saved of [false, true]) test(`capacity retirement ${saved ? 'with' : 
   const { db, store } = open();
   const { transaction, keepPurchaseProfileWithin } = sellerStoreInternals(store);
   transaction(() => jobs.forEach(job => {
-    keepPurchaseProfileWithin(job, FIXTURE_PROFILE, NOW, saved ? savedOf(request(P1, job)) : null);
+    keepPurchaseProfileWithin(job, FIXTURE_PROFILE, NOW, saved ? savedOf(request(P1, job)) : null, saved ? admissionOf(job) : null);
     db.prepare('INSERT INTO kit_job_owners VALUES (?, ?, ?, ?, NULL, 0)').run(job, BUYER, SELLER, '{}');
     db.prepare('INSERT INTO kit_job_holds VALUES (?, ?, ?, ?, 1)').run(job, BUYER, SELLER, '{}');
     if (job !== context) db.prepare('INSERT INTO peer_jobs VALUES (?, ?)').run(job, JSON.stringify(request(P1, job)));
@@ -908,8 +932,8 @@ for (const saved of [false, true]) test(`capacity retirement ${saved ? 'with' : 
     }
   };
   const capacity = retire(false);
-  // Only the two unpaid jobs reach the payment reader at retirement and flush, plus the tuple check.
-  assert.deepEqual(capacity.reads, saved ? [unpaidPeer, unpaidPeer, unpaidPeer, context, context, context] : [unpaidPeer, context]);
+  // The transaction reuses its proof. Only the two unpaid jobs reach the payment reader.
+  assert.deepEqual(capacity.reads, saved ? [unpaidPeer, unpaidPeer, context, context] : [unpaidPeer, context]);
   checkRetained(capacity);
   assert.equal(capacity.store.jobSlotReleased(paid), false);
   assert.deepEqual(capacity.db.prepare('SELECT job FROM kit_job_owners WHERE closed = 1 ORDER BY job').all().map(row => row.job), [unpaidPeer, context]);
@@ -1376,17 +1400,20 @@ test('a marked two-sided purchase admits its own payment recovery and delivery a
   }
 });
 
-test('peer and context candidates retain uncertain purchases and search past them for proof', t => {
+for (const twoSided of [false, true]) test(twoSided
+  ? 'peer and context candidates retain uncertain purchases and search past them for proof'
+  : 'retiring only an ordinary context leaves its peer job in place', t => {
   const jobs = ['00', '01', '10', '11'].map(suffix => JOB.slice(0, -2) + suffix);
-  const { store, db } = openStore(t, { maxJobs: 4, maxContextRecords: 2, contextSessionState: () => 'settle-failed',
+  const { store, db } = openStore(t, { maxJobs: twoSided ? 4 : 5, maxContextRecords: 2, contextSessionState: () => 'settle-failed',
     ...noSellerWork(jobs[1], jobs[3]),
     wireOperationView: () => ({ state: 'none' }), readPaymentState: id => id.endsWith('1') ? unpaid() : payment() })();
   const { transaction, retireSlotsWithin, keepPurchaseProfileWithin, admissionCounts } = sellerStoreInternals(store);
   db.exec('CREATE TABLE peer_context_admissions(job PRIMARY KEY, buyer, seller, listing_pin, effect, admitted_at)');
   transaction(() => {
     for (const [i, job] of jobs.entries()) {
-      keepPurchaseProfileWithin(job, FIXTURE_PROFILE, NOW, savedOf(request(P1, job)));
-      db.prepare('INSERT INTO peer_jobs VALUES (?, ?)').run(job, canonicalize({ ...orderPayload, jobId: job }));
+      const profile = twoSided ? FIXTURE_PROFILE : ORDINARY_PROFILE;
+      keepPurchaseProfileWithin(job, profile, NOW, savedOf(request(profile, job)), twoSided ? buyerAdmission.admitted(job, BUYER, NOW) : null);
+      db.prepare('INSERT INTO peer_jobs VALUES (?, ?)').run(job, canonicalize({ ...orderPayload, jobId: job, buyer: BUYER, seller: SELLER, profile }));
       if (i < 2) continue;
       db.prepare('INSERT INTO peer_context_admissions VALUES (?, ?, ?, ?, ?, ?)').run(job, BUYER, SELLER, canonicalize(PIN), job, NOW - 7200000);
       db.prepare("INSERT INTO peer_effects VALUES (?, ?, 'complete', 200, NULL)").run(job, BUYER);
@@ -1394,7 +1421,14 @@ test('peer and context candidates retain uncertain purchases and search past the
     }
     retireSlotsWithin(NOW, undefined, { capacity: true });
   });
-  assert.deepEqual(db.prepare('SELECT job FROM peer_jobs ORDER BY job').all().map(row => row.job), [jobs[0], jobs[2]]);
+  const peers = db.prepare('SELECT job FROM peer_jobs ORDER BY job').all().map(row => row.job);
+  if (!twoSided) {
+    assert.deepEqual(peers, jobs);
+    assert.equal(admissionCounts().contextRecords, 1);
+    assert.equal(db.prepare('SELECT job FROM kit_slot_retirements WHERE context_retired = 1').get().job, jobs[3]);
+    return;
+  }
+  assert.deepEqual(peers, [jobs[0], jobs[2]]);
   assert.equal(admissionCounts().contextRecords, 1);
   assert.equal(db.prepare('SELECT job FROM kit_slot_retirements WHERE context_retired = 1').get().job, jobs[3]);
   transaction(() => retireSlotsWithin(NOW));
@@ -1402,25 +1436,35 @@ test('peer and context candidates retain uncertain purchases and search past the
   assert.deepEqual(db.prepare('SELECT job FROM peer_jobs ORDER BY job').all().map(row => row.job), [jobs[0], jobs[2]]);
 });
 
-test('an unfinished purchase keeps its allocation and accepts delivery through the coordinator', async t => {
+for (const twoSided of [false, true]) test(twoSided
+  ? 'an unfinished purchase keeps its allocation and accepts delivery through the coordinator'
+  : 'an ordinary purchase returns its unspent allocation on a direct release', async t => {
   let state = null;
   let delivery = { state: 'pending' };
   const open = openStore(t, { contextSessionState: () => state, readPaymentState: payment,
     wireOperationView: ({ path }) => path === PATHS.payments ? delivery : { state: 'none' } });
   const { store } = open();
-  const { transaction } = sellerStoreInternals(store);
+  const { transaction, keepPurchaseProfileWithin } = sellerStoreInternals(store);
   const payload = { version: '1', kind: 'request', method: 'POST', path: PATHS.proposals, jobId: JOB, buyer: BUYER, seller: SELLER, listingPin: PIN,
-    agreementHash: TX, nonce: 'A'.repeat(32), profile: FIXTURE_PROFILE, bodyHash: sha256Hex('{}'), expiresAt: NOW + 30000 };
-  transaction(() => store.boundCapacity.allocateWithin(payload));
+    agreementHash: TX, nonce: 'A'.repeat(32), profile: twoSided ? FIXTURE_PROFILE : ORDINARY_PROFILE, bodyHash: sha256Hex('{}'), expiresAt: NOW + 30000 };
+  transaction(() => {
+    if (twoSided) keepPurchaseProfileWithin(JOB, payload.profile, NOW, savedOf(payload), buyerAdmission.admitted(JOB, BUYER, NOW));
+    store.boundCapacity.allocateWithin(payload);
+  });
   const submit = (host, path, nonce) => {
     const request = { ...payload, path, nonce: nonce.repeat(32) };
     const coordinator = createReservationCoordinator({ capacity: host.boundCapacity, accounting: host.reservationAccounting, inspectOperation: () => ({ state: 'none' }) });
     return coordinator.reserveCoordinated({ payload: request, route: path, operationId: wireOperationId(request), retainedWork: true,
-      keepProfile: FIXTURE_PROFILE, savedRequest: savedOf(request), checked: { reserve: async () => ({ state: 'new' }) } });
+      keepProfile: payload.profile, savedRequest: savedOf(request), checked: { reserve: async () => ({ state: 'new' }) } });
   };
   await submit(store, PATHS.proposals, 'A');
   state = 'settle-failed';
   const live = store.boundCapacity.capacityReport().allocations[0];
+  if (!twoSided) {
+    transaction(() => assert.equal(store.boundCapacity.releaseAllWithin({ allocationId: live.allocationId, allocationRev: live.rev }), 67));
+    assert.equal(store.boundCapacity.capacityReport().allocations[0].state, 'released');
+    return;
+  }
   transaction(() => assert.equal(store.boundCapacity.releaseAllWithin({ allocationId: live.allocationId, allocationRev: live.rev }), 0));
   store.boundCapacity.releaseTerminalAllocations();
   const restarted = open().store;
@@ -1465,7 +1509,15 @@ test('an ordinary completed payment releases the only place before delivery to i
   assert.deepEqual(rows(), [1, 1, 1]);
 });
 
+test('startup leaves an ordinary paid job outside the saved request gate', t => {
+  const { store } = openStore(t, { readPaymentState: payment })();
+  const { transaction, keepPurchaseProfileWithin, countProfileHolds } = sellerStoreInternals(store);
+  transaction(() => keepPurchaseProfileWithin(JOB, ORDINARY_PROFILE, NOW));
+  assert.equal(countProfileHolds({ durableSessions: () => [{ jobId: JOB }] }, { verify: assert.fail }, SELLER, inputOf(FIXTURE_PROFILE).local), 0);
+});
+
 test('startup checks every open paid or unclear job against the gate without changing any row', async (t) => {
+  const gate = createProfileGate(policy(FIXTURE_PROFILE)), { local } = inputOf(FIXTURE_PROFILE);
   const jobs = Array.from({ length: 8 }, (_, i) => JOB.slice(0, -1) + i);
   const [finished, paid, unclear, empty, old, known, damaged, sessionOnly] = jobs;
   const storeOptions = { ...noSellerWork(empty), contextSessionState: ({ jobId }) => jobId === finished ? 'finalised' : null,
@@ -1477,16 +1529,17 @@ test('startup checks every open paid or unclear job against the gate without cha
   transaction(() => {
     for (const id of jobs.slice(0, -1)) {
       db.prepare('INSERT INTO kit_job_owners (job, buyer, seller, pin) VALUES (?, ?, ?, ?)').run(id, BUYER, SELLER, '{}');
-      keepPurchaseProfileWithin(id, FIXTURE_PROFILE, NOW, [old, known, damaged].includes(id) ? savedOf(request(id === old ? FIXTURE_PROFILE : P1, id)) : null);
+      const copy = [old, known, damaged].includes(id) ? savedOf(request(id === old ? ORDINARY_PROFILE : FIXTURE_PROFILE, id)) : null;
+      keepPurchaseProfileWithin(id, FIXTURE_PROFILE, NOW, copy, copy && buyerAdmission.admitted(id, BUYER, NOW));
     }
     db.prepare('UPDATE kit_saved_requests SET hash = ? WHERE job = ?').run(TX, damaged);
   });
   const agent = { durableSessions: () => [{ jobId: sessionOnly }, { jobId: paid }] };
   const before = db.prepare('SELECT total_changes() n').get().n;
-  assert.equal(countProfileHolds(agent, GATE_1, SELLER, inputOf().local), 5, 'paid, unclear, no modules, damaged and session only');
+  assert.equal(countProfileHolds(agent, gate, SELLER, local), 5, 'paid, unclear, no modules, damaged and session only');
   assert.equal(db.prepare('SELECT total_changes() n').get().n, before);
   assert.equal(store.readSavedRequest(unclear).saved, null);
-  assert.equal(countProfileHolds({}, GATE_1, SELLER, inputOf().local), 4);
+  assert.equal(countProfileHolds({}, gate, SELLER, local), 4);
 });
 
 test('only an explicit proof of an unsigned commitment can clear retained work', async (t) => {

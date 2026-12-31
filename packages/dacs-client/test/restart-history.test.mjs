@@ -13,7 +13,7 @@ for (const status of ['payment_handoff', 'payment_uncertain']) {
       assert.equal(before.coordinates, null);
       const result = await current.service.cancel(request);
       assert.equal(result.cancelled, false);
-      assert.match(result.message, /unresolved.*wallet remains held/);
+      assert.match(result.message, /saved details are missing.*Do not pay again.*stays held until it is proven that the payment was never signed/);
       await start(t, path, 'kill-close').kill(request);
       const next = open(t, path), after = next.status(request);
       assert.equal(after.operation.status, status);

@@ -214,6 +214,9 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
     }
     if (total) total.active++;
     let ended = false;
+    // Only an order saved as two-sided shares its running command; an ordinary order, or one whose profile cannot be read, does not.
+    let shares = false;
+    try { shares = command && twoSidedCommand(job.jobId) === true; } catch { /* The command itself reports the unreadable order. */ }
     const shareCommand = id => {
       if (ended || id !== job.jobId) return;
       const bytes = Buffer.from(rawBody);
@@ -221,7 +224,7 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
       return () => { entry.commands = entry.commands.filter(item => item !== bytes); };
     };
     return Object.freeze({
-      ...(command && { shareCommand }),
+      ...(shares && { shareCommand }),
       end() {
         if (ended) return;
         ended = true;

@@ -1,4 +1,5 @@
 await import('../../../../test/wire/privateProfile.mjs');
+import { inTransaction } from './sqlite-engine-floor.mjs';
 import { writeSync } from 'node:fs';
 const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
 const { waitingPurchase, T0, world } = await import('./wire-client-fixture.mjs');
@@ -34,7 +35,7 @@ if (cut === 'delegated') {
   signature = w.buyer.sign(Buffer.from(row.state.protocol.delegationMessage)).toString('base64url');
   // Stops at the first clock read after the signature's save is committed, which is before the request to the seller.
   Object.defineProperty(w.state, 'time', { get() {
-    if (!p.db.isTransaction && p.ops.get(row.accountId, id).state.protocol.sessionDelegation.signature) stop();
+    if (!inTransaction(p.db) && p.ops.get(row.accountId, id).state.protocol.sessionDelegation.signature) stop();
     return T0;
   } });
 } else if (cut !== 'sent') w.state.time = T0 + 479_990;

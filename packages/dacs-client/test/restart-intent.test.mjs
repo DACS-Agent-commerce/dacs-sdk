@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { journalHolders } from '../src/wallet/journal-identity.mjs';
+import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
 import { openIntent, prepare } from './helpers/restart-intent.mjs';
 
 const intent = 'protocol_wallet_anchor_intent', claimed = 'protocol_wallet_anchor_claimed', cleared = 'protocol_wallet_anchor_not_issued';
@@ -210,7 +211,7 @@ test('the journal is checked inside the closing transaction and a refused close 
   const w = openIntent(dir), proof = journalHolders.get(w.journal), read = proof.usage;
   let checked = false;
   proof.usage = w.journal.usage = describe => {
-    if (w.db.isTransaction) { checked = true; throw new Error('read unavailable'); }
+    if (inTransaction(w.db)) { checked = true; throw new Error('read unavailable'); }
     return read(describe);
   };
   view(w, request, 'cancel');

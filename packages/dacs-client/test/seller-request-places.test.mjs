@@ -123,7 +123,10 @@ test('two delegated orders at the job limit refuse a third and keep the first pa
   const { b, p } = w;
   const other = await w.purchaseAgain({ earlier: p });
   assert.notEqual(other.jobId, p.jobId);
-  assert.equal(await outcomeOf(w.purchaseAgain), 'peer_job_capacity');
+  // A capacity refusal of a delegated command is not signed, as in Phase 0, and an unsigned answer names no reason. The buyer cannot accept it.
+  assert.equal(await outcomeOf(w.purchaseAgain), 'seller_command_answer_invalid');
+  const { host } = b.relayed(b.commandSends().at(-1).route).at(-1);
+  assert.deepEqual([host.status, JSON.parse(host.body.toString('utf8')).error], [503, 'operation_uncertain']);
   assert.equal(protocolOf(b, other).stage, 'seller-committed');
   await recheckForReceipt(b, p);
   assertReceiptHeld(b, p);
@@ -139,15 +142,15 @@ async function withFullPlaces(t, b, p, check) {
   let active = 0, routes;
   t.mock.method(seams, 'testRouteOptions', (options) => { routes = routesOf(options); return routes; });
   t.mock.method(seams, 'testHandlerOptions', (...args) => {
-    const options = optionsOf(...args), { publicRoutes, sessionRoutes } = options;
-    const handlers = { ...sessionRoutes.handlers, [sessions.replies]: async (request) => {
+    const options = optionsOf(...args), { publicRoutes, delegatedCommands } = options;
+    const command = async request => {
       if (active < 17) {
         if (++active === 17) full.resolve();
         await resume.promise;
       }
-      return sessionRoutes.handlers[sessions.replies](request);
-    } };
-    return { ...options, sessionRoutes: { ...sessionRoutes, handlers }, publicRoutes: { ...publicRoutes, answer: async (path) => {
+      return delegatedCommands.command(request);
+    };
+    return { ...options, delegatedCommands: { ...delegatedCommands, command }, publicRoutes: { ...publicRoutes, answer: async (path) => {
       if (path === '/health' && active < 8) {
         if (++active === 8) shared.resolve();
         await resume.promise;
@@ -157,16 +160,19 @@ async function withFullPlaces(t, b, p, check) {
   });
   await b.host.restart();
   const open = openCodes(routes, 3, listingPin(b.native.listing));
-  const reply = (code) => b.post(sessions.replies, JSON.stringify({ ...code, delegation: { payload: { jobId: code.jobId } } }));
+  // Ordinary hosts reserve places for commands. The reply route requires a two-sided host.
+  const command = ({ jobId, capability }) => b.post(sessions.commands, JSON.stringify({
+    capability, scope: { jobId }, body: { jobId, payload: {} }, delegation: { payload: { jobId } },
+  }));
   const requests = Array.from({ length: 8 }, health);
   const waitFor = (gate) => Promise.race([gate.promise, ...requests.map(async (request) => assert.fail('early response ' + (await request).status))]);
   try {
     await waitFor(shared);
-    for (const code of open) requests.push(reply(code), reply(code), reply(code));
+    for (const code of open) requests.push(command(code), command(code), command(code));
     await waitFor(full);
     assert.equal((await health()).status, 429);
-    assert.equal((await reply(open[0])).status, 429);
-    assert.equal((await reply({ jobId: p.jobId, capability: 'x'.repeat(43) })).status, 429);
+    assert.equal((await command(open[0])).status, 429);
+    assert.equal((await command({ jobId: p.jobId, capability: 'x'.repeat(43) })).status, 429);
     await check();
   } finally {
     resume.resolve();

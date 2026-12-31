@@ -24,11 +24,11 @@ function listingBytes(length) {
   assert.equal(bytes.length, length);
   return bytes;
 }
-function directory(t, bytes, maxBytes, declaredLength = false) {
+function directory(t, bytes, maxBytes, declaredLength = false, twoSided = false) {
   let calls = 0;
   t.after(() => assert.equal(calls, 1));
   return createDirectoryClient({
-    origin, maxBytes,
+    origin, maxBytes, twoSided,
     fetchImpl: async (input, init) => {
       calls += 1;
       const url = new URL(input);
@@ -56,7 +56,10 @@ test('Directory pages reject nested trust settings and preserve rows with simila
       return { ...summary, listingId: String(id), extra: [{ [key]: null, text: name }] };
     });
     const bytes = Buffer.from(JSON.stringify({ listings }));
-    const result = await directory(t, bytes).search({ limit: 50 });
+    // Only a two-sided lookup applies this rule. An ordinary one shows every row, as in Phase 0.
+    const ordinary = await directory(t, bytes).search({ limit: 50 });
+    assert.deepEqual([ordinary.rejected, ordinary.listings.length], [0, 50]);
+    const result = await directory(t, bytes, undefined, false, true).search({ limit: 50 });
     assert.equal(result.rejected, 25);
     assert.deepEqual(result.listings.map(row => row.listingId), listings.filter((_, i) => i % 2 === 0).map(row => row.listingId));
   }

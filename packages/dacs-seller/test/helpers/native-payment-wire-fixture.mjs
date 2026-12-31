@@ -430,10 +430,10 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     } });
   let wallet = walletSession === null ? openWallet() : null;
   // The full derive input over the presentation the buyer's context request carries, with both parties' Vet records; the seller's
-  // own record is signed by the seller, or with `vettedContext: 'independent'` by a separate verifier.
+  // own record is signed by the buyer in counterparty mode, otherwise by the seller, or with `vettedContext: 'independent'` by a separate verifier.
   // Each job's answer is kept, and a passive read of the job's retained records gives it back, so the seller can read its planned
   // Agreement for a state read before the proposal.
-  const sellerVerifier = vettedContext === 'independent' ? walletOf(19) : sellerKey, vettedAnswers = new Map(retained?.vettedAnswers);
+  const sellerVerifier = vettedContext === 'independent' ? walletOf(19) : directVerifier, vettedAnswers = new Map(retained?.vettedAnswers);
   const vettedContextAnswer = async ({ scope, buyerIdentityBundle }) => {
     // An identity record write whose outcome the writer does not know yet: the provider fails with that cause.
     if (faults.identityWrite > 0) { faults.identityWrite--; throw Object.assign(new Error('TEST the identity record write is not known yet'), { code: 'indeterminate' }); }

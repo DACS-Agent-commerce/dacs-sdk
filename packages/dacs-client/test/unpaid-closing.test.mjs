@@ -11,6 +11,7 @@ import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import {
   closeUnpaid, closingText, createProvenUnpaid, paymentFacts, standingOf, walletFacts, walletFactsSync,
 } from '../src/dacs/unpaid-closing.mjs';
+import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
 import { courses } from './helpers/unpaid-model.mjs';
 import { accountId, approved, buyer, claim, claimsKey, digest, intentFor, key, lane, laneFor, now, other as sender, purchase,
   reopen, signText, transfer, world } from './helpers/unpaid-world.mjs';
@@ -36,7 +37,7 @@ test('joined steps see the event, roll back together and run only on a change of
   let calls = 0;
   const leave = ops.joinTransition(operation => {
     calls++;
-    assert.equal(w.db.isTransaction, true);
+    assert.equal(inTransaction(w.db), true);
     assert.deepEqual(operation, ops.get(accountId, id));
     assert.equal(ops.history(id).at(-1).type, 'cancelled');
     ops.appendEvent(id, 'joined');

@@ -3,7 +3,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { world } from './helpers/payment-proof-world.mjs';
+
+await import('../../../test/wire/privateProfile.mjs');
+const { world } = await import('./helpers/payment-proof-world.mjs');
 
 const { purchaseNext } = await import('../src/purchases.mjs');
 const { UNAVAILABLE_DISPLAY } = await import('../src/dacs/purchase-display.mjs');

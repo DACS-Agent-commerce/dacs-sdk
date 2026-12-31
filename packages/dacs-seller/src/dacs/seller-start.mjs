@@ -453,6 +453,7 @@ export function checkSellerStart(root, kept = TP1_PROFILE_REVISIONS, { now = Dat
       const reader = sellerRecordReader(seller, listingPin); reader(context, 'context', 'context');
       const verified = (value, kind, id, job) => { try { return reader(value, kind, id); } catch { hold(job); } };
       const releasedSignatures = new Map(), lost = [], present = new Set();
+      const unnamedSignatures = new Set();
       const jobs = new Set([...profiles.keys(), ...held, ...state.prepare('SELECT job FROM seller_jobs').pluck().all()]);
       for (const { id, value } of state.prepare('SELECT * FROM seller_effects').all()) {
         // Unlike the other tables, effects have no separate job column.
@@ -466,6 +467,7 @@ export function checkSellerStart(root, kept = TP1_PROFILE_REVISIONS, { now = Dat
         catch { if (jobs.has(job)) setAside(job, UNREADABLE); else lost.push(id); continue; }
         // Only a record that was read counts as present.
         present.add(effect.signature);
+        if (effect.kind === 'signature' && effect.jobId === undefined && typeof effect.signature === 'string') unnamedSignatures.add(effect.signature);
         if (!profiles.has(job)) continue;
         const { kind, jobId, pending, state, bytesHash, signature } = effect;
         if (kind === 'signature') {
@@ -525,8 +527,12 @@ export function checkSellerStart(root, kept = TP1_PROFILE_REVISIONS, { now = Dat
         if (isRetired && path && readPaymentState === null && work && !recorded) refuse(job);
         if (released || currentProfile(job) || (closure === 'finalised' && work &&
             (!isRetired || (settlements.has(job) && recorded)) && delivered(root, seller, session, settlements.get(job), explain))) {
-          for (const part of signedParts(session))
-            explain(part?.signature?.value, job);
+          for (const part of signedParts(session)) {
+            const signature = part?.signature?.value;
+            // An unnamed Phase 0 signature can stay unless this kept session needs it.
+            if (unnamedSignatures.has(signature) && !owners.has(signature) && currentProfile(job)) hold(job);
+            explain(signature, job);
+          }
           return;
         }
         if (isRetired && closure !== undefined && !locked.has(job) && !effects.has(job)

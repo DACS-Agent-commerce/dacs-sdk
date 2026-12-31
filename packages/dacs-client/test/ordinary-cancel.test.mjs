@@ -25,15 +25,20 @@ for (const reason of ['unspecified sameTerms', 'earlier deferred nonce', 'handof
       protocol.nativePaymentRefused = async () => ({ consumer: {
         hash: '8'.repeat(64), sameTerms: reason === 'unspecified sameTerms' ? undefined : false,
       } });
-      let proven = false;
+      let proven = false, counted = false;
       protocol.nativeIntentsSupersededBy = async () => {
         if (!proven) return [];
-        if (reason === 'handoff count changed') update();
+        if (reason === 'handoff count changed' && !counted) { counted = true; update(); }
         return ['9'.repeat(64)];
       };
       assert.equal((await cancel()).cancelled, false);
       assert.equal(w.ops.get(w.accountId, operationId).status, 'payment_handoff');
       proven = true;
+      // The proof read covers the copies known when it started. Another copy handed out meanwhile needs a new read.
+      if (reason === 'handoff count changed') {
+        assert.equal((await cancel()).cancelled, false);
+        assert.equal(w.ops.get(w.accountId, operationId).status, 'payment_handoff');
+      }
     }
     assert.equal((await cancel()).cancelled, true);
     await w.restart();

@@ -372,8 +372,12 @@ function buyerWallet(world) {
       world.counts.buyerAgreementSignatures++;
       const record = { lane, stage: 'broadcast-started', approved, signatureDomain: BARE_HASH_DOMAIN, hash: signed.hash, nonce: signed.content.nonce, signedTransaction: signed };
       await anchorJournal.put(lane, record);
-      signedFor.set(approved.jobId, signed);
-      waiters.get(approved.jobId)?.(signed);
+      if (world.commitOnSignature) {
+        signedFor.set(approved.jobId, signed);
+        const notify = waiters.get(approved.jobId);
+        waiters.delete(approved.jobId);
+        notify?.(structuredClone(signed));
+      }
       let answer;
       try {
         await sendThroughSource(signed);
@@ -711,8 +715,8 @@ async function addBuyer(t, world, { hooks, closers, directory, listing, listingP
     const shipped = client.createPurchaseChallenges({ db, store, origin: APPROVAL_ORIGIN, purpose: APPROVAL_PURPOSE, ttlMs: CHALLENGE_TTL_MS, now });
     const challenges = { issue: (...args) => { world.counts.challengesIssued++; return shipped.issue(...args); }, verifyAndConsume: (...args) => shipped.verifyAndConsume(...args) };
     const walletAgreement = { sourceCapability: world.chain.capability, network: CHAIN_NETWORK, rpcUrl: world.chain.capability.pins.endpoint, journal,
-      ...(world.buyerWallet.bridgeFor ? { bridgeFor: world.buyerWallet.bridgeFor } : { walletFactory: world.buyerWallet.factory }),
-      ...(commitOnSignature && !twoSided ? { onCreateAuthorized: world.buyerWallet.onCreateAuthorized } : {}) };
+      ...(commitOnSignature && !twoSided && { onCreateAuthorized: world.buyerWallet.onCreateAuthorized }),
+      ...(world.buyerWallet.bridgeFor ? { bridgeFor: world.buyerWallet.bridgeFor } : { walletFactory: world.buyerWallet.factory }) };
     const deliveryReader = clientSr2Adapter({ rpcUrl: world.chain.httpsUrl, sourceCapability: world.chain.capability, fetchImpl: world.chain.tlsFetch, now, journal: clientSr2Journal() });
     const deliveryAnchor = { authority: CLIENT_AUTHORITY, writer: seller.claim,
       publish: async () => { throw new Error('TEST the buyer never publishes a Deliverable'); },

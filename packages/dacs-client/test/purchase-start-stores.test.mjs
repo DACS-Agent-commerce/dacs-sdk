@@ -9,7 +9,7 @@ import { PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION } from '@kynesyslabs/da
 import { TP1_PROFILE_REVISIONS, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
 import { assertBuyerStoreReady, openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { checkSellerStart } from '../../dacs-seller/src/dacs/seller-start.mjs';
-import { createSellerTransportStore, sellerStoreInternals } from '../../dacs-seller/src/dacs/seller-transport-auth.mjs';
+import { createTwoSidedStore, startTwoSidedOrder } from '../../dacs-seller/test/helpers/two-sided-order.mjs';
 import { createSellerDurableState } from '../../dacs-seller/src/dacs/seller-durable-state.mjs';
 import { createPaymentEvidenceWalletJournal } from '../../dacs-seller/src/dacs/payment-evidence-wallet-journal.mjs';
 import { openPartyVetStore } from '../../dacs-seller/src/devnet-demo/party-vet-store.mjs';
@@ -36,21 +36,28 @@ function openRefusal(side, dir, fault) {
   return { code: 'previous_purchase_open', message: label + ' must be finished or ended with the previous version first. Nothing was changed.' };
 }
 
-function openSeller(root) {
+// The CLI reads seller.json before locking. These standalone stores have no CLI configuration.
+const missingConfig = '{"code":"seller_data_directory_unavailable","reason":"ENOENT"}';
+const listingPin = { contentHash: contentHash({ test: 'listing' }) };
+
+function admit(store, jobId, profile) {
+  startTwoSidedOrder(store, { jobId, buyer: buyer.claim, seller: seller.claim, listingPin, profile }, Date.now());
+}
+
+function openSeller(root, signaturesNameJob = true) {
   return createSellerDurableState({ dir: join(root, 'seller'), integritySigner: { claim: seller.claim, sign: seller.signBytes },
-    listingPin: { contentHash: contentHash({ test: 'listing' }) } });
+    listingPin, signaturesNameJob });
 }
 
 /** @param {import('@kynesyslabs/dacs/wire').Tp1WireProfile} [profile] */
 async function saveSeller(root, stages, profile = retainedProfile) {
   mkdirSync(join(root, 'transport'), { mode: 0o700 });
-  const store = createSellerTransportStore({ path: transport(root) });
+  const store = createTwoSidedStore({ path: transport(root) });
   const durable = await openSeller(root);
   try {
-    const { transaction, keepPurchaseProfileWithin } = sellerStoreInternals(store);
     for (const stage of stages) {
       const jobId = generateCanonicalJobId();
-      transaction(() => keepPurchaseProfileWithin(jobId, profile));
+      admit(store, jobId, profile);
       if (stage === 'unpaid') continue;
       await durable.withJob(jobId, () => {
         const session = { jobId, stage: 'proposed', buyerBundle: { presentedBy: buyer.claim }, commitCreatedAt: Date.now() };
@@ -78,12 +85,23 @@ function retire(dir) {
 async function stopAfter(dir, job, step) {
   const worker = fileURLToPath(new URL('./helpers/purchase-start-write.mjs', import.meta.url));
   // Both writers need the same continuation list. An inspection without that revision must still refuse.
-  const run = (action, part) => spawnSync(process.execPath, [worker, dir, job, action, part, JSON.stringify(kept)], { encoding: 'utf8' });
+  const run = (action, part) => spawnSync(process.execPath, [worker, dir, job, action, part, JSON.stringify(kept), 'two-sided'], { encoding: 'utf8' });
   const child = run(step, '');
   assert.equal(child.signal, 'SIGKILL', child.stderr);
   const recovered = run('recover', step);
   assert.equal(recovered.status, 0, recovered.stderr);
 }
+
+test('ordinary signature records omit the job and leave startup to the ordinary reader', async t => {
+  const dir = directory(t), job = generateCanonicalJobId(), durable = await openSeller(dir, false);
+  const bytes = Buffer.from('TEST-proposal-' + job), key = 'signature:' + sha256Hex(bytes);
+  try { await durable.withJob(job, () => durable.signOnce(key, bytes, seller.signBytes)); }
+  finally { durable.close(); }
+  const row = edit(state(dir), db => db.prepare('SELECT value FROM seller_effects WHERE id = ?').get(key));
+  assert.deepEqual(JSON.parse(row.value).payload.body, { kind: 'signature', bytesHash: sha256Hex(bytes), state: 'complete',
+    signature: Buffer.from(seller.signBytes(bytes)).toString('base64url') });
+  assert.deepEqual(inspect('seller', dir), new Set());
+});
 
 for (const step of ['intent', 'complete']) test('seller holds a signature across restart after ' + step, async t => {
   const dir = directory(t);
@@ -93,17 +111,18 @@ for (const step of ['intent', 'complete']) test('seller holds a signature across
   await stopAfter(dir, job, step);
   const effect = edit(state(dir), db => db.prepare('SELECT value FROM seller_effects').get());
   assert.equal(JSON.parse(effect.value).payload.body.state, step);
+  assert.equal(JSON.parse(effect.value).payload.body.jobId, job);
   checkSellerStart(dir, kept);
   assert.throws(() => checkSellerStart(dir), refusal);
   assert.throws(() => inspect('seller', dir), refusal);
-  restart('seller', dir);
+  restart('seller', dir, missingConfig);
+  restart('seller-orders', dir);
   if (step === 'complete') {
     await stopAfter(dir, job, 'finish');
     inspect('seller', dir);
     const other = generateCanonicalJobId();
-    const store = createSellerTransportStore({ path: transport(dir) });
-    const { transaction, keepPurchaseProfileWithin } = sellerStoreInternals(store);
-    try { transaction(() => keepPurchaseProfileWithin(other, retainedProfile)); } finally { store.close(); }
+    const store = createTwoSidedStore({ path: transport(dir) });
+    try { admit(store, other, retainedProfile); } finally { store.close(); }
     await stopAfter(dir, other, 'complete');
     assert.throws(() => inspect('seller', dir), refusal);
   }
@@ -227,7 +246,8 @@ for (const side of ['buyer', 'seller']) {
   });
   test(side + ' preserves all files across a concurrent start, kill and restart', async () => {
     const dir = await save('unpaid', 'uncertain');
-    await concurrent(side, dir, openRefusal(side, dir));
+    if (side === 'seller') restart('seller', dir, missingConfig);
+    await concurrent(side, dir, openRefusal(side, dir), side === 'seller' ? 'seller-orders' : side);
   });
 }
 
@@ -242,6 +262,8 @@ test('an ordinary buyer readback opens an unfinished purchase as in Phase 0', as
 });
 
 test('buyer holds a live wallet claim before a payment request', async t => {
+  // Keep the 60-second claim live even when creating the two stores takes longer.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const dir = directory(t);
   await saveBuyer(dir, ['claim']);
   assert.throws(() => inspect('buyer', dir), openRefusal('buyer', dir));
@@ -310,7 +332,8 @@ test('seller checks a competing payment under its directory lock', async t => {
   const { refusal: named } = retire(dir);
   inspect('seller', dir);
   race('seller', dir, false, named);
-  restart('seller', dir, named.message);
+  restart('seller', dir, missingConfig);
+  restart('seller-orders', dir, named.message);
 });
 
 test('seller refuses a payment reservation with no profile or on a non-kept job', async t => {

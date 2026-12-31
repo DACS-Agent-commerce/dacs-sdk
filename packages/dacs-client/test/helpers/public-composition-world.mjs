@@ -83,11 +83,12 @@ export function presentAnswer({ scope, buyerIdentityBundle }, listing) {
  * function of the world's `{ payer, payee }` returning the native world. `accountsFor(accounts)` replaces the service's accounts
  * provider, `buyerAccess` the protocol's counting buyer-access capability, and `nonceSlotProof` sets that service setting.
  * `openState` opens the database of the shipped adapters instead of a fresh one.
+ * `twoSidedFor` constructs both checks from the same database, keys and binding as the purchase.
  * `twoSidedVet` is a two-sided check capability for the protocol; without it the composition has no such check. A service that can act needs `purchaseChecks` with it.
  */
 export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, ready = () => true, contextGate = Promise.resolve(), demDeliveryContext = null, withoutContext = false, unpaid = false, stopped,
   passiveOnly = false, native: nativeOption = passiveNativeWorld(), shippedAdapters = false, feeCeilingOs = PAID_WRITE_FEE_CEILING_OS, accountsFor = (accounts) => accounts,
-  buyerAccess, nonceSlotProof, twoSidedVet, purchaseChecks, operatorContext, openState = () => freshDatabase(Boolean(twoSidedVet)), clock = () => NOW } = {}) {
+  buyerAccess, nonceSlotProof, twoSidedVet, purchaseChecks, twoSidedFor, buyerRequirement, operatorContext, openState = () => freshDatabase(Boolean(twoSidedVet || twoSidedFor)), clock = () => NOW } = {}) {
   // The fixture authority's answer, with every participant it was asked about (the buyer and seller of the session
   // delegation) on the bound profile; its gate, failure and call count still apply.
   const authority = createAuthorityFixture();
@@ -96,7 +97,7 @@ export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, re
   const admission = { binding, currentLocal };
   const wallet = createEphemeralWallet(), seller = createEphemeralWallet();
   const native = typeof nativeOption === 'function' ? nativeOption({ signer: wallet, payer: wallet.address, payee: seller.address }) : nativeOption;
-  const db = shippedAdapters ? openState() : openDatabase(':memory:', { twoSided: Boolean(twoSidedVet) }), store = createSqlitePurchaseStore();
+  const db = shippedAdapters ? openState() : openDatabase(':memory:', { twoSided: Boolean(twoSidedVet || twoSidedFor) }), store = createSqlitePurchaseStore();
   t.after(() => db.close());
   // Every protocol call that reaches a seller (its discovery reads, the first seller contact) or the buyer-access seam is counted.
   let discovery;
@@ -116,7 +117,11 @@ export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, re
   const chain = { network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }),
     getAddressBalance: async () => 10n ** 20n, getTransactionFees: async () => 1n, getAddressNonce: async () => HANDOFF_NONCE_FENCE, broadcasts: 0,
     observePassiveTransfer: async () => ({ status: 'not-found' }), broadcastTransaction: async () => { chain.broadcasts++; } };
-  const listing = fixtureListing(seller, { listingId: 'TEST-listing', now: NOW, publicEndpoint });
+  const listing = fixtureListing(seller, { listingId: 'TEST-listing', now: NOW, publicEndpoint, buyerRequirement });
+  if (twoSidedFor) {
+    ({ twoSidedVet, purchaseChecks } = await twoSidedFor({ db, store, ops, accountId, wallet, seller, chain, now: clock,
+      journal: native.journal, currentProfile: binding.profile }));
+  }
   const verifier = { verify: async () => ({ transactable: true, payee: seller.address, price: { amount: '2.5', amountOs: '2500000000' }, contentHash: contentHash(listing),
     anchor: { kind: 'storage-program', locator: 'TEST-locator' }, listing, checks: [], evidence: {} }) };
   discovery = answerDiscovery(t, { binding, local: currentLocal(), signer: { claim: seller.claim, sign: seller.signBytes }, publicEndpoint, now: () => NOW, ready,
@@ -188,7 +193,7 @@ export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, re
     if (!reportedTxHash && !handoff && ['agreement_pending', 'awaiting_approval', 'approved'].includes(status)) {
       state = { ...state, protocol: { paymentRequest: NO_PAYMENT_REQUEST, ...state.protocol } };
     }
-    const { operation } = ops.createIdempotent({ accountId, kind: 'purchase', idempotencyKey: key, request: {}, status, terms, termsHash: IDENTITY, state, expiresAt });
+    const { operation } = ops.createIdempotent({ accountId, kind: 'purchase', idempotencyKey: key, request: {}, status, terms, termsHash: protocolTerms?.partyCheck === 'two-sided' ? contentHash(terms) : IDENTITY, state, expiresAt });
     if (status === 'approved') savePaymentApproval(db, operation, NOW);
     if (reportedTxHash || handoff) {
       const payload = protocolTerms?.nativePayment
@@ -202,6 +207,20 @@ export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, re
   };
   // The `protocolTerms` that make a seeded row a native Agreement purchase bound to this world's own source.
   const nativeTerms = { profile: OFFLINE_AGREEMENT_PROFILE, nativePayment: NATIVE_AGREEMENT_PAYMENT, sellerAgreementProjection: SELLER_SR2_PUBLIC_PROJECTION, transportBinding: native.source.transportBinding };
+  // The wallet has taken the transfer for signing. A handoff alone leaves it
+  // unclaimed, so the source can still cancel it without offering a release.
+  const issuedPayment = async key => {
+    const { nativePayloadDigest } = await import('../../src/wallet/payload-helpers.mjs');
+    const { transferClaimsKey } = await import('../../src/wallet/devnet-native-transport.mjs');
+    const purchase = seed({ status: 'payment_handoff', key, handoff: true,
+      protocolTerms: { ...nativeTerms, partyCheck: 'two-sided' },
+      state: { protocol: { paymentRequest: 'handed to the wallet', nativePaymentLaneIssued: true } } });
+    const { expectedNonce: nonce, target: to, amountOs, payload } = coordinates.get(purchase.operation.id);
+    const claim = { leaseId: key, nonce, to, amountOs, payloadDigest: await nativePayloadDigest(payload.content),
+      expiresAt: new Date(NOW + 60_000).toISOString() };
+    await native.journal.put(transferClaimsKey(native.source.pins, wallet.address), { transferClaims: 'dacs-chatgpt-plugin/native-transfer-claims/v1', claims: [claim] });
+    return purchase;
+  };
   // The saved state of a seeded native purchase whose signed Agreement CREATE cost can be read; the payment's fee limit needs it.
   const debit = { type: 'balance', operation: 'remove', account: wallet.address, amount: 1 };
   const createContent = { from: wallet.address, transaction_fee: { network_fee: 1, rpc_fee: 1, additional_fee: 0 }, gcr_edits: [debit, debit] };
@@ -209,7 +228,7 @@ export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, re
   const createdState = { protocol: { agreement: { artifact: { terms: { deadline: NOW + 3_600_000 } }, signedProjection: { hash: createHash, content: createContent }, anchorReceipt: { transactionRef: { value: createHash } } } } };
   const rows = () => JSON.stringify(['operations', 'operation_events', 'write_coordinates', 'wallet_nonce_consumptions', 'approvals']
     .map((name) => [name, db.prepare(`SELECT * FROM ${name} ORDER BY rowid`).all()]));
-  return { db, ops, coordinates, store, service, protocol, admission, authority, current, native, chain, counters, prepare, saveBegin, preparedWithIdentity, seed, nativeTerms, createdState, rows, tableCounts, contextReads, wallet,
+  return { db, ops, coordinates, store, service, protocol, admission, authority, current, native, chain, counters, prepare, saveBegin, preparedWithIdentity, seed, nativeTerms, issuedPayment, createdState, rows, tableCounts, contextReads, wallet,
     accountId, rebuild };
 }
 

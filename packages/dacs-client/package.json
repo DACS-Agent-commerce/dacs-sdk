@@ -24,7 +24,6 @@
   "type": "module",
   "files": [
     "src/dacs/alternate-payment.mjs",
-    "src/dacs/attested-read.mjs",
     "src/dacs/negotiation-buyer-rules.mjs",
     "src/dacs/paid-order-create.mjs",
     "src/dacs/payment-proof-display.mjs",

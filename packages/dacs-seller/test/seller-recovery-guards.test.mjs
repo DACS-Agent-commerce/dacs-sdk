@@ -131,7 +131,7 @@ test('early readback of an existing commitment still awaits the connection check
     import { SellerAgentError } from './seller-agent.mjs';
     export function run(session, signatureCommitmentReady) {
       const sessionFor = () => session, assertBuyer = () => {}, assertRailPin = () => {}, nativeProfile = false;
-      const commitOnSignature = true, signatureBuyer = null, twoSidedOrder = () => false, nativeArtifactAnchor = {};
+      const commitOnSignature = true, signatureBuyer = null, twoSidedOrder = () => false, savedAsOrdinary = () => true, nativeArtifactAnchor = {};
       const fixedPriceAgreementLogicalAddress = () => 'address', fixtureRef = () => ({}), contentHash = () => session.agreementHash;
       const BARE_HASH_DOMAIN = {}, readSignatureNetworkInfo = null, contributionVerifier = {}, persist = () => { throw Error('unexpected save'); };
       const verifySignatureAgreement = async agreement => agreement, verifyAgreementCreateAuthorization = () => {};

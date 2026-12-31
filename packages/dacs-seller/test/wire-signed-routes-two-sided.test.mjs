@@ -27,6 +27,7 @@ const { sellerStoreInternals } = await import('../src/dacs/seller-transport-auth
 
 const { PATHS, continuingWorld, PIN, derive, jobFor, identityBody, world, proposeJob } = await import('./helpers/wire-routes-world.mjs');
 const { saveBuyerAdmission, sellerRecords, startTwoSidedOrder } = await import('./helpers/two-sided-order.mjs');
+const { saveTwoSidedAdmission } = await import('./helpers/saved-two-sided-order.mjs');
 
 // The buyer's key as a wire signer with all of its roles: another seller than the agent's.
 
@@ -122,6 +123,7 @@ for (const [label, evidence, open, readPaymentState, unreadable, delivered] of [
   ['unreadable claim', 'none', true, () => ({}), true],
   ['delivery', 'claim', false, () => ({ started: true, paid: true }), false, true],
   ['confirmed nonpayment', 'claim', false, () => ({ started: false, paid: false })],
+  ['an open payment of an ordinary order', 'claim', false, () => ({ started: true, paid: true })],
 ]) test('missing profile responses across restart with ' + label, async t => {
   // The orders with a sign of payment are two-sided. The others stay ordinary: only an ordinary order without its profile is not held.
   const w = await heldState(t, evidence, { twoSided: open || Boolean(delivered), readPaymentState,
@@ -137,13 +139,22 @@ test('a held purchase records one diagnostic per job across repeated requests an
     import assert from 'node:assert/strict';
     import fs from 'node:fs';
     import { mock } from 'node:test';
-    import { PATHS, world, proposeJob, identityBody } from "${new URL('./helpers/wire-routes-world.mjs', import.meta.url)}";
+    import { PATHS, PIN, world, proposeJob, identityBody } from "${new URL('./helpers/wire-routes-world.mjs', import.meta.url)}";
+    import { NOW, buyer, seller } from "${new URL('./helpers/protocol-fixture.mjs', import.meta.url)}";
+    import { saveBuyerAdmission } from "${new URL('./helpers/two-sided-order.mjs', import.meta.url)}";
+    import { sellerStoreInternals } from "${new URL('../src/dacs/seller-transport-auth.mjs', import.meta.url)}";
     const w = await world({ after() {} }, { existingDirectory: process.argv[1], readOnly: true, readPaymentState: () => ({ started: true, paid: true }) });
     const lines = [];
     mock.method(fs, 'write', (fd, line, done) => { assert.equal(fd, 2); lines.push(line.trim()); done(); });
     for (const label of ['first', 'second']) {
       const { jobId, agreementHash, body } = await proposeJob(w, label);
       await w.agent.receiveProposal(body);
+      // The order keeps the buyer's saved admission and has lost its profile.
+      const { db } = sellerStoreInternals(w.handle.store);
+      if (!db.prepare('SELECT 1 FROM kit_saved_requests WHERE job = ?').get(jobId)) {
+        saveBuyerAdmission(w.handle.store, { jobId, buyer: buyer.claim, seller: seller.claim, listingPin: PIN, profile: w.buyerWire.binding.profile }, NOW);
+        assert.equal(db.prepare('DELETE FROM kit_purchase_profiles WHERE job = ?').run(jobId).changes, 1);
+      }
       for (let i = 0; i < 2; i++) {
         const answer = await w.post(PATHS.state, identityBody(jobId, agreementHash), { jobId, agreementHash });
         assert.deepEqual([answer.status, answer.body.error, answer.signed], [503, 'PROFILE-JOB-HELD', false]);
@@ -160,14 +171,22 @@ test('a held purchase records one diagnostic per job across repeated requests an
 });
 
 test('every wire route checks the payment evidence of a purchase without a kept profile', async t => {
-  let held = false;
-  const w = await continuingWorld(t, { readPaymentState: () => ({ started: held, paid: held }) });
-  const { db } = sellerStoreInternals(w.handle.store);
+  let paid = false, delivered = false;
+  const w = await continuingWorld(t, { readPaymentState: () => ({ started: paid, paid }),
+    wireOperationView: ({ path }) => delivered && path === PATHS.payments ? { state: 'completed', delivered: true } : { state: 'none' } });
+  const { db, orderKind } = sellerStoreInternals(w.handle.store);
   assert.equal(new Set(WIRE_ROUTE_PATHS).size, 8);
   assert.equal(db.prepare('DELETE FROM kit_purchase_profiles WHERE job = ?').run(w.jobId).changes, 1);
   db.prepare('INSERT INTO kit_payment_transactions VALUES (?, ?, ?)').run(derive('reported'), w.jobId, wireOperationId({ seller: seller.claim, jobId: w.jobId, path: PATHS.payments }));
-  for (const [open, status, error, signed] of [[true, 503, 'PROFILE-JOB-HELD', false], [false, 500, 'tp1_purchase_profile_mismatch', true]]) {
-    held = open;
+  paid = true;
+  // A two-sided order is held until its end is proven, here by its delivery. An ordinary order is never held, even with its payment open.
+  const mismatch = [500, 'tp1_purchase_profile_mismatch', true];
+  for (const [kind, ended, status, error, signed] of [['two-sided', false, 503, 'PROFILE-JOB-HELD', false], ['ordinary', false, ...mismatch], ['two-sided', true, ...mismatch]]) {
+    db.prepare('DELETE FROM kit_saved_requests WHERE job = ?').run(w.jobId);
+    if (kind === 'two-sided') saveTwoSidedAdmission(db, w.jobId, buyer.claim, NOW);
+    assert.equal(orderKind(w.jobId), kind);
+    delivered = ended;
+    w.state.session = ended ? ['final', 'ised'].join('') : null;
     for (const path of WIRE_ROUTE_PATHS) {
       const calls = w.signing.calls;
       const answer = await assertRefusedWithoutWork(w, path, () => w.request(path), error);

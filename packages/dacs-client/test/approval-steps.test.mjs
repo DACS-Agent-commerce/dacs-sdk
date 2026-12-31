@@ -7,8 +7,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { contentHash, sha256Hex } from '@kynesyslabs/dacs';
-import { account, client, connect, remaining, setPurchaseAdmission, testBuyer } from './helpers/approval-world.mjs';
+
+const privateProfile = new URL('../../../test/wire/privateProfile.mjs', import.meta.url).href;
+await import(privateProfile);
+const { contentHash, sha256Hex } = await import('@kynesyslabs/dacs');
+const { account, client, connect, remaining, setPurchaseAdmission, testBuyer } = await import('./helpers/approval-world.mjs');
 
 const seed = randomBytes(32);
 const buyer = testBuyer(seed);
@@ -75,7 +78,7 @@ test('saves the handout before the wallet and uses one claim across connections 
 test('two processes at one store send one payment', async t => {
   const w = await world(t), { id } = w.seed(), input = w.step(id);
   const children = [1, 2].map(() => {
-    const proc = fork(child, [w.path, JSON.stringify(input)], { execArgv: [], stdio: ['pipe', 'inherit', 'inherit', 'ipc'] });
+    const proc = fork(child, [w.path, JSON.stringify(input)], { execArgv: ['--import', privateProfile], stdio: ['pipe', 'inherit', 'inherit', 'ipc'] });
     proc.stdin.end(seed);
     return proc;
   });
@@ -426,7 +429,7 @@ test('a killed process leaves committed steps spent, a lost identity unsigned an
     const w = await world(t), { id } = w.seed(start.includes(stop) ? 'agreement_pending' : 'awaiting_approval');
     const input = w.step(id);
     w.db.close();
-    const result = spawnSync(process.execPath, [child, w.path, JSON.stringify(input), stop], { input: seed });
+    const result = spawnSync(process.execPath, ['--import', privateProfile, child, w.path, JSON.stringify(input), stop], { input: seed });
     assert.equal(result.signal, 'SIGKILL', stop + ' ' + result.stderr);
     const again = await world(t, w.path);
     if (stop === 'uncommitted') {

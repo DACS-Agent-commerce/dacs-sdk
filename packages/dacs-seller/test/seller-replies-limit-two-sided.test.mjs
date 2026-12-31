@@ -43,8 +43,9 @@ test('the persistent refusal limit recognizes only the live capability of this s
   assert.ok(modules && recordWrites);
   const ordinary = await w.makeRequest(3);
   mark(ordinary, { ...plain, revision: 'TP-1' });
-  // This build does not know the released profile, so such an order gets no allowance and no answer.
-  await assert.rejects(w.send(ordinary), { status: 503, code: 'seller_session_answer_unavailable' });
+  // An ordinary order has no allowance of its own. Its message counts on the connection, which is full.
+  await assert.rejects(w.send(ordinary), full);
+  assert.equal(count('job ' + ordinary.jobId), 0);
   w.clock.time += 60_000;
   assert.deepEqual((await w.send()).bodyBytes, first.bodyBytes);
 });

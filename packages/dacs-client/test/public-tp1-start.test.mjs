@@ -10,6 +10,8 @@ import {
 } from '@kynesyslabs/dacs/wire';
 import { PHASE1_PROFILE_REVISION } from '@kynesyslabs/dacs/ingress/v1';
 import { seller, buyer } from '../../dacs-seller/test/helpers/protocol-fixture.mjs';
+import { createTwoSidedStore, startTwoSidedOrder } from '../../dacs-seller/test/helpers/two-sided-order.mjs';
+import { twoSidedProfile } from './helpers/two-sided-order.mjs';
 import { authorityReader, TEST_CONNECTION as local } from '../../dacs-seller/test/helpers/wire-authority-fixture.mjs';
 import { acquireSellerStateLock } from '../../dacs-seller/src/devnet-demo/seller-state-lock.mjs';
 import { assertBuyerStoreReady } from '../src/wallet/durable-journal.mjs';
@@ -115,19 +117,38 @@ for (const status of ['agreement_pending', 'awaiting_approval', 'approved']) {
 
 test('seller checks again after publishing the lock and releases it on refusal', async t => {
   const root = directory(t), link = fs.linkSync, lock = join(root, 'seller-state.lock');
+  const saved = directory(t);
+  fs.mkdirSync(join(saved, 'transport'), { mode: 0o700 });
+  const store = createTwoSidedStore({ path: transport(saved) });
+  try {
+    startTwoSidedOrder(store, { jobId: generateCanonicalJobId(), buyer: buyer.claim, seller: seller.claim,
+      listingPin: { contentHash: contentHash({ test: 'listing' }) }, profile: twoSidedProfile(record) }, Date.now());
+  } finally { store.close(); }
+  // Break the SQLite header, leaving the saved order and its opening in the file.
+  const damaged = fs.readFileSync(transport(saved));
+  damaged.write('unreadable');
   let published = false;
   const mock = t.mock.method(fs, 'linkSync', (from, to) => {
     link(from, to);
     if (to !== lock) return;
     published = true;
     fs.mkdirSync(join(root, 'transport'), { mode: 0o700 });
-    fs.writeFileSync(transport(root), 'unreadable');
+    fs.writeFileSync(transport(root), damaged);
   });
   syncBuiltinESMExports();
   try { await assert.rejects(acquireSellerStateLock(root), refused); }
   finally { mock.mock.restore(); syncBuiltinESMExports(); }
   assert.equal(published, true);
   assert.equal(fs.existsSync(lock), false);
+});
+
+test('the public lock leaves an unreadable ordinary store to its own reader', async t => {
+  const root = directory(t);
+  fs.mkdirSync(join(root, 'transport'), { mode: 0o700 });
+  fs.writeFileSync(transport(root), 'unreadable');
+  const lock = await acquireSellerStateLock(root);
+  try { assert.equal(lock.held(), true); } finally { lock.release(); }
+  assert.equal(fs.readFileSync(transport(root), 'utf8'), 'unreadable');
 });
 
 for (const [status, stage, saved, mark] of [

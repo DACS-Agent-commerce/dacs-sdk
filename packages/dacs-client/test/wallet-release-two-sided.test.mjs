@@ -15,6 +15,8 @@ const { timedLane } = await import('./helpers/two-sided-order.mjs');
 const { retainedLaneWorld } = await import('./helpers/retained-native-lane-world-two-sided.mjs');
 
 const { createReopenGrants } = await import('../src/wallet/withheld-reopen-grants.mjs');
+const { bindPaymentLane } = await import('../src/wallet/payment-proof-lane.mjs');
+const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
 
 const OTHER = 'b2'.repeat(32);
  // longer ago than any lease of this transport lasts
@@ -90,9 +92,16 @@ for (const [name, report, ends] of [
     assert.notEqual((await report({ w, p, request })).verification.outcome, 'verified');
     if (ends) {
       assert.deepEqual([w.operation(p).status, (await cancel(w, p)).cancelled, w.operation(p).status], ['payment_uncertain', true, 'cancelled']);
-      // The journal keeps the signed bytes with their proven end. A two-sided purchase does not count that form as "nothing signed",
-      // so it asks for no approval on this wallet. This is stricter than an ordinary purchase and pays nothing twice.
+      // Only a complete final-block proof frees the next two-sided order.
+      const key = 'devnet/native-transfer/' + request.hash;
+      const saved = await w.durable.get(key);
+      assert.deepEqual(saved.closing.block, { number: saved.failure.blockNumber, hash: saved.failure.blockHash });
+      await w.durable.put(key, { ...saved, closing: { block: saved.closing.block } });
       await assert.rejects(w.handOff(nextKey(), { createNonce: w.chainNonce }), code('payment_state_unknown'));
+      await w.durable.put(key, saved);
+      const next = await w.handOff(nextKey(), { createNonce: w.chainNonce });
+      assert.equal(w.operation(next).terms.protocol.partyCheck, 'two-sided');
+      assert.equal(w.operation(next).status, 'payment_handoff');
     } else {
       assert.equal(await cancel(w, p).then(({ cancelled }) => cancelled, (error) => { assert.notEqual(error.code, undefined); return false; }), false);
       assert.deepEqual([w.operation(p).status === 'cancelled', eventsOf(w, p, 'cancelled')], [false, []]);
@@ -101,3 +110,76 @@ for (const [name, report, ends] of [
     assert.equal(w.table('wallet_nonce_consumptions'), '[]', 'nothing counts as paid');
   });
 }
+
+// ---- a reopen of a payment that was stopped before its send ----
+
+const laneOf = (w) => nativeWalletLaneKey(w.native.source.pins, w.wallet.address);
+const SIGNED = [['p1', 'signed']], CONFIRMING = [...SIGNED, ['p1', 'confirm-started']];
+const SENDING = [...CONFIRMING, ['p1', 'confirm-acknowledged'], ['p2', 'signed'], ['p2', 'dispatch-started']];
+
+const acceptedPayment = tx => ({ result: 200, response: { data: { valid: true, gas_operation: null, transaction: tx } } });
+
+for (const [stop, history, retained = false] of [
+  ['signed', () => SIGNED],
+  ['confirm-withheld', () => [...CONFIRMING, ['p1', 'confirm-withheld']]],
+  ['confirm-withheld then confirmed', tx => [...CONFIRMING, ['p1', 'confirm-withheld'], ['p2', 'signed'],
+    ['p2', 'confirm-started'], ['p2', 'confirm-acknowledged', acceptedPayment(tx)]]],
+  ['confirm-acknowledged', tx => [...CONFIRMING, ['p1', 'confirm-acknowledged', acceptedPayment(tx)]]],
+  ['dispatch-withheld', () => [...SENDING, ['p2', 'dispatch-withheld']]],
+  ['another envelope', () => [...SIGNED, ['p1', 'dispatch-started'], ['p1', 'dispatch-withheld']], true],
+  ['missing fee view', tx => [...CONFIRMING, ['p1', 'confirm-acknowledged', acceptedPayment(tx)]], true],
+]) {
+  test('a refused payment reopen needs independent proof to end the hold after ' + stop, async t => {
+    const { w, p } = await issued(t);
+    const { tx, hash } = await signPayment(w, p);
+    const lane = laneOf(w), operationId = 'TEST-lease', grants = createReopenGrants();
+    const intent = `devnet/native-transfer/${hash}`;
+    await w.recordPasses(tx, history(tx), { operationId });
+    if (retained) {
+      const row = { stage: 'broadcast-started', hash, nonce: tx.content.nonce, signedTransaction: tx, networkBinding: await w.native.source.observeBinding() };
+      await w.durable.put(lane, row);
+      await w.durable.put(intent, row);
+      if (stop === 'another envelope') await w.recordPasses({ ...tx, extra: true }, SENDING, { operationId: 'other' });
+    } else {
+      assert.equal(await w.durable.get(intent), undefined);
+      assert.notEqual((await w.durable.get(lane))?.hash, hash);
+    }
+    const relay = openPaymentRelay(w.durable, { nonce: () => w.chainNonce, reopenGrants: { consume: grants.consume } });
+    t.after(() => relay.transport.close());
+    bindPaymentLane({}, relay.transport, w.db);
+    const scope = { operationId, lane, hash };
+    assert.equal((await relay.transport.reopenEligibility(scope)).status, 'unavailable');
+    await assert.rejects(relay.transport.reopenWithheldBroadcast({
+      capability: grants.register(scope), signRpc: () => assert.fail('unexpected RPC signature'),
+    }), { code: 'outcome_unknown', eligibility: 'unavailable' });
+    w.node.set(p, { hash, mode: 'not-found' });
+    const result = await cancel(w, p);
+    if (stop === 'signed') {
+      assert.deepEqual([result.cancelled, w.operation(p).status], [true, 'cancelled']);
+    } else {
+      assert.deepEqual([result.cancelled, w.operation(p).status], [false, 'payment_uncertain']);
+      // How the payment settles is in wallet-release.test.mjs and, for a two-sided order, in retained-payment-settle-two-sided.test.mjs.
+    }
+    assert.deepEqual([relay.confirms, relay.broadcasts, w.sends()], [[], [], 0]);
+  });
+}
+
+test('a proven cancellation still refuses the reopen as cancelled when both payment rows are missing', async t => {
+  const { w, p } = await issued(t);
+  const { hash, tx } = await signPayment(w, p);
+  const lane = laneOf(w), grants = createReopenGrants();
+  await w.recordPasses(tx, SIGNED);
+  w.node.set(p, { hash, mode: 'not-found' });
+  assert.equal((await cancel(w, p)).cancelled, true);
+  const view = { ...w.durable, get: key => key === lane ? undefined : w.durable.get(key) };
+  assert.equal(await view.get(`devnet/native-transfer/${hash}`), undefined);
+  const relay = openPaymentRelay(view, { reopenGrants: { consume: grants.consume } });
+  t.after(() => relay.transport.close());
+  bindPaymentLane({}, relay.transport, w.db);
+  const scope = { operationId: 'TEST-lease', lane, hash };
+  assert.equal((await relay.transport.reopenEligibility(scope)).status, 'unavailable');
+  await assert.rejects(relay.transport.reopenWithheldBroadcast({
+    capability: grants.register(scope), signRpc: () => assert.fail('unexpected RPC signature'),
+  }), { code: 'payment_cancelled' });
+  assert.deepEqual([relay.confirms, relay.broadcasts, w.operation(p).status], [[], [], 'cancelled']);
+});

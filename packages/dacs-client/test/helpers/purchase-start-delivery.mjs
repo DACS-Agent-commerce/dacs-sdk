@@ -85,10 +85,11 @@ export function finish(root, durable, jobId, agreementSignatureKey, step = 'fini
   const status = step === 'finish' ? 'delivery-ready' : 'delivered';
   const delivery = { status, fulfilmentId: consumed.handoff.fulfilmentId, contentHash: hash({ delivered: jobId }) };
   const answer = { status: 'payment-evidenced', settlementId, evidenceAddress: address, evidenceHash, delivery };
-  if (publish) {
+  if (publish || options.recordPayment) {
     const nativeReceipt = fixtureRecord(address, evidenceInput, seller, evidenceHash).receipt;
     Object.assign(session.nativeEvidenceWork, { deliveryEvidenceRecord: 1, nativeReceipt });
-  } else {
+  }
+  if (!publish) {
     mkdirSync(wire);
     const outcome = { status: 200, textBytes: Buffer.from(JSON.stringify(answer)).toString('base64url') };
     const operationId = wireOperationId({ seller: seller.claim, jobId, path: DACS_SELLER_HTTP_PATHS.payments });

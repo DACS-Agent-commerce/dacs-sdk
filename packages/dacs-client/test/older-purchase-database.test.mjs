@@ -203,6 +203,8 @@ const APPROVED = /^Approved; the portal is preparing the wallet transaction/;
 const READ_BACK = { handoff: 'no payload', lane: 'native_payment_already_issued', wallet: 'paid_approval_used' };
 // The Phase 0 answer of an ordinary order whose payment may have been handed out.
 const NAMED = /^This payment is still unresolved\. The wallet remains held\.$/;
+// The same hold, told for an order whose saved payment details are missing.
+const DETAILS_LOST = /^Not cancelled: this payment was already handed to your wallet and its saved details are missing, .* Do not pay again\. The order stays held until it is proven that the payment was never signed\.$/;
 
 // An approved order whose files are copied with the client closed. It is then handed off and paid as far as `mode` says: `signed` (the wallet
 // stops before it sends), `pending`, `included`, or `settled` (included, reported and read back); after `guarded` the wallet is never asked. Last
@@ -388,7 +390,7 @@ test('(iii) included, older database: after a refused try and the wallet\'s own 
 test('older database from before the approval: cancel holds the paid order, a new approval hands out nothing, and it settles', async (t) => {
   const p = await reopened(t, 'included', 'unapproved');
   assert.equal(p.status(), 'awaiting_approval');
-  assert.match((await p.cancel()).message, NAMED);
+  assert.match((await p.cancel()).message, DETAILS_LOST);
   assert.equal(p.status(), 'awaiting_approval');
   assert.equal((await p.w.approve(p.order)).payload, null);
   assert.equal((await p.report()).value.operation.status, 'settled_verified');
@@ -444,7 +446,7 @@ for (const [name, change] of [['key-called', (row) => ({ ...row, stage: 'key-cal
     const p = await reopened(t, 'guarded', 'no coordinates'), [[key, row]] = await keyRows(p);
     await p.w.open.journal.put(key, change(row));
     const rows = await p.w.open.journal.entries();
-    assert.match((await p.cancel()).message, NAMED);
+    assert.match((await p.cancel()).message, name === 'damaged' ? NAMED : DETAILS_LOST);
     assert.deepEqual(await p.w.open.journal.entries(), rows);
     assert.deepEqual([p.status(), p.counts()], ['payment_handoff', [0, 0]]);
   });

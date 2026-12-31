@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { contentHash } from '@kynesyslabs/dacs';
 import { purchaseCommitment } from '../../src/dacs/retained-native-lane-proof.mjs';
 
-export function savedTwoSidedHandoff(w, p) {
+// `extra` holds further members of the handoff event, as the start of the payment proof.
+export function savedTwoSidedHandoff(w, p, extra = {}) {
   const { operationId } = p;
   const { terms } = w.operation(p);
   const { data } = w.history(p).find(event => event.type === 'payment_handoff');
@@ -14,7 +15,7 @@ export function savedTwoSidedHandoff(w, p) {
   update('UPDATE operations SET terms = ?, terms_hash = ? WHERE id = ?', JSON.stringify(terms), hash);
   update('UPDATE approvals SET terms_hash = ? WHERE operation_id = ?', hash);
   const commitment = purchaseCommitment(w.operation(p));
-  update("UPDATE operation_events SET data = ? WHERE type = 'payment_handoff' AND operation_id = ?", JSON.stringify({ ...data, commitment }));
+  update("UPDATE operation_events SET data = ? WHERE type = 'payment_handoff' AND operation_id = ?", JSON.stringify({ ...data, ...extra, commitment }));
   return p;
 }
 

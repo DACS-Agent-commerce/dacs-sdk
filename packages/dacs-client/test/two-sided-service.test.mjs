@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 
 // These orders are written by the private build, so it is chosen before the SDK is loaded.
@@ -383,14 +384,14 @@ test('rejected asynchronous checks leave the purchase open', async t => {
 test('a late receipt hands out nothing and ends the unpaid approval at its deadline', async t => {
   const w = world(t);
   w.seed();
-  w.protocol.assertSellerReceiptReservation = () => { if (w.db.isTransaction) w.time += 900000; };
+  w.protocol.assertSellerReceiptReservation = () => { if (inTransaction(w.db)) w.time += 900000; };
   const result = await w.handout();
   assert.deepEqual([result.refused, result.payload, result.operation.status], ['pay_time_over', null, 'expired']);
   assert.equal(count(w), 0);
   // Without the proof that nothing was paid the purchase stays held.
   const held = world(t);
   held.seed();
-  held.protocol.assertSellerReceiptReservation = () => { if (held.db.isTransaction) { held.time += 900000; held.proof = false; } };
+  held.protocol.assertSellerReceiptReservation = () => { if (inTransaction(held.db)) { held.time += 900000; held.proof = false; } };
   const kept = await held.handout();
   assert.deepEqual([kept.refused, kept.payload, kept.operation.status], ['payment_state_unknown', null, 'approved']);
   assert.equal(count(held), 0);

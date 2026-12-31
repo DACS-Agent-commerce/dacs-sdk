@@ -1,4 +1,5 @@
-import '../../../test/wire/privateProfile.mjs';
+import { twoSidedHostSource as hostSource } from '../../dacs-seller/test/helpers/two-sided-own-run.mjs';
+import { approved, digestOf, policy } from './helpers/approved-policy.mjs';
 const { assertLatePending, paymentEnded, recheckForReceipt } = await import('./helpers/paid-access-world.mjs');
 const { sellerSessionEnd } = await import('../src/dacs/protocol-purchases.mjs');
 // A buyer that has paid can always report the payment and read its delivery: at any minute after the seller's access or the approval
@@ -7,10 +8,40 @@ import '../../dacs-seller/test/helpers/kit-guard-fixture.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-const { COMMANDS, ask, committedPurchase, effectsOf, outcomeOf, paidAndRecorded, paidReportLost, PAYMENTS, protocolOf,
+const { COMMANDS, ask, committedPurchase: commit, effectsOf, outcomeOf, recordPayment, loseReport, PAYMENTS, protocolOf,
   recheck, REFUSED, savedReport, viewOf } = await import('./helpers/paid-access-world.mjs');
 
 const { assertReceiptHeld, paymentHeaders } = await import('./helpers/paid-receipt-steps.mjs');
+
+const { withOwnKeyObject } = await import('../../dacs-seller/test/helpers/agent-signing.mjs');
+const { AGREEMENT_CONTEXT_SOURCE } = await import('../src/dacs/agreement-context-consumer.mjs');
+const { NO_PAYMENT_REQUEST } = await import('../src/dacs/unpaid-closing.mjs');
+const policyDigest = digestOf(policy);
+approved.push(policyDigest);
+
+// The operator context accepts the buyer's Vet signature about the seller. Keep the buyer's
+// own-list admission and Agreement CREATE before the first payment action.
+async function committedPurchase(t, { world: { sendControl } = {} } = {}) {
+  const world = await commit(t, { agreementContext: AGREEMENT_CONTEXT_SOURCE, world: { checked: policy,
+    sendControl: sendControl && { capabilities: withOwnKeyObject },
+    paidHost: { hostSource, nativeOptions: { vetMode: 'counterparty', policyDigest } } } });
+  const { b, p } = world;
+  b.seedProtocol(p.id, { paymentRequest: NO_PAYMENT_REQUEST });
+  await b.savedAsChecked(p);
+  assert.equal(b.stored(p.id).terms.protocol.partyCheck, 'two-sided');
+  assert.ok(protocolOf(b, p).versionAdmission);
+  return world;
+}
+
+async function paidAndRecorded(t, { at } = {}) {
+  return recordPayment(await committedPurchase(t), at);
+}
+
+async function paidReportLost(t, times) {
+  const world = await committedPurchase(t);
+  const txHash = await loseReport(world, world.p, times);
+  return { ...world, txHash };
+}
 
 // The seller session of these purchases ends with its challenge, before their approval does.
 

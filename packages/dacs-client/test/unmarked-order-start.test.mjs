@@ -1,5 +1,5 @@
 // A build whose wire profile already names its modules, without the two-sided check: the order it prepares carries the modules and no
-// two-sided mark. Such an unpaid order must not stop the next start, and any sign of a payment still does.
+// two-sided mark. A consistent saved handoff can resume. Partial records still stop the start.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
@@ -53,10 +53,12 @@ test('an order prepared without the two-sided check carries modules and no mark,
   }
 });
 
-test('an unmarked order with modules and a sign of payment, or with a part of the two-sided check, still stops the start', async (t) => {
+test('an unmarked order with modules resumes its recorded handoff but rejects partial payment or Vet records', async t => {
   const order = await prepared(t);
+  // saveBuyer records the coordinates and the handoff in one transaction on this wire.
+  const resume = await saved(t, order, 'uncertain');
+  assert.equal(typeof await resume(), 'function', 'coordinates');
   for (const [label, stage, change] of [
-    ['coordinates', 'uncertain'],
     ['issued lane', 'unpaid', (p) => { p.nativePaymentLaneIssued = true; }],
     ['transfer', 'unpaid', (p) => { p.transfer = { txHash: 'a'.repeat(64) }; }],
     ['claim', 'unpaid', (p) => { p.claim = {}; }],

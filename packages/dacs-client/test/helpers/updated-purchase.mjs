@@ -1,4 +1,5 @@
 // A separate program for each start. The chain fixture and the test's counters outlive the seller.
+import { twoSidedHostSource as hostSource } from '../../../dacs-seller/test/helpers/two-sided-own-run.mjs';
 import assert from 'node:assert/strict';
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
@@ -9,7 +10,7 @@ import { deserialize, serialize } from 'node:v8';
 
 const directory = process.argv[2];
 const file = (name) => join(directory, name);
-const { earlier, railAuthority, buyerUpdated, buyerMissing, stops, now, purchase, request, sourceBinding } = deserialize(readFileSync(file('start')));
+const { earlier, policyDigest, railAuthority, buyerUpdated, buyerMissing, stops, now, purchase, request, sourceBinding } = deserialize(readFileSync(file('start')));
 const retained = deserialize(readFileSync(file('chain')));
 const record = (event) => appendFileSync(file('events'), JSON.stringify(event) + '\n');
 let native;
@@ -125,8 +126,8 @@ function onEvent(name, detail) {
   if (name === 'write') saved(detail.address.split(':')[1] + ' written');
 }
 const cleanups = [], t = { mock, after: (fn) => cleanups.push(fn) };
-const paidHost = { vettedContext: 'seller', deadlineSecAfterCommit: 3600, capabilities, sourceBinding,
-  nativeOptions: { retained, onEvent, directories: { data: file('data'), wallet: file('wallet') } } };
+const paidHost = { hostSource, vettedContext: 'seller', deadlineSecAfterCommit: 3600, capabilities, sourceBinding,
+  nativeOptions: { retained, policyDigest, vetMode: 'counterparty', onEvent, directories: { data: file('data'), wallet: file('wallet') } } };
 try {
   const b = buyerUpdated && await delegatedBuyerWorld(t, { paid: true, paidHost, savedBuyer: file('buyer.sqlite') });
   const host = b ? b.host : await paidDelegatedHostWorld(t, paidHost);

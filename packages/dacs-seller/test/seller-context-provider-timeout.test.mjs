@@ -37,8 +37,15 @@ for (const wrapped of [false, true]) {
       // The SDK selects its wire at module load. Leave ordinary cases on the released build.
       if (twoSided && !workerData) {
         const profile = new URL('../../../test/wire/privateProfile.mjs', import.meta.url).href;
-        const worker = new Worker(new URL(import.meta.url), { workerData: name, execArgv: [...process.execArgv, '--import', profile] });
-        assert.deepEqual(await once(worker, 'exit'), [0]);
+        // Keep the worker's test output for diagnostics without reporting its case twice.
+        const worker = new Worker(new URL(import.meta.url), {
+          workerData: name, execArgv: [...process.execArgv.filter(flag => flag === '--experimental-vm-modules' || flag.startsWith('--import=')), '--import', profile],
+          stdout: true, env: { ...process.env, NODE_TEST_CONTEXT: '' },
+        });
+        let output = '';
+        worker.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
+        assert.deepEqual(await once(worker, 'exit'), [0], output);
+        assert.ok(output.includes(name), output);
         return;
       }
       const w = await contextWireWorld(t), lifetimeMs = 20_000;

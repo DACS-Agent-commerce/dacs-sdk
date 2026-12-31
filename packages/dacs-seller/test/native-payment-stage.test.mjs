@@ -67,6 +67,7 @@ function paymentWorld(commitOnSignature, order = savedOrder(purchaseChecks({ buy
     deliverySentReport: { settlementId: intake.settlementId }, deliveryReady: { fulfilmentId: 'one', contentHash: 'report' } };
   const ports = {
     heldNativeEvidence, isEvidenceMissing, twoSidedOrder: orderReader(order),
+    recordWait: null, // The host gives one in the counterparty Vet mode only (host.mjs); this payment has all its records.
     allowWork: async (state, action) => {
       assert.equal(state, session);
       assert.equal(action, 'send-saved-bytes-again');

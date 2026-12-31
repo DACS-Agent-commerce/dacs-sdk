@@ -2,14 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { deadRefusedCreate, provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
-import { agreementCreateProjection } from './helpers/agreement-create-projection.mjs';
-import { commitmentFixture } from './helpers/commitment-fixture.mjs';
-import { JOB, buyer } from './helpers/protocol-fixture.mjs';
-import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
+
+// The restart must recognize the two-sided profile. The ordinary order keeps its own TP-1 tuple.
+await import('../../../test/wire/privateProfile.mjs');
+const { deadRefusedCreate, provenUnsignedAbsence } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
+const { agreementCreateProjection } = await import('./helpers/agreement-create-projection.mjs');
+const { commitmentFixture } = await import('./helpers/commitment-fixture.mjs');
+const { JOB, buyer } = await import('./helpers/protocol-fixture.mjs');
+const { FIXTURE_PROFILE, ORDINARY_PROFILE } = await import('./helpers/wire-authority-fixture.mjs');
 
 async function marked(t, vetMode) {
-  const f = await commitmentFixture(t, { early: true, vetMode, recoveryProfile: FIXTURE_PROFILE });
+  const recoveryProfile = vetMode === 'counterparty' ? FIXTURE_PROFILE : ORDINARY_PROFILE;
+  const f = await commitmentFixture(t, { early: true, vetMode, recoveryProfile });
   if (vetMode === 'counterparty') f.config.twoSided = () => ({ beforeSigning() {}, commitmentStart: () => ({ height: 7 }) });
   const ordinaryRead = f.native.readRetained;
   f.native.readRetained = async () => ({ status: 'indeterminate', reason: 'reader stopped before signing' });

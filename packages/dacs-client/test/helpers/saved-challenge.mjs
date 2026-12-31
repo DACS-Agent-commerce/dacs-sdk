@@ -7,7 +7,6 @@ const { sellerWorld, delegatedPurchase, savedBegin, JOB, T0 } = await import('./
 const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
 const { DACS_SELLER_HTTP_HEADER: header, DACS_SELLER_HTTP_PATHS, wireEnvelopeSigningBytes, wireRequestHash } = await import('@kynesyslabs/dacs/wire');
 const { commandExpectation } = await import('../../src/dacs/delegated-commands.mjs');
-const { buyerPolicyDigest, createTwoSidedVet } = await import('../../src/dacs/two-sided-vet.mjs');
 const { verifiedChallengePeer } = await import('../../src/dacs/seller-session-command-client.mjs');
 const { sealedSessionAnswer, sessionRequestKey } = await import('../../src/dacs/seller-session-records.mjs');
 
@@ -32,13 +31,9 @@ function response(f, command) {
 // Start just after the identity presentation, with only the challenge left to ask.
 export async function pendingChallenge(t) {
   t.mock.method(Date, 'now', () => T0);
-  const f = await sellerWorld(t), sent = [], currentProfile = f.binding.profile;
+  const f = await sellerWorld(t), sent = [];
   const purchase = await delegatedPurchase(t, f, {
-    configureTerms(terms) {
-      terms.network = 'testnet';
-      terms.domain = { network: terms.network, chainIdentity: currentProfile.chainIdentity };
-      Object.assign(terms.protocol, { partyCheck: 'two-sided', policyDigest: buyerPolicyDigest(currentProfile) });
-    },
+    twoSided: true,
     protocolPatch: { sessionBegin: savedBegin(f), sessionDelegation: f.delegation, identity: {}, challenge,
       buyerBundle: { sessionNonce: challenge.sessionNonce }, sessionCommandCapability: { token: 'test-capability', generation: 1, expiresAt: challenge.expiresAt } },
     seller: { async send(input) {
@@ -48,11 +43,6 @@ export async function pendingChallenge(t) {
       return response(f, command);
     } }
   });
-  const unused = () => assert.fail('unexpected vet or wallet work');
-  purchase.config.twoSidedVet = createTwoSidedVet({ currentProfile, accountId: purchase.op.accountId, ownList: { read: unused },
-    clock: () => ({ now: T0, uncertainty: 0 }), registry: unused, credentials: { read: unused }, requirementFor: unused,
-    write: unused, signatures: { verify: unused, resolvePublicKey: unused }, replies: unused, records: { fetch: unused } });
-  purchase.db.prepare('UPDATE operations SET job_id=? WHERE id=?').run(JOB, purchase.op.id);
   purchase.reopen();
   const accept = () => purchase.service.sessionIdentityAccept(purchase.get());
   return { purchase, accept, sent };

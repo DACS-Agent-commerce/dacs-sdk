@@ -9,6 +9,7 @@ import { installRetainedReadbackStandIns } from './helpers/retained-native-readb
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld, NOW, IDENTITY } = await import('./helpers/retained-native-lane-world-two-sided.mjs');
 
+const { timedLane } = await import('./helpers/two-sided-order.mjs');
 const { PAYMENT_SIGN_MIN_LEFT_MS } = await import('../src/wallet/approval-hold.mjs');
 const { checkBuyerSignature } = await import('../src/wallet/buyer-signature.mjs');
 
@@ -80,18 +81,22 @@ const PENDING_CHANGES = [['operation state member', state((s) => { s.protocol.TE
   ['issuance event data, same seq', eventData('protocol_native_wallet_guard_issued', (d) => { d.TEST = 'changed'; })]];
 
 test('the public service rejects each invalid retained predicate before a controlled protocol member runs', async (t) => {
-  const w = await retainedLaneWorld(t, standIns);
+  const w = await timedLane(await retainedLaneWorld(t, standIns));
   const member = { calls: 0, during: null };
   const controlled = { available: true,
     assertBuyerAccess(wallet) { if (wallet !== w.wallet.address) throw new Error('TEST unknown buyer'); },
     async readRetainedNativePaymentLane() { member.calls++; await member.during?.(); return envelopeOf(p); } };
-  // Open the active services before the payment guard is issued. An active restart must hold the open purchase.
-  const service = w.serviceWith(controlled, { withStop: false });
-  const unavailable = w.serviceWith(null, { withStop: false });
+  // A buyer that does not keep this two-sided revision must stop on restart,
+  // even when its protocol is unavailable for reading the lane.
+  const active = protocol => w.serviceWith(w.twoSidedHost.attach(protocol), {
+    withStop: false, purchaseChecks: w.twoSidedHost.checks,
+  });
+  const service = active(controlled);
+  const unavailable = active({ available: false });
   const p = await w.issue('TEST-issued'), read = serviceRecord(w, p, service);
   w.purchase = p;
-  assert.throws(() => w.serviceWith(controlled, { withStop: false }), { code: 'previous_purchase_open' });
-  assert.throws(() => w.serviceWith(null, { withStop: false }), { code: 'previous_purchase_open' });
+  assert.throws(() => active(controlled), { code: 'previous_purchase_open' });
+  assert.throws(() => active({ available: false }), { code: 'previous_purchase_open' });
   assert.deepEqual(await read(), envelopeOf(p));
   assert.equal(member.calls, 1, 'the valid control calls the member once');
   const unverified = 'native_payment_lane_unverified';

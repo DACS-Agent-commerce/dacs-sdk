@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { PUBLIC_PROFILE } from '../../../dacs-seller/test/helpers/wire-authority-fixture.mjs';
 import { setPurchaseAdmission } from './wire-client-fixture.mjs';
+import { inTransaction } from './sqlite-engine-floor.mjs';
 import { twoSidedBuyer } from './two-sided-buyer.mjs';
 import { twoSidedProfile } from './two-sided-order.mjs';
 
@@ -22,7 +23,7 @@ const transition = ops.transition;
 ops.transition = (...args) => {
   const saved = transition(...args);
   if (point === 'before' && saved.status === 'agreement_rejected') {
-    assert.equal(db.isTransaction, true);
+    assert.equal(inTransaction(db), true);
     stop();
   }
   return saved;
@@ -39,7 +40,7 @@ const protocol = createProtocolPurchases({ db, ops, store, now, coordinates: cre
   dacsProtocol: { sellerTransport, twoSidedVet, walletAgreement: { sourceCapability: source, journal, bridgeFor: unexpected } },
 });
 await assert.rejects(protocol.agreementDelegation(row), { code: 'context_challenge_expired' });
-assert.equal(db.isTransaction, false);
+assert.equal(inTransaction(db), false);
 assert.equal(ops.get(account, id).status, 'agreement_rejected');
 assert.equal(point, 'after');
 stop();

@@ -11,11 +11,14 @@ import { useNextProfile } from './next-profile.mjs';
 const [directory] = process.argv.slice(2);
 const file = (name) => join(directory, name);
 const cfg = deserialize(readFileSync(file('start')));
-const { mode, stage, revision = 'TEST-next', core = '0.4', earlier, railAuthority, sourceBinding, now, order, directories, sellerDataDirectory = directories.data, txHash, sellerUrl, expectedReadbacks = 1, killAtEnd = false } = cfg;
+const { mode, stage, revision = 'TEST-next', core = '0.4', earlier, railAuthority, sourceBinding, now, order, checks, directories, sellerDataDirectory = directories.data, txHash, sellerUrl, expectedReadbacks = 1, killAtEnd = false } = cfg;
 const retained = deserialize(readFileSync(file('chain')));
 
 useNextProfile(earlier, revision, core);
 await import('../../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
+// The seller of the two-sided order keeps the signed checks of the earlier process.
+const { runClocks, twoSidedBuyerWorld, twoSidedSeller } = await import('./two-sided-paid-world.mjs');
+const side = twoSidedSeller({ retained: checks });
 const { FIXTURE_PROFILE } = await import('../../../dacs-seller/test/helpers/wire-authority-fixture.mjs');
 assert.equal(FIXTURE_PROFILE.revision, revision);
 
@@ -37,11 +40,11 @@ async function waitForEvidence(agent, jobId) {
 
 async function runSeller() {
   const { paidDelegatedHostWorld } = await import('../../../dacs-seller/test/helpers/delegated-host.mjs');
-  const paidHost = { sourceBinding, vettedContext: 'seller', deadlineSecAfterCommit: 3600,
+  const paidHost = side.host({ sourceBinding, vettedContext: 'seller', deadlineSecAfterCommit: 3600,
     capabilities: (built) => ({ ...built, railAuthority }),
-    nativeOptions: { directories, retained } };
+    nativeOptions: { directories, retained } });
   const host = await paidDelegatedHostWorld(t, paidHost);
-  host.native.setClock(now);
+  runClocks(t, host.native, now);
   if (stage === 'reported') await waitForEvidence(host.agent(), order.jobId);
   process.on('message', (message) => {
     if (message === 'read') return process.send(host.native.node.retain());
@@ -57,13 +60,12 @@ async function runSeller() {
 }
 
 async function runBuyerOrBoth() {
-  const { delegatedBuyerWorld } = await import('./delegated-buyer-world.mjs');
-  const { APPROVAL_MS, effectsOf, protocolOf, PAYMENTS, recheck } = await import('./paid-access-world.mjs');
+  const { effectsOf, protocolOf, PAYMENTS, recheck } = await import('./paid-access-world.mjs');
   const { workEnded } = await import('../../../dacs-seller/test/helpers/payment-expiry-world.mjs');
   const paidHost = { deadlineSecAfterCommit: 3600, nativeOptions: { directories, retained },
     capabilities: (built) => ({ ...built, railAuthority }) };
-  const b = await delegatedBuyerWorld(t, { paid: true, paidHost, sessionLifetimeMs: APPROVAL_MS, savedBuyer: file('buyer.sqlite') });
-  b.native.setClock(now);
+  const b = await twoSidedBuyerWorld(t, side, { paidHost, savedBuyer: file('buyer.sqlite') });
+  runClocks(t, b.native, now);
   if (mode === 'buyer') {
     await b.native.host().close();
     b.native.host = () => ({ url: sellerUrl });
@@ -91,7 +93,11 @@ async function runBuyerOrBoth() {
   };
 
   if (stage === 'reported') {
-    if (mode === 'both') await waitForEvidence(b.host.agent(), p.jobId);
+    if (mode === 'both') {
+      await waitForEvidence(b.host.agent(), p.jobId);
+      // The attempt of the earlier seller stays open until the buyer asks the restarted one.
+      await recheck(b, p);
+    }
     for (let turn = 0; turn < 10 && state().stage !== 'delivered'; turn++) { await advancePending(); await recheck(b, p); }
     assert.equal(state().stage, 'delivered', state().attempts.at(-1)?.reason);
     assert.equal(state().paymentEvidence.txHash, txHash);

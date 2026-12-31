@@ -237,14 +237,19 @@ export async function readIssuedRows(source, operation, coords, events) {
       // The same signed payment, now proven by the network. A lane retained on its own supplies the intent.
       const hash = coords.reportedTxHash, alone = !rows.intents.length && rows.laneMatches && rows.laneRow?.hash === hash;
       const prior = alone ? { ...rows, intents: [[INTENT_PREFIX + hash, rows.laneRow]] } : rows;
-      if (snapshotOf(prior, hash) === snapshotOf(current, hash)) return;
+      if (operation.terms?.protocol?.partyCheck !== 'two-sided') {
+        // An ordinary payment read after an earlier close or failure settles on the next, stable read.
+        const row = prior.intents[0]?.[1], observed = row => (row?.hash === hash ? { ...row, stage: 'observed' } : row);
+        if (row?.hash === hash && (alone || withheldRow(row))
+          && snapshotOf({ ...prior, intents: [[prior.intents[0][0], observed(row)]], laneRow: observed(rows.laneRow) }) === snapshotOf(current)) return;
+      } else if (snapshotOf(prior, hash) === snapshotOf(current, hash)) return;
     }
     // A concurrent cancellation can finish the proof for this same signed payment.
     const prior = rows.intents[0]?.[1], now = current.intents[0]?.[1];
     if (rows.intents.length === 1 && current.intents.length === 1 && coords.reportedTxHash === prior.hash
       && current.intents[0][0] === INTENT_PREFIX + prior.hash && rows.intents[0][0] === current.intents[0][0]
       && !prior.closing && !prior.failure && rows.laneRow?.hash === prior.hash && current.laneRow?.hash === prior.hash
-      && provenEnd(now, prior.signedTransaction, source.pins, coords.expectedNonce)
+      && (provenEnd(now, prior.signedTransaction, source.pins, coords.expectedNonce) || (confirmed && samePaymentConfirmed(now, source.pins, coords)))
       && sameBytes({ ...prior, closing: now.closing, failure: now.failure }, now)) return;
     throw fail('the retained transactions changed during readback');
   };

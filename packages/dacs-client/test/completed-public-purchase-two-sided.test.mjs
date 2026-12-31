@@ -1,3 +1,4 @@
+import { twoSidedHostSource as hostSource } from '../../dacs-seller/test/helpers/two-sided-own-run.mjs';
 // The purchase driver on a saved two-sided order: the order carries the two-sided mark and the seller's admission from the buyer's own list,
 // and the real paid seller host answers. The driver finds the order already committed; its wallet pays on the host's node.
 import { approved, digestOf, policy } from './helpers/approved-policy.mjs';
@@ -5,18 +6,17 @@ import '../../dacs-seller/test/helpers/kit-guard-fixture.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
-const { effectsOf, plannedPaidPurchase, protocolOf, untilCommitted } = await import('./helpers/paid-receipt-steps.mjs');
+const { committedPurchase } = await import('./helpers/paid-access-world.mjs');
+const { effectsOf, protocolOf } = await import('./helpers/paid-receipt-steps.mjs');
 const { driveCompletedPublicPurchase: drive } = await import('../src/index.mjs');
+const { AGREEMENT_CONTEXT_SOURCE } = await import('../src/dacs/agreement-context-consumer.mjs');
 
 approved.push(digestOf(policy));
 
 // One committed order. `inputs(changes)` are the driver's inputs over the running service, with some of its methods replaced.
 async function committed(t) {
-  const b = await delegatedBuyerWorld(t, { paid: true, checked: policy, connectionWaitFactor: 6 });
-  const { p, signature } = await plannedPaidPurchase(b);
-  await p.call('agreementSubmit', signature);
-  await untilCommitted(b, p);
+  const { b, p } = await committedPurchase(t, { agreementContext: AGREEMENT_CONTEXT_SOURCE, world: { checked: policy, connectionWaitFactor: 6,
+    paidHost: { hostSource, nativeOptions: { vetMode: 'counterparty', policyDigest: digestOf(policy) } } } });
   await b.savedAsChecked(p);
   const { terms, status, state: { protocol } } = b.stored(p.id);
   assert.deepEqual([status, protocol.stage, terms.protocol.partyCheck, Boolean(protocol.versionAdmission)], ['awaiting_approval', 'seller-committed', 'two-sided', true]);

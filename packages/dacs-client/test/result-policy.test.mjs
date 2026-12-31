@@ -1,10 +1,11 @@
+await import('../../../test/wire/privateProfile.mjs');
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { world } from './helpers/payment-proof-world.mjs';
-import { composePurchaseChecks } from '../src/host/purchase-checks.mjs';
+const { world } = await import('./helpers/payment-proof-world.mjs');
+const { composePurchaseChecks } = await import('../src/host/purchase-checks.mjs');
 
 const badRules = [undefined, null, '', '103', -1, 1.5, 2 ** 53];
 test('the public composition requires an explicit result rule', () => {

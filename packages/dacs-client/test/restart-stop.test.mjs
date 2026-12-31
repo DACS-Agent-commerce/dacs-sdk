@@ -152,7 +152,15 @@ test('only explicit owner cancellation can close an unpaid purchase after its se
   assert.equal((await second.service.cancel(request)).cancelled, false);
 });
 
-test('an approved purchase past the session deadline permits only an explicit close across restarts', async t => {
+test('an ordinary legacy approval still allows handoff after the non-delegated session deadline', async t => {
+  const { second, request } = seeded(t, 'payment', { elapsed: 600001 }, null);
+  const handed = await second.service.prepareHandoff(request);
+  assert.equal(handed.operation.status, 'payment_handoff');
+  assert.equal(handed.expectedNonce, 11);
+  assert.deepEqual(handed.payload, second.coordinates.get(request.operationId).payload);
+});
+
+test('an unused approval past the session deadline can be explicitly closed across restarts', async t => {
   for (const format of [null, 'separate-start/v1']) {
     const path = store(t), first = start(t, path, 'payment', format);
     const { request } = await first.next(), id = request.operationId;
@@ -160,7 +168,7 @@ test('an approved purchase past the session deadline permits only an explicit cl
     const late = { elapsed: 600001 }, second = open(t, path, late);
     assert.equal(second.status(request).operation.status, 'approved');
     if (format) await assert.rejects(second.pay(request), { code: 'session_key_expired' });
-    else assert.equal((await second.service.prepareHandoff(request)).refused, 'payment_time_too_short');
+    // The legacy handoff above spends the approval. Leave this one unused for the close.
     assert.equal(second.coordinates.get(id), null);
     await start(t, path, 'kill-late').kill(request);
     const next = open(t, path, late);

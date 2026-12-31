@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
 import { account, orders } from './helpers/display-orders.mjs';
 
 const { UNAVAILABLE_DISPLAY } = await import('../src/dacs/purchase-display.mjs');
@@ -51,7 +52,7 @@ test('one committed display revision survives a concurrent event, nested read an
   r.db.exec('BEGIN');
   assert.equal(read(token), UNAVAILABLE_DISPLAY);
   assert.equal(r.prompt(id), null);
-  assert.equal(r.db.isTransaction, true);
+  assert.equal(inTransaction(r.db), true);
   r.db.exec('ROLLBACK');
   const current = r.checks.admission;
   r.checks.admission = row => {

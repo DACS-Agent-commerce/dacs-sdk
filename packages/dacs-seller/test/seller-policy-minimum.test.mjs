@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { sellerApprovalSettings as ordinary } from '../src/devnet-demo/operator-approval.mjs';
 import { phaseOneReader } from './helpers/phase-one-seller-reader.mjs';
 
-const { sellerApprovalSettings: policy, sellerStartsPerHour } = await phaseOneReader('../../src/devnet-demo/operator-approval.mjs');
+// The settings are read in approval-settings.mjs, so that module is the one loaded with the later revision.
+const { sellerApprovalSettings: policy, sellerStartsPerHour } = await phaseOneReader('../../src/devnet-demo/approval-settings.mjs');
 const limits = { mode: 'policy', maxWritesPerHour: 6, maxWriteTotalOs: '50', maxTotalOsPerHour: '300' };
 
 test('Phase 1 requires room for one full purchase in both hourly limits', () => {

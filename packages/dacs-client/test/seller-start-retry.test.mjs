@@ -11,10 +11,12 @@ const endpoint = 'https://seller.example.invalid';
 
 test('only an unsigned bootstrap rate limit asks the caller to wait and leaves its attempt unresolved', async () => {
   const answer = { status: 429, headers: {}, body: new Uint8Array() };
-  const client = createSellerSessionCommandClient({ endpoint, seller: 'seller', now: Date.now, assertNotStopped() {},
+  const clientFor = partyCheck => createSellerSessionCommandClient({ partyCheck, endpoint, seller: 'seller', now: Date.now, assertNotStopped() {},
     connector: { send: async () => answer }, admission: { binding: {}, currentLocal: () => ({}) },
     requestRecords: { start: () => ({ text: '{}', finish: assert.fail }) } });
-  const send = (method) => client[method]({ body: { requestId: 'TEST-request' } });
+  const client = clientFor('two-sided');
+  const send = (method, peer = client) => peer[method]({ body: { requestId: 'TEST-request' } });
+  await assert.rejects(send('bootstrap', clientFor()), { code: 'seller_session_answer_invalid' });
   await assert.rejects(send('bootstrap'), { ...waiting, message: /Nothing was paid.*only signed its request to start/ });
   for (const method of ['begin', 'identity']) await assert.rejects(send(method), { code: 'seller_session_answer_invalid' });
   answer.headers['x-dacs-session-answer'] = 'invalid';
@@ -63,7 +65,11 @@ test('a resumed start already at its deadline sends no request', async () => {
 });
 
 test('only a bounded long wait from a successful status response defers a start', async (t) => {
-  const rig = await startHttpsSeller(t, (_req, res) => res.end('{"nextStartFreeInMs":1140000}'));
+  const busy = (_req, res) => res.end('{"nextStartFreeInMs":1140000}');
+  const ordinary = await startHttpsSeller(t, busy);
+  assert.equal(await checkStartHint(ordinary.connector, ordinary.origin), undefined);
+  assert.deepEqual(ordinary.seen.requests, []);
+  const rig = await startHttpsSeller(t, busy, { startHint: true });
   await assert.rejects(checkStartHint(rig.connector, rig.origin), waiting);
   assert.deepEqual(rig.seen.requests.map(({ method, path }) => [method, path]), [['GET', '/status']]);
   const hints = [undefined, -1, 0, 480_000, 480_000.1, '1140000', 9_999_999];

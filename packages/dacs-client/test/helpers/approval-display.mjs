@@ -1,5 +1,6 @@
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { OperationError } from '../../src/client-errors.mjs';
+import { inTransaction } from './sqlite-engine-floor.mjs';
 import { paymentFeeCeilingOs } from '../../src/public-admission.mjs';
 
 export function buildReviewPrompt(operation, { step, network, revision, expiresAt, feeCapOs, maximumDebitOs, approvalBinding }) {
@@ -15,7 +16,7 @@ export function displaySnapshot(db, read) {
     const value = read();
     db.exec('COMMIT');
     return value;
-  } finally { if (db.isTransaction) db.exec('ROLLBACK'); }
+  } finally { if (inTransaction(db)) db.exec('ROLLBACK'); }
 }
 
 export function projectPurchaseDisplay({ operation, config, ops, approvalBinding, feeCeilingOs }) {

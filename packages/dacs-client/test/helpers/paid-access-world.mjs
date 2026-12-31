@@ -36,7 +36,7 @@ export const outcomeOf = async (act) => { try { await act(); return 'answered'; 
  * moves both clocks to that minute, `cleanUp` runs the host's own timer once to its end, and `purchaseAgain` commits one more purchase,
  * after the buyer acknowledged its open order `earlier` if there is one.
  */
-export async function committedPurchase(t, { world = {}, ownReader = false, maxJobs, hold = false, beginAfterMs = 0 } = {}) {
+export async function committedPurchase(t, { world = {}, agreementContext, ownReader = false, maxJobs, hold = false, beginAfterMs = 0 } = {}) {
   const ended = new Set(), observation = observationHold(), cleanUps = [], { setInterval } = globalThis;
   t.mock.method(globalThis, 'setInterval', (callback, ms, ...rest) => { if (ms === CLEAN_UP_MS) cleanUps.push(callback); return setInterval(callback, ms, ...rest); });
   // Two purchases can start together. The initial allowance is a quarter of the hourly limit.
@@ -49,7 +49,7 @@ export async function committedPurchase(t, { world = {}, ownReader = false, maxJ
   const start = b.now();
   // The world approves for four hours; the row gets the 30 minutes that `prepare` writes.
   const limited = Object.create(b, { purchase: { value: (options) => {
-    const p = b.purchase(options), approvalExpiresAt = new Date(b.now() + APPROVAL_MS).toISOString(), terms = { ...b.stored(p.id).terms, approvalExpiresAt };
+    const p = b.purchase(agreementContext ? { ...options, agreementContext } : options), approvalExpiresAt = new Date(b.now() + APPROVAL_MS).toISOString(), terms = { ...b.stored(p.id).terms, approvalExpiresAt };
     b.writeStore('UPDATE operations SET terms = ?, terms_hash = ?, expires_at = ? WHERE id = ?', JSON.stringify(terms), contentHash(terms), approvalExpiresAt, p.id);
     if (beginAfterMs) b.advanceBoth(beginAfterMs);
     return p;
@@ -127,7 +127,19 @@ export const IN_PROGRESS = Object.freeze({ status: 'held', reason: 'payment_in_p
 const isInProgress = (answer) => isDeepStrictEqual(answer, IN_PROGRESS);
 // A second, so that a buyer asking again on a slow machine stays under the seller's request limit.
 const pause = () => new Promise((resolve) => { setTimeout(resolve, 1000); });
-export const paymentEnded = (b, p) => workEnded({ native: b.native, s: { jobId: p.jobId } });
+// Delivery before evidence leaves the wire attempt open for recovery. The job lock
+// still tells us when the seller has finished working on this report.
+export async function paymentEnded(b, p) {
+  if (b.stored(p.id).terms.protocol.partyCheck === 'two-sided') return waitForJob(b, p);
+  return workEnded({ native: b.native, s: { jobId: p.jobId } });
+}
+async function waitForJob(b, p) {
+  // A late report runs under the job lock without opening a wire attempt.
+  for (let turn = 0; b.native.lockedJobs().includes(p.jobId); turn++) {
+    assert.ok(turn < 120, 'the seller finished the late report');
+    await pause();
+  }
+}
 
 export function assertLatePending(answer, jobId) {
   assert.deepEqual([answer.status, answer.peer, typeof answer.proof], [200, null, 'string']);
@@ -159,7 +171,8 @@ export async function recheck(b, p) {
     if (protocol.paymentProgress?.lateAfterLookup) { b.advanceBoth(REASK_GAP_MS); continue; }
     if (reason === IN_PROGRESS.reason) { await pause(); continue; }
     if (protocol.stage === 'delivered-evidence-pending' || reason === 'payment_evidence_pending') {
-      await workEnded({ native: { dataDirectory: b.native.dataDirectory, listing: b.native.listing }, s: { jobId: p.jobId } }).catch(() => {});
+      if (b.stored(p.id).terms.protocol.partyCheck === 'two-sided') await waitForJob(b, p);
+      else await paymentEnded(b, p).catch(() => {});
       const retryAt = protocol.deliveredPending?.retryAt;
       if (retryAt && retryAt > b.now()) b.advanceBoth(retryAt - b.now());
       const until = performance.now() + 15_000;
@@ -176,12 +189,8 @@ export async function recheckForReceipt(b, p) {
   const { stage, deliveredPending } = protocolOf(b, p);
   if (stage !== 'delivered-evidence-pending') return;
   assert.equal(deliveredPending.evidenceDiffers, false);
-  await paymentEnded(b, p);
-  // A late report runs under the job lock without opening a wire attempt.
-  for (let turn = 0; b.native.lockedJobs().includes(p.jobId); turn++) {
-    assert.ok(turn < 120, 'the seller finished the late report');
-    await pause();
-  }
+  if (b.stored(p.id).terms.protocol.partyCheck !== 'two-sided') await paymentEnded(b, p);
+  await waitForJob(b, p);
   b.advanceBoth(Math.max(0, deliveredPending.retryAt - b.now()));
   await recheck(b, p);
 }

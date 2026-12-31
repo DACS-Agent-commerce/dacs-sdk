@@ -50,7 +50,7 @@ async function open(w, from, connection) {
 // The saved purchase of a program that nothing can show to have ended, and the next program over its files.
 async function restarted(t, { partyCheck = 'two-sided' } = {}) {
   t.after(settled);
-  const w = agreementCreateWorld(t);
+  const w = agreementCreateWorld(t, { twoSidedStore: true });
   await open(w, undefined, 'TEST-first');
   const save = id => {
     const { terms, state } = structuredClone(w.row(id)), { protocol } = state;

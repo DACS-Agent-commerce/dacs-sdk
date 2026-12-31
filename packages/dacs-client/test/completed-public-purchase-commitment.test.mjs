@@ -267,7 +267,7 @@ test("a handed-out payment needs two minutes of approval after the session key e
 
 
 
-test("a handed payment needs the inclusion margin and is never offered again after the approval ends", async t => {
+test("an ordinary handoff needs two minutes to sign and is never offered again after the approval ends", async t => {
   t.mock.method(performance, 'now', () => 0);
   for (const [name, wait, payments] of [['inside the signing window', 239999, 1], ['in the last minute', 360001, 0], ['at the end', 420000, 0]]) await t.test(name, async row => {
     const w = await openWorld(row), challenge = w.inputs.purchaseService.issueApprovalChallenge, authorize = w.inputs.authorizePaidSend;
@@ -276,7 +276,8 @@ test("a handed payment needs the inclusion margin and is never offered again aft
     if (payments) await drive(inputs);
     else {
       await assert.rejects(drive(inputs), wait === 420000 ? { code: 'session_key_expired', message: /may have been sent: do not pay again/ }
-        : { code: 'pay_time_over', message: /the time to sign this payment is over/ });
+        : { code: 'payment_time_too_short', message: 'Less than 2 minutes remain before the earliest applicable deadline for this payment. This payment was already handed out and may have been sent: do not pay again.' });
+      assert.equal(effects(w).paymentAttempts, 0);
       assert.equal(w.operation().status, 'payment_handoff');
       await w.reopen();
       await assert.rejects(drive(w.inputs), { code: 'payment_unresolved', message: /may have been sent, so do not pay again/ });

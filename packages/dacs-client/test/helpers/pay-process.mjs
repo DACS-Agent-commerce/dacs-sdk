@@ -13,8 +13,9 @@ export function payCases(t, inputs) {
   return inputs.map((input, i) => ({ ...input, path: join(dir, i + '.sqlite') }));
 }
 
-export async function payProcess(action, cases) {
-  const child = fork(new URL(import.meta.url), ['pay-worker'], { execArgv: [], serialization: 'advanced' });
+// Every worker seeds or reopens the two-sided profile from two-sided-service.mjs.
+export async function payProcess(action, cases, privateBuild = new URL('../../../../test/wire/privateProfile.mjs', import.meta.url).href) {
+  const child = fork(new URL(import.meta.url), ['pay-worker'], { execArgv: ['--import', privateBuild], serialization: 'advanced' });
   const exit = once(child, 'exit');
   try {
     const reply = once(child, 'message');
@@ -28,13 +29,22 @@ export async function payProcess(action, cases) {
   }
 }
 
-async function approve(w, { time, proof, change, cancel, path }) {
+async function approve(w, { time, proof, change, cancel, path, duringVerification, afterProof }) {
   if (w.get().status === 'approved') w.time = time;
   const exec = w.db.exec.bind(w.db);
   let consumed = 0, lane = 0;
   w.db.exec = sql => {
     if (sql === 'BEGIN IMMEDIATE') {
-      w.time = time;
+      // An invalid clock at entry is a portal authentication failure. To check
+      // the payment clock separately, let it fail only after the unpaid read.
+      if (afterProof) {
+        const read = w.checks.provenUnpaid;
+        w.checks.provenUnpaid = row => {
+          const answer = read(row);
+          w.time = time;
+          return answer;
+        };
+      } else w.time = duringVerification ? time - 1 : time;
       w.proof = proof;
       if (change || cancel) {
         const writer = new DatabaseSync(path);
@@ -49,6 +59,7 @@ async function approve(w, { time, proof, change, cancel, path }) {
   };
   w.options.challenges.verifyAndConsume = ({ challengeId, consumedBy }) => {
     consumed++;
+    if (duringVerification) w.time = time;
     w.db.prepare('UPDATE challenges SET consumed_by=? WHERE id=?').run(consumedBy, challengeId);
     return { challengeId, address: w.wallet };
   };
@@ -58,7 +69,9 @@ async function approve(w, { time, proof, change, cancel, path }) {
     const reply = await w.service.approve({ ...w.request, challengeId: 'challenge-1', signature: 'test' });
     result = reply.refused === 'payment_time_too_short' ? reply.refused : reply.operation.status;
   } catch (error) {
-    if (error.message !== api.PURCHASE_HELD && error.code !== 'invalid_state') throw error;
+    if (error.code === 'not_found' && !Number.isFinite(time) && !afterProof) {
+      assert.equal(error.message, 'unknown or invalid approval link');
+    } else if (error.message !== api.PURCHASE_HELD && error.code !== 'invalid_state') throw error;
     result = error.code;
   }
   return { result, consumed, lane };

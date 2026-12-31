@@ -3,7 +3,7 @@ import { registerHooks } from 'node:module';
 import { join } from 'node:path';
 import { contentHash, sha256Hex } from '@kynesyslabs/dacs';
 
-const [, , root, jobId, step, part, keptArg] = process.argv;
+const [, , root, jobId, step, part, keptArg, kind] = process.argv;
 const kept = keptArg ? JSON.parse(keptArg) : [];
 // Match purchase-start-child.mjs: override the continuation list only in startup readers.
 registerHooks({ resolve(name, context, next) {
@@ -16,7 +16,7 @@ const { signAnchorWrite } = await import('../../../dacs-seller/src/dacs/fixture-
 const { localAnchor } = await import('../../../dacs-seller/test/helpers/local-anchor-fixture.mjs');
 const { buyer, seller } = await import('../../../dacs-seller/test/helpers/protocol-fixture.mjs');
 const { finish } = await import('./purchase-start-delivery.mjs');
-const durable = await createSellerDurableState({ dir: join(root, 'seller'), integritySigner: { claim: seller.claim, sign: seller.signBytes },
+const durable = await createSellerDurableState({ twoSided: kind === 'two-sided', dir: join(root, 'seller'), integritySigner: { claim: seller.claim, sign: seller.signBytes },
   listingPin: { contentHash: contentHash({ test: 'listing' }) } });
 const stop = () => process.kill(process.pid, 'SIGKILL');
 if (step === 'recover') {

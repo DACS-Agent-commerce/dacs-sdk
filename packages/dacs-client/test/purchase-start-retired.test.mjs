@@ -1,5 +1,5 @@
-// The seller's start with a purchase that the host itself retired: retirement deletes the purchase's profile and keeps its payment rows
-// and seller records. Each case checks a copy of the closed host's own stores, with at most one record changed.
+// The ordinary host leaves these records to their own readers, including after retirement.
+// The start check itself must leave every copy unchanged. Test the directed payment separately.
 import '../../dacs-seller/test/helpers/kit-guard-fixture.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -7,8 +7,14 @@ import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writ
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { canonicalize } from '@kynesyslabs/dacs';
-import { SELLER_STATE_SIGNING_DOMAIN } from '../../dacs-seller/src/dacs/seller-durable-state.mjs';
+import { canonicalize, contentHash, generateCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
+import { buyer, seller } from '../../dacs-seller/test/helpers/protocol-fixture.mjs';
+import { createTwoSidedStore, startTwoSidedOrder } from '../../dacs-seller/test/helpers/two-sided-order.mjs';
+import { FIXTURE_PROFILE } from '../../dacs-seller/test/helpers/wire-authority-fixture.mjs';
+import { finish } from './helpers/purchase-start-delivery.mjs';
+import { twoSidedProfile } from './helpers/two-sided-order.mjs';
+import { createSellerDurableState, SELLER_STATE_SIGNING_DOMAIN } from '../../dacs-seller/src/dacs/seller-durable-state.mjs';
+import { requestIdentity } from '../../dacs-seller/src/dacs/seller-transport-body.mjs';
 import { checkSellerStart } from '../../dacs-seller/src/dacs/seller-start.mjs';
 import { digest, directory, edit, refusal, state, transport } from './helpers/purchase-start-files.mjs';
 
@@ -21,7 +27,7 @@ const count = (dir, table, column, job) => edit(transport(dir), db => db.prepare
 // A purchase the host retired after it ended as `ended`: delivered when `paid`, otherwise only proposed.
 async function retiredPurchase(t, { paid, ended }) {
   const purchase = await retireWith(t, nativePaymentWorld, { paid, ended });
-  assert.equal(count(purchase.w.dataDirectory, 'kit_purchase_profiles', 'job', purchase.job), 0);
+  assert.equal(count(purchase.w.dataDirectory, 'kit_purchase_profiles', 'job', purchase.job), paid ? 1 : 0);
   return purchase;
 }
 
@@ -74,8 +80,12 @@ function checks(t, w) {
     change?.(dir);
     return dir;
   };
-  const read = dir => { const before = digest(dir); try { checkSellerStart(dir); } finally { assert.deepEqual(digest(dir), before); } };
-  return { copy, starts: change => read(copy(change)), refuses: (expected, change, label) => assert.throws(() => read(copy(change)), expected, label) };
+  const starts = (change, label) => {
+    const dir = copy(change), before = digest(dir);
+    try { assert.deepEqual(checkSellerStart(dir), new Set(), label); }
+    finally { assert.deepEqual(digest(dir), before, label); }
+  };
+  return { copy, starts };
 }
 
 // The seller's own record of `job` in `table`, changed and signed again with the seller's key.
@@ -95,41 +105,40 @@ const paymentAnswerFiles = dir => {
     .filter(({ record }) => record.outcome?.textBytes !== undefined && of(record).status === 'payment-evidenced').map(file => ({ ...file, answer: of(file.record) }));
 };
 
-test('a retired, delivered purchase lets the seller start again, and one record less or another one refuses with its name', { timeout: 300_000 }, async t => {
+test('an ordinary delivered purchase leaves damaged retirement records to the seller readers', { timeout: 300_000 }, async t => {
   const { w, p, tx, job } = await retiredPurchase(t, { paid: true, ended: 'finalised' });
   await w.restart();
   const again = await p.claim(tx);
   assert.deepEqual([again.status, again.delivery?.status], ['payment-evidenced', 'delivered'], JSON.stringify(again));
   await w.restart();
   await w.host().close();
-  const { copy, starts, refuses } = checks(t, w), expected = named(job);
-  assert.ok(!expected.message.includes(job), 'the name is shortened');
+  const { copy, starts } = checks(t, w);
   starts();
 
-  // The seller's command prints the same text and changes nothing.
+  // This host fixture has no CLI configuration. Phase 0 reads it before taking a lock.
   const open = copy(inTransport('DELETE FROM kit_terminal_closures WHERE jobId = ?', job)), before = digest(open);
   const child = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--disable-warning=UNDICI-EHPA', worker, 'seller', open], { encoding: 'utf8' });
-  assert.deepEqual([child.stdout, child.stderr], ['', expected.message + '\n']);
+  assert.deepEqual([child.stdout, child.stderr], ['', '{"code":"seller_data_directory_unavailable","reason":"ENOENT"}\n']);
   assert.ok(child.status > 0);
   assert.deepEqual(digest(open), before);
 
-  // Without the retirement's own row the purchase has no profile and no explanation.
-  refuses(refusal, inTransport('DELETE FROM kit_slot_retirements WHERE job = ?', job), 'not retired');
-  refuses(refusal, inTransport('UPDATE kit_slot_retirements SET job_retired = 0 WHERE job = ?', job), 'only its context is retired');
+  // Neither the retirement row nor its absence makes this a two-sided order.
+  starts(inTransport('DELETE FROM kit_slot_retirements WHERE job = ?', job), 'not retired');
+  starts(inTransport('UPDATE kit_slot_retirements SET job_retired = 0 WHERE job = ?', job), 'only its context is retired');
 
-  refuses(expected, inTransport('DELETE FROM kit_terminal_closures WHERE jobId = ?', job), 'no closure');
-  refuses(expected, inTransport("UPDATE kit_terminal_closures SET state = 'aborted-by-other' WHERE jobId = ?", job), 'another closure');
-  refuses(expected, inState('DELETE FROM seller_jobs WHERE job = ?', job), 'a payment row and no delivery');
-  refuses(expected, inState('DELETE FROM seller_settlements WHERE job = ?', job), 'no settlement');
-  refuses(expected, inState("UPDATE seller_jobs SET value = replace(value, 'delivered', 'delivery') WHERE job = ?", job), 'an unreadable session');
-  refuses(expected, inState("UPDATE seller_settlements SET value = '{}' WHERE job = ?", job), 'an unreadable settlement');
-  refuses(expected, dir => rmSync(state(dir)), 'no seller state');
-  refuses(expected, dir => { for (const { path } of paymentAnswerFiles(dir)) if (path.endsWith('.done')) rmSync(path); }, 'no saved answer');
+  starts(inTransport('DELETE FROM kit_terminal_closures WHERE jobId = ?', job), 'no closure');
+  starts(inTransport("UPDATE kit_terminal_closures SET state = 'aborted-by-other' WHERE jobId = ?", job), 'another closure');
+  starts(inState('DELETE FROM seller_jobs WHERE job = ?', job), 'a payment row and no delivery');
+  starts(inState('DELETE FROM seller_settlements WHERE job = ?', job), 'no settlement');
+  starts(inState("UPDATE seller_jobs SET value = replace(value, 'delivered', 'delivery') WHERE job = ?", job), 'an unreadable session');
+  starts(inState("UPDATE seller_settlements SET value = '{}' WHERE job = ?", job), 'an unreadable settlement');
+  starts(dir => rmSync(state(dir)), 'no seller state');
+  starts(dir => { for (const { path } of paymentAnswerFiles(dir)) if (path.endsWith('.done')) rmSync(path); }, 'no saved answer');
 
-  refuses(expected, resigned(w, 'seller_jobs', job, body => { body.session.stage = 'delivery-ready'; }), 'the session says less than the answer');
-  refuses(expected, resigned(w, 'seller_jobs', job, body => { delete body.session.deliveryReady; }), 'the session has no delivery');
-  refuses(expected, resigned(w, 'seller_settlements', job, body => { body.contested = true; }), 'the settlement is contested');
-  refuses(expected, dir => {
+  starts(resigned(w, 'seller_jobs', job, body => { body.session.stage = 'delivery-ready'; }), 'the session says less than the answer');
+  starts(resigned(w, 'seller_jobs', job, body => { delete body.session.deliveryReady; }), 'the session has no delivery');
+  starts(resigned(w, 'seller_settlements', job, body => { body.contested = true; }), 'the settlement is contested');
+  starts(dir => {
     const files = paymentAnswerFiles(dir);
     assert.equal(files.length, 2);
     for (const { path, record, answer } of files) {
@@ -140,18 +149,18 @@ test('a retired, delivered purchase lets the seller start again, and one record 
   }, 'the answer names another delivery');
 });
 
-test('a retired purchase that never paid lets the seller start again, and a payment row refuses with its name', { timeout: 300_000 }, async t => {
+test('an ordinary unpaid retirement and a conflicting payment row do not stop the seller start', { timeout: 300_000 }, async t => {
   const { w, job } = await retiredPurchase(t, { paid: false, ended: 'aborted-by-self' });
   await w.restart();
   await w.host().close();
-  const { starts, refuses } = checks(t, w);
+  const { starts } = checks(t, w);
   starts();
-  refuses(refusal, inTransport('DELETE FROM kit_slot_retirements WHERE job = ?', job), 'not retired');
-  refuses(named(job), inTransport('DELETE FROM kit_terminal_closures WHERE jobId = ?', job), 'no closure');
+  starts(inTransport('DELETE FROM kit_slot_retirements WHERE job = ?', job), 'not retired');
+  starts(inTransport('DELETE FROM kit_terminal_closures WHERE jobId = ?', job), 'no closure');
   const paid = inTransport('INSERT INTO kit_payment_transactions(jobId, tx, operationId) VALUES (?, ?, ?)', job, '1'.repeat(64), 'TEST-operation');
-  refuses(named(job), paid, 'a payment row and no delivery');
-  refuses(named(job), dir => { paid(dir); inTransport("UPDATE kit_terminal_closures SET state = 'finalised' WHERE jobId = ?", job)(dir); }, 'only the closure says finalised');
-  refuses(named(job), resigned(w, 'seller_jobs', job, body => { body.session.commitCreatedAt = 1; }), 'the session has commitment work');
+  starts(paid, 'a payment row and no delivery');
+  starts(dir => { paid(dir); inTransport("UPDATE kit_terminal_closures SET state = 'finalised' WHERE jobId = ?", job)(dir); }, 'only the closure says finalised');
+  starts(resigned(w, 'seller_jobs', job, body => { body.session.commitCreatedAt = 1; }), 'the session has commitment work');
 });
 
 // Use the release's SDK, host, wallet fixture, journals and retirement code. Only
@@ -161,14 +170,17 @@ async function releaseHost(t) {
   const repo = fileURLToPath(new URL('../../../', import.meta.url));
   const parent = directory(t), cwd = join(parent, 'release'), archive = join(parent, 'release.tar');
   mkdirSync(cwd);
-  execFileSync('git', ['archive', '--output', archive, revision], { cwd: repo });
+  execFileSync('git', ['archive', '--output', archive, revision, '--', '.', ':(exclude)**/*.test.*', ':(exclude)docs', ':(exclude)examples'], { cwd: repo });
   execFileSync('tar', ['-xf', archive], { cwd });
   symlinkSync(join(repo, 'node_modules'), join(parent, 'node_modules'), 'junction');
   const scope = join(cwd, 'node_modules/@kynesyslabs');
   mkdirSync(scope, { recursive: true });
   symlinkSync(cwd, join(scope, 'dacs'), 'junction');
   for (const name of ['dacs-client', 'dacs-seller', 'dacs-node']) symlinkSync(join(cwd, 'packages', name), join(scope, name), 'junction');
-  execFileSync(process.execPath, [join(repo, 'node_modules/typescript/bin/tsc'), '-p', 'tsconfig.build.json'], { cwd });
+  // The released seller imports @kynesyslabs/dacs-node/secrets from the archived host build.
+  for (const project of ['tsconfig.build.json', 'packages/dacs-node/tsconfig.build.json']) {
+    execFileSync(process.execPath, [join(repo, 'node_modules/typescript/bin/tsc'), '-p', project, '--sourceMap', 'false', '--declarationMap', 'false'], { cwd });
+  }
   const load = name => import(pathToFileURL(join(cwd, 'packages/dacs-seller', name)));
   await load('test/helpers/kit-guard-fixture.mjs');
   const { nativePaymentWorld: world } = await load('test/helpers/native-payment-wire-fixture.mjs');
@@ -194,7 +206,7 @@ test('startup reads retired orders written by the released TP-1 seller', { timeo
     const { w, p, job } = await retireWith(t, world, { paid: true, ended: 'finalised', retry: true });
     await w.host().close();
     assert.deepEqual([w.deliverableWrites(p), w.deliveryEvidenceWrites(p)], [1, 1]);
-    const { starts, refuses, copy } = checks(t, w), dir = copy();
+    const { starts, copy } = checks(t, w), dir = copy();
     const ready = edit(state(dir), db => JSON.parse(db.prepare('SELECT value FROM seller_jobs WHERE job=?').get(job).value).payload.body.session.deliveryReady);
     const done = paymentAnswerFiles(dir).find(file => file.path.endsWith('.done'));
     assert.equal(done.record.attempt, 1);
@@ -205,10 +217,10 @@ test('startup reads retired orders written by the released TP-1 seller', { timeo
     assert.deepEqual(receipt.blockRef, ready.anchorReceipt.blockRef);
     starts();
     const changed = change => changePaymentAnswer(answer => change(answer.delivery.anchorReceipt));
-    refuses(named(job), changed(r => { r.observedAt++; }), 'time disagrees with its proof');
-    refuses(named(job), changed(r => { r.transactionRef.value = 'b'.repeat(64); }), 'another transaction');
-    refuses(named(job), changed(r => { r.blockRef.id = 'c'.repeat(64); }), 'another block');
-    refuses(named(job), changed(r => {
+    starts(changed(r => { r.observedAt++; }), 'time disagrees with its proof');
+    starts(changed(r => { r.transactionRef.value = 'b'.repeat(64); }), 'another transaction');
+    starts(changed(r => { r.blockRef.id = 'c'.repeat(64); }), 'another block');
+    starts(changed(r => {
       const proof = JSON.parse(Buffer.from(r.evidence.value, 'base64url').toString('utf8'));
       proof.chainIdentity = 'd'.repeat(64);
       r.evidence.value = Buffer.from(canonicalize(proof)).toString('base64url');
@@ -224,19 +236,19 @@ test('startup reads retired orders written by the released TP-1 seller', { timeo
     await w.host().close();
     assert.equal(count(w.dataDirectory, 'peer_jobs', 'job', job), 1);
     assert.equal(count(w.dataDirectory, 'kit_slot_retirements', 'job', job), 0);
-    const { starts, refuses } = checks(t, w);
+    const { starts } = checks(t, w);
     starts();
-    refuses(named(job), inTransport('DELETE FROM peer_jobs WHERE job=?', job), 'missing peer');
-    refuses(named(job), inTransport('UPDATE peer_jobs SET context=? WHERE job=?', '{}', job), 'different peer identity');
-    refuses(named(job), inTransport('DELETE FROM kit_payment_transactions WHERE jobId=?', job), 'missing payment');
-    refuses(named(job), changePaymentAnswer(a => { delete a.delivery.anchorReceipt; }), 'missing Deliverable receipt');
-    if (closed) refuses(named(job), inTransport('UPDATE kit_terminal_closures SET state=? WHERE jobId=?', 'aborted-by-self', job), 'conflicting closure');
+    starts(inTransport('DELETE FROM peer_jobs WHERE job=?', job), 'missing peer');
+    starts(inTransport('UPDATE peer_jobs SET context=? WHERE job=?', '{}', job), 'different peer identity');
+    starts(inTransport('DELETE FROM kit_payment_transactions WHERE jobId=?', job), 'missing payment');
+    starts(changePaymentAnswer(a => { delete a.delivery.anchorReceipt; }), 'missing Deliverable receipt');
+    if (closed) starts(inTransport('UPDATE kit_terminal_closures SET state=? WHERE jobId=?', 'aborted-by-self', job), 'conflicting closure');
   });
 
   await t.test('published with every receipt, including at transport open without a payment reader', async t => {
     const { w, job, beforeDelivery } = await retireWith(t, world, { paid: true, ended: 'finalised' });
     await w.host().close();
-    const { starts, refuses, copy } = checks(t, w), expected = named(job);
+    const { starts, copy } = checks(t, w);
     const dir = copy();
     assert.equal(count(dir, 'kit_purchase_profiles', 'job', job), 1);
     const session = edit(state(dir), db => JSON.parse(db.prepare('SELECT value FROM seller_jobs WHERE job=?').get(job).value).payload.body.session);
@@ -249,62 +261,62 @@ test('startup reads retired orders written by the released TP-1 seller', { timeo
 
     const change = fn => resigned(w, 'seller_jobs', job, ({ session }) => fn(session));
     const payment = s => s.phaseResults[s.nativeEvidenceWork.intake.phaseIndex].result;
-    refuses(expected, change(s => { delete s.nativeEvidenceWork.nativeReceipt; }), 'missing payment receipt');
-    refuses(expected, change(s => { delete payment(s).anchorReceipt; }), 'missing phase receipt');
-    refuses(expected, change(s => { payment(s).anchorReceipt.writer = 'another'; }), 'different phase receipt');
-    refuses(expected, change(s => { delete s.deliveryReady.anchorReceipt; }), 'missing Deliverable receipt');
-    refuses(expected, change(s => { delete s.deliveryEvidenceWork.receipt; }), 'missing publication receipt');
-    refuses(expected, change(s => { s.deliveryEvidenceWork.receipt.evidence.value = 'unreadable'; }), 'corrupt publication proof');
-    refuses(expected, change(s => { delete s.deliveryEvidenceWork; s.stage = 'delivery-ready'; }), 'discarded publication');
+    starts(change(s => { delete s.nativeEvidenceWork.nativeReceipt; }), 'missing payment receipt');
+    starts(change(s => { delete payment(s).anchorReceipt; }), 'missing phase receipt');
+    starts(change(s => { payment(s).anchorReceipt.writer = 'another'; }), 'different phase receipt');
+    starts(change(s => { delete s.deliveryReady.anchorReceipt; }), 'missing Deliverable receipt');
+    starts(change(s => { delete s.deliveryEvidenceWork.receipt; }), 'missing publication receipt');
+    starts(change(s => { s.deliveryEvidenceWork.receipt.evidence.value = 'unreadable'; }), 'corrupt publication proof');
+    starts(change(s => { delete s.deliveryEvidenceWork; s.stage = 'delivery-ready'; }), 'discarded publication');
     const paid = JSON.parse(beforeDelivery.value).payload.body.session;
     assert.ok(paid.nativeEvidenceWork.nativeReceipt);
     assert.equal(paid.deliveryReady, undefined);
-    refuses(expected, inState('UPDATE seller_jobs SET revision=?, value=? WHERE job=?', beforeDelivery.revision, beforeDelivery.value, job), 'paid without delivery');
-    refuses(expected, change(s => { s.nativeEvidenceWork.deliveryFirst = false; }), 'only one flow mark');
-    refuses(expected, change(s => { s.nativeEvidenceWork.deliveryEvidenceRequired = null; }), 'null is not absence');
-    refuses(expected, change(s => { delete s.nativeEvidenceWork.deliveryEvidenceRecord; }), 'wrong release marker');
-    refuses(expected, change(s => { s.nativeEvidenceWork.publicSignedProjectionJson = '{'; }), 'unreadable projection');
-    refuses(expected, inTransport('DELETE FROM kit_payment_transactions WHERE jobId=?', job), 'missing payment');
-    refuses(expected, inTransport('DELETE FROM kit_purchase_profiles WHERE job=?', job), 'missing release profile');
-    refuses(expected, inTransport('UPDATE kit_payment_transactions SET operationId=? WHERE jobId=?', 'different', job), 'other operation');
-    refuses(expected, inTransport('DELETE FROM kit_terminal_closures WHERE jobId=?', job), 'no final closure');
-    refuses(expected, inTransport('DELETE FROM kit_slot_retirements WHERE job=?', job), 'neither peer nor retirement');
-    refuses(expected, inState('DELETE FROM seller_settlements WHERE job=?', job), 'missing settlement');
-    refuses(expected, resigned(w, 'seller_settlements', job, s => { s.claims[0].phaseIndex++; }), 'another phase');
-    refuses(expected, inState('DELETE FROM seller_effects WHERE id=?', 'signature:' + session.deliveryEvidenceSigning.bytesHash), 'missing signed effect');
-    refuses(expected, changePaymentAnswer(answer => { delete answer.delivery.evidenceReceipt; }), 'no publication answer');
-    refuses(expected, changePaymentAnswer(answer => { delete answer.anchorReceipt; }), 'no payment answer receipt');
-    refuses(expected, dir => rmSync(join(dir, 'seller/sdk-receipts/seller-receipts.json')), 'no permit store');
+    starts(inState('UPDATE seller_jobs SET revision=?, value=? WHERE job=?', beforeDelivery.revision, beforeDelivery.value, job), 'paid without delivery');
+    starts(change(s => { s.nativeEvidenceWork.deliveryFirst = false; }), 'only one flow mark');
+    starts(change(s => { s.nativeEvidenceWork.deliveryEvidenceRequired = null; }), 'null is not absence');
+    starts(change(s => { delete s.nativeEvidenceWork.deliveryEvidenceRecord; }), 'wrong release marker');
+    starts(change(s => { s.nativeEvidenceWork.publicSignedProjectionJson = '{'; }), 'unreadable projection');
+    starts(inTransport('DELETE FROM kit_payment_transactions WHERE jobId=?', job), 'missing payment');
+    starts(inTransport('DELETE FROM kit_purchase_profiles WHERE job=?', job), 'missing release profile');
+    starts(inTransport('UPDATE kit_payment_transactions SET operationId=? WHERE jobId=?', 'different', job), 'other operation');
+    starts(inTransport('DELETE FROM kit_terminal_closures WHERE jobId=?', job), 'no final closure');
+    starts(inTransport('DELETE FROM kit_slot_retirements WHERE job=?', job), 'neither peer nor retirement');
+    starts(inState('DELETE FROM seller_settlements WHERE job=?', job), 'missing settlement');
+    starts(resigned(w, 'seller_settlements', job, s => { s.claims[0].phaseIndex++; }), 'another phase');
+    starts(inState('DELETE FROM seller_effects WHERE id=?', 'signature:' + session.deliveryEvidenceSigning.bytesHash), 'missing signed effect');
+    starts(changePaymentAnswer(answer => { delete answer.delivery.evidenceReceipt; }), 'no publication answer');
+    starts(changePaymentAnswer(answer => { delete answer.anchorReceipt; }), 'no payment answer receipt');
+    starts(dir => rmSync(join(dir, 'seller/sdk-receipts/seller-receipts.json')), 'no permit store');
   });
 
   await t.test('an explicit deferral is the only finish without publication', async t => {
     const { w, job } = await retireWith(t, deferred, { paid: true, ended: 'finalised', deferred: true });
     await w.host().close();
-    const { starts, refuses } = checks(t, w);
+    const { starts } = checks(t, w);
     starts();
-    refuses(named(job), changePaymentAnswer(answer => { delete answer.delivery.evidencePublication; }), 'missing decision');
-    refuses(named(job), changePaymentAnswer(answer => { answer.delivery.evidencePublication = 'held-readback-only'; }), 'held');
-    refuses(named(job), resigned(w, 'seller_jobs', job, ({ session }) => { session.deliveryEvidenceWork = {}; }), 'unfinished publication');
+    starts(changePaymentAnswer(answer => { delete answer.delivery.evidencePublication; }), 'missing decision');
+    starts(changePaymentAnswer(answer => { answer.delivery.evidencePublication = 'held-readback-only'; }), 'held');
+    starts(resigned(w, 'seller_jobs', job, ({ session }) => { session.deliveryEvidenceWork = {}; }), 'unfinished publication');
   });
 
-  await t.test('unpaid with its closure, and refused without it', async t => {
+  await t.test('ordinary unpaid purchase with and without its closure', async t => {
     const { w, job } = await retireWith(t, world, { paid: false, ended: 'aborted-by-self' });
     await w.host().close();
-    const { starts, refuses } = checks(t, w);
+    const { starts } = checks(t, w);
     starts();
-    refuses(named(job), inTransport('DELETE FROM kit_terminal_closures WHERE jobId=?', job), 'no closure');
+    starts(inTransport('DELETE FROM kit_terminal_closures WHERE jobId=?', job), 'no closure');
   });
 });
 
-test('a current payment with a retained peer cannot lose its flow marks', { timeout: 300_000 }, async t => {
+test('an ordinary payment with a retained peer starts without flow marks', { timeout: 300_000 }, async t => {
   const w = await nativePaymentWorld(t, { contextSessionState: () => null }), p = await w.purchase();
   const answer = await p.claim(p.pay());
   assert.deepEqual([answer.status, answer.delivery?.status], ['payment-evidenced', 'delivered']);
   await w.host().close();
   assert.equal(count(w.dataDirectory, 'peer_jobs', 'job', p.jobId), 1);
-  const { starts, refuses } = checks(t, w);
+  const { starts } = checks(t, w);
   starts();
-  refuses(named(p.jobId), resigned(w, 'seller_jobs', p.jobId, ({ session }) => {
+  starts(resigned(w, 'seller_jobs', p.jobId, ({ session }) => {
     const work = session.nativeEvidenceWork;
     assert.deepEqual([typeof work.deliveryFirst, typeof work.deliveryEvidenceRequired], ['boolean', 'boolean']);
     delete work.deliveryFirst;
@@ -312,15 +324,54 @@ test('a current payment with a retained peer cannot lose its flow marks', { time
   }), 'current work with both marks removed');
 });
 
-test('a current retired payment with both flow marks removed stays open', { timeout: 300_000 }, async t => {
+test('an ordinary retired payment starts without flow marks', { timeout: 300_000 }, async t => {
   const { w, job } = await retireWith(t, nativePaymentWorld, { paid: true, ended: 'finalised' });
   await w.host().close();
-  const { starts, refuses } = checks(t, w);
+  const { starts } = checks(t, w);
   starts();
-  refuses(named(job), resigned(w, 'seller_jobs', job, ({ session }) => {
+  starts(resigned(w, 'seller_jobs', job, ({ session }) => {
     assert.equal(typeof session.nativeEvidenceWork.deliveryFirst, 'boolean');
     assert.equal(typeof session.nativeEvidenceWork.deliveryEvidenceRequired, 'boolean');
     delete session.nativeEvidenceWork.deliveryFirst;
     delete session.nativeEvidenceWork.deliveryEvidenceRequired;
   }), 'both flow marks removed');
+});
+
+// Use a signed opening and the settled Vet admission before signing the payment. Check a
+// retained peer and a retired order independently of the ordinary host's wire revision.
+for (const retired of [false, true]) test('missing flow marks stop a two-sided payment ' + (retired ? 'after retirement' : 'with a retained peer'), async t => {
+  const dir = directory(t), job = generateCanonicalJobId(), profile = twoSidedProfile(FIXTURE_PROFILE);
+  const listingPin = { contentHash: contentHash({ test: 'listing' }) };
+  const order = { jobId: job, buyer: buyer.claim, seller: seller.claim, listingPin, profile };
+  mkdirSync(join(dir, 'transport'), { mode: 0o700 });
+  const store = createTwoSidedStore({ path: transport(dir) });
+  try { startTwoSidedOrder(store, order, Date.now()); } finally { store.close(); }
+  const durable = await createSellerDurableState({ dir: join(dir, 'seller'), listingPin, signaturesNameJob: true,
+    integritySigner: { claim: seller.claim, sign: seller.signBytes } });
+  let agreementHash;
+  try {
+    await durable.withJob(job, () => {
+      const bytes = Buffer.from('TEST-proposal-' + job), key = 'signature:' + sha256Hex(bytes);
+      durable.signOnce(key, bytes, seller.signBytes);
+      agreementHash = finish(dir, durable, job, key, 'delivered', undefined, { recordPayment: true }).authorization.agreementHash;
+    });
+  } finally { durable.close(); }
+  edit(transport(dir), db => {
+    if (retired) {
+      db.prepare('INSERT INTO kit_slot_retirements (job, job_retired) VALUES (?, 1)').run(job);
+      db.prepare('INSERT INTO kit_terminal_closures VALUES (?, ?, ?, ?)').run(job, 'finalised', 0, 'cleanup');
+    } else db.prepare('INSERT INTO peer_jobs VALUES (?, ?)').run(job, canonicalize(requestIdentity({ ...order, agreementHash })));
+  });
+  const read = () => checkSellerStart(dir, [profile.revision]);
+  assert.deepEqual(read(), new Set());
+  resigned({ sellerKey: { sign: seller.signBytes } }, 'seller_jobs', job, ({ session }) => {
+    const work = session.nativeEvidenceWork;
+    assert.deepEqual([typeof work.deliveryFirst, typeof work.deliveryEvidenceRequired], ['boolean', 'boolean']);
+    delete work.deliveryFirst;
+    delete work.deliveryEvidenceRequired;
+  })(dir);
+  const before = digest(dir), expected = named(job);
+  assert.ok(!expected.message.includes(job), 'the name is shortened');
+  assert.throws(read, expected);
+  assert.deepEqual(digest(dir), before);
 });

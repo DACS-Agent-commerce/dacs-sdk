@@ -619,7 +619,8 @@ test('refuses origins that are not public endpoints and requests that are not se
 
 test('four session routes use the pinned HTTPS connector with bounded requests', async (t) => {
   const sessionPaths = ['/dacs/v1/sessions/begin', '/dacs/v1/sessions/bootstrap', '/dacs/v1/sessions/identity', '/dacs/v1/sessions/commands'];
-  assert.deepEqual(Object.values(DACS_SELLER_SESSION_PATHS), sessionPaths);
+  // The list also names the lost-reply path. Only a two-sided order asks it; an ordinary user sees the name in this list and no route for it.
+  assert.deepEqual(Object.values(DACS_SELLER_SESSION_PATHS), [...sessionPaths, '/dacs/v1/sessions/replies']);
   const atCap = new Uint8Array(64 * 1024).fill(0x20);
   const overCap = new Uint8Array(64 * 1024 + 1).fill(0x20);
   const seller = await startSeller(t, leaves.valid, (socket) => reply(socket, 200, {}, 'ok'));

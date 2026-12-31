@@ -14,6 +14,7 @@ const hook = registerHooks({ load(url, context, next) {
   return next(url, context);
 } });
 const { accountingFixture, JOB, JOB2, SELLER, BUYER, PIN } = await import('./helpers/reservation-accounting-fixture.mjs');
+const { ORDINARY_PROFILE } = await import('./helpers/wire-authority-fixture.mjs');
 const { integrityRoleOf } = await import('./helpers/agent-signing.mjs');
 const { createSellerDurableState } = await import('../src/dacs/seller-durable-state.mjs');
 const { sellerStoreInternals } = await import('../src/dacs/seller-transport-auth.mjs');
@@ -24,6 +25,8 @@ const { twoSidedProfile } = await import('../src/dacs/session-admission.mjs');
 const { isEvidenceMissing } = await import('../src/dacs/seller-unsigned-step.mjs');
 const { paymentEvidenceProblem } = await import('../src/dacs/payment-evidence-retry.mjs');
 const { PASSIVE_RETAINED_READ } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
+const { hasEveryPaymentRecord, missingDeliveryRecords } = await import('../src/dacs/payment-phase.mjs');
+const { withDeliveryCheck } = await import('../src/dacs/seller-payment-resume.mjs');
 hook.deregister();
 
 // As in native-payment-stage, run the agent functions with counted capabilities.
@@ -31,7 +34,9 @@ hook.deregister();
 const source = ts.createSourceFile('agent.mjs', readFileSync(new URL('../src/dacs/seller-agent.mjs', import.meta.url), 'utf8'), ts.ScriptTarget.Latest);
 const body = source.statements.find(node => node.name?.text === 'createSellerAgent').body;
 const functions = ['recoveryCall', 'resume', 'openProblem', 'readOpenDelivery', 'readDeliveryFirst', 'finishOpenDelivery',
-  'submitPayment', 'submitNativePaymentEvidence', 'finishPaidDelivery', 'reduceNativeEvidenceWork', 'drivesDeliveryEvidence', 'finishDeliveryEvidence'];
+  'submitPayment', 'submitNativePaymentEvidence', 'finishPaidDelivery', 'reduceNativeEvidenceWork', 'drivesDeliveryEvidence', 'finishDeliveryEvidence',
+  'advanceNativePayment', 'recoverPaidDelivery', 'readsDiffered', 'paymentRecheck', 'candidateMatches', 'sameNativeDeliveryReceipt',
+  'sameNativeEvidenceProjection', 'retainedNativeEvidenceProjection'];
 function find(node, name) {
   if ((ts.isFunctionDeclaration(node) && node.name?.text === name) ||
       (ts.isVariableStatement(node) && node.declarationList.declarations.some(d => d.name.getText(source) === name))) return node;
@@ -39,27 +44,30 @@ function find(node, name) {
 }
 const code = functions.map(name => find(body, name).getText(source)).join("\n");
 
+const EVIDENCE = { deliverableContentHash: 'hash', signature: { value: 'signature' } };
+const deliveryReceipt = jobId => ({ job: jobId, transactionRef: { value: 'delivery ' + jobId } });
+
 async function world(t, enabled) {
   const f = await accountingFixture(t);
   const options = { dir: join(f.dir, 'seller'), integritySigner: integrityRoleOf({ claim: SELLER.claim, sign: SELLER.signBytes }), listingPin: PIN, twoSided: false };
   let durable = await createSellerDurableState(options);
   t.after(() => durable.close());
   const events = [], controls = {};
-  const seed = async (jobId, completed = false) => {
+  const seed = async (jobId, completed = false, ordinary = false) => {
     const store = sellerStoreInternals(f.store());
     const input = completed && await f.payment(jobId);
-    store.transaction(() => store.keepPurchaseProfileWithin(jobId, f.payload().profile));
+    store.transaction(() => store.keepPurchaseProfileWithin(jobId, ordinary ? ORDINARY_PROFILE : f.payload().profile));
     if (completed) {
       const effect = await f.reserve(input);
       completeWireEffect(f.journal, effect, { status: 200, text: '{}' });
     }
     await durable.withJob(jobId, () => durable.saveSession({
-      jobId, twoSidedProfile: true, stage: 'delivery-ready', buyerBundle: { presentedBy: BUYER.claim },
-      deliveryReady: { evidence: { deliverableContentHash: 'hash' }, evidenceHash: 'hash' },
+      jobId, ...(!ordinary && { twoSidedProfile: true }), stage: 'delivery-ready', buyerBundle: { presentedBy: BUYER.claim },
+      deliveryReady: { evidence: EVIDENCE, evidenceHash: 'hash', anchorReceipt: deliveryReceipt(jobId), paymentPermitId: 'permit' },
       commitment: { record: {} }, agreementAnchor: {},
       nativeEvidenceWork: { agreementHash: 'hash', commitmentHash: 'hash', deliveryFirst: true, deliveryEvidenceRecord: 1, deliveryEvidenceRequired: enabled,
         txHash: 'tx', payerPayingKey: BUYER.claim, evidenceSignRecord: 1, journalVersion: 1, walletJournal: 'wallet',
-        anchorAttempts: 0, anchorOutcome: 'not-sent', intake: { permitId: 'permit' } },
+        anchorAttempts: 0, anchorOutcome: 'not-sent', intake: { permitId: 'permit', settlementId: 'settled' } },
       ...(enabled && { deliveryEvidenceWork: { evidenceHash: 'hash', address: jobId } }),
     }));
   };
@@ -76,6 +84,26 @@ async function world(t, enabled) {
         { disposition: 'present', receipt: { job: session.jobId }, signedProjection: {} };
     };
     const dependencies = {
+      // These orders read no Vet record.
+      runVetStep: run => run(), commitOnSignature: false,
+      recordPaymentPhase(session, _work, receipt) { session.phaseResults = [{ result: receipt ? { anchorReceipt: receipt, attestationRef: {} } : {} }]; },
+      // The recovery of a paid delivery reads the SDK checkpoint and both wallet journals. None of these can write.
+      missingDeliveryRecords, hasEveryPaymentRecord, withDeliveryCheck, isPendingPaymentAnswer: answer => answer?.status === 'held',
+      openDeliveryAnswers: new WeakSet(), savedScopes: new WeakMap(), paidReadbacks: new WeakSet(), RETAINED_READBACK_FAILURES: new Set(),
+      SellerAgentError: class extends Error {}, DELIVERY_READS_DIFFER: 'delivery_reads_differ',
+      fulfilmentStore: {}, listing: {}, pin: PIN, protocolSupport: () => ({ phases: { delivery: 1 } }),
+      getDeliveryFinalisationStatus: async () => ({ milestone: 'delivery-ready' }), paymentEvidenceAddress: id => id,
+      deliverableJournal: { journalId: 'wallet', readSignedProjection: async ({ logicalAddress: jobId }) => ({ hash: 'delivery ' + jobId,
+        content: { data: [null, { data: { jobId, agreementHash: 'hash', settlementId: 'settled' }, metadata: { deliveryBinding: { fulfilmentId: 'one', payloadHash: 'hash' } } }] } }) },
+      nativeDeliveryBinding: (_session, _report, fulfilmentId) => ({ fulfilmentId, payloadHash: 'hash' }), reportProblem: () => null,
+      readNativeDemDelivery: async (_delivery, { jobId, report }, mode) => {
+        events.push(['delivery read', mode.resend]);
+        return { status: 'present', artifact: report, receipt: deliveryReceipt(jobId) };
+      },
+      verifyNativeDemDeliveryReceipt: async () => 'valid', fulfilmentAuditSource: () => ({}), nativeDeliverySubstrate: 'fixture',
+      runSdkDeliveryReady: async ({ jobId }) => ({ status: 'delivery-ready', ready: { finalisation: {},
+        result: { fulfilmentId: 'one', logicalAddress: jobId, anchorReceipt: deliveryReceipt(jobId), evidence: EVIDENCE, evidenceHash: 'hash' } } }),
+      signingBytesFor: () => ({ ok: true, value: { bytes: 'bytes' } }), isSettlementEvidence: () => true, deliverySignature: () => 'signature',
       durable, sessions, ownFinish, deliverySweep, PASSIVE_RETAINED_READ, paymentEvidenceProblem, isEvidenceMissing,
       restore: session => sessions.set(session.jobId, session), sessionFor: id => sessions.get(id), sessionView: s => s,
       twoSidedOrder: id => twoSidedProfile(f.store().challenges.purchaseProfile(id)),
@@ -89,19 +117,19 @@ async function world(t, enabled) {
         events.push(['delivery read', mode?.resend]);
         return { problem: controls.problem };
       },
-      walletJournal: { journalId: 'wallet' }, waitsForBuyerApproval: () => false,
+      walletJournal: { journalId: 'wallet', readSignedProjection: async () => ({}) }, waitsForBuyerApproval: () => false,
       checkNativePaymentWork: async () => null, deliveryIsUnsigned: async () => false, unsignedCreate: async () => true,
       ensureNativePaymentEvidence(session) { events.push(['file', session.jobId]); controls.missing = false; },
       heldNativeEvidence: (_work, read) => read, nativeEvidenceResponse: (_work, result) => result,
       preparedDelivery: { sessionEnded: () => false }, allowWork() {}, nativeArtifactAnchor: {},
       deliverableAddress: id => id, deliveryEvidenceAddress: id => id, claim: SELLER.claim, contentHash: () => 'hash', sha256Hex: () => 'hash',
       canonicalize: JSON.stringify, isNativeDeliveryEvidence: () => true, signedFixtureRef() {}, ed25519Deps: {},
-      agreementTerms: () => ({ price: {} }), verifySettlementEvidence: () => ({ decision: 'pass' }),
+      agreementTerms: () => ({ price: {}, paymentPhaseIndex: 0 }), verifySettlementEvidence: () => ({ decision: 'pass' }),
       jobCreatePass() {}, unusedResumeFor: () => false, PAYMENT_PATHS: [], heldFor: () => () => true,
       mayPublishAgain: () => false, canContinueCreate: () => false,
       readRetainedBounded: (_anchor, query, mode) => {
         events.push(['evidence read', mode.resend]);
-        return { status: 'present', artifact: { deliverableContentHash: 'hash' }, receipt: { job: query.logicalAddress } };
+        return { status: 'present', artifact: EVIDENCE, receipt: { job: query.logicalAddress } };
       },
       readAdmissionCapability: () => 'valid',
     };
@@ -140,6 +168,15 @@ test('after delivery the seller recovers the payment receipt without delivery pu
   await (await w.restart())();
   assert.deepEqual(w.events.filter(([event]) => event === 'file'), [['file', JOB2]]);
   assert.ok(w.events.every(([event, resend]) => event === 'file' || resend === false));
+});
+
+test('an ordinary payment that no kept command asks about is left as it was saved', async t => {
+  const w = await world(t, false);
+  await w.seed(JOB, false, true);
+  const saved = JSON.stringify(w.read(JOB));
+  await (await w.restart())();
+  assert.equal(JSON.stringify(w.read(JOB)), saved);
+  assert.deepEqual(w.events, []);
 });
 
 test('a saved delivery evidence receipt is recovered passively even when a buyer wins the next job first', async t => {

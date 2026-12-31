@@ -1,3 +1,4 @@
+import { inTransaction } from './sqlite-engine-floor.mjs';
 await import('../../../../test/wire/privateProfile.mjs');
 const { world, at } = await import('./two-sided-service.mjs');
 
@@ -7,7 +8,7 @@ const { id } = w.seed('approved', { end: at + 600_000 });
 const receipt = w.protocol.assertSellerReceiptReservation;
 w.protocol.assertSellerReceiptReservation = () => {
   receipt();
-  if (!w.db.isTransaction) return;
+  if (!inTransaction(w.db)) return;
   if (gate === 'time') w.time = at + 200_000;
   if (gate === 'proof') w.proof = false;
   if (gate === 'lane') w.coordinates.unresolvedForSender = () => [{ operationId: 'other', status: 'payment_uncertain' }];

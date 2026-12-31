@@ -359,6 +359,8 @@ for (const write of Object.keys(WRITES)) {
 }
 
 
+// As in Phase 0, only the retained write's own blocks end it: the other transaction and the account number are never read.
+const readsNothingElse = (node, message) => assert.deepEqual(node.requests.filter((name) => ['status other', 'body other', 'number'].includes(name)), [], message);
 async function checkOther(c, tx, node, message) {
   if (tx.content.type === 'native') return assertHeld({ c, tx }, node.hash, message);
   return assertStorageReleased(c, tx, node, message);
@@ -402,7 +404,7 @@ for (const write of Object.keys(WRITES)) {
     for (const [form, prefix] of [['over the hash', BARE], ['over the chain id and the hash', PREFIXED]]) {
       const { c, tx, node } = await retained(t, write, { held: prefix });
       await checkOther(c, tx, node, form);
-      assert.deepEqual(node.requests.slice(0, 5), write === 'a payment' ? [] : ['identity', 'status other', 'body other', 'block', 'network'], form);
+      assert.deepEqual(node.requests.slice(0, 5), ['identity', 'status own', 'network', 'head', ...(write === 'a payment' ? [] : ['identity'])], form);
     }
   });
 
@@ -422,7 +424,8 @@ for (const write of Object.keys(WRITES)) {
       await keepOwn(world, node.signed());
       node.requests.length = 0;
       await checkOther(c, tx, node, name);
-      assert.equal(node.requests.includes('network'), false, `${name}: no chain id is needed`);
+      assert.deepEqual(node.requests.slice(0, 4), ['identity', 'status own', 'network', 'head'], name);
+      readsNothingElse(node, name);
     }
   });
 
@@ -486,12 +489,12 @@ for (const write of Object.keys(WRITES)) {
     // A further row of the wallet carries a signature for the other chain id.
     await keepOwn(world, signedTransaction(nativePaymentContent({ from: node.address, to: STRANGER, amount: '9', nonce: NUMBER - 1, timestamp: NOW }), signHex, domainPrefix(OTHER_CHAIN_ID)));
     for (const chainId of [CHAIN_ID, OTHER_CHAIN_ID]) {
-      node.network = envelope(200, networkInfo(true, chainId), null);
+      node.network = envelope(200, releaseNetworkInfo(true, chainId), null);
       await assertHeld(world, node.hash, `the node names ${chainId}`);
     }
     node.prefix = PREFIXED;
     await assertHeld(world, node.hash, 'the node names another chain id than the retained write was signed for');
-    node.network = envelope(200, networkInfo(true, CHAIN_ID), null);
+    node.network = envelope(200, releaseNetworkInfo(true, CHAIN_ID), null);
     await checkOther(c, tx, node, 'the same chain id');
   });
 
@@ -584,7 +587,7 @@ test('a payment remains held even when another signing key has a signature of th
     await assertHeld(world, node.hash, name);
     node.serve = (answer) => answer;
     await checkOther(c, tx, node, 'the same call after the right answer');
-    assert.deepEqual(node.requests, [], 'a competing payment requires no reads');
+    readsNothingElse(node, 'a competing payment requires no reads');
   });
   for (const [held, other, network] of [[BARE, PREFIXED, activeFrom(BLOCK + 1)], [PREFIXED, BARE, activeFrom(BLOCK)]]) {
     const world = await retained(t, 'a payment', { held, other, network }), { node } = world;

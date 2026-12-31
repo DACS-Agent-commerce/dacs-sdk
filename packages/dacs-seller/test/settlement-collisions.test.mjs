@@ -1,47 +1,31 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdirSync,mkdtempSync,readFileSync,rmSync} from 'node:fs';
+import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-await import('../../../test/wire/privateProfile.mjs');
-const {canonicalize,paymentEvidenceAddress,sha256Hex}=await import('@kynesyslabs/dacs');
-const {openWireRequestJournal}=await import('@kynesyslabs/dacs/wire');
-const {seller}=await import('./helpers/protocol-fixture.mjs');
-const {TEST_BINDING}=await import('./helpers/agent-signing.mjs');
-const {deliveryPin,saveDelivery}=await import('./helpers/capacity-delivery.mjs');
-const {createSellerTransportStore,sellerStoreInternals}=await import('../src/dacs/seller-transport-auth.mjs');
+import {canonicalize,paymentEvidenceAddress,sha256Hex} from '@kynesyslabs/dacs';
+import {key} from './helpers/d5-http-fixture.mjs';
 const {createSellerDurableState}=await import('../src/dacs/seller-durable-state.mjs');
 const {deliverableAddress,deliveryEvidenceAddress}=await import('../src/dacs/purchase-protocol.mjs');
 const JOBS=['01ARZ3NDEKTSV4RRFFQ69G5FAW','01ARZ3NDEKTSV4RRFFQ69G5FAX'];
 for(const jobs of [JOBS,[...JOBS].reverse()])test(`the first job to claim a settlement keeps it and the other job's claim is refused in order ${jobs.join(',')}, including after a restart`,async()=>{
- const root=mkdtempSync(join(tmpdir(),'seller-collision-')),dir=join(root,'seller');
- const open=()=>createSellerDurableState({dir,integritySigner:{claim:seller.claim,sign:seller.signBytes},listingPin:deliveryPin});
- const txHash=sha256Hex('one-tx'),settlementId='demos:'+txHash;
- let store=await open();
+ const dir=mkdtempSync(join(tmpdir(),'seller-collision-')),signer=key(),listingPin={listingId:'collision',version:1,contentHash:'a'.repeat(64)};
+ const first={phaseIndex:0,jobId:jobs[0],evidenceHash:'b'.repeat(64)},second={phaseIndex:0,jobId:jobs[1],evidenceHash:'c'.repeat(64)};
+ let store=await createSellerDurableState({dir,integritySigner:signer,listingPin});
  try{
   store.retainContext({admittedAt:1800000000000,validation:{disposition:'verified'}});
-  mkdirSync(join(root,'transport'),{mode:0o700});
-  const transport=createSellerTransportStore({path:join(root,'transport','transport.sqlite'),contextRecords:undefined});
-  try{
-   const {transaction,keepPurchaseProfileWithin}=sellerStoreInternals(transport);
-   transaction(()=>{for(const jobId of jobs)keepPurchaseProfileWithin(jobId,TEST_BINDING.profile);});
-  }finally{transport.close();}
-  const wire=join(root,'wire-journal');
-  mkdirSync(wire,{mode:0o700});
-  assert.equal(store.keptSettlementClaim(settlementId),null);
-  const first=await saveDelivery(root,store,openWireRequestJournal(wire),jobs[0],txHash);
-  const second={phaseIndex:first.phaseIndex,jobId:jobs[1],evidenceHash:'c'.repeat(64)};
-  assert.equal(await store.withJob(jobs[0],()=>store.bindSettlement(settlementId,jobs[0],first)),true);
-  assert.equal(store.settlementJob(settlementId),jobs[0]);
+  assert.equal(store.keptSettlementClaim('demos:one-tx'),null);
+  assert.equal(await store.withJob(jobs[0],()=>store.bindSettlement('demos:one-tx',jobs[0],first)),true);
+  assert.equal(store.settlementJob('demos:one-tx'),jobs[0]);
   for(const restart of [false,true]){
-   if(restart){store.close();store=null;store=await open();}
-   assert.equal(await store.withJob(jobs[1],()=>store.bindSettlement(settlementId,jobs[1],second)),false);
-   for(const [at,jobId] of jobs.entries())assert.equal(await store.withJob(jobId,()=>store.bindSettlement(settlementId,jobId)),at===0);
-   assert.equal(store.settlementJob(settlementId),jobs[0]);
-   assert.deepEqual(store.keptSettlementClaim(settlementId),first);
+   if(restart){store.close();store=null;store=await createSellerDurableState({dir,integritySigner:signer,listingPin});}
+   assert.equal(await store.withJob(jobs[1],()=>store.bindSettlement('demos:one-tx',jobs[1],second)),false);
+   for(const [at,jobId] of jobs.entries())assert.equal(await store.withJob(jobId,()=>store.bindSettlement('demos:one-tx',jobId)),at===0);
+   assert.equal(store.settlementJob('demos:one-tx'),jobs[0]);
+   assert.deepEqual(store.keptSettlementClaim('demos:one-tx'),first);
    assert.deepEqual(jobs.map(jobId=>store.settlementBoundTo(jobId)),[true,false]);
   }
- }finally{store?.close();rmSync(root,{recursive:true,force:true});}
+ }finally{store?.close();rmSync(dir,{recursive:true,force:true});}
 });
 
 // ---- The same settlement submitted for two jobs through the wire host ----

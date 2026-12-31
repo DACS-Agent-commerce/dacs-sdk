@@ -38,15 +38,16 @@ test('purchase signing paths refuse dem-number with os_denomination_required whi
   );
   assert.equal(world.rows(), beforeHandoff);
 
-  // Cancellation keeps the issued payment for readback without offering a signing payload.
   const handedOff = world.seed({ status: 'payment_handoff', key: 'TEST-dem-number-cancel', handoff: true, protocolTerms: world.nativeTerms });
   const saved = world.coordinates.get(handedOff.operation.id);
-  const result = await service.cancel({ accountId: ACCOUNT_ID, operationId: handedOff.operation.id });
-  assert.deepEqual([result.cancelled, result.release, result.operation.status], [false, undefined, 'payment_uncertain']);
-  assert.deepEqual(world.coordinates.get(handedOff.operation.id), saved);
-
   // An already handed-off purchase stays readback-only without throwing os_denomination_required.
   const readback = await service.prepareHandoff({ operationId: handedOff.operation.id, token: handedOff.token });
   assert.equal(readback.payload, null);
   assert.equal(readback.refused, 'native_payment_already_issued');
+  assert.deepEqual(world.coordinates.get(handedOff.operation.id), saved);
+
+  // The wallet never claimed this payment, so the cancel ends it as in Phase 0. It offers no signing payload.
+  const result = await service.cancel({ accountId: ACCOUNT_ID, operationId: handedOff.operation.id });
+  assert.deepEqual([result.cancelled, result.payload, result.operation.status], [true, undefined, 'cancelled']);
+  assert.deepEqual(world.coordinates.get(handedOff.operation.id), saved);
 });

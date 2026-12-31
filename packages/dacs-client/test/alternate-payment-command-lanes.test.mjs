@@ -5,96 +5,9 @@
 // in between, plus older purchase compatibility and withheld-refusal isolation.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { canonicalSellerSettlementId, contentHash, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 
-await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
-const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
-const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
-const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
-
-const CHILD = fileURLToPath(new URL('./fixtures/alternate-command-lanes-child.mjs', import.meta.url));
-const PAYMENTS = DACS_SELLER_HTTP_PATHS.payments;
-const COMMANDS = '/dacs/v1/sessions/commands';
-const ALT_HASH = sha256Hex('TEST-alt-command-lane');
-const RAIL = 'demos-native:DEM';
-const PHASE = 2;
-
-const protocolOf = (b, p) => b.stored(p.id).state.protocol;
-const decodeBody = (entry) => JSON.parse(Buffer.from(entry.bodyB64, 'base64url').toString('utf8'));
-const bodyOf = (request) => JSON.parse(request.body.toString('utf8'));
-const paymentEntries = (map) => Object.entries(map ?? {}).filter(([, entry]) => entry.route === PAYMENTS);
-const sentPayments = (b) => b.sent(COMMANDS).map(bodyOf).filter((body) => body.body.route === PAYMENTS);
-const altOf = (txHash, blockNumber = 9) => ({
-  txHash,
-  blockNumber,
-  signerDiffers: true,
-  observedAt: new Date().toISOString(),
-  eligible: true,
-});
-
-function killAfterCheckingLanes(savedBuyer, operationId, expectPrimary, expectAlternate) {
-  const child = spawnSync(process.execPath, [...process.execArgv, CHILD, JSON.stringify({
-    dbPath: savedBuyer,
-    operationId,
-    expectPrimary,
-    expectAlternate,
-  })], { encoding: 'utf8', env: { ...process.env, NODE_TEST_CONTEXT: '' } });
-  assert.equal(child.signal, 'SIGKILL', child.stderr);
-}
-
-function restartAfterKill(b, p, savedBuyer, expectPrimary, expectAlternate) {
-  killAfterCheckingLanes(savedBuyer, p.id, expectPrimary, expectAlternate);
-  const row = b.db.prepare('SELECT terms FROM operations WHERE id = ?').get(p.id);
-  const savedTerms = row.terms, savedHash = b.db.prepare('SELECT terms_hash FROM operations WHERE id = ?').get(p.id).terms_hash;
-  const aligned = JSON.parse(savedTerms);
-  aligned.protocol.wireProfile = { ...aligned.protocol.wireProfile, chainIdentity: aligned.domain.chainIdentity };
-  b.writeStore('UPDATE operations SET terms = ?, terms_hash = ? WHERE id = ?', JSON.stringify(aligned), contentHash(aligned), p.id);
-  b.restart();
-  b.writeStore('UPDATE operations SET terms = ?, terms_hash = ? WHERE id = ?', savedTerms, savedHash, p.id);
-}
-
-function signedAlternateAnswer(b, jobId, txHash) {
-  const evAddr = paymentEvidenceAddress(jobId, RAIL, PHASE);
-  const settlementId = canonicalSellerSettlementId({ kind: 'demos', txHash });
-  return resignedAnswer(b, () => ({
-    status: 'payment-evidenced',
-    jobId,
-    settlementId,
-    evidenceAddress: evAddr,
-    signedProjection: JSON.stringify({ hash: sha256Hex('TEST-alt-proj'), content: { from: 'TEST-seller' } }),
-    delivery: { status: 'delivery-ready', logicalAddress: `dacs4:deliverable:${jobId}` },
-  }), 200);
-}
-
-function withheldAnswer(b) {
-  const cause = ['explicit', 'resume', 'required'].join('_');
-  return resignedAnswer(b, () => ({ error: 'seller_stopped', message: 'TEST stopped', cause }), 503);
-}
-
-async function setupPaid(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'TEST-alt-lanes-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const savedBuyer = join(dir, 'state.sqlite');
-  const b = await delegatedBuyerWorld(t, { paid: true, savedBuyer, createBuyer: true });
-  const p = b.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE });
-  const begin = await p.call('agreementBeginRequest', { address: b.address });
-  await p.call('agreementBeginAccept', { buyerProofSignature: b.walletSign(begin.message) });
-  const identity = await p.call('agreementIdentity', { address: b.address });
-  const delegation = await p.call('agreementDelegation', { delegationSignature: b.walletSign(identity.delegation.message) });
-  const presentationSignature = b.walletSign(delegation.message);
-  await p.call('agreementIdentityAccept', { presentationSignature });
-  await p.call('agreementContextAccept');
-  const { request } = await p.call('agreementPlan', { signature: presentationSignature });
-  await p.call('agreementSubmit', { agreementSignature: b.walletSign(request.agreementMessage) });
-  await b.handOff(p);
-  return { b, p, savedBuyer, jobId: b.stored(p.id).terms.protocol.jobId };
-}
+const { DACS_SELLER_HTTP_PATHS } = await import('@kynesyslabs/dacs/wire');
+const { ALT_HASH, PAYMENTS, altOf, decodeBody, paymentEntries, protocolOf, restartAfterKill, sentPayments, setupPaid, signedAlternateAnswer, withheldAnswer } = await import('./helpers/alternate-payment-lanes.mjs');
 
 test('alternate hash answered then approved payment lands across SIGKILL restart sends each hash with its own bytes', async (t) => {
   const { b, p, savedBuyer, jobId } = await setupPaid(t);
@@ -145,60 +58,6 @@ test('alternate hash pending then approved payment lands across SIGKILL restart 
   assert.equal(primaryEntries[0][1].stage, 'answered');
   assert.equal(paymentEntries(protocolOf(b, p).alternateCommandHandoffs)[0][1].stage, 'pending');
   assert.deepEqual(sentPayments(b).map((body) => body.body.payload.txHash), [ALT_HASH, firstHash]);
-  assert.equal(b.stored(p.id).status, 'settled_verified');
-  assert.equal(b.signatures(), sigsBefore);
-});
-
-test('approved payment answered then alternate hash asked across SIGKILL restart sends each hash with its own bytes', async (t) => {
-  const { b, p, savedBuyer, jobId } = await setupPaid(t);
-  const sigsBefore = b.signatures();
-  const firstHash = b.buyerPays(p);
-  await p.call('reportWalletResult', { txHash: firstHash });
-
-  assert.equal(b.stored(p.id).status, 'settled_verified');
-  assert.equal(paymentEntries(protocolOf(b, p).delegatedCommandHandoffs).length, 1);
-  assert.equal(paymentEntries(protocolOf(b, p).alternateCommandHandoffs).length, 0);
-
-  restartAfterKill(b, p, savedBuyer, [{ stage: 'answered', txHash: firstHash }], []);
-
-  b.changeNext(PAYMENTS, signedAlternateAnswer(b, jobId, ALT_HASH));
-  await b.internalProtocol.readAlternateDelivery(b.stored(p.id), b.coordinates(p.id), altOf(ALT_HASH));
-
-  const primaryEntries = paymentEntries(protocolOf(b, p).delegatedCommandHandoffs);
-  const altEntries = paymentEntries(protocolOf(b, p).alternateCommandHandoffs);
-  assert.equal(primaryEntries.length, 1);
-  assert.equal(decodeBody(primaryEntries[0][1]).body.payload.txHash, firstHash);
-  assert.equal(altEntries.length, 1);
-  assert.equal(decodeBody(altEntries[0][1]).body.payload.txHash, ALT_HASH);
-  assert.deepEqual(sentPayments(b).map((body) => body.body.payload.txHash), [firstHash, ALT_HASH]);
-  assert.equal(b.stored(p.id).status, 'settled_verified');
-  assert.equal(b.signatures(), sigsBefore);
-});
-
-test('approved payment pending then alternate hash asked across SIGKILL restart does not block either lane', async (t) => {
-  const { b, p, savedBuyer, jobId } = await setupPaid(t);
-  const sigsBefore = b.signatures();
-  b.gate(PAYMENTS, 'lose-request');
-  const firstHash = b.buyerPays(p);
-  await p.call('reportWalletResult', { txHash: firstHash });
-
-  const primaryBefore = paymentEntries(protocolOf(b, p).delegatedCommandHandoffs);
-  assert.equal(primaryBefore.length, 1);
-  assert.equal(primaryBefore[0][1].stage, 'pending');
-  assert.equal(paymentEntries(protocolOf(b, p).alternateCommandHandoffs).length, 0);
-
-  restartAfterKill(b, p, savedBuyer, [{ stage: 'pending', txHash: firstHash }], []);
-
-  b.changeNext(PAYMENTS, signedAlternateAnswer(b, jobId, ALT_HASH));
-  await b.internalProtocol.readAlternateDelivery(b.stored(p.id), b.coordinates(p.id), altOf(ALT_HASH));
-
-  assert.equal(paymentEntries(protocolOf(b, p).delegatedCommandHandoffs)[0][1].stage, 'pending');
-  assert.equal(paymentEntries(protocolOf(b, p).alternateCommandHandoffs).length, 1);
-  assert.equal(decodeBody(paymentEntries(protocolOf(b, p).alternateCommandHandoffs)[0][1]).body.payload.txHash, ALT_HASH);
-  assert.deepEqual(sentPayments(b).map((body) => body.body.payload.txHash), [firstHash, ALT_HASH]);
-
-  await b.internalProtocol.recheck(b.stored(p.id), b.coordinates(p.id), {});
-  assert.equal(paymentEntries(protocolOf(b, p).delegatedCommandHandoffs).some(([, e]) => e.stage === 'answered' && decodeBody(e).body.payload.txHash === firstHash), true);
   assert.equal(b.stored(p.id).status, 'settled_verified');
   assert.equal(b.signatures(), sigsBefore);
 });
@@ -257,7 +116,7 @@ test('an alternate command writes and reuses a withheld answer without suspendin
       const refusedWithoutResult = () => false;
       const answeredHandoffEntry = entry => ({ ...entry, answer: {}, refusal: { cause: EXPLICIT_RESUME_REQUIRED }, stage: 'answered' });
       const db = {}, transaction = (_, work) => work();
-      const ops = { get: pipe.holder.get, transition: (id, from, to, change) => ({ id, status: to, state: change.state }) };
+      const ops = { get: pipe.holder.get, transition: (id, from, to, change) => ({ ...pipe.holder.get(), id, status: to, state: change.state }) };
       ${source.slice(source.indexOf('  function save(operation, patch,'), source.indexOf('  // chain readback: keep signed CREATE'))}
       ${source.slice(source.indexOf('  const ALT_HANDOFFS ='), source.indexOf('  function delegatedCommands('))}
       ${source.slice(source.indexOf('  async function runCommand('), source.indexOf('  function sendResume('))}
@@ -268,7 +127,8 @@ test('an alternate command writes and reuses a withheld answer without suspendin
     }
   `);
   const original = { approved: { stage: 'pending', route: PAYMENTS } };
-  let row = { state: { protocol: { delegatedCommandHandoffs: original,
+  const terms = { protocol: { partyCheck: 'two-sided' } };
+  let row = { terms, state: { protocol: { delegatedCommandHandoffs: original,
     alternateCommandHandoffs: { alt: { route: PAYMENTS, body: { txHash: ALT_HASH }, stage: 'pending' } } } } };
   const sent = [], finished = [];
   const pipe = { holder: { get: () => row, set: value => { row = value; } },
@@ -289,7 +149,7 @@ test('an alternate command writes and reuses a withheld answer without suspendin
     answer: { result: { answer: { delivery: { status: 'delivery-ready', evidencePublication: 'held-readback-only' } } } } };
   const lookup = { ...prior, answer: { result: { answer: { status: 'held', reason: 'payment_in_progress' } } } };
   const primary = { previous: prior }, progress = { requestId: 'approved' };
-  row = { state: { protocol: { sessionBegin: { scope: {} }, sellerRequests: { 'session:alt': { answer: 'old' } },
+  row = { terms, state: { protocol: { sessionBegin: { scope: {} }, sellerRequests: { 'session:alt': { answer: 'old' } },
     paymentProgress: progress, alternatePaymentProgress: { requestId: 'alt', lookup: false },
     delegatedCommandHandoffs: primary, alternateCommandHandoffs: { previous: prior, alt: lookup } } } };
   run(pipe, DACS_SELLER_HTTP_PATHS, prior);

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { payCases, payProcess } from './helpers/pay-process.mjs';
-import { api } from './helpers/two-sided-service.mjs';
+import { api, world } from './helpers/two-sided-service.mjs';
 
 const held = ['payment_state_unknown', api.PURCHASE_HELD];
 
@@ -45,4 +45,15 @@ test('Pay replaces an unanswered challenge and accepts one approval across resta
   assert.deepEqual(approved, { ...refused, status: 'approved', result: 'approved', lane: 1,
     rows: [{ ...retry.issued, used: saved.id }], approvals: [retry.issued.id] });
   assert.deepEqual(await approve(retry.issued), { ...approved, result: 'invalid_state', lane: 0 });
+});
+
+test('ordinary Pay keeps both unused challenges when the buyer asks again', async t => {
+  const { retryPay } = await import('./helpers/pay-retry.mjs');
+  const w = world(t, ':memory:', { single: true, released: true });
+  w.seed('awaiting_approval');
+  const first = await retryPay(w, { stage: 'retry' });
+  const second = await retryPay(w, { stage: 'retry' });
+  assert.notEqual(first.issued.id, second.issued.id);
+  assert.deepEqual(second.rows, [first.issued, second.issued].map(challenge => ({ ...challenge, used: null })));
+  assert.deepEqual(second.approvals, []);
 });

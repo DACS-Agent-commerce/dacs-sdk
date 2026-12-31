@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { contentHash, generateCanonicalJobId } from '@kynesyslabs/dacs';
+import { buyer as purchaser, seller } from '../../dacs-seller/test/helpers/protocol-fixture.mjs';
+import { createTwoSidedStore, startTwoSidedOrder } from '../../dacs-seller/test/helpers/two-sided-order.mjs';
+import { FIXTURE_PROFILE } from '../../dacs-seller/test/helpers/wire-authority-fixture.mjs';
+import { twoSidedProfile } from './helpers/two-sided-order.mjs';
 import { openBuyerState } from '../../../scripts/testnet-buy/buyer.mjs';
 import { startSellerHost } from '../../dacs-seller/src/host.mjs';
 import { assertBuyerStoreReady, openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
@@ -50,7 +55,18 @@ test('joined buyer and seller admit empty stores created by the real programs an
   inspect('seller', sellerDir);
 
   edit(transport(sellerDir), db => db.exec('CREATE TABLE other_work (job TEXT)'));
-  assert.throws(() => inspect('seller', sellerDir), refusal);
+  // An ordinary store has no startup table check. The same extra table stops a two-sided order.
+  assert.deepEqual(inspect('seller', sellerDir), new Set());
+  const profile = twoSidedProfile(FIXTURE_PROFILE);
+  const store = createTwoSidedStore({ path: transport(sellerDir) });
+  try {
+    startTwoSidedOrder(store, { jobId: generateCanonicalJobId(), buyer: purchaser.claim, seller: seller.claim,
+      listingPin: { contentHash: contentHash({ test: 'listing' }) }, profile }, Date.now());
+  } finally { store.close(); }
+  const check = () => inspect('seller', sellerDir, Date.now, [profile.revision]);
+  assert.throws(check, refusal);
+  edit(transport(sellerDir), db => db.exec('DROP TABLE other_work'));
+  assert.deepEqual(check(), new Set());
 });
 
 test('buyer start admits approval_withdrawals when empty or pointing at checked purchases', async t => {

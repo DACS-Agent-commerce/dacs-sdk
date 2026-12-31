@@ -1,5 +1,6 @@
 import { includedBlock } from './two-sided-order.mjs';
-import { signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { nativeSendEdits, signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { checkpoint } from './payment-proof-world.mjs';
 import { setPaymentTime } from '../../src/wallet/payment-time.mjs';
 // Purchases of one buyer wallet that meet at one transaction number, read by one or more processes. Each process has its own
 // handles on the lane world's files and the real Agreement transport, protocol and purchase service; they share one TEST node.
@@ -19,6 +20,8 @@ import { bindFixture } from '../fixtures/tp1-authority-reader.mjs';
 
 import { releaseNetworkInfo } from './network-info.mjs';
 import { DAY_MS, IDENTITY, NOW, retainedLaneWorld, transferContent } from './retained-native-lane-world-two-sided.mjs';
+import { bindPaymentReader, paymentReading, paymentRelease } from '../../src/dacs/payment-inclusion.mjs';
+import { purchaseCommitment, sellerCommitmentWitness } from '../../src/dacs/retained-native-lane-proof.mjs';
 import { FIXTURE_RECEIPT_LIMITS } from './wire-client-fixture.mjs';
 export const NUMBER = 2; // the transaction number the purchases meet at
 export const intentKey = (hash) => `devnet/native-transfer/${hash}`;
@@ -52,6 +55,8 @@ export function createNode(signHex) {
       payer: content.from_ed25519_address, payee: content.to, amountOs: content.amount, ...includedBlock(BLOCK, NOW) }, node.transaction(hash));
   };
   node.defaultObserve = node.observe;
+  // What a look through the signed blocks answers for a transaction.
+  node.listed = (txHash, height) => (stateOf(txHash) === 'included' && height === BLOCK ? { state: 'listed', txHash, block: { height, hash: blockHash(height) } } : { state: 'not-checked', reason: 'evidence-unavailable' });
   node.fetch = async (_url, init) => {
     const call = JSON.parse(init.body).params[0], message = call.message ?? call.extra;
     node.calls.push(message);
@@ -104,7 +109,13 @@ async function openProcess(w, node, headers, cleanups) {
   const protocol = client.createProtocolPurchases({ ...shared, ...FIXTURE_RECEIPT_LIMITS, buyerAccess: { assertWallet() {} }, listingVerifier: w.verifier, service: { kind: 'fixed-text' },
     dacsProtocol: { walletAgreement: { sourceCapability: source, network: 'testnet', rpcUrl: pins.endpoint, journal, bridgeFor: () => ({}) },
       nativeSellerCommitment: createDevnetNativeCommitmentCapability({ authority: 'TEST-RUN-retained-lane0' }), nativeAgreementPayment: source } });
-  const service = client.createPurchaseService({ paymentInclusionMarginMs: 180_000, ...shared, protocol, verifier: w.verifier, accounts: client.createLocalPurchaseAccount({ db, store, wallet: address, now }),
+  // This network has no height from which a two-sided payment needs a signed block. The settled payment is still looked for in one.
+  bindPaymentReader(chain, async ({ payment, history }) => {
+    const { blockNumber, status } = await chain.getTransaction(payment.txHash), executedTx = { ...payment, blockNumber, status };
+    return paymentReading({ payment, history, executedTx }, ({ inclusion }) => paymentRelease(payment, executedTx, status === 'confirmed', inclusion));
+  });
+  const purchaseChecks = { finalResultFrom: 'not-active', provePayment: ({ txHash, blockNumber }) => node.listed(txHash, blockNumber) };
+  const service = client.createPurchaseService({ paymentInclusionMarginMs: 180_000, purchaseChecks, ...shared, protocol, verifier: w.verifier, accounts: client.createLocalPurchaseAccount({ db, store, wallet: address, now }),
     challenges: client.createPurchaseChallenges({ db, store, origin, purpose, ttlMs: 300_000, now }), purposes: { APPROVE_PURCHASE: purpose }, config: { demAmountEncoding: 'os-string', publicOrigin: origin } });
   const close = () => (closing ??= Promise.all([source.close(), readSource.close()]).then(() => { durable.close(); db.close(); }));
   cleanups.push(close);
@@ -141,17 +152,24 @@ export async function overtakenWorld(t, standIns) {
   };
   return { w, node,
     open: () => openProcess(w, node, headers, cleanups),
-    // Only the refused order is saved as two-sided. Its cancelled twin, an earlier and a next order are ordinary neighbours.
+    // Only the refused order is two-sided by itself; a test names every other one. A cancelled twin, an earlier and a next order are ordinary
+    // neighbours. A two-sided order has the saved rows of its approval, its handoff with the block its payment proof starts from, and its one-time
+    // wallet guard, as the service writes them: without them the wallet's source gives it no time to sign.
     async reserve(key, { status = 'payment_handoff', amountOs = '2500000000', nonce = NUMBER, twoSided = key === 'TEST-refused' } = {}) {
       // This process starts with the purchase approval and no local transfer lane.
-      const { purchase: { operationId, token } } = await w.seedApproval(key, { status: 'approved', createNonce: NUMBER - 1, amountOs, twoSided });
+      const { purchase: { operationId, token, txHash: createHash, createNonce } } = await w.seedApproval(key, { status: 'approved', createNonce: NUMBER - 1, amountOs, twoSided });
       const from = w.wallet.address, target = w.seller.address, payload = buildNativeTransferPayload({ from, to: target, amountOs, nonce, timestamp: NOW, encoding: 'os-string' });
       const { payloadHash } = w.coordinates.save({ operationId, kind: 'dem-transfer', network: 'testnet', from, nonceFence: nonce - 1, expectedNonce: nonce, target, amountOs, payload });
-      const { protocol } = w.ops.get(w.accountId, operationId).state;
-      w.ops.transition(operationId, 'approved', 'payment_handoff', { state: { protocol: { ...protocol, paymentRequest: HANDED_TO_WALLET } }, data: { nonceFence: nonce - 1, expectedNonce: nonce, payloadHash } });
+      const operation = w.ops.get(w.accountId, operationId), protocol = { ...operation.state.protocol, paymentRequest: HANDED_TO_WALLET };
+      const signed = twoSided && { recheck: operation.state.preparedVerification.evidence.chainMode, commitment: purchaseCommitment(operation),
+        sellerCommitmentWitness: sellerCommitmentWitness(protocol.commitment), proofStart: checkpoint(0) };
+      if (twoSided) w.ops.record(operationId, 'approved', { signer: from, challengeId: operationId });
+      w.ops.transition(operationId, 'approved', 'payment_handoff', { state: { protocol }, data: { nonceFence: nonce - 1, expectedNonce: nonce, payloadHash, ...signed } });
+      if (twoSided) w.ops.transition(operationId, 'payment_handoff', 'payment_handoff', { state: { protocol: { ...protocol, nativePaymentLaneIssued: true } }, event: 'protocol_native_wallet_guard_issued', data: { createHash, createNonce } });
       if (status !== 'payment_handoff') w.ops.transition(operationId, 'payment_handoff', status);
-      const content = { ...transferContent({ from, target, amountOs, expectedNonce: nonce }), reference_block: BLOCK };
-      content.gcr_edits = [{ type: 'nonce', operation: 'add', account: from, amount: 1, txhash: '', isRollback: false }];
+      // The content as the wallet signs it. The source reads a two-sided payment back only from a complete one.
+      const content = { ...transferContent({ from, target, amountOs, expectedNonce: nonce }), transaction_fee: FEE,
+        gcr_edits: nativeSendEdits({ payer: from, payee: target, amount: amountOs }), reference_block: BLOCK };
       return { operationId, token, payload, ...signedTransaction(content, w.wallet.signHex) };
     },
     // The signed transfer's own row, and the wallet's lane row unless `lane` is null.

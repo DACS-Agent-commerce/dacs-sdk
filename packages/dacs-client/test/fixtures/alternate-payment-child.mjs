@@ -1,7 +1,8 @@
 // Opens a file-backed purchase store in a second process, runs one verification step
 // against the caller's configured transfer observation, and exits with SIGKILL after saving.
-import '../helpers/wire-client-fixture.mjs';
-import { installRetainedReadbackStandIns } from '../helpers/retained-native-readback-stand-ins.mjs';
+import '../../../../test/wire/privateProfile.mjs';
+await import('../helpers/wire-client-fixture.mjs');
+const { installRetainedReadbackStandIns } = await import('../helpers/retained-native-readback-stand-ins.mjs');
 import { withTransaction } from '../../src/dacs/transfer-record.mjs';
 
 const standIns = installRetainedReadbackStandIns();
@@ -18,5 +19,7 @@ world.chainNonce = chainNonce;
 // The observation's transaction is held in a process-local WeakMap.
 withTransaction(nodeAnswer.observation, nodeAnswer.body);
 world.node.answer(txHash, nodeAnswer);
-await world.service.verifyDeal({ accountId: world.accountId, operationId, txHash });
+// Reopen with the same result policy as the parent that issued this handoff.
+const service = world.serviceWith(world.protocol, { purchaseChecks: { finalResultFrom: 'not-active' } });
+await service.verifyDeal({ accountId: world.accountId, operationId, txHash });
 if (killAfter) process.kill(process.pid, 'SIGKILL');

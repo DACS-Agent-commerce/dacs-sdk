@@ -4,6 +4,7 @@ import '../../dacs-seller/test/helpers/kit-guard-fixture.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+const { NO_PAYMENT_REQUEST } = await import('../src/dacs/unpaid-closing.mjs');
 const { committedPurchase, loseReport } = await import('./helpers/paid-access-world.mjs');
 const { assertPaidAndOpen, checkProgressRequests, checkUnansweredReports } = await import('./helpers/late-payment-restart.mjs');
 
@@ -16,6 +17,7 @@ async function lostCheckedReport(t, hold = false) {
   const { terms, state } = b.stored(p.id);
   assert.equal(terms.protocol.partyCheck, 'two-sided');
   assert.ok(state.protocol.versionAdmission);
+  assert.deepEqual(state.protocol.paymentRequest, NO_PAYMENT_REQUEST);
   await loseReport(w, p, { approved: 8, paid: 9 });
   return w;
 }

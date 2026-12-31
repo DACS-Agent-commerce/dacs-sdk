@@ -6,10 +6,13 @@ import { installRetainedReadbackStandIns } from './retained-native-readback-stan
 
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld } = await import('./retained-native-lane-world-two-sided.mjs');
-const { step, directory, address, payee, operationId, key, chainNonce, clock, answer, relay, landed } = JSON.parse(process.argv[2]);
+const { step, directory, address, payee, operationId, key, chainNonce, clock, answer, relay, landed, provenOver } = JSON.parse(process.argv[2]);
 let reads = 0;
+// `provenOver` is the purchase's own signed payment, which the source has proven can never run.
+const over = (source) => ({ binding: async (request) => (request.phase === 'readback' && request.hash === provenOver ? { disposition: 'failed', hash: provenOver, resolved: true, neverExecuted: true } : source.binding(request)) });
 const w = await retainedLaneWorld({ after() {} }, standIns, {
   existing: { directory, wallet: { address } }, seller: { address: payee }, fileBacked: true,
+  ...(provenOver && { ownRpc: false, sourceMembers: over }),
   ...(relay && { signedLane: () => ++reads === 2 && step === 'taken' ? 'signed' : 'unsigned', closePayment: () => assert.fail() }),
 });
 const { terms, state: { protocol: { agreement, commitment } } } = w.ops.get(w.accountId, operationId), token = w.ops.handoffTokenFor(operationId);

@@ -158,7 +158,7 @@ export const SEND_FOUND_PAYMENT_CLAIM = false;
 // Statuses of an approved payment whose coordinates an older copy of the database can lack.
 const HANDED_OUT = new Set(['approved', 'payment_handoff', 'payment_uncertain']);
 const EARLIER_HANDOFF_HELD = 'Not cancelled: this payment was already handed to your wallet, or the wallet\'s own store cannot show that it was not. It may have been sent. The order is only read back; do not pay again.';
-const HANDED_DETAILS_LOST = 'Not cancelled: this payment was already handed to your wallet and its saved details are missing, so nothing shows that it was never sent. Do not pay again. The order stays held until a payment close can prove that the payment was never signed.';
+const HANDED_DETAILS_LOST = 'Not cancelled: this payment was already handed to your wallet and its saved details are missing, so nothing shows that it was never sent. Do not pay again. The order stays held until it is proven that the payment was never signed.';
 const recoveryUncertain = (message) => new OperationError('payment_recovery_uncertain', `the wallet's payment cannot be recovered: ${message}; this step wrote and sent nothing, and the payment may have been sent: do not pay again`);
 const UNPROVEN_MISMATCH_REASON = 'another transfer used the approved nonce slot, which does not show that the approved payment can never land';
 const CANCELLABLE = new Set(['agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff', 'payment_uncertain']);
@@ -3189,14 +3189,15 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // Ends a purchase whose reported transfer (`txHash`) is proven failed for good. One transaction reads its
   // rows again and, only while they still hold that failed observation, saves that check and the status, or nothing.
   // In a two-sided purchase a payer number that a check read as used needs a proof that explains it (`numberExplained`); without one it stays
-  // held. An ordinary purchase ends on the proven failure alone: its cancel does not judge the payer number.
+  // held. The failure explains its own number only: a higher one was used by another transaction, so it stays held too.
+  // An ordinary purchase ends on the proven failure alone: its cancel does not judge the payer number.
   // The wallet's lane reads the check and the reason saved here, so order and wallet are freed together (payment-proof-lane.mjs).
   function endFailed({ accountId, id }, txHash, { ended: snapshot, numberExplained }) {
     return transaction(db, () => {
-      const operation = purchaseForCancel(accountId, id), saved = coordsForCancel(id), { reportedTxHash, observation, verifiedAt, nonceFence } = saved;
+      const operation = purchaseForCancel(accountId, id), saved = coordsForCancel(id), { reportedTxHash, observation, verifiedAt, nonceFence, expectedNonce } = saved;
       if (canonicalize(saved) !== snapshot || operation.status !== 'payment_uncertain' || verifiedAt || reportedTxHash !== txHash || observation?.txHash !== txHash || observation.txStatus !== 'failed' || storeCall(() => namedElsewhere.get({ hash: txHash, id }))) return stillHeld(operation);
-      const used = highestRead(saved, storeCall(() => ops.history(id))) > nonceFence;
-      if (used && !numberExplained && twoSidedOrder(operation)) return stillHeld(operation, failureUnproven(txHash));
+      const highest = highestRead(saved, storeCall(() => ops.history(id))), used = highest > nonceFence;
+      if (used && !(numberExplained && highest <= expectedNonce) && twoSidedOrder(operation)) return stillHeld(operation, failureUnproven(txHash));
       if (closesPayments(protocol) || isTwoSided(operation)) ops.record(id, 'payment_failure_checked', { txHash, nonceFence, ...(used && numberExplained && { numberExplained: true }) });
       return { operation: ops.transition(id, operation.status, 'cancelled', { data: { reason: CANCELLED_FAILED, txHash, nonceFence } }), cancelled: true };
     });

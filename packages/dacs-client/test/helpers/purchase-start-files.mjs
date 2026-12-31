@@ -63,9 +63,9 @@ export function restart(side, dir, expected = message) {
   assert.deepEqual(digest(dir), before);
 }
 
-async function concurrent(side, dir, expected = refusal) {
+async function concurrent(side, dir, expected = refusal, command = side) {
   const before = digest(dir);
-  const args = ['--disable-warning=ExperimentalWarning', '--disable-warning=UNDICI-EHPA', worker, side, dir];
+  const args = ['--disable-warning=ExperimentalWarning', '--disable-warning=UNDICI-EHPA', worker, command, dir];
   const child = spawn(process.execPath, [...args, 'pause'], { stdio: ['ignore', 'pipe', 'pipe'] });
   const exit = once(child, 'exit');
   try {

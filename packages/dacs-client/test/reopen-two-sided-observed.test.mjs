@@ -47,13 +47,16 @@ for (const [name, shape] of Object.entries(shapes)) {
       const observed = await w.journal().get(intent);
       for (const damage of [
         { closing: { ...closing, extra: true } }, { closing: { ...closing, stage: 'failed' } },
-        { closing: { ...closing, block: { ...block, number: 3 } } }, { storageWriteReferenceBlock: -1 },
+        { closing: { ...closing, block: { ...block, number: -1 } } }, { storageWriteReferenceBlock: -1 },
         { failure: { ...failure, nonceFence: 1 } }, { failure: { ...failure, blockHash: 'f'.repeat(64) } },
         { failure: { withheld: true } }, { receipt: { ...observed.receipt, hash: 'a'.repeat(64) } },
       ]) {
         await w.plant(intent, { ...observed, ...damage });
         assert.equal(walletFactsSync(w.journal(), options).signed, 'unknown');
       }
+      // The included payment keeps no failure, so nothing is left to compare the old closing height with. It decides nothing any more.
+      await w.plant(intent, { ...observed, closing: { ...closing, block: { ...block, number: 3 } } });
+      assert.deepEqual(walletFactsSync(w.journal(), options), clear);
       await w.plant(intent, observed);
     }
     await next();

@@ -3,13 +3,11 @@ import '../helpers/wire-client-fixture.mjs';
 import { installRetainedReadbackStandIns } from '../helpers/retained-native-readback-stand-ins.mjs';
 
 const standIns = installRetainedReadbackStandIns();
+const { readbackService } = await import('../helpers/saved-two-sided-handoff.mjs');
 const { retainedLaneWorld } = await import('../helpers/retained-native-lane-world-two-sided.mjs');
 const [directory, address, operationId, hash, cut, previous] = process.argv.slice(2);
 const w = await retainedLaneWorld({ after() {} }, standIns, { fileBacked: true, existing: { directory, wallet: { address } } });
-if (w.operation({ operationId }).terms.protocol.partyCheck === 'two-sided') {
-  const { timedLane } = await import('../helpers/two-sided-order.mjs');
-  await timedLane(w);
-}
+if (w.operation({ operationId }).terms.protocol.partyCheck === 'two-sided') w.service = readbackService(w);
 const { signedTransaction } = await w.durable.get('devnet/native-transfer/' + hash);
 w.native.transaction = { ...signedTransaction, status: 'confirmed', blockNumber: 7 };
 w.native.statusAnswer = { state: 'included', blockNumber: 7 };

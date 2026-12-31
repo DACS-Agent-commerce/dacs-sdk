@@ -565,7 +565,7 @@ test('real composeTestnetBuyer creates the purchase store on an empty directory 
   await mkdir(freshDir, { mode: 0o700 });
   await openPurchasePolicy({ stateDir: freshDir, mode: 'buy', policy });
   const first = await composeTestnetBuyer({ stateDir: freshDir, mode: 'buy', rpcUrl: 'https://rpc.example.invalid/',
-    transportAuthority: 'vector-authority', keystorePath, passphrase: PASSPHRASE, buyerAddress, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, paymentInclusionMarginMs: 180_000,
+    transportAuthority: 'vector-authority', keystorePath, passphrase: PASSPHRASE, buyerAddress, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS,
     latch: createRunLatch(), approval, clock, now: () => T0, fetchImpl: scriptedNode().fetch,
     directoryOrigin: 'https://directory.example.com', purchasePolicy: policy, sellerEnrollmentFile: enroll, selection });
   await first.close();
@@ -584,7 +584,7 @@ test('real composeTestnetBuyer creates the purchase store on an empty directory 
   assert.equal(state.emptyPurchase, true);
   state.close();
   const resumed = await composeTestnetBuyer({ stateDir: tablelessDir, mode: 'resume', rpcUrl: 'https://rpc.example.invalid/',
-    transportAuthority: 'vector-authority', keystorePath, passphrase: PASSPHRASE, buyerAddress, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, paymentInclusionMarginMs: 180_000,
+    transportAuthority: 'vector-authority', keystorePath, passphrase: PASSPHRASE, buyerAddress, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS,
     latch: createRunLatch(), approval, clock, now: () => T0, fetchImpl: scriptedNode().fetch,
     directoryOrigin: 'https://directory.example.com', purchasePolicy: policy, sellerEnrollmentFile: enroll, selection });
   await resumed.close();
