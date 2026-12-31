@@ -6,7 +6,7 @@ import { admitRawJson, canonicalize, contentHash, isListingDraft } from '@kynesy
 import { assertRigWrite, readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
 import { initHistory } from '../dacs/effect-history.mjs';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
-import { attachIdentityPresentation, buildUnsignedIdentityBundle, logicalListingAddress } from '../dacs/listing.mjs';
+import { attachIdentityPresentation, buildUnsignedIdentityBundle, logicalListingAddress, rebuildListingDraft } from '../dacs/listing.mjs';
 import { publishFileExclusive, readFileUpTo, syncDirectory } from '../devnet-demo/durable-file.mjs';
 import { OperationError } from '../operations.mjs';
 import { listingTermsFromListing } from './config.mjs';
@@ -110,24 +110,30 @@ async function readStage(dataDirectory, listingId, stage) {
   } catch (cause) { throw disagree(cause); }
 }
 
-// Stages 1 to 4 must be the very steps that produced stage 5's Listing.
+// Check each available stage before a restart can sign the next one.
 function localStagesAgree([intent, presentation, draft, signature, published]) {
-  const identity = attachIdentityPresentation({ bundle: intent.unsignedIdentityBundle, bundleHash: intent.bundleHash }, presentation.presentationSignature);
-  return intent.listingVersion === published.listingVersion && canonicalize(intent.terms) === canonicalize(listingTermsFromListing(published.listing))
-    && canonicalize(identity) === canonicalize(draft.draft.seller.identity)
+  const { terms, listingId, listingVersion, notBefore, notAfter, unsignedIdentityBundle: bundle, bundleHash } = intent;
+  if (terms.listingId !== listingId || terms.seller !== bundle.presentedBy) return false;
+  if (!presentation) return true;
+  const identityBundle = attachIdentityPresentation({ bundle, bundleHash }, presentation.presentationSignature);
+  if (!draft) return true;
+  const expected = rebuildListingDraft({ ...terms, identityBundle, listingVersion, notBefore, notAfter });
+  if (canonicalize(expected) !== canonicalize(draft.draft)) return false;
+  if (!published) return true;
+  return listingVersion === published.listingVersion && canonicalize(terms) === canonicalize(listingTermsFromListing(published.listing))
     && canonicalize({ ...draft.draft, signature: signature.signature }) === canonicalize(published.listing);
 }
 
 function assertCombination(stages) {
   const numbers = stages.map((record) => record.stage), published = stages.at(-1);
-  if (numbers.every((stage, index) => stage === index + 1) && !numbers.includes(PUBLISHED_STAGE)) return;
   if (numbers.length === 1 && published.stage === PUBLISHED_STAGE && published.origin === 'adopted') return;
-  if (numbers.length !== STAGES.length || !numbers.every((stage, index) => stage === index + 1) || published.origin !== 'local-stages') {
+  if (!numbers.every((stage, index) => stage === index + 1)
+      || (published.stage === PUBLISHED_STAGE && published.origin !== 'local-stages')) {
     throw disagree(new TypeError(`Listing stages ${numbers.join(', ')} are not a publication`));
   }
   let agree;
   try { agree = localStagesAgree(stages); } catch (cause) { throw disagree(cause); }
-  if (!agree) throw disagree(new TypeError('Listing stages 1 to 4 did not produce stage 5\'s Listing'));
+  if (!agree) throw disagree(new TypeError('saved Listing stages disagree'));
 }
 
 /**

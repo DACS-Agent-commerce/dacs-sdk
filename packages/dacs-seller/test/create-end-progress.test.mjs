@@ -39,7 +39,7 @@ function slowNode(t) {
         if (message === 'getBlockByNumber') {
           state.blocks.push(data.blockNumber);
           if (state.serial) {
-            remaining -= 1000;
+            remaining -= state.blockMs ?? 1000;
             if (remaining <= 0) deadline();
           } else if (!state.fast) await wait();
           signal.throwIfAborted();
@@ -190,6 +190,32 @@ test('a serialized wallet can stop immediately before the final window', async t
     return;
   }
   assert.fail('still held at block ' + s.blocks[0]);
+});
+
+test('a conflicting status before a lost body forces fresh blocks and finishes after reads speed up', async t => {
+  const s = slowNode(t);
+  s.block = { number: 151, hash: s.node.blockHash(151) };
+  s.fast = true;
+  s.answer = message => {
+    if (message === 'getTransactionStatus') return { state: 'included', blockNumber: 105 };
+    if (message === 'getTxByHash') throw new Error('body interrupted');
+  };
+  await assert.rejects(s.tryProof(), { code: 'indeterminate', message: /body interrupted/ });
+  s.answer = undefined;
+  s.serial = true;
+  s.blockMs = 3_000;
+  await timedOut(s);
+  assert.equal(s.blocks[0], first);
+
+  s.restart();
+  s.blockMs = 500;
+  await timedOut(s);
+  assert.equal(s.blocks[0], first);
+  s.restart();
+  await s.tryProof();
+  assert.ok(s.blocks[0] > first && s.blocks[0] < s.block.number);
+  assert.equal(s.blocks.at(-1), s.block.number + 16);
+  assert.ok(s.node.reads.includes('getTxByHash'));
 });
 
 test('checked blocks alone never appear as an open transport write', async t => {

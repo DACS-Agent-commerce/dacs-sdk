@@ -13,9 +13,19 @@ import { signedContent, signedHistoryReader } from './signed-judge.mjs';
 const VET = 'CompositeVerificationRecord', COMMITMENT = 'FinalityCommitmentRecord';
 const height = n => Number.isSafeInteger(n) && n >= 0;
 
+// Recovery intents are stored in the artifact journal. The transport journal
+// contributes dispatch passes, never an intent for the same key.
+function recoveryRows(artifactRows, transfers) {
+  const recoveries = new Map(artifactRows.filter(([key]) => key.startsWith('demo/recovery/')));
+  return key => {
+    if (transfers.has(key)) throw new Error('conflicting recovery journals');
+    return recoveries.get(key);
+  };
+}
+
 // Walk the signed operations in order. Each earlier CREATE keeps all its passes,
 // including any later confirmation that extends the window its proof must cover.
-function replacementOperation(key, { input, supersedes: prior, hash }, { transfers, entries, owner, network, chainIdentity }) {
+function replacementOperation(key, { input, supersedes: prior, hash }, { transfers, entries, recoveryRow, owner, network, chainIdentity }) {
   if (!Array.isArray(prior?.earlier) || prior.approvalHash !== undefined || prior.earlier.length + 2 > MAX_LISTING_CREATES) return null;
   const seen = new Set([hash]), readSigned = signedHistoryReader(entries);
   const history = id => entries.filter(([name, value]) => name.startsWith('eb/') && value.operationId === id)
@@ -33,7 +43,7 @@ function replacementOperation(key, { input, supersedes: prior, hash }, { transfe
       || (!same(create.data, input.artifact) && !restampedOnly({ ...input, artifact: create.data }, input))
       || (id === prior.hash && (content.nonce !== prior.transaction.content.nonce || !same(content.data, prior.transaction.content.data)))) return null;
     let reference = historyFor(history(operation), readSigned, tx, operation, pins);
-    const recovery = recoveryKeyOf(id), retries = history(recovery), issued = entries.find(([name]) => name === recovery)?.[1];
+    const recovery = recoveryKeyOf(id), retries = history(recovery), issued = recoveryRow(recovery);
     if (retries.length || issued) {
       if (!['issued', 'intent'].includes(issued?.stage) || issued.projectionHash !== sha256Hex(canonicalize(tx))) return null;
       if (retries.length) reference = Math.max(reference, historyFor(retries, readSigned, tx, recovery, pins));
@@ -94,7 +104,9 @@ export async function compactUnpaidDispatch({ transport, artifacts, key, row, se
     saveObservedHistory({ source, lane, artifacts, key, current }, (transportRows, artifactRows) => {
       const writes = artifactRows.filter(([name, value]) => name.startsWith('demo/artifact/') && value.input?.artifact?.jobId === jobId);
       if (writes.length !== 3 || !writes.some(([name, value]) => name === key && same(value, row))) return [];
-      const context = { jobId, seller, owner, network, chainIdentity, lane, transfers: new Map(transportRows), entries: [...transportRows, ...artifactRows] };
+      const transfers = new Map(transportRows);
+      const context = { jobId, seller, owner, network, chainIdentity, lane, transfers,
+        recoveryRow: recoveryRows(artifactRows, transfers), entries: [...transportRows, ...artifactRows] };
       const changes = [];
       for (const [name, value] of writes) {
         const { artifactKind, logicalAddress } = value.input;

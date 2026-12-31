@@ -329,7 +329,7 @@ else {
     }
   });
 
-  test('a second start keeps one row, and restoring only the database leaves it even after a read-only replay', async (t) => {
+  test('a second start keeps the original review reason, and restoring only the database leaves it even after a read-only replay', async (t) => {
     await stoppedAt('answered');
     replaceJournal({ older: 'committed' });
     const { job: { jobId }, hash, transfer } = JSON.parse(fs.readFileSync(join(dirname(live), 'order.json'), 'utf8'));
@@ -342,7 +342,7 @@ else {
       await started.close();
       const rows = (await statusText()).split('\n').filter(line => line.includes(hash));
       assert.equal(rows.length, 1);
-      assert.match(rows[0], /code=delivery-record-missing/);
+      assert.match(rows[0], /code=demos-amount-unreadable/);
     }
     replaceJournal({ older: 'answered' });
     const seen = await startAgain(t);

@@ -171,6 +171,18 @@ const RETAINED_READBACK_FAILURES = new Set(['commitment_failed', 'commitment_rea
 // A claimed pay-dem transaction hash as core payment intake reads it
 // (lower case, without `0x`): the transport admits either form.
 export const paymentTxHash = (txHash) => String(txHash).toLowerCase().replace(/^0x/, '');
+
+const sessionFingerprint = session => sha256Hex(canonicalize(session));
+
+// A new report draft can be checked under the job lock. A different purchase
+// snapshot must wait for another pass, before the report check can log anything.
+async function sweepReportProblem(session, current, check) {
+  if (!current?.nativeEvidenceWork || sessionFingerprint({ ...current,
+    nativeEvidenceWork: { ...current.nativeEvidenceWork, reportDraft: session.nativeEvidenceWork.reportDraft } }) !== sessionFingerprint(session)) {
+    return 'the seller session changed during the delivery check';
+  }
+  return await check(current) ? null : 'the report is not ready for delivery';
+}
 // What is kept of a wallet answer: its status, transaction hash and reason, bounded.
 const walletAnswer = (answer) => ({ status: typeof answer?.status === 'string' ? answer.status.slice(0, 32) : 'missing',
   ...(typeof answer?.txHash === 'string' ? { txHash: answer.txHash.slice(0, 128) } : {}), ...(typeof answer?.reason === 'string' ? { reason: answer.reason.slice(0, 240) } : {}) });
@@ -526,7 +538,7 @@ export async function createSellerAgent(options) {
     inspectPermit: async permitId => { const permit = await rawReceiptStore.inspectPermit(permitId); return permitCredit(permit) ? permit : { status: 'invalid' }; },
     consumePermit: async (permitId, handoff) => permitCredit(await rawReceiptStore.inspectPermit(permitId)) ? rawReceiptStore.consumePermit(permitId, handoff) : { status: 'invalid' },
   };
-  const verifiedSessions = new Map(), sessionFingerprint = (session) => sha256Hex(canonicalize(session)); // jobId -> verified bytes hash
+  const verifiedSessions = new Map(); // jobId -> verified bytes hash
   function retainedSnapshotProblem(session) {
     return !durable ? null : verifiedSessions.get(session.jobId) === undefined ? 'the retained session was not verified by this seller instance' : sessionFingerprint(session) !== verifiedSessions.get(session.jobId) ? 'the retained session changed after this seller instance verified it' : null;
   }
@@ -2481,7 +2493,6 @@ export async function createSellerAgent(options) {
     } catch { return false; }
   }
 
-  const readsDiffered = (session) => session.deliveryHold?.result?.code === DELIVERY_READS_DIFFER;
   async function advanceAuthenticatedNativeDelivery(session, work, read) {
     if (!deliveryContext) return nativeEvidenceResponse(work, 'held-missing-consumed-v2-fulfilment-and-Vet-audit');
     if (nativeDelivery && session.deliveryReady) return readPersistedNativeDelivery(session, work, read);
@@ -2519,7 +2530,7 @@ export async function createSellerAgent(options) {
       ...(nativeDelivery ? { deliveryBinding: nativeDeliveryBinding(session, result.artifact.anchoredValue, result.fulfilmentId), substrate: 'source-native-one-node-delivery' } : { substrate: 'loopback-sr2-fixture' }) };
     session.stage = 'delivery-ready';
     persist(session);
-    if (readsDiffered(session)) await updatePaymentsToCheck(session.jobId, (directory) => removePaymentsToCheck({ directory, jobId: session.jobId, txHash: work.txHash }));
+    if (session.deliveryHold) await updatePaymentsToCheck(session.jobId, (directory) => removePaymentsToCheck({ directory, jobId: session.jobId, txHash: work.txHash }));
     return finishDeliveryEvidence(session, work, result.artifact.anchoredValue, { status: 'delivery-ready', fulfilmentId: result.fulfilmentId, logicalAddress: result.logicalAddress,
       contentHash: deliveredHash, anchorReceipt: result.anchorReceipt, evidenceHash: result.evidenceHash,
       ...(nativeDelivery ? { deliveryBinding: nativeDeliveryBinding(session, result.artifact.anchoredValue, result.fulfilmentId) } : {}),
@@ -2623,16 +2634,15 @@ export async function createSellerAgent(options) {
         if (paid.disposition === 'present') {
           const check = (row) => verifyDeliverableBeforeSigning({ jobId, agreement: row.agreement, committed: true,
             settlementId: work.intake.settlementId, paidSession: row, consumed: consumedHere });
-          // The sweep's initial read has no job lock. Take it only for the report
-          // check and refuse a changed snapshot of the purchase we just read.
-          // Another pass may have kept or rejected the report meanwhile. That alone is no other purchase, and this check uses its text.
-          const valid = locked || work.reportDraft === undefined ? await check(session) : await durable.withJob(jobId, (current) => {
-            if (!current?.nativeEvidenceWork || sessionFingerprint({ ...current,
-              nativeEvidenceWork: { ...current.nativeEvidenceWork, reportDraft: work.reportDraft } }) !== sessionFingerprint(session)) return false;
-            sessions.set(jobId, current);
-            return check(current);
-          });
-          if (!valid) return { problem: 'the report is not ready for delivery' };
+          if (locked || work.reportDraft === undefined) {
+            if (!await check(session)) return { problem: 'the report is not ready for delivery' };
+          } else {
+            const problem = await durable.withJob(jobId, current => sweepReportProblem(session, current, row => {
+              sessions.set(jobId, row);
+              return check(row);
+            }));
+            if (problem) return { problem };
+          }
         }
       }
       if (work.deliveryEvidenceRecord !== 1 || session.deliveryReady || session.deliveryEvidenceSigning || session.deliveryEvidenceWork ||
@@ -2927,8 +2937,8 @@ export async function createSellerAgent(options) {
       work = started.work;
     }
     // The checkpoint holds the verified payment. It is saved first, so a stop in between leaves the removal to the next ask.
-    // A payment listed because its delivery's reads differ stays listed until they agree.
-    if (session.deliveryReady || !readsDiffered(session)) await updatePaymentsToCheck(jobId, (directory) => removePaymentsToCheck({ directory, jobId, txHash: hash }));
+    // The saved review survives an intervening hold that replaces the session's last result.
+    await updatePaymentsToCheck(jobId, (directory) => removePaymentsToCheck({ directory, jobId, txHash: hash, deliveryPending: !session.deliveryReady }));
     // A retained delivery is not a shortcut: the payment evidence it rests on is
     // authenticated again below, and advanceAuthenticatedNativeDelivery then
     // reads the Deliverable back.

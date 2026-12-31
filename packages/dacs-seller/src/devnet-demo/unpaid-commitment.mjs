@@ -40,8 +40,16 @@ function complete(proof, scope) {
 export function paymentAssignments({ agent, db, seller, profile, inspectOperation, deliveryEvidenceEnabled = true }) {
   const claimOf = hash => db.prepare('SELECT jobId, operationId FROM kit_payment_transactions WHERE tx = ?').get(hash);
   function assignmentsKept(assignments) {
-    for (const [hash, { settledJob, ...claim }] of assignments) {
-      if (!isDeepStrictEqual(claimOf(hash), claim) || agent.settlementJob('demos:' + hash) !== (settledJob ?? claim.jobId)) return false;
+    if (!(assignments instanceof Map) && !Array.isArray(assignments)) return false;
+    const seen = new Set();
+    for (const entry of assignments) {
+      if (!Array.isArray(entry) || entry.length !== 2) return false;
+      const [txHash, saved] = entry;
+      if (!hash(txHash) || seen.has(txHash) || !saved || typeof saved !== 'object' || Array.isArray(saved)) return false;
+      seen.add(txHash);
+      const { settledJob, ...claim } = saved;
+      if (Object.hasOwn(saved, 'settledJob') && (typeof settledJob !== 'string' || !settledJob)) return false;
+      if (!isDeepStrictEqual(claimOf(txHash), claim) || agent.settlementJob('demos:' + txHash) !== (settledJob ?? claim.jobId)) return false;
     }
     return true;
   }
@@ -234,6 +242,9 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
       turn.check();
       return artifacts.withWalletLock(key, async () => {
         if (!isDeepStrictEqual(row, await artifacts.get(key)) || order(jobId)?.scope !== scope) throw new Error('order changed');
+        // The claim can change while waiting for the wallet lock or the journal read.
+        const assignments = change.progress?.assignments ?? change.assignments;
+        if (assignments !== undefined && !assignmentsKept(assignments)) throw new Error('payment assignments changed');
         turn.check();
         row = { ...row, unpaidClose: { scope, ...change } };
         await artifacts.put(key, row);
