@@ -596,7 +596,8 @@
       },
       "expect": {
         "ok": false,
-        "code": "tp1_purchase_profile_mismatch"
+        "code": "tp1_purchase_profile_mismatch",
+        "detail": "saved order profile kind cannot be determined"
       }
     },
     {
@@ -626,7 +627,8 @@
       },
       "expect": {
         "ok": false,
-        "code": "tp1_purchase_profile_mismatch"
+        "code": "tp1_purchase_profile_mismatch",
+        "detail": "saved order profile kind cannot be determined"
       }
     },
     {
@@ -767,7 +769,8 @@
       },
       "expect": {
         "ok": false,
-        "code": "tp1_purchase_profile_mismatch"
+        "code": "tp1_purchase_profile_mismatch",
+        "detail": "saved order profile kind cannot be determined"
       }
     },
     {
@@ -846,7 +849,8 @@
       },
       "expect": {
         "ok": false,
-        "code": "tp1_purchase_profile_mismatch"
+        "code": "tp1_purchase_profile_mismatch",
+        "detail": "saved order profile kind cannot be determined"
       }
     },
     {
@@ -5434,7 +5438,8 @@
       },
       "expect": {
         "ok": false,
-        "code": "tp1_purchase_profile_mismatch"
+        "code": "tp1_purchase_profile_mismatch",
+        "detail": "saved order profile kind cannot be determined"
       }
     },
     {
@@ -5463,7 +5468,8 @@
       },
       "expect": {
         "ok": false,
-        "code": "tp1_purchase_profile_mismatch"
+        "code": "tp1_purchase_profile_mismatch",
+        "detail": "saved order profile kind cannot be determined"
       }
     },
     {
@@ -5752,7 +5758,8 @@
       },
       "expect": {
         "ok": false,
-        "code": "tp1_purchase_profile_mismatch"
+        "code": "tp1_purchase_profile_mismatch",
+        "detail": "saved order profile kind cannot be determined"
       }
     },
     {
@@ -5912,7 +5919,8 @@
       },
       "expect": {
         "ok": false,
-        "code": "tp1_purchase_profile_mismatch"
+        "code": "tp1_purchase_profile_mismatch",
+        "detail": "saved order profile kind cannot be determined"
       }
     },
     {
@@ -6023,7 +6031,8 @@
       },
       "expect": {
         "ok": false,
-        "code": "tp1_purchase_profile_mismatch"
+        "code": "tp1_purchase_profile_mismatch",
+        "detail": "saved order profile kind cannot be determined"
       }
     },
     {

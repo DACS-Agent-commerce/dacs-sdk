@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { contentHash } from '@kynesyslabs/dacs';
+import { ageLimits, BASE_REQUIREMENT, contentHash, readAgeSetting, requirementHash } from '@kynesyslabs/dacs';
 import './helpers/wire-client-fixture.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 
@@ -33,7 +33,10 @@ test('only a saved two-sided purchase can recover by account without sending a c
 
 test('damaged vet terms cannot expire as ordinary and a two-sided hold needs fresh proof to end', async t => {
   const w = await retainedLaneWorld(t, standIns, { fileBacked: true });
-  const { operationId } = await w.seedCommitted('TEST-unpaid', { twoSided: true });
+  const { operationId } = await w.seedCommitted('TEST-unpaid', { twoSided: true, seedOrder(terms) {
+    Object.assign(terms.protocol, { requirement: BASE_REQUIREMENT, requirementHash: requirementHash(BASE_REQUIREMENT),
+      credentialLimits: ageLimits(readAgeSetting().value) });
+  } });
   const read = () => w.ops.get(w.accountId, operationId);
   const now = () => Date.parse(read().expiresAt) + 1;
   const expire = proof => expireElapsed(w.ops, read(), now, proof);

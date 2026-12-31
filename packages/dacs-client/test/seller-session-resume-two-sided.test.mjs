@@ -15,6 +15,7 @@ const { withOwnKeyObject } = await import('../../dacs-seller/test/helpers/agent-
 const { untilCommitted } = await import('./helpers/paid-receipt-steps.mjs');
 
 const { routeEntries, savedCommandBody } = await import('../src/dacs/delegated-commands.mjs');
+const { NO_PAYMENT_REQUEST } = await import('../src/dacs/unpaid-closing.mjs');
 
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
 
@@ -49,6 +50,7 @@ async function agreedPurchase(w) {
   await p.call('agreementSubmit', { agreementSignature: w.walletSign(request.agreementMessage) });
   await untilCommitted(w, p);
   await w.savedAsChecked(p);
+  w.seedProtocol(p.id, { paymentRequest: NO_PAYMENT_REQUEST });
   return p;
 }
 

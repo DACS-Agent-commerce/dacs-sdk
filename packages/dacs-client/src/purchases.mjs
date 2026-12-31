@@ -158,6 +158,7 @@ export const SEND_FOUND_PAYMENT_CLAIM = false;
 // Statuses of an approved payment whose coordinates an older copy of the database can lack.
 const HANDED_OUT = new Set(['approved', 'payment_handoff', 'payment_uncertain']);
 const EARLIER_HANDOFF_HELD = 'Not cancelled: this payment was already handed to your wallet, or the wallet\'s own store cannot show that it was not. It may have been sent. The order is only read back; do not pay again.';
+const HANDED_DETAILS_LOST = 'Not cancelled: this payment was already handed to your wallet and its saved details are missing, so nothing shows that it was never sent. Do not pay again. The order stays held until a payment close can prove that the payment was never signed.';
 const recoveryUncertain = (message) => new OperationError('payment_recovery_uncertain', `the wallet's payment cannot be recovered: ${message}; this step wrote and sent nothing, and the payment may have been sent: do not pay again`);
 const UNPROVEN_MISMATCH_REASON = 'another transfer used the approved nonce slot, which does not show that the approved payment can never land';
 const CANCELLABLE = new Set(['agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff', 'payment_uncertain']);
@@ -3301,7 +3302,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       if (closed && !coords) {
         return cancelUnchangedOrdinary(operation, null, { reason: CANCELLED_BEFORE_SIGNATURE, nonceFence: null });
       }
-      if (!coords && (earlier || ['payment_handoff', 'payment_uncertain'].includes(operation.status))) return stillHeld(operation);
+      if (!coords && (earlier || ['payment_handoff', 'payment_uncertain'].includes(operation.status))) return stillHeld(operation, closing ? undefined : HANDED_DETAILS_LOST);
     }
     const moveOnCancel = (status, data) => move(operation, status, data, getForCancel);
     if (isTwoSided(operation) && RECOVERABLE.has(operation.status) && !hasCompleteCoords(coords)) {

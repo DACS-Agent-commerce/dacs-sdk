@@ -55,8 +55,8 @@ for (const stage of RELEASED_STATES) test('buyer preserves released purchase at 
   const { database, journal } = states[stage];
   writeRows(file, database);
   writeRows(wallet, journal);
-  // Even the first snapshot lacks the explicit record that no payment request was issued.
-  checkStart('buyer', root, true);
+  // The first snapshot has no handoff and is proven unpaid by releasedUnmarked; later ones stay held.
+  checkStart('buyer', root, stage !== 'awaiting approval');
   assert.deepEqual(ordered(readRows(file)), ordered(database));
   assert.deepEqual(ordered(readRows(wallet)), ordered(journal));
 });

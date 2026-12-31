@@ -388,13 +388,14 @@ describe("keyed durable RFQ filesystem store", () => {
     120_000,
   );
 
-  boundaryTest(
-    "record size boundary: saves an oversized transport rejection with the fixed sentence",
-    async () => {
+  boundaryTest.each([true, false])(
+    "record size boundary: saves an oversized transport rejection with the fixed sentence only when two-sided: %s",
+    async (twoSided) => {
+      build.twoSided = twoSided;
       const parent = await root();
       const dir = join(parent, "oversized-transport-rejection");
       const integrityKey = randomBytes(32);
-      const rejectionReason = "x".repeat(MAX_RECORD_BYTES);
+      const rejectionReason = "x".repeat(twoSided ? MAX_RECORD_BYTES : MAX_RECORD_BYTES / 2);
       const publish = vi.fn(async () => ({
         disposition: "rejected" as const,
         reason: rejectionReason,
@@ -418,7 +419,8 @@ describe("keyed durable RFQ filesystem store", () => {
         rfqProposalVersion: "1",
         price: { amount: "9", currency: "DEM" },
       });
-      expect(answer).toMatchObject({ status: "rejected", reason: fixedReason });
+      if (twoSided) expect(answer).toMatchObject({ status: "rejected", reason: fixedReason });
+      else expect(answer).toEqual({ status: "indeterminate", reason: "RFQ filesystem CAS failed" });
       expect(publish).toHaveBeenCalledTimes(1);
       expect(JSON.stringify(answer)).not.toContain(rejectionReason);
 
@@ -427,11 +429,15 @@ describe("keyed durable RFQ filesystem store", () => {
       if (loaded.status !== "ok") return;
       expect(loaded.record.failure).toBeUndefined();
       expect(loaded.record.outbox).toHaveLength(1);
-      expect(loaded.record.outbox[0]).toMatchObject({
-        state: "rejected",
-        attempts: 1,
-        reason: fixedReason,
-      });
+      if (twoSided) {
+        expect(loaded.record.outbox[0]).toMatchObject({
+          state: "rejected",
+          attempts: 1,
+          reason: fixedReason,
+        });
+      } else {
+        expect(loaded.record.outbox[0]).toMatchObject({ state: "pending", attempts: 0 });
+      }
       expect(JSON.stringify(loaded.record)).not.toContain(rejectionReason);
     },
     60_000,

@@ -306,7 +306,8 @@ async function paidExchange(updatedBuyer: boolean, readDocument: () => Promise<U
       if (call.path !== wire.DACS_SELLER_SESSION_PATHS.commands) return readDocument();
       return host.send(call);
     } };
-    const client = createSellerSessionCommandClient({ endpoint: ENDPOINT, seller: b.scope.seller, connector,
+    // The buyer passes the saved terms.protocol.partyCheck to the command client.
+    const client = createSellerSessionCommandClient({ endpoint: ENDPOINT, seller: b.scope.seller, connector, partyCheck: "two-sided",
       admission: { binding: updatedBuyer ? u.binding : b.x.binding, currentLocal: () => LOCAL },
       assertNotStopped() {}, now: () => NOW, requestRecords: { start: (_: string, value: unknown) =>
         ({ text: canonicalize(value), check() {}, finish() {} }) } });
@@ -365,7 +366,10 @@ describe.sequential("payment command restart", () => {
   it.each([["prepared", ""], ["pending", "request"], ["completed", "response"], ["replay", "replay"]])(
     "continues through %s with only the expected operation", (stop, event) => {
       const input = JSON.stringify({ ...fixture, stop });
-      const child = spawnSync(process.execPath, [fileURLToPath(new URL("./profileRestart.mjs", import.meta.url))], { input, encoding: "utf8" });
+      const child = spawnSync(process.execPath, [
+        "--import", new URL("./privateProfile.mjs", import.meta.url).href,
+        fileURLToPath(new URL("./profileRestart.mjs", import.meta.url)),
+      ], { input, encoding: "utf8" });
       expect(child.signal ?? child.status, child.stderr).toBe(stop === "replay" ? 0 : "SIGKILL");
       expect(child.stdout.trim()).toBe(event);
     });

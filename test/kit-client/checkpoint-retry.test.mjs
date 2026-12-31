@@ -56,7 +56,11 @@ test('buyer background reading waits on 503, keeps the start on other failures a
     assert.deepEqual(calls.map(q => q.ask === 'blocks' ? q.from : q.ask), [from, from, 'validators']);
     assert.equal(height(), from + 1);
   }
-  assert.equal(logs.length, 1);
+  assert.deepEqual(logs, [
+    { verdict: 'unknown', reason: 'evidence-unavailable' },
+    { verdict: 'unknown', reason: 'node-starting' },
+    { verdict: 'unknown', reason: 'node-starting' },
+  ]);
   assert.equal((await run()).height, first + 3);
 });
 

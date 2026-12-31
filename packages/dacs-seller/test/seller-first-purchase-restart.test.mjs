@@ -96,18 +96,19 @@ for (const killAt of ['after-admission', 'after-payment-reported', 'after-delive
       walletBroadcasts: before.walletBroadcasts + out.counts.walletBroadcasts,
     };
     if (killAt === 'after-delivery-signed' && out.delivered !== 'delivered') {
-      assert.equal(out.answer?.status, 'held', JSON.stringify(out.answer));
-      assert.match(String(out.answer?.reason ?? ''), /delivery-reconciliation-pending/, JSON.stringify(out.answer));
+      assert.equal(out.answer?.status, 'payment-evidenced', JSON.stringify(out.answer));
+      assert.equal(out.answer.delivery?.status, 'held', JSON.stringify(out.answer));
+      assert.match(String(out.answer.delivery.reason ?? ''), /delivery-reconciliation-pending/, JSON.stringify(out.answer));
       assert.equal(total.admissions, 1);
       assert.equal(total.challenges, 1);
       assert.equal(total.allocations, 1);
       assert.equal(total.transfers, 1);
       assert.equal(total.deliverable, 0, 'unapplied signed Deliverable is not replaced by a second write');
-      assert.equal(total.evidence, 0, 'evidence waits while signed Deliverable is unresolved');
+      assert.equal(total.evidence, 1, 'ordinary payment evidence is recorded before delivery');
       assert.equal(total.deliveryEvidence, 0, 'delivery evidence waits while signed Deliverable is unresolved');
       assert.equal(total.evidenceSignatures, 1, 'payment evidence was signed once before delivery');
-      assert.equal(total.walletSignatures, 0, 'payment evidence CREATE is not signed while delivery is unresolved');
-      assert.equal(total.walletBroadcasts, 0, 'payment evidence CREATE is not sent while delivery is unresolved');
+      assert.equal(total.walletSignatures, 1, 'restart does not sign a second payment evidence CREATE');
+      assert.equal(total.walletBroadcasts, 1, 'restart does not resend the recorded payment evidence CREATE');
       return;
     }
     assert.equal(out.delivered, 'delivered', JSON.stringify(out.answer));

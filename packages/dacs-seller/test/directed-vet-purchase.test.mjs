@@ -176,8 +176,8 @@ test('an accepted challenge without a saved directed decision stays held across 
   const hold = next.privateRow().holdId;
   assert.ok(hold);
   const send = directed(next, assert.fail, assert.fail);
-  const answer = await send(req);
-  assert.deepEqual([answer.status, JSON.parse(answer.text).error], [503, 'operation_uncertain']);
+  // The route hands the held order to its host as this refusal, which keeps the reason (seller-context-restart.mjs).
+  await assert.rejects(send(req), { code: 'PROFILE-JOB-HELD', status: 503, message: /could not confirm that its saved check was never sent/ });
   assert.deepEqual([next.rowOf().state, next.privateRow().holdId], ['admitted', hold]);
   assert.deepEqual([next.counts.validations, next.counts.holds.length, next.counts.releases.length, next.counts.resolves, next.counts.vetWrites], [0, 0, 0, 0, 0]);
 });

@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { sha256Hex } from '@kynesyslabs/dacs';
-import { inspectListingTerms } from '@kynesyslabs/dacs/wire';
-import { differingListingTerms, listingTermsFromConfig, listingTermsFromListing, parseSellerConfig } from '../src/cli/config.mjs';
-import { buildListingDraft, listingSigningMessage, purchaseSupport } from '../src/dacs/listing.mjs';
-import { listingPin } from '../src/dacs/purchase-protocol.mjs';
-import { band, config, draftInput, seller, stageFields } from './helpers/range-listing.mjs';
 
+// The fixed stage vector uses the two-sided Listing identity without a session nonce.
+await import('../../../test/wire/privateProfile.mjs');
+const { sha256Hex } = await import('@kynesyslabs/dacs');
+const { inspectListingTerms } = await import('@kynesyslabs/dacs/wire');
+const { differingListingTerms, listingTermsFromConfig, listingTermsFromListing, parseSellerConfig } = await import('../src/cli/config.mjs');
+const { buildListingDraft, listingSigningMessage, purchaseSupport } = await import('../src/dacs/listing.mjs');
+const { listingPin } = await import('../src/dacs/purchase-protocol.mjs');
+const { band, config, draftInput: legacyDraftInput, seller, stageFields } = await import('./helpers/range-listing.mjs');
+
+const draftInput = structuredClone(legacyDraftInput);
+delete draftInput.identityBundle.sessionNonce;
 const draftFor = pricing => buildListingDraft({ ...config(pricing).listing, ...draftInput, publicEndpoint: config().publicOrigin });
 const parse = settings => parseSellerConfig(Buffer.from(JSON.stringify(settings)));
 

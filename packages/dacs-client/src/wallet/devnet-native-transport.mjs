@@ -2,6 +2,7 @@ import { domainReaders, journalDomains, noteDomain } from './journal-identity.mj
 import { isTwoSidedPayment, paymentLaneHeld, paymentLaneReopenable, paymentStoreBound, paymentStoreRequiredForReopen, twoSidedPayment, sharePaymentLane } from './payment-proof-lane.mjs';
 import { clearPaymentTime, paymentTimeLeft, retainedPayment, standaloneClock, timedPayment } from './payment-time.mjs';
 import { registerPaymentLane } from './payment-proof-lane.mjs';
+import { TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
 const authorizations = new WeakMap();
 const agreementKey = (writer, jobId, hash) => JSON.stringify([writer, jobId, hash]);
 
@@ -1693,12 +1694,20 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     if(payer!==null && payer===to) return true;
     return payDemConfirmedTotalDebitOs({ ...tx,content },{ txHash:tx.hash,nonce,blockNumber:tx.blockNumber,payer,payee:to,amountOs })!==null;
   }
+  // Whether the payment must show those entries: a two-sided one must, and so must any payment at a number a two-sided order holds and one
+  // whose saved order cannot be read. An ordinary payment is judged by its reader, as in Phase 0. With no store bound there is no order
+  // to read, so the build decides.
+  async function debitRequired(address,{ nonce,signedTransaction:{ content } }) {
+    if(!paymentStoreBound(capability)) return TP1_PROFILE_REVISION!=='TP-1';
+    try { return await twoSidedPayment(capability,address,await identityOf(content)) || paymentLaneHeld(capability,address,nonce); }
+    catch { return true; }
+  }
   async function inclusionReceipt(address,hash,r,binding,status,body) {
     const tx=body === undefined ? await node('getTxByHash',{ hash }) : body, block=await node('getBlockByNumber',{ blockNumber:status.blockNumber });
     const create=r.signedTransaction.content.type==='storageProgram';
     const included=tx?.hash===hash&&tx.status==='confirmed'&&tx.blockNumber===status.blockNumber&&includedInBlock(block,hash,status.blockNumber);
     if (!included || !(await (create?storageExecutionMatches(tx,r.signedTransaction,hash,binding):nativeExecutionMatches(tx,r.signedTransaction,hash)))) fail('readback_unverified','the included native transfer differs from the retained original signed transaction');
-    if(!create && !paymentDebited(tx,r)) fail('readback_unverified','the balance entries of the included payment do not show that the payer paid the amount to the payee');
+    if(!create && !paymentDebited(tx,r) && await debitRequired(address,r)) fail('readback_unverified','the balance entries of the included payment do not show that the payer paid the amount to the payee');
     if(create){
       const c=r.signedTransaction.content,op=c.data[1];
       const native=await readProgram(c.to);

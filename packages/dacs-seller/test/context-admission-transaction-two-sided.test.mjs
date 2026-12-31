@@ -223,6 +223,7 @@ test('an accepted admission keeps its owner and allocation until nonpayment is p
   const w = world(t, { readPaymentState: () => facts }), p = w.prepare();
   p.input.delegationExpiresAt = null;
   await w.admission.begin(p.input);
+  w.admission.keepVetOperation(p.input.jobId, 'vet-signature-' + hash(p.input.jobId));
   const held = w.capacity.capacityReport().allotted;
   w.control.clock += 7200000;
   for (facts of [undefined, { paid: true, started: true }, { paid: false }]) {

@@ -181,6 +181,19 @@ for (const [label, change] of [
   assert.throws(() => verifyAgreementCreateAuthorization(changed.signed, f.agreement, changed.logicalAddress, buyer.claim, { domain: BARE_HASH_DOMAIN }), NOT_AUTHORIZED);
 });
 
+test('a CREATE may name the network of its own session only when the order is known to be ordinary', async () => {
+  const f = await protocolFixture();
+  const authorized = (change, options) => {
+    const { signed, logicalAddress } = signedCreate(f.agreement, change);
+    return () => verifyAgreementCreateAuthorization(signed, f.agreement, logicalAddress, buyer.claim, { domain: BARE_HASH_DOMAIN, ...options });
+  };
+  for (const change of [c => { c.network = 'TEST-other-network'; }, c => { c.chainIdentity = 'a'.repeat(64); }]) {
+    assert.doesNotThrow(authorized(change, { ordinary: true }));
+    for (const options of [{}, { ordinary: false }, { ordinary: undefined }]) assert.throws(authorized(change, options), NOT_AUTHORIZED);
+  }
+  assert.doesNotThrow(authorized(() => {}, {}));
+});
+
 for (const [label, arrange] of [
   ['no signed transaction is given', () => [undefined]],
   ['the signed transaction is empty', () => [{}]],

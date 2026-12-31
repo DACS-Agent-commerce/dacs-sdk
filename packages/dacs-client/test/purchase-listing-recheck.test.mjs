@@ -15,8 +15,15 @@ const { OutboundError } = await import('../src/util/http.mjs');
 const { createEphemeralWallet } = await import('./fixtures/wallet.mjs');
 const HOUR = 60 * 60 * 1000;
 
-async function listedPurchase(t) {
-  const w = await retainedLaneWorld(t, standIns), listed = listingOnNode(w.seller, NOW), purchase = await w.seedCommitted('TEST-recheck');
+// A two-sided order: its mark is saved before its approval. The two helpers are loaded only for it.
+async function twoSidedLaneWorld(t) {
+  const { retainedLaneWorld: laneWorld } = await import('./helpers/retained-native-lane-world-two-sided.mjs');
+  const { timedLane } = await import('./helpers/two-sided-order.mjs');
+  return timedLane(await laneWorld(t, standIns));
+}
+
+async function listedPurchase(t, { twoSided = false } = {}) {
+  const w = twoSided ? await twoSidedLaneWorld(t) : await retainedLaneWorld(t, standIns), listed = listingOnNode(w.seller, NOW), purchase = await w.seedCommitted('TEST-recheck');
   w.db.prepare("UPDATE operations SET terms = json_set(terms, '$.listing.contentHash', ?), state = json_set(state, '$.protocol.paymentRequest', ?) WHERE id = ?")
     .run(listed.contentHash, NO_PAYMENT_REQUEST, purchase.operationId);
   w.verifier.verify = listed.verify;
@@ -77,7 +84,8 @@ for (const size of [LISTING_SIZE_LIMIT_OCTETS - 1, LISTING_SIZE_LIMIT_OCTETS + 1
     ['noncanonical signature text', (signature) => ({ ...signature, value: signature.value.slice(0, -1) + 'B' })],
   ]) {
     test(`a ${size}-byte Listing with a ${name} holds the handoff until a whole answer arrives`, async (t) => {
-      const p = await listedPurchase(t), challenge = await p.ask();
+      // Only a two-sided order waits for a Listing whose signature cannot be read; an ordinary one ends, as in Phase 0.
+      const p = await listedPurchase(t, { twoSided: true }), challenge = await p.ask();
       const { signature, ...body } = p.listing;
       body.extension = '';
       body.extension = 'x'.repeat(size - Buffer.byteLength(canonicalize(body)));

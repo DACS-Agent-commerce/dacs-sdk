@@ -89,8 +89,8 @@ export async function loseReport({ b, minute }, p, { approved, paid, earlier }) 
 }
 
 /**
- * Paid and reported at minute `at`. The seller delivers while the node hides the payment evidence.
- * `nodeAnswers()` lets the node show the evidence again.
+ * Paid and reported at minute `at`, while the node hides the payment evidence. The seller of a two-sided order delivers before it; the
+ * seller of an ordinary order recorded the payment and answered without a delivery. `nodeAnswers()` lets the node show the evidence again.
  */
 export const paidAndRecorded = async (t, { at, ...options } = {}) => recordPayment(await committedPurchase(t, options), at);
 export async function recordPayment(world, at = 3) {
@@ -101,8 +101,9 @@ export async function recordPayment(world, at = 3) {
   const txHash = b.buyerPays(p);
   await p.call('reportWalletResult', { txHash });
   await paymentEnded(b, p);
-  assert.deepEqual([b.stored(p.id).status, b.host.agent().retainsPaymentClaim(p.jobId, { txHash, payerPayingKey: payloadOf(savedReport(b)).payerPayingKey }), effectsOf(b, p).deliverable], ['settled_verified', true, 1],
-    'delivered before payment evidence');
+  const twoSided = b.stored(p.id).terms.protocol?.partyCheck === 'two-sided';
+  assert.deepEqual([b.stored(p.id).status, b.host.agent().retainsPaymentClaim(p.jobId, { txHash, payerPayingKey: payloadOf(savedReport(b)).payerPayingKey }), effectsOf(b, p).deliverable], ['settled_verified', true, twoSided ? 1 : 0],
+    twoSided ? 'delivered before payment evidence' : 'recorded and not delivered');
   return { ...world, txHash, nodeAnswers: () => { script.programRead = null; } };
 }
 

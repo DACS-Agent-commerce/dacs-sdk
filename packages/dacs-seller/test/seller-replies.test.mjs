@@ -1,4 +1,5 @@
-import test from 'node:test';
+import nodeTest from 'node:test';
+import { Worker, workerData } from 'node:worker_threads';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -244,7 +245,17 @@ test('only a live capability of the current session generation identifies its jo
   assert.equal(lookup(digest), null);
 });
 
-// An ordinary seller's listener. public-listener-admission.test.mjs has what the listener of a two-sided one counts.
+// Only the two-sided listener exposes replies. Run the selected case with that wire
+// loaded before the SDK, leaving the ordinary identity and reply checks on TP-1.
+function test(name, run) {
+  if (!workerData || workerData === name) nodeTest(name, run);
+}
+async function onTwoSidedHost(t) {
+  const profile = new URL('../../../test/wire/privateProfile.mjs', import.meta.url).href;
+  const worker = new Worker(new URL(import.meta.url), { workerData: t.name, execArgv: [...process.execArgv, '--import', profile] });
+  assert.deepEqual(await once(worker, 'exit'), [0]);
+}
+
 async function http(t, w, route = path) {
   const unused = () => assert.fail('session replies use no wire command');
   const agent = { claim: seller.claim, listingPin: PIN, transportAgreementOf: unused, continuationEvidenceOf: unused, retainsPaymentWork: unused, assertSettlementCredit: unused };
@@ -265,6 +276,7 @@ async function http(t, w, route = path) {
 }
 
 test('the connection and each live job have independent refusal counters', async (t) => {
+  if (!workerData) return onTwoSidedHost(t);
   assert.equal(SELLER_HTTP_MAX_CONCURRENT, 8);
   const w = await start(t), post = await http(t, w), second = await w.job(2);
   for (const { jobId } of [w.request, second]) saveTwoSidedOrder(w.db, jobId, w.clock.time);
@@ -286,9 +298,22 @@ test('an oversized request is refused before capability lookup', async (t) => {
   const enter = t.mock.method(w.messageLimit, 'enter');
   const before = w.others();
   const text = canonicalize(w.request);
-  assert.equal((await post(w.request, 413, text.padEnd(65537))).error, 'body_too_large');
+  assert.equal((await post(w.request, 404, text.padEnd(65537))).error, 'not_found');
   assert.equal(enter.mock.callCount(), 0);
   assert.equal(w.messageLimit.counts.size, 0);
+  assert.deepEqual(w.others(), before);
+});
+
+test('a two-sided listener refuses oversized replies before lookup and charges the connection once', async t => {
+  if (!workerData) return onTwoSidedHost(t);
+  const w = await start(t), post = await http(t, w);
+  saveTwoSidedOrder(w.db, w.request.jobId, w.clock.time);
+  const enter = t.mock.method(w.messageLimit, 'enter');
+  const before = w.others();
+  const text = canonicalize(w.request);
+  assert.equal((await post(w.request, 413, text.padEnd(65537))).error, 'body_too_large');
+  assert.equal(enter.mock.callCount(), 0);
+  assert.deepEqual([...w.messageLimit.counts], [['127.0.0.1', 1]]);
   assert.deepEqual(w.others(), before);
 });
 
@@ -309,6 +334,7 @@ test('an ended order keeps its two places and 240 requests a minute while 1024 o
 });
 
 test('loopback admits two requests of each ended order alongside eight strangers and nine open requests', async (t) => {
+  if (!workerData) return onTwoSidedHost(t);
   const { openCodes } = await import('./helpers/request-place-rows.mjs');
   const w = await sessionAnswerWorld(t);
   const { internals } = w.custody, { db, now } = internals;
@@ -364,11 +390,16 @@ test('an ordinary identity enters no limit and a handled reply refusal is charge
   const identity = DACS_SELLER_SESSION_PATHS.identity;
   const fixture = { ...w, context, sessionRoutes: { handlers: { [path]: handler, [identity]: handler } } };
   const reply = await http(t, fixture);
+  if (workerData) {
+    saveTwoSidedOrder(w.db, w.request.jobId, w.clock.time);
+    await reply({ jobId: w.request.jobId }, 400);
+    assert.deepEqual(events, ['127.0.0.1']);
+    return;
+  }
+  await onTwoSidedHost(t);
+  assert.equal((await reply(w.request, 404)).error, 'not_found');
+  assert.deepEqual(events, []);
   const identify = await http(t, fixture, identity);
-  saveTwoSidedOrder(w.db, w.request.jobId, w.clock.time);
-  await reply({ jobId: w.request.jobId }, 400);
-  assert.deepEqual(events, ['127.0.0.1']);
-  events.length = 0;
   await identify({ scope: { jobId: 'job' }, buyerIdentityBundle: { sessionNonce: 'nonce' } }, 400);
   assert.deepEqual(events, ['127.0.0.1']);
 });

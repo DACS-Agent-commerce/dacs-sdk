@@ -23,6 +23,7 @@ const { vetCleanupReader } = await import('../src/devnet-demo/vet-cleanup-read.m
 const { buyer, JOB, NOW, seller } = await import('./helpers/protocol-fixture.mjs');
 const { job, openWorld } = await import('./helpers/unpaid-reservation-world.mjs');
 const { withheldVet } = await import('./helpers/withheld-vet.mjs');
+const { settledStart } = await import('./helpers/two-sided-order.mjs');
 
 // Exercise the host's actual choice of reader and arguments without starting an HTTP server.
 // Expose just that expression on a test-only import. Passing the flag here would mask its omission.
@@ -70,6 +71,7 @@ async function fixture(t, start = w => w.start(JOB), twoSided = false) {
   };
   const w = await open();
   await start(w);
+  if (twoSided) w.admission.keepVetOperation(JOB, vet.key);
   const rev = w.allocation(JOB).rev;
   const check = (held, end = 'aborted', room = !held) => {
     assert.equal(vet.source.rows.get(vet.transfer)?.vetClose?.hash, vet.hash);
@@ -83,9 +85,10 @@ async function fixture(t, start = w => w.start(JOB), twoSided = false) {
   return { w, open, check, path: w.db.name };
 }
 
-for (const state of ['opening alone', 'deleted opening with profile', 'deleted opening with peer', 'damaged opening', 'retained opening with profile', 'unreadable admission']) {
+for (const state of ['opening alone', 'deleted opening with profile', 'deleted opening with ordinary peer',
+  'deleted opening with peer', 'damaged opening', 'retained opening with profile', 'unreadable admission']) {
   test('withheld seller Vet with ' + state, async t => {
-    const { w, open, check, path } = await fixture(t, undefined, state.endsWith('peer'));
+    const { w, open, check, path } = await fixture(t, undefined, state === 'deleted opening with peer');
     const bytes = Buffer.from(canonicalize({ payload: { jobId: JOB }, signature: 'fixture' }));
     const hash = sha256Hex(bytes);
     w.db.prepare('INSERT INTO kit_saved_requests VALUES (?,?,?,?,NULL,?)').run(JOB, bytes, hash, 'a'.repeat(64), NOW);
@@ -102,12 +105,12 @@ for (const state of ['opening alone', 'deleted opening with profile', 'deleted o
     if (state.startsWith('damaged')) w.db.prepare('UPDATE kit_saved_requests SET hash=? WHERE job=?').run('0'.repeat(64), JOB);
 
     if (state === 'unreadable admission') w.db.prepare("UPDATE kit_saved_requests SET admission='{' WHERE job=?").run(JOB);
-    const held = state !== 'opening alone';
+    const held = state !== 'opening alone' && state !== 'deleted opening with ordinary peer';
     await w.admission.compensate(JOB, 'a');
     check(held);
     await w.admission.sweep({ startup: false });
     check(held);
-    if (originalProfile) {
+    if (originalProfile && held) {
       // One damaged order does not stop the seller. It alone is held and named, and another order starts and ends.
       const named = [], stderr = t.mock.method(process.stderr, 'write', text => { named.push(String(text)); return true; });
       const damaged = await open(false, false);
@@ -156,19 +159,29 @@ test('a paid order without its profile is held and named, and does not close the
     return sellerStoreInternals(store);
   };
   const { db, transaction, keepPurchaseProfileWithin } = open();
-  transaction(() => { for (const id of [JOB, job(4)]) {
-    keepPurchaseProfileWithin(id, FIXTURE_PROFILE, NOW);
-    db.prepare('INSERT INTO peer_jobs VALUES (?,?)').run(id, canonicalize({ buyer: buyer.claim, seller: seller.claim }));
-  } });
+  transaction(() => {
+    const parties = { buyer: buyer.claim, seller: seller.claim };
+    for (const jobId of [JOB, job(4)]) {
+      keepPurchaseProfileWithin(jobId, FIXTURE_PROFILE, NOW);
+      db.prepare('INSERT INTO peer_jobs VALUES (?,?)').run(jobId, canonicalize(parties));
+      db.prepare("INSERT INTO kit_context_admissions VALUES (?, ?, ?, 'settled', 1, ?)")
+        .run(jobId, buyer.claim, NOW, canonicalize(settledStart({ jobId, ...parties }, NOW)));
+    }
+    const { id, base, chainIdentity, pinVersion } = FIXTURE_PROFILE;
+    db.prepare('INSERT INTO kit_purchase_profiles VALUES (?,?,?)').run(job(5), canonicalize({ id, revision: 'TP-1', base, chainIdentity, pinVersion }), NOW);
+    db.prepare('INSERT INTO peer_jobs VALUES (?,?)').run(job(5), canonicalize(parties));
+  });
   db.prepare('DELETE FROM kit_purchase_profiles WHERE job=?').run(JOB);
   const named = [], stderr = t.mock.method(process.stderr, 'write', text => { named.push(String(text)); return true; });
   const again = open();
   stderr.mock.restore();
   assert.deepEqual(named.filter(text => text.startsWith('Seller order ')).map(text => text.split(' ')[2]), [JSON.stringify(JOB)]);
   assert.deepEqual(again.db.prepare('SELECT job FROM kit_profile_holds').all(), [{ job: JOB }]);
-  const count = failing => again.countProfileHolds({}, { verify: ({ jobId }) => ({ ok: !failing.includes(jobId) }) }, seller.claim, {});
+  const count = failing => again.countProfileHolds({}, { verify: ({ jobId }) => ({ ok: !failing.includes(jobId) }) },
+    seller.claim, { profile: FIXTURE_PROFILE, policyDigest: sha256Hex('policy') });
   assert.equal(count([JOB]), 0);
-  // Any other order that fails the check still closes it.
+  assert.equal(count([JOB, job(5)]), 0, 'the private gate does not judge an ordinary order');
+  // Another two-sided order that fails the check still closes it.
   assert.equal(count([JOB, job(4)]), 1);
 });
 
@@ -260,7 +273,7 @@ for (const { mode, twoSided, dropOpening, dropProfile, noOpening, legacy } of [
     if (dropOpening) assert.equal(w.db.prepare('DELETE FROM kit_saved_requests WHERE job=?').run(JOB).changes, 1);
     if (dropProfile) assert.equal(w.db.prepare('DELETE FROM kit_purchase_profiles WHERE job=?').run(JOB).changes, 1);
 
-    const held = !legacy && Boolean(dropOpening || dropProfile);
+    const held = Boolean(twoSided && (dropOpening || dropProfile));
     await w.admission.compensate(JOB, 'a');
     check(held);
     await w.admission.sweep({ startup: false });

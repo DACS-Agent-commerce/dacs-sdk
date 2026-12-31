@@ -1,27 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import './helpers/wire-client-fixture.mjs';
-import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
+
+await import('../../../test/wire/privateProfile.mjs');
+await import('./helpers/wire-client-fixture.mjs');
+const { contentHash } = await import('@kynesyslabs/dacs');
+const { installRetainedReadbackStandIns } = await import('./helpers/retained-native-readback-stand-ins.mjs');
 
 const standIns = installRetainedReadbackStandIns();
-const { retainedLaneWorld, NOW } = await import('./helpers/retained-native-lane-world-two-sided.mjs');
-const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transactions.mjs');
-const { HANDED_TO_WALLET } = await import('../src/dacs/unpaid-closing.mjs');
+const { retainedLaneWorld } = await import('./helpers/retained-native-lane-world-two-sided.mjs');
+const { timedLane } = await import('./helpers/two-sided-order.mjs');
 
 test('an unreadable two-sided handoff cannot spend its guard as an ordinary order', async t => {
+  t.mock.method(performance, 'now', () => 0);
   const w = await retainedLaneWorld(t, standIns, { fileBacked: true });
-  const p = await w.seedCommitted('damaged', { twoSided: true, status: 'approved' });
-  const { operationId, createNonce } = p, row = w.operation(p);
-  const { buyer, seller, price, network } = row.terms, nonce = createNonce + 1;
-  const payload = buildNativeTransferPayload({ from: buyer.wallet, to: seller.payee, amountOs: price.amountOs,
-    timestamp: NOW, nonce, encoding: 'os-string' });
-  const { payloadHash } = w.coordinates.save({ operationId, kind: 'dem-transfer', network, from: buyer.wallet,
-    target: seller.payee, amountOs: price.amountOs, nonceFence: createNonce, expectedNonce: nonce, payload });
-  w.ops.transition(operationId, 'approved', 'payment_handoff', {
-    state: { protocol: { ...row.state.protocol, paymentRequest: HANDED_TO_WALLET } },
-    data: { expectedNonce: nonce, nonceFence: createNonce, payloadHash },
-  });
-  w.db.prepare("UPDATE operations SET terms = json_set(terms, '$.protocol.partyCheck', 'broken') WHERE id = ?").run(operationId);
+  const ordinary = w.seedCommitted;
+  await timedLane(w);
+  const p = await w.handOff('damaged');
+  const { operationId } = p, { terms } = w.operation(p);
+  // Keep the row readable on restart. Only the party check is broken, and the
+  // saved requirement and credential limits still identify a two-sided order.
+  const save = value => w.db.prepare('UPDATE operations SET terms = ?, terms_hash = ? WHERE id = ?')
+    .run(JSON.stringify(value), contentHash(value), operationId);
+  save({ ...terms, protocol: { ...terms.protocol, partyCheck: 'broken' } });
   for (const restart of [false, true]) {
     if (restart) await w.restart();
     await assert.rejects(w.service.nativePaymentLane(p), { code: 'unresolved_payment' });
@@ -31,9 +31,9 @@ test('an unreadable two-sided handoff cannot spend its guard as an ordinary orde
     assert.equal(w.operation(p).status, 'payment_handoff');
     assert.equal(w.sends(), 0);
   }
-  w.db.prepare('UPDATE operations SET terms=? WHERE id=?').run(JSON.stringify(row.terms), operationId);
+  save(terms);
   assert.equal((await w.service.nativePaymentLane(p)).record.hash, p.txHash);
   await assert.rejects(w.service.nativePaymentLane(p), { code: 'native_payment_already_issued' });
-  const next = await w.seedCommitted('next', { createNonce: 3, status: 'approved' });
+  const next = await ordinary('next', { createNonce: 3, status: 'approved' });
   assert.equal(w.operation(next).state.protocol.nativePaymentLaneIssued, undefined);
 });

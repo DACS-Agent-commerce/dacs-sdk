@@ -445,6 +445,10 @@ export async function createSellerAgent(options) {
     }
     catch { throw heldProfile(jobId); }
   }
+  // True only for an order whose saved profile says that it is ordinary; an unsaved or unreadable one is no such answer.
+  function savedAsOrdinary(jobId) {
+    try { return (purchaseProfile ?? challengeLedger?.purchaseProfile)?.(jobId) !== undefined && !twoSidedOrder(jobId); } catch { return false; }
+  }
   // False only for a saved profile that is damaged or of neither kind. A store that cannot be read at all is not this order's fault.
   function readableKind(jobId) {
     let profile;
@@ -1948,7 +1952,7 @@ export async function createSellerAgent(options) {
       }
       try {
         candidate = await verifySignatureAgreement(signatureAgreement, session, contributionVerifier);
-        verifyAgreementCreateAuthorization(signedProjection, candidate, agreementAddress, session.buyerBundle.presentedBy, { domain });
+        verifyAgreementCreateAuthorization(signedProjection, candidate, agreementAddress, session.buyerBundle.presentedBy, { domain, ordinary: savedAsOrdinary(jobId) });
         if (session.signatureCommitmentAttempt && session.agreementSignedProjection?.hash !== signedProjection.hash) throw new Error('the retained Agreement CREATE differs');
       }
       catch (error) { throw new SellerAgentError('signature_agreement_invalid', String(error.message).slice(0, 240),422,{cause:error}); }

@@ -440,7 +440,9 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     if (READ_ROUTES.has(p.path)) return false;
     const view = wireOperationView({ seller: p.seller, jobId: p.jobId, path: p.path });
     if (view?.binding !== wireOperationBinding(p)) return false;
-    if (view.state !== 'completed') return ['pending', 'ended'].includes(view.state);
+    // Any other recorded state holds an ordinary order's operation, as in phase 0. A profile with modules or an unread mark is not ordinary.
+    if (view.state !== 'completed') return ['pending', 'ended'].includes(view.state) || (!paymentRetry && ![undefined, null, 'none'].includes(view.state) &&
+      !Object.hasOwn(p.profile, 'modules') && orderKind(p.jobId) === 'ordinary');
     // A new nonce can read the bound answer while the retired order still holds its place.
     return !paymentRetry || (view.delivered === true && reservationLedger.jobRetiredWithin(p.jobId));
   };

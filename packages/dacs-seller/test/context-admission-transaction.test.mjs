@@ -94,7 +94,9 @@ function world(t, config = {}) {
     // The host's journal says the same of the four purchase steps: none has stored an answer.
     store = createSellerTransportStore({ path, generation: `test-generation-${++control.generation}`, now: () => control.clock, ready: () => control.ready,
       retainsCommitmentWork: () => false, holdsPayment: options.holdsPayment ?? (() => false), retainsOrder: () => true,
-      maxContextRecords: options.maxContextRecords, maxJobs: options.maxJobs, contextRecords: options.contextRecords, contextSessionState: options.contextSessionState, wireOperationView: 'wireOperationView' in options ? options.wireOperationView : noPurchaseSteps, contextStartLimits: options.contextStartLimits });
+      maxContextRecords: options.maxContextRecords, maxJobs: options.maxJobs, contextRecords: options.contextRecords, contextSessionState: options.contextSessionState,
+      operatorEndsSessions: options.contextSessionState !== undefined, // The host says the same of its operator's reader (host.mjs).
+      wireOperationView: 'wireOperationView' in options ? options.wireOperationView : noPurchaseSteps, contextStartLimits: options.contextStartLimits });
     internals = sellerStoreInternals(store);
     capacity = createPurchaseCapacity({ store, now: () => control.clock, maxRecords: options.maxRecords ?? 10000, sessionState: internals.sessionState });
     admission = createContextAdmissionTransaction({ store, buyerCredentials: options.buyerCredentials, policy: options.policy ?? defaultPolicy, capacity,
@@ -484,7 +486,8 @@ test('admission-hook-thenable-and-store-fault', async t => {
 
 test('admission-capability-identity', async t => {
   const w = world(t), p = w.prepare(); const a = await running(w, p);
-  assert.deepEqual(Object.keys(w.admission).sort(), ['addAcceptanceHook', 'admissionRecord', 'begin', 'cleanupPending', 'compensate', 'fitsNewPurchase', 'jobEffectMutex', 'readinessCleanupPending', 'reserveContext', 'runningCheck', 'sweep']);
+  // `keepVetOperation` and `vetOperation` belong to the two-sided Vet. The object is the seller's own and always has them; no buyer sees it.
+  assert.deepEqual(Object.keys(w.admission).sort(), ['addAcceptanceHook', 'admissionRecord', 'begin', 'cleanupPending', 'compensate', 'fitsNewPurchase', 'jobEffectMutex', 'keepVetOperation', 'readinessCleanupPending', 'reserveContext', 'runningCheck', 'sweep', 'vetOperation']);
   assert.ok(Object.isFrozen(a)); assert.ok(Object.isFrozen(w.admission));
   const b = await w.admission.reserveContext(p.input.jobId, w.reserveWire), copied = a.complete;
   await reject(copied(outcome), 'context_admission_closed', 409);

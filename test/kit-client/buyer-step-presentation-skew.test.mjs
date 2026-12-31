@@ -121,9 +121,9 @@ test('ordinary neighbour still requires exact identity equality without sellerId
   assert.equal((await resolve(w, listingBundle)).disposition, 'present');
   const shifted = signed(w.seller, listingBundle, { presentedAt: w.at - 1 });
   assert.equal((await resolve(w, shifted)).disposition, 'rejected');
-  // As in Phase 0, an ordinary order is planned with the wallet's own signature over the saved identity message.
-  await assert.rejects(w.plan(), { code: 'bad_signature' });
+  // Only a two-sided order can reuse the saved presentation without a signature.
+  await assert.rejects(w.protocol.planRequest(w.get()), { code: 'bad_signature' });
   assert.equal(state(w).planned, undefined);
-  await w.protocol.planRequest(w.get(), w.buyer.signHex(state(w).identity.message));
+  await w.plan(); // The ordinary helper signs the saved identity message.
   assert.ok(state(w).planned);
 });

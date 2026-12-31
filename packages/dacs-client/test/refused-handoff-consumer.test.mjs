@@ -1,3 +1,4 @@
+import '../../../test/wire/privateProfile.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { endsOnce, held, refused, standIns } from './helpers/refused-handoff.mjs';

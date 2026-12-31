@@ -5,8 +5,11 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { contentHash } from '@kynesyslabs/dacs';
-import { api, at, world } from './helpers/two-sided-service.mjs';
+
+const privateBuild = new URL('../../../test/wire/privateProfile.mjs', import.meta.url).href;
+await import(privateBuild);
+const { contentHash } = await import('@kynesyslabs/dacs');
+const { api, at, world } = await import('./helpers/two-sided-service.mjs');
 
 const { AGREEMENT_CONTEXT_SOURCE } = await import('../src/dacs/agreement-context-consumer.mjs');
 const { driveCompletedPublicPurchase } = await import('../src/drive-completed-public-purchase.mjs');
@@ -85,7 +88,7 @@ test('closing frees the unpaid places and the wallet in the same step, also when
     const path = file(t), w = world(null, path);
     const { id } = w.seed();
     w.db.close();
-    const child = spawnSync(process.execPath, [worker, path, id, point], { encoding: 'utf8' });
+    const child = spawnSync(process.execPath, ['--import', privateBuild, worker, path, id, point], { encoding: 'utf8' });
     assert.equal(child.signal, 'SIGKILL', child.stderr);
     const next = world(t, path, { reopen: true });
     next.request = next.requestFor(id);

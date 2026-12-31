@@ -22,7 +22,7 @@ export const SELLER_BACKGROUND_PAYMENTS_MAX = 8;
 export const PAYMENT_IN_PROGRESS = Object.freeze({ status: 'held', reason: 'payment_in_progress' });
 // Progress is a projection of the durable job for this exact payment. No route or journal is opened.
 export function paymentProgress(agent, jobId, body) {
-  const session = agent.durableSessionOf?.(jobId), work = session?.nativeEvidenceWork;
+  const session = agent?.durableSessionOf?.(jobId), work = session?.nativeEvidenceWork;
   if (!work || work.txHash !== paymentTxHash(body.txHash) || work.payerPayingKey !== body.payerPayingKey) return PAYMENT_IN_PROGRESS;
   if (work.deliveryFirst === true && work.evidenceDiffers) return { status: 'held', reason: 'payment_evidence_differs', evidenceAddress: work.address, evidenceHash: work.intake.evidenceHash };
   return pendingDelivery(session) ?? PAYMENT_IN_PROGRESS;

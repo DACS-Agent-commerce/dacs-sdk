@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { register } from 'node:module';
 import test from 'node:test';
 
-// Use the whole purchase's build substitution before loading any seller code.
+// Use the whole purchase's build substitution and simulated release before loading any seller code.
 register('./whole-purchase-mode.mjs', import.meta.url);
+register('./seller-release-fixture.mjs', import.meta.url, { data: { omit: 'complete' } });
 const { sessionCapabilityInputs, startCliFixtureNode } = await import('../../packages/dacs-seller/test/helpers/cli-fixture-node.mjs');
 const { KIT_TP1_VET_MODE } = await import('../../packages/dacs-seller/src/host.mjs');
 const { buildSessionCapabilities } = await import('../../packages/dacs-seller/src/cli/testnet-capabilities.mjs');

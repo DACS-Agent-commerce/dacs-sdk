@@ -2,11 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { canonicalize } from '@kynesyslabs/dacs';
-import { DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
-import { FIXTURE_PROFILE, PUBLIC_PROFILE } from './helpers/wire-authority-fixture.mjs';
-// Load the restart reader before linking any seller modules.
-await import('./helpers/order-revisions.mjs');
+
+// The private build can serve replies. Only a job with its own two-sided profile gets through.
+await import('../../../test/wire/privateProfile.mjs');
+const { canonicalize } = await import('@kynesyslabs/dacs');
+const { DACS_SELLER_SESSION_PATHS } = await import('@kynesyslabs/dacs/wire');
+const { FIXTURE_PROFILE, ORDINARY_PROFILE } = await import('./helpers/wire-authority-fixture.mjs');
 const { testEffectBoundary } = await import('./helpers/agent-signing.mjs');
 const { jobOf, PIN } = await import('./helpers/delegated-custody-fixture.mjs');
 const { seller, sessionAnswerWorld } = await import('./helpers/session-answer-world.mjs');
@@ -23,7 +24,7 @@ test('HTTP dispatch withholds the replies handler from ordinary orders in a mixe
   let w = await sessionAnswerWorld(t);
   const mark = (n, value) => w.custody.internals.db.prepare('INSERT OR REPLACE INTO kit_purchase_profiles VALUES (?, ?, ?)')
     .run(jobOf(n), canonicalize(value), w.clock.time);
-  mark(1, PUBLIC_PROFILE);
+  mark(1, ORDINARY_PROFILE);
   mark(2, FIXTURE_PROFILE);
   for (const restart of [false, true]) {
     if (restart) w = await w.restart();

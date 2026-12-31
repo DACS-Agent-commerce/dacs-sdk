@@ -2,17 +2,17 @@
 // card's title; nonces are random at run time, so tests compare shapes, codes and counts, never values.
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import assert from 'node:assert/strict';
 
-import '../src/kit-operation-guard.mjs';
-
-import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
-
-import { savedEvaluationFor } from '../src/dacs/seller-context-route.mjs';
-
-import { CHALLENGE_LIFETIME_MS, JOB, JOB2, T0, challengeWorld } from './helpers/challenge-route-fixture.mjs';
-import { contextWireWorld } from './helpers/context-wire-world.mjs';
+// The issuer and the restarted reader must load the two-sided wire before the SDK.
+const privateProfile = new URL('../../../test/wire/privateProfile.mjs', import.meta.url).href;
+await import(privateProfile);
+await import('../src/kit-operation-guard.mjs');
+const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
+const { sellerStoreInternals } = await import('../src/dacs/seller-transport-auth.mjs');
+const { savedEvaluationFor } = await import('../src/dacs/seller-context-route.mjs');
+const { CHALLENGE_LIFETIME_MS, JOB, JOB2, T0, challengeWorld } = await import('./helpers/challenge-route-fixture.mjs');
+const { contextWireWorld } = await import('./helpers/context-wire-world.mjs');
 
 const REQUEST_LIFETIME_MS = 20_000;
 
@@ -58,9 +58,10 @@ test('challenge issue ignores delegation expiry and context requires a live dele
 const otherRequirement = { requirementVersion: '1', required: [{ scheme: 'lei', verificationRequired: true }] };
 const otherProfile = profile => ({ ...profile, chainIdentity: 'c'.repeat(64), pinVersion: 'alternate' });
 
-function stopAtChallenge(code) {
+function stopAtChallenge(code, { twoSided = true } = {}) {
   const fixture = new URL('./helpers/challenge-route-fixture.mjs', import.meta.url);
-  const child = spawnSync(process.execPath, ['--import', new URL('./helpers/kit-guard-fixture.mjs', import.meta.url).href, '--input-type=module', '-e', `
+  const child = spawnSync(process.execPath, ['--import', new URL('./helpers/kit-guard-fixture.mjs', import.meta.url).href,
+    ...twoSided ? ['--import', privateProfile] : [], '--input-type=module', '-e', `
     import { writeSync } from 'node:fs';
     import { challengeWorld, CHALLENGE_PATH, JOB, JOB2 } from '${fixture.href}';
     import { savedEvaluationFor } from '${new URL('../src/dacs/seller-context-route.mjs', import.meta.url).href}';
@@ -78,6 +79,14 @@ function stopAtChallenge(code) {
   assert.equal(child.signal, 'SIGKILL', child.stderr);
   return JSON.parse(child.stdout);
 }
+
+test('an ordinary challenge keeps its nonce without a saved evaluation after a restart', async t => {
+  const saved = stopAtChallenge('stop(JOB);', { twoSided: false });
+  const w = await challengeWorld(t, { resume: saved, challengeOnly: true });
+  assert.equal(saved.evaluation, null);
+  assert.deepEqual(w.rows().map(row => [row.nonce, row.evaluationInputs]), [[saved.nonce, null]]);
+  assert.equal(savedEvaluationFor({ store: w.store })(JOB), null);
+});
 
 test('the saved evaluation reads the same challenge after a stop and refuses unavailable evidence', async t => {
   const saved = stopAtChallenge('stop(JOB);'), w = await challengeWorld(t, { resume: saved, challengeOnly: true });

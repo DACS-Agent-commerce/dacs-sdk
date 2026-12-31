@@ -47,7 +47,7 @@ registerHooks({
     const result = next(url, context);
     if (url.endsWith('/ingress/v1/contract/compatibility.js')) {
       const empty = 'APPROVED_POLICY_DIGESTS = Object.freeze([])';
-      const source = String(result.source);
+      const source = Buffer.from(result.source).toString('utf8');
       assert.equal(source.split(empty).length, 2, 'the product approves no policy record');
       return { ...result, source: source.replace(empty, 'APPROVED_POLICY_DIGESTS = globalThis.driverFixesFixture.approved') };
     }

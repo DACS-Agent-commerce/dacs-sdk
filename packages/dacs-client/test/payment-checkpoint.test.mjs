@@ -6,12 +6,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import * as evidence from '@kynesyslabs/dacs/evidence';
-import { PAYMENT_NODE_ONLY } from '../src/dacs/payment-inclusion.mjs';
-import { finalBasis, paymentBasis } from '../src/dacs/payment-proof-display.mjs';
-import { paymentProofChecks } from '../src/host/payment-proof-checks.mjs';
-import { wallet, world } from './helpers/payment-proof-world.mjs';
-import { chain, proof, saved, signing, target, txHash } from './helpers/payment-checkpoint-chain.mjs';
+
+const privateBuild = new URL('../../../test/wire/privateProfile.mjs', import.meta.url).href;
+await import(privateBuild);
+const evidence = await import('@kynesyslabs/dacs/evidence');
+const { PAYMENT_NODE_ONLY } = await import('../src/dacs/payment-inclusion.mjs');
+const { finalBasis, paymentBasis } = await import('../src/dacs/payment-proof-display.mjs');
+const { paymentProofChecks } = await import('../src/host/payment-proof-checks.mjs');
+const { wallet, world } = await import('./helpers/payment-proof-world.mjs');
+const { chain, proof, saved, signing, target, txHash } = await import('./helpers/payment-checkpoint-chain.mjs');
 
 const worker = fileURLToPath(new URL('./helpers/payment-checkpoint-worker.mjs', import.meta.url));
 const progress = 'payment_look_up_reached', inclusion = 'payment_in_signed_block';
@@ -22,7 +25,7 @@ const directory = t => {
 };
 
 function run(path, step = 'finish', limit = target) {
-  const child = spawnSync(process.execPath, [worker, path, step, String(limit)], { encoding: 'utf8' });
+  const child = spawnSync(process.execPath, ['--import', privateBuild, worker, path, step, String(limit)], { encoding: 'utf8' });
   if (['start', 'save', 'lane'].includes(step)) {
     assert.equal(child.signal, 'SIGKILL', step + child.stderr + child.stdout);
     return step === 'save' ? JSON.parse(child.stdout) : null;
@@ -124,6 +127,7 @@ test('an unreadable payment start allows seller continuation and holds audit wit
   run(path, 'save', 2879);
   const w = world(t, path), id = idOf(w);
   const original = handoff(w), before = w.get(id);
+  const { observation, verifiedAt } = w.coordinates.get(id);
   replace(w, progress, { ...saved(2879), digest: txHash });
   w.ops.record(id, inclusion, { ...proof, txHash: 'e'.repeat(64) });
   for (const [field, value] of Object.entries(changes)) {
@@ -131,7 +135,14 @@ test('an unreadable payment start allows seller continuation and holds audit wit
     const answer = run(path);
     assert.equal(answer.continuation, 1, field);
     assert.deepEqual(answer.reads, [], field);
-    assert.deepEqual(answer.verification, { outcome: 'not-proven', reason: PAYMENT_NODE_ONLY });
+    // A missing block proof keeps the single-node observation and its limits.
+    assert.deepEqual(answer.verification, {
+      ...observation, verifiedAt, observationScope: 'single-rpc', finality: 'not-established',
+      attribution: 'tuple-only', fulfillment: 'not-triggered', nativeNonceResolved: false,
+      nativeReadback: 'unavailable',
+      nextStep: 'Native source reconciliation is unavailable in this host. Reconcile the retained journal in the original qualified host.',
+      outcome: 'not-proven', reason: PAYMENT_NODE_ONLY,
+    });
     await check(w, false);
     assert.deepEqual(w.get(id), before);
   }
@@ -146,7 +157,7 @@ test('two processes resume the same payment and release the lane once', async t 
   const path = directory(t);
   run(path, 'save', 2879);
   const w = world(t, path);
-  const children = [1, 2].map(() => fork(worker, [path, 'race', String(target)], { silent: true }));
+  const children = [1, 2].map(() => fork(worker, [path, 'race', String(target)], { silent: true, execArgv: [...process.execArgv, '--import', privateBuild] }));
   t.after(() => children.forEach(child => { if (child.exitCode === null) child.kill(); }));
   const exits = children.map(child => once(child, 'close'));
   const outputs = ['', ''];

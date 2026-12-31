@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { at, world } from './helpers/two-sided-service.mjs';
+await import('../../../test/wire/privateProfile.mjs');
+const { at, world } = await import('./helpers/two-sided-service.mjs');
+const { NO_PAYMENT_REQUEST } = await import('../src/dacs/unpaid-closing.mjs');
 
 test('the next purchase counts elapsed holds until nonpayment is proven and saves each expiry once', async t => {
   t.mock.method(performance, 'now', () => 0);
@@ -14,6 +16,11 @@ test('the next purchase counts elapsed holds until nonpayment is proven and save
     let w = world(null, file);
     try {
       const row = w.seed(stage, { end: stage === 'approved' ? at + 1800000 : at });
+      if (stage === 'agreement_pending') {
+        // This order is still waiting for its Agreement at restart.
+        w.db.prepare(`UPDATE operations SET state = json_set(
+          json_remove(state, '$.protocol.commitment', '$.protocol.agreement'), '$.protocol.stage', 'agreement-signing') WHERE id = ?`).run(row.id);
+      }
       const reopen = () => {
         w.db.close();
         w = world(null, file, { reopen: true });
@@ -31,6 +38,14 @@ test('the next purchase counts elapsed holds until nonpayment is proven and save
       await assert.rejects(w.prepare(second), { code: 'unpaid_purchase_wallet_limit' });
       assert.equal(w.get().status, stage);
       w.verify = undefined;
+      // Match the initial state written by the two-sided protocol for the new purchase.
+      const { prepareTerms } = w.protocol;
+      w.protocol.prepareTerms = (...args) => {
+        const prepared = prepareTerms(...args);
+        prepared.state.paymentRequest = NO_PAYMENT_REQUEST;
+        prepared.state.session = 'vet-pending';
+        return prepared;
+      };
       w.proof = true;
       assert.equal((await w.prepare(second)).created, true);
       assert.equal(w.get().status, 'expired');
@@ -38,7 +53,7 @@ test('the next purchase counts elapsed holds until nonpayment is proven and save
       assert.equal((await w.prepare(second)).created, false);
       assert.equal(w.get().status, 'expired');
       assert.equal(w.ops.history(row.id).filter(e => e.type === 'expired').length, 1);
-    } finally { w.db.close(); }
+    } finally { if (w.db.isOpen) w.db.close(); }
   }
 });
 

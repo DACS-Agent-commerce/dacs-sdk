@@ -1,5 +1,5 @@
 // Through the real seller host (HTTP, default readPaymentState wiring in host.mjs):
-// an abandoned unpaid purchase gives its allocation back after restart, and a paid purchase never does.
+// an abandoned purchase gives its allocation back on restart, a completed ordinary payment on delivery.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
@@ -42,9 +42,9 @@ test('default host readPaymentState releases an abandoned purchase after restart
   assert.equal(next.status, 200, next.text);
 });
 
-// 68 units for one purchase allocation plus 2 general units for admission/state checks; after payment, 20 stay held (50 < 68 free).
+// 68 units for one purchase allocation plus 2 general units for admission/state checks.
 const PAID_PURCHASE_BUDGET = 70;
-test('default host readPaymentState keeps a paid purchase live after restart and refuses a second buyer', async (t) => {
+test('a delivered ordinary purchase releases its allocation and admits a second buyer after restart', async (t) => {
   const w = await paidDelegatedHostWorld(t, { maxReservationUnits: PAID_PURCHASE_BUDGET });
   const s = await w.session();
   for (const route of [PROPOSALS, COMMITMENTS]) {
@@ -57,20 +57,21 @@ test('default host readPaymentState keeps a paid purchase live after restart and
   const paid = await receiptAnswer({ ...w, s, pay }, 'first');
   assert.equal(paid.status, 200, paid.text);
   assert.equal(paid.json.result.answer.delivery?.status, 'delivered', paid.text);
-  assert.equal(allocationState(w.native.dataDirectory, s.jobId), 'live');
+  assert.equal(allocationState(w.native.dataDirectory, s.jobId), 'released');
 
   w.advance(2 * ABANDONED_PURCHASE_MS);
   await w.restart();
-  assert.equal(allocationState(w.native.dataDirectory, s.jobId), 'live');
+  assert.equal(allocationState(w.native.dataDirectory, s.jobId), 'released');
   const db = new Database(transportPath(w.native.dataDirectory), { readonly: true });
   try {
-    assert.equal(db.prepare('SELECT state FROM kit_terminal_closures WHERE jobId = ?').get(s.jobId), undefined);
+    assert.equal(db.prepare('SELECT state FROM kit_terminal_closures WHERE jobId = ?').get(s.jobId).state, 'finalised');
     const alloc = db.prepare('SELECT state, record FROM kit_allocations WHERE jobId = ?').get(s.jobId);
-    assert.equal(alloc.state, 'live');
-    assert.ok(JSON.parse(alloc.record).slots, 'paid allocation remains recorded');
+    assert.equal(alloc.state, 'released');
+    const slots = Object.values(JSON.parse(alloc.record).slots);
+    assert.ok(slots.length > 0);
+    for (const state of slots) assert.equal(state, 'returned');
   } finally { db.close(); }
-  await assert.rejects(() => w.session(), (error) => {
-    assert.match(String(error?.message ?? error), /bootstrap step was refused.*"seller_session_unavailable"/);
-    return true;
-  });
+  const next = await w.session();
+  assert.notEqual(next.jobId, s.jobId);
+  assert.ok(next.capability);
 });

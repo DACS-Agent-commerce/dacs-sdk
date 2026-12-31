@@ -126,29 +126,36 @@ function repeat(store, payload, wireBody) {
 
 if (process.argv[2] === 'order') await checkOrder(...process.argv.slice(3));
 else {
-  // Phase 0 records a terminal observation even when releasing the place is still unsafe.
+  // With no commitment reader, Phase 0 returns units on closure. Retirement still needs its own proof.
   // A completed payment gives the place of an ordinary order back, as it does there. A two-sided order also needs its proven delivery.
-  for (const [kind, allocation, closure] of [
-    ['paid', 'released', 'finalised'],
+  for (const [kind, allocation, closure, retires = false] of [
+    ['paid', 'released', 'finalised', true],
     ['two-sided paid', 'live', 'finalised'],
-    ['open', 'live', 'commit-failed'],
-    ['unreadable', 'live', 'finalised'],
-    ['delivered', 'released', 'finalised'],
-    ['unpaid', 'released', 'aborted-by-self'],
-    ['payments', 'released', 'aborted-by-self'],
+    ['open', 'released', 'commit-failed'],
+    ['two-sided open', 'live', 'commit-failed'],
+    ['unreadable', 'released', 'finalised'],
+    ['two-sided unreadable', 'live', 'finalised'],
+    ['delivered', 'released', 'finalised', true],
+    ['unpaid', 'released', 'aborted-by-self', true],
+    ['payments', 'released', 'aborted-by-self', true],
     ['two-sided payments', 'live', 'aborted-by-self'],
-    ['commitments', 'live', 'aborted-by-self'],
-    ['commitmentSignature', 'live', 'aborted-by-self'],
-    ['unconfirmed finalisation', 'live', 'finalised'],
-    ['unexplained effect', 'live', 'aborted-by-self'],
+    ['commitments', 'released', 'aborted-by-self'],
+    ['two-sided commitments', 'live', 'aborted-by-self'],
+    ['commitmentSignature', 'released', 'aborted-by-self'],
+    ['two-sided commitmentSignature', 'live', 'aborted-by-self'],
+    ['unconfirmed finalisation', 'released', 'finalised'],
+    ['two-sided unconfirmed finalisation', 'live', 'finalised'],
+    ['unexplained effect', 'released', 'aborted-by-self'],
+    ['two-sided unexplained effect', 'live', 'aborted-by-self'],
   ]) {
-    test(`the ${kind} order ${allocation === 'released' ? 'closes and retires' : 'keeps its place'} across restarts`, t => {
+    const result = retires ? 'closes and retires' : allocation === 'released' ? 'returns units without retiring' : 'keeps its place';
+    test(`the ${kind} order ${result} across restarts`, t => {
       const transport = join(directory(t), 'transport');
       mkdirSync(transport, { mode: 0o700 });
       const path = join(transport, 'transport.sqlite'), file = fileURLToPath(import.meta.url);
       for (const step of ['close', 'retire', 'read']) {
         child(file, ['order', path, kind, step], step !== 'read');
-        const retired = allocation === 'released' && step !== 'close';
+        const retired = retires && step !== 'close';
         assert.deepEqual(readPlace(path), [allocation, closure, Number(retired)], step);
       }
     });
@@ -168,20 +175,22 @@ else {
     completeWireEffect(f.journal, await f.reserve(request), outcome);
     if (order === 'two-sided') markTwoSided(f.db, input.payload);
     const replay = { code: 'peer_request_replayed', status: 409 };
+    // Direct accounting checks the ordinary record limit before looking up the nonce.
+    const refused = order === 'ordinary' ? { code: 'peer_store_capacity', status: 503 } : replay;
     const coordinator = createReservationCoordinator({ accounting: store.reservationAccounting, capacity: store.boundCapacity, inspectOperation: inspect });
     const atCapacity = () => coordinator.reserveCoordinated({ ...request, retainedWork: true, answersCompletedAtCapacity: true });
     // As in Phase 0, a full seller answers an ordinary buyer from the stored outcome.
     if (order === 'ordinary') assert.deepEqual((await atCapacity()).outcome, outcome);
     else await assert.rejects(atCapacity(), replay);
-    await assert.rejects(repeat(store, input.payload, wireBody), replay);
+    await assert.rejects(repeat(store, input.payload, wireBody), refused);
     sellerStoreInternals(store).sessionState({ jobId: JOB }, 'cleanup', 'finalised');
-    if (order === 'ordinary') await assert.rejects(repeat(store, input.payload, wireBody), replay);
+    if (order === 'ordinary') await assert.rejects(repeat(store, input.payload, wireBody), refused);
     else assert.deepEqual((await repeat(store, input.payload, wireBody)).outcome, outcome);
-    await assert.rejects(repeat(store, input.payload, wireBody + ' '), replay);
+    await assert.rejects(repeat(store, input.payload, wireBody + ' '), refused);
     const changed = JSON.stringify({ ...checked.body, txHash: sha256Hex('other payment') });
-    await assert.rejects(repeat(store, { ...input.payload, bodyHash: sha256Hex(changed) }, changed), replay);
+    await assert.rejects(repeat(store, { ...input.payload, bodyHash: sha256Hex(changed) }, changed), refused);
     delivered = false;
-    await assert.rejects(repeat(store, input.payload, wireBody), replay);
+    await assert.rejects(repeat(store, input.payload, wireBody), refused);
     assert.equal(f.rows().length, 1);
   });
 
@@ -207,6 +216,7 @@ else {
         : { state: jobId === JOB && path === PATHS.proposals ? 'completed' : 'none' },
     });
     const request = direct(f, await savedTwoSidedOrder(f));
+    markTwoSided(f.db, request.payload);
     await f.reserve(request);
     const original = { key: nonceKey(request.payload), payload: JSON.stringify(request.payload), wireBody: request.checked.wireBody };
     const saved = () => f.db.prepare('SELECT * FROM kit_payment_requests').all();
@@ -227,6 +237,13 @@ else {
     assert.equal(f.store().jobSlotReleased(JOB), true);
     assert.deepEqual(saved(), []);
     assert.deepEqual((await replay()).outcome, outcome);
+
+    // A request left behind after retirement belongs to a two-sided order.
+    const reopened = sellerStoreInternals(f.store());
+    assert.equal(reopened.orderKind(JOB), 'two-sided');
+    f.db.prepare('INSERT INTO kit_payment_requests VALUES (?, ?, ?)').run(original.key, original.payload, original.wireBody);
+    reopened.transaction(() => reopened.retireSlotsWithin(f.now()));
+    assert.deepEqual(saved(), []);
   });
 
   test('the seller saves a self-signed payment answer once and gives it to a new request after retirement and restart, but not to the same request again', async t => {
@@ -295,7 +312,6 @@ else {
     try {
       await assert.rejects(repeat(store, original.payload, original.wireBody), { code: 'peer_request_replayed', status: 409 });
       const { db, transaction, retireSlotsWithin } = sellerStoreInternals(store);
-      db.prepare('INSERT INTO kit_payment_requests VALUES (?, ?, ?)').run(nonceKey(original.payload), JSON.stringify(original.payload), original.wireBody);
       transaction(() => retireSlotsWithin(Date.now()));
       assert.equal(db.prepare('SELECT COUNT(*) AS n FROM kit_payment_requests').get().n, 0);
     } finally { store.close(); }

@@ -2,7 +2,7 @@
 // for it is not known here, so the wallet stays held. The purchase store and the wallet journal are real files.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
+import { contentHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { nativePaymentContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
 import { releaseNetworkInfo } from './helpers/network-info.mjs';
@@ -393,11 +393,20 @@ test('an issued request waits across restart for the host to confirm the exact u
 
 const { keyCallLane, walletLane, walletLaneKey } = await import('../src/wallet/wallet-lane.mjs');
 const { createNonceRefusal } = await import('../src/wallet/key-calls.mjs');
+const { hasUncalledCopy } = await import('../src/dacs/uncalled-create.mjs');
 
-async function uncalledPurchase(t, hosted, rotate = false) {
+// Only a two-sided order reads the whole signed history beside its uncalled request; an ordinary one keeps the Phase 0 rule. The order is
+// marked once its plan is saved: these worlds have no records of both parties for the check itself.
+const KINDS = [[false, ''], [true, ' (two-sided order)']];
+function markTwoSided(w, id) {
+  const { terms } = w.row(id), marked = { ...terms, protocol: { ...terms.protocol, partyCheck: 'two-sided' } };
+  w.db.prepare('UPDATE operations SET terms = ?, terms_hash = ? WHERE id = ?').run(JSON.stringify(marked), contentHash(marked), id);
+}
+
+async function uncalledPurchase(t, hosted, { rotate = false, twoSided = true } = {}) {
   let requestHash, paymentBinding;
   const readAgreementDelivery = ({ operationId }) => ({ operationId, complete: true, delivery: { state: 'own-wallet', requestHash } });
-  const w = scriptedSellerWorld(t, { directJournal: true, readAgreementDelivery: hosted ? readAgreementDelivery : undefined });
+  const w = scriptedSellerWorld(t, { directJournal: true, twoSidedStore: twoSided, readAgreementDelivery: hosted ? readAgreementDelivery : undefined });
   if (rotate) {
     // The earlier payment used the old pin. The new purchase and its retirement must share the new one.
     paymentBinding = await w.source.observeBinding();
@@ -406,6 +415,7 @@ async function uncalledPurchase(t, hosted, rotate = false) {
   }
   w.host.answer = request => { requestHash = agreementRequestHash(request.params[0]); return true; };
   const id = await w.leaveBehind(neverSigned), plan = await w.planOf(id);
+  if (twoSided) markTwoSided(w, id);
   await w.cancel(id);
   const scope = { ...w.source.pins, address: plan.owner };
   const call = nativeAddress => walletLaneKey(keyCallLane({ ...scope, nativeAddress }));
@@ -450,7 +460,7 @@ for (const hosted of [false, true]) {
   });
 }
 
-test('an uncalled row cannot exclude a shared address, incomplete target, unsupported record or unverified signature', async t => {
+for (const [twoSided, kind] of KINDS) test(`an uncalled row cannot exclude a shared address, incomplete target, unsupported record or unverified signature${kind}`, async t => {
   for (const [label, change, row] of [
     ['same address', (w, plan) => w.signCreate(plan.payload.content)],
     ['same logical address', (w, plan) => otherCreate(w, plan, { logicalAddress: plan.logicalAddress, nonce: plan.nonce + 1 })],
@@ -459,7 +469,7 @@ test('an uncalled row cannot exclude a shared address, incomplete target, unsupp
     ['unknown record', otherCreate, { kind: 'TEST-unknown' }],
     ['wrong signer', (w, plan) => otherCreate(w, plan, { by: w.w.seller })],
   ]) {
-    const { w, id, plan, key, taken } = await uncalledPurchase(t, true);
+    const { w, id, plan, key, taken } = await uncalledPurchase(t, true, { twoSided });
     await saveSigned(w, plan, change(w, plan), row);
     const before = w.spent();
     await assert.rejects(w.retire(id), { code: 'agreement_handoff_issued' }, label);
@@ -467,8 +477,8 @@ test('an uncalled row cannot exclude a shared address, incomplete target, unsupp
   }
 });
 
-test('a sending wallet reports its own lane record before a generic handoff refusal', async t => {
-  const { w, id, plan, key, lane, taken } = await uncalledPurchase(t, false);
+for (const [twoSided, kind] of KINDS) test(`a sending wallet reports its own lane record before a generic handoff refusal${kind}`, async t => {
+  const { w, id, plan, key, lane, taken } = await uncalledPurchase(t, false, { twoSided });
   const before = w.spent();
   for (const record of [
     { stage: 'broadcast-started', nonce: plan.nonce },
@@ -481,8 +491,8 @@ test('a sending wallet reports its own lane record before a generic handoff refu
   }
 });
 
-test('a different signed CREATE in history cannot vouch for a conflicting wallet lane', async t => {
-  const { w, id, plan, key, lane, taken } = await uncalledPurchase(t, true);
+for (const [twoSided, kind] of KINDS) test(`a different signed CREATE in history cannot vouch for a conflicting wallet lane${kind}`, async t => {
+  const { w, id, plan, key, lane, taken } = await uncalledPurchase(t, true, { twoSided });
   const signed = otherCreate(w, plan);
   await saveSigned(w, plan, signed);
   const otherLane = otherCreate(w, plan, { logicalAddress: 'dacs4:deliverable:TEST-third' });
@@ -506,7 +516,7 @@ async function savePayment(w, plan, outcome, paymentBinding) {
 
 for (const rotate of [false, true]) for (const withheld of [false, true]) {
   test(`a sending wallet retires an uncalled CREATE beside a ${withheld ? 'withheld' : 'proven unexecuted'} payment at its number${rotate ? ' after a pin change' : ''}`, async t => {
-    const { w, id, plan, key, taken, paymentBinding } = await uncalledPurchase(t, false, rotate);
+    const { w, id, plan, key, taken, paymentBinding } = await uncalledPurchase(t, false, { rotate, twoSided: false });
     const block = { number: w.node.head, hash: 'b'.repeat(64) };
     const outcome = withheld ? { failure: { withheld: true } }
       : { failure: { blockNumber: block.number, nonceFence: plan.nonce - 1 }, closing: { build: '1.0.0-rc.33', block } };
@@ -522,11 +532,16 @@ for (const rotate of [false, true]) for (const withheld of [false, true]) {
   });
 }
 
+// A two-sided order with a payment in its wallet's records is not proven unpaid, so its release is refused before the history is read.
+// The rule for that history is asked directly too: `true` holds the number.
+const paymentHolds = (w, plan) => hasUncalledCopy({ journal: w.journal, sourceCapability: w.source, sending: true }, plan);
+
 test('a pin change cannot clear a different chain, invalid payment pin or unfinished proof', async t => {
-  const { w, id, plan, key, taken, paymentBinding } = await uncalledPurchase(t, false, true);
+  const { w, id, plan, key, taken, paymentBinding } = await uncalledPurchase(t, false, { rotate: true });
   const { lane, intent, saved } = await savePayment(w, plan, { stage: 'failed', failure: { withheld: true } }, paymentBinding);
   const before = w.spent();
   w.reopen();
+  assert.equal(await paymentHolds(w, plan), false, 'the withheld payment itself does not hold the number');
   const bound = change => {
     const binding = { ...saved.networkBinding, ...change };
     return { ...binding, bindingId: bindingId(binding) };
@@ -538,12 +553,14 @@ test('a pin change cannot clear a different chain, invalid payment pin or unfini
     const row = { ...saved, networkBinding };
     await w.journal.put(lane, row);
     await w.journal.put(intent, row);
-    await assert.rejects(w.retire(id), { code: 'agreement_handoff_issued' });
+    assert.equal(await paymentHolds(w, plan), true);
+    await assert.rejects(w.retire(id), { code: 'unresolved_payment' });
   }
   const closing = { ...saved, closing: { block: null } };
   await w.journal.put(lane, closing);
   await w.journal.put(intent, closing);
-  await assert.rejects(w.retire(id), { code: 'agreement_handoff_issued' });
+  assert.equal(await paymentHolds(w, plan), true);
+  await assert.rejects(w.retire(id), { code: 'unresolved_payment' });
   assert.deepEqual([await w.planOf(id), await w.journal.get(key), w.spent(), w.events(id, NOT_ISSUED)], [plan, taken, before, []]);
 });
 
@@ -552,13 +569,14 @@ test('a pending payment or contradictory intent at this number still holds the s
     const { w, id, plan, key, taken } = await uncalledPurchase(t, false);
     const { lane, saved } = await savePayment(w, plan, { stage: 'broadcast-started' });
     if (mismatch) await w.journal.put(lane, { ...saved, stage: 'failed', failure: { withheld: true } });
-    await assert.rejects(w.retire(id), { code: 'agreement_handoff_issued' });
+    assert.equal(await paymentHolds(w, plan), true);
+    await assert.rejects(w.retire(id), { code: 'unresolved_payment' });
     assert.deepEqual([await w.planOf(id), await w.journal.get(key), w.events(id, NOT_ISSUED)], [plan, taken, []]);
   }
 });
 
-test('exclusive delivery can retire after an earlier page-signed CREATE without local dispatch history', async t => {
-  const { w, id, plan, key, lane, taken } = await uncalledPurchase(t, true);
+for (const [twoSided, kind] of KINDS) test(`exclusive delivery can retire after an earlier page-signed CREATE without local dispatch history${kind}`, async t => {
+  const { w, id, plan, key, lane, taken } = await uncalledPurchase(t, true, { twoSided });
   const nonce = plan.nonce - 1, signed = otherCreate(w, plan, { nonce });
   const saved = { stage: 'broadcast-accepted', nonce, hash: signed.hash, signedTransaction: signed, approved: { logicalAddress: other } };
   await w.journal.put(lane, saved);
@@ -583,9 +601,9 @@ test('a lane alone cannot clear an accepted CREATE at this number or an invalid 
   }
 });
 
-test('matching lane and history bytes cannot clear malformed signed CREATE edits', async t => {
+for (const [twoSided, kind] of KINDS) test(`matching lane and history bytes cannot clear malformed signed CREATE edits${kind}`, async t => {
   for (const [hosted, index, edit] of [[true, 0, { operation: 'add' }], [false, 2, { amount: '0' }], [false, 3, { operation: 'remove' }], [true, 3, { amount: 2 }]]) {
-    const { w, id, plan, key, lane, taken } = await uncalledPurchase(t, hosted);
+    const { w, id, plan, key, lane, taken } = await uncalledPurchase(t, hosted, { twoSided });
     const signed = otherCreate(w, plan, { change: content => Object.assign(content.gcr_edits[index], edit) });
     await saveSigned(w, plan, signed);
     const saved = { stage: 'broadcast-started', nonce: plan.nonce, hash: signed.hash, signedTransaction: signed };

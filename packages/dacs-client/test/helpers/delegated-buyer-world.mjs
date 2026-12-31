@@ -54,6 +54,7 @@ const { createDeliverableWalletJournal } = await import('../../../dacs-seller/sr
 const { createNativeDemDeliveryCapability: createSellerDemDeliveryCapability } = await import('../../../dacs-seller/src/dacs/native-dem-delivery-consumer.mjs');
 const { commandRows } = await import('../../../dacs-seller/test/helpers/delegated-command-world.mjs');
 const { transportPath } = await import('../../../dacs-seller/test/helpers/delegated-custody-fixture.mjs');
+const { DEMOS_SR2_FIXTURE_CHAIN_IDENTITY } = await import('../../../dacs-seller/src/dacs/demos-sr2-adapter.mjs');
 const { INACTIVE_FORK_NETWORK_INFO } = await import('../../../dacs-seller/test/helpers/network-info.mjs');
 const { EXPLICIT_RESUME_SCOPE_HEADER } = await import('../../../dacs-seller/src/dacs/explicit-resume.mjs');
 const { REPLAY_ONLY_HEADER } = await import('../../../dacs-seller/src/dacs/seller-delegated-commands.mjs');
@@ -396,7 +397,9 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
   const connection = agreementStore?.connection ?? TEST_CONNECTION;
   const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: { ...connection },
     readAuthority: (scope) => (answeredReads !== null && answeredReads-- <= 0 ? new Promise(() => {}) : readAuthority(scope)) });
-  const chainIdentity = requestedChainIdentity ?? binding.profile.chainIdentity;
+  // The seller's fixture adapter names its own chain. An ordinary paid world without the fixture profile keeps that name, so the production
+  // reader still rejects the fixture's Deliverable; every other world runs on the chain of its bound profile.
+  const chainIdentity = requestedChainIdentity ?? (paid && !fixtureReceipts && !twoSided && !afterCheck ? DEMOS_SR2_FIXTURE_CHAIN_IDENTITY : binding.profile.chainIdentity);
   // The DEM delivery reader takes Vet records the seller signs; the operator reader takes the seller's own record only from another signer.
   // A paid buyer's sources come first, so the host's CREATEs bind the source the buyer verifies them with.
   let native = null;
@@ -412,7 +415,8 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
     ...(wallet ? { capabilities: (built) => transform(wallet.withJournal(built)) } : {}) });
   native = host.native;
   const openedAt = native.clock();
-  t.mock.method(Date, 'now', () => openedAt);
+  // A ticking host counts real time from `Date.now`, so that world keeps the real clock.
+  if (!paidHost.ticking) t.mock.method(Date, 'now', () => openedAt);
   const { listing, buyerKey } = native;
   const endpoint = listing.seller.publicEndpoint, sellerHost = new URL(endpoint).hostname, seller = listing.seller.identity.presentedBy;
   const support = purchaseSupport(listing), listingPinOf = listingPin(listing);

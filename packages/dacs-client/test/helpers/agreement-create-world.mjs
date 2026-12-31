@@ -1,5 +1,3 @@
-import { twoSidedBuyer } from './two-sided-buyer.mjs';
-import { partyCheck } from './two-sided-order.mjs';
 // One buyer wallet's Agreement CREATEs over real files: the purchase store and the durable wallet journal are SQLite files that
 // `reopen()` closes and opens again, as after a restart. The purchase service, protocol, wallet bridge, adapter and payment lane
 // checks are the real ones; the node, the wallet's signer and the seller exchange are stand-ins. Every key is made at test time.
@@ -27,6 +25,9 @@ registerHooks({ resolve(specifier, context, next) {
   return resolve(specifier, context, next);
 } });
 const { setPurchaseAdmission } = await loadAdmissionDouble();
+// These two load program modules, so they come after the hook: loaded before it, the program would keep its own hold constant.
+const { twoSidedBuyer } = await import('./two-sided-buyer.mjs');
+const { partyCheck } = await import('./two-sided-order.mjs');
 const { openDatabase, transaction, isUniqueViolation } = await import('./purchase-integrity-database.mjs');
 const { fixtureApproval, offlineBinding, seedApproval } = await import('./approval-reader.mjs');
 const { readOnlyBoundary } = await import('./read-only-boundary.mjs');
@@ -112,7 +113,7 @@ export function agreementCreateWorld(t, { twoSided = false, twoSidedStore = twoS
       edit('balance', 'remove', '1000000000'), edit('nonce', 'add', 1)] }));
     change(content);
     const hash = sha256Hex(JSON.stringify(content));
-    return { hash, content, signature: { type: 'ed25519', data: by.signHex(hash) }, status: '', blockNumber: null };
+    return { hash, content, signature: { type: 'ed25519', data: by.signHex(hash) } };
   };
 
   // The packaged wallet: it signs the exact request, keeps the signed bytes in its dispatch history, then its lane and native records, and
@@ -124,9 +125,10 @@ export function agreementCreateWorld(t, { twoSided = false, twoSidedStore = twoS
       world.wallet.requests += 1;
       await world.at?.('handoff', request);
       if (world.wallet.outcome === 'refuses') return { success: false, error: { code: 'write-fee-cap' } };
-      const signedTransaction = signCreate(approved.transaction.content, {
+      // The wallet keeps the SDK's whole transaction, with the two members a node fills in later.
+      const signedTransaction = { ...signCreate(approved.transaction.content, {
         change: content => { if (world.wallet.referenceBlock !== undefined) content.reference_block = world.wallet.referenceBlock; },
-      });
+      }), status: '', blockNumber: null };
       const { hash, content } = signedTransaction, bytes = Buffer.from(JSON.stringify(signedTransaction)), history = createEffectHistory({ journal: open.file });
       if (world.wallet.outcome === 'self-refused') return { success: false, error: { code: 'payload_mismatch' } };
       const pass = { operationId: `TEST-${hash}`, lane: nativeWalletLaneKey(expected, buyer.address), kind: 'create', paidWrite: true, debitOs: '0', pinVersion: expected.pinVersion, artifactHash: sha256Hex(bytes), passId: 'p1' };

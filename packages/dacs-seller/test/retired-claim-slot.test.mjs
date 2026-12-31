@@ -12,6 +12,7 @@ const { paymentReports, recordPaymentRefusal, requestNonceKey, startLateReport, 
 const { createPurchaseCapacity } = await import('../src/dacs/seller-purchase-capacity.mjs');
 const { createSellerTransportStore, sellerStoreInternals } = await import('../src/dacs/seller-transport-auth.mjs');
 const { buyer, seller } = await import('./helpers/protocol-fixture.mjs');
+const { buyerAdmission } = await import('./helpers/two-sided-order.mjs');
 const { FIXTURE_PROFILE: profile } = await import('./helpers/wire-authority-fixture.mjs');
 
 for (const twoSided of [false, true]) for (const state of ['new', 'recover']) {
@@ -27,7 +28,7 @@ for (const twoSided of [false, true]) for (const state of ['new', 'recover']) {
     const open = () => {
       store?.close();
       store = createSellerTransportStore({ path: join(dir, 'transport/transport.sqlite'), now, maxJobs: 1,
-        buyerAdmission: twoSided ? { expected: () => true, admitted: () => true } : null,
+        buyerAdmission: twoSided ? buyerAdmission : null,
         wireOperationView: target => target.jobId === jobId && target.path === path ? { ...view, closed: false } : { state: 'none' },
         contextSessionState: ({ jobId: id }) => id === jobId ? 'aborted-by-self' : null, retainsUnfinishedWork: () => false, retainsCommitmentWork: () => false,
         keepsPurchase: () => true, retainsOrder: () => true, holdsPayment: () => false });
@@ -60,7 +61,8 @@ for (const twoSided of [false, true]) for (const state of ['new', 'recover']) {
     const { transaction, closeUnpaidOrder, retireSlots } = sellerStoreInternals(store);
     transaction(() => {
       db.prepare("INSERT INTO kit_context_admissions VALUES (?, ?, 1, 'settled', 4, ?)").run(jobId, buyer.claim,
-        canonicalize({ ...order, cleanup: { releasePending: false, holdCall: 'none', cause: null } }));
+        canonicalize({ ...order, vetOperationId: twoSided ? sha256Hex('vet ' + jobId) : null,
+          cleanup: { releasePending: false, holdCall: 'none', cause: null } }));
       capacity.allocateWithin({ jobId, seller: seller.claim, buyer: buyer.claim, listingPin });
     });
     time += 3600000;
@@ -78,6 +80,7 @@ for (const twoSided of [false, true]) for (const state of ['new', 'recover']) {
       nonce: Buffer.alloc(24, 2).toString('base64url'), expiresAt: time + 30000 }, null);
     for (const restart of [false, true]) {
       if (restart) open();
+      assert.equal(sellerStoreInternals(store).orderKind(jobId), twoSided ? 'two-sided' : 'ordinary');
       for (let i = 0; i < 2; i++) assert.equal(store.jobSlotReleased(jobId), !twoSided);
       if (twoSided) await assert.rejects(next(), { code: 'peer_job_capacity' });
     }

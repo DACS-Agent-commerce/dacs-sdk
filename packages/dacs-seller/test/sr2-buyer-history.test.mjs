@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canonicalize, compositeVerificationAddress, contentHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
-import { nodeHistoryPage, nodeInclusionAnswer, nodeStorageAnswer, nodeTransactionAnswer, signedCreateContent } from '../../../test/helpers/node-transaction-answer.mjs';
-import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
-import { buyer, JOB, NOW, seller } from './helpers/protocol-fixture.mjs';
-import { liveAdapter, registeredSource, sellerWalletWorld } from './helpers/sr2-live-fixture.mjs';
-import { readbackFixture } from './helpers/sr2-readback-fixture.mjs';
+
+await import('../../../test/wire/privateProfile.mjs');
+const { canonicalize, compositeVerificationAddress, contentHash, logicalToStorageProgramName, sha256Hex } = await import('@kynesyslabs/dacs');
+const { nodeHistoryPage, nodeInclusionAnswer, nodeStorageAnswer, nodeTransactionAnswer, signedCreateContent } = await import('../../../test/helpers/node-transaction-answer.mjs');
+const { buildStorageProgramCreatePayload, deriveStorageAddress } = await import('../src/dacs/wallet-transactions.mjs');
+const { buyer, JOB, NOW, seller } = await import('./helpers/protocol-fixture.mjs');
+const { liveAdapter, registeredSource, sellerWalletWorld } = await import('./helpers/sr2-live-fixture.mjs');
+const { readbackFixture } = await import('./helpers/sr2-readback-fixture.mjs');
 
 const kind = 'CompositeVerificationRecord';
 const nextJob = JOB.slice(0, -1) + 'B';

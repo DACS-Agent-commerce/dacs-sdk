@@ -127,7 +127,19 @@ for (const revision of ['TP-2', 'TP-1']) test('seller lock acquisition follows h
     const before = digest(dir);
     const child = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--disable-warning=UNDICI-EHPA',
       worker('child'), 'lock', dir, mode], { encoding: 'utf8' });
-    if (!allowed) assert.deepEqual(digest(dir), before);
+    if (!allowed) {
+      const after = digest(dir);
+      if (mode === 'take') {
+        // Takeover publishes a new lock before checking orders, then releases it on refusal.
+        // The only new files are this process's empty lease and the takeover database.
+        const leases = after.filter(([name]) => /^holders\/[0-9a-f-]{36}\.sqlite$/.test(name) && !before.some(([old]) => name === old));
+        assert.equal(leases.length, 1);
+        const empty = sha256Hex(Buffer.alloc(0));
+        const expected = before.filter(([name]) => name !== 'seller-state.lock');
+        expected.push([leases[0][0], empty], ['holders/takeover.sqlite', empty]);
+        assert.deepEqual(after, expected.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+      } else assert.deepEqual(after, before);
+    }
     const expected = mode === 'check' ? SELLER_STATE_LOCK_REFUSALS.held + '; lock file: ' + join(dir, 'seller-state.lock') : refusal.message;
     assert.equal(child.stderr, allowed ? '' : expected + '\n');
     assert.equal(child.status, allowed ? 0 : 1);

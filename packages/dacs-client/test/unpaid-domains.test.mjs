@@ -40,16 +40,27 @@ before(async t => {
   }
 });
 
+function readCopies(intent, lane, operation, reported) {
+  const { content } = intent.signedTransaction;
+  const journal = { entries: async () => [pair(intent), [laneFor(lane), lane]] };
+  return findIssuedNativeTransfer({ sourceCapability: { pins: intent.networkBinding, journal }, operation,
+    coordinates: { from: buyer, expectedNonce: intent.nonce, target: content.to, amountOs: String(content.amount),
+      payload: { content }, ...(reported ? { reportedTxHash: intent.hash } : {}) }, events: reported ? undefined : [] });
+}
+
+test('ordinary payment recovery returns the issued transfer when only the lane lacks the number', async () => {
+  const row = samples[0].done;
+  for (const reported of [false, true]) {
+    assert.deepEqual(await readCopies(row, untagged(row), { id: 'TEST-op' }, reported),
+      { status: 'issued', hash: row.hash, signedTransaction: row.signedTransaction, journalStage: row.stage });
+  }
+});
+
 test('issued payment copies must agree on both the number and its presence', async () => {
   const numbered = samples[0].done, bare = samples[3].done;
+  const operation = { id: 'TEST-op', terms: { protocol: { partyCheck: 'two-sided' } } };
   for (const reported of [false, true]) {
-    const find = (intent, lane) => {
-      const { content } = intent.signedTransaction;
-      const journal = { entries: async () => [pair(intent), [laneFor(lane), lane]] };
-      return findIssuedNativeTransfer({ sourceCapability: { pins: intent.networkBinding, journal }, operation: { id: 'TEST-op' },
-        coordinates: { from: buyer, expectedNonce: intent.nonce, target: content.to, amountOs: String(content.amount),
-          payload: { content }, ...(reported ? { reportedTxHash: intent.hash } : {}) }, events: reported ? undefined : [] });
-    };
+    const find = (intent, lane) => readCopies(intent, lane, operation, reported);
     for (const row of [numbered, bare]) assert.equal((await find(row, structuredClone(row))).hash, row.hash);
     for (const lane of [untagged(numbered), { ...numbered, signatureChainId: 17 }, { ...numbered, signatureChainId: -0 }]) {
       await assert.rejects(find(numbered, lane), { code: 'payment_recovery_uncertain' });

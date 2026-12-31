@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import './wire-client-fixture.mjs';
 import { installRetainedReadbackStandIns } from './retained-native-readback-stand-ins.mjs';
-import { signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { nativeSendEdits, signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
 
 export const standIns = installRetainedReadbackStandIns();
 const { overtakenWorld, NUMBER } = await import('./overtaken-purchase-world-two-sided.mjs');
@@ -28,6 +28,7 @@ export async function refused(t, twoSided = true) {
   await assert.rejects(one.lease(payload), { code: 'payment_cancelled' });
   assert.equal((await one.reportRefused(p)).operation.status, 'payment_handoff');
   const other = signedTransaction({ ...twin.content, amount: '7',
+    gcr_edits: nativeSendEdits({ payer: from, payee: target, amount: '7' }),
     data: ['native', { nativeOperation: 'send', args: [target, '7'] }] }, w.wallet.signHex);
   const retain = async (tx = other) => {
     await s.retain(tx.hash, tx.content, { stage: 'observed' });

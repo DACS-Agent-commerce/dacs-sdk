@@ -48,13 +48,24 @@ const { createSellerSessionCommandClient } = await import('../src/dacs/seller-se
 
 const seller = party(18);
 
-function signedSessionAnswer(bodyBytes) {
+function signedSessionAnswer(bodyBytes, twoSided = true) {
   const requestBytes = Buffer.from('{"requestId":"TEST"}');
   const scope = { seller: seller.claim, endpoint: PUBLIC_ENDPOINT, path: DACS_SELLER_SESSION_PATHS.identity, requestId: 'TEST', status: 200 };
   const signed = { ...scope, version: '1', issuedAt: T0, expiresAt: T0 + 1000, requestHash: sha256Hex(requestBytes), bodyHash: sha256Hex(bodyBytes) };
   const signature = seller.signBytes(Buffer.from('dacs-session-answer:v1:' + canonicalize(signed))).toString('base64url');
-  return { ...scope, header: canonicalize({ ...signed, signature }), requestBytes, bodyBytes, now: () => T0 };
+  return { ...scope, header: canonicalize({ ...signed, signature }), requestBytes, bodyBytes, now: () => T0, twoSided };
 }
+
+test('an ordinary session answer copies the signed bytes without capture or raw JSON admission', () => {
+  const input = signedSessionAnswer(Buffer.from('{"ok":true}'), false);
+  globalThis.__captureSpy.length = 0;
+  globalThis.__admitSpy.length = 0;
+  const result = verifySessionAnswer(input);
+  assert.notEqual(result.bodyBytes, input.bodyBytes);
+  assert.deepEqual(Buffer.from(result.bodyBytes), input.bodyBytes);
+  assert.equal(globalThis.__captureSpy.length, 0);
+  assert.equal(globalThis.__admitSpy.length, 0);
+});
 
 test('verifySessionAnswer reads body via capture and session-answer header via admitRawJson without normalizing over-limit marks', (t) => {
   globalThis.__captureSpy.length = 0;
@@ -105,10 +116,7 @@ test('decodeDerived reads x-dacs-derived-request via admitRawJson and checks com
   const derivedB64 = Buffer.from(derivedText, 'utf8').toString('base64url');
   const recordText = canonicalize(body);
   const answerBody = Buffer.from(canonicalize({ request, result: { answer: { ok: true } } }));
-  const records = {
-    start() { return { text: recordText, finish() {}, undecided() {}, replay: null }; },
-  };
-  const runWithHeader = async (header) => {
+  const runWithHeader = async (header, mark = { partyCheck: 'two-sided' }) => {
     const client = createSellerSessionCommandClient({
       endpoint: PUBLIC_ENDPOINT,
       seller: w.seller.claim,
@@ -122,7 +130,9 @@ test('decodeDerived reads x-dacs-derived-request via admitRawJson and checks com
         },
       },
       admission: { binding: w.binding, currentLocal: () => w.local },
-      requestRecords: records,
+      requestRecords: {
+        start() { return { ...mark, text: recordText, finish() {}, undecided() {}, replay: null }; },
+      },
       assertNotStopped() {},
       now: () => w.state.time,
     });
@@ -149,4 +159,11 @@ test('decodeDerived reads x-dacs-derived-request via admitRawJson and checks com
   globalThis.__admitSpy.length = 0;
   await assert.rejects(() => runWithHeader(derivedB64));
   assert.ok(globalThis.__admitSpy.some(c => c.text === derivedText), 'decodeDerived must read x-dacs-derived-request through admitRawJson');
+
+  // The same stub envelope fails verification on an ordinary attempt, after ordinary JSON parsing.
+  globalThis.__admitSpy.length = 0;
+  const parsed = t.mock.method(JSON, 'parse');
+  await assert.rejects(() => runWithHeader(derivedB64, {}));
+  assert.equal(parsed.mock.calls.filter(call => call.arguments[0] === derivedText).length, 1);
+  assert.equal(globalThis.__admitSpy.some(c => c.text === derivedText), false);
 });

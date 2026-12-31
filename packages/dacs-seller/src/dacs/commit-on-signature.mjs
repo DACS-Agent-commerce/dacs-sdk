@@ -58,17 +58,18 @@ export async function verifySignatureAgreement(agreement, session, verify) {
 
 // Public signed CREATE evidence authorizes exact bytes, not broadcast or inclusion.
 // Returns undefined on success and throws unless the buyer's signature covers
-// the exact canonical Agreement CREATE at the logical address.
+// the exact canonical Agreement CREATE at the logical address. A network or chain the CREATE names must be the
+// approved one too, unless the saved order is known to be ordinary (`options.ordinary`): it may name its own session's, as in Phase 0.
 export function verifyAgreementCreateAuthorization(signed, agreement, logicalAddress, writer, options = {}) {
   assertNoCallerSignatureDomain(options);
   const domain = Object.hasOwn(options, 'domain') ? options.domain : undefined;
   const c = signed?.content, op = c?.data?.[1], owner = addressForClaim(writer);
-  const programName = logicalToStorageProgramName(logicalAddress);
+  const programName = logicalToStorageProgramName(logicalAddress), ordinary = options.ordinary === true;
   if (!c || !/^[0-9a-f]{64}$/.test(signed.hash) || sha256Hex(JSON.stringify(c)) !== signed.hash
     || signed.signature?.type !== 'ed25519' || !verifyTransactionSignature({ address: owner, hash: signed.hash, signature: signed.signature.data, domain })
     || (activeRig() && !sameSharedTuple(op?.metadata?.networkBinding, networkIdentityRecord()))
-    || ((activeRig() || Object.hasOwn(c, 'network')) && c.network !== networkIdentityRecord().network)
-    || ((activeRig() || Object.hasOwn(c, 'chainIdentity')) && c.chainIdentity !== networkIdentityRecord().chainIdentity)
+    || ((activeRig() || (!ordinary && Object.hasOwn(c, 'network'))) && c.network !== networkIdentityRecord().network)
+    || ((activeRig() || (!ordinary && Object.hasOwn(c, 'chainIdentity'))) && c.chainIdentity !== networkIdentityRecord().chainIdentity)
     || c.from !== owner || c.from_ed25519_address !== owner || c.type !== 'storageProgram'
     || !Number.isSafeInteger(c.nonce) || c.nonce < 1 || ![0, '0'].includes(c.amount)
     || c.data.length !== 2 || c.data[0] !== 'storageProgram' || op?.operation !== 'CREATE_STORAGE_PROGRAM'

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { chmodSync, closeSync, constants, mkdirSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import * as sdk from '@kynesyslabs/dacs';
@@ -85,8 +85,13 @@ export async function checkDomain({ world, service, auth, jobId }) {
     directory = join(world.root, 'isolated-admission');
     mkdirSync(directory, { mode: 0o700 });
     snapshot = async () => {
+      const target = join(directory, 'transport.sqlite');
+      closeSync(openSync(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600));
       const db = new Database(join(world.dataDirectory, 'transport', 'transport.sqlite'), { readonly: true });
-      try { await db.backup(join(directory, 'transport.sqlite')); }
+      try {
+        await db.backup(target);
+        chmodSync(target, 0o600);
+      }
       finally { db.close(); }
     };
   }

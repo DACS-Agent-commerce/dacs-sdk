@@ -1,23 +1,26 @@
 // The context provider and record approvals are local fixtures. Both directions use
 // real HTTPS and the actual seller reply store, signing role and buyer poll client.
+// Only a build that speaks the two-sided profile reopens a saved two-sided order.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import https from 'node:https';
 import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
-import { BASE_REQUIREMENT, canonicalize, identityBundleHash } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS as routes, DACS_SELLER_SESSION_PATHS as paths } from '@kynesyslabs/dacs/wire';
-import { openReplies, bytes } from '../../packages/dacs-seller/test/helpers/seller-replies-store.mjs';
-import { seller, buyer, ENDPOINT } from '../../packages/dacs-seller/test/helpers/session-answer-world.mjs';
-import { FIXTURE_PROFILE } from '../../packages/dacs-seller/test/helpers/wire-authority-fixture.mjs';
-import { createLoopbackTestTlsMaterial } from '../../packages/dacs-client/test/helpers/loopback-test-tls.mjs';
-import { presentationOf } from '../../packages/dacs-client/test/helpers/buyer-presentation-world.mjs';
-import { delegatedCommandBody } from '../../packages/dacs-client/src/dacs/delegated-commands.mjs';
-import { sessionRequest, sessionRequestKey } from '../../packages/dacs-client/src/dacs/seller-session-records.mjs';
-import { createSellerHttpsConnector } from '../../packages/dacs-client/src/dacs/seller-https-connector.mjs';
-import { createSellerSessionCommandClient } from '../../packages/dacs-client/src/dacs/seller-session-command-client.mjs';
-import { runSellerReplies } from '../../packages/dacs-client/src/dacs/seller-replies.mjs';
+
+await import('../wire/privateProfile.mjs');
+const { BASE_REQUIREMENT, canonicalize, identityBundleHash } = await import('@kynesyslabs/dacs');
+const { DACS_SELLER_HTTP_PATHS: routes, DACS_SELLER_SESSION_PATHS: paths } = await import('@kynesyslabs/dacs/wire');
+const { openReplies, bytes } = await import('../../packages/dacs-seller/test/helpers/seller-replies-store.mjs');
+const { seller, buyer, ENDPOINT } = await import('../../packages/dacs-seller/test/helpers/session-answer-world.mjs');
+const { FIXTURE_PROFILE } = await import('../../packages/dacs-seller/test/helpers/wire-authority-fixture.mjs');
+const { createLoopbackTestTlsMaterial } = await import('../../packages/dacs-client/test/helpers/loopback-test-tls.mjs');
+const { presentationOf } = await import('../../packages/dacs-client/test/helpers/buyer-presentation-world.mjs');
+const { delegatedCommandBody } = await import('../../packages/dacs-client/src/dacs/delegated-commands.mjs');
+const { sessionRequest, sessionRequestKey } = await import('../../packages/dacs-client/src/dacs/seller-session-records.mjs');
+const { createSellerHttpsConnector } = await import('../../packages/dacs-client/src/dacs/seller-https-connector.mjs');
+const { createSellerSessionCommandClient } = await import('../../packages/dacs-client/src/dacs/seller-session-command-client.mjs');
+const { runSellerReplies } = await import('../../packages/dacs-client/src/dacs/seller-replies.mjs');
 
 test('a context command recovers both sides over HTTPS and delivers one approved record', { timeout: 120_000 }, async t => {
   const material = createLoopbackTestTlsMaterial({ san: 'DNS:' + new URL(ENDPOINT).hostname });

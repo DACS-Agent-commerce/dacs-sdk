@@ -1,6 +1,18 @@
+import '../../../test/wire/privateProfile.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { endsOnce, held, refused } from './helpers/refused-handoff.mjs';
+
+test('a confirmed transfer with only a nonce edit does not prove execution', async t => {
+  const s = await refused(t);
+  const { content } = s.other;
+  const tx = signedTransaction({ ...content, gcr_edits: content.gcr_edits.filter(edit => edit.type === 'nonce') }, s.w.wallet.signHex);
+  await s.retain(tx);
+  s.node.lands(tx.hash, tx.content);
+  await held(s);
+  assert.deepEqual(s.one.events(s.p, 'cancel_deferred').map(e => e.data.consumedBy), [tx.hash]);
+});
 
 // The journal already calls this transaction observed. Only fresh chain evidence can decide.
 for (const state of ['pending', 'failed']) {

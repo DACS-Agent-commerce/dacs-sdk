@@ -338,6 +338,7 @@ function queuingFenceOwner(context) {
 function buyerWallet(world) {
   const { chain } = world;
   let stamp = 0;
+  const signedFor = new Map(), waiters = new Map();
   const auth = () => rpcAuth(world.buyer, world.clock() + (stamp += 1));
   const lane = walletLane({ network: CHAIN_NETWORK, chainIdentity: WORLD_CHAIN_IDENTITY, address: world.buyer.address });
   const refused = (code) => ({ success: false, error: { code } });
@@ -371,6 +372,8 @@ function buyerWallet(world) {
       world.counts.buyerAgreementSignatures++;
       const record = { lane, stage: 'broadcast-started', approved, signatureDomain: BARE_HASH_DOMAIN, hash: signed.hash, nonce: signed.content.nonce, signedTransaction: signed };
       await anchorJournal.put(lane, record);
+      signedFor.set(approved.jobId, signed);
+      waiters.get(approved.jobId)?.(signed);
       let answer;
       try {
         await sendThroughSource(signed);
@@ -381,6 +384,14 @@ function buyerWallet(world) {
       return answer;
     },
   });
+  // Calls `notify` once with an ordinary purchase's signed Agreement CREATE, as soon as the wallet signed and kept it. A two-sided one
+  // gets it from the source.
+  const onCreateAuthorized = (operationId, notify) => {
+    const jobId = world.ops().get(ACCOUNT_ID, operationId).terms.protocol.jobId;
+    const signed = signedFor.get(jobId);
+    if (signed) return notify(structuredClone(signed));
+    waiters.set(jobId, (created) => { waiters.delete(jobId); notify(structuredClone(created)); });
+  };
   /** Signs the saved handoff transfer of `operationId` with the chain's post-fork fields and sends it; returns its hash. */
   async function payTransfer(operationId) {
     const { payload } = world.coordinates().get(operationId);
@@ -392,7 +403,7 @@ function buyerWallet(world) {
     if (answer.result !== 200) throw new Error(`TEST the transfer was refused: ${JSON.stringify(answer)}`);
     return hash;
   }
-  return { factory, payTransfer, lane };
+  return { factory, onCreateAuthorized, payTransfer, lane };
 }
 
 // ------------------------------------------------------------------------------------------------------------------ the seller
@@ -700,7 +711,8 @@ async function addBuyer(t, world, { hooks, closers, directory, listing, listingP
     const shipped = client.createPurchaseChallenges({ db, store, origin: APPROVAL_ORIGIN, purpose: APPROVAL_PURPOSE, ttlMs: CHALLENGE_TTL_MS, now });
     const challenges = { issue: (...args) => { world.counts.challengesIssued++; return shipped.issue(...args); }, verifyAndConsume: (...args) => shipped.verifyAndConsume(...args) };
     const walletAgreement = { sourceCapability: world.chain.capability, network: CHAIN_NETWORK, rpcUrl: world.chain.capability.pins.endpoint, journal,
-      ...(world.buyerWallet.bridgeFor ? { bridgeFor: world.buyerWallet.bridgeFor } : { walletFactory: world.buyerWallet.factory }) };
+      ...(world.buyerWallet.bridgeFor ? { bridgeFor: world.buyerWallet.bridgeFor } : { walletFactory: world.buyerWallet.factory }),
+      ...(commitOnSignature && !twoSided ? { onCreateAuthorized: world.buyerWallet.onCreateAuthorized } : {}) };
     const deliveryReader = clientSr2Adapter({ rpcUrl: world.chain.httpsUrl, sourceCapability: world.chain.capability, fetchImpl: world.chain.tlsFetch, now, journal: clientSr2Journal() });
     const deliveryAnchor = { authority: CLIENT_AUTHORITY, writer: seller.claim,
       publish: async () => { throw new Error('TEST the buyer never publishes a Deliverable'); },

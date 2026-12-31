@@ -24,7 +24,7 @@ test('local stores from the pinned writer', async group => {
     }
   });
 
-  await group.test('a cancellation without the payment request record stays held across restarts', t => {
+  await group.test('a cancellation without the payment request record is proven unpaid across restarts', t => {
     const root = directory(t), buyer = join(root, 'buyer'), [file, wallet] = paths(buyer);
     const { database, journal } = JSON.parse(brotliDecompressSync(readFileSync(FIXTURE))).states['awaiting approval'];
     mkdirSync(buyer, { mode: 0o700 });
@@ -32,7 +32,8 @@ test('local stores from the pinned writer', async group => {
     writeRows(wallet, journal);
     program(writer, root, 'cancel', 'awaiting approval', true);
     const before = digest(buyer);
-    checkStart('buyer', buyer, true);
+    // An ordinary cancelled order without a handoff is proven unpaid by releasedUnmarked.
+    checkStart('buyer', buyer, false);
     program(process.cwd(), root, 'read-cancelled', 'cancelled');
     assert.deepEqual(digest(buyer), before);
     const db = new DatabaseSync(file, { readOnly: true });
