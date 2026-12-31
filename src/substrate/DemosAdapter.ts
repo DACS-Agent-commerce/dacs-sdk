@@ -60,6 +60,8 @@ import {
 } from "./demosNodeAnswers.js";
 import { demosSignedMessage, withSignedReferenceBlock } from "./demosSignedContent.js";
 import { StorageWriteFateError } from "./storageWriteFate.js";
+import { activeRig } from "../internal/rig-context.js";
+import { qualifiedWindowBuild } from "./operatorRoute.js";
 import { hasWriteFailureProof, proveWriteFailure, saveWriteFailure } from "./demosWriteFailure.js";
 import {
   compareTransactionWithKeptWrite,
@@ -586,6 +588,8 @@ export class DemosAdapter implements SubstrateAdapter {
   private readonly config: Readonly<Omit<DemosAdapterConfig, "secret">>;
   #pendingWalletSecret?: string;
   #connectionFailed = false;
+  readonly #profile = activeRig()?.hash;
+  readonly #proofConnection = crypto.randomUUID();
   private connected = false;
   private chainIdentity?: Readonly<DemosChainIdentity>;
   private activeWriteLease?: DemosWriteJournalLease;
@@ -593,6 +597,7 @@ export class DemosAdapter implements SubstrateAdapter {
   private heldBroadcastError?: AnchorWaitError;
   readonly #heldWaiters = new Set<(error: AnchorWaitError) => void>();
   #checkHeldWrite?: () => void;
+  private readonly inclusionSaves = new WeakMap<DemosWriteJournalRecord, Promise<void>>();
 
   #requireDemos(): Demos {
     if (this.#demosClient === undefined) {
@@ -944,6 +949,10 @@ export class DemosAdapter implements SubstrateAdapter {
             redirect: "error",
             signal: controller.signal,
           });
+          if (response.redirected || (response.url && response.url !== new URL(url).href)) {
+            void response.body?.cancel().catch(() => undefined);
+            throw new SubstrateError(`${label} was redirected`);
+          }
           if (!response.ok) {
             void response.body?.cancel().catch(() => undefined);
             throw new SubstrateError(
@@ -1481,6 +1490,14 @@ export class DemosAdapter implements SubstrateAdapter {
     return createDemosHistoryPageFetcher(this.#requireDemos(), expectedOwner);
   }
 
+  #deployment?: string;
+  async #checkDeployment(chainIdentity: string) {
+    if (this.#profile !== activeRig()?.hash) throw new DacsError("The signed profile changed");
+    const route = qualifiedWindowBuild(await readDemosChainCall(this.config.rpc, "getNetworkInfo"),
+      { endpoint: new URL(this.config.rpc).href, connectionId: this.#proofConnection, chainIdentity });
+    if ((this.#deployment ??= route) !== route) throw new DacsError("The node changed during repair");
+  }
+
   async connect(): Promise<void> {
     if (this.connected) return;
     if (this.#connectionFailed) {
@@ -1497,6 +1514,7 @@ export class DemosAdapter implements SubstrateAdapter {
         const demos = this.#requireDemos();
         await demos.connect(this.config.rpc);
         if (walletSecret !== undefined) {
+          if (this.#profile || activeRig()) await this.#checkDeployment(await this.resolveChainIdentity());
           await demos.connectWallet(walletSecret);
         }
         this.connected = true;
@@ -3054,6 +3072,8 @@ export class DemosAdapter implements SubstrateAdapter {
     const contextOptions = options.signal === undefined
       ? undefined
       : { signal: options.signal };
+    if (this.#profile !== activeRig()?.hash) throw new DacsError("The signed profile changed");
+    const checkRepair = this.#profile ? () => this.#checkDeployment(lease.key.chainIdentity) : undefined;
     // Journal updates move a row to the end. Finish a started proof before opening another.
     const records = [...lease.snapshot.records];
     records.sort((a, b) => Number(!!b.closingBlock) - Number(!!a.closingBlock));
@@ -3102,13 +3122,14 @@ export class DemosAdapter implements SubstrateAdapter {
           );
         }
         const current = { ...retained, generation: lease.generation };
+        if (checkRepair) await checkRepair();
         const finality = await this.authenticateCanonicalNativeTransfer(current, ctx);
         await lease.put({
           ...current,
           ...finality,
           stage: "canonical-confirmed",
           updatedAt: Date.now(),
-        });
+        }, checkRepair);
         continue;
       }
 
@@ -3130,12 +3151,36 @@ export class DemosAdapter implements SubstrateAdapter {
         );
         if (terminal !== "included") {
           try {
+            const client = this.#requireDemos();
+            const rpc = this.config.rpc;
+            const checkRoute = () => {
+              if (!this.connected || this.#requireDemos() !== client || this.config.rpc !== rpc ||
+                  !sameDemosWallet(wallet, client.getAddress())) {
+                throw new DacsError("Demos wallet connection changed during recovery");
+              }
+            };
             await proveWriteFailure(
               lease, current,
-              (init) => this.waitFor(ctx,
-                () => this.requestBoundedJson(this.config.rpc, init, "write proof"), "write proof"),
-              () => this.waitFor(ctx, () => this.readGenesisHash(), "write chain"),
-              ctx.signal,
+              (init) => this.waitFor(ctx, async () => {
+                checkRoute();
+                const reply = await this.requestBoundedJson(rpc, init, "write proof");
+                checkRoute();
+                return reply;
+              }, "write proof"),
+              async () => {
+                checkRoute();
+                const chain = await this.waitFor(ctx, () => this.readGenesisHash(), "write chain");
+                checkRoute();
+                return chain;
+              },
+              { endpoint: new URL(this.config.rpc).href, connectionId: this.#proofConnection, chainIdentity: lease.key.chainIdentity },
+              () => {
+                checkRoute();
+                if (activeRig()?.hash !== this.#profile || !this.connected || !sameDemosWallet(this.#requireDemos().getAddress(), wallet) ||
+                    lease.generation !== lease.snapshot.generation || this.remaining(ctx) <= 0) {
+                  throw new DacsError("The wallet or proof connection changed");
+                }
+              }, ctx.signal,
             );
           } catch (error) {
             if (error instanceof AnchorWaitError) throw error;
@@ -3149,6 +3194,7 @@ export class DemosAdapter implements SubstrateAdapter {
           }
           continue;
         }
+        if (checkRepair) await checkRepair();
         const finality = await this.authenticateCanonicalWrite(current, ctx);
         delete current.proofProgress;
         current = {
@@ -3157,7 +3203,7 @@ export class DemosAdapter implements SubstrateAdapter {
           stage: "canonical-confirmed" as const,
           updatedAt: Date.now(),
         };
-        await lease.put(current);
+        await this.saveInclusion(ctx, lease, current, checkRepair);
       } else {
         ctx.receipt.state = "included";
         ctx.receipt.completion = "included";
@@ -3165,6 +3211,7 @@ export class DemosAdapter implements SubstrateAdapter {
           ctx.receipt.blockNumber = retained.blockNumber;
         }
       }
+      if (checkRepair) await checkRepair();
       const nativeRead = await this.waitForNativeJournalVisibility(current, ctx);
       await lease.put({
         ...current,
@@ -3172,7 +3219,7 @@ export class DemosAdapter implements SubstrateAdapter {
         nativeRead,
         stage: "native-visible",
         updatedAt: Date.now(),
-      });
+      }, checkRepair);
     }
     if (options.requireNonceVisibility !== false) {
       await this.waitForWalletNonceVisibility(
@@ -3205,15 +3252,65 @@ export class DemosAdapter implements SubstrateAdapter {
     return this.writeEvidence(record, lease.key.chainIdentity);
   }
 
+  private async saveInclusion(
+    ctx: AnchorContext, lease: DemosWriteJournalLease, row: DemosWriteJournalRecord,
+    beforePublish?: () => Promise<void>,
+  ): Promise<void> {
+    const expected = canonicalize(journalPortableValue(row));
+    await lease.put(row, beforePublish);
+    // A snapshot can briefly be unreadable after a successful publication.
+    // Retry just the read under the original fence, never the put or lookup.
+    for (let attempt = 0; ; attempt++) {
+      await this.waitFor(ctx, () => lease.assertCurrent(), "inclusion readback");
+      try {
+        const { snapshot, key, generation } = lease;
+        if (snapshot.generation !== generation || row.generation !== generation ||
+            snapshot.wallet !== key.wallet || snapshot.chainIdentity !== key.chainIdentity) {
+          throw new DacsError("The saved inclusion cannot be read under this lease");
+        }
+        const saved = snapshot.records.find(candidate => candidate.writeId === row.writeId);
+        if (!saved) throw new DacsError("The saved inclusion is missing");
+        if (canonicalize(journalPortableValue(saved)) === expected) return;
+      } catch (error) {
+        if (attempt > 0) throw error;
+        continue;
+      }
+      throw new DacsError("The journal does not contain this exact inclusion");
+    }
+  }
+
   private async persistCanonicalWrite(ctx: AnchorContext): Promise<void> {
     const record = this.activeWriteRecord;
-    if (!record) throw new DacsError("Demos write journal record is missing");
+    const lease = this.activeWriteLease;
+    if (!record || !lease) throw new DacsError("Demos write journal record is missing");
     if (JOURNAL_STAGE_RANK[record.stage] >= JOURNAL_STAGE_RANK["canonical-confirmed"] &&
         record.stage !== "canonical-failed") {
       return;
     }
     const finality = await this.authenticateCanonicalWrite(record, ctx);
-    await this.putActiveWrite("canonical-confirmed", finality);
+    // The foreground and background observers can finish authentication
+    // together. Neither may advance to native visibility during readback.
+    const pending = this.inclusionSaves.get(record);
+    if (pending) return this.waitFor(ctx, pending, "inclusion readback");
+    if (this.activeWriteLease !== lease || this.activeWriteRecord !== record) {
+      throw new DacsError("The active Demos write changed during inclusion");
+    }
+    const next: DemosWriteJournalRecord = {
+      ...record, ...finality, generation: lease.generation, stage: "canonical-confirmed", updatedAt: Date.now(),
+    };
+    const publication = this.saveInclusion(ctx, lease, next).then(() => {
+      if (this.activeWriteLease !== lease || this.activeWriteRecord !== record) {
+        throw new DacsError("The active Demos write changed during inclusion readback");
+      }
+      this.activeWriteRecord = next;
+    });
+    this.inclusionSaves.set(record, publication);
+    try {
+      await publication;
+    } catch (error) {
+      this.inclusionSaves.delete(record);
+      throw error;
+    }
   }
 
   private async persistNativeReadback(ctx: AnchorContext): Promise<void> {

@@ -652,6 +652,7 @@ export async function atomicWritePrivateFile(
   requestedPath: string,
   value: string | Uint8Array,
   label = "durable filesystem publication",
+  beforePublish?: () => Promise<void>,
 ): Promise<void> {
   const path = absoluteFilesystemPath(requestedPath, label);
   const parent = dirname(path);
@@ -673,6 +674,7 @@ export async function atomicWritePrivateFile(
     } catch (error) {
       if (errno(error) !== "ENOENT") throw error;
     }
+    if (beforePublish) await beforePublish();
     await rename(temporary.path, path);
     temporary = undefined;
     await validatePublishedFile(path, staged.identity, label);

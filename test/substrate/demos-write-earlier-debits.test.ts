@@ -3,6 +3,8 @@
  * which earlier writes to count before signing a storage record.
  */
 import { readFileSync } from "node:fs";
+// Let Vitest transform the real WebSDK with the rest of the module graph.
+import { Demos } from "@kynesyslabs/demosdk/websdk";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { canonicalize } from "../../src/canonical/index.js";
@@ -92,6 +94,7 @@ async function openWallet(rows: readonly Row[]) {
   });
   vi.spyOn(adapter, "resolveAnchorByName").mockResolvedValue({ status: "absent" });
   await adapter.initialize();
+  expect(adapter.raw).toBeInstanceOf(Demos);
   const node = { account: {} as Record<string, unknown>, signatures: 0 };
   Object.assign(adapter.raw, {
     connect: async () => true,
@@ -138,7 +141,7 @@ function expectRefused({ signatures, error }: Awaited<ReturnType<typeof attempt>
 }
 
 beforeAll(async () => {
-  await import("@kynesyslabs/demosdk/websdk");
+  expect((await import("@kynesyslabs/demosdk/websdk")).Demos).toBe(Demos);
 });
 
 afterEach(() => {

@@ -2399,7 +2399,8 @@ describe("DemosAdapter.anchorAndWait", () => {
         previousHash: blockHash(number - 1), ordered_transactions: [],
       } });
     };
-    const prove = () => proveWriteFailure(lease, lease.snapshot.records[0]!, read, async () => "test-chain");
+    const prove = () => proveWriteFailure(lease, lease.snapshot.records[0]!, read, async () => "test-chain",
+      { endpoint: "https://node.invalid", connectionId: "scripted", chainIdentity: "test-chain" }, () => expect(lease.key.chainIdentity).toBe("test-chain"));
     await expect(prove()).rejects.toThrow(/after closing block 111/);
     head = 127;
     await prove();

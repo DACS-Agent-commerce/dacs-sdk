@@ -160,6 +160,7 @@ export async function signWireEnvelope(supplied: WirePayload, context: EnvelopeS
   if (payload.kind === "request") await assertEndpointProof(endpointProof, {
     binding, seller: payload.seller as string, listingPin: payload.listingPin as ListingPin,
     publicEndpoint: publicEndpoint as string, now: now as number, request: payload as unknown as WireRequestPayload, commitment, agreement, signedListing, continuation,
+    delegation: verifiedDelegation,
   });
   await assertTp1Authority(binding, local, [payload.buyer as string, payload.seller as string], payload.jobId as string, payload.profile as Tp1WireProfile);
   const signatureBytes = envelopeSignatureBytes(await (signer as WireSigner).sign(signingBytes), "peer_signature_invalid", 500);

@@ -502,3 +502,15 @@ test('stdin only, no user values echoed on errors, exit 0/1/2', () => {
   assert.equal(invalid.status, 2);
   assert.doesNotMatch(invalid.stderr + invalid.stdout, /bad-json-marker/);
 });
+
+test('the reviewed rc.35 still needs a matching approved commit', () => {
+  const input = example(), { approved, observed } = input;
+  const version = '1.0.0-rc.35', commit = '6efbaae1d337adc89009955b59585dc25bee568a';
+  for (const build of [approved.build, observed.deployment]) Object.assign(build, { reportedVersion: version, commit });
+  Object.assign(observed.networkInfo.nodeVersion, { version, commit });
+  assert.equal(check(input, now).checks, 'yes');
+  approved.build.commit = 'e'.repeat(40);
+  assert.equal(check(input, now).gates.nodeBuild, 'no');
+  observed.networkInfo.nodeVersion.commit = observed.deployment.commit = approved.build.commit;
+  assert.equal(check(input, now).gates.executionWindow, 'no');
+});
