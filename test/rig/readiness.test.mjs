@@ -66,6 +66,18 @@ test('complete observations compare equal without authorizing a buy or mutating 
   assert.match(r.authorization, /separate/);
 });
 
+test('each numbered witness has a named check in the capture guide and is independently required', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const guide = await readFile(new URL('../../docs/rig-mode.md', import.meta.url), 'utf8');
+  for (const name of Object.keys(example().observed.witness).filter(k => /\d$/.test(k))) {
+    const row = guide.split('\n').find(line => line.startsWith('| `' + name + '` |'));
+    assert.ok(row?.split('|')[2].trim(), name);
+    const input = example();
+    delete input.observed.witness[name];
+    assert.equal(check(input, now).gates[name], 'unknown');
+  }
+});
+
 test('missing evidence never passes, even with a complete row on the other side', () => {
   const empty = check({}, now);
   assert.ok(Object.values(empty.gates).every(v => v === 'unknown'));
@@ -86,7 +98,22 @@ test('missing evidence never passes, even with a complete row on the other side'
   assert.equal(check(input, now).answer, 'no');
 });
 
+test('a malformed container is a contradiction even when its children are missing', () => {
+  // An explicit null says that nothing was observed, like an omitted value.
+  for (const [bad, expected] of [[false, 'no'], ['value', 'no'], [[], 'no'], [null, 'unknown']]) {
+    assert.equal(check({ observed: bad }, now).checks, expected);
+    assert.equal(check({ approved: bad }, now).checks, expected);
+    assert.equal(check({ approved: { stepLimitsMs: bad } }, now).gates.sessionTime, expected);
+    assert.equal(check({ approved: { packages: { core: bad } } }, now).gates.buyerPackages, expected);
+    assert.equal(check({ observed: { networkParameters: bad } }, now).gates.paymentBudget, expected);
+  }
+});
+
 for (const [gate, path, value, expected = 'no'] of [
+  ['clockDifference', 'clocks', []], ['webOff', 'switches', false], ['storage131', 'witness', []],
+  ['nodeBuild', 'networkInfo.nodeVersion', 'bad'], ['deploymentBinding', 'deployment', []],
+  ['signatureDomain', 'networkInfo.forks.signatureDomain', false], ['executionWindow', 'networkInfo.forks', 4],
+  ['listingCurrent', 'listing', false], ['sellerPackages', 'packages.seller.core', []],
   ['nodeBuild', 'networkInfo.nodeVersion.commit', 'e'.repeat(40)],
   ['nodeBuild', 'networkInfo.nodeVersion.dirty', true],
   ['nodeBuild', 'operatorArtifactSha256', undefined, 'unknown'],
@@ -479,6 +506,19 @@ test('matching public or noncanonical endpoints cannot pass', () => {
 
 const readinessPath = fileURLToPath(new URL('../../scripts/first-purchase/readiness.mjs', import.meta.url));
 
+test('stdin is bounded in bytes and must be valid UTF-8 even inside an ignored value', () => {
+  const run = input => spawnSync(process.execPath, [readinessPath], { input, encoding: 'utf8' });
+  const exact = JSON.stringify({ x: 'é'.repeat((256 * 1024 - 8) / 2) });
+  assert.equal(Buffer.byteLength(exact), 256 * 1024);
+  assert.equal(run(exact).status, 1);
+  for (const input of [exact + ' ', Buffer.concat([Buffer.from('{"x":"'), Buffer.from([0xff]), Buffer.from('"}')])]) {
+    const result = run(input);
+    assert.equal(result.status, 2);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /UTF-8.*256 KiB/);
+  }
+});
+
 test('the offline checker reports missing evidence without node:sqlite', () => {
   const flags = process.allowedNodeEnvironmentFlags.has('--no-experimental-sqlite') ? ['--no-experimental-sqlite'] : [];
   const result = spawnSync(process.execPath, [...flags, readinessPath], { input: '{}', encoding: 'utf8' });
@@ -501,4 +541,33 @@ test('stdin only, no user values echoed on errors, exit 0/1/2', () => {
   const invalid = run('bad-json-marker');
   assert.equal(invalid.status, 2);
   assert.doesNotMatch(invalid.stderr + invalid.stdout, /bad-json-marker/);
+});
+
+test('the offline preflight limits bytes before parsing and rejects invalid UTF-8 in a JSON string', () => {
+  const run = input => spawnSync(process.execPath, [readinessPath], { input, encoding: 'utf8' });
+  const json = Buffer.from('{"note":"é"}');
+  const limit = Buffer.concat([json, Buffer.alloc(256 * 1024 - json.length, 32)]);
+  assert.equal(run(limit).status, 1, 'a valid but incomplete observation reaches the checks');
+  assert.equal(run(Buffer.concat([limit, Buffer.from(' ')])).status, 2);
+  const malformed = Buffer.concat([Buffer.from('{"note":"'), Buffer.from([0xff]), Buffer.from('"}')]);
+  assert.equal(run(malformed).status, 2);
+});
+
+test('a malformed evidence container contradicts its gate while missing evidence remains unknown', () => {
+  for (const [group, key, gate] of [
+    ['observed', 'networkInfo', 'nodeBuild'], ['observed', 'clocks', 'clockDifference'],
+    ['observed', 'witness', 'publicRead14'], ['approved', 'stepLimitsMs', 'sessionTime'],
+    ['observed', 'switches', 'webOff'], ['observed', 'listing', 'listingCurrent'],
+  ]) {
+    const input = { [group]: {} };
+    assert.equal(check(input, now).gates[gate], 'unknown', key);
+    for (const wrong of [[], false, 'present']) {
+      input[group][key] = wrong;
+      const result = check(input, now);
+      assert.equal(result.gates[gate], 'no', key);
+      assert.equal(result.answer, 'no', key);
+    }
+  }
+  assert.equal(check({ approved: [] }, now).checks, 'no');
+  assert.equal(check({ observed: { networkInfo: { forks: [] } } }, now).gates.executionWindow, 'no');
 });

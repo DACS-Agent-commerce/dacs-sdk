@@ -140,11 +140,21 @@ The check compares independent `approved` values with a witnessed `observed` cap
 
 - Exit 0 means every check answered `yes`. A separate decision is still required.
 - Exit 1 means `no` for a contradiction or `not confirmed` for missing evidence. The `checks` and `gates` fields use `unknown` for missing evidence. A known contradiction takes precedence.
-- Exit 2 means the command received arguments, malformed input or more than 256 Ki characters.
+- Exit 2 means the command received arguments, malformed JSON, invalid UTF-8 or more than 256 KiB of input.
 
 Use run `A` for the normal order and `B` for the failed payment. Run B requires a separate `approvedFault` witness. Record the bare private origin in both `rpc` fields and include the trailing slash in `observed.deployment.endpoint`. Provide clock offsets and uncertainties in milliseconds for the same instant. The capture must be at most one minute old and the clock spread at most two seconds.
 
 Record installed archive versions and integrity strings for each consumer. For a consumer running from a checkout, use `approved.checkout` and record the clean commit in its observed row. The `install7` witness covers the actual installation and builds. A clean checkout alone cannot confirm the source of ignored build outputs. Record each witness decision explicitly, including the rig driver and readback checks. Leave unobserved values out.
+
+The numbered fields in `observed.witness` keep their original names for saved captures. Each field records a separate check.
+
+| Witness field | Check |
+| --- | --- |
+| `install7` | Installed SDK versions and builds match the approved installation. |
+| `publicRead14` | The buying version correctly reads payment evidence from the intended node. |
+| `page86` | The page wallet checks the payment deadlines before signing. |
+| `storage131` | A refused storage write stays held until its outcome is proven. |
+| `route231` | The route keeps the same node throughout the payment checks. |
 
 ### Budget
 

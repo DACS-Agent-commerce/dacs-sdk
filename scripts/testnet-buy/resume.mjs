@@ -182,7 +182,9 @@ export async function acquirePaymentGuard({ stateDir, keystore, intent }) {
     });
     return join(root, basename(stateDir));
   });
-  const home = await nodeFs.realpath(dirname(keystore));
+  const home = await nodeFs.realpath(dirname(keystore)).catch(cause => {
+    throw refusal('keystore_dir_invalid', 'the keystore directory could not be resolved', { cause });
+  });
   const parent = dirname(dir);
   const file = '.testnet-buy-' + createHash('sha256').update(payer).digest('hex') + '.sqlite';
   const locks = [];
