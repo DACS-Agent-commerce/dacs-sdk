@@ -956,6 +956,189 @@ describe("durable seller bundle coordinator v2", () => {
   });
 
   test.each((["core", "signer"] as const).flatMap((step) =>
+    (["keeps the lease", "returns", "throws", "loses the renewal"] as const).map((path) => ({ step, path })),
+  ))("slow heartbeat when the $step $path", async ({ step, path }) => {
+    vi.useFakeTimers({ now: NOW });
+    const intervals = vi.spyOn(globalThis, "setInterval");
+    try {
+      const harness = await createHarness("pure");
+      const store = createInMemoryFencedSessionStore();
+      await seedCompletedDelivery(store, harness.binding);
+      const failure = new Error("renewal failed");
+      const lost = new Error("effect failed");
+      let calls = 0;
+      let active = 0;
+      let peak = 0;
+      let expired = false;
+      let start: number | undefined;
+      const starts: number[] = [];
+      let after = 0;
+      let loadedAfter: number | undefined;
+      let ended = false;
+      const observedStore = wrapStore(store, {
+        renewLease: async (request) => {
+          peak = Math.max(peak, ++active);
+          try {
+            if (ended) after++;
+            if (start !== undefined && !ended) {
+              starts.push(Date.now() - start);
+              if (!expired && starts.length <= 3) await new Promise((resolve) => setTimeout(resolve, 900));
+              if (path === "loses the renewal") throw failure;
+            }
+            const result = await store.renewLease(request);
+            if (!result.ok && result.reason === "lease-expired") expired = true;
+            return result;
+          } finally {
+            active--;
+          }
+        },
+        load: async (jobId) => {
+          if (ended) loadedAfter ??= after;
+          return store.load(jobId);
+        },
+      });
+
+      let done!: () => void;
+      const ending = new Promise<void>((resolve) => { done = resolve; });
+      const pause = async () => {
+        calls++;
+        start = Date.now();
+        await vi.advanceTimersByTimeAsync(path === "keeps the lease" ? 3_150 : 2_050);
+        ended = true;
+        done();
+        if (path === "throws") throw lost;
+      };
+      if (step === "core") {
+        const core = finalizeCoreMock.getMockImplementation()!;
+        finalizeCoreMock.mockImplementationOnce(async (...args) => {
+          const result = await core(...args);
+          await pause();
+          return result;
+        });
+      } else {
+        const sign = harness.input.seller.signer;
+        if (typeof sign !== "function") throw new Error("signer missing");
+        harness.input.seller.signer = async (...args) => {
+          // Exercise the inner timer alone so the outer timer cannot rescue its lease.
+          clearInterval(intervals.mock.results[0]!.value);
+          await pause();
+          return sign(...args);
+        };
+      }
+
+      let settled = false;
+      const finished = finalizeCompletedSellerBundleDurable(harness.input, harness.provider, {
+        ...durability(observedStore),
+        leaseTtlMs: 1_200,
+        leaseNowMs: () => path === "loses the renewal" ? NOW : Date.now(),
+      }).catch((error: unknown) => error).finally(() => { settled = true; });
+      await ending;
+      await vi.advanceTimersByTimeAsync(path === "keeps the lease" ? 900 : path === "loses the renewal" ? 450 : 0);
+      if (path === "returns" || path === "throws") {
+        expect.soft(active).toBe(1);
+        expect.soft(settled).toBe(false);
+        expect.soft(after).toBe(0);
+        expect.soft(loadedAfter).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(150);
+      }
+      const result = await finished;
+      expect(expired, "lease expired between renewal attempts").toBe(false);
+      expect(peak).toBe(1);
+      expect(active).toBe(0);
+      expect(calls).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+      if (path === "loses the renewal") {
+        expect(starts).toEqual([400, 1_600]);
+        expect(result).toBe(failure);
+      } else {
+        expect(starts).toEqual(path === "keeps the lease" ? [400, 1_300, 2_200, 3_100] : [400, 1_300]);
+        if (path === "throws") {
+          expect(result).toBe(lost);
+          expect(after).toBe(0);
+        } else {
+          expect(result).toMatchObject({ state: "finalised" });
+          expect(loadedAfter).toBe(2);
+          await expect(store.load(JOB_ID)).resolves.toMatchObject({
+            status: "ok", record: { phase: "seller:finalised" },
+          });
+        }
+      }
+    } finally {
+      intervals.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  test.each(["core", "signer"] as const)(
+    "keeps the lease alive after one failed renewal during a long $step",
+    async (step) => {
+      vi.useFakeTimers({ now: NOW });
+      const intervals = vi.spyOn(globalThis, "setInterval");
+      try {
+        const harness = await createHarness("pure");
+        const store = createInMemoryFencedSessionStore();
+        await seedCompletedDelivery(store, harness.binding);
+        const failure = new Error("renewal failed");
+        const starts: number[] = [];
+        let calls = 0;
+        let failed = false;
+        let start: number | undefined;
+        let ended = false;
+        let expiresAtAtEnd: number | undefined;
+        let nowAtEnd: number | undefined;
+        const observedStore = wrapStore(store, {
+          renewLease: async (request) => {
+            if (start !== undefined && !ended) {
+              starts.push(Date.now() - start);
+              if (!failed) { failed = true; throw failure; }
+            }
+            return store.renewLease(request);
+          },
+        });
+        const pause = async () => {
+          calls++;
+          start = Date.now();
+          await vi.advanceTimersByTimeAsync(1_350);
+          ended = true;
+          nowAtEnd = Date.now();
+          const loaded = await store.load(JOB_ID);
+          if (loaded.status === "ok") expiresAtAtEnd = loaded.record.lease?.expiresAt;
+        };
+        if (step === "core") {
+          const core = finalizeCoreMock.getMockImplementation()!;
+          finalizeCoreMock.mockImplementationOnce(async (...args) => {
+            const result = await core(...args);
+            await pause();
+            return result;
+          });
+        } else {
+          const sign = harness.input.seller.signer;
+          if (typeof sign !== "function") throw new Error("signer missing");
+          harness.input.seller.signer = async (...args) => {
+            clearInterval(intervals.mock.results[0]!.value);
+            await pause();
+            return sign(...args);
+          };
+        }
+        await expect(
+          finalizeCompletedSellerBundleDurable(harness.input, harness.provider, {
+            ...durability(observedStore),
+            leaseTtlMs: 1_200,
+            leaseNowMs: () => Date.now(),
+          }),
+        ).rejects.toBe(failure);
+        expect(starts).toEqual([400, 800, 1_200]);
+        expect(expiresAtAtEnd).toBeGreaterThan(nowAtEnd!);
+        expect(calls).toBe(1);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        intervals.mockRestore();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  test.each((["core", "signer"] as const).flatMap((step) =>
     [undefined, null, 0, "", false, 0n, NaN, new Error("renewal failed")].map((reason) => ({ step, reason })),
   ))("stops the $step after a heartbeat rejection with $reason", async ({ step, reason }) => {
     vi.useFakeTimers();
@@ -1035,6 +1218,96 @@ describe("durable seller bundle coordinator v2", () => {
       )).resolves.toMatchObject({ state: "finalised" });
       expect(renewalTimes).toContain(900);
       expect(renewalTimes).toContain(1_500);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("does not queue renewals behind a slow one while the seller signs", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = await createHarness("pure");
+      const base = createInMemoryFencedSessionStore();
+      await seedCompletedDelivery(base, harness.binding);
+      let slow = false;
+      let signed = false;
+      let renewalsAfterSigning = 0;
+      let renewalsBeforeSave: number | undefined;
+      const observedStore = wrapStore(base, {
+        renewLease: async (input) => {
+          if (signed) renewalsAfterSigning += 1;
+          if (slow) await new Promise((resolve) => setTimeout(resolve, 500));
+          return await base.renewLease(input);
+        },
+        transition: async (input) => {
+          if (input.checkpoint?.stage === "outcome" &&
+              input.checkpoint.key === sellerBundleFinalizationCheckpointKey.signature("seller")) {
+            renewalsBeforeSave ??= renewalsAfterSigning;
+          }
+          return await base.transition(input);
+        },
+      });
+      const sign = harness.input.seller.signer;
+      if (typeof sign !== "function") throw new Error("signer missing");
+      let signingDone = (): void => undefined;
+      const signing = new Promise<void>((resolve) => { signingDone = resolve; });
+      harness.input.seller.signer = async (...args) => {
+        // Six beats, each renewal takes longer than the time between two beats.
+        slow = true;
+        await vi.advanceTimersByTimeAsync(6 * 334);
+        slow = false;
+        signed = true;
+        signingDone();
+        return sign(...args);
+      };
+      const finished = finalizeCompletedSellerBundleDurable(
+        harness.input, harness.provider, durability(observedStore),
+      );
+      await signing;
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(finished).resolves.toMatchObject({ state: "finalised" });
+      // One waiting beat, and one renewal each after the signing and before the save.
+      expect(renewalsBeforeSave).toBeLessThanOrEqual(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a renewal does not overtake the save of the seller signature", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = await createHarness("pure");
+      const base = createInMemoryFencedSessionStore();
+      await seedCompletedDelivery(base, harness.binding);
+      let signed = false;
+      const saves: boolean[] = [];
+      const observedStore = wrapStore(base, {
+        load: async (jobId) => {
+          const loaded = await base.load(jobId);
+          // A beat falls between reading the record and saving it.
+          if (signed) await vi.advanceTimersByTimeAsync(334);
+          return loaded;
+        },
+        transition: async (input) => {
+          const saved = await base.transition(input);
+          if (input.checkpoint?.stage === "outcome" &&
+              input.checkpoint.key === sellerBundleFinalizationCheckpointKey.signature("seller")) {
+            signed = false;
+            saves.push(saved.ok);
+          }
+          return saved;
+        },
+      });
+      const sign = harness.input.seller.signer;
+      if (typeof sign !== "function") throw new Error("signer missing");
+      harness.input.seller.signer = async (...args) => {
+        signed = true;
+        return sign(...args);
+      };
+      await expect(finalizeCompletedSellerBundleDurable(
+        harness.input, harness.provider, durability(observedStore),
+      )).resolves.toMatchObject({ state: "finalised" });
+      expect(saves).toEqual([true]);
     } finally {
       vi.useRealTimers();
     }

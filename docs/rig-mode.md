@@ -140,11 +140,21 @@ The check compares independent `approved` values with a witnessed `observed` cap
 
 - Exit 0 means every check answered `yes`. A separate decision is still required.
 - Exit 1 means `no` for a contradiction or `not confirmed` for missing evidence. The `checks` and `gates` fields use `unknown` for missing evidence. A known contradiction takes precedence.
-- Exit 2 means the command received arguments, malformed input or more than 256 Ki characters.
+- Exit 2 means the command received arguments, malformed JSON, invalid UTF-8 or more than 256 KiB of input.
 
 Use run `A` for the normal order and `B` for the failed payment. Run B requires a separate `approvedFault` witness. Record the bare private origin in both `rpc` fields and include the trailing slash in `observed.deployment.endpoint`. Provide clock offsets and uncertainties in milliseconds for the same instant. The capture must be at most one minute old and the clock spread at most two seconds.
 
 Record installed archive versions and integrity strings for each consumer. For a consumer running from a checkout, use `approved.checkout` and record the clean commit in its observed row. The `install7` witness covers the actual installation and builds. A clean checkout alone cannot confirm the source of ignored build outputs. Record each witness decision explicitly, including the rig driver and readback checks. Leave unobserved values out.
+
+The numbered fields in `observed.witness` keep their original names for saved captures. Each field records a separate check.
+
+| Witness field | Check |
+| --- | --- |
+| `install7` | Installed SDK versions and builds match the approved installation. |
+| `publicRead14` | The buying version correctly reads payment evidence from the intended node. |
+| `page86` | The page wallet checks the payment deadlines before signing. |
+| `storage131` | A refused storage write stays held until its outcome is proven. |
+| `route231` | The route keeps the same node throughout the payment checks. |
 
 ### Budget
 
@@ -165,7 +175,7 @@ Plan one invocation in `approved.stepLimitsMs`. Use positive milliseconds for `p
 
 ## Purchase driver (scripts/testnet-buy/)
 
-The modules in `scripts/testnet-buy/` follow the active profile of the scope they are called in. The command `scripts/testnet-buy.mjs` opens no such scope and always uses the public testnet.
+The modules in `scripts/testnet-buy/` follow the active profile of the scope they are called in. The command `scripts/testnet-buy.mjs` opens no such scope and always uses the public testnet. To run the same command on a private network, start it with `scripts/rig/testnet-buy.mjs`, described in the steps below.
 
 With a profile, use a seller enrollment file from `make-enrollment.mjs`, a purchase policy whose `origin` is one of the profile's `policyOrigins`, and a `seller.json` whose `networkProfile` names a profile file with the same content.
 
@@ -175,6 +185,65 @@ With a profile, use a seller enrollment file from `make-enrollment.mjs`, a purch
 - The fee ceilings, the spending limit and the approval of each exact request are the same as on the public testnet.
 
 A signed transaction names a block of its network, its reference block. No request and no approval names one, under a profile as without: the Demos SDK reads the node's height while it signs. A keystore wallet then refuses to use its key when that block is too far behind the node, and the node's confirmation must carry the signed block. The seller's ordinary CREATEs (Listing, Vet, Commitment and Deliverable) skip that comparison at the key; the node refuses one whose block is too old, and nothing is sent.
+
+### Steps for the operator
+
+`scripts/rig/testnet-buy.mjs` takes the profile, its SHA-256 and then the ordinary arguments of `scripts/testnet-buy.mjs`. It runs `buy` and `readback` inside `withRigProfile`. Before the driver starts it checks that the selected profile has the named hash, that the file still holds that profile, that `--rpc` is one of its RPC origins and, for `buy`, that `seller.json` names a profile file with the same content. A refusal here exits with code 2 and creates, asks, signs and sends nothing. The driver checks the seller's profile again directly before it starts the seller.
+
+Run every command from the repository root, in one terminal. Use a wallet that holds only coins of this private network.
+
+1. Build the SDK, set the variables and create the profile as in [Generating a signed profile](#generating-a-signed-profile). Write down the SHA-256 that the generator prints and compare it with the approved value.
+2. Set the operator key and the approved hash:
+
+   ```bash
+   export DACS_RIG_OPERATOR_PUBLIC_KEY="$(cat "$RIG/signers/operator.pub")"
+   PROFILE_SHA256="<the approved 64 lowercase hex characters>"
+   ```
+
+3. Create the enrollment file as in [Generating a local seller enrollment file](#generating-a-local-seller-enrollment-file), with the seller's claim.
+4. Write the purchase policy, owner-only, with a policy origin of the profile:
+
+   ```bash
+   (umask 077; printf '{"use":"live-testnet","origin":"%s","purpose":"approve purchase","challengeTtlMs":300000,"handoffTtlMs":900000}\n' \
+     "$POLICY_ORIGIN" > "$RIG/policy.json")
+   ```
+
+5. In the seller's `seller.json`, set `"networkProfile": { "kind": "rig", "file": "<the value of $PROFILE>" }`. Then create the session key and set `delegatedSessions.encryptionKeyPath` to the path it prints:
+
+   ```bash
+   node packages/dacs-seller/bin/dacs-seller.mjs session-key --data-dir "$SELLER_DATA_DIR"
+   ```
+
+   The Listing must already be published on this network, the seller's listener must be a `proxy` listener on loopback, and its approval mode must not be `manual`. Stop a seller that is already running on this directory: `buy` starts its own.
+6. Run the [offline readiness check](#offline-readiness-for-the-first-test-purchase) and obtain the separate decision to buy.
+7. Start the purchase with a new state directory. `$RPC/` ends with a slash and the other origins do not:
+
+   ```bash
+   node scripts/rig/testnet-buy.mjs --network-profile "$PROFILE" --profile-sha256 "$PROFILE_SHA256" buy \
+     --state-dir "$RIG/buyer-1" --seller-data-dir "$SELLER_DATA_DIR" \
+     --rpc "$RPC/" --transport-authority "$TRANSPORT_AUTHORITY" \
+     --keystore "$KEYSTORE" --buyer-address "$BUYER_ADDRESS" \
+     --directory-origin "$DIRECTORY_ORIGIN" \
+     --listing-id "$LISTING_ID" --listing-version "$LISTING_VERSION" --seller-claim "$SELLER_CLAIM" \
+     --seller-enrollment-file "$RIG/enrollment.json" --fee-ceiling-os "$FEE_CEILING_OS" \
+     --purchase-policy "$RIG/policy.json" --result "$RIG/result-1.json"
+   ```
+
+   Compare the hash in the warning line with the approved one, enter the passphrase, and read each approval before you answer it. Exit 0 means delivered. Exit 1 means the run stopped: read `stop` in the result file. Exit 2 means it did not start.
+8. To read a purchase back without paying, within its 14-minute token window:
+
+   ```bash
+   node scripts/rig/testnet-buy.mjs --network-profile "$PROFILE" --profile-sha256 "$PROFILE_SHA256" readback \
+     --state-dir "$RIG/buyer-1" --rpc "$RPC/" --transport-authority "$TRANSPORT_AUTHORITY" \
+     --keystore "$KEYSTORE" --buyer-address "$BUYER_ADDRESS" \
+     --seller-enrollment-file "$RIG/enrollment.json" --purchase-policy "$RIG/policy.json" --result "$RIG/readback-1.json"
+   ```
+
+   This command exits with code 1 also when it could read everything. The answer is in `readback` in the result file.
+
+9. After a stop, repeat the command of step 7 with the same profile, hash and `--state-dir` and a new `--result`. It continues the saved purchase. Do not use a new state directory while the outcome of a payment is unknown.
+
+Both commands need a profile whose deployment was observed at most 30 days ago.
 
 ## Running the rig tests
 

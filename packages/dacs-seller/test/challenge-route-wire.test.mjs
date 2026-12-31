@@ -2,6 +2,7 @@
 // card's title; nonces are random at run time, so tests compare shapes, codes and counts, never values.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import Database from 'better-sqlite3';
 import { causeOf } from './helpers/refusal-body.mjs';
 import * as guard from '../src/kit-operation-guard.mjs';
 import { DACS_SELLER_HTTP_HEADER } from '@kynesyslabs/dacs/wire';
@@ -147,6 +148,80 @@ test('K1-A32 K1-I1 to K1-I18 through the wire route give the same codes, with I1
     assert.deepEqual(summary(answer), [409, 'context_generated_at']);
     assertNothingWritten(w, sql);
     await assertControlIssues(w);
+  });
+});
+
+test('a challenge outside the Listing validity interval is refused with a signed context_generated_at and no write; both ends issue', async (t) => {
+  for (const [label, end, step] of [['before notBefore', 'notBefore', -1], ['after notAfter', 'notAfter', 1]]) await t.test(label, async (t) => {
+    const w = await challengeWorld(t);
+    const sql = watchSql(t);
+    w.advance(w.listing.validity[end] + step - w.state.time);
+    const signed = await w.sign(), answer = await w.post(signed);
+    assert.deepEqual(summary(answer), [409, 'context_generated_at']);
+    await signed.verify(answer);
+    assertNothingWritten(w, sql);
+    w.advance(-step);
+    await assertControlIssues(w);
+  });
+});
+
+test('a Listing that ends while a callback stalls gets no challenge', async (t) => {
+  const w = await challengeWorld(t);
+  const sql = watchSql(t);
+  w.advance(w.listing.validity.notAfter - w.state.time);
+  const signed = await w.sign();
+  let asked = 0;
+  w.policy.known = async () => { asked++; w.advance(1); return true; };
+  assert.deepEqual(summary(await w.post(signed)), [409, 'context_generated_at']);
+  assert.equal(asked, 1);
+  assertNothingWritten(w, sql);
+});
+
+/** The clock moves on by `ms` while the next issue waits for the ledger's transaction lock, after the route's own checks. */
+function lockWait(t, w, ms) {
+  const exec = Database.prototype.exec;
+  let armed = false, waited = 0;
+  w.policy.known = async () => { armed = true; return true; };
+  t.mock.method(Database.prototype, 'exec', function (sql) {
+    const result = exec.call(this, sql);
+    if (armed && sql === 'BEGIN IMMEDIATE') { armed = false; waited++; w.advance(ms); }
+    return result;
+  });
+  return () => waited;
+}
+
+test('a Listing that ends while the issue waits for the ledger lock gets no challenge, new or reused', async (t) => {
+  await t.test('a new challenge', async (t) => {
+    const w = await challengeWorld(t);
+    w.advance(w.listing.validity.notAfter - w.state.time);
+    const signed = await w.sign(), sql = watchSql(t), waited = lockWait(t, w, 1);
+    const answer = await w.post(signed);
+    assert.deepEqual(summary(answer), [409, 'context_generated_at']);
+    assert.equal(answer.body.sessionNonce, undefined, 'no nonce is answered');
+    await signed.verify(answer);
+    assert.equal(waited(), 1);
+    assertNothingWritten(w, sql);
+  });
+  await t.test('a kept challenge is not answered again', async (t) => {
+    const w = await challengeWorld(t);
+    w.advance(w.listing.validity.notAfter - w.state.time);
+    await assertControlIssues(w);
+    const kept = w.rows();
+    const signed = await w.sign(), sql = watchSql(t), waited = lockWait(t, w, 1);
+    const answer = await w.post(signed);
+    assert.deepEqual(summary(answer), [409, 'context_generated_at']);
+    assert.equal(answer.body.sessionNonce, undefined, 'no nonce is answered');
+    await signed.verify(answer);
+    assert.equal(waited(), 1);
+    assert.equal(sql.writes(), 0, 'no write statement');
+    assert.deepEqual(w.rows(), kept);
+  });
+  await t.test('a wait that ends at notAfter itself issues', async (t) => {
+    const w = await challengeWorld(t);
+    w.advance(w.listing.validity.notAfter - 1 - w.state.time);
+    const waited = lockWait(t, w, 1);
+    await assertControlIssues(w);
+    assert.equal(waited(), 1);
   });
 });
 

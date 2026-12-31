@@ -31,6 +31,25 @@ it("qualifies only after the publisher exits and a separate process checks the p
   expect(phases).toEqual(["publish", "verify", "publish", "verify"]);
 });
 
+it("does not hand the host's NODE_OPTIONS to the probe", () => {
+  const path = directory(), actual = child.spawnSync, before = process.env.NODE_OPTIONS;
+  const spawned = vi.spyOn(child, "spawnSync").mockImplementation((...args: Parameters<typeof child.spawnSync>) => actual(...args));
+  // An option that ends every Node process that reads it.
+  process.env.NODE_OPTIONS = "--require=/TEST-missing-module.cjs";
+  try {
+    qualifyJournalRestart(path);
+    expect(process.env.NODE_OPTIONS).toBe("--require=/TEST-missing-module.cjs");
+  } finally {
+    if (before === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = before;
+  }
+  expect(spawned).toHaveBeenCalledTimes(2);
+  for (const [, , options] of spawned.mock.calls) {
+    expect(options?.env).not.toHaveProperty("NODE_OPTIONS");
+    expect(options?.env?.PATH).toBe(process.env.PATH);
+  }
+});
+
 it.each(["missing", "changed", "oversized"])("refuses %s retained publication before qualification", (fault) => {
   const path = directory(), actual = child.spawnSync;
   vi.spyOn(child, "spawnSync").mockImplementation((...args: Parameters<typeof child.spawnSync>) => {

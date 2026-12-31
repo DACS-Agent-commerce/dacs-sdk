@@ -135,6 +135,12 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   const retained = async (logicalAddress, writer) => (await ownRecords()).find((r) => r.logicalAddress === logicalAddress && r.writer === writer);
   async function persist(record) {
     network.assertWrite();
+    // The pending take belongs only to an issued handoff. A completed
+    // retirement carries its own evidence, including any proven take id.
+    if ((record.stage === DENIED_UNSIGNED || record.stage === NEVER_INCLUDED) && Object.hasOwn(record, 'pendingTakenRequestId')) {
+      record = { ...record };
+      delete record.pendingTakenRequestId;
+    }
     await journal.put(record);
     const readback = await journal.get(record.planId);
     if (!readback || canonicalize(readback) !== canonicalize(record)) reject('journal-error', 'the exact adapter stage was not durably retained');

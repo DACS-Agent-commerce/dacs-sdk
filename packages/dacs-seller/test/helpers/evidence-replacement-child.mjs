@@ -1,8 +1,10 @@
 // Child process of the test with two sellers at once: one seller process over the test's reservation and evidence journal files. The
 // scripted chain and the operator's ledger live in the parent and are asked over IPC. Usage: fork(this, [DIRECTORY, READ_TIMEOUT_MS, CUT]);
 // it reports `ready`, waits for `go`, asks its journal once for the order `a` and reports `done` with the answer and its signature count.
-// READ_TIMEOUT_MS is the journal's time for one read (its usual one without it). With CUT `answer`, another connection reads the evidence
-// file while this process commits the answer of its send, as the other seller's lock attempt can: SQLite refuses that commit as busy.
+// READ_TIMEOUT_MS is the journal's time for one read (its usual one without it). With a CUT, another connection reads the evidence file
+// while this process commits, as the other seller's lock attempt can: SQLite refuses that commit as busy. `answer` is the commit of the
+// answer of its send, and the reader stays until this process gives the commit up. `answer-once` is the same commit and `row-once` the
+// one that keeps a second signed row; there the reader is gone after one refusal.
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { openEvidenceJournal } from './evidence-replacement-world.mjs';
@@ -10,19 +12,28 @@ import { openEvidenceJournal } from './evidence-replacement-world.mjs';
 const { evidenceAdapter, evidenceOf } = await import('../../../dacs-client/test/helpers/evidence-write-chain.mjs');
 const { openDurableWalletJournal } = await import('../../../dacs-client/src/wallet/durable-journal.mjs');
 const [directory, readTimeoutMs, cut] = process.argv.slice(2), waiting = new Map();
-if (cut === 'answer') {
+if (['answer', 'answer-once', 'row-once'].includes(cut)) {
   const file = join(directory, 'evidence.sqlite'), wait = "SELECT value FROM journal_meta WHERE key GLOB 'confirmation-wait:*'";
   const { exec } = Database.prototype;
-  Database.prototype.exec = function execBesideReader(sql) {
-    const saved = sql === 'COMMIT' && this.name === file ? this.prepare(wait).get() : undefined;
+  const meets = (db) => {
+    if (cut === 'row-once') return db.prepare('SELECT COUNT(*) AS kept FROM evidence_creates').get().kept === 2;
     // Before the send the saved time still says `waiting`; only the answer of the send clears it.
-    if (saved === undefined || JSON.parse(saved.value).waiting) return Reflect.apply(exec, this, [sql]);
-    const reader = new Database(file);
-    try {
-      reader.exec('BEGIN');
+    const saved = db.prepare(wait).get();
+    return saved !== undefined && !JSON.parse(saved.value).waiting;
+  };
+  let reader = null, over = false;
+  const leave = () => { reader.close(); over = true; };
+  Database.prototype.exec = function execBesideReader(sql) {
+    const run = () => Reflect.apply(exec, this, [sql]);
+    if (over || this.name !== file) return run();
+    if (reader === null && sql === 'COMMIT' && meets(this)) {
+      reader = new Database(file);
+      Reflect.apply(exec, reader, ['BEGIN']);
       reader.prepare(wait).get();
-      return Reflect.apply(exec, this, [sql]);
-    } finally { reader.close(); }
+      if (cut !== 'answer') try { return run(); } finally { leave(); }
+    }
+    if (reader !== null && sql === 'ROLLBACK') leave();
+    return run();
   };
 }
 let asked = 0, go;
@@ -47,6 +58,8 @@ const wallet = evidenceAdapter({ chain: { connection: 'TEST-connection' }, journ
 const evidence = openEvidenceJournal({ directory, wallet, readTimeoutMs: readTimeoutMs === undefined ? undefined : Number(readTimeoutMs) });
 process.send({ target: 'ready' });
 await started;
-const outcome = await evidence.ensureEvidence({ ...evidenceOf('a'), expectedJournalId: evidence.journalId, authorize: () => true })
+// The seller agent always gives a last payment check, and with it a busy file is answered at once before the send.
+const recheck = cut === 'answer-once' ? async () => {} : undefined;
+const outcome = await evidence.ensureEvidence({ ...evidenceOf('a'), expectedJournalId: evidence.journalId, authorize: () => true, recheck })
   .then(({ status, txHash }) => ({ status, txHash }), ({ code, message }) => ({ code, message }));
 process.send({ target: 'done', args: [{ ...outcome, signatures: wallet.signatures }] }, () => { evidence.close(); journal.close(); process.disconnect(); });

@@ -30,7 +30,8 @@ const overByteLimit = () => new OutboundError('invalid', 'response exceeds byte 
 
 /** Cancel a response body that will not be read. Never throws; returns nothing. */
 export function cancelResponseBody(response) {
-  response?.body?.cancel().catch(() => {});
+  // A caller's own fetch can return a body whose cancel is missing, throws or returns no promise.
+  try { Promise.resolve(response?.body?.cancel()).catch(() => {}); } catch { /* nothing is left to release */ }
 }
 
 /** Wait for `pending`, but stop waiting when `signal` aborts, even if the
@@ -96,9 +97,15 @@ async function readCapped(response, maxBytes, stop, cancellation) {
   } finally { cancellation.removeEventListener('abort', abort); }
 }
 
+// The longest delay a Node timer keeps; a longer one fires at once.
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+
 export async function fetchBoundedJson(url, { fetchImpl = globalThis.fetch, method = 'GET', body, timeoutMs, maxBytes, expectedOrigin, headers = {}, signal }) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || maxBytes > 10_000_000) {
     throw new OutboundError('invalid', 'request byte limit must be an integer from 1 to 10000000');
+  }
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TIMEOUT_MS) {
+    throw new OutboundError('invalid', `request timeout must be an integer from 1 to ${MAX_TIMEOUT_MS} milliseconds`);
   }
   const target = new URL(url);
   if (expectedOrigin && target.origin !== expectedOrigin) throw new OutboundError('invalid', 'request left the configured origin');
@@ -164,8 +171,12 @@ export async function fetchBoundedJson(url, { fetchImpl = globalThis.fetch, meth
  * result; once aborted rejects with the abort reason, else with the read's own
  * error. Nothing is raced: the read must honour its signal and settle, so the
  * deadline aborts requests and stops new steps but abandons no running work.
+ * Rejects with a TypeError, without calling read, unless timeoutMs is a positive number a timer can hold.
  */
 export async function observeWithDeadline(read, { timeoutMs, signal, timeoutMessage = 'host chain read timed out' } = {}) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TIMEOUT_MS) {
+    throw new TypeError(`timeoutMs must be a positive number of milliseconds, at most ${MAX_TIMEOUT_MS}`);
+  }
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(new OutboundError('timeout', timeoutMessage)), timeoutMs);
   const cancellation = signal ? AbortSignal.any([deadline.signal, signal]) : deadline.signal;

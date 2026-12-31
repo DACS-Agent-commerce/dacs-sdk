@@ -873,6 +873,7 @@ test('the host takes a native payment to anchored, read-back payment evidence an
   const answer = await p.claim(tx);
   assert.equal(answer.status, 'payment-evidenced', shown(answer));
   assert.equal(answer.evidenceAddress, address);
+  assert.deepEqual([answer.finality, Object.hasOwn(answer, 'anchorAttempt')], ['one-node-included-view-not-independent', false]);
   assertDeliveryStage(answer,w);
   // The evidence CREATE reads back as this payment's seller-signed SettlementEvidence.
   const read = await w.node.reader.read(address, { expectedWriter: w.sellerKey.claim, expectedArtifactKind: 'SettlementEvidence', signedProjection: answer.signedProjection });
@@ -1762,7 +1763,7 @@ for (const throws of [false, true]) test(`a claim on another job made after the 
     const waiting = new Promise((resolve) => {
       Map.prototype.get = function get(key) {
         const value = read.call(this, key);
-        if (value instanceof Promise && typeof key === 'string' && key.includes(tx)) {
+        if (value instanceof Promise && key === `demos:${tx}`) {
           return { then(onFulfilled, onRejected) {
             resolve('waiting');
             return value.then(onFulfilled, onRejected);
@@ -3919,6 +3920,49 @@ test('an indeterminate delivery evidence verdict is reported as unavailable, not
   const done = await w.refreshPayment(p, tx);
   assert.equal(done.delivery?.status, 'delivered');
   assert.equal(w.createsAt(address), 1);
+});
+
+test('retained delivery evidence that was changed, and a readback or receipt that differs, are each held with their own reason and send nothing', async (t) => {
+  const w = await world(t, { deliveryEvidenceEnabled: true }), p = await w.purchase(), tx = p.pay(), address = evidenceAddress(p);
+  assert.equal((await p.claim(tx)).delivery?.status, 'delivered');
+  const saved = clone(await w.retainedSession(p.jobId)), { evidence } = saved.deliveryReady;
+  // Evidence the seller itself signed, so that only the changed member is wrong; its hash is kept with it.
+  const signed = async (change) => {
+    const unsigned = { ...evidence };
+    delete unsigned.signature;
+    const changed = await core.signComponentArtifact({ ...unsigned, ...change }, core.ARTIFACT_SEPARATORS.SettlementEvidence, { signer: w.sellerKey.claim, algorithm: 'ed25519', sign: w.sellerKey.signBytes });
+    return (session) => { session.deliveryReady.evidence = changed; session.deliveryReady.evidenceHash = core.contentHash(changed); };
+  };
+  const otherJob = await signed({ jobId: '01ARZ3NDEKTSV4RRFFQ69G5FAV' }), otherReport = await signed({ deliverableContentHash: 'a'.repeat(64) });
+  const otherSignature = `${evidence.signature.value[0] === 'A' ? 'B' : 'A'}${evidence.signature.value.slice(1)}`;
+  const EVIDENCE = 'retained delivery evidence differs from the verified Deliverable', WORK = 'retained delivery evidence work differs from the verified Deliverable';
+  const READBACK = 'delivery evidence readback differs', RECEIPT = 'retained delivery evidence receipt differs';
+  // The evidence verifier's own refusal has no row: no edit found here passes the first check and fails that verifier.
+  const table = [
+    ['an extra field', EVIDENCE, (session) => { session.deliveryReady.evidence.note = 'TEST'; }],
+    ['evidence of another job', EVIDENCE, otherJob],
+    ['evidence of another report', EVIDENCE, otherReport],
+    ['a changed signature', EVIDENCE, (session) => { session.deliveryReady.evidence.signature.value = otherSignature; }],
+    ['another evidence hash', EVIDENCE, (session) => { session.deliveryReady.evidenceHash = 'a'.repeat(64); }],
+    ['another work address', WORK, (session) => { session.deliveryEvidenceWork.address = `${address}-other`; }],
+    ['another work hash', WORK, (session) => { session.deliveryEvidenceWork.evidenceHash = 'a'.repeat(64); }],
+    ['another kept receipt', RECEIPT, (session) => { session.deliveryEvidenceWork.receipt.transactionRef.value = 'a'.repeat(64); }],
+    ['a substituted readback artifact', READBACK, null, { evidenceRead: (read) => ({ ...read, artifact: { ...read.artifact, observedAt: read.artifact.observedAt + 1 } }) }],
+    ['an invalid receipt verdict', READBACK, null, { verifyReceipt: ({ artifactKind }) => (artifactKind === 'SettlementEvidence' ? 'invalid' : undefined) }],
+  ];
+  for (const [label, reason, edit, faults = {}] of table) {
+    if (edit) await w.editRetainedSession(p.jobId, edit);
+    Object.assign(w.faults, faults);
+    const held = await w.refreshPayment(p, tx);
+    assert.equal(held.delivery?.status, 'delivery-ready', `${label}: ${shown(held)}`);
+    assert.equal(held.delivery.evidencePublication, 'held-readback-only', label);
+    assert.equal(held.delivery.reason, reason, label);
+    Object.assign(w.faults, { evidenceRead: null, verifyReceipt: null });
+    if (edit) await w.editRetainedSession(p.jobId, (session) => { Object.assign(session, clone({ deliveryReady: saved.deliveryReady, deliveryEvidenceWork: saved.deliveryEvidenceWork })); });
+  }
+  assert.equal((await w.refreshPayment(p, tx)).delivery?.status, 'delivered');
+  assert.equal(w.createsAt(address), 1);
+  assert.equal(publishedEvidence(w), 1);
 });
 
 test('a delivery evidence capability that rejects without an Error leaves a held native refresh', async (t) => {

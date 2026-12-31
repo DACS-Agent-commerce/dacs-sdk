@@ -1,6 +1,6 @@
 // Every status a purchase can have, with its next-step text. In a module of its own, so the wallet code can read it without an
 // import cycle through purchases.mjs.
-export const PURCHASE_STATUS_HELP = {
+export const PURCHASE_STATUS_HELP = Object.freeze({
   agreement_pending: 'Open the approval link to review and sign the DACS Agreement with your wallet. Nothing is paid until the seller\'s finalized commitment is read back and you approve the payment.',
   agreement_rejected: 'The DACS Agreement was refused, could not be bound to these terms, or its commitment did not verify. Nothing was paid. Prepare a new purchase if you still want it.',
   awaiting_approval: 'Open the approval link and approve the exact terms with your wallet. A purchase prepared without the Agreement mode is refused with agreement_required: cancel it and prepare a new one with that mode.',
@@ -15,6 +15,6 @@ export const PURCHASE_STATUS_HELP = {
   terms_changed: 'The listing changed or failed re-verification. Prepare a new purchase to see the current terms.',
   superseded: 'This purchase has ended. See supersededBy in the payment observation for the settled operation. Do not send this payment.',
   cancelled: 'This purchase was cancelled because no payment was sent or because its payment transaction can no longer execute.',
-};
+});
 
 export const PURCHASE_TERMINAL_STATUSES = new Set(['settled_verified', 'payment_failed', 'payment_mismatch', 'expired', 'terms_changed', 'cancelled', 'superseded', 'agreement_rejected']);

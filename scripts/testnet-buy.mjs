@@ -17,7 +17,7 @@ import { startSellerProcess, fetchSellerReady } from './testnet-buy/seller-proce
 import { createTerminalApproval } from './testnet-buy/approval.mjs';
 import { composeTestnetBuyer, createInRunPassiveReadback, openBuyerReadback, openBuyerState, readSellerEnrollment, soleRetainedPurchase } from './testnet-buy/buyer.mjs';
 import { TOKEN_WINDOW_MS, AGREEMENT_COMMIT_PENDING_MESSAGE, createRunRecord, readbackPurchase, resumePurchase, runPurchase } from './testnet-buy/steps.mjs';
-import { PAID_PURCHASE_STATUSES, PURCHASE_SUSPENDED_MESSAGE, acquirePaymentGuard, acquireRunLock, buyerWallet, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage, formatTokenWindowElapsedMessage, hasRunLockFile, hasSavedPurchaseDb, paymentPending, readSavedPurchaseMeta } from './testnet-buy/resume.mjs';
+import { PAID_PURCHASE_STATUSES, PURCHASE_SUSPENDED_MESSAGE, acquirePaymentGuard, acquireRunLock, buyerWallet, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, finishPaidResume, formatMismatchMessage, formatTokenWindowElapsedMessage, hasRunLockFile, hasSavedPurchaseDb, paymentPending, readSavedPurchaseMeta } from './testnet-buy/resume.mjs';
 
 /** RUN_USAGE_EXIT and RUN_REFUSAL_EXIT are the two failure exits; 0 is `--help`, a delivered buy, or a delivered re-run from saved status. */
 export const RUN_USAGE_EXIT = 2;
@@ -437,6 +437,10 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
       await runPurchase({ buyer, paymentGuard, passiveReadback, latch, record, selection: handoff, clock, onHeld });
     }
     if (record.success) paymentGuard?.delivered(record.purchaseId);
+    if (record.success && isPaidResume && !paymentGuard) {
+      // A busy or unreadable reference remains for the next guarded check.
+      await finishPaidResume({ stateDir, keystore: values.keystore, retained: resumeOp, record }).catch(() => false);
+    }
   } finally {
     try {
       if (seller !== null) {
@@ -577,11 +581,11 @@ function writeErrorCode(output, code) {
   output.write(`${typeof code === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(code) ? code : 'unknown_error'}\n`);
 }
 
-/** main(argv) runs the driver on the real terminal, clocks, fetch, spawn and wall clock, and sets the process exit code. */
-export async function main(argv = process.argv.slice(2)) {
+/** main(argv, run) runs the driver, or `run` around it, on the real terminal, clocks, fetch, spawn and wall clock, and sets the process exit code. */
+export async function main(argv = process.argv.slice(2), run = runTestnetBuy) {
   let exitCode;
   try {
-    exitCode = await runTestnetBuy({ argv, io: { stdin: process.stdin, stdout: process.stdout, stderr: process.stderr, now: Date.now },
+    exitCode = await run({ argv, io: { stdin: process.stdin, stdout: process.stdout, stderr: process.stderr, now: Date.now },
       clock: { now: () => performance.now(), setTimer: (fire, ms) => setTimeout(fire, ms), clearTimer: (timer) => clearTimeout(timer) },
       fetchImpl: globalThis.fetch, spawnImpl: spawn });
   } catch (error) {

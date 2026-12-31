@@ -99,7 +99,7 @@ async function onlyLocalCall(rows, plan, q, lane, records) {
   const taken = calls[0][1];
   if (plan.stage === 'handoff-issued' && !(plan.pendingTakenRequestId && taken?.stage === 'key-closed')) {
     if (!uncalledRequest(taken, q.requestHash, q.nonce) || (plan.pendingTakenRequestId && taken.requestId !== plan.pendingTakenRequestId)) return false;
-  } else if (!isDeepStrictEqual(taken, { stage: 'key-closed', requestHash: q.requestHash })) return false;
+  } else if (!closedCreate(taken, q.requestHash)) return false;
 
   const id = taken.requestId ?? plan.pendingTakenRequestId ?? plan.retirement.takenRequestId;
   const signed = signedHistory(records, q.operationId);

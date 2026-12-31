@@ -83,6 +83,34 @@ test('lane contention, missing or malformed evidence and failed claim cleanup pr
   assert.deepEqual(await give(), { ended:true });
 });
 
+for (const stop of ['readback', 'unlock']) {
+  test('retry an unused lease after its claim removal failed at ' + stop, async t => {
+    const { wallet, rows, journal } = await relayFixture(t), own = wallet();
+    const { transfer } = await own.payment(), { leaseId } = await own.lease(transfer);
+    const give = () => own.give(leaseId);
+    const { get, withWalletLock } = journal;
+    if (stop === 'readback') journal.get = async key => {
+      const row = await get(key);
+      if (row?.claims?.length === 0) throw new Error('readback failed');
+      return row;
+    };
+    else journal.withWalletLock = async (key, work) => {
+      const value = await withWalletLock(key, work);
+      if (key === own.lane) throw new Error('unlock answer lost');
+      return value;
+    };
+    assert.deepEqual(await give(), held('unreadable'));
+    assert.deepEqual(claimRow(rows).claims, []);
+    Object.assign(journal, { get, withWalletLock });
+    const after = structuredClone(rows);
+    rows.set(own.lane, { stage: 'broadcast-started' });
+    assert.deepEqual(await give(), held('unreadable'));
+    rows.delete(own.lane);
+    assert.deepEqual(await give(), { ended: true });
+    assert.deepEqual(rows, after);
+  });
+}
+
 test('a signed record for the operation or unreadable lane history prevents give-back', async t => {
   const { wallet, rows } = await relayFixture(t), own = wallet(), { leaseId } = await own.lease();
   const record = { lane:own.lane, operationId:leaseId, artifactHash:sha('test'), passId:'p1', state:'signed' };

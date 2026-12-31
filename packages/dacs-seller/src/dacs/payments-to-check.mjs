@@ -42,7 +42,15 @@ export async function reviewMissingDeliveries({ db, hasRestoredDelivery, inspect
     try {
       if (hasRestoredDelivery(jobId)) continue;
       source = 'wire-journal';
-      if (inspectPayment(jobId).state !== 'completed') continue;
+      const payment = inspectPayment(jobId);
+      if (payment.state !== 'completed') continue;
+      // The order can have earlier refused reports. Only a completed DEM answer
+      // identifies which claim settled it. Keep the warning for older answers.
+      if (payment.outcome?.status === 200) {
+        const { settlementId } = JSON.parse(payment.outcome.text);
+        if (typeof settlementId === 'string' && /^demos:[0-9a-f]{64}$/.test(settlementId)
+          && settlementId !== 'demos:' + txHash) continue;
+      }
       source = 'payments-to-check';
       if (await recordReview({ jobId, txHash, code: 'delivery-record-missing' })) continue;
     } catch (error) { source += ' ' + (error?.code ?? 'unreadable'); }
@@ -85,10 +93,13 @@ async function readPayments(path, name) {
  */
 export async function recordPaymentToCheck({ directory, jobId, txHash, at, code = AMOUNT_UNREADABLE }) {
   if (!PAYMENT_REVIEW_CODES.has(code)) throw new TypeError('unknown payment review reason');
+  if (typeof txHash !== 'string' || !TX_HASH.test(txHash)) throw new TypeError('invalid payment review hash');
   const name = recordName(jobId), path = join(directory, name);
   const payments = await readPayments(path, name);
   const kept = payments.find((payment) => payment.txHash === txHash);
-  const changed = kept && kept.code !== code && [kept.code, code].includes('delivery-record-missing');
+  // A startup warning about the order cannot supersede a reason observed for this transfer.
+  if (kept && code === 'delivery-record-missing' && kept.code !== code) return true;
+  const changed = kept?.code === 'delivery-record-missing' && kept.code !== code;
   if (kept ? !changed && at - kept.lastSeenAt < LAST_SEEN_STEP_MS : payments.length === PAYMENTS_PER_ORDER) return kept !== undefined;
   if (changed && at - kept.lastSeenAt < LAST_SEEN_STEP_MS) at = kept.lastSeenAt;
   const next = kept ? payments.map((payment) => (payment === kept ? { ...kept, code, lastSeenAt: at } : payment))
@@ -98,11 +109,11 @@ export async function recordPaymentToCheck({ directory, jobId, txHash, at, code 
   return true;
 }
 
-/** Removes only the verified transfer when given its hash. Without a hash, removes the whole record. */
-export async function removePaymentsToCheck({ directory, jobId, txHash }) {
+/** Removes the verified transfer, keeping a delivery disagreement until delivery is ready. Without a hash, removes the whole record. */
+export async function removePaymentsToCheck({ directory, jobId, txHash, deliveryPending = false }) {
   if (txHash !== undefined) {
     const name = recordName(jobId), saved = await readPayments(join(directory, name), name);
-    const payments = saved.filter(payment => payment.txHash !== txHash);
+    const payments = saved.filter(payment => payment.txHash !== txHash || (deliveryPending && payment.code === DELIVERY_READS_DIFFER));
     if (payments.length === saved.length) return;
     if (payments.length) return replaceFile(join(directory, name), `${JSON.stringify({ jobId, payments })}\n`);
   }

@@ -1309,9 +1309,12 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   is released. For delivery evidence, any failed read (past a limit or not) holds
   the delivery as `evidencePublication: 'held-readback-only'` with the failure
   in `reason`, and the next claim reads it back again. A replay
-  admitted only by an expired delegation also signs nothing and saves no
-  session or anchor state: it answers for a commitment the seller already retained and holds
-  (`commitment_readback_required`) rather than adopting one.
+  on any route but payments is read-only once its delegation or the request itself has
+  expired, also when that happens while it waits for the job. It signs only its answer, sends no
+  CREATE and saves no session state: it answers for a commitment the seller already retained and holds
+  (`commitment_readback_required`) rather than adopting one. The readback can still save in the
+  seller's wallet journal what the chain shows of a CREATE signed earlier: that it was
+  included, and its verified receipt.
   Agreement state reads use isolated retained snapshots. A signed 200 on these
   routes is sent only after it is signed and the agent's settlement-credit
   check has passed (10 s deadline); otherwise the answer is `503
@@ -1854,11 +1857,14 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   profile (the Standard commit and the complete document tuple in
   PROFILE.json; CORE §11.1.2). It carries nothing else: an answer with a
   revocation reading or a challenge is refused.
-
   Anything missing, malformed, duplicated or different is refused
   (`session_not_admitted`), and an `admit` that throws is refused too
-  (`session_admission_unavailable`). Neither refusal keeps an effect. Each Vet
-  reference the context gives is relied on only through the record
+  (`session_admission_unavailable`). Neither refusal keeps an effect.
+
+  The Vet reference rules in this paragraph are those of the `counterparty`
+  Vet mode. `startSellerHost` does not run that mode: it runs the orchestrator
+  mode, whose own rules are under **TP-1 G3 orchestrator mode (W)** below.
+  Each Vet reference the context gives is relied on only through the record
   `resolveVetRecord` returns, and only with the SR-2 receipt
   `readVetAnchorReceipt` returns for it (DACS-2 VPC-3: a signed record is not
   thereby admitted). The receipt must be a CORE §5.1 receipt for the
@@ -2130,9 +2136,11 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   scope against the Listing (`context_scope_invalid`, `context_generated_at`), buyer access
   and the known job (ten seconds each, `session_admission_unavailable` with its cause);
   then the wire's pre-Agreement admission again, so that authority, delegation or readiness
-  that closed during those callbacks refuses before anything is written; then the ledger's
+  that closed during those callbacks refuses before anything is written; then the Listing's
+  validity interval (`context_generated_at` before `notBefore` or after `notAfter`); then the ledger's
   limits and capacity and a last check of the request's and delegation's expiry
-  (`peer_expired`, `peer_delegation_expired`) before the insert. Every refusal after
+  (`peer_expired`, `peer_delegation_expired`) and Listing validity (`context_generated_at`)
+  using the same clock reading inside the transaction, before the insert. Every refusal after
   the envelope is signed. The answer is `{ sessionNonce, expiresAt }`, signed; the same job,
   buyer and scope get the same nonce back, also after a restart. The context step, and the
   challenge of a handler composed without `wire`, stay on the old auth.
@@ -2720,7 +2728,10 @@ If the buyer sent another amount to this seller after the commitment, the histor
 open even when the transfer is listed. The only exception is a verified payment for another order.
 The other transfer refusals keep the order open until a person settles it.
 
-`delivery-record-missing` is a startup warning only. Do not ask for another payment. Restoring the whole
+`delivery-record-missing` is a startup warning only. Do not ask for another payment. When the completed
+answer identifies the DEM transfer, the warning covers only that transfer. An earlier refusal keeps
+its own reason. A late report without a completed payment operation is outside this startup check.
+Restoring the whole
 `seller/` directory from the good copy also restores its review list, removing the warning added after that copy.
 If the list was kept, starting again and replaying the completed answer leave the row in place. After checking
 the delivery, remove just that transfer from the order's file with the seller stopped, or remove the file if

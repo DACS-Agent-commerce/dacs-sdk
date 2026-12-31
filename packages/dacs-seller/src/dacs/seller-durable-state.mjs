@@ -107,9 +107,10 @@ export class SellerRecoveryError extends Error {
   constructor(code, { cause, detail } = {}) { super(detail ? `${code}: ${detail}` : code, { cause }); this.code = code; this.status = 503; }
 }
 
-// Names the first few entries of a directory that holds no seller database, each quoted and cut.
+// Names the first few entries of a directory that holds no seller database, each quoted and cut. No entry has an
+// empty name, so an empty cut is a name whose first character alone is over the limit.
 const MAX_NAMED_ENTRIES = 3, MAX_ENTRY_NAME = 64;
-const namedEntries = (names) => names.slice(0, MAX_NAMED_ENTRIES).map(name => JSON.stringify(cutText(name, MAX_ENTRY_NAME))).join(', ')
+const namedEntries = (names) => names.slice(0, MAX_NAMED_ENTRIES).map(name => JSON.stringify(cutText(name, MAX_ENTRY_NAME) || '(name too long to show)')).join(', ')
   + (names.length > MAX_NAMED_ENTRIES ? ` and ${names.length - MAX_NAMED_ENTRIES} more` : '');
 // The Listing pin every record is signed with: a JSON object with canonical bytes.
 function pinCopy(listingPin) {
@@ -228,9 +229,9 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
     const payload = stampEvidence({ version: '1', kind, id, seller: sellerClaim, listingPin: pin, body: clone(body) });
     const bytes = Buffer.from(`${SELLER_STATE_SIGNING_DOMAIN}${canonicalize(payload)}`);
     const signed = integritySigner.sign(bytes);
-    if (!ArrayBuffer.isView(signed)) {
+    if (!ArrayBuffer.isView(signed) && !(signed instanceof ArrayBuffer)) {
       if (typeof signed?.then === 'function') Promise.resolve(signed).catch(() => {}); // Refused here, so its own rejection must not end the process.
-      fail('seller_state_signer_invalid', undefined, 'integritySigner.sign must return the signature bytes synchronously');
+      fail('seller_state_signer_invalid', undefined, 'integritySigner.sign must return the signature bytes synchronously, as an ArrayBuffer or a view of one');
     }
     const signature = Buffer.from(signed);
     if (signature.length !== 64 || !verify(null, bytes, key, signature)) fail('seller_state_signer_invalid');

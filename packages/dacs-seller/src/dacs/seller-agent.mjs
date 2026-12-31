@@ -50,7 +50,7 @@ import { COSIGNATURE_ANSWER, createCosignatureAnswer } from './cosignature-answe
 import { effectBoundaryBinding } from './effect-boundary.mjs';
 import { isResumeAnswer, refuseResume, resumeRequired, resumeRouteKinds, resumeRouteOf, runExplicitResume } from './explicit-resume.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from './seller-capacity-defaults.mjs';
-import { NATIVE_PAYMENT_EVIDENCE, nativePaymentEvidenceConfig, checkNativePaymentEvidence } from './native-payment-evidence-consumer.mjs';
+import { NATIVE_PAYMENT_EVIDENCE, NATIVE_READ_MISSES, nativePaymentEvidenceConfig, checkNativePaymentEvidence } from './native-payment-evidence-consumer.mjs';
 import { isPaymentEvidenceWalletJournalPair, paymentEvidenceWalletJournalOf } from './payment-evidence-wallet-journal.mjs';
 import { sellerBundleProblem, sellerRecordVerifier } from './session-admission.mjs';
 import { demDeliveryContextConfig, demDeliveryContextVetMode, resolveDemDeliverySellerContext } from './dem-delivery-context-consumer.mjs';
@@ -71,6 +71,7 @@ import paymentReviewCodes from './payment-evidence-review-codes.mjs';
 import { paymentEvidenceProblem, saveAnchorError } from './payment-evidence-retry.mjs';
 import { sellerDiagnostic, writeDiagnosticLine } from '../seller-diagnostics.mjs';
 import { assertNewText } from '../util/combining.mjs';
+import { printable } from '../util/printable.mjs';
 import { cutText } from '../util/text.mjs';
 import { assertUnsavedText, savedAgreementOf } from '../util/saved-text.mjs';
 /** A seller refusal with its stable code and HTTP status (422 by default). */
@@ -165,14 +166,24 @@ export function transportOutcome(path, result = {}, { retained = true, recoverin
 }
 import { proposalTimeProblem } from './seller-proposal-time.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
-  // A miss allows consulting the journal; it is no execution-absence proof.
-const NATIVE_READ_MISSES = Object.freeze(['name-index-miss', 'native-address-miss']);
 // Readback failures of retained native evidence work (the commitment and
 // Agreement readback): a retry answers them as held, with the cause.
 const RETAINED_READBACK_FAILURES = new Set(['commitment_failed', 'commitment_readback_required', 'substrate_unavailable', 'agreement_not_anchored', 'agreement_anchor_invalid', 'agreement_substituted', 'seller_agreement_readback_required']);
 // A claimed pay-dem transaction hash as core payment intake reads it
 // (lower case, without `0x`): the transport admits either form.
 export const paymentTxHash = (txHash) => String(txHash).toLowerCase().replace(/^0x/, '');
+
+const sessionFingerprint = session => sha256Hex(canonicalize(session));
+
+// A new report draft can be checked under the job lock. A different purchase
+// snapshot must wait for another pass, before the report check can log anything.
+async function sweepReportProblem(session, current, check) {
+  if (!current?.nativeEvidenceWork || sessionFingerprint({ ...current,
+    nativeEvidenceWork: { ...current.nativeEvidenceWork, reportDraft: session.nativeEvidenceWork.reportDraft } }) !== sessionFingerprint(session)) {
+    return 'the seller session changed during the delivery check';
+  }
+  return await check(current) ? null : 'the report is not ready for delivery';
+}
 // What is kept of a wallet answer: its status, transaction hash and reason, bounded.
 const walletAnswer = (answer) => ({ status: typeof answer?.status === 'string' ? answer.status.slice(0, 32) : 'missing',
   ...(typeof answer?.txHash === 'string' ? { txHash: answer.txHash.slice(0, 128) } : {}), ...(typeof answer?.reason === 'string' ? { reason: answer.reason.slice(0, 240) } : {}) });
@@ -201,7 +212,7 @@ const MAX_HELD_REASON_LENGTH = 360;
  * not a string of 1 to 512 characters. */
 export function buildReport({ agreement, listing, settlementId }) {
   if (!isCanonicalJobId(agreement?.jobId)) throw new SellerAgentError('job_invalid', 'jobId is not canonical');
-  readAgreement(agreementTerms, agreement);
+  const terms = readAgreement(agreementTerms, agreement);
   // The Agreement's pin names the Listing three ways; the report prints its ID and version, so all must match.
   const pinned = agreement.listingRef;
   if (!isListing(listing) || contentHash(listing) !== pinned?.contentHash
@@ -211,7 +222,6 @@ export function buildReport({ agreement, listing, settlementId }) {
   if (typeof settlementId !== 'string' || settlementId.length < 1 || settlementId.length > MAX_SETTLEMENT_ID_LENGTH) {
     throw new SellerAgentError('settlement_invalid', `settlementId must be a string of 1 to ${MAX_SETTLEMENT_ID_LENGTH} characters`);
   }
-  const terms = agreementTerms(agreement);
   return {
     reportVersion: '1',
     kind: 'dacs-chatgpt-plugin/fixture-test-report',
@@ -528,7 +538,7 @@ export async function createSellerAgent(options) {
     inspectPermit: async permitId => { const permit = await rawReceiptStore.inspectPermit(permitId); return permitCredit(permit) ? permit : { status: 'invalid' }; },
     consumePermit: async (permitId, handoff) => permitCredit(await rawReceiptStore.inspectPermit(permitId)) ? rawReceiptStore.consumePermit(permitId, handoff) : { status: 'invalid' },
   };
-  const verifiedSessions = new Map(), sessionFingerprint = (session) => sha256Hex(canonicalize(session)); // jobId -> verified bytes hash
+  const verifiedSessions = new Map(); // jobId -> verified bytes hash
   function retainedSnapshotProblem(session) {
     return !durable ? null : verifiedSessions.get(session.jobId) === undefined ? 'the retained session was not verified by this seller instance' : sessionFingerprint(session) !== verifiedSessions.get(session.jobId) ? 'the retained session changed after this seller instance verified it' : null;
   }
@@ -2087,7 +2097,7 @@ export async function createSellerAgent(options) {
       read = await readNativeDemDelivery(nativeDelivery, { jobId: session.jobId, logicalAddress: deliverableAddress(session.jobId), report,
         receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: binding }, deliverableResendFor(session.jobId));
     } catch (error) {
-      if (!isDeliverableMiss(error)) return { status: 'held', reason: `native delivery reconciliation readback is unavailable: ${cutText(error?.code ?? 'unknown', 64)}: ${cutText(error?.message ?? error, 180)}` };
+      if (!isDeliverableMiss(error)) return { status: 'held', reason: `native delivery reconciliation readback is unavailable: ${cutText(printable(error?.code ?? 'unknown'), 64)}: ${cutText(printable(error?.message ?? error), 180)}` };
       read = { status: 'absent' };
     }
     if (mayPublishAgain(read) || canContinueCreate(read)) return { status: 'askable' };
@@ -2394,7 +2404,7 @@ export async function createSellerAgent(options) {
     assertSettlementCredit(work.intake.jobId);
     return { status: 'payment-evidenced', settlementId: work.intake.settlementId, evidenceAddress: work.address,
       evidenceHash: work.intake.evidenceHash, anchorReceipt: work.nativeReceipt, signedProjection: retainedNativeEvidenceProjection(work),
-      anchorAttempt: work.anchorAttempt, anchorAttempts: work.anchorAttempts, finality: 'one-node-fixture-view-not-independent', delivery };
+      anchorAttempts: work.anchorAttempts, finality: 'one-node-included-view-not-independent', delivery };
   }
 
   // Reduce a retained native-evidence checkpoint only from independently
@@ -2483,7 +2493,6 @@ export async function createSellerAgent(options) {
     } catch { return false; }
   }
 
-  const readsDiffered = (session) => session.deliveryHold?.result?.code === DELIVERY_READS_DIFFER;
   async function advanceAuthenticatedNativeDelivery(session, work, read) {
     if (!deliveryContext) return nativeEvidenceResponse(work, 'held-missing-consumed-v2-fulfilment-and-Vet-audit');
     if (nativeDelivery && session.deliveryReady) return readPersistedNativeDelivery(session, work, read);
@@ -2521,7 +2530,7 @@ export async function createSellerAgent(options) {
       ...(nativeDelivery ? { deliveryBinding: nativeDeliveryBinding(session, result.artifact.anchoredValue, result.fulfilmentId), substrate: 'source-native-one-node-delivery' } : { substrate: 'loopback-sr2-fixture' }) };
     session.stage = 'delivery-ready';
     persist(session);
-    if (readsDiffered(session)) await updatePaymentsToCheck(session.jobId, (directory) => removePaymentsToCheck({ directory, jobId: session.jobId, txHash: work.txHash }));
+    if (session.deliveryHold) await updatePaymentsToCheck(session.jobId, (directory) => removePaymentsToCheck({ directory, jobId: session.jobId, txHash: work.txHash }));
     return finishDeliveryEvidence(session, work, result.artifact.anchoredValue, { status: 'delivery-ready', fulfilmentId: result.fulfilmentId, logicalAddress: result.logicalAddress,
       contentHash: deliveredHash, anchorReceipt: result.anchorReceipt, evidenceHash: result.evidenceHash,
       ...(nativeDelivery ? { deliveryBinding: nativeDeliveryBinding(session, result.artifact.anchoredValue, result.fulfilmentId) } : {}),
@@ -2625,16 +2634,15 @@ export async function createSellerAgent(options) {
         if (paid.disposition === 'present') {
           const check = (row) => verifyDeliverableBeforeSigning({ jobId, agreement: row.agreement, committed: true,
             settlementId: work.intake.settlementId, paidSession: row, consumed: consumedHere });
-          // The sweep's initial read has no job lock. Take it only for the report
-          // check and refuse a changed snapshot of the purchase we just read.
-          // Another pass may have kept or rejected the report meanwhile. That alone is no other purchase, and this check uses its text.
-          const valid = locked || work.reportDraft === undefined ? await check(session) : await durable.withJob(jobId, (current) => {
-            if (!current?.nativeEvidenceWork || sessionFingerprint({ ...current,
-              nativeEvidenceWork: { ...current.nativeEvidenceWork, reportDraft: work.reportDraft } }) !== sessionFingerprint(session)) return false;
-            sessions.set(jobId, current);
-            return check(current);
-          });
-          if (!valid) return { problem: 'the report is not ready for delivery' };
+          if (locked || work.reportDraft === undefined) {
+            if (!await check(session)) return { problem: 'the report is not ready for delivery' };
+          } else {
+            const problem = await durable.withJob(jobId, current => sweepReportProblem(session, current, row => {
+              sessions.set(jobId, row);
+              return check(row);
+            }));
+            if (problem) return { problem };
+          }
         }
       }
       if (work.deliveryEvidenceRecord !== 1 || session.deliveryReady || session.deliveryEvidenceSigning || session.deliveryEvidenceWork ||
@@ -2929,8 +2937,8 @@ export async function createSellerAgent(options) {
       work = started.work;
     }
     // The checkpoint holds the verified payment. It is saved first, so a stop in between leaves the removal to the next ask.
-    // A payment listed because its delivery's reads differ stays listed until they agree.
-    if (session.deliveryReady || !readsDiffered(session)) await updatePaymentsToCheck(jobId, (directory) => removePaymentsToCheck({ directory, jobId, txHash: hash }));
+    // The saved review survives an intervening hold that replaces the session's last result.
+    await updatePaymentsToCheck(jobId, (directory) => removePaymentsToCheck({ directory, jobId, txHash: hash, deliveryPending: !session.deliveryReady }));
     // A retained delivery is not a shortcut: the payment evidence it rests on is
     // authenticated again below, and advanceAuthenticatedNativeDelivery then
     // reads the Deliverable back.

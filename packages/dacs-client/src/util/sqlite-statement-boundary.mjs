@@ -134,8 +134,10 @@ function execute(fn, db, sql) {
 // which shadows the shared prototype method patched in install(). Wrap that own method, or the
 // step would run without the liveness check and without the writable fence.
 // An own `next` that is not a function cannot be wrapped, so it is refused.
-function guardIteratorSteps(iterator, db, sql) {
-  iterators.set(iterator, { db, sql });
+// On the engine floors (Node 22.13.0 and 23.4.0) an iterator has only a raw pointer to its statement, so the entry
+// keeps the statement alive for as long as its iterator.
+function guardIteratorSteps(iterator, db, sql, statement) {
+  iterators.set(iterator, { db, sql, statement });
   const own = Object.getOwnPropertyDescriptor(iterator, 'next');
   if (!own) return;
   const ownAdvance = own.value;
@@ -215,7 +217,7 @@ function install(db) {
       const owner = owners.get(this);
       if (callbacks.length > 0 && !checking) rejectCodeRunningBindings(args);
       const result = execute(() => Reflect.apply(original, this, args), owner, this.sourceSQL);
-      if (method === 'iterate') guardIteratorSteps(result, owner, this.sourceSQL);
+      if (method === 'iterate') guardIteratorSteps(result, owner, this.sourceSQL, this);
       return result;
     }, statement => owners.get(statement));
   }

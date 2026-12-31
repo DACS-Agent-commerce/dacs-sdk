@@ -121,7 +121,8 @@ async function refuseUncertainLanes({ transport, anchorJournal, address, create 
 
 const isHeight = value => Number.isSafeInteger(value) && value >= 0;
 const readNonce = (transport, address) => nodeValue(transport, 'getAddressNonce', { address }, isHeight);
-const readFees = transport => nodeValue(transport, 'getNetworkParameters', {}, value => typeof value?.networkFee === 'number' && typeof value?.rpcFee === 'number');
+export const readableFees = value => Number.isFinite(value?.networkFee) && Number.isFinite(value?.rpcFee);
+const readFees = transport => nodeValue(transport, 'getNetworkParameters', {}, readableFees);
 const readHeight = transport => nodeValue(transport, 'getLastBlockNumber', {}, isHeight);
 const inactiveFork = error => error?.code === OS_DENOMINATION_REQUIRED && error.cause === undefined;
 

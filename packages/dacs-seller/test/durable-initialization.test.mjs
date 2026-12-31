@@ -96,6 +96,18 @@ test('a directory without a database names the entries it holds, a few at a time
   assert.equal((await readdir(dir)).includes('seller-state.sqlite'), false);
 });
 
+test('an entry whose first character alone is over the name limit is still counted by a placeholder', async t => {
+  const dir = await directory(t);
+  await writeFile(join(dir, `a${'\u0301'.repeat(70)}`), '');
+  await assert.rejects(createSellerDurableState(config(dir)), recoveryError('seller_state_missing_database', /holds "\(name too long to show\)"; restore the database/));
+});
+
+test('an integrity signer may return its signature as a plain ArrayBuffer', async t => {
+  const sign = bytes => new Uint8Array(seller.signBytes(bytes)).buffer;
+  const state = await createSellerDurableState({ ...config(await directory(t)), integritySigner: { claim: seller.claim, sign } });
+  state.close();
+});
+
 test('a path that is not the real path of its directory is refused with that reason', async t => {
   const dir = await directory(t), parent = await directory(t), link = join(parent, 'link');
   await symlink(dir, link);

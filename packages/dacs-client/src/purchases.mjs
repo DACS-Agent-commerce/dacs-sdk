@@ -143,6 +143,8 @@ export const isPurchaseInProgress = (status) => typeof status === 'string' && !T
 // receive an approval link, so nothing invites a duplicate payment. A DACS
 // purchase after settled_verified keeps its link only for the counter-signature.
 export const ACTIONABLE = new Set(['agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff']);
+// A transaction hash exactly as written, without surrounding text.
+const HASH_TEXT = /^(?:0x)?([0-9a-fA-F]{64})$/;
 const linkable = (operation) => ACTIONABLE.has(operation.status) || (operation.status === 'settled_verified' && operation.state?.protocol?.stage === 'awaiting-countersignature');
 // Approval and handout need a native Agreement purchase; any other stored purchase is refused, whatever its status.
 function assertNativeAgreement(operation) {
@@ -389,6 +391,15 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return `${config.publicOrigin}/portal/purchase/${operation.id}#t=${token}`;
   }
 
+  // The link of a stored purchase, or null when the stored portal capability is invalid or expired, for example because its lifetime is missing or past.
+  function usablePortalUrl(operation) {
+    if (!linkable(operation)) return null;
+    const token = ops.handoffTokenFor(operation.id);
+    try { handoffPurchase(operation.id, token); }
+    catch (error) { if (error instanceof OperationError && error.code === 'not_found') return null; throw error; }
+    return portalUrl(operation, token);
+  }
+
   const expireIfNeeded = (operation) => expireElapsed(ops, operation, now);
 
   // Read-side projection: reads show an elapsed approval as expired without
@@ -511,7 +522,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       if (existing.requestHash !== requestHashOf(request)) throw new OperationError('idempotency_conflict', 'this idempotency key was already used for a different request');
       const openPaidOrders = paidOrders.list(existing);
       const operation = expireIfNeeded(existing);
-      return { operation, openPaidOrders, created: false, approvalUrl: linkable(operation) ? portalUrl(operation, ops.handoffTokenFor(operation.id)) : null, verification: null };
+      return { operation, openPaidOrders, created: false, approvalUrl: usablePortalUrl(operation), verification: null };
     };
     const existing = replay();
     if (existing) return existing;
@@ -672,7 +683,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       operation: diagnostic() ? projectDiagnosticOperation(operation) : operation,
       approval: approval ? { signer: approval.signer_address, approvedAt: approval.approved_at, termsHash: approval.terms_hash } : null,
       coordinates: diagnostic() ? diagnosticCoordinates(coords) : coords,
-      approvalUrl: !diagnostic() && linkable(operation) ? portalUrl(operation, ops.handoffTokenFor(operation.id)) : null,
+      approvalUrl: diagnostic() ? null : usablePortalUrl(operation),
       ...guidanceFor(operation, coords),
       ...(operation.terms.protocol ? { protocol: protocolStatus(operation, coords, history) } : {}),
       history: diagnostic() ? history.slice(-DIAGNOSTIC_LIMITS.collectionItems) : history,
@@ -1000,7 +1011,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       const result = await attachHashAndVerify(current.operation, txHash, source, { attachOnly: elapsed });
       if (!result) throw new OperationError('hash_conflict', 'a different transaction already occupies this purchase');
       if (elapsed) return result;
-      if (continuesProtocol(result.operation)) authorizedPortalPurchase(operationId, token);
+      // Verification can outlast the link. Return only an authorized readback
+      // and leave delivery pending when settlement used the last live moment.
+      if (continuesProtocol(result.operation) && authorizedPortalPurchase(operationId, token, 'readback').elapsed) return result;
       return continueProtocol(result);
     };
     if (walletError) {
@@ -1123,7 +1136,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     } catch { return; }
     if (stored?.terms?.protocol && !stored.state?.protocol?.sellerSuspension) suspendPurchase(stored, refusal);
   }
-  const namedHash = value => /^(?:0x)?([0-9a-fA-F]{64})$/.exec(String(value ?? '').trim())?.[1].toLowerCase();
+  const namedHash = value => HASH_TEXT.exec(String(value ?? '').trim())?.[1].toLowerCase();
   function canonicalHash(value) {
     const hash = namedHash(value);
     if (!hash) throw new OperationError('invalid_tx_hash', 'transaction hash must be 32-byte hex');
@@ -1363,9 +1376,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       if ([payer, payee].some(address => typeof address !== 'string' || address.length > MAX_TRANSFER_IDENTIFIER_LENGTH || !readableAddress(address))) return invalid('included payer and payee must be readable Demos addresses');
       if (!Number.isSafeInteger(blockNumber) || blockNumber < 0) return invalid('included blockNumber must be a nonnegative safe integer');
       if (Object.hasOwn(fields, 'includedAt') && !validIncludedAt(includedAt)) return invalid('included includedAt must be valid nonnegative integer epoch milliseconds');
-      try {
-        if (typeof txHash !== 'string' || txHash.length > MAX_TRANSFER_IDENTIFIER_LENGTH || canonicalHash(txHash) !== hash) return invalid('included txHash differs from the requested hash');
-      } catch { return invalid('included txHash must be a transaction hash'); }
+      if (typeof txHash !== 'string' || txHash.length > MAX_TRANSFER_IDENTIFIER_LENGTH || !HASH_TEXT.test(txHash)) return invalid('included txHash must be a transaction hash');
+      if (canonicalHash(txHash) !== hash) return invalid('included txHash differs from the requested hash');
       if (fields.execution !== undefined) {
         if (fields.execution !== 'executed' || !Number.isSafeInteger(fields.nonce) || nodeProjectedNonce(fields.nonce) === null) return invalid('execution requires a validated nonce');
         Object.assign(record, { execution: fields.execution, nonce: fields.nonce });
@@ -1392,10 +1404,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     if (hash) {
       try {
         observation = await raceWithDeadline(async options => {
-          await assertBoundDomain(operation, options);
-          options.signal.throwIfAborted();
+          // The reader first: a chain without one is a configuration fault, which an unreachable node must not hide.
           const observe = chain.observePassiveTransfer;
           if (typeof observe !== 'function') throw new OperationError('passive_reader_unavailable', 'diagnostics require a passive chain reader');
+          await assertBoundDomain(operation, options);
+          options.signal.throwIfAborted();
           const value = await observe.call(chain, hash, { ...options, allowUnretained: !usesNativeAgreementPayment(operation) });
           options.signal.throwIfAborted();
           // Retain only bounded primitive contract fields. Never traverse or
@@ -1406,10 +1419,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
             const field = value[key];
             if (field === undefined) continue;
             if ((!['string', 'number', 'boolean'].includes(typeof field) && field !== null)
-              || (typeof field === 'string' && field.length > (key === 'reason' ? 240 : 1024))) {
+              || (typeof field === 'string' && key !== 'reason' && field.length > 1024)) {
               return { status: 'malformed', reason: 'host observation field exceeds its bounded primitive contract' };
             }
-            projected[key] = field;
+            projected[key] = key === 'reason' && typeof field === 'string' ? field.slice(0, 240) : field;
           }
           return transferObservationRecord(projected, hash);
         }, { timeoutMs: chainReadTimeoutMs, signal });
@@ -2081,7 +2094,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       throw error;
     }
     if (elapsed) return result;
-    if (continuesProtocol(result.operation)) authorizedPortalPurchase(operationId, token);
+    if (continuesProtocol(result.operation) && authorizedPortalPurchase(operationId, token, scope).elapsed) return result;
     return continueProtocol(result, resumeSuspensionId);
   }
 
@@ -2137,6 +2150,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     if (saved && attachSource(history, saved) !== null) return verifySettlement(operation);
     const found = await protocol.readIssuedPaymentForHandoff(operation, { recoverWithheld: !saved });
     operation = current();
+    // A concurrent close wins over the lookup that began on an open payment.
+    if (!RECOVERABLE.has(operation.status)) return { operation, verification: null };
     if (found.journalStage === 'confirm-acknowledged' && !retainedRows(operation.accountId, operation.id).proof)
       throw recoveryUncertain('the confirmed transfer needs its approved handoff');
     if (found.status !== 'none' && anotherPossibleOwner(coords, history, found.hash)) throw recoveryUncertain('another purchase of this wallet may own the same transfer, so the journal does not show whose payment it holds');
@@ -2178,7 +2193,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // readback-only. null when the source does not refuse this transfer.
   // Over a host that closes payments, `held` is the result for a payment its relay never took and whose nonce is used. Then only
   // a write the source names decides, and the end asks the relay again; without one the nonce is saved and the purchase kept.
-  async function refusedHandoff(operation, coords, nonce, held = null) {
+  async function refusedHandoff(operation, coords, nonce, held, cancelIfCurrent) {
     const used = nonce > coords.nonceFence;
     const record = (type, data) => (held ? storeCall(() => ops.record(operation.id, type, data)) : ops.record(operation.id, type, data));
     const refused = await Promise.resolve(duringPaymentClose(held, () => protocol.nativePaymentRefused(operation, coords, { consumer: used }))).catch((error) => { if (held && !isPurchaseStoreFailure(error)) noteUsed(operation, coords, nonce, true); throw error; });
@@ -2200,7 +2215,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       }
       const data = { reason: CANCELLED_REFUSED, ...confirmedConsumer(operation, coords.payload?.content?.nonce, by.hash), nonce, nonceFence: coords.nonceFence };
       if (held) return endClosed(operation, held, data);
-      const ended = move(operation, 'cancelled', data);
+      const ended = cancelIfCurrent(data);
       return { operation: ended, cancelled: ended.status === 'cancelled' };
     }
     if (by === 'pending') {
@@ -2290,7 +2305,14 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     await protocol?.retryRejectedAgreement?.(operation);
     if (!CANCELLABLE.has(operation.status)) throw new OperationError('invalid_state', `purchase is ${operation.status} and cannot be cancelled`);
     const coords = coordsForCancel(operation.id);
+    const snapshot = canonicalize(coords ?? null);
     const moveOnCancel = (status, data) => move(operation, status, data, getForCancel);
+    // A report can change the payment without changing the purchase status.
+    const cancelIfCurrent = data => transaction(db, () => {
+      const current = getForCancel(accountId, operationId);
+      if (current.status !== operation.status || canonicalize(coordsForCancel(operationId) ?? null) !== snapshot) return current;
+      return moveOnCancel('cancelled', data);
+    });
     if (coords) {
       if (usesNativeAgreementPayment(operation)) {
         // Re-read the bound hash and nonce before releasing either wallet lane.
@@ -2328,7 +2350,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
               if (held.unresolved || held.usedNonce !== undefined) noteUsed(operation, coords, nonce, closing); // saved before the source is asked about it
               const { payloadHash, nonceFence } = coords;
               if (held.proof) return endClosed(operation, held, { reason: CANCELLED_BEFORE_SIGNATURE, nonceFence }, { payloadHash, nonceFence });
-              if (held.usedNonce !== undefined) return await refusedHandoff(operation, coords, held.usedNonce, held);
+              if (held.usedNonce !== undefined) return await refusedHandoff(operation, coords, held.usedNonce, held, cancelIfCurrent);
               if (closing && held.cancelled) return endClosed(operation, held, { reason: CANCELLED_UNISSUED, nonceFence });
             }
             if (closing && (claimed || held.unresolved)) return stillHeld(operation);
@@ -2343,7 +2365,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
               const ended = transaction(db, () => {
                 const { id, status } = operation, current = getForCancel(operation.accountId, id);
                 const saved = coordsForCancel(id), events = storeCall(() => ops.history(id));
-                if (current.status !== status || purchaseShowsPayment(saved, events) || usedOnRecord(saved, events)) return current;
+                if (current.status !== status || canonicalize(saved ?? null) !== snapshot || purchaseShowsPayment(saved, events) || usedOnRecord(saved, events)) return current;
                 recordClose(id, coords);
                 return ops.transition(id, status, 'cancelled', { data: { reason: CANCELLED_UNISSUED, nonceFence: coords.nonceFence } });
               });
@@ -2351,7 +2373,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
             }
             claimed = held.claimed;
             if (!claimed) {
-              const refused = await refusedHandoff(operation, coords, nonce);
+              const refused = await refusedHandoff(operation, coords, nonce, null, cancelIfCurrent);
               if (refused) return refused;
             }
           }
@@ -2405,7 +2427,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       return open('cancel pending: on this network another transaction at the nonce slot does not prove the payment can never land', slot.hash);
     }
     if (!coords && ['payment_handoff', 'payment_uncertain'].includes(operation.status) && usesNativeAgreementPayment(operation) && closesPayments(protocol)) return stillHeld(operation);
-    const next = moveOnCancel('cancelled', { reason: 'cancelled by account owner', nonceFence: coords?.nonceFence ?? null });
+    const next = cancelIfCurrent({ reason: 'cancelled by account owner', nonceFence: coords?.nonceFence ?? null });
     return { operation: next, cancelled: next.status === 'cancelled' };
   }
 

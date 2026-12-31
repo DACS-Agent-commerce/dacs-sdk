@@ -89,6 +89,17 @@ test('open access requires the retained job lookup before admitting a seller job
   assert.doesNotThrow(() => createOperatorBuyerAccess({ openBuyerAccess: true, buyerForJob: () => buyer.address }).assertSellerJob(JOB));
 });
 
+test('a seller job before the lookup is attached is refused without calling the lookup', () => {
+  let ready = false, calls = 0;
+  const access = createOperatorBuyerAccess({ openBuyerAccess: true, buyerLookupReady: () => ready,
+    buyerForJob: () => { calls++; if (!ready) throw new Error('TEST the lookup is not attached'); return buyer.address; } });
+  assert.throws(() => access.assertSellerJob(JOB), { code: 'buyer_access_closed' });
+  assert.equal(calls, 0);
+  ready = true;
+  assert.doesNotThrow(() => access.assertSellerJob(JOB));
+  assert.ok(calls > 0);
+});
+
 test('a configured custody seller must be the seller claim so the relay exclusion stays armed', () => {
   for (const bad of [seller.address, 'malformed', 'did:demos:agent:' + 'A'.repeat(64)]) {
     assert.throws(() => createOperatorBuyerAccess({ openBuyerAccess: true, custodySeller: bad }), /custodySeller/);

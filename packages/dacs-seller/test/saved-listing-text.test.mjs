@@ -151,3 +151,12 @@ test('the retained signature lookup observes a stop before signing or publishing
   await assert.rejects(publisher(draft), { code: 'seller_stopped' });
   assert.deepEqual(w.calls, { presentation: 0, listing: 0, publish: 0 });
 });
+
+test('resuming a draft that changed the saved terms asks for no signature or publication', async t => {
+  const w = sellerWorld(t, 30), { draft } = await storeStages(w, 2);
+  const changed = structuredClone(draft);
+  changed.offering.title = 'Changed title';
+  await publishListingStage(w.dataDirectory, LISTING_ID, 3, { draft: changed });
+  await assert.rejects(publishStoredStages(w, openEffects(w)), { code: 'listing_records_disagree' });
+  assert.deepEqual(w.calls, { presentation: 0, listing: 0, publish: 0 });
+});

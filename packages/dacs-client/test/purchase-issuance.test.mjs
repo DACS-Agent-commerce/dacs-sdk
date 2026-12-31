@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { sha256Hex } from '@kynesyslabs/dacs';
 import assert from 'node:assert/strict';
 import * as client from '@kynesyslabs/dacs-client';
 import { issuanceWorld } from './helpers/purchase-issuance-world.mjs';
@@ -291,6 +292,37 @@ async function twoBuyers(t) {
   const a = await issuanceWorld(t);
   const b = await issuanceWorld(t, { shared: a, jobId: '01M5YKPJG0248H248H248H248J' });
   return { a, b };
+}
+
+for (const marker of ['unsent', 'withheld']) {
+  test('an earlier ' + marker + ' payment needs its own complete window before the next order reads', async t => {
+    const w = await issuanceWorld(t);
+    const { buyer, seller, price } = w.operation.terms;
+    const { nonce, networkBinding } = w.rows.get(w.intentKey);
+    const { content } = buildNativeTransferPayload({ from: buyer.wallet, to: seller.payee, nonce,
+      amountOs: price.amountOs, timestamp: Date.now(), encoding: 'os-string' });
+    content.reference_block = 1;
+    const hash = sha256Hex(JSON.stringify(content)), block = { number: 20, hash: w.node.blockHash(20) };
+    const row = { hash, nonce, networkBinding, stage: 'failed',
+      signedTransaction: { content, hash, signature: { type: 'ed25519', data: 'fixture' } },
+      closing: { build: '1.0.0-rc.33', block }, failure: { [marker]: true, nonceFence: nonce - 1 } };
+    w.rows.set('devnet/native-transfer/' + hash, row);
+    await held(w);
+    row.failure.blockNumber = block.number;
+    const before = structuredClone(w.rows);
+    await readable(w);
+    assert.deepEqual(w.rows, before);
+    for (const change of [{ nonceFence: nonce }, { blockNumber: 19 }, { supersededByHash: hash },
+      { withheld: true, unsent: true }]) {
+      const saved = row.failure;
+      row.failure = { ...saved, ...change };
+      await held(w);
+      row.failure = saved;
+    }
+    row.closing.block.number = row.failure.blockNumber = 1;
+    await held(w);
+    assert.deepEqual(w.writes, []);
+  });
 }
 
 test('each buyer reads an order with another buyer on the same journal', async t => {

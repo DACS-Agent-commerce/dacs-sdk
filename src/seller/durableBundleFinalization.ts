@@ -816,26 +816,34 @@ class DurableBundleCoordinator {
     return this.#terminalResult ? clone(this.#terminalResult) : undefined;
   }
 
-  async #renew(): Promise<void> {
-    const renewal = this.#renewal.then(async () => {
-      if (!this.#leaseToken) {
-        throw new SubstrateError("durable bundle lease is unavailable");
-      }
-      const renewed = await this.#durability.store.renewLease({
-        jobId: this.#input.agreement.jobId,
-        leaseToken: this.#leaseToken,
-        ttlMs: this.#durability.leaseTtlMs,
-        now: this.#now(),
-      });
-      if (!renewed.ok) {
-        throw new SubstrateError(`durable bundle lease is stale: ${renewed.reason}`);
-      }
-    });
-    this.#renewal = renewal.then(
+  /** Renewals and saves take turns: both change the record, so side by side they overtake or lock out each other. */
+  async #inTurn<T>(operation: () => Promise<T>): Promise<T> {
+    const turn = this.#renewal.then(operation);
+    this.#renewal = turn.then(
       () => undefined,
       () => undefined,
     );
-    return await renewal;
+    return await turn;
+  }
+
+  async #renew(): Promise<void> {
+    await this.#inTurn(() => this.#renewNow());
+  }
+
+  /** Only inside a turn. */
+  async #renewNow(): Promise<void> {
+    if (!this.#leaseToken) {
+      throw new SubstrateError("durable bundle lease is unavailable");
+    }
+    const renewed = await this.#durability.store.renewLease({
+      jobId: this.#input.agreement.jobId,
+      leaseToken: this.#leaseToken,
+      ttlMs: this.#durability.leaseTtlMs,
+      now: this.#now(),
+    });
+    if (!renewed.ok) {
+      throw new SubstrateError(`durable bundle lease is stale: ${renewed.reason}`);
+    }
   }
 
   async withLeaseHeartbeat<T>(operation: () => Promise<T>): Promise<T> {
@@ -843,27 +851,40 @@ class DurableBundleCoordinator {
     let heartbeat = Promise.resolve();
     const noError = Symbol();
     let heartbeatError: unknown = noError;
+    let beating = false, missed = false;
     const interval = Math.max(
       1,
       Math.min(30_000, Math.floor(this.#durability.leaseTtlMs / 3)),
     );
     const timer = setInterval(() => {
+      // Slow renewals must not pile up: a queue of them holds the store lock and the save never gets it.
+      if (beating) { missed = true; return; }
+      beating = true;
       heartbeat = heartbeat
-        .then(() => this.#renew())
+        .then(async () => {
+          do {
+            missed = false;
+            await this.#renew();
+          } while (missed);
+        })
         .catch((error: unknown) => {
           if (heartbeatError === noError) heartbeatError = error;
-        });
+        })
+        .finally(() => { beating = false; });
     }, interval);
     timer.unref();
     try {
       const result = await operation();
       clearInterval(timer);
+      missed = false;
       await heartbeat;
       if (heartbeatError !== noError) throw heartbeatError;
       await this.#renew();
       return result;
     } finally {
       clearInterval(timer);
+      missed = false;
+      await heartbeat;
     }
   }
 
@@ -881,27 +902,39 @@ class DurableBundleCoordinator {
     let heartbeat = Promise.resolve();
     const noError = Symbol();
     let heartbeatError: unknown = noError;
+    let beating = false, missed = false;
     const interval = Math.max(
       1,
       Math.min(30_000, Math.floor(this.#durability.leaseTtlMs / 3)),
     );
     const timer = setInterval(() => {
+      if (beating) { missed = true; return; } // as in withLeaseHeartbeat
+      beating = true;
       heartbeat = heartbeat
-        .then(() => this.#renew())
+        .then(async () => {
+          do {
+            missed = false;
+            await this.#renew();
+          } while (missed);
+        })
         .catch((error: unknown) => {
           if (heartbeatError === noError) heartbeatError = error;
-        });
+        })
+        .finally(() => { beating = false; });
     }, interval);
     timer.unref();
     try {
       const result = await operation(fence);
       clearInterval(timer);
+      missed = false;
       await heartbeat;
       if (heartbeatError !== noError) throw heartbeatError;
       await this.#renew();
       return clone(result);
     } finally {
       clearInterval(timer);
+      missed = false;
+      await heartbeat;
     }
   }
 
@@ -929,16 +962,19 @@ class DurableBundleCoordinator {
       }
       return { state: "outcome", record, data: checkpoint.data };
     }
-    await this.#renew();
-    const current = await this.#loadRecord();
-    const phase = this.#phaseFor(current, requestedPhase);
-    const claimed = await this.#durability.store.claimCheckpoint({
-      jobId: this.#input.agreement.jobId,
-      key,
-      data: clone(data),
-      ...(phase ? { phase } : {}),
-      leaseToken: this.#leaseToken,
-      now: this.#now(),
+    const leaseToken = this.#leaseToken;
+    const claimed = await this.#inTurn(async () => {
+      await this.#renewNow();
+      const current = await this.#loadRecord();
+      const phase = this.#phaseFor(current, requestedPhase);
+      return await this.#durability.store.claimCheckpoint({
+        jobId: this.#input.agreement.jobId,
+        key,
+        data: clone(data),
+        ...(phase ? { phase } : {}),
+        leaseToken,
+        now: this.#now(),
+      });
     });
     if (claimed.ok) return { state: "fresh", record: claimed.record, data: clone(data) };
     if ((claimed.reason !== "held" && claimed.reason !== "completed") || !claimed.record) {
@@ -963,32 +999,37 @@ class DurableBundleCoordinator {
     requestedPhase?: string,
   ): Promise<void> {
     if (!this.#leaseToken) throw new DacsError("terminal seller bundle state is immutable");
+    const leaseToken = this.#leaseToken;
     for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
-      await this.#renew();
-      const record = await this.#loadRecord();
-      const prior = latestCheckpoint(record.checkpoints, key);
-      if (prior?.stage === "outcome") {
-        if (!dataMatches(prior.data, outcome)) {
-          throw new DacsError(`durable bundle outcome ${key} contradicts verified state`);
+      const saved = await this.#inTurn(async () => {
+        await this.#renewNow();
+        const record = await this.#loadRecord();
+        const prior = latestCheckpoint(record.checkpoints, key);
+        if (prior?.stage === "outcome") {
+          if (!dataMatches(prior.data, outcome)) {
+            throw new DacsError(`durable bundle outcome ${key} contradicts verified state`);
+          }
+          return true;
         }
-        return;
-      }
-      if (prior?.stage !== "intent" || !dataMatches(prior.data, intent)) {
-        throw new DacsError(`durable bundle intent ${key} is missing or rebound`);
-      }
-      const phase = requestedPhase ? this.#phaseFor(record, requestedPhase) : undefined;
-      const transitioned = await this.#durability.store.transition({
-        jobId: this.#input.agreement.jobId,
-        expectedRevision: record.revision,
-        leaseToken: this.#leaseToken,
-        ...(phase ? { phase } : {}),
-        checkpoint: { key, stage: "outcome", data: clone(outcome) },
-        now: this.#now(),
+        if (prior?.stage !== "intent" || !dataMatches(prior.data, intent)) {
+          throw new DacsError(`durable bundle intent ${key} is missing or rebound`);
+        }
+        const phase = requestedPhase ? this.#phaseFor(record, requestedPhase) : undefined;
+        const transitioned = await this.#durability.store.transition({
+          jobId: this.#input.agreement.jobId,
+          expectedRevision: record.revision,
+          leaseToken,
+          ...(phase ? { phase } : {}),
+          checkpoint: { key, stage: "outcome", data: clone(outcome) },
+          now: this.#now(),
+        });
+        if (transitioned.ok) return true;
+        if (transitioned.reason !== "revision-mismatch") {
+          throw new SubstrateError(`durable bundle outcome ${key} failed: ${transitioned.reason}`);
+        }
+        return false;
       });
-      if (transitioned.ok) return;
-      if (transitioned.reason !== "revision-mismatch") {
-        throw new SubstrateError(`durable bundle outcome ${key} failed: ${transitioned.reason}`);
-      }
+      if (saved) return;
     }
     throw new SubstrateError(`durable bundle outcome ${key} exceeded CAS retry limit`);
   }

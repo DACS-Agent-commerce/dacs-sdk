@@ -30,12 +30,16 @@ export function assertApprovalLedgerDirectoryCreatable(evidencePath){
 }
 /** Append one JSON record synchronously, preserving its boundary and syncing its publication.
  * Creates at most the ledger's own private directory; a missing parent throws ENOENT before anything is created.
- * The caller serializes ledger transactions. Throws on read, write or sync failure: a failed write leaves
- * the ledger as it was, a failed sync leaves the complete line for a retry to sync. */
+ * The caller serializes ledger transactions. Throws on read, write or sync failure: a failed sync of the directory's entry in its
+ * parent, or a failed write, leaves the ledger as it was; a later failed sync leaves the complete line for a retry to sync. */
 export function appendApprovalLedgerLine(evidencePath,row){
   assertRigWrite();
   const path=resolve(evidencePath);
-  try{mkdirSync(dirname(path),{mode:0o700});}catch(error){if(error.code!=='EEXIST')throw error;}
+  const directory=dirname(path);
+  try{mkdirSync(directory,{mode:0o700});}catch(error){if(error.code!=='EEXIST')throw error;}
+  // The directory's own entry is synced before the line is written, also when the directory was already there: a crash may have left
+  // the entry unsynced. A parent that cannot be opened or synced then refuses the append with the ledger as it was.
+  syncPath(dirname(directory));
   const descriptor=openSync(path,'a+',0o600);
   try{
     const size=fstatSync(descriptor).size;
@@ -58,5 +62,5 @@ export function appendApprovalLedgerLine(evidencePath,row){
     }
     fsyncSync(descriptor);
   }finally{closeSync(descriptor);}
-  syncApprovalLedger(path);
+  syncPath(directory);
 }

@@ -291,6 +291,13 @@ test('polling an unsettled buyer ledger follows the given clock and stops when t
   assert.equal(f.seen.length,0);f.base.close();
  }
 });
+test('a purchase that closed during an unsettled Vet record read is refused at once, without another wait',async()=>{
+ const f=productionFixture();let open=true,reads=0;const sleeps=[];
+ f.config.sleep=async ms=>{sleeps.push(ms);};
+ f.counterparty.readRecord=async()=>{reads++;open=false;return{status:'indeterminate'};};
+ await assert.rejects((await f.provider()).jobVet(f.input().scope,f.input().buyerIdentityBundle,()=>open),{code:'not-pending'});
+ assert.deepEqual([reads,sleeps],[1,[]]);f.base.close();
+});
 test('a losing evaluate race waits through the whole permitted evaluation interval',async()=>{
  const f=productionFixture(),input=f.input(),{generatedAt:_generatedAt,...terms}=input.scope;
  const binding={scope:terms,buyerIdentityBundle:input.buyerIdentityBundle,sellerRequirement:SELLER_REQUIREMENT};

@@ -30,7 +30,7 @@ export function heldNativeEvidence(work, read) {
     ...(work.anchorError ? { anchorError: buyerError(work.anchorRetryError ?? work.anchorError) } : {}),
     ...(work.anchorRetryError ? { anchorRefusal: buyerError(work.anchorError) } : {}),
     evidenceAddress: work.address, evidenceHash: work.intake.evidenceHash, intake: 'pinned-SDK-verified-on-owned-fixture', readback: read.disposition,
-    ...(read.nativeReadStatus ? { nativeReadStatus:read.nativeReadStatus } : {}), ...(read.code ? { nativeReadCode:read.code } : {}), anchorAttempt: work.anchorAttempt, anchorAttempts: work.anchorAttempts,
+    ...(read.nativeReadStatus ? { nativeReadStatus:read.nativeReadStatus } : {}), ...(read.code ? { nativeReadCode:read.code } : {}), anchorAttempts: work.anchorAttempts,
     anchorOutcome: work.anchorOutcome ?? 'unknown',
     limits: 'fixture Listing admission/rail/commitment; SDK one-node included view, not independent finality; delivery/Vet/ST11/completion held' };
 }

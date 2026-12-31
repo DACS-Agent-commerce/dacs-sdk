@@ -90,7 +90,9 @@ export function earlierPayment(rows, lane, { from, expectedNonce }, pins, hash, 
   const number = create?.content?.nonce, saved = rows.find(([key]) => key === INTENT_PREFIX + tx.hash)?.[1];
   if (!Number.isSafeInteger(nonce) || nonce < 1 || nonce >= expectedNonce || c.nonce !== nonce || c.from !== from
     || (c.from_ed25519_address !== undefined && c.from_ed25519_address !== from)
-    || (c.type !== 'storageProgram' && (c.data?.[1]?.nativeOperation !== 'send' || terms?.payer !== from || !terms.to || !terms.amountOs))
+    || (c.type === 'storageProgram'
+      ? !Array.isArray(c.data) || c.data[0] !== 'storageProgram' || c.data[1]?.operation !== 'CREATE_STORAGE_PROGRAM'
+      : c.data?.[1]?.nativeOperation !== 'send' || terms?.payer !== from || !terms.to || !terms.amountOs)
     || tx.signature?.type !== 'ed25519' || typeof tx.signature.data !== 'string' || !tx.signature.data
     || !samePins(lane.networkBinding, pins) || lane.hash === hash || lane.hash !== tx.hash || sha256Hex(JSON.stringify(c)) !== tx.hash
     || !isDeepStrictEqual(saved, lane) || JSON.stringify(saved) !== JSON.stringify(lane)) return false;

@@ -615,6 +615,12 @@ test("the section contains a working link to the pay-dem guide's recovery headin
   assert.notDeepEqual(linkFindings(notesSource.replace(`](${GUIDE_LINK})`, "](pay-dem-execution.md#recovering-a-pay-dem-purchase-after-a-restart)")), []);
 });
 
+test("the recovery notes cover earlier delivery evidence and the limits of node status", () => {
+  const text = collapse(section(notesSource, RECOVERY));
+  assert.match(text, /delivery evidence from an earlier version stays held if it conflicts with the new read/);
+  assert.match(text, /warning can disappear from the node status after a restart.*absence does not prove delivery/);
+});
+
 test("all eight recovery subsections retain their required meanings and limits", () => {
   assert.deepEqual(recoveryFindings(notesSource), []);
   assert.notDeepEqual(recoveryFindings(replaceRecovery(notesSource, "The rules for recovering a purchase after a restart, and the known limits, follow.")), []);

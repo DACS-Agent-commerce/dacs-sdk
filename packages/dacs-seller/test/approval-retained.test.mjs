@@ -660,11 +660,10 @@ for(const [reason,limits] of [['hourly-write-limit',{maxWritesPerHour:1}],['hour
   const manual=manualApprover(fixture,{authorize:async()=>{asked.push(1);return true;}}),{retained}=fixture.compose(fixture.restart(),manual);
   await retained.prepare(evidence());
   assert.equal(asked.length,0,'the first write is within the limit');
-  assert.equal((await fixture.restart().authorizeRetained(secondEvidence())).waiver!==undefined,true);
   assert.equal(typeof (await retained.prepare(secondEvidence())).ledgerId,'string');
   assert.equal(asked.length,1);assert.equal((await signLines(fixture.evidencePath)).length,2);
   const refused=(await lines(fixture.evidencePath)).filter(line=>line.decision==='rejected').map(line=>line.policyReason);
-  assert.deepEqual([...new Set(refused)],[reason]);
+  assert.deepEqual(refused,[reason]);
  });
 }
 

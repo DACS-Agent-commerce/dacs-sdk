@@ -1,13 +1,14 @@
 // The proof that the open step of an accepted payment, its payment evidence or its Deliverable, was never signed. It is read only from
 // the seller's own records. A record that is missing, from before it was kept, or that cannot be read proves nothing.
 import { isProvenUnsignedAbsence } from './native-dem-delivery-consumer.mjs';
+import { NATIVE_READ_MISSES } from './native-payment-evidence-consumer.mjs';
 
 /** The open steps that can be proven unsigned. */
 export const PAYMENT_EVIDENCE_STEP = 'payment-evidence', DELIVERABLE_STEP = 'deliverable';
 
 /** Whether a read of the payment evidence found that the chain shows none, which is not a failed read. */
 export const isEvidenceMissing = (read) => read.disposition === 'absent'
-  || (read.disposition === 'indeterminate' && ['name-index-miss', 'native-address-miss'].includes(read.nativeObservation));
+  || (read.disposition === 'indeterminate' && NATIVE_READ_MISSES.includes(read.nativeObservation));
 
 const deliveryEvidenceStarted = (session) => Boolean(session.deliveryReady || session.deliveryEvidenceWork || session.deliveryEvidenceSigning);
 const deliverableStarted = (session) => Boolean(session.deliverySubmitted?.length || session.deliveryAdapter || session.deliverySentReport);

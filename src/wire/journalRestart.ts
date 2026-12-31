@@ -46,11 +46,14 @@ export function qualifyJournalRestart(directory: string): void {
   const token = randomBytes(16).toString("hex");
   const temporary = join(directory, `tmp-restart-${token}`);
   const published = join(directory, `probe-restart-${token}`);
+  // The host's own Node options are not the probe's: one that ends a second process would refuse a good directory.
+  const env = { ...process.env };
+  delete env.NODE_OPTIONS;
   let primary: unknown;
   try {
     for (const phase of ["publish", "verify"]) {
       const result = spawnSync(process.execPath, ["--eval", PROBE_PROGRAM, phase, directory, temporary, published, token], {
-        encoding: "utf8", timeout: PROBE_TIMEOUT_MS, maxBuffer: PROBE_MAX_BYTES,
+        encoding: "utf8", timeout: PROBE_TIMEOUT_MS, maxBuffer: PROBE_MAX_BYTES, env,
       });
       if (result.error || result.status !== 0 || result.signal !== null) {
         fail("seller_replay_guard_invalid", 500, "RESTART-NOT-QUALIFIED", result.error ?? new Error(`Restart probe ${phase} failed (${result.status}, ${result.signal}): ${result.stderr.trim()}`));

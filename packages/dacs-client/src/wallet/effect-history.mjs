@@ -176,6 +176,7 @@ async function checkedOperationRecords(readEntries, lane, operationId) {
  * `lane` held: `records` are the deep-frozen records of `operationId` after the whole lane checked, and `readChecked()` reads them again.
  * readTakenAgreement(expected) rechecks this operation under the same owner. It returns null without a matching local claim,
  * or the exact expected fields plus stage 'request-taken' and keyMarked false, including after proven own-wallet retirement.
+ * The answer describes the journal at the time of the read. It grants no permission to sign, resend or release a wallet.
  * Afterwards the lane must still be held and unchanged; a refusal then does not undo `work`. Throws TypeError checked_history_request_invalid,
  * checked_history_journal_invalid (not an unchanged handle openDurableWalletJournal returned) or checked_history_lane_invalid (not a native
  * wallet lane key whose history keys fit the journal) before any journal call. Rejects eb_history_unavailable, keeping the journal error as

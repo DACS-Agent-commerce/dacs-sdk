@@ -256,7 +256,7 @@ export async function bootstrapTestWalletCustody({directory,publicOrigin}){
 
 // inProcessRelay(address), optional, returns {run(work)}: every request of
 // this wallet runs inside it (the operator seller's in-process source relay).
-// The role's record is synced before a signer is returned; a failed sync throws.
+// The role's record and the directory that holds it are synced before a signer is returned; a failed sync throws.
 // stopped(), required with a transactionTransport, is the host's stop check (createStopCheck): the wallet reads it before each
 // confirm and broadcast. Without it a transport is a TypeError (stop_seam_invalid), before any file is read.
 export async function openTestWalletCustody({directory,role,publicOrigin,transactionTransport,anchorJournal,approve,inProcessRelay=null,stopped}){
@@ -265,6 +265,7 @@ export async function openTestWalletCustody({directory,role,publicOrigin,transac
   const walletRuntime=await runtime(publicOrigin);
   const record=await readWalletRecord(path,role,walletRuntime);
   if(record===null)throw new Error(`the ${role} custody record is missing`);
+  await syncDirectory(directory);
   const {Demos,Identities,validateMnemonic}=walletRuntime;
   let mnemonic=record.mnemonic;const probe=new Demos();await probe.connectWallet(mnemonic,{algorithm:'ed25519'});const address=String(probe.getAddress()).toLowerCase();
   const privateBytes=Buffer.from(probe.keypair.privateKey);probe.disconnect();

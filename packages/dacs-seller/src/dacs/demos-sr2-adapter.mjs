@@ -681,7 +681,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
    * or its answer does not prove the signed reference block; never throws.
    * `onIndeterminate(error)` (optional) is given the error behind an 'indeterminate' answer; it must not throw.
    */
-  async function verifyReceipt(input, { onIndeterminate } = {}) {
+  async function verifyReceipt(input, options) {
+    const onIndeterminate = options?.onIndeterminate;
     try {
       const { receipt, logicalAddress, artifact, expectedWriter, artifactKind, deliveryBinding, receiptContentHash, signedProjection, isKept } = input;
       return await boundedRead(async () => {

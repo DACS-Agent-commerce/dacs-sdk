@@ -453,7 +453,9 @@ const withinConfirmationBound=(validity)=>{try{return Buffer.byteLength(JSON.str
  * approval_refused with reason sign-authorization-open (contention the caller may ask again, after the policy's
  * refusal line). A write after payment whose yes comes after its wallet nonce was taken or a limit was reached, or that
  * waits for a limit manual could not waive, ends undecided: it rejects operator_closing with that reason as its detail, the
- * caller asks again with a new request, and the earlier yes is never used for it. Every other refusal is final (false),
+ * caller asks again with a new request, and the earlier yes is never used for it. A held write whose sign line cannot be
+ * saved is asked about again after a pause, three times in all, then ends undecided the same way with the detail
+ * sign_line_not_saved. Every other refusal is final (false),
  * manual's own no included. Manual is shown the held request's own bytes
  * (decision.requestBytes); a request that no longer matches them is not asked about and its attempt is released
  * (policy.releaseHeld), as is a hold outside the table. Policy errors reject; a manual answer or sign gate that
@@ -487,7 +489,9 @@ const withinConfirmationBound=(validity)=>{try{return Buffer.byteLength(JSON.str
  * so a holder can see synchronously that nothing was withdrawn since it last read; it never throws. */
 export function composeSellerApproval({mode,policy,manual}){
   let prepared=null;
-  const approve=async(request)=>{
+  const approve=(request)=>decideWrite(request,1);
+  // `tries` counts how often this write's sign line was attempted: a held write whose line cannot be saved is asked about again.
+  const decideWrite=async(request,tries)=>{
     const previous=prepared;prepared=null;
     if(previous)await policy.settle(previous,'released','replaced');
     const kind=request?.content?.artifactKind,requestBytes=JSON.stringify(request);
@@ -520,14 +524,16 @@ export function composeSellerApproval({mode,policy,manual}){
         throw error;
       }
     }
-    // The sign line could not be retained: nothing was signed and the attempt is released, so the write is
-    // decided again after a pause (before payment a refusal would be final for its artifact).
+    // The sign line could not be retained: nothing was signed and the attempt is released, so the write is decided
+    // again after a pause, at most SIGN_LINE_TRIES times in all. Then it ends undecided and the caller may ask again
+    // later (before payment a refusal would be final for its artifact).
     if(answer==='unsigned'){
       process.stderr.write(`seller-policy-sign-authorization failed: ${JSON.stringify(sellerDiagnostic('seller_policy_sign_authorization_failed',{jobId:held.content.jobId}))}\n`);
+      if(tries>=SIGN_LINE_TRIES)throw Object.assign(operatorClosingError('sign_line_not_saved'),{message:`the approval ledger could not save this write's sign line in ${SIGN_LINE_TRIES} tries: this seller approval was not decided and nothing was signed; check the ledger's disk and permissions`});
       await policy.pause();
       // A write whose operation closed during the pause (cancelled, compensated, or its revision moved) is not asked again.
       if(currentCreateOperation()?.isOpen()===false)throw operatorClosingError('operation_closed');
-      return approve(request);
+      return decideWrite(request,tries+1);
     }
     if(answer==='signed'){
       if(decisions.has(held))decisions.set(request,decisions.get(held));
@@ -657,6 +663,8 @@ function composeRetainedApproval({mode,policy,manual}){
 
 // How long a policy decision waits between reads of an approval ledger that cannot be read.
 const SELLER_LEDGER_RETRY_MS=5_000;
+// How often one approval tries to save a sign line, asking the operator each time, before it ends undecided.
+const SIGN_LINE_TRIES=3;
 const LEDGER_STOPPED='seller policy stopped while its approval ledger could not be read; nothing was decided, written or signed';
 const APPROVAL_STOPPED='seller approval stopped (operator close): this write is not approved, and nothing more is written for it';
 const stoppedError=(message)=>Object.assign(new Error(message),{code:'seller_approval_stopped'});
@@ -955,7 +963,10 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   const decide=(request,{attempt=true}={})=>locked(async()=>{
     const previous=records.get(request);
     if(previous&&!previous.reservation&&(previous.attemptId||previous.signIds))throw pendingError();
-    const bytes=JSON.stringify(request),copy=JSON.parse(bytes),snapshot=await readableLedger(copy);
+    // Nothing to hash or log: undefined, a function and a symbol have no JSON text.
+    const bytes=JSON.stringify(request);
+    if(bytes===undefined)return{outcome:'refused',reason:'request-shape',attemptId:null};
+    const copy=JSON.parse(bytes),snapshot=await readableLedger(copy);
     const record={bytes,attemptId:null,reason:null,reservation:null},line=resumeLine(request,snapshot);
     const reason=await testnetWaiver(copy,bytes,await signRefusal(copy,snapshot),'sign-refusal')
       ??await testnetWaiver(copy,bytes,await reread(request,record),'sign-reread');
@@ -1407,13 +1418,13 @@ export function createSellerContextAdmission({evidencePath,sellerApproval,transp
       if(!isCanonicalJobId(jobId)||typeof effect!=='string'||!HASH.test(effect)||!Number.isSafeInteger(writes)||writes<1||writes>SELLER_POLICY_MAX_WRITES||typeof hold!=='string'||!hold)return 'request-shape';
       const snapshot=await readContextLedger(evidencePath);
       const retained=snapshot.rows.find(row=>row.contextHold===hold);
+      const at=now();
+      if(!Number.isSafeInteger(at)||at<0)throw new RangeError('context hold time must be a nonnegative safe integer');
       if(retained){
         if(retained.jobId!==jobId||retained.effect!==effect||retained.writes!==writes||retained.totalOs!==settings.maxWriteTotalOs)return 'hold-conflict';
         if(retained.released)return 'hold-released';
         syncContextLedger(evidencePath);return null;
       }
-      const at=now();
-      if(!Number.isSafeInteger(at)||at<0)throw new RangeError('context hold time must be a nonnegative safe integer');
       const refusal=budgetRefusal({jobId,totalOs:BigInt(settings.maxWriteTotalOs)*BigInt(writes),at,limits:settings,writes,snapshot});
       if(refusal)return refusal;
       await append({event:'hold',holdId:hold,jobId,effect,writes,totalOs:settings.maxWriteTotalOs,recordedAt:at});
@@ -1522,6 +1533,8 @@ const isPaymentEvidence=(request)=>{
   return (adapter||c?.kind===SETTLEMENT_EVIDENCE_KIND)&&c.artifactKind==='SettlementEvidence'&&exact(request,REQUEST_KEYS)
     &&exact(c,[...(adapter?PAYMENT_EVIDENCE_CONTENT_KEYS:REQUEST_CONTENT_KEYS),...(hasRigReference(c)?['referenceBlock']:[])])&&(!adapter||exact(c.debit,PAYMENT_EVIDENCE_DEBIT_KEYS));
 };
+// isSettlementEvidence takes any finite number; the packaged wallet signs only a whole nonnegative time.
+const isEvidenceTime=(at)=>Number.isSafeInteger(at)&&at>=0;
 const WRITE_KINDS=new Map([
   ['CompositeVerificationRecord',{kind:DEVNET_DEMO_ARTIFACT_KIND,
     artifact:(a,c,policy)=>isCompositeVerificationRecord(a)&&a.signature.signer===policy.seller,
@@ -1537,11 +1550,11 @@ const WRITE_KINDS=new Map([
     address:c=>`dacs4:deliverable:${c.jobId}`}],
   ['SettlementEvidence:pay-dem',{kind:SETTLEMENT_EVIDENCE_KIND,
     artifact:(a,c,policy)=>exact(a,PAYMENT_EVIDENCE_KEYS)&&isSettlementEvidence(a)&&a.outcome==='success'&&a.paymentTxRefs.length===1&&exact(a.paymentTxRefs[0],['kind','txHash','blockNumber'])&&a.paymentTxRefs[0].kind==='demos'
-      &&a.settlementFinality.model==='bft-final'&&a.settlementFinality.finalityObservedAt===a.observedAt&&a.signature.signer===policy.seller,
+      &&a.settlementFinality.model==='bft-final'&&isEvidenceTime(a.observedAt)&&a.settlementFinality.finalityObservedAt===a.observedAt&&a.signature.signer===policy.seller,
     bound:(a,p)=>!same(a.paymentAmount,{amount:demString(BigInt(p.amountOs)),currency:'DEM'})?'payment-amount':same(a.paymentTxRefs[0],p.paymentTxRef)?null:'payment-tx',
     address:(c,a,policy)=>{const index=listingPhaseIndex(policy.paymentPhaseIndex);return index===null?null:paymentEvidenceAddress(c.jobId,'demos-native:DEM',index);}}],
   ['SettlementEvidence:deliver-storage-program',{kind:DEVNET_DEMO_ARTIFACT_KIND,
-    artifact:(a,c,policy)=>exact(a,DELIVERY_EVIDENCE_KEYS)&&isSettlementEvidence(a)&&a.outcome==='success'&&HASH.test(a.dacsSdkAuditSourceHash)&&HASH.test(a.deliverableContentHash)
+    artifact:(a,c,policy)=>exact(a,DELIVERY_EVIDENCE_KEYS)&&isSettlementEvidence(a)&&isEvidenceTime(a.observedAt)&&a.outcome==='success'&&HASH.test(a.dacsSdkAuditSourceHash)&&HASH.test(a.deliverableContentHash)
       &&same(a.deliverableAnchor,{kind:'storage-program',locator:`dacs4:deliverable:${c.jobId}`})&&a.signature.signer===policy.seller,
     bound:(a,p,c,policy)=>deliveredHash(policy,c.jobId)===a.deliverableContentHash?null:'deliverable',
     address:c=>`dacs4:evidence:${c.jobId}`}],

@@ -188,6 +188,9 @@ test("the client files that take over a minute are planned at their measured tim
 
 test("checkWeights refuses a seller file that has no recorded weight", () => {
   const files = ["payment-recovery.test.mjs", "brand-new.test.mjs"];
+  assert.ok(assignUnits("seller", files).flat().some(unit => unit.file === files[1]));
+  const guide = readFileSync(join(repoRoot, "scripts/ci-shards.mjs"), "utf8").split("import {")[0];
+  assert.match(guide, /Validation rejects missing seller weights/);
   assert.deepEqual(checkWeights("seller", files, assignUnits("seller", files)), ["seller brand-new.test.mjs: no recorded weight"]);
   assert.deepEqual(checkWeights("seller", files.slice(0, 1), assignUnits("seller", files.slice(0, 1))), []);
 });
