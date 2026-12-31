@@ -43,7 +43,7 @@ async function setup() {
   const node = {
     version: "1.0.0-rc.33", head: 111, status: { state: "unknown" } as unknown, row: null as unknown,
     proofStatus: undefined as unknown, proofBody: undefined as unknown,
-    blocks: [] as number[], listed: -1, posts: 0, changed: -1, gap: -1,
+    blocks: [] as number[], listed: -1, posts: 0, changed: -1, gap: -1, enforcement: true, activation: 0,
     onRead: (() => {}) as (message: string) => void,
   };
   const noPost = async () => { node.posts++; throw new Error("read only"); };
@@ -69,7 +69,7 @@ async function setup() {
       const { message, data } = JSON.parse(String(init.body)).params[0];
       node.onRead(message);
       if (message === "getNetworkInfo") return ok({ nodeVersion: { version: node.version }, forks: {
-        referenceBlockRoom10: { activated: true }, nonceEnforcement: { activated: true, activationHeight: 0 },
+        referenceBlockRoom10: { activated: true }, nonceEnforcement: { activated: node.enforcement, activationHeight: node.activation },
       } });
       if (message === "getTransactionHistory") return { ...ok(null), result: 503 };
       if (message === "getLastBlockNumber") return ok(node.head);
@@ -223,6 +223,44 @@ it("resumes a failed write within the default budget with one second per node re
   } finally {
     clock.mockRestore();
   }
+});
+
+it.each([-1, 105])("rechecks a prefix after fork activation and restart with listing at %i", async listed => {
+  const first = await setup();
+  Object.assign(first.node, { head: 200, enforcement: false, activation: 217, listed });
+  await first.lease.put(record(first.lease.generation));
+  await assert.rejects(first.recover(), held);
+  Object.assign(first.node, { head: 216, gap: 155 });
+  await assert.rejects(first.recover(), held);
+  const saved = first.lease.snapshot.records[0]!;
+  assert.ok(saved.proofProgress && saved.proofProgress.number > 119);
+  await first.lease.release();
+
+  const next = await setup();
+  await next.lease.release();
+  const lease = await first.journal.acquire(key);
+  const recover = () => next.adapter.reconcileWalletJournal(lease, 1_000, { pollMs: 1 });
+  Object.assign(next.node, { head: 217, activation: 217, gap: 135, listed });
+  await assert.rejects(recover(), held);
+  assert.equal(next.node.blocks[0], 100);
+  assert.deepEqual(lease.snapshot.records[0], saved);
+  Object.assign(next.node, { gap: -1, changed: saved.proofProgress.number });
+  await assert.rejects(recover(), held);
+  assert.deepEqual(lease.snapshot.records[0], saved);
+  next.node.changed = -1;
+  if (listed === -1) {
+    await recover();
+    assert.equal(lease.snapshot.records[0]?.failureProof?.kind, "never-executed");
+  } else {
+    next.node.listed = -1;
+    await assert.rejects(recover(), { ...held, message: /listing changed at block 105/ });
+    assert.deepEqual(lease.snapshot.records[0], saved);
+    next.node.listed = listed;
+    await assert.rejects(recover(), { ...held, message: /block 105 lists/ });
+    assert.equal(lease.snapshot.records[0]?.failureProof, undefined);
+  }
+  assert.equal(first.node.posts + next.node.posts, 0);
+  await lease.release();
 });
 
 it("checks the saved boundary and keeps evidence of a listing across a gap", async () => {

@@ -4809,6 +4809,12 @@ export class DemosAdapter implements SubstrateAdapter {
         ctx = context();
         if (signal?.aborted) throw cancelled();
         const lease = this.activeWriteLease!;
+        // startProxy selects its nonce inside the SDK. It needs both a resolved
+        // journal and a visible account nonce before it can start a transaction.
+        if (lease.snapshot.records.length) {
+          await this.reconcileWalletJournal(lease, this.remaining(ctx), { pollMs: ctx.pollMs, signal });
+          if (signal?.aborted) throw cancelled();
+        }
         const client = this.#requireDemos();
         let cleanup: Promise<void> | undefined;
         const result = (async (): Promise<ProxyFetchResult> => {

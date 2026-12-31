@@ -121,6 +121,20 @@ describe("Demos finality proof comparison", () => {
     expect(demosFinalityProofMatches({ text: proof(1, 20, 42) }, proof())).toBe(true);
   });
 
+  it("bounds aggregate digest work on large proofs while keeping direct comparisons", () => {
+    const data = "é".repeat(60 * 1024);
+    const proof = (count: number) => canonicalize({
+      data, signatures: Object.fromEntries(Array.from({ length: count }, (_, i) => [String(i).padStart(2, "0"), i])),
+    });
+    const fresh = proof(64);
+    const matches = (count: number) => demosFinalityProofMatches({ hash: sha256Hex(proof(count)) }, fresh);
+    expect(matches(64)).toBe(true);
+    expect(matches(63)).toBe(true);
+    // The last pair fits the count limit, but exceeds the total byte budget.
+    expect(matches(62)).toBe(false);
+    expect(demosFinalityProofMatches({ text: proof(62) }, fresh)).toBe(true);
+  });
+
   it("keeps all other members and canonical key ordering even with nested signatures", () => {
     const fields = { a: { signatures: { b: "two" } }, z: [1, null] };
     const signatures = { "10": "ten", "2": { value: "two" }, ["__proto__"]: "key" };
