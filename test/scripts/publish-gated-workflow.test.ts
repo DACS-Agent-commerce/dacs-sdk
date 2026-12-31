@@ -22,7 +22,7 @@ const workflowsDirectory = join(repoRoot, ".github/workflows");
 const gatedPath = join(workflowsDirectory, "publish-prerelease-gated.yml");
 const POLICY_PACKAGES = (JSON.parse(readFileSync(join(repoRoot, "scripts/release-policy.json"), "utf8")) as
   { packages: { name: string; directory: string }[] }).packages;
-const VERSION = "0.1.0-alpha.4";
+const VERSION = "0.1.0-alpha.4.1";
 
 type Step = {
   name?: string; run?: string; if?: string; uses?: string; with?: Record<string, unknown>; env?: Record<string, string>;

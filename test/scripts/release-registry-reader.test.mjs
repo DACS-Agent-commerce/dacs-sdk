@@ -8,7 +8,7 @@ import boundedTransport from "../../scripts/bounded-npm-http.cjs";
 
 const { NPM_JSON_MAX_ENTRIES, NPM_METADATA_MAX_BYTES } = boundedTransport;
 const NAME = "@kynesyslabs/dacs";
-const VERSION = "0.1.0-alpha.4";
+const VERSION = "0.1.0-alpha.4.1";
 const INTEGRITY = "sha512-ZmFrZSBpbnRlZ3JpdHkgZm9yIHJlYWRlciB0ZXN0cw==";
 const TARBALL = `${REGISTRY_ORIGIN}/${NAME}/-/dacs-${VERSION}.tgz`;
 const ONE_MEBIBYTE = 1024 * 1024;
