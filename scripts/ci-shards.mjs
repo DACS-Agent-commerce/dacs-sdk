@@ -1229,6 +1229,7 @@ export const TEST_WEIGHTS = {
     "a delivery-ready session retained without its own evidence copy is replayed from its stored answer and publishes nothing": 7.9,
     "a delivery evidence verifier that throws leaves a held delivery-ready native refresh": 7.6,
     "an indeterminate delivery evidence verdict is reported as unavailable, not as differing evidence": 7.4,
+    "retained delivery evidence that was changed, and a readback or receipt that differs, are each held with their own reason and send nothing": 12,
     "a delivery evidence capability that rejects without an Error leaves a held native refresh": 6.8,
     "a delivery evidence retained read that never answers is a held readback, and the next claim delivers": 7.5,
     "a delivery evidence receipt verification that never answers is a held readback, and the next claim delivers": 8.3,

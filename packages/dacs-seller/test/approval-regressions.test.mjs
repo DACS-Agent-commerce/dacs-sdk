@@ -784,6 +784,15 @@ test('cold2 F2 a composer whose decline could not be released at once releases i
  await assert.rejects(a(vetRequest()),{code:'EIO'});restore();
  assert.deepEqual(await attemptReasons(f),['manual-declined']);
 });
+test('a held write whose sign line can never be saved is asked about three times, then ends undecided, and is approved once the ledger works',async t=>{
+ const f=await fixture(t,()=>null,{ledgerRetryMs:1}),r=vetRequest();let prompts=0,broken=true;
+ // Each yes finds one failing append: the sign line's. The release line after it is saved.
+ const a=composeSellerApproval({mode:'policy',policy:f.p,manual:()=>{prompts++;if(broken)failingAppends(t,1);return true;}});
+ await assert.rejects(a(r),{code:'operator_closing',detail:'sign_line_not_saved',message:/could not save this write's sign line in 3 tries.*nothing was signed/});
+ assert.equal(prompts,3);assert.equal((await openSignRows(f)).length,0);
+ assert.deepEqual(await attemptReasons(f),Array(3).fill('sign-authorization-failed'));
+ broken=false;assert.equal(await a(r),true);assert.equal(prompts,4);
+});
 test('a held sign line that could not be appended, nor released, is pending until released, then decided again',async t=>{
  const f=await fixture(t),r=vetRequest();
  assert.equal((await f.p.decide(r)).outcome,'held');

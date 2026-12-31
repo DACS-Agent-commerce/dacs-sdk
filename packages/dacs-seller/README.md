@@ -1857,11 +1857,14 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   profile (the Standard commit and the complete document tuple in
   PROFILE.json; CORE §11.1.2). It carries nothing else: an answer with a
   revocation reading or a challenge is refused.
-
   Anything missing, malformed, duplicated or different is refused
   (`session_not_admitted`), and an `admit` that throws is refused too
-  (`session_admission_unavailable`). Neither refusal keeps an effect. Each Vet
-  reference the context gives is relied on only through the record
+  (`session_admission_unavailable`). Neither refusal keeps an effect.
+
+  The Vet reference rules in this paragraph are those of the `counterparty`
+  Vet mode. `startSellerHost` does not run that mode: it runs the orchestrator
+  mode, whose own rules are under **TP-1 G3 orchestrator mode (W)** below.
+  Each Vet reference the context gives is relied on only through the record
   `resolveVetRecord` returns, and only with the SR-2 receipt
   `readVetAnchorReceipt` returns for it (DACS-2 VPC-3: a signed record is not
   thereby admitted). The receipt must be a CORE §5.1 receipt for the
