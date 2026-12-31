@@ -124,13 +124,15 @@ function localStagesAgree([intent, presentation, draft, signature, published]) {
     && canonicalize({ ...draft.draft, signature: signature.signature }) === canonicalize(published.listing);
 }
 
-function assertCombination(stages) {
+function assertCombination(stages, expectedSeller) {
   const numbers = stages.map((record) => record.stage), published = stages.at(-1);
   if (numbers.length === 1 && published.stage === PUBLISHED_STAGE && published.origin === 'adopted') return;
   if (!numbers.every((stage, index) => stage === index + 1)
       || (published.stage === PUBLISHED_STAGE && published.origin !== 'local-stages')) {
     throw disagree(new TypeError(`Listing stages ${numbers.join(', ')} are not a publication`));
   }
+  // The operator must learn that the key is another one before the steps of that attempt are compared.
+  if (expectedSeller !== undefined && published.stage !== PUBLISHED_STAGE && stages[0].terms.seller !== expectedSeller) throw listingRefusal('seller_key_claim_mismatch');
   let agree;
   try { agree = localStagesAgree(stages); } catch (cause) { throw disagree(cause); }
   if (!agree) throw disagree(new TypeError('saved Listing stages disagree'));
@@ -141,15 +143,16 @@ function assertCombination(stages) {
  * (empty when there is no stage). Accepted: none; stages 1 to k (k at most 4); stage 5 alone with origin `adopted`; stages 1
  * to 5 with origin `local-stages` whose first four produced stage 5's Listing. Throws `listing_records_disagree` (with the
  * cause) for anything else, a link, a non-regular file or an invalid record, and `seller_data_directory_unavailable` (with
- * the cause) for any other filesystem failure. It creates, syncs and repairs nothing.
+ * the cause) for any other filesystem failure. With `expectedSeller`, an unfinished attempt of another seller is refused
+ * `seller_key_claim_mismatch` before its steps are compared. It creates, syncs and repairs nothing.
  */
-export async function readListingPublication(dataDirectory, listingId) {
+export async function readListingPublication(dataDirectory, listingId, { expectedSeller } = {}) {
   const stages = [];
   for (const stage of STAGES) {
     const record = await readStage(dataDirectory, listingId, stage);
     if (record !== null) stages.push(record);
   }
-  if (stages.length > 0) assertCombination(stages);
+  if (stages.length > 0) assertCombination(stages, expectedSeller);
   return Object.freeze(stages);
 }
 
