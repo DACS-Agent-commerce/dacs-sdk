@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { canonicalize, decodeDemosUnknownTransactionStatus, sha256Hex } from '@kynesyslabs/dacs';
-import { closingVersion, rpcEnvelope, windowVersion } from '@kynesyslabs/dacs/substrate';
+import { canReclose, closingVersion, rpcEnvelope, savedWindowBuild } from '@kynesyslabs/dacs/substrate';
 import { OperationError } from '../client-errors.mjs';
 import { destinationOnly, endedCall, provedCreateEnd } from './create-end.mjs';
 import { createJournals, registeredJournal } from './journal-identity.mjs';
@@ -120,7 +120,7 @@ export function sourceReads(source) {
     if (message === 'getNetworkInfo' && referenceBlockWindow(answer.response).rule === 'unknown') hold('The node version or its reference block rule is unknown.');
     return answer;
   };
-  return { connection, call };
+  return { connection, call, endpoint: source.pins.endpoint, checkRoute: source.checkRoute };
 }
 
 // The first call durably stops the writer, then records a confirmed closing block, at the earliest the last one that can run the bytes of the
@@ -152,23 +152,26 @@ export async function retireKeyCall(journal, source, key, request, signedCopy) {
         if (canonicalize(await journal.get(key) ?? null) !== canonicalize(row)) hold('The saved call changed during retirement.');
         if (closing.proof) checkDelivery(true);
         row = { ...row, closing };
+        await source.checkRoute();
         await journal.put(key, row);
         if (canonicalize(await journal.get(key)) !== canonicalize(row)) hold('The closing record could not be verified.');
       });
+      await source.checkRoute();
       if (!Object.hasOwn(row, 'closing')) await save({});
       const reads = sourceReads(source);
       if (!row.closing || typeof row.closing !== 'object') hold('The closing record is unreadable.');
       const last = content.reference_block + EXECUTION_WINDOW_BLOCKS;
       const saved = Object.hasOwn(row.closing, 'block');
       if (saved && row.closing.block && row.closing.build === undefined) hold(MISSING_CLOSING_BUILD + '.');
-      if (saved && (!confirmed(row.closing.block) || !windowVersion(row.closing.build))) hold('The saved closing block or build is unavailable.');
-      if (!saved || row.closing.block.number < last) {
-        const connection = await reads.connection();
+      if (saved && (!confirmed(row.closing.block) || !savedWindowBuild(row.closing.build))) hold('The saved closing block or build is unavailable.');
+      const connection = await reads.connection();
+      const version = async () => closingVersion((await reads.call('getNetworkInfo', {})).response);
+      const current = await version();
+      if (!saved || row.closing.block.number < last || canReclose(row.closing.build, current)) {
         const { response: number } = await reads.call('getLastBlockNumber', {});
         if (!height(number)) hold('The closing height is unavailable.');
-        const version = async () => closingVersion((await reads.call('getNetworkInfo', {})).response);
-        const build = await version();
-        if (saved && build !== row.closing.build) hold('The closing build changed.');
+        const build = current;
+        if (saved && (number < row.closing.block.number || (build !== row.closing.build && !canReclose(row.closing.build, build)))) hold('The closing build changed.');
         const { response: block } = await reads.call('getBlockByNumber', { blockNumber: number });
         if (await version() !== build) hold('The node build changed during the closing read.');
         if (!confirmed(block) || block.number !== number || block.status !== 'confirmed' || await reads.connection() !== connection) hold('The closing block is unconfirmed or the connection changed.');
@@ -182,7 +185,7 @@ export async function retireKeyCall(journal, source, key, request, signedCopy) {
         if (message === 'getNetworkInfo' && closingVersion(answer.response) !== build) hold('The closing build changed.');
         return answer;
       };
-      const connection = await reads.connection();
+      if (await reads.connection() !== connection) hold('The node connection changed before the proof.');
       const proof = await proveNeverExecuted({ hash: row.hash, nonce: row.nonce, signedReference: content.reference_block, closingBlock,
         address: content.from, pins, reads: { ...reads, call, failedMatches: () => false }, signal: new AbortController().signal });
       if (proof?.sameLogicalAddress !== false || proof.numberUsedBy !== null) hold(`The chain does not show that the signed request ${row.hash} can never run.`);

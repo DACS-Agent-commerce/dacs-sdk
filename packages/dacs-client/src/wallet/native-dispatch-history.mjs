@@ -2,7 +2,7 @@
 // classifyDispatchHistory is also exported from the package's `./wallet/effect-history` entry.
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { windowVersion } from '@kynesyslabs/dacs/substrate';
+import { savedWindowBuild } from '@kynesyslabs/dacs/substrate';
 import { canonicalize } from '@kynesyslabs/dacs/canonical';
 import { unprovenCreate } from './create-end.mjs';
 import { createEffectHistory, operationMetadata } from './effect-history.mjs';
@@ -21,7 +21,7 @@ export const withheldBroadcast = (record) => withheldRow(record) && record.closi
 export function validClosing(closing) {
   if (closing === undefined) return true;
   const block = closing?.block;
-  return block === null || (windowVersion(closing?.build) && Number.isSafeInteger(block?.number) && block.number >= 0
+  return block === null || (savedWindowBuild(closing?.build) && Number.isSafeInteger(block?.number) && block.number >= 0
     && typeof block.hash === 'string' && /^[0-9a-f]{64}$/.test(block.hash));
 }
 

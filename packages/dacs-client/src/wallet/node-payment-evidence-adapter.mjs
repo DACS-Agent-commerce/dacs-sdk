@@ -488,7 +488,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     if (held.active.unsentHash !== before.active.unsentHash) throw refuse(RETAINED_INVALID);
     await reservations.noteReferenceBlockLocked(held, referenceBlock, finalDispatch);
   }
-  function dispatchHeld(retained, validity, signal, hold, { checkHead, finalDispatch } = {}, before) {
+  function dispatchHeld(retained, validity, signal, hold, { checkHead, finalDispatch, requireFinal } = {}, before) {
     return trackNetworkWrite(network, rigSelection, async () => {
       await assertRigNodeCurrent(signal);
       let refusedAtBarrier = false;
@@ -501,7 +501,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       return withSendLocks(async () => {
         if (await sendableReservation(retained) === null) throw refuse(RETAINED_INVALID);
         signal.throwIfAborted(); network.assertWrite();
-        const mark = () => noteReferenceBlock(retained, before, validity.response.data.reference_block, finalDispatch);
+        const mark = () => noteReferenceBlock(retained, before, validity.response.data.reference_block, finalDispatch || Boolean(requireFinal?.()));
         const dispatch = { finalCheck, checkHead, mark, attempted: false };
         try {
           const answer = await execute('broadcastTx', validity, retained, signal, dispatch);

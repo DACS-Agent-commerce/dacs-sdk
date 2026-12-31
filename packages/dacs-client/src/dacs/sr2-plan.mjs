@@ -1,5 +1,5 @@
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { windowVersion } from '@kynesyslabs/dacs/substrate';
+import { savedWindowBuild } from '@kynesyslabs/dacs/substrate';
 import { provedCreateEnd, provedFailure } from '../wallet/create-end.mjs';
 import { lastRunBlock } from '../wallet/reference-block-window.mjs';
 import { planRequestHash } from './agreement-create-delivery.mjs';
@@ -56,7 +56,7 @@ async function provenEnd(plan, journal, source) {
   if (Object.hasOwn(row, 'storageWriteReferenceBlock') && !integer(row.storageWriteReferenceBlock)) return false;
   const block = row.closing?.block, last = lastRunBlock(content.reference_block, row.storageWriteReferenceBlock);
   // A block saved without the node build it was read on proves nothing. Such a record stays held.
-  return row.nonce === nonce && windowVersion(row.closing?.build) && last !== null && Number.isSafeInteger(block?.number) && block.number >= last && hash(block.hash)
+  return row.nonce === nonce && savedWindowBuild(row.closing?.build) && last !== null && Number.isSafeInteger(block?.number) && block.number >= last && hash(block.hash)
     && content.type === 'storageProgram' && content.network === source.pins.network && content.chainIdentity === source.pins.chainIdentity
     && signedCreateMatchesPlan(content, plan);
 }

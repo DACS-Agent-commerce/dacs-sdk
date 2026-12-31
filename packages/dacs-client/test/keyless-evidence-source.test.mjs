@@ -22,7 +22,7 @@ const { isDevnetAgreementTransport, isDevnetSettlementTransport, isDevnetDemoTra
 const CEILING = '50000000000';
 const EVIDENCE_AUTHORITY = 'TEST-keyless-evidence-read';
 const OWNER_MEMBERS = ['currentLocal', 'getContext', 'acquireConnectionFence', 'fetchImpl'];
-const SOURCE_MEMBERS = ['chainReader', 'close', 'observeBinding', 'pins', 'readRpc', 'transportBinding'];
+const SOURCE_MEMBERS = ['chainReader', 'checkRoute', 'close', 'observeBinding', 'pins', 'readRpc', 'transportBinding'];
 const READER_MEMBERS = ['observePassiveTransfer', 'observePurchaseTransfer', 'observeTransfer'];
 const PIN_FIELDS = ['chainIdentity', 'endpoint', 'network', 'pinVersion', 'transportAuthority'];
 const BINDING_FIELDS = ['bindingId', 'bindingVersion', 'settlementPublication', 'source', ...PIN_FIELDS].sort();
@@ -139,6 +139,7 @@ const evidenceConsumer = capability => createNativePaymentEvidenceConsumer({ rpc
 const nodeReads = (source, hash) => [
   ['readRpc', () => source.readRpc('/', nodeCall('getNetworkInfo'))],
   ['observeBinding', () => source.observeBinding()],
+  ['checkRoute', () => source.checkRoute()],
   ...READER_MEMBERS.map(name => [name, () => source.chainReader()[name](hash)]),
 ];
 
@@ -459,7 +460,8 @@ test('a keyless evidence source keeps reading while purchase actions are held', 
   for (const answer of answers) assert.equal(answer.code, undefined, JSON.stringify(answer));
   assert.equal(answers[0].value.result, 200);
   assert.equal(answers[1].value.chainIdentity, source.pins.chainIdentity);
-  for (const answer of answers.slice(2)) assert.equal(answer.value.status, 'included');
+  assert.equal(answers[2].value, answers[1].value.connectionId);
+  for (const answer of answers.slice(3)) assert.equal(answer.value.status, 'included');
 });
 
 test('a keyless evidence source has no member that can confirm or broadcast, so no fee ceiling is crossed', async t => {

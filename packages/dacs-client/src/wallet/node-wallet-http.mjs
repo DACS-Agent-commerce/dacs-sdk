@@ -1,6 +1,26 @@
 // One bounded JSON-RPC read over a node transport owner, for readers outside this package that need a node method the
 // read-only authority capability does not send. It reaches only the owner's own endpoint.
+import { AUTHORITY_READ_DEADLINE_MS } from '../public-admission.mjs';
 import { fetchBoundedJson } from '../util/http.mjs';
+import { fail } from './approved-record-pins.mjs';
+
+/** The node's own `getNetworkInfo` answer, for the route check of the owner whose `fetchImpl` is given. */
+export async function readNetworkInfo(endpoint, fetchImpl, signal) {
+  const reply = await fetchBoundedJson(endpoint, { method: 'POST', fetchImpl, signal,
+    timeoutMs: AUTHORITY_READ_DEADLINE_MS, maxBytes: 1_000_000, expectedOrigin: new URL(endpoint).origin,
+    body: { method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] } });
+  if (reply?.result !== 200) fail('deployment_unqualified');
+  return reply.response;
+}
+
+/** Returns `response` unless it was redirected or answers for another address than `input`. */
+export function sameAddress(input, response) {
+  if (response.redirected || (response.url && new URL(response.url).href !== new URL(input).href)) {
+    void response.body?.cancel().catch(() => {});
+    fail('transport_mismatch');
+  }
+  return response;
+}
 
 /**
  * Posts `body` as JSON to the endpoint of `owner` (a `createNodeTransportOwner` owner) through the owner's own fetch, which

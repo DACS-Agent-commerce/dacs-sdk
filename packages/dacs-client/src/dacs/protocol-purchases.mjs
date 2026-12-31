@@ -1892,16 +1892,23 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
     proofSessions.set(operation.id, { session, key });
     return session;
   }
-  // Before a wallet message or the delegation's acceptance: a ready proof inside its window and a fresh Listing read. Every
+  // Before a wallet message or the delegation's acceptance: a current proof and a fresh Listing read. Every
   // session is checked the same way, because a proof can expire during the Listing read that verified it; a session that is not
   // ready is read again first, so a seller that became ready is seen.
   // The wire reads its authority with no deadline of its own, so the whole check ends at the seller request timeout.
   async function readyProofSession(operation) {
+    // The verified begin claim identifies retained work. The HTTPS hint alone grants no session.
+    const canProceed = ({ proof, orderRefusal }) => {
+      if (proof.ready) return true;
+      const begin = operation.state.protocol.sessionBegin;
+      return orderRefusal === 'execution_window_unproven' && begin?.claim && isDelegated(operation)
+        && begin.scope.jobId === operation.terms.protocol.jobId && ops.get(operation.accountId, operation.id)?.state.protocol.sessionBegin?.claim === begin.claim;
+    };
     const signal = AbortSignal.timeout(sellerRequestTimeoutMs);
     try {
       const retained = retainedSession(operation);
       let session = retained?.proof.ready ? retained : await proofSessionFor(operation, { signal, expired: retained ?? undefined });
-      if (session.proof.ready) {
+      if (canProceed(session)) {
         try {
           await settleOnAbort(session.assertCurrent(), signal);
         } catch (error) {
@@ -1910,10 +1917,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
           session = await proofSessionFor(operation, { signal, expired: session });
           // The replacement proof is checked the same way under the same deadline; when it expired during its own Listing
           // read it is refused here, and there is no second read.
-          if (session.proof.ready) await settleOnAbort(session.assertCurrent(), signal);
+          if (canProceed(session)) await settleOnAbort(session.assertCurrent(), signal);
         }
       }
-      if (!session.proof.ready) throw new OperationError('seller_not_ready', 'the seller is not ready; nothing was signed');
+      if (!canProceed(session)) throw new OperationError('seller_not_ready', 'the seller is not ready; nothing was signed');
     } catch (error) {
       throw signal.aborted && error === signal.reason ? sellerAuthorityTimeout(error) : error;
     }
@@ -2208,7 +2215,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
   }
   // ---- DACS-1 bootstrap: the wallet delegation, the seller's challenge, then the identity presentation ----
   // Each wallet message is saved before it is returned. Only the call that saves the identity message returns it.
-  // Step 1 returns only the delegation message, and only once the seller's discovery proof is verified, ready and current.
+  // Step 1 returns only the delegation message once the seller's discovery proof permits this purchase.
   async function identityRequest(operation, address) {
     assertPurchaseOpen();
     assertBuyerAccess(operation.terms.buyer.wallet, operation);

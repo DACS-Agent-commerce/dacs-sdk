@@ -121,7 +121,7 @@ export async function readFailedAgreement(row, reads) {
 // saves the mark and obtains the shared window proof.
 export async function releaseFailedAgreement({ plan, journal: wallet, requestHash }, {
   journal, pins, row, latest, binding, context, recover, node, readStatus, failedInBlock, verifiedInclusion,
-  failedStorageWrite, closeUnrun, saveIntent, saveLane, fetchImpl, timeoutMs, failedOwnerList,
+  failedStorageWrite, closeUnrun, checkRoute, saveIntent, saveLane, fetchImpl, timeoutMs, failedOwnerList,
 }) {
   const signed = plan.authorizedTransaction, { hash, content } = signed, { from, nonce } = content;
   const { stores, withLock } = createJournals(wallet, journal);
@@ -147,6 +147,7 @@ export async function releaseFailedAgreement({ plan, journal: wallet, requestHas
       const first = await readFailure(), blockNumber = first.status.blockNumber;
       const readRules = async () => {
         const info = await node('getNetworkInfo', {});
+        await checkRoute(info);
         requireProof(neverAppliesAgain(info, blockNumber));
         return { build: closingVersion(info), usedByFailure: failureUsesNumber(info, blockNumber) };
       };
@@ -185,6 +186,7 @@ export async function releaseFailedAgreement({ plan, journal: wallet, requestHas
         if (call.closing) requireProof(same(call.closing, end));
         else {
           const closed = { ...call, closing: end };
+          await checkRoute();
           await store.put(key, closed);
           requireProof(same(await store.get(key), closed));
         }

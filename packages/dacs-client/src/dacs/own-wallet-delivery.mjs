@@ -1,4 +1,4 @@
-import { windowVersion } from '@kynesyslabs/dacs/substrate';
+import { savedWindowBuild } from '@kynesyslabs/dacs/substrate';
 
 // The host answers synchronously in the purchase transaction. Only the exact request
 // entrusted exclusively to this journal's wallet can use its key-call proof.
@@ -31,6 +31,6 @@ export function ownWalletCall(row, fields, contentOptional = false, signed = fal
     || !exact(row, [...required, ...(content ? ['contentJson'] : []), ...(closing ? ['closing'] : [])])) return false;
   if (!closing) return true;
   const { build, block, proof } = row.closing ?? {};
-  return windowVersion(build) && exact(block, ['number', 'hash']) && (exact(row.closing, ['build', 'block'])
+  return savedWindowBuild(build) && exact(block, ['number', 'hash']) && (exact(row.closing, ['build', 'block'])
     || (exact(row.closing, ['build', 'block', 'proof']) && exact(proof, ['numberUsedBy', 'sameLogicalAddress'])));
 }

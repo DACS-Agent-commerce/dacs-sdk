@@ -3,6 +3,7 @@
 // transport, boundary and durable journal run against the shared node that enforces the reference-block rule. No network, chain or funds.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { signedCreateContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { createReferenceBlockNode } from '../../../test/helpers/reference-block-node.mjs';
@@ -525,3 +526,81 @@ test('unknown CREATE readback after restart requires the intent proof for this n
   assert.deepEqual(await rows(), [intent, lane]);
   assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
 });
+
+test('both retained copies reclose on the reviewed build before a restarted proof', async t => {
+  const { c, chain, tx, read, rows } = await sentRecord(t);
+  // sentRecord already asserted one confirmation and one broadcast. Counts span restarts.
+  const before = { ...c.calls };
+  const noNewSends = () => assert.deepEqual({
+    confirmTx: c.calls.confirmTx - before.confirmTx, broadcastTx: c.calls.broadcastTx - before.broadcastTx,
+  }, { confirmTx: 0, broadcastTx: 0 });
+  chain.later(11);
+  assert.equal((await read()).disposition, 'pending');
+  noNewSends();
+  for (const row of await rows()) assert.deepEqual(row.closing, closing(111));
+  const answer = c.answer, commit = '6efbaae1d337adc89009955b59585dc25bee568a';
+  c.answer = async (message, call) => {
+    const reply = await answer(message, call);
+    if (call.message === 'getNetworkInfo') reply.response.nodeVersion = { version: '1.0.0-rc.35', commit, dirty: false };
+    return reply;
+  };
+  chain.later(16);
+  assert.equal((await read()).disposition, 'pending');
+  noNewSends();
+  for (const row of await rows()) assert.deepEqual(row.closing, { ...closing(127), build: '1.0.0-rc.35@' + commit });
+  c.restart();
+  chain.later(15);
+  assert.equal((await read()).disposition, 'pending');
+  noNewSends();
+  chain.later(1);
+  assert.deepEqual(await read(), over(tx));
+  noNewSends();
+});
+
+for (const cut of ['before either row', 'after the lane', 'after both rows', 'after commit']) {
+  test(`restarting a CREATE renewal stopped ${cut} keeps one build and needs its entire window`, async t => {
+    let stop = false;
+    const wrap = journal => ({ ...journal, async putPaymentPair(...args) {
+      await journal.putPaymentPair(...args);
+      if (stop) throw Object.assign(new Error('TEST-stop'), { code: 'journal-error' });
+    } });
+    const { c, chain, tx, read, rows } = await sentRecord(t, { world: { wrap } });
+    chain.later(11);
+    assert.equal((await read()).disposition, 'pending');
+    const answer = c.answer, commit = '6efbaae1d337adc89009955b59585dc25bee568a';
+    const renewed = { ...closing(127), build: '1.0.0-rc.35@' + commit };
+    c.answer = async (message, call) => {
+      const reply = await answer(message, call);
+      if (call.message === 'getNetworkInfo') reply.response.nodeVersion = { version: '1.0.0-rc.35', commit, dirty: false };
+      return reply;
+    };
+    chain.later(16);
+    stop = cut === 'after commit';
+    const db = new DatabaseSync(c.journal.path);
+    try {
+      // The paired transaction writes the lane first, then the intent.
+      const when = cut === 'before either row' ? 'BEFORE' : 'AFTER';
+      const key = cut === 'after both rows' ? 'devnet/native-transfer/' + tx.hash : c.world.laneKey;
+      if (!stop) db.exec(`CREATE TRIGGER stop_save ${when} UPDATE ON records WHEN NEW.key = '${key.replaceAll("'", "''")}'
+        BEGIN SELECT RAISE(ABORT, 'TEST-stop'); END`);
+      await assert.rejects(read(), error => [error, error.cause, error.cause?.cause].some(e => e?.message.includes('TEST-stop')));
+    } finally {
+      db.exec('DROP TRIGGER IF EXISTS stop_save');
+      db.close();
+    }
+    c.restart();
+    for (const row of await rows()) assert.deepEqual(row.closing, stop ? renewed : closing(111));
+    stop = false;
+    assert.equal((await read()).disposition, 'pending');
+    for (const row of await rows()) assert.deepEqual(row.closing, renewed);
+    c.restart();
+    chain.later(15);
+    assert.equal((await read()).disposition, 'pending');
+    const blocks = new Set();
+    c.nodeHook = (message, { data }) => { if (message === 'getBlockByNumber') blocks.add(data.blockNumber); };
+    chain.later(1);
+    assert.deepEqual(await read(), over(tx));
+    for (let height = HEAD; height <= 143; height++) assert.ok(blocks.has(height), 'missing block ' + height);
+    assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+  });
+}

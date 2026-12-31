@@ -3,7 +3,7 @@
 // A plan first stored before the cut cannot move past it by changing stage.
 import { isDeepStrictEqual as same } from 'node:util';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs/canonical';
-import { knownNode } from '@kynesyslabs/dacs/substrate';
+import { knownNode, savedNodeVersion } from '@kynesyslabs/dacs/substrate';
 import { planRequestHash } from '../dacs/agreement-create-delivery.mjs';
 import { signedCreateMatchesPlan } from '../dacs/sr2-create-comparison.mjs';
 import { deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
@@ -86,7 +86,7 @@ async function released(next, row, byKey, plan, q, pins, id) {
       if (stage === 'failed' && intent.failure?.usedByFailure === true) {
         // The writer checked both forks at inclusion. A closed key call would
         // contradict that decision by proving the number unused.
-        const rules = knownNode(intent.closing?.build);
+        const rules = knownNode(savedNodeVersion(intent.closing?.build));
         if (!rules?.failedNumber || !rules.listedHash || 'closing' in row) return false;
       }
     }

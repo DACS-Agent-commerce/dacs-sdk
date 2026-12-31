@@ -11,6 +11,9 @@ import { nativePaymentContent, nodeTransactionAnswer, signedTransaction as signD
 import { nativeWalletLaneKey } from '../src/wallet/effect-history.mjs';
 import { isPurchaseStoreFailure } from '../src/dacs/purchase-store-failure.mjs';
 import { checkEndedPayment, checkEndedPaymentCopyTable } from './helpers/ended-payment-cancel.mjs';
+import { proveNeverExecuted } from '../src/wallet/storage-write-fate.mjs';
+import { bindProofRoute } from '@kynesyslabs/dacs/substrate';
+import { windowProfiles } from '../../../test/rig/client-profile.mjs';
 
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld } = await import('./helpers/retained-native-lane-world.mjs');
@@ -892,4 +895,107 @@ test('failed payment readback explains a saved closing block without a node buil
   assert.equal(answer.noResend, true);
   assert.match(answer.reason, /saved closing record has no node build.*kept.*nothing is sent/i);
   assert.deepEqual(await w.durable.get(key), saved);
+});
+
+async function paymentScan(previous, gap, { endpoint = 'https://node.invalid/', chainIdentity = 'cd'.repeat(32), nodeVersion = { version: '1.0.0-rc.33' }, commit, dirty, credit = 119 } = {}, locked = false) {
+  const local = { endpoint, connectionId: crypto.randomUUID() };
+  const info = { nodeVersion: { ...nodeVersion }, forks: { referenceBlockRoom10: FORK, nonceEnforcement: FORK } };
+  if (commit !== undefined) Object.assign(info.nodeVersion, { commit, dirty });
+  const owner = bindProofRoute(() => local, chainIdentity, async () => info);
+  const id = n => n.toString(16).padStart(64, '0');
+  const blocks = [], head = 216;
+  let row = previous && JSON.parse(previous);
+  const key = 'dacs/block-progress/v1/' + HASH;
+  const progressJournal = {
+    async get(k) { assert.equal(k, key); return row; },
+    async put(k, value) { assert.equal(k, key); row = value; },
+  };
+  const reads = {
+    endpoint, connection: async () => local.connectionId, failedMatches: () => false,
+    checkRoute: (answer, signal) => owner.checkRoute({ chainIdentity, signal }, answer),
+    async call(message, data) {
+      const ok = response => ({ result: 200, response, extra: null, require_reply: false });
+      switch (message) {
+        case 'getNetworkInfo': return ok(info);
+        case 'getLastBlockNumber': return ok(head);
+        case 'getBlockByNumber': {
+          const n = data.blockNumber;
+          blocks.push(n);
+          if (n === gap && locked) throw Object.assign(new Error('deadline'), { kind: 'timeout' });
+          return ok(n === gap ? null : { number: n, hash: id(n), status: 'confirmed',
+            content: { previousHash: id(n - 1), ordered_transactions: [] } });
+        }
+        case 'getTransactionStatus': return { ...ok({ state: 'unknown', checkedThroughBlock: head }), result: 404, extra: { reason: 'not_found' } };
+        case 'getTxByHash': return { ...ok(null), result: 404, extra: { reason: 'not_found', checkedThroughBlock: head } };
+        case 'getTransactionHistory': return ok([]);
+        default: assert.fail(message);
+      }
+    },
+  };
+  const closingBlock = { number: 200, hash: id(200) };
+  const timeoutProgress = { close: closingBlock, previous: row, context: 'locked', isTimeout: error => error?.kind === 'timeout',
+    async remember() { assert.fail('no listing'); }, async save(value) { row = value; } };
+  const result = proveNeverExecuted({ buyerPayment: true, hash: HASH, signedReference: 100, nonce: 5, address: '0x' + id(600),
+    closingBlock, pins: { network: 'testnet', chainIdentity }, signal: new AbortController().signal, reads,
+    ...(locked ? { fresh: true, timeoutProgress } : { progressJournal }) });
+  if (gap) {
+    await assert.rejects(result, locked ? { kind: 'timeout' } : { code: 'storage_write_fate_unproven' });
+    if (locked) assert.equal(row.prefix.last.number, gap - 6);
+    else if (credit === null) assert.equal(JSON.stringify(row), previous);
+    else assert.equal(row.checked.number, credit);
+  } else assert.deepEqual(await result, { numberUsedBy: null, sameLogicalAddress: false });
+  assert.ok(!JSON.stringify(row).includes(local.connectionId));
+  return { blocks, saved: JSON.stringify(row) };
+}
+
+const paymentRange = from => Array.from({ length: 217 - from }, (_, i) => from + i);
+test('the ordinary buyer payment proof resumes a serialized window with a new connection', async () => {
+  const { saved } = await paymentScan(undefined, 135);
+  assert.deepEqual((await paymentScan(saved)).blocks, paymentRange(119));
+});
+
+test('the buyer reads the block journal written by e796241c', async () => {
+  const saved = JSON.stringify({ checked: { build: 'referenceBlockRoom10:[true,0]:[true,0]', head: 216,
+    number: 119, hash: '77'.padStart(64, '0'), listed: null,
+    binding: '19d87ad59b80f71e3a505ea85fb0f14d00f2247145fdbefb288590e4f3419866' } });
+  const { blocks } = await paymentScan(saved);
+  // Read the old boundary first and account for every earlier block too.
+  assert.deepEqual(blocks, [119, ...paymentRange(100)]);
+  assert.deepEqual(blocks.slice(20), paymentRange(119));
+});
+
+test('the block journal of e796241c gives no credit to a reread that stops before or after its first saved block', async () => {
+  const saved = JSON.stringify({ checked: { build: 'referenceBlockRoom10:[true,0]:[true,0]', head: 216,
+    number: 119, hash: '77'.padStart(64, '0'), listed: null,
+    binding: '19d87ad59b80f71e3a505ea85fb0f14d00f2247145fdbefb288590e4f3419866' } });
+  const early = await paymentScan(saved, 103, { credit: null });
+  assert.deepEqual(early.blocks.slice(0, 2), [119, 100]);
+  const later = await paymentScan(early.saved, 135);
+  assert.deepEqual(later.blocks.slice(0, 2), [119, 100]);
+  assert.notEqual(later.saved, saved);
+  assert.deepEqual((await paymentScan(later.saved)).blocks, paymentRange(119));
+});
+
+test('the buyer reads every block again after its one node reports another build', async () => {
+  const nodeVersion = { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false };
+  const { saved } = await paymentScan(undefined, 135);
+  const interrupted = await paymentScan(saved, 135, { nodeVersion });
+  assert.equal(interrupted.blocks[0], 100);
+  assert.deepEqual((await paymentScan(interrupted.saved, undefined, { nodeVersion })).blocks, paymentRange(119));
+  assert.deepEqual((await paymentScan(interrupted.saved)).blocks, paymentRange(100));
+});
+
+test('a different buyer endpoint or chain requires all blocks', async () => {
+  const { saved } = await paymentScan(undefined, 135);
+  for (const pins of [{ endpoint: 'https://other.invalid/' }, { chainIdentity: 'ab'.repeat(32) }]) {
+    assert.deepEqual((await paymentScan(saved, undefined, pins)).blocks, paymentRange(100));
+  }
+});
+
+for (const locked of [false, true]) test(`buyer resumes only under the same signed profile (locked=${locked})`, async t => {
+  const profile = await windowProfiles(t, 'cd'.repeat(32));
+  const scan = (saved, gap, alternate) => profile(rig => paymentScan(saved, gap, rig.deployment.payload, locked), alternate);
+  const { saved } = await scan(undefined, 135);
+  assert.deepEqual((await scan(saved)).blocks, paymentRange(locked ? 129 : 119));
+  assert.deepEqual((await scan(saved, undefined, true)).blocks, paymentRange(100));
 });

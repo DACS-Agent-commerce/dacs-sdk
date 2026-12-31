@@ -64,7 +64,8 @@ export function passiveNativeWorld({ change, onFetch = () => {}, onFence = () =>
     } };
   let held = false;
   world.source = createDevnetAgreementTransport({ boundary: readOnlyBoundary, expected, journal, now: () => NOW,
-    transportOwner: { getContext: () => ({ ...context }), acquireConnectionFence: async () => {
+    // Under a signed profile the test sets `world.checkRoute`, as a node owner has it.
+    transportOwner: { getContext: () => ({ ...context }), checkRoute: (...request) => world.checkRoute(...request), acquireConnectionFence: async () => {
       await onFence();
       if (held) throw new Error('TEST-double-fence');
       held = true; fences.acquired++;

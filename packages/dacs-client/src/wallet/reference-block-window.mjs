@@ -24,7 +24,7 @@ export function referenceBlockWindow(networkInfo) {
   try {
     const named = networkInfo.nodeVersion.version;
     if (typeof named === 'string') version = named;
-    rule = knownNode(version)?.heights[forkState(networkInfo.forks)] ?? 'unknown';
+    if (version !== null) rule = knownNode(networkInfo.nodeVersion)?.heights[forkState(networkInfo.forks)] ?? 'unknown';
   } catch { /* an answer of another shape is an unknown node */ }
   const surelyAccepted = (signedHeight, head) => isHeight(signedHeight) && isHeight(head)
     && signedHeight <= head && head - signedHeight <= (BLOCKS_BEHIND[rule] ?? -1);
@@ -38,7 +38,7 @@ export function executionWindow() {
 }
 
 /** Whether a node's unchanged `getNetworkInfo` answer names the reference-block rule it enforces. Without it no signed bytes are known to expire. */
-export const namesReferenceBlockRule = networkInfo => ['active', 'inactive'].includes(forkState(networkInfo?.forks ?? {}))
+export const namesReferenceBlockRule = networkInfo => ['room-1', 'room-10'].includes(referenceBlockWindow(networkInfo).rule)
   && !Object.keys(networkInfo.forks).some(name => name.startsWith('referenceBlockRoom') && name !== 'referenceBlockRoom10');
 
 /** The last block that can run bytes signed at `signedHeight` and confirmed under `confirmedHeight`, if any; null for bytes that name no block. */
@@ -67,7 +67,7 @@ export function neverAppliesAgain(networkInfo, blockNumber) {
 
 // The height from which the fork that the table names as `member` for this node's version is reported active; null without one.
 function activeFrom(networkInfo, member) {
-  const { rule, version } = referenceBlockWindow(networkInfo), name = rule === 'unknown' ? null : knownNode(version)[member];
+  const { rule } = referenceBlockWindow(networkInfo), name = rule === 'unknown' ? null : knownNode(networkInfo.nodeVersion)?.[member] ?? null;
   const fork = name !== null && Object.hasOwn(networkInfo.forks, name) ? networkInfo.forks[name] : null;
   return fork?.activated === true && isHeight(fork.activationHeight) ? fork.activationHeight : null;
 }

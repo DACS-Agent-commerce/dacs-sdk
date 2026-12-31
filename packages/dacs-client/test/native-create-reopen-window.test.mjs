@@ -1,7 +1,8 @@
+import { nodeDrop } from '../../../test/helpers/dropped-status.mjs';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { test } from 'node:test';
-import { QUALIFIED_LEGACY_ROOM1_COMMIT } from '@kynesyslabs/dacs/substrate';
+import { QUALIFIED_LEGACY_ROOM1_COMMIT, SAFETY_MARGIN_BLOCKS } from '@kynesyslabs/dacs/substrate';
 import { createReferenceBlockNode } from '../../../test/helpers/reference-block-node.mjs';
 import { signedCreateContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 
@@ -202,4 +203,69 @@ test('two zero counts with different send times keep a seller CREATE held across
   assert.equal(signatures, 0);
   assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 0 });
   assert.deepEqual(await c.journal.entries(), before);
+});
+
+test('a five-member dropped commitment enforces the margin, allows at most one send per mark, and never signs again', async t => {
+  // Inside safety margin (head + SAFETY_MARGIN_BLOCKS === end) refuses five-member drop; old form is unchanged.
+  {
+    const { c, node, tx, recover } = await droppedCommitment(t);
+    node.head = 12 - SAFETY_MARGIN_BLOCKS; // signedAt=1, end=12, 7+5=12
+    node.status = nodeDrop(node.head);
+    assert.equal((await recover()).reason, 'write_not_clearly_unknown');
+    assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+    assert.equal((await c.journal.get(c.world.laneKey)).closing, undefined);
+    // Repeated five-member drop at same height still holds and signs nothing.
+    assert.equal((await recover()).reason, 'write_not_clearly_unknown');
+    assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+    assert.deepEqual(c.world.sent.broadcasts, [tx.hash]);
+  }
+  // Once per mark: crash after saving storageWriteResends blocks any second send across restart.
+  {
+    const { c, node, tx } = await droppedCommitment(t);
+    const origSign = c.world.wallet.signHex.bind(c.world.wallet);
+    const signTx = t.mock.method(c.world.wallet, 'signHex');
+    const recoverOnly = () => c.world.capability.recoverStorageWrite({ signedTransaction: tx, signRpc: async m => origSign(m) });
+    node.status = nodeDrop(node.head);
+    c.putFault = (_key, value) => { if (value.storageWriteResends === 1) c.stopped = true; return false; };
+    assert.equal((await recoverOnly()).reason, 'not_sent_again');
+    c.stopped = false;
+    c.putFault = null;
+    c.restart();
+    c.elapsedMs += 100 * gap;
+    assert.equal((await recoverOnly()).reason, 'not_sent_again');
+    assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 1 });
+    assert.equal(signTx.mock.callCount(), 0);
+    assert.equal((await c.journal.get(c.world.laneKey)).storageWriteResends, 1);
+    assert.equal((await c.journal.get(c.world.laneKey)).closing, undefined);
+  }
+  // Failed confirmation after saving storageWriteTries consumes the mark and blocks immediate retry.
+  {
+    const { c, node, tx, recover } = await droppedCommitment(t);
+    node.status = nodeDrop(node.head);
+    c.nodeHook = message => { if (message === 'confirmTx') throw new Error('TEST-confirm-down'); };
+    assert.equal((await recover()).reason, 'not_sent_again');
+    c.nodeHook = null;
+    assert.equal((await recover()).reason, 'resend_not_due');
+    assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 1 });
+    assert.equal((await c.journal.get(c.world.laneKey)).storageWriteTries.count, 1);
+  }
+  // Five-member drop alone and repeated leaves rows open/retained and sends exact bytes once.
+  {
+    const { c, node, tx } = await droppedCommitment(t);
+    const origSign = c.world.wallet.signHex.bind(c.world.wallet);
+    const signTx = t.mock.method(c.world.wallet, 'signHex');
+    const recoverOnly = () => c.world.capability.recoverStorageWrite({ signedTransaction: tx, signRpc: async m => origSign(m) });
+    node.status = nodeDrop(node.head);
+    const broadcasts = [];
+    c.nodeHook = (message, call) => { if (message === 'broadcastTx') broadcasts.push(call.data.response.data.transaction); };
+    assert.equal((await recoverOnly()).reason, 'sent_again');
+    assert.deepEqual(broadcasts, [tx]);
+    c.elapsedMs += 100 * gap;
+    assert.equal((await recoverOnly()).reason, 'not_sent_again');
+    assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 });
+    assert.equal(signTx.mock.callCount(), 0);
+    const lane = await c.journal.get(c.world.laneKey);
+    assert.equal(lane.closing, undefined);
+    assert.equal(lane.hash, tx.hash);
+  }
 });

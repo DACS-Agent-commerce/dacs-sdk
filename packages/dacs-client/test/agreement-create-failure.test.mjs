@@ -788,10 +788,38 @@ test('the absence check stays on the connection that confirmed the failed CREATE
       if (message === 'searchStoragePrograms') { listed = true; return []; }
       return node.readSpend({ message, data });
     },
+    checkRoute: async () => binding.connectionId,
     fetchImpl: node.fetch, timeoutMs: 1000, saveIntent: () => assert.fail('intent save'), saveLane: () => assert.fail('lane save'),
   }), /unproven/);
   assert.deepEqual(reads, ['getTxByHash', 'getNetworkInfo', 'searchStoragePrograms']);
   assert.deepEqual(await journal.get(intent), row);
+});
+
+test('a failed CREATE is not released when the route check answers with another connection', async t => {
+  const { releaseFailedAgreement } = await import('../src/wallet/failed-agreement-create.mjs');
+  const { w, id, tx, intent, proof } = await failedOrder(t);
+  const plan = { ...await w.planOf(id), authorizedTransaction: tx };
+  const row = await w.journal.get(intent), { journal, node } = w, { pins } = w.source;
+  const binding = { ...pins, connectionId: 'original' };
+  for (const lostAt of [1, 2]) {
+    let checks = 0;
+    await assert.rejects(releaseFailedAgreement({ plan, journal }, {
+      journal, pins, row, latest: row, binding, recover: async () => binding, context: async () => binding,
+      readStatus: async () => proof.status, failedInBlock: () => true,
+      failedStorageWrite: async (_hash, _row, _binding, _status, _body, _kept, observe) => {
+        observe({ hash: blockHash });
+        return { disposition: 'failed' };
+      },
+      node: async (message, data) => message === 'searchStoragePrograms' ? [] : node.readSpend({ message, data }),
+      checkRoute: async () => {
+        if (++checks === lostAt) throw new Error('The proof connection changed');
+        return binding.connectionId;
+      },
+      fetchImpl: node.fetch, timeoutMs: 1000, saveIntent: () => assert.fail('intent save'), saveLane: () => assert.fail('lane save'),
+    }), /proof connection changed/);
+    assert.equal(checks, lostAt);
+    assert.deepEqual(await journal.get(intent), row);
+  }
 });
 
 // Keep the same name answer across the initial plan, a failed block and a restart.

@@ -1771,3 +1771,27 @@ test('two processes resume the same retained evidence with one signature and one
   assert.deepEqual([wallet.signatures, ...answers.map(answer => answer.signatures)], [1, 0, 0]);
   assert.deepEqual(chain.broadcasts.map(tx => JSON.stringify(tx)), [kept.signedTransaction]);
 });
+
+test('a change to the reviewed build saves a new evidence close without settling the approval', async () => {
+  const r = await signedOnce({ before: dropped });
+  r.chain.head = CLOSE_AT;
+  assert.deepEqual(await r.state(), PENDING);
+  const old = await closedMark(r.wallet), counts = r.counts();
+  const info = await r.chain.handle({ method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] });
+  const commit = '6efbaae1d337adc89009955b59585dc25bee568a';
+  info.response.nodeVersion = { version: '1.0.0-rc.35', commit, dirty: true };
+  r.chain.reply = message => message === 'getNetworkInfo' ? info : undefined;
+  r.chain.head = OVER;
+  assert.deepEqual(await r.state(), PENDING);
+  assert.deepEqual(await closedMark(r.wallet), old);
+  info.response.nodeVersion.dirty = false;
+  assert.deepEqual(await r.state(), PENDING);
+  assert.deepEqual(await closedMark(r.wallet), { build: '1.0.0-rc.35@' + commit, block: { number: OVER, hash: r.chain.blockHash(OVER) } });
+  r.chain.head += 15;
+  assert.deepEqual(await r.state(), PENDING);
+  assert.equal(settlements(r.wallet, 'released'), 0);
+  r.chain.head++;
+  assert.deepEqual(await r.state(), NEVER);
+  assert.equal(settlements(r.wallet, 'released'), 1);
+  assert.deepEqual(r.counts(), counts);
+});

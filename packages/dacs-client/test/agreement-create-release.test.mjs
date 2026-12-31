@@ -758,8 +758,8 @@ for (const copy of ['call', 'wallet']) {
     const { requestHash, referenceBlock } = await w.journal.get(key);
     let exclusive = false, checks = 0;
     const retire = () => {
-      const { pins, journal, observeBinding, readRpc, binding } = w.source;
-      const sourceCapability = Object.freeze({ pins, journal, observeBinding, readRpc, binding, transportBinding: w.source.transportBinding });
+      const { pins, journal, checkRoute, observeBinding, readRpc, binding } = w.source;
+      const sourceCapability = Object.freeze({ pins, journal, checkRoute, observeBinding, readRpc, binding, transportBinding: w.source.transportBinding });
       registerHeldTransportFacade(sourceCapability, w.source);
       return retireUnsentAgreementCreate({ network: pins.network, rpcUrl: pins.endpoint, journal: w.journal, sourceCapability,
         readAgreementDelivery: () => assert.fail('delivery belongs to the purchase transaction') },
@@ -785,6 +785,41 @@ for (const copy of ['call', 'wallet']) {
     assert.deepEqual([w.wallet.requests, w.node.broadcasts], [1, 0]);
   });
 }
+
+// The wallet record is read by the transport itself; its case is the connection switch between the own window and the closing proof.
+test('a read-only purchase source on another connection keeps the call record held and unchanged', async t => {
+  const { registerHeldTransportFacade } = await import('../src/wallet/devnet-native-transport.mjs');
+  const { retireUnsentAgreementCreate } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
+  const { w, id, key, plan } = await ownWalletPurchase(t);
+  const { referenceBlock } = await w.journal.get(key);
+  let lost = false, routeChecks = 0;
+  const retire = () => {
+    const { pins, journal, observeBinding, readRpc, binding, transportBinding } = w.source;
+    const checkRoute = async (...request) => {
+      routeChecks++;
+      if (lost) throw new Error('The proof connection changed');
+      return w.source.checkRoute(...request);
+    };
+    const sourceCapability = Object.freeze({ pins, journal, checkRoute, observeBinding, readRpc, binding, transportBinding });
+    registerHeldTransportFacade(sourceCapability, w.source);
+    return retireUnsentAgreementCreate({ network: pins.network, rpcUrl: pins.endpoint, journal: w.journal, sourceCapability,
+      readAgreementDelivery: () => assert.fail('delivery belongs to the purchase transaction') },
+    { writer: plan.writer, logicalAddress: plan.logicalAddress, agreementHash: plan.hash }, () => true);
+  };
+  w.node.head = referenceBlock + EXECUTION_WINDOW_BLOCKS;
+  await assert.rejects(retire(), HELD_CALL);
+  w.reopen();
+  w.node.head += EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS;
+  const saved = await w.journal.get(key);
+  lost = true; routeChecks = 0;
+  await assert.rejects(retire());
+  assert.ok(routeChecks > 0, 'the route check was asked');
+  assert.deepEqual(await w.journal.get(key), saved);
+  assert.deepEqual(await w.planOf(id), plan);
+  lost = false;
+  assert.deepEqual(await retire(), { retired: true });
+  assert.deepEqual([w.wallet.requests, w.node.broadcasts], [1, 0]);
+});
 
 for (const copy of ['call', 'wallet']) {
   test(`retirement and the next purchase require the saved block and hash of the ${copy} after restart`, async t => {

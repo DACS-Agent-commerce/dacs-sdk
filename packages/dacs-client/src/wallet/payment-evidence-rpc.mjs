@@ -1,4 +1,5 @@
 import { sha256Hex } from '@kynesyslabs/dacs';
+import { sellerWriteDroppedThrough } from '@kynesyslabs/dacs/substrate';
 import { activeRig } from '../util/network-selection.mjs';
 import { emptyOrNull } from '../util/node-read-envelope.mjs';
 import { rpcEnvelope, storageWriteAccountNonce, storageWriteConfirmationMatches } from '../devnet-demo/storage-write-recovery.mjs';
@@ -8,7 +9,7 @@ import { confirmationTransaction, hasKeys } from './payload-helpers.mjs';
 import { refuse, isHeight } from './payment-evidence-intake.mjs';
 import { referenceBlockWindow } from './reference-block-window.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
-import { EXECUTION_WINDOW_BLOCKS } from './storage-write-fate.mjs';
+import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS } from './storage-write-fate.mjs';
 
 export const RETAINED_INVALID = 'retained_transaction_invalid';
 const NODE_REPLY_MAX_BYTES = 4 * 1024 * 1024;
@@ -65,6 +66,7 @@ export function createPaymentEvidenceRpc({ demos, journal, pins, owner, fetchImp
     const answer = await post({ method: 'nodeCall', params: [{ message, data }] }, {}, signal);
     signal.throwIfAborted();
     if (!rpcEnvelope(answer, 200, emptyOrNull)) throw refuse('node_reply_invalid');
+    if (activeRig() && message === 'getNetworkInfo') await owner.checkRoute({ chainIdentity: pins.chainIdentity, signal }, answer.response);
     return answer.response;
   }
 
@@ -111,33 +113,34 @@ export function createPaymentEvidenceRpc({ demos, journal, pins, owner, fetchImp
   async function requireResend(tx, held, confirmedAt, signal) {
     const { window, rule, head, bounded, end } = await resendWindow(tx, held, signal);
     if (!bounded && !window.surelyAccepted(confirmedAt, head)) throw refuse(RETAINED_INVALID);
-    await requireAbsence(tx, head, bounded, signal);
+    const fiveEnd = Math.min(end, tx.content.reference_block + EXECUTION_WINDOW_BLOCKS - SAFETY_MARGIN_BLOCKS);
+    let latestFive = await requireAbsence(tx, head, bounded, signal);
+    if (bounded && latestFive && head >= fiveEnd) throw refuse(RETAINED_INVALID);
     // Keep the original boundary even if this confirmation advances the saved reference.
     const checkHead = async () => {
       const current = referenceBlockWindow(await nodeRead('getNetworkInfo', {}, signal));
       if (current.version !== window.version || current.rule !== rule) throw refuse(RETAINED_INVALID);
       const latest = await nodeRead('getLastBlockNumber', {}, signal);
       if (!isHeight(latest) || latest < head || (bounded ? latest >= end : !window.surelyAccepted(confirmedAt, latest))) throw refuse(RETAINED_INVALID);
-      await requireAbsence(tx, latest, bounded, signal);
+      latestFive = (await requireAbsence(tx, latest, bounded, signal)) || latestFive;
       if (bounded) {
+        const limit = latestFive ? fiveEnd : end;
         const after = await nodeRead('getLastBlockNumber', {}, signal);
-        if (!isHeight(after) || after < latest || after >= end) throw refuse(RETAINED_INVALID);
+        if (!isHeight(after) || after < latest || after >= limit) throw refuse(RETAINED_INVALID);
       }
     };
-    return { checkHead, finalDispatch: !bounded };
+    return { checkHead, finalDispatch: !bounded, requireFinal: () => latestFive };
   }
   async function requireAbsence({ hash, content }, head, bounded, signal) {
     const lookup = message => post({ method: 'nodeCall', params: [{ message, data: { hash } }] }, {}, signal);
     const status = await lookup('getTransactionStatus'), body = await lookup('getTxByHash');
-    const dropped = rpcEnvelope(status, 200, emptyOrNull) && hasKeys(status.response, ['state']) && status.response.state === 'dropped'
-      && rpcEnvelope(body, 404, extra => hasKeys(extra, ['reason', 'checkedThroughBlock']) && extra.reason === 'not_found'
-        && isHeight(extra.checkedThroughBlock) && extra.checkedThroughBlock >= head) && body.response === null;
     // Two empty indexes do not establish that the node dropped this dispatch.
-    if (!dropped) throw refuse(RETAINED_INVALID);
+    if (!sellerWriteDroppedThrough(status, body, head)) throw refuse(RETAINED_INVALID);
     if (!bounded) {
       const number = storageWriteAccountNonce(await nodeRead('getAddressNonce', { address: signer }, signal));
       if (number !== content.nonce - 1) throw refuse(RETAINED_INVALID);
     }
+    return Object.hasOwn(status.response, 'reason');
   }
 
   return { assertApprovalCovers, fetchPinned, post, withSendLocks, execute, nodeRead, paymentEvidenceConfirmationMatches, confirmRetained, resendWindow, requireAbsence, requireResend };

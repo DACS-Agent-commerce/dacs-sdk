@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { windowVersion } from '@kynesyslabs/dacs/substrate';
+import { savedWindowBuild } from '@kynesyslabs/dacs/substrate';
 import { canonicalize, contentHash, decodeDemosCommittedInclusion, sha256Hex } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { journalDomains } from '../wallet/journal-identity.mjs';
@@ -37,7 +37,7 @@ export const CLOSE_REQUIRED = 'close-required';
 // can record a consumed nonce and a null closing block. Reuse requires the window.
 async function earlierEnd(source, row, nonce) {
   const { signedTransaction: tx, failure, closing } = row, c = tx.content;
-  if (!windowVersion(closing?.build) || !failure || failure.supersededByHash !== undefined || failure.withheld || failure.unsent
+  if (!savedWindowBuild(closing?.build) || !failure || failure.supersededByHash !== undefined || failure.withheld || failure.unsent
     || c.nonce < 1 || c.nonce > nonce || (c.nonce === nonce && failure.usedByFailure === true) || row.nonce !== c.nonce
     || row.receipt || sha256Hex(JSON.stringify(c)) !== tx.hash) return false;
   if (c.type === 'storageProgram') return endedWrite(source, tx);

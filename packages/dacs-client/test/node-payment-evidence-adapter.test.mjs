@@ -1,3 +1,5 @@
+import { nodeDrop } from '../../../test/helpers/dropped-status.mjs';
+import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS } from '@kynesyslabs/dacs/substrate';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -815,8 +817,8 @@ test("signCreate signs the journal's three-member projection with one signature 
 
 // Keep the first dispatch out of the block. The indexes then cover the same head
 // for this hash on both reads, including the last read under the send locks.
-async function retryWorld(t) {
-  const w = await replayWorld(t);
+async function retryWorld(t, options) {
+  const w = await replayWorld(t, options);
   Object.assign(w.node, { version: '1.0.0-rc.33', room10: true });
   return w;
 }
@@ -1966,4 +1968,221 @@ test('a native signature after ahead approval keeps its number through the evide
   assert.equal(w.signsInsideSign, before);
   assert.equal(w.node.broadcasts.length, 0);
   assert.equal((await recordOf(w)).active, null);
+});
+
+test('a five-member dropped SettlementEvidence enforces the safety margin, sets finalDispatch before send, and never releases or re-signs', async t => {
+  const dropWith = (w, signed, onCheckHead) => {
+    const now = w.clock.now() + 5000;
+    w.clock.now = () => now;
+    let confirmed = false;
+    const state = { drops: 0 };
+    w.reply = async row => {
+      if (messageOf(row) === 'confirmTx') { confirmed = true; return; }
+      const { message, data } = row.body.params[0];
+      if (data?.hash !== signed.txHash || w.node.applied.has(signed.txHash)) return;
+      if (message === 'getTransactionStatus') {
+        if (confirmed) { state.drops++; onCheckHead?.(); }
+        return responseOf(confirmed ? ok(nodeDrop(w.node.head))
+          : { result: 404, response: { state: 'unknown', checkedThroughBlock: w.node.head }, require_reply: false, extra: { reason: 'not_found' } });
+      }
+      if (message === 'getTxByHash') return responseOf({ result: 404, response: null, require_reply: false,
+        extra: { reason: 'not_found', checkedThroughBlock: w.node.head } });
+    };
+    return state;
+  };
+  // Margin gate: inside margin refuses; old form is unchanged at same height.
+  {
+    const w = await retryWorld(t), signed = await signIn(w, evidenceInput(w));
+    const end = JSON.parse(signed.signedTransaction).content.reference_block + EXECUTION_WINDOW_BLOCKS;
+    keepBroadcastsOffChain(w);
+    await broadcastIn(w, signed);
+    w.node.head = end - SAFETY_MARGIN_BLOCKS;
+    const d = dropWith(w, signed);
+    const before = await recordOf(w);
+    await assert.rejects(broadcastIn(w, signed), { code: 'retained_transaction_invalid' });
+    await assert.rejects(broadcastIn(w, signed), { code: 'retained_transaction_invalid' });
+    assert.equal(d.drops, 2);
+    assert.deepEqual(await recordOf(w), before);
+    assert.deepEqual([w.signsInsideSign, w.node.broadcasts.length, w.approval.settlements.length], [1, 1, 0]);
+    // Old form still allowed at the same height.
+    prepareRetry(w, signed);
+    await broadcastIn(w, signed);
+    assert.deepEqual([w.signsInsideSign, w.node.broadcasts.length, w.approval.settlements.length], [1, 2, 0]);
+  }
+  // Margin gate inside checkHead when head advances into margin after initial check.
+  {
+    const w = await retryWorld(t), signed = await signIn(w, evidenceInput(w));
+    const end = JSON.parse(signed.signedTransaction).content.reference_block + EXECUTION_WINDOW_BLOCKS;
+    keepBroadcastsOffChain(w);
+    await broadcastIn(w, signed);
+    w.node.head = end - SAFETY_MARGIN_BLOCKS - 1;
+    let seen = 0;
+    const d = dropWith(w, signed, () => { if (++seen === 2) w.node.head = end - SAFETY_MARGIN_BLOCKS; });
+    await assert.rejects(broadcastIn(w, signed), { code: 'retained_transaction_invalid' });
+    assert.equal(d.drops, 2);
+    assert.deepEqual([w.signsInsideSign, w.node.broadcasts.length, w.approval.settlements.length], [1, 1, 0]);
+  }
+  // Once per mark: five-member drop on bounded build sets finalDispatch before broadcastTx; crash after mark blocks retry; failed confirm sends 0.
+  {
+    const w = await retryWorld(t), signed = await signIn(w, evidenceInput(w));
+    keepBroadcastsOffChain(w);
+    await broadcastIn(w, signed);
+    // Failed confirmation sends nothing.
+    dropWith(w, signed);
+    replyFor(w, 'confirmTx', () => { throw new Error('TEST-confirm-down'); });
+    await assert.rejects(broadcastIn(w, signed), { code: 'outcome_unknown' });
+    assert.equal(w.node.broadcasts.length, 1);
+    assert.equal((await recordOf(w)).active.finalDispatch, undefined);
+    // Now allow confirm, crash right after finalDispatch is saved (before broadcastTx).
+    let crashed = false, targetHash = null;
+    const w2 = await retryWorld(t, { journalWrap: journal => new Proxy(journal, { get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (key === 'put') return async (storedKey, storedValue) => {
+        await Reflect.apply(value, target, [storedKey, storedValue]);
+        if (targetHash && storedKey.startsWith(RECORD_KEY_PREFIX) && storedValue?.active?.finalDispatch === targetHash && !crashed) {
+          crashed = true;
+          throw new Error('TEST-crash-after-mark');
+        }
+      };
+      if (key === 'get') return storedKey => {
+        if (crashed && storedKey.startsWith(RECORD_KEY_PREFIX)) throw new Error('TEST-process-stopped');
+        return Reflect.apply(value, target, [storedKey]);
+      };
+      return typeof value === 'function' ? value.bind(target) : value;
+    } }) });
+    const signed2 = await signIn(w2, evidenceInput(w2));
+    targetHash = signed2.txHash;
+    keepBroadcastsOffChain(w2);
+    await broadcastIn(w2, signed2);
+    dropWith(w2, signed2);
+    await assert.rejects(broadcastIn(w2, signed2), { code: 'signer_reservation_uncertain' });
+    assert.equal(crashed, true);
+    assert.equal(w2.node.broadcasts.length, 1);
+    crashed = false; // process restarts cleanly and reads persisted journal
+    await w2.restart();
+    assert.equal((await recordOf(w2)).active.finalDispatch, signed2.txHash);
+    await assert.rejects(broadcastIn(w2, signed2), { code: 'retained_transaction_invalid' });
+    assert.deepEqual([w2.signsInsideSign, w2.node.broadcasts.length, w2.approval.settlements.length], [1, 1, 0]);
+    assert.equal((await recordOf(w2)).active.signed.closed, undefined);
+  }
+});
+
+test('a five-member dropped SettlementEvidence counts its margin from the signed reference block even when a later reference is saved', async t => {
+  const setup = async savedOffset => {
+    const w = await retryWorld(t), signed = await signIn(w, evidenceInput(w));
+    const signedAt = JSON.parse(signed.signedTransaction).content.reference_block;
+    const saved = signedAt + savedOffset, fiveEnd = signedAt + EXECUTION_WINDOW_BLOCKS - SAFETY_MARGIN_BLOCKS;
+    assert.ok(saved > signedAt && saved < fiveEnd, 'saved reference lies above signed and inside the signed margin');
+    const offChain = row => responseOf({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: row.body.params[0].data.response.data.transaction.hash, disposition: 'mempool' } });
+    w.reply = row => {
+      if (messageOf(row) === 'confirmTx') return responseOf(successfulConfirmation(row.body.params[0].data, { reference_block: saved }));
+      if (messageOf(row) === 'broadcastTx') return offChain(row);
+    };
+    await broadcastIn(w, signed);
+    assert.equal(w.node.applied.has(signed.txHash), false);
+    assert.equal((await recordOf(w)).active.signed.referenceBlock, saved);
+    assert.equal((await recordOf(w)).active.finalDispatch, undefined);
+    return { w, signed, saved, fiveEnd, offChain };
+  };
+  const dropRetry = (w, signed, saved, offChain) => {
+    const now = w.clock.now() + 5000;
+    w.clock.now = () => now;
+    let confirmed = false;
+    const state = { drops: 0 };
+    w.reply = row => {
+      if (messageOf(row) === 'confirmTx') {
+        confirmed = true;
+        return responseOf(successfulConfirmation(row.body.params[0].data, { reference_block: saved }));
+      }
+      if (messageOf(row) === 'broadcastTx') return offChain(row);
+      const { message, data } = row.body.params[0];
+      if (data?.hash !== signed.txHash || w.node.applied.has(signed.txHash)) return;
+      if (message === 'getTransactionStatus') {
+        if (confirmed) state.drops++;
+        return responseOf(confirmed ? ok(nodeDrop(w.node.head))
+          : { result: 404, response: { state: 'unknown', checkedThroughBlock: w.node.head }, require_reply: false, extra: { reason: 'not_found' } });
+      }
+      if (message === 'getTxByHash') return responseOf({ result: 404, response: null, require_reply: false,
+        extra: { reason: 'not_found', checkedThroughBlock: w.node.head } });
+    };
+    return state;
+  };
+  // Head at the signed limit (fiveEnd): refused, nothing sent.
+  {
+    const { w, signed, saved, fiveEnd, offChain } = await setup(5);
+    w.node.head = fiveEnd;
+    const before = await recordOf(w);
+    const d = dropRetry(w, signed, saved, offChain);
+    await assert.rejects(broadcastIn(w, signed), { code: 'retained_transaction_invalid' });
+    assert.equal(d.drops, 1);
+    assert.deepEqual(await recordOf(w), before);
+    assert.deepEqual([w.signsInsideSign, w.node.broadcasts.length, w.approval.settlements.length], [1, 1, 0]);
+  }
+  // Head one block inside the signed limit (fiveEnd - 1): sent once with the final mark.
+  {
+    const { w, signed, saved, fiveEnd, offChain } = await setup(5);
+    w.node.head = fiveEnd - 1;
+    const d = dropRetry(w, signed, saved, offChain);
+    assert.deepEqual(await broadcastIn(w, signed), { status: 'accepted', txHash: signed.txHash });
+    assert.equal(d.drops, 2);
+    assert.equal((await recordOf(w)).active.finalDispatch, signed.txHash);
+    assert.deepEqual(w.node.broadcasts.map(tx => JSON.stringify(tx)), [signed.signedTransaction, signed.signedTransaction]);
+    assert.deepEqual([w.signsInsideSign, w.node.broadcasts.length, w.approval.settlements.length], [1, 2, 0]);
+    dropRetry(w, signed, saved, offChain);
+    await assert.rejects(broadcastIn(w, signed), { code: 'retained_transaction_invalid' });
+    assert.equal(w.node.broadcasts.length, 2);
+  }
+});
+
+test('a five-member drop at the first read followed by the old form at the last read keeps the margin and final mark', async t => {
+  const mixedDrop = (w, signed, onFirstDrop) => {
+    const now = w.clock.now() + 5000;
+    w.clock.now = () => now;
+    let confirmed = false, drops = 0;
+    w.reply = row => {
+      if (messageOf(row) === 'confirmTx') { confirmed = true; return; }
+      const { message, data } = row.body.params[0];
+      if (data?.hash !== signed.txHash || w.node.applied.has(signed.txHash)) return;
+      if (message === 'getTransactionStatus') {
+        if (!confirmed) return responseOf({ result: 404, response: { state: 'unknown', checkedThroughBlock: w.node.head }, require_reply: false, extra: { reason: 'not_found' } });
+        const reply = ++drops === 1 ? nodeDrop(w.node.head) : { state: 'dropped' };
+        if (drops === 1) onFirstDrop?.();
+        return responseOf(ok(reply));
+      }
+      if (message === 'getTxByHash') return responseOf({ result: 404, response: null, require_reply: false,
+        extra: { reason: 'not_found', checkedThroughBlock: w.node.head } });
+    };
+    return () => drops;
+  };
+  // Margin holds when head advances to the margin boundary between the five-member first read and the old-form last read.
+  {
+    const w = await retryWorld(t), signed = await signIn(w, evidenceInput(w));
+    const end = JSON.parse(signed.signedTransaction).content.reference_block + EXECUTION_WINDOW_BLOCKS;
+    keepBroadcastsOffChain(w);
+    await broadcastIn(w, signed);
+    w.node.head = end - SAFETY_MARGIN_BLOCKS - 1;
+    const before = await recordOf(w);
+    const drops = mixedDrop(w, signed, () => { w.node.head = end - SAFETY_MARGIN_BLOCKS; });
+    await assert.rejects(broadcastIn(w, signed), { code: 'retained_transaction_invalid' });
+    assert.equal(drops(), 2);
+    assert.deepEqual(await recordOf(w), before);
+    assert.deepEqual([w.signsInsideSign, w.node.broadcasts.length, w.approval.settlements.length], [1, 1, 0]);
+  }
+  // Final mark holds when the head stays inside the margin and the last read falls back to the old form.
+  {
+    const w = await retryWorld(t), signed = await signIn(w, evidenceInput(w));
+    const end = JSON.parse(signed.signedTransaction).content.reference_block + EXECUTION_WINDOW_BLOCKS;
+    keepBroadcastsOffChain(w);
+    await broadcastIn(w, signed);
+    w.node.head = end - SAFETY_MARGIN_BLOCKS - 1;
+    const drops = mixedDrop(w, signed);
+    assert.deepEqual(await broadcastIn(w, signed), { status: 'accepted', txHash: signed.txHash });
+    assert.equal(drops(), 2);
+    assert.equal((await recordOf(w)).active.finalDispatch, signed.txHash);
+    assert.deepEqual(w.node.broadcasts.map(tx => JSON.stringify(tx)), [signed.signedTransaction, signed.signedTransaction]);
+    assert.deepEqual([w.signsInsideSign, w.node.broadcasts.length, w.approval.settlements.length], [1, 2, 0]);
+    prepareRetry(w, signed);
+    await assert.rejects(broadcastIn(w, signed), { code: 'retained_transaction_invalid' });
+    assert.equal(w.node.broadcasts.length, 2);
+  }
 });
