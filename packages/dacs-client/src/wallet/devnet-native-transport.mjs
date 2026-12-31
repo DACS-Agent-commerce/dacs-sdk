@@ -23,7 +23,7 @@ import { createRequestChainChecks } from './request-chain-check.mjs';
 import { verifyDemosSignature } from '../signatures.mjs';
 import { readTransactionSignaturePrefix } from '../dacs/transaction-signature-domain.mjs';
 import { closingVersion, readOwnerPrograms, sellerWriteDroppedThrough } from '@kynesyslabs/dacs/substrate';
-import { executionWindow, lastRunBlock, namesReferenceBlockRule, neverAppliesAgain, referenceBlockWindow } from './reference-block-window.mjs';
+import { executionWindow, failureUsesNumber, lastRunBlock, namesReferenceBlockRule, neverAppliesAgain, referenceBlockWindow } from './reference-block-window.mjs';
 import { canonicalChainIdentity, createEffectHistory, isNativeWalletLaneKey, matchesPaymentPair, nativeWalletLaneKey } from './effect-history.mjs';
 import { createRecoveryHistoryReady } from './effect-boundary.mjs';
 import { assertCurrentAuthorization, currentPassContext, insideEffectPass, notifyConnectionReleased, runInPassContext } from './pass-context.mjs';
@@ -40,7 +40,7 @@ import { retiringAgreement } from './signed-create-retirement.mjs';
 import { MISSING_CLOSING_BUILD, withOpenCreate } from './key-calls.mjs';
 import { LISTING_SIGNED_HELD } from './withheld-reopen-grants.mjs';
 import { authorityLabel } from '../dacs/tp1-authority-token.mjs';
-import { createDemosChainReader, nonceFromNode, nodeProjectedNonce } from '../dacs/chain.mjs';
+import { createDemosChainReader, nonceFromNode, nodeProjectedNonce, onlyWriteAtNonce } from '../dacs/chain.mjs';
 import { decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, withSignedReferenceBlock, withoutDemosFailureText } from '@kynesyslabs/dacs';
 import { observedTransaction, withDisposition, withTransaction } from '../dacs/transfer-record.mjs';
 import { observePayDemTransferCore } from '@kynesyslabs/dacs/seller';
@@ -1629,7 +1629,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const again=await readStatus(hash),tx=await node('getTxByHash',{hash});
     const same=failedInBlock(again) && again.blockNumber===status.blockNumber && tx?.hash===hash && tx.status==='failed' && tx.blockNumber===status.blockNumber
       && await nativeExecutionMatches(tx,r.signedTransaction,hash) && (await context()).connectionId===binding.connectionId;
-    return same ? info : null;
+    return same ? { info,blockHash:tx.blockHash } : null;
   }
   const listedInBlock=async(hash,blockNumber,failure)=>{
     const block=await node('getBlockByNumber',{blockNumber}).catch(()=>null);
@@ -1641,13 +1641,20 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       { code:FATE_UNPROVEN,cause:new Error(MISSING_CLOSING_BUILD) });
   }
   async function releaseFailedPayment({ address,r,status,binding,latest }) {
-    const { hash }=r,atNumber=[],required={},info=await otherSignedWrite(address,r,atNumber,required) ? null : await failedForGood(r,status,binding);
-    if(info===null){
+    const { hash }=r,atNumber=[],required={},match=await otherSignedWrite(address,r,atNumber,required) ? null : await failedForGood(r,status,binding);
+    if(match===null){
       if(!(await listedInBlock(hash,status.blockNumber)))return {disposition:'pending',hash,nonce:r.nonce,noResend:true};
       return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:false};
     }
     const block=await node('getBlockByNumber',{blockNumber:status.blockNumber});
     if(!includedInBlock(block,hash,status.blockNumber) || typeof block.hash!=='string' || !HASH.test(block.hash))fail('readback_unverified','the failed native transfer needs a confirmed block and its hash');
+    const { info,blockHash }=match,used=failureUsesNumber(info,status.blockNumber);
+    // Before saving the first intent, check the wallet fence and read the block listing a second time.
+    if(r.stage===undefined && ((blockHash!==undefined && blockHash!==block.hash)
+        || (used && !await onlyWriteAtNonce(node,{address,nonce:r.nonce,hash,blockNumber:status.blockNumber}))
+        || nonceFromNode(await node('getAddressNonce',{address}))!==(used ? r.nonce : r.nonce-1)
+        || !await listedInBlock(hash,status.blockNumber,{blockNumber:status.blockNumber,blockHash:block.hash})))
+      return {disposition:'pending',hash,nonce:r.nonce,noResend:true};
     const saved=r.closing?.failure ?? r.failure;
     if(saved?.blockHash && (saved.blockNumber!==status.blockNumber || saved.blockHash!==block.hash))return {disposition:'pending',hash,nonce:r.nonce,noResend:true};
     const end=await confirmedFailure(info,block,atNumber,binding,{node,context,recover:binder.recover});
@@ -1843,6 +1850,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             await retain(intent(hash),{ ...unissued,stage:'observed',receipt,networkBinding:binding });
             return { disposition:'included',receipt,noResend:true };
           }
+          if(agreement && unissued.signedTransaction.content.type==='native' && failedInBlock(status)
+              && Number.isSafeInteger(failedNonceFence) && failedNonceFence>=0 && unissued.nonce===failedNonceFence+1)
+            return releaseFailedPayment({ address,r:unissued,status,binding,latest });
           if(status?.state!=='unknown') return { disposition:'pending',hash,nonce:unissued.nonce,noResend:true };
         }
         const closed=await closeUnrun(address,unissued,latest,binding,{ changes });
