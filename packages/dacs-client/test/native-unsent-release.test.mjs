@@ -112,6 +112,20 @@ for (const [name, change] of [
   });
 }
 
+test('a pending direct read with no intent cannot leave an unsent mark', async t => {
+  const { w, tx } = await confirmedOnly(t);
+  w.chain.later(11);
+  const { reply } = w.chain;
+  w.chain.reply = (message, data) => message === 'getTransactionStatus' && data.hash === tx.hash
+    ? { result: 200, response: { state: 'pending' }, require_reply: false, extra: null }
+    : reply(message, data);
+  assert.equal((await w.read(tx)).disposition, 'pending');
+  assert.deepEqual(await w.rows(), []);
+  const [{ lane }] = await w.records(tx);
+  assert.equal(await keepsUnsentNumber({ journal: w.journal(), lane }), tx.hash);
+  assert.deepEqual(w.chain.broadcasts, []);
+});
+
 test('a payment the chain ran is read back as included, also when its closing had begun', async t => {
   const { w, tx } = await confirmedOnly(t);
   w.chain.later(11);
@@ -197,10 +211,18 @@ for (const alreadyIncluded of [false, true]) {
     const held = () => keepsUnsentNumber({ journal: w.journal(), lane });
     if (alreadyIncluded) w.chain.makeBlock([tx]);
     w.chain.later(11);
-    assert.equal((await w.read(tx)).disposition, 'pending');
-    assert.equal(await held(), tx.hash);
+    const first = await w.read(tx);
+    assert.equal(first.disposition, alreadyIncluded ? 'included' : 'pending');
+    if (alreadyIncluded) {
+      assert.equal(first.receipt.hash, tx.hash);
+      const [[, saved]] = await w.rows();
+      assert.equal(saved.stage, 'observed');
+      assert.equal(saved.failure, undefined);
+      assert.deepEqual(saved.receipt, first.receipt);
+    }
+    assert.equal(await held(), alreadyIncluded ? false : tx.hash);
     await w.restart();
-    assert.equal(await held(), tx.hash);
+    assert.equal(await held(), alreadyIncluded ? false : tx.hash);
     if (!alreadyIncluded) w.chain.makeBlock([tx]);
     const read = await w.read(tx);
     assert.deepEqual([read.disposition, read.receipt.hash], ['included', tx.hash]);

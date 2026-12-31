@@ -25,7 +25,7 @@ export function validClosing(closing) {
     && typeof block.hash === 'string' && /^[0-9a-f]{64}$/.test(block.hash));
 }
 
-// closeUnrun writes the intent first. Only the next write of that same close may finish the lane.
+// Older journals could stop after saving the intent. Only the same close may finish the lane.
 export function interruptedClose(lane, intent, pins, nonce) {
   const { stage, networkBinding: older } = lane, { closing, networkBinding: current } = intent;
   if (!['broadcast-started', 'broadcast-answered', 'broadcast-accepted'].includes(stage) || lane.failure !== undefined

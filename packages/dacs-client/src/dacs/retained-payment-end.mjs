@@ -79,8 +79,9 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     if (found.hash !== hash || canonicalize(found.signedTransaction) !== canonicalize(intent.signedTransaction)) return null;
     if (status !== 'not-found') return pending;
     const block = intent.closing?.block;
-    if (!resumed && block && intent.stage === 'failed' && (closedEnd(intent) || intent.failure?.unsent)
-        && intent.failure.usedByFailure === undefined) {
+    const openBroadcast = intent.stage !== 'failed' && intent.closing?.stage === intent.stage && !intent.failure;
+    if (!resumed && block && (openBroadcast || closedEnd(intent) || (intent.stage === 'failed' && (intent.failure?.unsent || withheldRow(intent))))
+        && intent.failure?.usedByFailure === undefined) {
       const replacement = await confirmed(block.number);
       if (replacement.hash !== block.hash) {
         const laneRow = await source.journal.get(nativeWalletLaneKey(source.pins, address));

@@ -39,9 +39,19 @@ export const CLOSE_REQUIRED = 'close-required';
 // can record a consumed nonce and a null closing block. Reuse requires the window.
 async function earlierEnd(source, row, nonce) {
   const { signedTransaction: tx, failure, closing } = row, c = tx.content;
-  if (!windowVersion(closing?.build) || !failure || failure.supersededByHash !== undefined || failure.withheld || failure.unsent
+  if (!windowVersion(closing?.build) || !failure || failure.supersededByHash !== undefined
     || c.nonce < 1 || c.nonce > nonce || (c.nonce === nonce && failure.usedByFailure === true) || row.nonce !== c.nonce
     || row.receipt || sha256Hex(JSON.stringify(c)) !== tx.hash) return false;
+  if (Object.hasOwn(failure, 'withheld') || Object.hasOwn(failure, 'unsent')) {
+    // Older intents can retain the original refusal alongside their own
+    // window proof. Only this read may disregard the marker, never the wallet.
+    const marker = failure.withheld === true ? 'withheld' : 'unsent';
+    const proof = { blockNumber: closing.block?.number, nonceFence: c.nonce - 1 };
+    const terms = nativeTransferTerms(c);
+    if (terms?.payer !== c.from || !terms?.to || !terms.amountOs || c.data[1].nativeOperation !== 'send'
+      || !isDeepStrictEqual(failure, { ...proof, [marker]: true })) return false;
+    row = { ...row, failure: proof };
+  }
   if (c.type === 'storageProgram') return endedWrite(source, tx);
   if (c.type !== 'native' || !provenEnd(row, tx, source.pins, c.nonce)) return false;
   if (failure.usedByFailure === true) return provedFailure(row);
@@ -732,7 +742,11 @@ export async function readBackOtherSigned(sourceCapability, operation, coordinat
     if (hash === reportedTxHash || type !== 'native' || from !== address || nodeProjectedNonce(nonce) !== expectedNonce) continue;
     const proven = async () => provenEnd(await journal.get(INTENT_PREFIX + hash), transaction, pins, expectedNonce);
     if (await proven()) continue;
-    const result = await sourceCapability.binding({ phase: 'readback', address, hash }).catch(() => null);
+    const result = await sourceCapability.binding({ phase: 'readback', address, hash }).catch(error => {
+      // Without an intent for this signature, the lookup could start closing the reported payment alone.
+      if (paysHandoff(transaction.content, coordinates)) throw error;
+      return null;
+    });
     // When the earlier payment is included, keep reading the broadcast by its own hash. Neither proves the other's end.
     if (result?.disposition === 'included' && result.receipt?.hash === hash && paysHandoff(transaction.content, coordinates)) {
       await sourceCapability.binding({ phase: 'readback', address, hash: reportedTxHash });

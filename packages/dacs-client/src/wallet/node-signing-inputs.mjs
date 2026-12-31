@@ -2,6 +2,13 @@ import { createSignatureDomainLatch, transactionSignatureMessage } from '../dacs
 
 const TRANSACTION_HASH_SHAPE = /^(?:demos-tx:v1:[0-9]+:)?[0-9a-f]{64}$/i;
 
+// Readability is independent of permission. The denomination gate still requires true.
+export function readableSigningNetwork(value) {
+  const active = value?.forks?.signatureDomain?.activated;
+  return typeof value?.forks?.osDenomination?.activated === 'boolean' && typeof active === 'boolean'
+    && (!active || (Number.isSafeInteger(value.chainId) && value.chainId >= 0));
+}
+
 // Tracks the latest verified node signature domain observed on each Demos instance through `getNetworkInfo`.
 export function createObservedSignatureDomain() {
   const latch = createSignatureDomainLatch(), observed = new WeakMap();

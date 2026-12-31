@@ -266,6 +266,13 @@ private to the buyer process and is destroyed on shutdown; the seller runtime
 retains only its derived public EVM identity. Production operation and payload
 callbacks receive these already-admitted actor-local resources, so generated
 projects do not reopen stores or copy host implementation code.
+
+Use one Demos wallet with one write journal folder on one machine. The journal
+is what stops a second worker from sending a delivery or evidence record that
+the first worker has already sent. Two hosts, or two journal folders, with the
+same wallet do not share it and would send twice. The runtime does not detect
+such a setup.
+
 The admitted Demos runtime also exposes a role-bound component signer. It signs
 only `ed25519` contexts naming the runtime's exact canonical authority, so
 agreement, evidence, delivery and bundle builders can share the wallet without

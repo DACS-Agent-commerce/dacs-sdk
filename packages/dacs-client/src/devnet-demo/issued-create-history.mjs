@@ -31,16 +31,19 @@ function confirms(answer, signed) {
 export function createDispatch(records, signed, artifactHash) {
   const artifacts = laneArtifacts(records, signed.content.from);
   if (!artifacts) return null;
-  const started = new Set(), withheld = new Set();
+  const started = new Set(), withheld = new Set(), finished = new Set();
+  const history = artifacts.get(artifactHash)?.records ?? [];
   let held = false;
-  for (const { state, passId, confirmation } of artifacts.get(artifactHash)?.records ?? []) {
+  for (const { state, passId, confirmation, operationId } of history) {
+    if (operationId !== history[0].operationId) return null;
     if (state === 'signed' || state === 'observed') continue;
     if (state === 'signed-held') { held = true; continue; }
     const [, stage, end] = STAGE.exec(state) ?? [];
     if (!stage) return null;
     const pass = `${stage}:${passId}`;
     if (end === 'started') { started.add(pass); continue; }
-    if (!started.has(pass) || (state === 'confirm-acknowledged' && !confirms(confirmation, signed))) return null;
+    if (!started.has(pass) || finished.has(pass) || (state === 'confirm-acknowledged' && !confirms(confirmation, signed))) return null;
+    finished.add(pass);
     if (end === 'withheld') { held = true; withheld.add(pass); }
   }
   return { held, sent: [...started].some(pass => /^(?:recovery-)?dispatch:/.test(pass) && !withheld.has(pass)) };

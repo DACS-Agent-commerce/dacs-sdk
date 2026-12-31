@@ -314,6 +314,19 @@ test('same-number evidence needs a distinct plan first saved after closure, even
   assert.equal(await read(earlier.rows, earlier.expected), null);
 });
 
+test('a key-never-called close still needs the exact request and the take saved on the plan', async () => {
+  const a = fixture();
+  const closed = { stage: 'key-closed', requestHash: a.row.requestHash, reason: 'key-never-called' };
+  a.rows.set(a.key, closed);
+  assert.equal(await read(a.rows, a.expected), null);
+  a.plan.pendingTakenRequestId = requestId;
+  assert.deepEqual(await read(a.rows, a.expected), proof(a.expected));
+  for (const change of [{ reason: 'unknown' }, { requestHash: '0'.repeat(64) }, { extra: true }]) {
+    a.rows.set(a.key, { ...closed, ...change });
+    assert.equal(await read(a.rows, a.expected), null);
+  }
+});
+
 test('stop after key close retains the take ID in the still-issued plan for retry', async () => {
   const a = fixture();
   await assert.rejects(retire(a, true), /stop after key close/);

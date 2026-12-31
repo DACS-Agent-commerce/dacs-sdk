@@ -71,6 +71,10 @@ async function openProcess(w, node, headers, cleanups) {
     if (faults.put(key)) throw new Error('TEST the journal write was interrupted');
     writes.push(key);
     return durable.put(key, value);
+  }, async putPaymentPair(laneKey, key, value, expected) {
+    if ([key, laneKey].some(faults.put)) throw new Error('TEST the journal write was interrupted');
+    writes.push(key, laneKey);
+    return durable.putPaymentPair(laneKey, key, value, expected);
   } };
   const context = { network: pins.network, endpoint: pins.endpoint, transportAuthority: pins.transportAuthority, connectionId: node.connectionId };
   let tail = Promise.resolve(), closing = null;

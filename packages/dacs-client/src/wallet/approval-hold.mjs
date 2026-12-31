@@ -47,7 +47,8 @@ const CREATE_STATUS = 'agreement_pending', PAYMENT_STATUS = 'payment_handoff';
  */
 export function assertSigningStatus(status, payment) {
   if (status === (payment ? PAYMENT_STATUS : CREATE_STATUS)) return;
-  throw new OperationError(Object.hasOwn(PURCHASE_STATUS_HELP, status) ? 'approval_scope_changed' : 'approval_unreadable', NOT_AUTHORIZED);
+  const known = typeof status === 'string' && Object.hasOwn(PURCHASE_STATUS_HELP, status);
+  throw new OperationError(known ? 'approval_scope_changed' : 'approval_unreadable', NOT_AUTHORIZED);
 }
 
 // The ledger's revocation count, or null when it throws or answers anything but a non-negative safe integer.

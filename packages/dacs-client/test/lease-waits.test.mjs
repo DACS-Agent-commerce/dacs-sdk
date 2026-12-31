@@ -98,6 +98,26 @@ test('same-wallet waits expire unknown, another wallet proceeds, and a completed
   assert.deepEqual([node.confirms.length, node.broadcasts.length], [1, 1]);
 });
 
+for (const matches of [true, false]) {
+  test('a waiting bind checks the earlier inclusion before returning an empty lane, matching=' + matches, async t => {
+    const { own, tx, rows, node, finish } = await settling(t);
+    const bind = observe(own.bind());
+    await flush();
+    const prior = rows.get(own.lane), { network, chainIdentity } = prior.networkBinding;
+    const receipt = { hash: matches ? tx.hash : 'a'.repeat(64), nonce: tx.content.nonce, payer: own.address,
+      payee: tx.content.to, amount: tx.content.amount, network, chainIdentity, blockNumber: 7, blockHash: 'b'.repeat(64),
+      attribution: 'tuple-only', finality: 'not-established', commitmentOnChain: false };
+    const observed = { ...prior, stage: 'observed', receipt };
+    rows.set(own.lane, observed);
+    rows.set('devnet/native-transfer/' + tx.hash, structuredClone(observed));
+    await finish();
+    await bind.done;
+    if (matches) assert.equal(bind.value?.pending, null);
+    else assert.equal(bind.error?.code, 'outcome_unknown');
+    assert.deepEqual([node.confirms.length, node.broadcasts.length], [1, 1]);
+  });
+}
+
 test('a same-wallet waiter cannot treat a missing earlier row as an empty lane', async t => {
   const { own, rows, node, finish, binding } = await settling(t);
   const bind = observe(own.bind()), lease = observe(own.lease(null, undefined, binding));

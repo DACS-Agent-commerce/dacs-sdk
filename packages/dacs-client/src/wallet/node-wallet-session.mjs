@@ -26,14 +26,14 @@ import { markNotSent } from './not-sent-refusal.mjs';
 import { finalizeEffectBoundary } from './shared-wallet-effect-boundary.mjs';
 import { createReopenGrants } from './withheld-reopen-grants.mjs';
 import { createNodeAuthorityCapability } from './node-authority-capability.mjs';
-import { createObservedSignatureDomain, hasTransactionHashShape, isDacsProof, namesTransactionHash, signsTransactionHash } from './node-signing-inputs.mjs';
+import { createObservedSignatureDomain, hasTransactionHashShape, isDacsProof, namesTransactionHash, readableSigningNetwork, signsTransactionHash } from './node-signing-inputs.mjs';
 import { loadNodeDemos } from './node-demos-loading.mjs';
 import { createNodeObserver, withinAuthorityDeadline } from './node-observer.mjs';
 import { createPaymentEvidenceCreateAdapter } from './node-payment-evidence-adapter.mjs';
 import { assertCurrentAuthorization, isPassContext, passContext, runInPassContext } from './pass-context.mjs';
 import { createSignerReservations } from './signer-reservation.mjs';
 import { createKeystoreWalletOpener } from './keystore-wallet-opener.mjs';
-import { createPaidApproval, createRequestFeeLimit, readSigningHead, startApprovalTimer } from './paid-approval.mjs';
+import { createPaidApproval, createRequestFeeLimit, readableFees, readSigningHead, startApprovalTimer } from './paid-approval.mjs';
 import { confirmationTransaction as projectConfirmationTransaction } from './payload-helpers.mjs';
 import { createDevnetAgreementWalletTransport, createRigAgreementWalletTransport, createSdkWalletSession, EmbeddedWalletError, normalizeMnemonic, projectPaidWrite } from '../public/portal/embedded-wallet/sdk-provider.mjs';
 
@@ -524,10 +524,8 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
         finally {
           const value = data?.result === 200 ? data.response : null;
           // Check readability only. A different valid domain can fail the latch or approval without a failed read.
-          const active = value?.forks?.signatureDomain?.activated;
-          if ((message === 'getNetworkInfo' && (value?.forks?.osDenomination?.activated !== true || typeof active !== 'boolean'
-              || (active && (!Number.isSafeInteger(value.chainId) || value.chainId < 0))))
-            || (message === 'getNetworkParameters' && (typeof value?.networkFee !== 'number' || typeof value?.rpcFee !== 'number'))
+          if ((message === 'getNetworkInfo' && !readableSigningNetwork(value))
+            || (message === 'getNetworkParameters' && !readableFees(value))
             || (['getAddressNonce', 'getLastBlockNumber'].includes(message) && (!Number.isSafeInteger(value) || value < 0))) noteSigningReadFailure();
         }
         // The SDK unwraps nodeCall replies to data.response, losing the status before the final height check.

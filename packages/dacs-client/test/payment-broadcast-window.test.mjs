@@ -839,8 +839,13 @@ test('a payment with two signatures waits for both proofs even after another tra
     assert.equal(await outcome(), 'awaiting_inclusion', why);
     await assert.rejects(cancel(), { code: 'invalid_state' }, why);
     if (why === 'first signature unreadable') {
-      assert.deepEqual([(await firstRow()).failure, (await firstRow()).closing.block.number], [{ unsent: true }, 112], why);
+      // No unsent mark until the first signature's status can be read.
+      assert.equal(await firstRow(), undefined, why);
       w.readNode = readNode;
+      assert.equal(await outcome(), 'awaiting_inclusion', why);
+      assert.deepEqual([(await firstRow()).failure, (await firstRow()).closing.block.number], [{ unsent: true }, chain.head], why);
+      await assert.rejects(cancel(), { code: 'invalid_state' }, why);
+      chain.later(16);
       assert.equal(await outcome(), 'awaiting_inclusion', why);
     }
     assert.equal((await firstRow()).failure.nonceFence, 1, why);
@@ -1210,12 +1215,16 @@ for (const cut of ['mark', 'block', 'failure']) {
       assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
       chain.later(16);
     }
-    const { put } = w.native.journal;
+    const { put, putPaymentPair } = w.native.journal;
     let stopped = false;
-    w.native.journal.put = async (key, row) => {
-      if (!stopped) await put(key, row);
-      if (key === intent && (cut === 'mark' ? row.closing?.block === null : cut === 'block' ? row.closing?.block?.number === 111 : row.stage === 'failed')) stopped = true;
+    w.native.journal.putPaymentPair = async (wallet, key, row, expected) => {
+      // Reproduce a legacy journal that persisted only the intent at this cut.
+      if (!stopped && key === intent && (cut === 'mark' ? row.closing?.block === null : cut === 'block' ? row.closing?.block?.number === 111 : row.stage === 'failed')) {
+        await put(key, row);
+        stopped = true;
+      }
       if (stopped) throw new Error('TEST-stop-after-intent');
+      return putPaymentPair(wallet, key, row, expected);
     };
     const interrupted = await w.recheck(p);
     assert.equal(interrupted.verification.outcome, 'awaiting_inclusion');
