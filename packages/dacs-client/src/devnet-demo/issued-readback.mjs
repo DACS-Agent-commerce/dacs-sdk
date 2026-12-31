@@ -742,7 +742,11 @@ export async function readBackOtherSigned(sourceCapability, operation, coordinat
     if (hash === reportedTxHash || type !== 'native' || from !== address || nodeProjectedNonce(nonce) !== expectedNonce) continue;
     const proven = async () => provenEnd(await journal.get(INTENT_PREFIX + hash), transaction, pins, expectedNonce);
     if (await proven()) continue;
-    const result = await sourceCapability.binding({ phase: 'readback', address, hash }).catch(() => null);
+    const result = await sourceCapability.binding({ phase: 'readback', address, hash }).catch(error => {
+      // Without an intent for this signature, the lookup could start closing the reported payment alone.
+      if (paysHandoff(transaction.content, coordinates)) throw error;
+      return null;
+    });
     // When the earlier payment is included, keep reading the broadcast by its own hash. Neither proves the other's end.
     if (result?.disposition === 'included' && result.receipt?.hash === hash && paysHandoff(transaction.content, coordinates)) {
       await sourceCapability.binding({ phase: 'readback', address, hash: reportedTxHash });
