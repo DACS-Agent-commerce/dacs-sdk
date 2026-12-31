@@ -147,3 +147,5 @@ f8d9e23341d9932935c82ffad13e0a9c79b9f936:test/identity/presentationControl.test.
 cceebb34ef99c899c16a2cc753e5646981aabbf0:test/kit-client/acceptance-observer.test.mjs:generic-api-key:24
 # shared message cases: public key references (key:<public key>) of made-up senders, no secret.
 689c30a2ec7fd50750c2f15ceb2b46b21c764cb2:test/ingress/cases/v1/cases.json:generic-api-key:1
+# recorded storage proofs: leaf keys of the state tree (entry.terminal.key), no secret.
+3b130340f8bf2d1607a938c66dd4754f3ae24aa1:test/substrate/fixtures/real-chain/storage-writes.json:generic-api-key:1
