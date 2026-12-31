@@ -35,10 +35,11 @@ export function assertNotStoppedNow(stopped) {
  * wallet's synchronous stop check, `settle(attempt)` settles the attempt's accepted requests (released, as nothing was
  * sent) and `settleSent(attempt, result)` settles them for a pass that sent, from that pass's wallet-shaped result (spent when it
  * proves inclusion, otherwise still held); both never reject. Returns a frozen hold
- * `{ approvalHash, requestText, revision(), release(), finish(result) }`:
+ * `{ approvalHash, requestText, revision(), keyReached(), release(), finish(result) }`:
  * - `approvalHash` is the sha256 hex of `requestText`, the hash the approval ledger records for those bytes;
  * - `revision()` answers `approvalHash` while the hold is held or taken and current, and `stopped()` answers exactly false, otherwise
  *   null; it never throws;
+ * - `keyReached()` answers whether the wallet passed its last check right before the key signs these bytes;
  * - `release()` ends a hold that is still held and resolves `settle(attempt)`'s promise; it resolves at once for a hold
  *   already taken or ended, and never rejects;
  * - `finish(result)` ends a hold that is still held, for a pass that sent without taking it, and resolves `settleSent(attempt,
@@ -53,6 +54,7 @@ export function createApprovalHold({ requestText, attempt, stopped, settle, sett
       if (holds.get(hold).stage === ENDED || readStop(stopped) !== false) return null;
       try { return attempt.expired?.() ? null : approvalHash; } catch { return null; }
     },
+    keyReached: () => attempt.signing === true,
     release: async () => {
       const state = holds.get(hold);
       if (state.stage !== HELD) return;

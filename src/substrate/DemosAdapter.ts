@@ -98,6 +98,7 @@ import type {
   SubstrateAdapter,
 } from "./SubstrateAdapter.js";
 import type { AnchorHistoryPageFetcher } from "../discovery/scanner.js";
+import { isDemosWriteLeaseLost } from "./demosWriteJournal.js";
 import type {
   DemosWriteJournal,
   DemosWriteJournalLease,
@@ -328,6 +329,43 @@ type BroadcastObservation =
 // Coordinates every adapter instance in this JS process. RPC is part of the
 // key so the same wallet used on different networks does not block itself.
 const walletWriteTails = new Map<string, Promise<void>>();
+
+// The wallets whose current write is held, and the callers that count their time behind it.
+const heldWallets = new Set<string>();
+const heldWalletLimits = new Map<string, Set<(held: boolean) => void>>();
+
+function setWalletHeld(key: string, held: boolean): void {
+  if (held) heldWallets.add(key);
+  else heldWallets.delete(key);
+  for (const count of heldWalletLimits.get(key) ?? []) count(held);
+}
+
+/** Wait for `turn`, but at most `ms` behind a held write of the wallet. Time behind other writes does not count. */
+function withinHeldLimit(
+  key: string,
+  turn: Promise<void>,
+  ms: number,
+  expired: () => Error,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const limits = heldWalletLimits.get(key) ?? new Set();
+    heldWalletLimits.set(key, limits);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const count = (held: boolean) => {
+      clearTimeout(timer);
+      if (held) timer = setTimeout(() => finish(() => reject(expired())), ms);
+    };
+    const finish = (settle: () => void) => {
+      clearTimeout(timer);
+      limits.delete(count);
+      if (limits.size === 0 && heldWalletLimits.get(key) === limits) heldWalletLimits.delete(key);
+      settle();
+    };
+    limits.add(count);
+    count(heldWallets.has(key));
+    turn.then(() => finish(resolve), (error) => finish(() => reject(error)));
+  });
+}
 
 const JOURNAL_STAGE_RANK: Record<DemosWriteStage, number> = {
   prepared: 0,
@@ -3308,6 +3346,8 @@ export class DemosAdapter implements SubstrateAdapter {
       return (intent.stage === "signed" || saved.failureProof?.kind === "never-executed") &&
         hasWriteFailureProof(saved, lease.key.chainIdentity);
     };
+    const key = this.walletQueueKey(intent.owner);
+    setWalletHeld(key, true);
     let retryMs = Math.max(1, pollMs);
     for (;;) {
       // Only a check that starts after a caller began to wait may answer it.
@@ -3322,8 +3362,23 @@ export class DemosAdapter implements SubstrateAdapter {
           if (!decided()) throw new DacsError("The Demos write has no saved decision");
         }
         this.heldBroadcastError = undefined;
+        setWalletHeld(key, false);
         return;
       } catch (error) {
+        if (isDemosWriteLeaseLost(error)) {
+          // This process can no longer decide the write; its journal entry stays for the next owner.
+          // Every caller waiting now ends as unknown before the queue goes on, so none of them sends.
+          const ctx = this.newContext(intent.logicalName, 0, pollMs);
+          Object.assign(ctx.receipt, { address: intent.nativeAddress, txRef, state: "broadcast-unknown" });
+          const unknown = this.unresolvedWrite(ctx, txRef, signedNonce, undefined, "its wallet lease was lost");
+          this.heldBroadcastError = undefined;
+          for (const refuse of [...this.#heldWaiters]) {
+            refuse(new AnchorWaitError(unknown.code, `previous wallet write is unresolved: ${unknown.message}`,
+              unknown.receipt, { cause: error }));
+          }
+          setWalletHeld(key, false);
+          return;
+        }
         // A timed-out or cancelled observer leaves subsequent callers on
         // their own deadlines. A diagnosed prior failure is labelled as such.
         this.heldBroadcastError = failure?.code !== "timeout" && failure?.code !== "cancelled" &&
@@ -3376,17 +3431,6 @@ export class DemosAdapter implements SubstrateAdapter {
         error,
       );
     }
-  }
-
-  private isProvedNotSentError(error: unknown, txRef: string): boolean {
-    return error instanceof AnchorWaitError &&
-      error.receipt.state === "not-broadcast" &&
-      this.activeWriteLease!.snapshot.records.some((row) =>
-        row.txRef === txRef &&
-        row.writeId === this.activeWriteRecord?.writeId &&
-        row.failureProof?.kind === "not-sent" &&
-        hasWriteFailureProof(row, this.activeWriteLease!.key.chainIdentity),
-      );
   }
 
   private async waitForVisibility(
@@ -3543,16 +3587,16 @@ export class DemosAdapter implements SubstrateAdapter {
         key, preBroadcastTxRef, signedNonce, this.snapshot(ctx), ctx.pollMs, { failure: error },
       ),
     });
+    // A failed confirmation unwinds the lease. The next owner must reconcile the saved signed row.
+    const validity = await this.confirmSavedWrite(ctx, signed, preBroadcastTxRef);
     let broadcastPromise: Promise<unknown>;
     try {
-      const validity = await this.confirmSavedWrite(ctx, signed, preBroadcastTxRef);
       await this.checkBroadcastFence(ctx);
       broadcastPromise = this.#requireDemos().tx.broadcast(
         validity,
         this.#requireDemos(),
       ) as Promise<unknown>;
     } catch (error) {
-      if (this.isProvedNotSentError(error, preBroadcastTxRef)) throw error;
       return broadcastFailure(
         error instanceof AnchorWaitError
           ? error
@@ -4253,16 +4297,16 @@ export class DemosAdapter implements SubstrateAdapter {
         }),
       });
       ctx.receipt.state = "broadcast-unknown";
+      // A failed confirmation unwinds the lease. The next owner must reconcile the saved signed row.
+      const validity = await this.confirmSavedWrite(ctx, signed, txRef, feeBudget);
       let broadcastPromise: Promise<unknown>;
       try {
-        const validity = await this.confirmSavedWrite(ctx, signed, txRef, feeBudget);
         await this.checkBroadcastFence(ctx);
         broadcastPromise = this.#requireDemos().tx.broadcast(
           validity,
           this.#requireDemos(),
         ) as Promise<unknown>;
       } catch (error) {
-        if (this.isProvedNotSentError(error, txRef)) throw error;
         const failure = error instanceof AnchorWaitError ? error :
           this.fail(ctx, "broadcast-failed", `immutable anchor ${name} broadcast failed`, error);
         return {
@@ -4730,8 +4774,10 @@ export class DemosAdapter implements SubstrateAdapter {
     const { signal } = req;
     const owner = this.getAddress();
     const key = this.walletQueueKey(owner);
-    return queueWalletWrite(key, (turn) => this.walletTurn(turn), async () => {
-      const context = () => this.newContext("proxyFetch", DAHR_INCLUSION_TIMEOUT_MS, DAHR_INCLUSION_POLL_MS, { signal });
+    const context = () => this.newContext("proxyFetch", DAHR_INCLUSION_TIMEOUT_MS, DAHR_INCLUSION_POLL_MS, { signal });
+    return queueWalletWrite(key, (turn) => withinHeldLimit(key, this.walletTurn(turn), DAHR_INCLUSION_TIMEOUT_MS,
+      () => this.fail(context(), "timeout", "proxy timed out in wallet queue behind a held write"),
+    ), async () => {
       let ctx: AnchorContext;
       const cancelled = () => this.fail(ctx ?? context(), "cancelled", "anchor cancelled during DAHR proxy");
       if (signal?.aborted) throw this.fail(context(), "cancelled", "proxy cancelled in wallet queue");

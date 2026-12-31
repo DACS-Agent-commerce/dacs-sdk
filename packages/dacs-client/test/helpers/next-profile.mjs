@@ -10,6 +10,7 @@ function replaceRequired(text, pattern, replacement, label) {
 
 export function useTP2() {
   registerHooks({ load(url, context, next) {
+    if (url.endsWith('/dist/wire/revision.js')) return { format: 'module', source: 'export const phaseOneWire = true;', shortCircuit: true };
     const loaded = next(url, context);
     if (!url.endsWith('/ingress/v1/profile/policy.js')) return loaded;
     return { ...loaded, source: replaceRequired(sourceText(loaded.source), '"PLACEHOLDER-PHASE1-REVISION"', '"TP-2"', 'PHASE1_PROFILE_REVISION placeholder') };

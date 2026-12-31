@@ -147,7 +147,6 @@ function fail(code, message) {
  */
 export function normalizeMnemonic(value) {
   if (typeof value !== 'string') throw new EmbeddedWalletError('invalid_mnemonic', 'recovery phrase must be text');
-  try { assertCombiningMarkLimit(value); } catch { throw new EmbeddedWalletError('invalid_mnemonic', 'invalid recovery phrase text'); }
   return value.normalize('NFKD').trim().toLowerCase().split(/\s+/).join(' ');
 }
 
@@ -583,11 +582,12 @@ function storageEditsMatch(edits, plan, address) {
 // Browser-local CF-1/JCS subset for the new offline request. Only bounded,
 // plain JSON is accepted. Signature carriers are omitted at the artifact's
 // top level for the explicitly supported SDK contentHash profile.
-function anchorJson(value, depth = 0, ancestors = new Set()) {
+let checkMarks;
+function anchorJson(value, depth = 0, ancestors = new Set(), strict = false) {
   const invalid = () => { throw new EmbeddedWalletError('invalid_params', 'the anchor must be bounded plain canonical JSON'); };
   const string = (v, normalize) => {
     if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(v)) invalid();
-    if (normalize) { try { assertCombiningMarkLimit(v); } catch { invalid(); } }
+    if (normalize && strict) { try { (checkMarks ??= combiningGuard())(v); } catch { invalid(); } }
     return JSON.stringify(normalize ? v.normalize('NFC') : v);
   };
   if (value === null || typeof value === 'boolean') return JSON.stringify(value);
@@ -602,9 +602,9 @@ function anchorJson(value, depth = 0, ancestors = new Set()) {
   let result;
   if (array) {
     if (keys.length !== value.length + 1 || !Array.from({ length: value.length }, (_, i) => Object.hasOwn(value, i)).every(Boolean)) invalid();
-    result = `[${value.map((v) => anchorJson(v, depth + 1, ancestors)).join(',')}]`;
+    result = `[${value.map((v) => anchorJson(v, depth + 1, ancestors, strict)).join(',')}]`;
   } else {
-    result = `{${keys.sort().map((k) => `${string(k, false)}:${anchorJson(value[k], depth + 1, ancestors)}`).join(',')}}`;
+    result = `{${keys.sort().map((k) => `${string(k, false)}:${anchorJson(value[k], depth + 1, ancestors, strict)}`).join(',')}}`;
   }
   ancestors.delete(value);
   return result;
@@ -858,7 +858,11 @@ async function devnetAgreementAnchorPlan(request, address, transport, relayOrigi
   if (url.origin !== relayOrigin || url.pathname !== '/portal/api/devnet-native-wallet-rpc') {
     throw new EmbeddedWalletError('unsupported', 'the SR-2 anchor requires the literal loopback wallet relay');
   }
-  const serialized = anchorJson(request);
+  // A two-sided Agreement carries the buyer's check of the seller. Inspect only data properties before validation.
+  const field = (item, key) => Object.getOwnPropertyDescriptor(item ?? {}, key)?.value;
+  const parties = ['transaction', 'content', 'data', 1, 'data', 'parties'].reduce(field, request);
+  const paired = typeof field(request, 'owner') === 'string' && [field(parties, 0), field(parties, 1)].some(p => field(p, 'role') === 'seller' && field(field(p, 'vetRecordRef'), 'signer') === field(request, 'owner'));
+  const serialized = anchorJson(request, 0, new Set(), paired || field(request, 'kind') === BUYER_RECORD_KIND);
   if (new TextEncoder().encode(serialized).length > 96 * 1024) throw new EmbeddedWalletError('invalid_params', 'the anchor request exceeds the offline bound');
   const r = JSON.parse(serialized);
   const tx = r.transaction;
@@ -1351,7 +1355,6 @@ export function createSdkWalletSession({ checkBuyerRecord, DemosCtor, Identities
       if(bound.pending) throw Object.assign(new EmbeddedWalletError('outcome_unknown','an issued native transfer is retained; read it back, never resend'),{ data:{ hash:bound.pending.hash,nonce:bound.pending.nonce } });
       networkFence=bound.binding;
       timed=outward && bound.timedPayment;
-      // The source names a time only for a two-sided order. An ordinary payment goes on as in phase 0.
       if(timed && !transport.devnetAgreement) throw new EmbeddedWalletError('held_for_review', "this wallet connection can't pay for a purchase. Nothing was signed or sent");
       if(!sourceBindingMatches(networkFence, transport)) throw new EmbeddedWalletError('network_binding_unavailable','the actual network-binding capability did not return an authenticated source pin');
     }
@@ -1370,14 +1373,10 @@ export function createSdkWalletSession({ checkBuyerRecord, DemosCtor, Identities
     stillCurrent(started);
     await approvedWrite(started, callback, approvedNetwork?.info);
     if(transport.devnetNative) {
-      // The lease names its transfer and the digest of its exact payload, so
-      // the operator's source refuses it, before anything is signed, if a
-      // payment with its terms was cancelled meanwhile, and holds the lease to
-      // it. A payload without its own time names none: Demos.sign would stamp
-      // a new one.
+      // Only a timestamped payload can name the exact transfer for the cancellation check.
       const prepared=Number.isSafeInteger(tx.content.timestamp) && tx.content.timestamp > 0;
       if (timed && !prepared) throw sourceRefusal('pay_time_over');
-      if (outward) inTime = startPayTime();
+      if (timed) inTime = startPayTime();
       lease=await bindingCall({ phase:'signature',binding:networkFence,...(prepared ? { transfer:{ nonce:plan.nonce,to:plan.to,amountOs:plan.amountOs.toString(),payloadDigest:await nativePayloadDigest(tx.content) } } : {}) });
       if(demos.rpc_url !== transport.rpcUrl || lease.binding?.network !== networkFence.network || lease.binding?.chainIdentity !== networkFence.chainIdentity) throw new EmbeddedWalletError('network_binding_unavailable','the approved native binding differs; nothing was signed');
       const recheckedNetwork = await readOsActiveNetworkInfo(demos, started);
@@ -1392,14 +1391,13 @@ export function createSdkWalletSession({ checkBuyerRecord, DemosCtor, Identities
       }
     }
     transport.assertRigWrite?.();
-    // SDK sign of the exact server payload with its exact nonce; the SDK fills
-    // from/from_ed25519_address, gcr_edits and the node-reported fee.
     let signed, checked = false;
-    if (outward && (timed || lease.timedPayment) && !Object.hasOwn(lease, 'signWithinMs')) throw sourceRefusal('pay_time_over');
-    const finalContent = (content) => {
-      assertCanonicalOsSignedContent(content);
-      const approved = approvedDebit(nativeFinalDebit(content, plan, debit, address, true));
-      if (inTime && Object.hasOwn(lease, 'signWithinMs')) inTime(lease.signWithinMs);
+    const hasDuration = outward && Object.hasOwn(lease, 'signWithinMs');
+    if (outward && (timed ? !hasDuration : hasDuration || lease.timedPayment)) throw sourceRefusal('pay_time_over');
+    const debitCheck = content => { assertCanonicalOsSignedContent(content); return approvedDebit(nativeFinalDebit(content, plan, debit, address, true)); };
+    const finalContent = !timed ? debitCheck : content => {
+      const approved = debitCheck(content);
+      inTime(lease.signWithinMs);
       checked = true;
       return approved;
     };
@@ -1410,7 +1408,7 @@ export function createSdkWalletSession({ checkBuyerRecord, DemosCtor, Identities
       throw signFailure(error, 'the Demos SDK could not sign this transaction; nothing was sent');
     }
     stillCurrent(started);
-    if (outward && Object.hasOwn(lease, 'signWithinMs') && !checked) throw new EmbeddedWalletError('sdk_error', 'the Demos SDK signed without the last check. Nothing was sent');
+    if (timed && !checked) throw new EmbeddedWalletError('sdk_error', 'the Demos SDK signed without the last check. Nothing was sent');
     const c = signed?.content;
     const postFork = true;
     if (!hasCanonicalOsSignedContent(c) || !nativeFinalDebit(c, plan, debit, address, true)
@@ -1464,7 +1462,6 @@ export function createSdkWalletSession({ checkBuyerRecord, DemosCtor, Identities
       if (!debit) throw new EmbeddedWalletError('unsupported', 'the anchor fees cannot be shown exactly before signing');
       // The debit the buyer approves, as OS decimal strings, kept in the issued record; never read back from what was signed.
       const approvedDebitRecord = Object.freeze({ storageFeeOs: debit.amountOs.toString(), gasOs: debit.gasOs.toString(), networkFeeOs: debit.networkFeeOs.toString(), rpcFeeOs: debit.rpcFeeOs.toString(), additionalFeeOs: debit.additionalFeeOs.toString(), totalOs: debit.totalOs.toString() });
-      // The live nonce was compared with the planned one above.
       const { callback } = await projectPaidWrite({ checkBuyerRecord, request: { method: 'sendTransaction', params: [request] }, transaction: request, address, binding, fee, postFork, chainNonce: plan.nonce, transactionTransport, relayOrigin, scopedPaidWrite: Boolean(paidApprovalCheck) });
       stillCurrent(started);
       await approvedWrite(started, callback, approvedNetworkInfo);
@@ -1770,6 +1767,7 @@ export function createSdkWalletSession({ checkBuyerRecord, DemosCtor, Identities
   };
 }
 
+function combiningGuard() {
 // Begin generated combining guard
 // Unicode 17.0. Generated by scripts/combining-marks.mjs.
 const ranges = [
@@ -1919,3 +1917,5 @@ function assertCombiningMarkLimit(text) {
 }
 
 // End generated combining guard
+  return assertCombiningMarkLimit;
+}

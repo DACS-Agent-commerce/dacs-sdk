@@ -9,8 +9,8 @@ import './test-loader.mjs';
 const { walletLane } = await import('../../packages/dacs-client/src/wallet/wallet-lane.mjs');
 const { payCompletedPurchase, prepareCompletedPurchase, savedOperation, sendNativePayment, signAsBuyer, submitCompletedAgreement } = await import('./client-purchase.mjs');
 const { webSession } = await import('./host-session.mjs');
-const { createProtocolPurchases } = await import('../../packages/dacs-client/src/dacs/protocol-purchases.mjs');
-const { CHANGED_VALUES, FEE_LIMITS, askedOf, changedProgram, copyFiles, editSaved, firstProgram, heldBeforeReboot, openProgram, payAndFinish, reportAndRecheck, requestOf, restart, run, snapshotOf, writesOf } = await import('./restart-steps.mjs');
+
+const { CHANGED_VALUES, FEE_LIMITS, askedOf, changedProgram, copyFiles, editSaved, firstProgram, openProgram, payAndFinish, requestOf, restart, run, snapshotOf, writesOf } = await import('./restart-steps.mjs');
 
 const REFUSAL = 'this purchase was approved under other values than this program has, or it was saved without them, so no payment was started; nothing was signed or sent. Cancel it and prepare a new purchase';
 const SCOPE = 'approval_scope_changed', NETWORK = 'network_identity_mismatch', ENDED = 'terms_changed';
@@ -178,7 +178,6 @@ async function handedOut(t, options) {
 }
 
 // The program over its own reader of the relay, which never took a payment.
-const withRelayReader = { protocolFor: (parts) => createProtocolPurchases({ ...parts, dacsProtocol: { ...parts.dacsProtocol, signedLane: () => 'unsigned' } }) };
 
 async function refusesGuard(world, setup, purchase, handoff, code = SCOPE, relayUnread = false) {
   const { operationId, accountId, address } = purchase, key = guardKey(handoff.operation);
@@ -257,7 +256,10 @@ test('restoring the approved values gives one guard for the original payload and
   assert.equal(world.ops.history(purchase.operationId).filter(event => event.type === 'protocol_native_wallet_guard_issued').length, 1);
   const sent = await sendNativePayment(world, { method: 'sendTransaction', params: [handoff.payload] }, { operationId: purchase.operationId });
   assert.equal(sent.success, true);
-  const operation = await reportAndRecheck(world, purchase, sent.data.hash);
+  let { operation } = await world.service.reportWalletResult({ ...request, txHash: sent.data.hash });
+  for (let i = 0; i < 8 && operation.state.protocol.stage !== 'delivery-ready'; i++) {
+    ({ operation } = await world.service.protocolRecheck(request));
+  }
   assert.deepEqual([operation.status, operation.state.protocol.stage], ['settled_verified', 'delivery-ready']);
   assert.equal(askedOf(world, setup, purchase).signatures, 1);
   assert.deepEqual(writesOf(setup.node), { agreements: 1, payments: 1 });

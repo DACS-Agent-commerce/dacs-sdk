@@ -1,20 +1,20 @@
+import { contentHash } from '@kynesyslabs/dacs';
+import { ordersForReview } from './helpers/order-review.mjs';
 // A purchase's one claim on its Agreement CREATE, the release of a plan that can never be used, and the readback of a claimed CREATE
 // after its purchase closed. The purchase store and the wallet journal are real SQLite files (helpers/agreement-create-world.mjs).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
+
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
-import { fileURLToPath } from 'node:url';
+
 import { agreementCreateWorldWithDomain as agreementCreateWorld } from './helpers/agreement-create-world.mjs';
 
 const { walletLane } = await import('../src/wallet/wallet-lane.mjs');
-const { createAgreementCreateClaim } = await import('../src/dacs/agreement-create-claim.mjs');
+
 const { PURCHASE_TERMINAL_STATUSES } = await import('../src/purchases.mjs');
-const { createPathOf, DemosSr2BridgeError, registerCreatePath } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
-const { approvalWindowElapsed } = await import('../src/host/purchase-ops.mjs');
+
 const { agreementRequestHash } = await import('../src/index.mjs');
-const { requestFeeCeilingOf } = await import('../src/wallet/signed-write-fees.mjs');
 
 const CLAIMED = 'protocol_wallet_anchor_claimed', NOT_ISSUED = 'protocol_wallet_anchor_not_issued', READ_BACK = 'protocol_wallet_anchor_read_back', REFUSED = 'protocol_wallet_anchor_release_refused';
 const spent = (w) => ({ questions: w.host.questions, requests: w.wallet.requests, broadcasts: w.node.broadcasts });
@@ -90,7 +90,6 @@ async function cancelledWithItsPlan(w) {
   return id;
 }
 // Counts the saves that end a plan.
-const countRetirements = (w) => { const seen = []; w.onPut = (_key, plan) => { if (plan.stage === 'denied-unsigned') seen.push(plan.planId); }; return seen; };
 
 async function restartCleanup(w, operationId, cut) {
   const child = fork(new URL('./helpers/agreement-create-child.mjs', import.meta.url));
@@ -141,28 +140,30 @@ test('a refused journal write reports the held purchase until the next start', a
   assert.equal(w.events(id, NOT_ISSUED).length, 1);
 });
 
-test('only an ended prepared pass reaches retirement under the purchase lock', async t => {
+test('only the prepared check plans of an ended order reach retirement under the purchase lock', async t => {
   const w = agreementCreateWorld(t), id = w.purchase(), jobId = w.row(id).terms.protocol.jobId;
   const plan = { stage: 'prepared', artifactKind: 'CompositeVerificationRecord', artifact: { jobId, overallDecision: 'pass' } };
-  const key = 'TEST/pass', retired = [];
-  await w.journal.put(key, plan);
-  await w.journal.put('TEST/fail', { ...plan, artifact: { jobId, overallDecision: 'fail' } });
+  const plans = { pass: plan, fail: { ...plan, artifact: { jobId, overallDecision: 'fail' } } }, retired = [];
+  for (const [name, saved] of Object.entries(plans)) await w.journal.put('TEST/' + name, saved);
   await w.journal.put('TEST/issued', { ...plan, stage: 'handoff-issued' });
-  const free = () => w.protocol.freeEndedPlans(async request => {
-    assert.deepEqual(request, { accountId: w.accountId, id, plan });
+  const free = () => w.protocol.freeEndedPlans(async (request, stillEnded) => {
+    const name = request.plan.artifact.overallDecision;
+    assert.deepEqual(request, { accountId: w.accountId, id, plan: plans[name] });
     assert.equal(w.locks.at(-1), 'plugin/agreement/' + id);
-    retired.push(id);
-    await w.journal.put(key, { ...plan, stage: 'denied-unsigned' });
+    assert.equal(stillEnded(), true);
+    retired.push(name);
+    await w.journal.put('TEST/' + name, { ...request.plan, stage: 'denied-unsigned' });
   });
   assert.deepEqual(await free(), []);
   assert.deepEqual(retired, []);
   await restartCleanup(w, id, 'cancel');
   w.reopen();
   assert.deepEqual(await free(), []);
-  assert.equal((await w.journal.get(key)).stage, 'denied-unsigned');
+  for (const name of ['pass', 'fail']) assert.equal((await w.journal.get('TEST/' + name)).stage, 'denied-unsigned');
+  assert.equal((await w.journal.get('TEST/issued')).stage, 'handoff-issued');
   w.reopen();
   assert.deepEqual(await free(), []);
-  assert.deepEqual(retired, [id]);
+  assert.deepEqual(retired.toSorted(), ['fail', 'pass']);
 });
 
 for (const change of ['pass plan', 'purchase status', 'purchase job']) {
@@ -280,6 +281,10 @@ for (const status of ['cancelled', 'expired', 'agreement_rejected']) {
 
 test('payment evidence appearing while retirement waits for the wallet keeps the plan', async t => {
   const w = agreementCreateWorld(t), id = await cancelledWithItsPlan(w), before = spent(w);
+  // The saved two-sided purchase needs proof that it is unpaid at both retirement checks.
+  const { terms } = w.row(id);
+  terms.protocol.partyCheck = 'two-sided';
+  w.db.prepare('UPDATE operations SET terms = ?, terms_hash = ? WHERE id = ?').run(JSON.stringify(terms), contentHash(terms), id);
   const free = await holdLane(w);
   w.onLock = key => {
     if (key !== walletLaneKey(w)) return;
@@ -287,7 +292,10 @@ test('payment evidence appearing while retirement waits for the wallet keeps the
     paymentNumber(w, id, w.node.nonce);
     free();
   };
-  await assert.rejects(w.retire(id), { code: 'unresolved_payment' });
+  try {
+    await assert.rejects(w.retire(id), { code: 'unresolved_payment' });
+    assert.equal(w.coordinates.get(id).expectedNonce, w.node.nonce + 1, 'payment appeared while waiting for the lane');
+  } finally { free(); }
   assert.deepEqual([(await w.planOf(id)).stage, w.events(id, NOT_ISSUED), w.events(id, CLAIMED), spent(w)], ['prepared', [], [], before]);
 });
 
@@ -351,12 +359,12 @@ test('a cancelled payment stays visible after Agreement readback', async t => {
   const old = pendingPayment(w, fence);
   w.ops.transition(old, 'payment_handoff', 'cancelled', { data: { nonceFence: fence } });
   const request = { operationId: id, token: w.ops.handoffTokenFor(id), operationIds: [old] };
-  await w.service.acknowledgePaidOrders(request);
+  await w.service.acknowledgePaidOrders(request, ordersForReview(w, id));
   await w.submit(id);
   restartSameRevision(w);
   const saved = w.row(id).state.protocol, receipt = saved.agreement.anchorReceipt;
   assert.equal(receipt.nonce, String(fence + 1));
-  const review = () => w.service.acknowledgePaidOrders(request);
+  const review = () => w.service.acknowledgePaidOrders(request, ordersForReview(w, id));
   assert.equal((await review()).operation.state.acknowledgedPaidOrders[0].operationId, old);
   const before = spent(w);
   for (const change of [{ nonce: String(fence + 2) }, { writer: w.seller.claim }, { state: 'pending' }, { evidence: null }]) {
@@ -383,7 +391,7 @@ test('the native offer and guard name the unresolved order before issuing a guar
 
 async function hookModes(t) {
   const { openDatabase } = await import('./helpers/purchase-integrity-database.mjs');
-  const db = openDatabase(':memory:');
+  const db = openDatabase(':memory:', { twoSided: true });
   t.after(() => db.close());
   return [{ passiveOnly: true }, { db, feeCeilingOs: '1000', chain: { getTransactionFees: async () => 1n } }];
 }

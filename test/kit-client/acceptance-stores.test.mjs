@@ -7,7 +7,7 @@ import test from 'node:test';
 import { DIRECTED_VET_TABLE } from '../../packages/dacs-client/src/dacs/buyer-directed-vet.mjs';
 import { AGE_SETTING_TABLE } from '../../packages/dacs-client/src/host/age-setting-store.mjs';
 import { OWN_LIST_TABLE as BUYER_LIST } from '../../packages/dacs-client/src/host/own-list-store.mjs';
-import { PURCHASE_STATE_SCHEMA } from '../../packages/dacs-client/src/purchase-state-schema.mjs';
+import { TWO_SIDED_PURCHASE_SCHEMA as PURCHASE_STATE_SCHEMA } from '../../packages/dacs-client/src/purchase-state-schema.mjs';
 import { OWN_LIST_TABLE as SELLER_LIST } from '../../packages/dacs-seller/src/dacs/own-list-store.mjs';
 import { createSellerChallengeLedger } from '../../packages/dacs-seller/src/dacs/seller-challenge-ledger.mjs';
 import { SAVED_REQUEST_TABLE } from '../../packages/dacs-seller/src/dacs/seller-saved-request.mjs';

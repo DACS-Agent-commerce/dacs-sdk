@@ -12,6 +12,7 @@ import {
 import type { AddressInfo } from "node:net";
 
 import { admitRawJson, canonicalize, RawJsonAdmissionError } from "@kynesyslabs/dacs/canonical";
+import { TP1_PROFILE_REVISION } from "@kynesyslabs/dacs/wire";
 import {
   parseCanonicalClaimReference,
   sameCanonicalClaimIdentity,
@@ -378,10 +379,7 @@ function headerValue(request: IncomingMessage, name: string): string | undefined
   return Array.isArray(value) ? undefined : value;
 }
 
-async function readRequestJson(
-  request: IncomingMessage,
-  maximumBytes: number,
-): Promise<unknown> {
+async function readRequestJson(request: IncomingMessage, maximumBytes: number): Promise<unknown> {
   const contentType = headerValue(request, "content-type");
   if (contentType === undefined ||
       contentType.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
@@ -417,12 +415,11 @@ async function readRequestJson(
     throw new HttpRequestFailure(400, "content-length-mismatch");
   }
   try {
-    return admitRawJson(Buffer.concat(chunks, length), { maxBytes: maximumBytes });
+    const bytes = Buffer.concat(chunks, length);
+    return TP1_PROFILE_REVISION === "TP-1" ? JSON.parse(bytes.toString("utf8")) : admitRawJson(bytes, { maxBytes: maximumBytes });
   } catch (error) {
-    if (error instanceof RawJsonAdmissionError) {
-      throw new HttpRequestFailure(400, "request-json-invalid");
-    }
-    throw error;
+    if (TP1_PROFILE_REVISION !== "TP-1" && !(error instanceof RawJsonAdmissionError)) throw error;
+    throw new HttpRequestFailure(400, "request-json-invalid");
   }
 }
 
@@ -927,7 +924,8 @@ export function createDacsHttpMessageClientV1(
         if (contentType?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
           throw new DacsHttpTransportError("acknowledgement-content-type-invalid", true);
         }
-        body = admitRawJson(await responseBytes(response, maxResponseBytes), { maxBytes: maxResponseBytes });
+        const bytes = await responseBytes(response, maxResponseBytes);
+        body = TP1_PROFILE_REVISION === "TP-1" ? JSON.parse(bytes.toString("utf8")) : admitRawJson(bytes, { maxBytes: maxResponseBytes });
       } catch {
         return markRetry(claimed.record, claimed.lease, "response-ambiguous");
       }

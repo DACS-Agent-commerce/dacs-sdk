@@ -20,7 +20,7 @@ function vetWith(accountId, agreementStored) {
 }
 
 // Each read-back has its own observation time. The write it names is the same.
-const written = ({ observedAt, evidence, ...receipt }) => receipt;
+const written = receipt => Object.fromEntries(Object.entries(receipt).filter(([name]) => !['observedAt', 'evidence'].includes(name)));
 
 // The saved order as it is after its CREATE was sent and before the Agreement was read back.
 function asSentTwoSided(w, id) {

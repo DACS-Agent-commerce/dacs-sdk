@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { compileFunction } from 'node:vm';
 import { world, jobId, savedBlock } from './helpers/seller-checks-world.mjs';
+import { retainedPaymentStore } from '../src/dacs/payment-phase.mjs';
 
 const txHash = 'a'.repeat(64);
 test('a custom storage reader keeps the result policy on every seller payment', async t => {
@@ -42,7 +43,8 @@ test('only an identical safe height and explicit rule can authorize a two-sided 
     let proofs = 0, two = true;
     const checks = { finalResultFrom: 7, listed: () => { proofs++; return true; } };
     const ports = {
-      agreementTerms: () => ({}), verifySellerPaymentIntake: () => current, intakeDepsFor() {},
+      agreementTerms: () => ({}), verifySellerPaymentIntake: () => current, intakeDepsFor: () => ({}),
+      retainedPaymentStore, receiptStore: {},
       canonicalize: JSON.stringify, twoSidedOrder: () => two, hostChecks: () => checks, SellerAgentError: Error,
     };
     const check = compileFunction(readback + '\nreturn assertPaymentStillVerifies;', Object.keys(ports))(...Object.values(ports));

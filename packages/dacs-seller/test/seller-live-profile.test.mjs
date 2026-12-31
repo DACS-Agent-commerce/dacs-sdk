@@ -3,10 +3,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { NATIVE_PAYMENT_EVIDENCE } from '../src/dacs/native-payment-evidence-consumer.mjs';
-import { commitmentFixture } from './helpers/commitment-fixture.mjs';
-import { JOB, NOW, buyer } from './helpers/protocol-fixture.mjs';
 import { FIXTURE_PROFILE, PUBLIC_PROFILE } from './helpers/wire-authority-fixture.mjs';
+// Load the restart reader before linking any seller modules.
+await import('./helpers/order-revisions.mjs');
+const { NATIVE_PAYMENT_EVIDENCE } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
+const { commitmentFixture } = await import('./helpers/commitment-fixture.mjs');
+const { JOB, NOW, buyer } = await import('./helpers/protocol-fixture.mjs');
 
 test('a live committed order keeps its own profile through payment, delivery and retries', async t => {
   const f = await commitmentFixture(t, { vetMode: 'counterparty', recoveryProfile: FIXTURE_PROFILE });

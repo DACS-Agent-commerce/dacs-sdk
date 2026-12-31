@@ -227,7 +227,7 @@ export async function killAndClaimForAnother(t, { order, killAt }) {
  * Throws if the first child was not killed at `killAt` or the second did not finish; the directories are removed when the test ends.
  */
 export async function killAndReopen(t, { world, killAt }) {
-  const { before, events, killed, reopened, grants } = await runKilledThenReopened(t, { world, killAt, waitForConfirmation: world === 'native' && killAt === 'evidenceSigned' });
+  const { before, events, killed, reopened, grants } = await runKilledThenReopened(t, { world, killAt, checkPlace: world === 'native' && killAt === 'recordHeld', waitForConfirmation: world === 'native' && killAt === 'evidenceSigned' });
   const writesAt = (role) => events.filter((event) => event.name === 'write' && event.role === role).length;
   return { killed, reopened, grants, before: before.filter(event => event.name !== 'retained'),
     writes: Object.fromEntries(WRITE_ROLES.map(([, role]) => [role, writesAt(role)])),

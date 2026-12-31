@@ -15,7 +15,7 @@ import { countedKeyRoles } from './counted-key-roles.mjs';
 import { durableFixture } from './durable-state-fixture.mjs';
 import { HOST_CONTEXT_CALLBACKS } from './host-context-callbacks.mjs';
 import { contextHostFixture } from './host-context-client.mjs';
-import { orchestratorFixture } from './vet-orchestrator-fixture.mjs';
+import { SELLER as VET_SELLER, orchestratorFixture } from './vet-orchestrator-fixture.mjs';
 import { anchorFixture } from './anchor-isolated-fixture.mjs';
 import { agentFixture } from './seller-agent-isolated-fixture.mjs';
 import { sellerWalletWorld } from './seller-node-wallet-world.mjs';
@@ -72,6 +72,7 @@ import { createCompletionRecords } from '../../src/dacs/seller-completion-record
 import { createContextAttempt } from '../../src/dacs/seller-context-attempt.mjs';
 import { createAcceptedContinuation, createContextOutcomeRevalidation, createContinuationCheck } from '../../src/dacs/seller-context-continuation.mjs';
 import { resumeContext } from '../../src/dacs/seller-context-recovery.mjs';
+import { createContextRestart } from '../../src/dacs/seller-context-restart.mjs';
 import { completedContextOutcome, contextOperationView, createSellerContextRecords, createSellerContextRoute, savedEvaluationFor } from '../../src/dacs/seller-context-route.mjs';
 import { createRefusalDiagnostics } from '../../src/seller-diagnostics.mjs';
 import { createStopCheck } from '../../src/kill-switch.mjs';
@@ -87,7 +88,10 @@ import { createPurchaseCapacity } from '../../src/dacs/seller-purchase-capacity.
 import { createStartShare } from '../../src/dacs/seller-start-share.mjs';
 import { createLiveAttemptGate, createReservationAccounting } from '../../src/dacs/seller-reservation-accounting.mjs';
 import { createJobLook, createRequestPlaces } from '../../src/dacs/seller-request-places.mjs';
+import { takeLease as takeStateLease } from '../../src/dacs/seller-state-holder.mjs';
 import { createSellerTransportStore, sellerStoreInternals, SellerTransportError } from '../../src/dacs/seller-transport-auth.mjs';
+import { openTransportDatabase } from '../../src/dacs/seller-transport-file.mjs';
+import { createLedgerSources, createOrderReads, createReclaimPlans } from '../../src/dacs/seller-transport-reads.mjs';
 import { sellerCapabilityStore } from '../../src/dacs/seller-delegated-capabilities.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerDelegatedKeyInternals, sellerDelegatedKeyProbe, sellerSessionStore } from '../../src/dacs/seller-delegated-keys.mjs';
 import { createSellerReplies } from '../../src/dacs/seller-replies.mjs';
@@ -106,12 +110,15 @@ import { createDevnetDemoListingPublisher } from '../../src/devnet-demo/listing.
 import { createDevnetDemoDeliveryCapability } from '../../src/devnet-demo/native-delivery.mjs';
 import { createConnectionAuthorityReader } from '../../src/devnet-demo/connection-authority.mjs';
 import { openDoctorNode } from '../../src/devnet-demo/doctor-node.mjs';
-import { createNodeAuthorityReader } from '../../src/devnet-demo/seller-wallet-session.mjs';
+import { createNodeAuthorityReader, createReadOnlyEvidenceFetch, sellerRecordProof } from '../../src/devnet-demo/seller-wallet-session.mjs';
+import { directedPairReader } from '../../src/devnet-demo/agreement-context.mjs';
+import { bindSellerProvider, sellerPairReader } from '../../src/dacs/two-sided-host.mjs';
 import { createNodeChainReaders, createReadOnlyDemosSr2Journal } from '../../src/devnet-demo/node-chain-readers.mjs';
 import { createNeverSignedProof } from '../../src/devnet-demo/never-signed-line.mjs';
 import { composeSellerApproval, createExactOperatorApproval, createSellerContextAdmission } from '../../src/devnet-demo/operator-approval.mjs';
 import { lateWriteWatchOpen } from '../../src/devnet-demo/late-write-watch.mjs';
 import { createPrivateDirectory } from '../../src/private-directory.mjs';
+import { acquireSellerBackupLock } from '../../src/devnet-demo/seller-state-lock.mjs';
 import { createInMemoryPartyVetStore, openPartyVetStore } from '../../src/devnet-demo/party-vet-store.mjs';
 import { createPassiveListingReader } from '../../src/devnet-demo/passive-listing-reader.mjs';
 import { boundedArtifactReads } from '../../src/bounded-artifact-reads.mjs';
@@ -148,6 +155,7 @@ const privateDirectory = (t) => {
 };
 const POLICY = Object.freeze({ mode: 'policy' });
 const never = (name) => () => { throw new Error(`TEST the inventory never calls ${name}`); };
+const twoSidedProvider = ({ vet }) => vet.provider({ vetMode: 'counterparty', anchor: { writer: VET_SELLER.claim, vetMode: 'counterparty', hasIntent: never('hasIntent') } });
 const journalOptions = (directory, name) => ({ path: join(directory, name), signCreate: never('signCreate'), broadcast: never('broadcast'), readAccountNonce: never('readAccountNonce'),
   readTransactionState: never('readTransactionState'), readNetworkInfo: never('readNetworkInfo') });
 
@@ -171,6 +179,15 @@ export function capabilityBuilders(t) {
     closing: () => false, now: () => 0, encryptionKey: new Uint8Array(32), seller: seller.claim, listingPin: { listingId: 'TEST-returned', version: 1, contentHash: '0'.repeat(64) } });
   return [
     ['src/devnet-demo/agreement-context.mjs#createDevnetDemoAgreementContextProvider', (w) => w.provider],
+    // The shipped provider has no pair reader, so these two read one from a two-sided provider.
+    ['src/devnet-demo/agreement-context.mjs#directedPairReader', (w) => directedPairReader(twoSidedProvider(w))],
+    ['src/dacs/two-sided-host.mjs#sellerPairReader', (w) => {
+      const context = {};
+      bindSellerProvider(context, { provider: twoSidedProvider(w) });
+      return sellerPairReader(context);
+    }],
+    ['src/devnet-demo/seller-wallet-session.mjs#sellerRecordProof', () => sellerRecordProof({ wallet: {}, seller: seller.claim })],
+    ['src/devnet-demo/seller-wallet-session.mjs#createReadOnlyEvidenceFetch', (w) => createReadOnlyEvidenceFetch(w.nodeWallet.owner)],
     ['src/devnet-demo/seller-wallet-session.mjs#createSellerWalletSession', (w) => w.session.port],
     ['src/devnet-demo/seller-wallet-session.mjs#createSellerWalletSession.finalize()', async (w) => (await w.session.finalize()).session],
     ['src/devnet-demo/seller-wallet-session.mjs#createNodeAuthorityReader', (w) => createNodeAuthorityReader({ owner: w.nodeWallet.owner, claim: () => seller.claim })],
@@ -235,6 +252,7 @@ export function capabilityBuilders(t) {
     ['src/dacs/seller-context-route.mjs#contextOperationView', (w) => contextOperationView(w.context.wire.journal, seller.claim)],
     ['src/dacs/seller-context-route.mjs#savedEvaluationFor', (w) => savedEvaluationFor({ store: w.context.store })],
     ['src/dacs/seller-context-route.mjs#completedContextOutcome', (w) => completedContextOutcome(w.context.wire.journal, seller.claim)],
+    ['src/dacs/seller-context-restart.mjs#createContextRestart', () => createContextRestart({ db: { prepare: () => ({ all: () => [] }) } })],
     ['src/dacs/seller-context-recovery.mjs#resumeContext', (w) => resumeContext(w.provider, w.vet.input)],
     ['src/dacs/seller-context-continuation.mjs#createContextOutcomeRevalidation', (w) => createContextOutcomeRevalidation({ provider: w.provider, retainedBody: w.vet.input })],
     ['src/dacs/seller-context-continuation.mjs#createContinuationCheck', (w) => createContinuationCheck({ ledger: w.context.store.challenges, completedOutcomeOf: () => null })],
@@ -252,6 +270,10 @@ export function capabilityBuilders(t) {
       ready: never('ready'), stopped: never('stopped'), deadlines: { policyMs: 10000 } })],
     ['src/dacs/seller-admission-transaction.mjs#admissionTransactionInternals', (w) => admissionTransactionInternals(w.context.admission)],
     ['src/dacs/seller-admission-transaction.mjs#admissionRecordReader', (w) => admissionRecordReader(w.context.store)],
+    ['src/dacs/seller-admission-records.mjs#admissionRecordReader', (w) => admissionRecordReader(w.context.store)],
+    ['src/dacs/seller-transport-reads.mjs#createLedgerSources', () => createLedgerSources({})],
+    ['src/dacs/seller-transport-reads.mjs#createOrderReads', () => createOrderReads({})],
+    ['src/dacs/seller-transport-reads.mjs#createReclaimPlans', () => createReclaimPlans({})],
     ['src/dacs/operator-abort.mjs#createOperatorAbort', (w) => createOperatorAbort(w.context.admission)],
     ['src/dacs/own-list-store.mjs#createOwnListStore', () => {
       const db = new Database(':memory:');
@@ -392,6 +414,8 @@ export function capabilityBuilders(t) {
     ['src/dacs/authority-reader.mjs#createSellerAuthorityReader', (w) => createSellerAuthorityReader({ connectionAuthority: never('the connection reader'), identityRecord: TP1_APPROVED_IDENTITY_RECORD,
       claim: seller.claim, listingPin: w.context.pin, bootstrap: { current: () => null }, retainedJob: () => null, participantImplementations: { entriesFor: () => [] } })],
     ['src/dacs/process-lease.mjs#takeLease', () => onClose(takeLease(directory()))],
+    ['src/dacs/seller-state-holder.mjs#takeLease', () => takeStateLease(directory())],
+    ['src/dacs/seller-transport-file.mjs#openTransportDatabase', () => { const parent = directory(), opened = openTransportDatabase(join(parent, 'transport.sqlite'), parent, false); onClose(opened.db); return opened; }],
     ['src/dacs/host-stages.mjs#openSellerStages', (w) => w.session.stages],
     ['src/devnet-demo/approval-hold.mjs#createApprovalHold', () => createApprovalHold(UNUSED_HOLD)],
     ['src/devnet-demo/approval-hold.mjs#takeApprovalHold', () => takeApprovalHold(createApprovalHold(UNUSED_HOLD))],
@@ -435,6 +459,7 @@ export function capabilityBuilders(t) {
       transportAuthority: 'TEST-inventory', fetchImpl: never('a fetch'), claim: seller.claim, listingPin: w.context.pin, trustedNode: trustedNodeFor(testOnlyNodeKey()) }))],
     ['src/devnet-demo/seller-purchase-source.mjs#sellerRecordsPurchaseResolver', () => sellerRecordsPurchaseResolver({ sessionOf: () => null, buyerAccess: createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: seller.claim }),
       now: () => 0, observePayment: never('observePayment') })],
+    ['src/devnet-demo/seller-state-lock.mjs#acquireSellerBackupLock', () => acquireSellerBackupLock(directory())],
     ['src/devnet-demo/seller-state-lock.mjs#acquireSellerStateLock', (w) => w.nodeWallet.stateLock],
     ['src/devnet-demo/storage-write-recovery.mjs#storageWriteRpcSigner', () => storageWriteRpcSigner(signer, seller.claim)],
     ['src/devnet-demo/retained-create-recovery.mjs#createRetainedCreateRecovery', () => createRetainedCreateRecovery({ journal: never('journal'), sourceCapability: {}, runCreate: never('runCreate'),

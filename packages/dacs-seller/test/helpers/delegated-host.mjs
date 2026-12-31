@@ -43,7 +43,7 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * default when absent); `storeAgreement` (default true), false to leave the finalized Agreement out of the native world;
  * `vettedContext` and `sourceBinding` (none by default) as the native world takes them. Each host start calls
  * `onAgent(agent, boundary, handlerOptions)` before building the HTTP handler so a test may wrap its methods or adjust its options.
- * `capabilities(built)` (none by default),
+ * `hostSource(source)` (none by default) rewrites the host's source before the world's own seams; `capabilities(built)` (none by default),
  * which returns the capabilities each host start takes in place of the world's own `built` ones; `ticking` (default false) as the native
  * world takes it, true for a clock that moves with real time; `stampedAt` (its default when absent) as
  * the native world takes it, and so does `deadlineSecAfterCommit`, the Listing's term; `nativeOptions` (none by default), more options of the native
@@ -91,7 +91,7 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  */
 export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, listingNotAfterMs, maxReservationUnits, storeAgreement = true, vettedContext = null, sourceBinding = null,
   commitmentDispatches,
-  onAgent, capabilities = (built) => built, ticking = false, stampedAt, commitOnSignature = false, deadlineSecAfterCommit, nativeOptions = {} } = {}) {
+  onAgent, hostSource = (source) => source, capabilities = (built) => built, ticking = false, stampedAt, commitOnSignature = false, deadlineSecAfterCommit, nativeOptions = {} } = {}) {
   if (typeof commitOnSignature !== 'boolean') throw new TypeError('TEST commitOnSignature is a boolean');
   if (commitOnSignature) withCommitmentOnSignature(t);
   let native = null, failing = null, pausing = null, intercepting = null, binding = null, sessionCount = 0, hostAgent = null, ordinary = false;
@@ -103,7 +103,7 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
     get journalRows() { return readdirSync(join(native.dataDirectory, 'wire-journal')).filter((name) => JOURNAL_ATTEMPT.test(name)).length; } };
   // Two independent passes can race over the same commands and wire journal under the host's single directory lease.
   const wrap = {
-    hostSource: (source) => (commitOnSignature ? signatureCommitmentSource(source) : source)
+    hostSource: (source) => hostSource(commitOnSignature ? signatureCommitmentSource(source) : source)
       // A test that moves the clock after restart can wait for the real startup pass first.
       .replace('    finishOpenPayments();', '    agent.initialPaymentPass = finishOpenPayments();')
       .replace('createOpenPaymentPass({ agent, wire,', 'makePaymentPass({ agent, wire,')

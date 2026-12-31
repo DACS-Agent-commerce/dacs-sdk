@@ -10,7 +10,7 @@ const PRE_OPERATIONS_TABLES = new Set(['dacs_purchase_network', 'accounts', 'cha
 const PURCHASE_DATA_TABLES = [
   'operations', 'operation_events', 'approvals', 'write_coordinates', 'wallet_nonce_consumptions',
   'directed_vet_rows', 'identity_challenges', 'identity_refusals', 'credential_reads',
-  'credential_passes', 'checked_blocks', 'own_list', 'credential_ages',
+  'credential_passes', 'checked_blocks', 'block_catch_up', 'checked_block_refresh', 'own_list', 'credential_ages',
 ];
 const SCHEMA_TABLES = new Set([...PRE_OPERATIONS_TABLES, ...PURCHASE_DATA_TABLES]);
 const ISSUED_OR_SENT_PREFIXES = ['devnet/native-transfer/', 'devnet/native-wallet/', 'sr2/wallet/', 'sr2/adapter/', 'eb/'];

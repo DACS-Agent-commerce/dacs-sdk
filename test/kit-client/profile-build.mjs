@@ -11,14 +11,27 @@ const pinned = '70c09e665a6e39f89b75008d3c8600292aee4018';
 const local = { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' };
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8', env: local });
 
+// What a lock installs. A release changes only the version of the repository's own packages, here and where they name
+// each other; the writer takes those from its own tree. Everything else, with the exact version and hash of every
+// other package, must stay the same.
+function installedBy(bytes) {
+  const lock = JSON.parse(bytes), own = Object.entries(lock.packages).filter(([path]) => !path.includes('node_modules/')).map(([, entry]) => entry);
+  const names = own.map((entry) => entry.name).filter(Boolean);
+  delete lock.version;
+  for (const entry of own) {
+    delete entry.version;
+    for (const list of ['dependencies', 'peerDependencies']) for (const name of names) if (entry[list]?.[name]) entry[list][name] = 'own';
+  }
+  return lock;
+}
+
 // Reuse a clean build of the pinned tree, or build it from the local history with the same dependencies.
 export function buildWriter(t, revision = pinned) {
   const lock = spawnSync('git', ['cat-file', 'blob', revision + ':package-lock.json'], { env: local });
   assert.ifError(lock.error);
   if (lock.status !== 0) assert.fail('The writer needs local commit ' + revision + ' with package-lock.json.');
-  if (!existsSync('package-lock.json') || !lock.stdout.equals(readFileSync('package-lock.json'))) {
-    assert.fail('The current package-lock.json must match the one at ' + revision + '.');
-  }
+  assert.deepEqual(installedBy(readFileSync('package-lock.json')), installedBy(lock.stdout),
+    'The current package-lock.json must install the same packages as the one at ' + revision + '.');
   for (const entry of git('worktree', 'list', '--porcelain').split('\n\n')) {
     const [path, head] = entry.split('\n'), root = path.slice('worktree '.length);
     if (head === 'HEAD ' + revision && existsSync(join(root, 'packages/dacs-node/dist/index.js')) &&

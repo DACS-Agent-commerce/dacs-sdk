@@ -14,12 +14,12 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { canonicalize, contentHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { nodeBroadcastAnswer, nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
-import { classifyStorageWriteSubmission } from '../src/devnet-demo/storage-write-recovery.mjs';
+
 import { signatureCommitmentAnchor } from '../src/dacs/commit-on-signature.mjs';
 import { onCreateAuthorized, createDevnetAgreementTransport } from '../src/wallet/devnet-native-transport.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { isDacsProof } from '../src/wallet/node-signing-inputs.mjs';
-import { broadcastTaken } from '../src/wallet/payload-helpers.mjs';
+
 import { buildNativeTransferPayload, deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
 import { createDevnetAgreementWalletTransport, createSdkWalletSession, DEVNET_AGREEMENT_STORAGE_KIND } from '../src/public/portal/embedded-wallet/sdk-provider.mjs';
 import { createEphemeralWallet } from './fixtures/wallet.mjs';
@@ -27,17 +27,12 @@ import { createEphemeralWallet } from './fixtures/wallet.mjs';
 const OWNER = 'TEST-broadcast-owner';
 const ORIGIN = 'https://wallet.test';
 const PAYEE = `0x${'7'.repeat(64)}`;
-const OTHER_HASH = 'f'.repeat(64);
+
 const PINS = { network: 'testnet', chainIdentity: 'c'.repeat(64), pinVersion: BOUND_PIN_VERSION, endpoint: 'https://rpc.invalid/', transportAuthority: OWNER };
 const CONTEXT = { network: PINS.network, endpoint: PINS.endpoint, transportAuthority: OWNER, connectionId: 'TEST-connection' };
 const sha = (v) => createHash('sha256').update(v).digest('hex');
 const ok = (response, extra = null) => ({ result: 200, response, require_reply: false, extra });
-const genuineMempool = (hash) => ({
-  result: 200,
-  response: null,
-  require_reply: false,
-  extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash, disposition: 'mempool' },
-});
+
 const NETWORK_INFO = { forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 };
 
 function agreementArtifact(buyerClaim, signBuyerB64, seller) {
@@ -247,35 +242,6 @@ async function broadcastWorld(t, broadcastReply, { inclusionWaitMs = 0, cut = nu
 
 // Answers of real nodes. RECORDED: a node gave it. SOURCE: src/libs/network/endpointExecution.ts of node builds e6af8f4, 7b2059527 and
 // b4f11efe2. Each is [name, answer to a broadcast of `hash`, what the wallet reports, what the storage submission is saved as].
-const TAKEN = ['broadcast_accepted', 'accepted'], UNKNOWN = ['outcome_unknown', 'unknown'];
-const NODE_ANSWERS = [
-  ['a taken write that was published (SOURCE)', nodeBroadcastAnswer, ...TAKEN],
-  ['a taken write that was not published (RECORDED: published, hash and disposition)', (hash) => ({ ...nodeBroadcastAnswer(hash), extra: { ...nodeBroadcastAnswer(hash).extra, published: false } }), ...TAKEN],
-  ['a taken write without a confirmation block (SOURCE)', (hash) => ({ ...nodeBroadcastAnswer(hash), extra: { ...nodeBroadcastAnswer(hash).extra, confirmationBlock: null } }), ...TAKEN],
-  ['a taken write whose handler put its own result into the response (SOURCE)', (hash) => ({ ...nodeBroadcastAnswer(hash), response: { message: 'Transaction applied, waiting for confirmation' } }), ...TAKEN],
-  // TEST: the same answer with one part that contradicts it.
-  ['another hash in the response (TEST)', (hash) => ({ ...nodeBroadcastAnswer(hash), response: { hash: OTHER_HASH } }), ...UNKNOWN],
-  ['an error in the response (TEST)', (hash) => ({ ...nodeBroadcastAnswer(hash), response: { hash, error: 'TEST' } }), ...UNKNOWN],
-  ['a response without success (TEST)', (hash) => ({ ...nodeBroadcastAnswer(hash), response: { hash, success: false } }), ...UNKNOWN],
-  ['no disposition (TEST)', (hash) => ({ ...nodeBroadcastAnswer(hash), extra: { confirmationBlock: 102, lastBlockNumber: 100, published: true, hash } }), ...UNKNOWN],
-  ['another disposition (TEST)', (hash) => ({ ...nodeBroadcastAnswer(hash), extra: { ...nodeBroadcastAnswer(hash).extra, disposition: 'relay' } }), ...UNKNOWN],
-  ['no hash in extra (TEST)', (hash) => ({ ...nodeBroadcastAnswer(hash), response: { hash }, extra: { confirmationBlock: 102, lastBlockNumber: 100, published: true, disposition: 'mempool' } }), ...UNKNOWN],
-  // test/substrate/fixtures/demos-node-replies/write-lifecycle/pending.json
-  ['an applied write without a hash, of an older build (RECORDED)', () => ({ result: 200, response: { message: 'Transaction applied, waiting for confirmation' } }), ...UNKNOWN],
-  ['an applied write without a hash, of an older build, in a full envelope', () => ok({ message: 'Transaction applied, waiting for confirmation' }), ...UNKNOWN],
-  ['a refusal by the pool (SOURCE)', () => ok({ message: 'Failed to add transaction to mempool' }, { error: 'TEST pool refusal' }), ...UNKNOWN],
-  ['the refusal of a node that is no validator (SOURCE)', () => ({ result: 400, require_reply: false, extra: { error: 'NOT_A_VALIDATOR' },
-    response: { message: 'This node is not a staked validator and does not accept transactions; submit to a validator RPC' } }), 'broadcast_rejected', 'refused-not-validator'],
-  // The answers to a status, a transaction and a network read name no taken write either.
-  ['an inclusion status of an older build (RECORDED)', () => ok({ state: 'included', blockNumber: 7 }, ''), ...UNKNOWN],
-  ['an inclusion status (RECORDED)', () => ok({ state: 'included', blockNumber: 17216, resultCommittedInBlock: 17217, checkedThroughBlock: 23009 }, ''), ...UNKNOWN],
-  ['an inclusion status before the next block (RECORDED)', () => ok({ state: 'included', blockNumber: 17216, resultCommittedInBlock: null, checkedThroughBlock: 17216 }, ''), ...UNKNOWN],
-  ['a pending status (SOURCE)', () => ok({ state: 'pending' }, ''), ...UNKNOWN],
-  ['an unknown status of an older build (RECORDED)', () => ok({ state: 'unknown' }, ''), ...UNKNOWN],
-  ['an unknown status (RECORDED)', () => ({ result: 404, response: { state: 'unknown', checkedThroughBlock: 23009 }, require_reply: false, extra: { reason: 'not_found' } }), 'broadcast_rejected', 'unknown'],
-  ['an included transaction (RECORDED)', (hash) => ok({ content: {}, signature: {}, ed25519_signature: null, hash, status: 'confirmed', blockNumber: 17216, attrs: {} }), ...UNKNOWN],
-  ['the network information (RECORDED)', () => ok({ forks: { osDenomination: { activationHeight: 0, activated: true, currentHeight: 23009 }, signatureDomain: { activationHeight: 0, activated: true, currentHeight: 23009 } }, chainId: 1337 }), ...UNKNOWN],
-];
 
 test('Agreement confirmation and broadcast keep the same signed bytes and order in every notification mode', async t => {
   let baseline;

@@ -19,23 +19,25 @@ test('only a whole Listing with a signature value can answer a fresh chain read'
     findSummary: async () => summaryFor(listing, 'fixture', { observedAt: now }),
     getListingDetail: async () => listing,
   };
-  for (const [data, answered] of [
+  // A Listing over the size limit counts as whole only for a two-sided order; an ordinary recheck asks again, as in Phase 0.
+  for (const [data, answered, twoSided = answered] of [
     [{ seller: listing.seller, signature, extension: 'x'.repeat(17_000) }, false],
-    [{ ...damaged, signature }, false], [over, false], [{ ...over, signature }, true],
+    [{ ...damaged, signature }, false], [over, false], [{ ...over, signature }, false, true], [listing, true],
   ]) {
     const chain = { readStorageProgram: async () => ({ status: 'found', owner, data }) };
     const verifier = createListingVerifier({ directory, chain, now: () => now });
     const result = await verifier.verify({ listingId: draft.listingId, version: 1, seller, fresh: true });
-    assert.equal(result.transactable, false);
+    if (data !== listing) assert.equal(result.transactable, false);
     assert.equal(result.chainAnswered, answered);
     assert.equal(isSignedListing(data), answered);
+    assert.equal(isSignedListing(data, { twoSided: true }), twoSided);
   }
 });
 
 test('the envelope and the draft use the same read of the Listing fields', () => {
   let reads = 0;
   const data = { ...listing, get signature() { reads++; return signature; } };
-  assert.equal(isSignedListing(data), true);
+  assert.equal(isSignedListing(data, { twoSided: true }), true);
   assert.equal(reads, 1);
 });
 

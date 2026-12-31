@@ -47,7 +47,7 @@ for (const [host, hostSession] of Object.entries(HOSTS)) {
     await t.test('a paid hold survives process exit and restoring the approved amount', async (t) => {
       const restore = editSaved(setup, purchase, CHANGED_VALUES.amount.edit);
       try {
-        const input = JSON.stringify({ paths: setup.paths, host, seller: setup.started.seller, purchase: { ...request, address: purchase.address } });
+        const input = JSON.stringify({ paths: setup.paths, host, seller: setup.started.seller, purchase: { ...request, address: purchase.address }, chain: node.exportState() });
         const child = spawnSync(process.execPath, [fileURLToPath(new URL('./restart-paid-hold-child.mjs', import.meta.url))], { input, encoding: 'utf8' });
         assert.equal(child.signal, 'SIGKILL', child.stderr);
       } finally { restore({ termsOnly: true }); }

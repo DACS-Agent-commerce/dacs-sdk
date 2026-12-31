@@ -2,7 +2,9 @@ import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+const revision = vi.hoisted(() => ({ phaseOneWire: false }));
+vi.mock("../../src/wire/revision.js", () => revision);
 import * as privateStore from "../../src/filesystem/privateStore.js";
 import { createFsX402PaywallSettlementStore } from "../../src/rails/x402PaywallSettlementFs.js";
 import { crashFulfilmentWorker } from "../helpers/fulfilmentCrash.js";
@@ -769,13 +771,20 @@ function makeHarness(
           ...(entitlement?.blockTime === undefined ? {} : { blockNumber: 101 }),
         }
       : { status: "absent" as const, reason: "authoritative absence" },
-    resolveDelivery: async () => ({
-      status: "verified" as const,
-      value: {
-        artifact: handedIn(),
-        anchorReceipt: anchorReceipt(logicalAddress, deliveredHash()),
-      },
-    }),
+    resolveDelivery: async () => {
+      const receipt = anchorReceipt(logicalAddress, deliveredHash());
+      const timestamp = entitlement?.blockTime;
+      return {
+        status: "verified" as const,
+        value: {
+          artifact: handedIn(),
+          // The second read names the block of the first one.
+          anchorReceipt: timestamp === undefined
+            ? receipt
+            : { ...receipt, blockRef: { ...receipt.blockRef!, height: "101", timestamp } },
+        },
+      };
+    },
     verifyAnchorReceipt: async () => ({ disposition: "valid" as const }),
     verifyDeliverySchema: async () => ({ disposition: "valid" as const }),
     verifyEncryptedDelivery: async () => ({ disposition: "valid" as const }),
@@ -1146,6 +1155,9 @@ describe("createX402SellerSpine", () => {
     ["ends as failed with its permit used and nothing sent", "permitUsed", 0],
     ["ends as failed with a delivery that arrived at the end", "arrived", 1],
   ] as const)("asks for no second payment when the access term of a paid order is over: it %s", async (_state, moment, delivery) => {
+    // Only the two-sided build asks the clock again before it uses the permit and before it sends.
+    revision.phaseOneWire = true;
+    onTestFinished(() => { revision.phaseOneWire = false; });
     const host: EntitlementHost = { now: NOW, startsAt: 5_900 };
     const harness = makeHarness({ entitlement: host });
     // Before the payment, a request without one is asked to pay.
@@ -1182,14 +1194,14 @@ describe("createX402SellerSpine", () => {
     expect(harness.counts).toEqual({ delivery: 1, evidence: 1, final: 1, render: 1 });
   });
 
+});
+describe("createX402SellerSpine open order observations", () => {
+  beforeEach(() => { revision.phaseOneWire = true; return () => { revision.phaseOneWire = false; }; });
   const reason = "access-term-passed-while-waiting";
   const open = {
     disposition: "fulfilment-indeterminate", settled: true, reason, response: { status: 503, body: { error: reason } },
   };
-  const saved = {
-    jobId: JOB_ID, code: reason, reasons: ["the access term passed while waiting"], observedAt: 6_900,
-  };
-
+  const saved = { jobId: JOB_ID, code: reason, reasons: ["the access term passed while waiting"], observedAt: 6_900 };
   for (const [code, words, times, delivery] of [
     ["access-start-before-session-update", "the access term starts before the latest session update", { lastUpdatedAt: 5_901 }, 0],
     ["access-start-in-future", "the access term starts after the current clock", { now: 5_899 }, 0],
@@ -1225,7 +1237,6 @@ describe("createX402SellerSpine", () => {
       });
     });
   }
-
   const restart = { timeout: 65_000 };
   it("keeps the open order reason across a restart without another request", restart, async ({ task }) => {
     const dir = await crashFulfilmentWorker(import.meta.url, task.name, async (path, crash) => {
@@ -1251,7 +1262,6 @@ describe("createX402SellerSpine", () => {
     });
     expect(JSON.parse(await readFile(join(dir, JOB_ID), "utf8"))).toEqual(saved);
   });
-
   it.for([1, 2, 3])("retains the open order observation at restart after request %i", restart, async (requests, { task }) => {
     const dir = await crashFulfilmentWorker(import.meta.url, task.name, async (path, crash) => {
       const store = await createFsX402PaywallSettlementStore({ dir: path });
@@ -1281,7 +1291,6 @@ describe("createX402SellerSpine", () => {
       firstObservedAt: 6_900, lastObservedAt: 6_900 + requests - 1,
     });
   });
-
   it("joins a pending reason save across store handles and publishes the latest time once", restart, async () => {
     const dir = await mkdtemp(join(tmpdir(), "dacs-reason-"));
     const publish = privateStore.atomicWritePrivateFile;
@@ -1325,7 +1334,6 @@ describe("createX402SellerSpine", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
-
   it("records the reason on the next paid request after a restart before publication", restart, async ({ task }) => {
     const host: EntitlementHost = { now: NOW, startsAt: 5_900 };
     host.verified = () => { host.now = 6_900; };
@@ -1366,7 +1374,6 @@ describe("createX402SellerSpine", () => {
     expect(harness.asked.settlement).toBe(0);
     expect(harness.counts).toEqual({ delivery: 0, evidence: 0, final: 0, render: 0 });
   });
-
   it("saves the reason when clearing a dead writer's lock takes longer than one lock timeout", restart, async ({ task }) => {
     const dir = await crashFulfilmentWorker(import.meta.url, task.name, async (path, crash) => {
       const store = await createFsX402PaywallSettlementStore({ dir: path });
@@ -1386,14 +1393,38 @@ describe("createX402SellerSpine", () => {
     });
   });
 
-  it("saves the reason before a delivery-ready response with a consumed permit", async () => {
+  // Phase 0 sends what was prepared and does not ask the clock again, so only Phase 1 stops here for the access term.
+  it.each([false, true])("delivery-ready reason save with Phase 1 = %s", async enabled => {
+    revision.phaseOneWire = enabled;
+    const host: EntitlementHost = { now: NOW, startsAt: 5_900 };
+    host.verified = () => { host.now = 6_900; };
+    const saveOpenOrderReason = vi.fn(async () => {});
+    const harness = makeHarness({ entitlement: host, deliveryReady: true, saveOpenOrderReason });
+    const code = "durable-delivery-ready-projection-failed";
+    await expect(harness.runThroughPaywallCore()).resolves.toMatchObject(enabled ? open
+      : { disposition: "fulfilment-indeterminate", settled: true, reason: code, response: { status: 503, body: { error: code } } });
+    expect(saveOpenOrderReason.mock.calls).toEqual(enabled ? [[saved]] : []);
+    expect(harness.counts).toEqual({ delivery: enabled ? 0 : 1, evidence: 0, final: 0, render: 0 });
+  });
+
+  // The permit is used and nothing was sent before the term ended. In Phase 1 the delivery has failed; Phase 0 still sends it once.
+  it.each([
+    ["defers the evidence as in Phase 0", false, "fulfilment-indeterminate", "durable-delivery-ready-projection-failed", 503, 0],
+    ["publishes the evidence at once in Phase 1", true, "fulfilment-failed", "seller-fulfilment-permanent", 500, 1],
+  ] as const)("a delivery after its term on the delivery-ready path %s", async (_rule, enabled, disposition, code, status, published) => {
+    revision.phaseOneWire = enabled;
     const host: EntitlementHost = { now: NOW, startsAt: 5_900 };
     host.permitUsed = () => { host.now = 6_900; };
     const saveOpenOrderReason = vi.fn(async () => {});
     const harness = makeHarness({ entitlement: host, deliveryReady: true, saveOpenOrderReason });
-    await expect(harness.runThroughPaywallCore()).resolves.toMatchObject(open);
-    expect(saveOpenOrderReason.mock.calls).toEqual([[saved]]);
-    expect(harness.counts).toEqual({ delivery: 0, evidence: 0, final: 0, render: 0 });
+    for (let request = 0; request < 2; request += 1) {
+      await expect(harness.runThroughPaywallCore()).resolves.toMatchObject({
+        disposition, settled: true, reason: code, response: { status, body: { error: code } },
+      });
+    }
+    expect(harness.asked.settlement).toBe(1);
+    expect(saveOpenOrderReason).not.toHaveBeenCalled();
+    expect(harness.counts).toEqual({ delivery: enabled ? 0 : 1, evidence: published, final: published, render: 0 });
   });
 
   it.each(["pending", "late", "rejects late", "throws", "twice"])("keeps one paid response for reason save mode %s", async (mode) => {
@@ -1460,6 +1491,8 @@ describe("createX402SellerSpine", () => {
     }
   });
 
+});
+describe("createX402SellerSpine settlement recovery", () => {
   it("recovers the exact post-settlement permit from the seller WAL without HTTP replay", async () => {
     const harness = makeHarness();
     const pre = await harness.spine.authorizeSettlement(harness.preContext);

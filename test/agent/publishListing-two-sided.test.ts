@@ -1,3 +1,4 @@
+import "../wire/private/revision.js";
 import { describe, expect, test, vi } from "vitest";
 import { RUNS } from "../ingress/signing/signer-runs.js";
 import * as signing from "../../src/ingress/v1/signing/record-signing-bytes.js";

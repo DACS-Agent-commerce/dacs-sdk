@@ -1,7 +1,7 @@
 // One seller process over a scripted node. Recovery runs without a buyer before any next purchase.
 import assert from 'node:assert/strict';
 import { createFsSellerReceiptStore } from '@kynesyslabs/dacs';
-import { closeSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deserialize, serialize } from 'node:v8';
 import Database from 'better-sqlite3';
@@ -19,7 +19,8 @@ import { PUBLIC_PROFILE } from './wire-authority-fixture.mjs';
 import { NATIVE_PAYMENT_EVIDENCE } from '../../src/dacs/native-payment-evidence-consumer.mjs';
 const vetMode = 'counterparty';
 import { agentSigning } from './agent-signing.mjs';
-import { nativePaymentWorld, demToOs } from './native-payment-wire-fixture.mjs';
+import { nativePaymentWorld } from './native-payment-wire-fixture.mjs';
+import { demToOs } from './party-identity.mjs';
 import { proposalAdmissionFixture, proposalForInput } from './proposal-admission-fixture.mjs';
 import { JOB, NOW, buyer } from './protocol-fixture.mjs';
 import { deliveryPaymentCheck } from './delivery-payment-check.mjs';
@@ -30,6 +31,13 @@ const nextJob = JOB.slice(0, -1) + 'B';
 const directories = { data: join(root, 'data'), wallet: join(root, 'wallet') };
 const cleanups = [], t = { after: (fn) => cleanups.push(fn) };
 const previous = cut ? null : deserialize(readFileSync(file));
+// The core lets go of a stopped process's lock by the age of its file, so a restart finds these files old (as own-run-host-child.mjs does).
+if (previous) {
+  const at = Date.now() / 1000 - 16 * 60;
+  for (const store of ['sdk-fulfilment', 'sdk-receipts'].map((name) => join(directories.data, 'seller', name))) {
+    for (const name of readdirSync(store, { recursive: true })) if (/\.(?:lock|reclaim)(?:$|\.)/.test(name)) utimesSync(join(store, name), at, at);
+  }
+}
 const writes = previous?.writes ?? [], signed = previous?.signed ?? [];
 const check = phase && !phase.startsWith('differs-') && deliveryPaymentCheck({ phase, directory: directories.wallet, current: () => world, signed, writes,
   onKept: () => stop(format ? cut : 'check'), state: previous?.check });
@@ -73,7 +81,8 @@ const startHost = async ({ dataDirectory, buildCapabilities }) => {
   const integritySigner = prior ? prior.integritySigner : signing.integritySigner;
   const agent = await createSellerAgent({ ...built, ...signing, integritySigner,
     durableDirectory: join(dataDirectory, 'seller'), nativeArtifactAnchor: built.artifactAnchor, vetMode,
-    twoSided: () => ({ beforeSigning() {}, commitmentStart: () => ({ height: 0 }), listed: async () => true }),
+    // `finalResultFrom` as the host's own checks state it.
+    twoSided: () => ({ beforeSigning() {}, commitmentStart: () => ({ height: 0 }), finalResultFrom: 'not-active', listed: async () => true }),
     challengeLedger: ledger, closedBootstrapGate: () => null });
   if (prior) savePriorPayment = await prior.open(dataDirectory, built.listing);
   // The product saves an order's profile with its first signed request. This world has no request route, and the seller's start reads it.

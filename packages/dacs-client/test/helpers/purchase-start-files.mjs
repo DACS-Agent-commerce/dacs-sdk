@@ -54,11 +54,11 @@ function inspect(side, dir, now = Date.now, kept = [], readBuyer = checkBuyerFil
   } finally { assert.deepEqual(digest(dir), before); }
 }
 
-export function restart(side, dir) {
+export function restart(side, dir, expected = message) {
   const before = digest(dir);
   const child = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--disable-warning=UNDICI-EHPA', worker, side, dir], { encoding: 'utf8' });
   assert.ok(child.status > 0);
-  assert.equal(child.stderr, message + '\n');
+  assert.equal(child.stderr, expected + '\n');
   assert.equal(child.stdout, '');
   assert.deepEqual(digest(dir), before);
 }
@@ -81,3 +81,9 @@ async function concurrent(side, dir, expected = refusal) {
 }
 
 export { digest, paths, directory, edit, state, transport, inspect, concurrent, refusal };
+
+export function openBuyerRefusal(id, reference) {
+  const subject = reference ? ' (' + reference + ')' : '';
+  return { code: 'previous_purchase_open',
+    message: 'Open purchase ' + id + subject + ' must be finished or ended with the previous version first. Nothing was changed.' };
+}

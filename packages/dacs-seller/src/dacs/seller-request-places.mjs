@@ -183,25 +183,30 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
     }
   };
 
-  const take = (rawBody, path) => {
+  const take = (rawBody, path, twoSidedCommand = null) => {
     const job = known(rawBody, path);
     const total = job === null ? general : totals[job.stage];
+    // A run that started before the signature keeps its entry when the order becomes signed, so its repeat still finds it.
+    const command = (job?.stage === 'open' || job?.stage === 'signed') && twoSidedCommand !== null;
     let entry = null, overflow = null;
     if (job === null) {
       const time = now();
       if (time - windowStart >= windowMs) { windowStart = time; requests = 0; }
       if (++requests > maxRequestsPerWindow || general.active >= general.limit) return null;
     } else {
-      if (total && total.active >= total.limit) return null;
       entry = entryFor(job);
       if (!entry) return null;
       overflow = entry.overflow;
-      if (entry.active >= entry.atOnce || (overflow && overflow.active >= overflow.atOnce)) return null;
+      // Only a run that passed the capability and session checks can share. Each
+      // arrival still spends its rate allowance and faces the same checks again.
+      const joining = command && entry.commands?.some(bytes => bytes.equals(rawBody)) && twoSidedCommand(job.jobId);
+      if (!joining && ((total && total.active >= total.limit) || entry.active >= entry.atOnce || (overflow && overflow.active >= overflow.atOnce))) return null;
       const needed = [entry.requests];
       if (overflow) needed.push(overflow.requests);
       if (job.stage === 'started') needed.push(started);
       if (!needed.every((one) => one.ready())) return null;
       for (const one of needed) one.draw();
+      if (joining) return Object.freeze({ end() {} });
       entry.pool.idle.delete(job.jobId);
       entry.pool.entries.set(job.jobId, entry);
       entry.active++;
@@ -209,7 +214,14 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
     }
     if (total) total.active++;
     let ended = false;
+    const shareCommand = id => {
+      if (ended || id !== job.jobId) return;
+      const bytes = Buffer.from(rawBody);
+      (entry.commands ??= []).push(bytes);
+      return () => { entry.commands = entry.commands.filter(item => item !== bytes); };
+    };
     return Object.freeze({
+      ...(command && { shareCommand }),
       end() {
         if (ended) return;
         ended = true;

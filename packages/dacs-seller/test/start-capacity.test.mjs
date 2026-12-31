@@ -24,7 +24,8 @@ for (const [mode, approval, expected] of [
 ]) {
   test(mode + ' start capacity ' + (expected ?? 'uses the host default'), async t => {
     select(mode);
-    const world = await purchaseWorld(t, { config: config => ({ ...config, sellerApproval: approval }) });
+    const world = await purchaseWorld(t, { config: config => ({ ...config, sellerApproval: approval,
+      ...(mode === 'counterparty' ? { clockUncertaintyMs: 0, maxFutureSkewMs: 0 } : {}) }) });
     if (typeof expected === 'string') {
       await assert.rejects(world.start({ afterFactory: () => assert.fail('invalid budget reached build') }), error => {
         assert.ok(error instanceof SellerConfigError);

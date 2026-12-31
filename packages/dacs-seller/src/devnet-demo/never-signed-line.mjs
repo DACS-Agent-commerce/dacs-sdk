@@ -1,3 +1,4 @@
+import { TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
 // Proves that an open sign line, left by a process that is gone, was never signed, or that nothing signed for it can ever run.
 // "No signature in the wallet's history" is not enough alone: the key signs before the history's first record is saved.
 // - A line without its wallet-asked line (wallet-asks.mjs) was never signed: the line itself, together with the wallet's whole,
@@ -20,7 +21,7 @@
 import { realpathSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { EXECUTION_WINDOW_BLOCKS, FATE_UNPROVEN, QUALIFIED_LEGACY_ROOM1_COMMIT, REFERENCE_BLOCK_WINDOW_RULES, SAFETY_MARGIN_BLOCKS, StorageWriteFateError, decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, includedInBlock, knownNode, onStorageWriteChain,
-  proveNeverExecuted, resolveOwnedStorageProgram, rpcEnvelope, sellerWriteDroppedThrough, storageWriteAbsentThrough, storageWriteAccountNonce, usedAccountNumber, windowVersion, writesSameLogicalAddress } from '@kynesyslabs/dacs/substrate';
+  proveNeverExecuted, resolveOwnedStorageProgram, rpcEnvelope, sellerWriteDroppedThrough, storageWriteAbsentThrough, storageWriteAccountNonce, usedAccountNumber, windowVersion, withoutDemosFailureText, writesSameLogicalAddress } from '@kynesyslabs/dacs/substrate';
 import { signedContentOf } from '@kynesyslabs/dacs-client/node-wallet';
 import { createDemosPublicChainReader } from '@kynesyslabs/dacs-client/substrate/demos';
 import { classifyDispatchHistory, createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
@@ -167,8 +168,8 @@ function chainReads({ source, readQualifiedBuild }, { pins, address, signal, unp
     return qualified.commit;
   };
   // The public reader names its network by its own label; the chain is the one of `pins`.
-  const transactionAt = (nonce, observeHash) => createDemosPublicChainReader({ rpcUrl: `${origin}/`, network: 'testnet', pinnedIdentity: pins.chainIdentity, timeoutMs: READ_LIMITS.timeoutMs, fetchImpl })
-    .findTransferAtNonce(address, nonce, { ...NUMBER_SEARCH, signal, observeHash });
+  const transactionAt = (nonce, observeHash, failed = false) => createDemosPublicChainReader({ rpcUrl: `${origin}/`, network: 'testnet', pinnedIdentity: pins.chainIdentity, timeoutMs: READ_LIMITS.timeoutMs, fetchImpl })
+    .findTransferAtNonce(address, nonce, { ...NUMBER_SEARCH, signal, observeHash, failed });
   // A known commitment hash in any state keeps its reservation, including a failed execution.
   const fate = { call, connection, transactionAt, failedMatches: () => false, qualifiedBuild };
   // The proof's reads for a saved closing block: every build the proof reads must be the saved one. It refuses a build without a window itself.
@@ -241,21 +242,35 @@ async function endUnused({ line, progressJournal, locked, timeoutProgress, signe
   return { outcome: 'released', reason: 'never-executed', says: `the chain proves that nothing signed for it can run: the number is unused and every block from ${closingBlock.number} to ${closingBlock.number + PROOF_BLOCKS} was read. The entry is released and account number ${content.nonce} is free. Nothing is signed for it by itself; a new write is approved as usual.` };
 }
 
-// The proven content and block of the transaction that used the line's number; throws when any part of it is not shown.
-async function numberUsedBy({ reads, pins, address, nonce, knownHash, observeHash }) {
+// Whether a transaction that failed in block `blockNumber` surely used its number and is never applied again, by the node's own version and forks.
+function failureKeepsNumber({ nodeVersion, forks }, blockNumber) {
+  const { failedNumber, listedHash } = knownNode(nodeVersion?.version) ?? {};
+  const from = name => name && forks?.[name]?.activated === true && Number.isSafeInteger(forks[name].activationHeight) ? forks[name].activationHeight : Infinity;
+  return blockNumber > from(failedNumber) && blockNumber >= from(listedHash);
+}
+
+// The proven content and block of the transaction that used the line's number; throws when any part of it is not shown. With `failed` that
+// transaction must have failed in its block, under a rule by which it used its number all the same; every other check is the same.
+async function numberUsedBy({ reads, pins, address, nonce, knownHash, observeHash, failed = false }) {
   const found = knownHash ? { status: 'found', hash: knownHash } : await reads.transactionAt(nonce, observeHash);
   if (found?.status !== 'found' || !BLOCK_HASH.test(found.hash)) throw unproven('the wallet\'s history does not show which transaction used the number');
-  const { hash } = found, status = await reads.node('getTransactionStatus', { hash }, observeHash);
-  const body = await reads.node('getTxByHash', { hash }, observeHash);
+  const { hash } = found;
+  let status = await reads.node('getTransactionStatus', { hash }, observeHash), body = await reads.node('getTxByHash', { hash }, observeHash);
+  if (failed) {
+    if (status?.state !== 'failed' || body?.status !== 'failed') throw unproven('the transaction is not shown to have failed');
+    status = { ...withoutDemosFailureText(status), state: 'included' };
+    body = { ...body, status: 'confirmed' };
+  }
   const content = signedContentOf(hash, body, pins);
   if (knownHash && nonce === undefined) nonce = content?.nonce;
   if (knownHash && decodeDemosCommittedInclusion(status)?.state !== 'committed') throw unproven('the result is not final');
   if (content === undefined || !usedAccountNumber({ hash, status, body, address, nonce, pins }) || content.nonce !== nonce) throw unproven('the transaction that used the number cannot be rebuilt to its hash');
-  const { blockNumber } = status, domain = signatureDomainFromNetworkInfo(await reads.node('getNetworkInfo', {}));
+  const { blockNumber } = status, info = await reads.node('getNetworkInfo', {}), domain = signatureDomainFromNetworkInfo(info);
+  if (failed && !failureKeepsNumber(info, blockNumber)) throw unproven('the node does not say that a failed transaction uses its number');
   if (body.signature?.type !== 'ed25519' || !verifyTransactionSignature({ address, hash, signature: body.signature.data, domain, blockNumber })) throw unproven('the transaction that used the number is not shown to be signed by this wallet');
   const block = await reads.node('getBlockByNumber', { blockNumber });
   if (!includedInBlock(block, hash, blockNumber)) throw unproven('the transaction that used the number is not shown in its block');
-  return { hash, content, blockNumber, blockHash: block.hash, blockTime: blockTime(block) };
+  return { hash, content, blockNumber, blockHash: block.hash, blockTime: blockTime(block), ...(failed ? { failed } : {}) };
 }
 
 // The end of a line whose number is used by the proof for `saved`, the one transaction the history holds as signed for it: counted from the
@@ -658,6 +673,11 @@ export async function closedCommitmentProof({ chain, pins, address, tx, referenc
 
 // A final block supplies the time. The account may advance while the window
 // passes, so prove every intervening number through the last observation.
+async function unpaidNumber(reads, nonce, directed) {
+  const found = directed ? await reads.transactionAt(nonce, undefined, true) : await reads.transactionAt(nonce);
+  return found?.status === 'found' || (directed && found?.status === 'failed') ? found : null;
+}
+
 async function unpaidWindow({ reads, pins, address, connection, bound, head, closingBlock, save, unpaid, signal, build }) {
   const { deadline, tx, ref, commitment } = unpaid;
   const number = closingBlock?.number ?? head;
@@ -699,9 +719,12 @@ async function unpaidWindow({ reads, pins, address, connection, bound, head, clo
   if (!Number.isSafeInteger(first) || first < 1 || first > closingBlock.account || !Number.isSafeInteger(blockNumber) || blockNumber > tx.blockNumber
     || agreement.content.type !== 'storageProgram' || agreement.content.data?.[1]?.storageAddress !== ref.address) return {};
   const read = async nonce => {
-    const found = await reads.transactionAt(nonce);
-    if (found?.status !== 'found' || !BLOCK_HASH.test(found.hash)) return null;
-    return numberUsedBy({ reads, pins, address, nonce, knownHash: found.hash });
+    const found = await unpaidNumber(reads, nonce, TP1_PROFILE_REVISION !== 'TP-1');
+    if (!found || !BLOCK_HASH.test(found.hash)) return null;
+    const failed = found.status === 'failed';
+    const used = numberUsedBy({ reads, pins, address, nonce, knownHash: found.hash, failed });
+    // A failed transaction that is not proven to have used the number leaves it unexplained, as before.
+    return failed ? used.catch(error => { if (error?.code === FATE_UNPROVEN) return null; throw error; }) : used;
   };
   const confirm = async () => {
     if (await reads.onKnownBuild(connection) !== build) return false;

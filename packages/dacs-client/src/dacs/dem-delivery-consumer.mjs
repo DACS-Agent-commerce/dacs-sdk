@@ -13,6 +13,12 @@ import { FIXTURE_DELIVERY_SUBSTRATE, RECEIPT_LABEL_KEYS, fixtureReceiptLabels, r
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const same = (left, right) => { try { return canonicalize(left) === canonicalize(right); } catch { return false; } };
 // skip: keys left out of the comparison.
+// Ordinary orders read the chain even when the seller reports a hold.
+export function heldPaymentEvidence(operation, answer) {
+  return operation.terms.protocol?.partyCheck === 'two-sided' && !operation.state.protocol.paymentEvidence &&
+    answer?.status === 'held' && (answer.reason === 'payment_evidence_pending' || answer.reason === 'payment_evidence_differs');
+}
+
 const sameNativeReceipt = (left, right, skip = []) => object(left) && object(right) &&
   ['receiptVersion','substrate','finalityProfile','logicalAddress','nativeAddress','contentHash','writer','nonce','state','observationDisposition']
     .filter((key)=>!skip.includes(key)).every((key)=>same(left[key],right[key])) && same(left.transactionRef,right.transactionRef) && same(left.blockRef,right.blockRef);

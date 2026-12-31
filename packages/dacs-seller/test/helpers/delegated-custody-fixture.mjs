@@ -57,13 +57,13 @@ export const wireSignerFor = (internals, input) => ({ claim: internals.readSessi
 } });
 
 /** Opens `request` signed with `signature` as the wire does, under a buyer delegation naming the session `claim`; rejects otherwise. */
-export async function openDelegatedRequest({ request, claim, signature }) {
+export async function openDelegatedRequest({ request, claim, signature, profile = FIXTURE_PROFILE }) {
   const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: TEST_CONNECTION, readAuthority: authorityReader() });
   const payload = { version: '1', kind: 'seller-session-delegation', buyer: request.buyer, seller: request.seller, sessionPublicKey: claim.split(':').at(-1),
-    listingPin: request.listingPin, jobId: request.jobId, notBefore: request.expiresAt - LIFETIME_MS, expiresAt: request.expiresAt, profile: FIXTURE_PROFILE };
+    listingPin: request.listingPin, jobId: request.jobId, notBefore: request.expiresAt - LIFETIME_MS, expiresAt: request.expiresAt, profile };
   const delegation = { payload, signature: buyer.signBytes(Buffer.from(DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(payload))).toString('base64url') };
   const header = Buffer.from(canonicalize({ payload: request, signature, delegation })).toString('base64url');
-  return openWireEnvelope(header, 'request', { binding, local: TEST_CONNECTION, purchaseProfile: FIXTURE_PROFILE });
+  return openWireEnvelope(header, 'request', { binding, local: TEST_CONNECTION, purchaseProfile: profile });
 }
 
 /**

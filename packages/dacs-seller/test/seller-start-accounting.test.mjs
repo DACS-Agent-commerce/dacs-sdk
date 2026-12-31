@@ -1,7 +1,7 @@
 import './helpers/kit-guard-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -56,6 +56,23 @@ test('a live payment and a retired unpaid order survive the same startup check',
   const check = () => checkSellerStart(root, [profile.revision], { now });
   check();
   const refused = () => assert.throws(check, { code: 'previous_purchase_open' });
+  // The journal check works without the built-in database module and leaves no file beside the journal.
+  const journal = join(root, 'seller-artifacts.sqlite'), builtin = process.getBuiltinModule;
+  const make = columns => {
+    const db = new Database(journal);
+    try { db.exec(`CREATE TABLE meta (key); CREATE TABLE records (key); CREATE TABLE locks (${columns})`); } finally { db.close(); }
+  };
+  make('instance, pid, acquired_at');
+  const hidden = t.mock.method(process, 'getBuiltinModule', name => (name === 'node:sqlite' ? undefined : builtin(name)));
+  check();
+  hidden.mock.restore();
+  assert.deepEqual(readdirSync(root).filter(name => name.includes('seller-artifacts')), ['seller-artifacts.sqlite']);
+  // A journal that cannot be read still refuses the start, and the refusal keeps the real cause.
+  rmSync(journal);
+  make('other');
+  assert.throws(check, error => error.code === 'previous_purchase_open' && error.cause?.code === 'SQLITE_ERROR');
+  rmSync(journal);
+  check();
   const change = sql => write(db => db.exec(sql));
   for (const [table, column, value] of [
     ['kit_payment_attempts', 'attempt', -1], ['kit_payment_attempts', 'binding', sha256Hex('other')],

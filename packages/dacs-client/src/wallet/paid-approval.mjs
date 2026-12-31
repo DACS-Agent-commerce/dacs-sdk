@@ -15,6 +15,7 @@ import { rememberNetwork } from '../util/network-selection.mjs';
 import { createKeyRows } from './create-key-row.mjs';
 import { DEVNET_AGREEMENT_KIND } from './devnet-native-transport.mjs';
 import { duringPaidRequest, noteSigningReadFailure, recordKeyCalls } from './key-calls.mjs';
+import { timedPayment } from './payment-time.mjs';
 import { openOutcome } from './payment-proof.mjs';
 import { referenceBlockWindow } from './reference-block-window.mjs';
 import { requestFeeCeilingOf, signedGasAndFeesOs } from './signed-write-fees.mjs';
@@ -121,7 +122,18 @@ async function refuseUncertainLanes({ transport, anchorJournal, address, create 
 
 const isHeight = value => Number.isSafeInteger(value) && value >= 0;
 const readNonce = (transport, address) => nodeValue(transport, 'getAddressNonce', { address }, isHeight);
-const readFees = transport => nodeValue(transport, 'getNetworkParameters', {}, value => Number.isFinite(value?.networkFee) && Number.isFinite(value?.rpcFee));
+export async function readFees(transport, { copy, anchorJournal, address }) {
+  const fee = await nodeValue(transport, 'getNetworkParameters', {}, value => typeof value?.networkFee === 'number' && typeof value?.rpcFee === 'number');
+  if (Number.isFinite(fee.networkFee) && Number.isFinite(fee.rpcFee)) return fee;
+  // Ordinary projections check the exact debit themselves. A two-sided write refuses at the fee read.
+  const tx = copy.params[0], parties = tx.transaction?.content?.data?.[1]?.data?.parties;
+  const paired = tx.kind === BUYER_RECORD_KIND || (tx.kind === DEVNET_AGREEMENT_KIND && Array.isArray(parties)
+    && parties.some(p => p?.role === 'seller' && p.vetRecordRef?.signer === tx.owner));
+  if (paired || (tx.content?.type === 'native' && await timedPayment(anchorJournal, address, null) !== null)) {
+    fail('upstream_unavailable', 'the pinned node did not answer getNetworkParameters; nothing was prepared');
+  }
+  return fee;
+}
 const readHeight = transport => nodeValue(transport, 'getLastBlockNumber', {}, isHeight);
 const inactiveFork = error => error?.code === OS_DENOMINATION_REQUIRED && error.cause === undefined;
 
@@ -139,7 +151,7 @@ async function beforeTake(transport, record) {
   const current = await read(() => readActiveSignatureDomain(transport, { early: true }));
   if (!sameSignatureDomain(current.signatureDomain, record.signatureDomain)) return false;
   await read(() => readNonce(transport, record.address));
-  await read(() => readFees(transport));
+  await read(() => readFees(transport, record));
   await read(() => readHeight(transport));
   return true;
 }
@@ -254,7 +266,7 @@ export function createPaidApproval({ session, gate, transport, transactionTransp
   async function project({ copy, address, feeCeilingOs, anchorJournal, referenceBlock: givenHeight, signatureDomain: approvedDomain }) {
     const binding = await transport.observeBinding();
     const chainNonce = await readNonce(transport, address) + 1;
-    const fee = await readFees(transport);
+    const fee = await readFees(transport, { copy, address, anchorJournal });
     const { info, signatureDomain } = await readForm(approvedDomain), window = referenceBlockWindow(info);
     if (window.rule === 'unknown') {
       // The node's own text is shown bounded and quoted, never raw.
@@ -331,13 +343,13 @@ export function createPaidApproval({ session, gate, transport, transactionTransp
     } catch (error) { return refusalEnvelope(error, native); }
     // Entered synchronously, so a concurrent or nested request cannot borrow the permit; every exit retires it.
     record.state = 'inFlight';
-    const outcome = await runEntered(record, native, anchorJournal, send).then(value => () => value, error => () => { throw error; });
+    const outcome = await runEntered(record, native, anchorJournal, send, options[0].paidApproval).then(value => () => value, error => () => { throw error; });
     // The permit is closed. Only its own take and the flag set before saving key-called prove the key never ran. A row that
     // cannot be closed stays as it is and holds the wallet; the answer stays the request's own.
     if (record.row && !record.keyCallBegun) await closeUnread(record, anchorJournal, JSON.parse(record.signedCanonical)).catch(() => {});
     return outcome();
   }
-  async function runEntered(record, native, anchorJournal, send) {
+  async function runEntered(record, native, anchorJournal, send, permit) {
     try {
       // Without a pass boundary the reads can still run immediately before the take.
       const refused = gate ? record.earlyRefusal ?? gate.takeRefusal() : await preflight(record);
@@ -345,7 +357,8 @@ export function createPaidApproval({ session, gate, transport, transactionTransp
         const answer = refusalEnvelope(refused, native);
         return gate && refused.code === 'paid_approval_not_taken' ? await gate.reportRefusal(answer, refused) : answer;
       }
-      try { refuseExpired(record); } catch (error) { return refusalEnvelope(error, native); }
+      // A buyer check is asked after its row is saved: that row proves that the key never ran, so its plan can end.
+      try { if (!record.buyerCheck) refuseExpired(record); } catch (error) { return refusalEnvelope(error, native); }
       const content = JSON.parse(record.signedCanonical);
       if (content.type === 'storageProgram') {
         try { await takeRow(record, anchorJournal, content, gate?.takeRefusal); } catch (error) { return refusalEnvelope({ code: error?.code ?? 'journal_error', message: String(error?.message) }); }
@@ -362,7 +375,7 @@ export function createPaidApproval({ session, gate, transport, transactionTransp
       return await requestScope.run(record, () => duringPaidRequest(record, () => send(JSON.parse(record.requestCanonical))));
     } finally {
       if (record.buyerCheck && record.row && record.state !== 'signed') {
-        uncalledBuyerRequests.set(options[0].paidApproval, { row: record.row, mustBeClosed: !!record.keyCallBegun });
+        uncalledBuyerRequests.set(permit, { row: record.row, mustBeClosed: !!record.keyCallBegun });
       }
       record.state = 'closed';
     }

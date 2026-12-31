@@ -124,13 +124,13 @@ export async function runStart({ dataDirectory, identity, stdout }) {
     // The host keeps its own copy; this one is the CLI's, zero-filled once the host start settled or anything before it threw.
     delegatedSessions?.encryptionKey.fill(0);
   }
-  const links = await domainLinks(dataDirectory, config, Date.now()).catch(() => null);
+  const links = KIT_TP1_VET_MODE === 'counterparty' ? await domainLinks(dataDirectory, config, Date.now()).catch(() => null) : [];
   const seconds = config.listing.deadlineSecAfterCommit;
   if (seconds < 61) stdout.write(`The published Listing has deadlineSecAfterCommit set to ${seconds} seconds. New commitments need at least 61 seconds.\n`);
   stdout.write(`listening: ${host.url}\npublic origin: ${host.publicOrigin}\n`);
   if (links === null) stdout.write('warning: The domain links in your published Listing could not be read, so their age is not known.\n');
   for (const { notice } of links ?? []) if (notice) stdout.write(`warning: ${notice}\n`);
-  stdout.write(credentialAgeReport(config));
+  if (KIT_TP1_VET_MODE === 'counterparty') stdout.write(credentialAgeReport(config));
   await stopRequested;
   // No abort is served once the stop begins; the host's close waits for a running pass as a registered stop, within its deadline.
   stopAborts();

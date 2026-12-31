@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS as paths, completeWireEffect, inspectWireOperation, listWireNonceKeys,
+import { completeWireEffect, inspectWireOperation, listWireNonceKeys,
   wireOperationBinding, wireOperationId, wireRequestHash } from '@kynesyslabs/dacs/wire';
 import { paymentReports, recordPaymentRefusal } from '../src/dacs/refused-payment-reports.mjs';
 import { createPurchaseCapacity } from '../src/dacs/seller-purchase-capacity.mjs';
 import { requestNonceKey } from '../src/dacs/seller-reservation-accounting.mjs';
-import { createSellerTransportStore, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
+import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { createAccountingReconciler } from '../src/dacs/accounting-reconciliation.mjs';
 import { lineRequests } from '../src/dacs/unpaid-order-line.mjs';
 import { accountingFixture } from './helpers/reservation-accounting-fixture.mjs';

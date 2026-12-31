@@ -258,6 +258,9 @@ jobs:
       - name: Build Node host kit
         run: npm run host:build
 
+      - name: Test the ingress and evidence entries from the workspace
+        run: npm run ingress:test
+
       - name: Test installed ingress consumers
         run: node --test test/ingress/installed.mjs
 

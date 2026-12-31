@@ -1,15 +1,18 @@
+import '../../../test/wire/privateProfile.mjs';
 import test from 'node:test';
+import { buyerAdmission, startTwoSidedOrder } from './helpers/two-sided-order.mjs';
+import { saveTwoSidedAdmission } from './helpers/saved-two-sided-order.mjs';
 import assert from 'node:assert/strict';
 import { completeWireEffect, inspectWireOperation } from '@kynesyslabs/dacs/wire';
 import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
-import { accountingFixture, JOB, JOB2, PAYMENT_TX, T0 } from './helpers/reservation-accounting-fixture.mjs';
+import { accountingFixture, BUYER, JOB, JOB2, PAYMENT_TX, T0 } from './helpers/reservation-accounting-fixture.mjs';
 
 const HOUR = 3600000;
-const NEXT_JOB = '01' + 'Z'.repeat(24);
 
-test('a saved finalised session with an empty live read returns units and keeps the committed order', async t => {
-  const f = await accountingFixture(t, { maxJobs: 1, retainsCommitmentWork: () => true, contextSessionState: () => null });
+test('a saved finalised session with an empty live read keeps the units and the place of the committed order', async t => {
+  const f = await accountingFixture(t, { maxJobs: 1, buyerAdmission, retainsCommitmentWork: () => true, contextSessionState: () => null });
   const request = await f.admit();
+  startTwoSidedOrder(f.store(), request.payload, T0);
   const port = sellerStoreInternals(f.store());
   port.transaction(() => f.store().boundCapacity.allocateWithin(request.payload));
   completeWireEffect(f.journal, await f.reserve(request), { status: 200, text: '{}' });
@@ -17,9 +20,10 @@ test('a saved finalised session with an empty live read returns units and keeps 
   f.setTime(T0 + 2 * HOUR);
   f.reopen();
   const capacity = f.store().boundCapacity;
-  assert.ok(capacity.capacityReport().allotted > 0);
+  const held = capacity.capacityReport().allotted;
+  assert.ok(held > 0);
   capacity.releaseTerminalAllocations();
-  assert.equal(capacity.capacityReport().allotted, 0);
+  assert.equal(capacity.capacityReport().allotted, held);
   await assert.rejects(f.reserve(await f.admit(f.payload({ jobId: JOB2 }))), { code: 'peer_job_capacity', status: 503 });
   assert.equal(f.store().jobSlotReleased(JOB), false);
 });
@@ -32,6 +36,7 @@ test('a retired payment distinguishes a fresh rival transfer from its recorded a
       return { ...view, delivered: view.state === 'completed' };
     } });
   const outcome = { status: 200, text: '{"status":"delivered"}' };
+  saveTwoSidedAdmission(f.db, JOB, BUYER.claim, T0);
   completeWireEffect(f.journal, await f.reserve(await f.payment()), outcome);
   session = 'settle-failed';
   f.setTime(T0 + 2 * HOUR);

@@ -5,8 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canonicalize, DACS_STANDARD_PIN, sha256Hex } from '@kynesyslabs/dacs';
 import { PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION } from '@kynesyslabs/dacs/ingress/v1';
-import { buyer, NOW } from './helpers/protocol-fixture.mjs';
-import { job, openWorld } from './helpers/unpaid-reservation-world.mjs';
+import { loadRecoveryStart } from './helpers/seller-recovery-profile.mjs';
+
+await loadRecoveryStart();
+const { buyer, NOW } = await import('./helpers/protocol-fixture.mjs');
+const { job, openWorld } = await import('./helpers/unpaid-reservation-world.mjs');
 
 const id = job();
 const bytes = Buffer.from(canonicalize({ payload: { jobId: id }, signature: 'fixture' }));

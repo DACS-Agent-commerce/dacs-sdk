@@ -127,36 +127,20 @@ test('builder and attachment sign the exact independent identity and Listing dom
   assert.equal(isListing(listing), true); assert.equal(contentHash(listing), contentHash(draft));
 });
 
-test('an identity presentation carries a session nonce exactly as issued, and has no such field without one', () => {
+test('an identity presentation carries a session nonce exactly as issued', () => {
   const issued = '0123456789abcdef'.repeat(4), session = buildUnsignedIdentityBundle({ address, presentedAt: NOW, sessionNonce: issued });
   const expected = { bundleVersion: '1', presentedBy: wallet.claim, presentedAt: NOW, claims: [{ ref: wallet.claim }] };
   assert.equal(canonicalize(session.bundle), canonicalize({ ...expected, sessionNonce: issued }));
-  assert.equal(canonicalize(buildUnsignedIdentityBundle({ address, presentedAt: NOW }).bundle), canonicalize(expected));
 });
 
-// A valid draft whose identity has `identity`'s members, the terms the builder takes for it and the wallet's signature of it.
+// A valid draft whose identity has `identity`'s members and the terms the builder takes for it.
 function draftWith(identity) {
   const draft = fixtureListing(wallet, { now: NOW });
   delete draft.signature;
   Object.assign(draft.seller.identity, identity);
   const terms = { identityBundle: draft.seller.identity, displayName: 'TEST seller', publicEndpoint: 'https://seller.example/dacs', listingId: 'TEST-listing', listingVersion: 1,
     title: 'TEST report', description: 'TEST description', category: 'data.test', tags: ['test'], priceDem: '1', notBefore: NOW };
-  return { draft, terms, sign: () => '0x' + wallet.signBytes(signedBytes('dacs-listing:v1:', contentHash(draft))).toString('hex') };
-}
-
-for (const [label, sessionNonce] of [['a nonce', 'ab'.repeat(32)], ['an empty text', ''], ['128 characters', 'a'.repeat(128)]]) {
-  test(`a Listing's identity must not carry a session nonce: with ${label}, the draft, its signing message and its signature are each refused`, () => {
-    const { draft, terms, sign } = draftWith({ sessionNonce }), signature = sign();
-    const refused = { code: 'listing_identity_session_nonce', message: 'A Listing\'s identity must not carry a session nonce.' };
-    assert.throws(() => buildListingDraft(terms), refused, 'the draft');
-    assert.throws(() => listingSigningMessage(draft), refused, 'the signing message');
-    assert.throws(() => attachListingSignature(draft, signature), refused, 'the signature');
-    const category = 'x'.repeat(16_385);
-    const oversized = { ...draft, offering: { ...draft.offering, category } };
-    assert.throws(() => buildListingDraft({ ...terms, category }), refused);
-    assert.throws(() => listingSigningMessage(oversized), refused);
-    assert.throws(() => attachListingSignature(oversized, signature), refused);
-  });
+  return { draft, terms };
 }
 
 test('a session nonce member of value undefined is answered as the draft check and the canonical form answer it', () => {

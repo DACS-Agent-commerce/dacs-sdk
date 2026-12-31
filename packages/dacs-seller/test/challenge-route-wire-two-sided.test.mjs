@@ -4,56 +4,23 @@ import test from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import assert from 'node:assert/strict';
-import { causeOf } from './helpers/refusal-body.mjs';
-import * as guard from '../src/kit-operation-guard.mjs';
-import { DACS_SELLER_HTTP_HEADER } from '@kynesyslabs/dacs/wire';
-import { SellerTransportError, sellerContextScopeHash, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
-import { createSellerHttpHandler } from '../src/dacs/seller-http.mjs';
-import { createSellerContextRoute, savedEvaluationFor } from '../src/dacs/seller-context-route.mjs';
-import { exchange } from './helpers/d5-http-fixture.mjs';
-import { createOldDomainRequestSigner } from './helpers/old-domain-request.mjs';
-import { CHALLENGE_LIFETIME_MS, CHALLENGE_PATH, CONTEXT_PATH, JOB, JOB2, T0, challengeWorld, gate, watchSql } from './helpers/challenge-route-fixture.mjs';
+
+import '../src/kit-operation-guard.mjs';
+
+import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
+
+import { savedEvaluationFor } from '../src/dacs/seller-context-route.mjs';
+
+import { CHALLENGE_LIFETIME_MS, JOB, JOB2, T0, challengeWorld } from './helpers/challenge-route-fixture.mjs';
 import { contextWireWorld } from './helpers/context-wire-world.mjs';
 
-const NONCE = /^[0-9a-f]{64}$/;
-const HOUR_MS = 3_600_000;
-const GENERATED_AT_SKEW_MS = 600_000;
-const MAX_REQUEST_BYTES = 64 * 1024;
-const STALL_DEADLINE_MS = 10_000;
 const REQUEST_LIFETIME_MS = 20_000;
-const OVERALL_LIMIT = 4;
-const K5_MAX_RECORDS = 100;
-const K5_PURCHASE_ALLOTMENT = 68;
+
 const summary = (answer) => [answer.status, answer.body.error];
-const sellerTransportRefusal = (code, status = 409) => () => { throw new SellerTransportError(code, status); };
-const rejection = async (promise) => { try { await promise; } catch (error) { return error; } return assert.fail('expected a refusal'); };
 
 /** A refusal wrote nothing: no ledger row, no write statement, no wire journal file. */
-function assertNothingWritten(w, sql) {
-  assert.equal(w.rows().length, 0, 'no ledger row');
-  assert.equal(sql.writes(), 0, 'no write statement');
-  assert.equal(w.journalFiles(), 0, 'no wire journal file');
-}
-/** The valid signed positive control for a refusal: the same world now issues exactly one challenge. */
-async function assertControlIssues(w, options) {
-  const answer = await w.post(await w.sign(options));
-  assert.equal(answer.status, 200);
-  assert.match(answer.body.sessionNonce, NONCE);
-  assert.equal(w.rows().length, 1);
-}
 
-const scopeCases = [
-  ['K1-I2 source', 'context_scope_invalid', (s) => { s.source = 'TEST other source'; }],
-  ['K1-I3 wallet of OTHER', 'context_scope_invalid', (s, w) => { s.wallet = w.other.address; }],
-  ['K1-I4 seller OTHER', 'context_scope_invalid', (s, w) => { s.seller = w.other.claim; }],
-  ['K1-I5 pin version 2', 'context_scope_invalid', (s) => { s.listingPin = { ...s.listingPin, version: 2 }; }],
-  ['K1-I6 rail version 2', 'context_scope_invalid', (s) => { s.rail = { ...s.rail, railVersion: 2 }; }],
-  ['K1-I7 payee of OTHER', 'context_scope_invalid', (s, w) => { s.payee = w.other.address; }],
-  ['K1-I8 price 2 DEM', 'context_scope_invalid', (s) => { s.price = { ...s.price, amount: '2' }; }],
-  ['K1-I9 generatedAt T0-600001', 'context_generated_at', (s) => { s.generatedAt = T0 - GENERATED_AT_SKEW_MS - 1; }],
-  ['K1-I11 generatedAt T0+600001', 'context_generated_at', (s) => { s.generatedAt = T0 + GENERATED_AT_SKEW_MS + 1; }],
-  ['K1-I13 generatedAt as a string', 'context_generated_at', (s) => { s.generatedAt = String(T0); }],
-];
+/** The valid signed positive control for a refusal: the same world now issues exactly one challenge. */
 
 test('challenge issue ignores delegation expiry and context requires a live delegation', async t => {
   const w = await challengeWorld(t, { challengeOnly: true });

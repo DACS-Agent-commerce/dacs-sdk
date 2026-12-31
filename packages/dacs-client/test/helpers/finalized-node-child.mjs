@@ -63,21 +63,28 @@ if (cut === 'reopen') {
   const error = await withheldReopen.reopen({ capability, signRpc }).then(() => null, cause => cause.code);
   const claimed = await transport.nativeTransferClaimed(address, payload);
   const cancellations = [];
-  let leaseError, sent, unnamed;
+  let leaseError, sent, unnamed, otherSent;
   if (records.at(-1).state === 'dispatch-started') {
     const unissued = async () => { proofs++; return true; };
     for (const closing of [false, true]) cancellations.push(await transport.cancelNativeTransfer({ address, operationId, payload, unissued, closing }));
     const { binding } = await transport.binding({ phase: 'bind', address });
     const transfer = { nonce: content.nonce, to: content.to, amountOs: String(content.amount), payloadDigest: await nativePayloadDigest(content) };
     leaseError = await transport.binding({ phase: 'signature', address, binding, transfer }).then(() => null, cause => cause.code);
-    sent = (await world.send()).success;
+    // The saved payment itself, then the same transfer with this process's own time once the store is bound to the journal as a service binds it.
+    const saved = world.request();
+    saved.params[0].content.timestamp = content.timestamp;
+    sent = (await world.send(saved)).success;
     // A lease that names no transfer meets the same start at its confirmation. Its authentication needs a later time than the send's.
     world.clock.advance(1000);
     const { confirmThroughFacade, signingWallet } = await import('./seller-facade-confirm.mjs');
     unnamed = await confirmThroughFacade(world, await signingWallet(world), signedTx(first)).then(() => null, cause => cause.code);
+    const { bindPaymentStore } = await import('../../src/wallet/payment-time.mjs');
+    bindPaymentStore(world.options.journal, db);
+    world.clock.advance(1000);
+    otherSent = (await world.send()).success;
   }
   const rows = await nativeRows(lane, hash);
-  const result = { status, error, requests, claimed, proofs, cancellations, leaseError, sent, unnamed, records, after: await world.records(), rows, effects: world.effects() };
+  const result = { status, error, requests, claimed, proofs, cancellations, leaseError, sent, unnamed, otherSent, records, after: await world.records(), rows, effects: world.effects() };
   await world.close();
   db.close();
   await new Promise(resolve => process.send(result, resolve));

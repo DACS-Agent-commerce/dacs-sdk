@@ -5,9 +5,10 @@ import './helpers/signature-commitment-host.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import * as core from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS as PATHS, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
 import { signatureCommitmentAnchor } from '../src/dacs/commit-on-signature.mjs';
 const { startSellerHost } = await import('../src/host.mjs');
 import { agreementCreateProjection } from './helpers/agreement-create-projection.mjs';
@@ -84,21 +85,79 @@ test('a setting that is not exactly true or false is refused at start with commi
     assert.ok(w.counts.registeredCloses > registered, `${label(value)}: the factory's journal is closed`);
     assert.ok(w.counts.portCloses > ports, `${label(value)}: the wallet-session port is closed`);
   }
-  // The lock was released: a valid setting starts on the same directory, an undefined one keeps the saved true, false is refused,
-  // and an undefined one on a fresh directory starts with the route unmounted.
+  // The lock was released: a valid setting starts on the same directory, and on TP-1 an undefined one starts with the route unmounted.
   await (await w.start({ commitOnSignature: true })).close();
-  const kept = await w.start({ commitOnSignature: undefined }), keptJob = await w.agree(kept);
-  assert.equal((await keptJob.client.commitOnSignature(keptJob.jobId, keptJob.agreement, keptJob.signedCreate)).status, 'commitment-held');
-  await kept.close();
-  await assert.rejects(w.start({ commitOnSignature: false }), { code: 'commit_on_signature_invalid' });
-  const unset = await w.start({ dataDirectory: await w.emptyDirectory(), commitOnSignature: undefined }), job = await w.agree(unset);
-  assert.deepEqual(label404(await w.rawEarly(unset, job, earlyBody(job))), UNMOUNTED);
-  await unset.close();
+  if (TP1_PROFILE_REVISION === 'TP-1') {
+    const unset = await w.start({ commitOnSignature: undefined }), job = await w.agree(unset);
+    assert.deepEqual(label404(await w.rawEarly(unset, job, earlyBody(job))), UNMOUNTED);
+    await unset.close();
+  } else {
+    const kept = await w.start({ commitOnSignature: undefined }), keptJob = await w.agree(kept);
+    assert.equal((await keptJob.client.commitOnSignature(keptJob.jobId, keptJob.agreement, keptJob.signedCreate)).status, 'commitment-held');
+    await kept.close();
+    await assert.rejects(w.start({ commitOnSignature: false }), { code: 'commit_on_signature_invalid' });
+    const unset = await w.start({ dataDirectory: await w.emptyDirectory(), commitOnSignature: undefined }), job = await w.agree(unset);
+    assert.deepEqual(label404(await w.rawEarly(unset, job, earlyBody(job))), UNMOUNTED);
+    await unset.close();
+  }
   // Given beside the factory instead of in its result, the setting is refused before the lock, and the factory never runs.
   const directory = await w.emptyDirectory(), runs = w.counts.factoryRuns;
   await assert.rejects(startSellerHost({ dataDirectory: directory, buildCapabilities: w.buildCapabilities, commitOnSignature: true }), { code: 'host_capability_factory_required' });
   assert.equal(w.counts.factoryRuns, runs);
   assert.deepEqual(readdirSync(directory), []);
+});
+
+test('with the two-sided wire revision, an undefined setting keeps a saved true, false is refused, and a fresh directory stays unmounted', HOST_TEST, async () => {
+  const privateProfileUrl = new URL('../../../test/wire/privateProfile.mjs', import.meta.url).href;
+  const sigHostUrl = new URL('./helpers/signature-commitment-host.mjs', import.meta.url).href;
+  const worldUrl = new URL('./helpers/early-commitment-host-world.mjs', import.meta.url).href;
+  const script = `
+    import assert from 'node:assert/strict';
+    import { readFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { request as httpRequest } from 'node:http';
+    await import(${JSON.stringify(privateProfileUrl)});
+    await import(${JSON.stringify(sigHostUrl)});
+    const { DACS_SELLER_HTTP_PATHS, TP1_PROFILE_REVISION } = await import('@kynesyslabs/dacs/wire');
+    assert.notEqual(TP1_PROFILE_REVISION, 'TP-1');
+    const { earlyHostWorld } = await import(${JSON.stringify(worldUrl)});
+    const cleanups = [];
+    const w = await earlyHostWorld({ after: (fn) => cleanups.push(fn) });
+    const markerOf = (dir) => JSON.parse(readFileSync(join(dir, 'kit-format.json'), 'utf8'));
+    const probeRoute = (host) => new Promise((resolve, reject) => {
+      const target = new URL(DACS_SELLER_HTTP_PATHS.commitmentSignature, host.url);
+      const req = httpRequest({ hostname: target.hostname, port: target.port, path: target.pathname, method: 'POST',
+        headers: { host: new URL(w.f.listing.seller.publicEndpoint).host, 'content-type': 'application/json' } }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          resolve({ status: res.statusCode, error: body?.error });
+        });
+      });
+      req.on('error', reject);
+      req.end('{}');
+    });
+    try {
+      await (await w.start({ commitOnSignature: true })).close();
+      assert.equal(markerOf(w.dataDirectory).commitOnSignature, true);
+      const kept = await w.start({ commitOnSignature: undefined });
+      assert.equal(markerOf(w.dataDirectory).commitOnSignature, true);
+      const keptAnswer = await probeRoute(kept);
+      assert.notDeepEqual(keptAnswer, { status: 404, error: 'not_found' }, 'saved true keeps the early commitment route mounted');
+      await kept.close();
+      await assert.rejects(w.start({ commitOnSignature: false }), { code: 'commit_on_signature_invalid' });
+      const freshDir = await w.emptyDirectory();
+      const unset = await w.start({ dataDirectory: freshDir, commitOnSignature: undefined });
+      assert.equal(markerOf(freshDir).commitOnSignature, undefined);
+      assert.deepEqual(await probeRoute(unset), { status: 404, error: 'not_found' });
+      await unset.close();
+    } finally {
+      for (const fn of cleanups.reverse()) await fn();
+    }
+  `;
+  const child = spawnSync(process.execPath, [...process.execArgv, '--input-type=module', '-e', script], { encoding: 'utf8', timeout: HOST_TEST.timeout });
+  assert.equal(child.status, 0, `${child.stderr}\n${child.stdout}`);
 });
 
 test('an early commitment signs and publishes while the buyer\'s Agreement is still not included, with no Agreement read first', HOST_TEST, async (t) => {

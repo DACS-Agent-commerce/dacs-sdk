@@ -11,7 +11,7 @@
 import { checkSellerAnswer, isPaymentOrLaterRoute } from './seller-answer-text.mjs';
 import { isIP } from 'node:net';
 import { peerCode, peerRefusalText } from '@kynesyslabs/dacs/ingress/v1';
-import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_RESUME_HEADER, DACS_SELLER_SESSION_PATHS, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_RESUME_HEADER, DACS_SELLER_SESSION_PATHS, TP1_PROFILE_REVISION, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { activeRig } from '../util/network-selection.mjs';
 import { settleOnAbort } from '../util/http.mjs';
 import { isDacsPublicAddressV1, RawJsonAdmissionError } from '@kynesyslabs/dacs';
@@ -93,7 +93,7 @@ const SESSION_REQUEST_ROW = Object.freeze({ durable: true, bootstrap: false, ret
 /**
  * Policy for the admitted seller routes, keyed by exact path: the ten signed routes, and the four session routes
  * (`POST`, durable, one request body limit). The table has no prototype, so only its own rows are found; unknown
- * routes have no durable identity.
+ * routes have no durable identity. The Phase 1 revision also lists the replies route.
  */
 export const SELLER_REQUEST_POLICY = Object.freeze(Object.assign(Object.create(null), Object.fromEntries([
   [DACS_SELLER_HTTP_PATHS.context, true, true, false, 240000],
@@ -107,7 +107,10 @@ export const SELLER_REQUEST_POLICY = Object.freeze(Object.assign(Object.create(n
   [DACS_SELLER_HTTP_PATHS.state, false, false, false, 15000],
   [DACS_SELLER_HTTP_PATHS.bundleBuyerCopy, false, false, false, 15000],
 ].map(([path, durable, bootstrap, retained, timeoutMs]) => [path, Object.freeze({ durable, bootstrap, retained, timeoutMs })])),
-Object.fromEntries(Object.values(DACS_SELLER_SESSION_PATHS).map((path) => [path, SESSION_REQUEST_ROW]))));
+Object.fromEntries(Object.values(DACS_SELLER_SESSION_PATHS).filter((path) => TP1_PROFILE_REVISION !== 'TP-1' || path !== DACS_SELLER_SESSION_PATHS.replies)
+  .map((path) => [path, SESSION_REQUEST_ROW]))));
+/** The policy row of a route, or undefined. Only a two-sided purchase asks the replies route, so its row is found here in every build. */
+export const sellerRequestPolicy = (path) => SELLER_REQUEST_POLICY[path] ?? (path === DACS_SELLER_SESSION_PATHS.replies ? SESSION_REQUEST_ROW : undefined);
 const SELLER_MAX_TIMEOUT_MS = 300000;
 const SELLER_CLOCK = Object.freeze({ now: () => performance.now() });
 // A refusal raised by the request records (stale row, purchase no longer authorizing): not a seller answer.
@@ -140,9 +143,13 @@ function answerOrError(verdict, answer, status, path, partyCheck) {
   const code = partyCheck === 'two-sided' && verdict.code !== undefined ? peerCode(verdict.code) : verdict.code;
   if (answerClass === DEFINITE || answerClass === FAILED_BOOTSTRAP) {
     const refusalCode = code ?? (answerClass === FAILED_BOOTSTRAP && status === 429 ? 'seller_rate_limited' : `http_${status}`);
-    throw new SellerRefusedError(refusalCode, peerRefusalText(refusalCode), status, answerClass);
+    if (partyCheck === 'two-sided') throw new SellerRefusedError(refusalCode, peerRefusalText(refusalCode), status, answerClass);
+    // An ordinary order keeps the seller's own bounded message and cause, as in Phase 0.
+    const refusal = new SellerRefusedError(refusalCode, typeof answer.message === 'string' ? answer.message.slice(0, 200) : refusalCode, status, answerClass);
+    if (typeof answer.cause === 'string') refusal.cause = answer.cause.slice(0, 240);
+    throw refusal;
   }
-  const unavailable = new SellerUnavailableError(code === SELLER_EFFECT_UNRESOLVED ? SELLER_OPERATOR_MESSAGE : UNAVAILABLE_ANSWER_MESSAGE, statusCause(status), { answerClass, code });
+  const unavailable = new SellerUnavailableError(code === SELLER_EFFECT_UNRESOLVED ? SELLER_OPERATOR_MESSAGE : UNAVAILABLE_ANSWER_MESSAGE, statusCause(status), partyCheck === 'two-sided' ? { answerClass, code } : verdict);
   const commitment = path === DACS_SELLER_HTTP_PATHS.commitments || path === DACS_SELLER_HTTP_PATHS.commitmentSignature;
   const cause = commitment ? verdict.cause : answer.cause;
   if (answerClass === SUSPENDED && code === 'seller_stopped' && KEPT_STOP_CAUSES.has(cause)) stopCauses.set(unavailable, cause);

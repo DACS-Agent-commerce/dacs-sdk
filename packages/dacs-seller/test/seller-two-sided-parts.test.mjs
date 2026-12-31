@@ -97,7 +97,7 @@ function makeWireInputs(t, { db, dataDirectory, nodeSource, anchor = {}, reader,
 
 function limitFor(internals) {
   return {
-    enter({ connection, jobId, opens }) {
+    enter({  jobId, opens }) {
       opens(jobId);
       internals.transaction(() => opens(jobId));
       return { answered() {} };

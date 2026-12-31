@@ -3,61 +3,39 @@
 // profile and a counting stub agent; the buyer signs with `signWireRequest` (helpers/wire-buyer.mjs).
 //
 // Journal-opening cases need a runner where `/` is root-owned (K5-J0).
-import test, { mock } from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import DatabaseSync from 'better-sqlite3';
-import { canonicalize } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_HEADER, TP1_CAPABILITIES, inspectWireOperation, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
-import { PROFILE_JOB_HELD_MESSAGE } from '../src/dacs/seller-saved-request.mjs';
-import { exchange } from './helpers/d5-http-fixture.mjs';
-import { contextWireWorld } from './helpers/context-wire-world.mjs';
-import { NOW, buyer, seller } from './helpers/protocol-fixture.mjs';
-import { TEST_CONNECTION, authorityReader } from './helpers/wire-authority-fixture.mjs';
-import { SellerAgentError } from '../src/dacs/seller-agent.mjs';
-import { createSellerHttpHandler } from '../src/dacs/seller-http.mjs';
-import { signedBuyerClient } from './helpers/signed-buyer-driver.mjs';
-import { WIRE_ROUTE_PATHS, createWireContext, wireAuthenticator } from '../src/dacs/seller-wire-requests.mjs';
-import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
-import { createOldDomainRequestSigner, oldDomainHeader } from './helpers/old-domain-request.mjs';
-import { createSellerTransportStore } from './helpers/bound-transport-store.mjs';
-import { readOnlyRoleOf, testEffectBoundary } from './helpers/agent-signing.mjs';
+import { join } from 'node:path';
 
-import { PATHS, CONTINUING, answeredStatus, continuingWorld, BUYER, session, SESSION, PIN, stubAgent, CLAIM_PREFIX, MAX_RESPONSE_BYTES, MAX_BODY_BYTES, MAX_HEADER_CHARS, MAX_REQUEST_LIFETIME_MS, MAX_SIGNED_LIFETIME_MS, SKEW_MS, DAY_MS, JOURNAL_LEASE_MS, derive, jobFor, MUTATING, identityBody, statementsDuring, world, proposeJob } from './helpers/wire-routes-world.mjs';
-import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
+import 'better-sqlite3';
+// Two-sided orders carry the private module profile. It is chosen before the SDK is loaded.
+const privateProfile = new URL('../../../test/wire/privateProfile.mjs', import.meta.url).href;
+await import(privateProfile);
+const { canonicalize, contentHash } = await import('@kynesyslabs/dacs');
+const { journalStore, reserveEffect } = await import('../../../dist/wire/journal.js');
+const { completeWireEffect } = await import('@kynesyslabs/dacs/wire');
+const { createAbandonedPurchaseState, operationStateForAbandonment, ABANDONED_PURCHASE_MS } = await import('../src/dacs/abandoned-purchase.mjs');
+const { inspectWireOperation, wireOperationBinding, wireOperationId } = await import('@kynesyslabs/dacs/wire');
+const { PROFILE_JOB_HELD_MESSAGE } = await import('../src/dacs/seller-saved-request.mjs');
+const { NOW, buyer, seller } = await import('./helpers/protocol-fixture.mjs');
+const { WIRE_ROUTE_PATHS } = await import('../src/dacs/seller-wire-requests.mjs');
+const { sellerStoreInternals } = await import('../src/dacs/seller-transport-auth.mjs');
 
-const OLD_PIN_VERSION = 'dacs-demos-testnet-identity/2026-10-15';
+const { PATHS, continuingWorld, PIN, derive, jobFor, identityBody, world, proposeJob } = await import('./helpers/wire-routes-world.mjs');
+const { saveBuyerAdmission, sellerRecords, startTwoSidedOrder } = await import('./helpers/two-sided-order.mjs');
+
 // The buyer's key as a wire signer with all of its roles: another seller than the agent's.
-const BUYER_ROLES = { ...BUYER, readOnlyAnswerSigner: readOnlyRoleOf(BUYER) };
 
 /** A transport store over its own file that belongs to no seller yet, closed when the test ends. */
-const freshTransportStore = async (t, w) => {
-  const directory = await mkdtemp(join(tmpdir(), 'TEST-wire-store-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const store = createSellerTransportStore({ path: join(directory, 'transport.sqlite'), now: w.clock });
-  t.after(() => store.close());
-  return store;
-};
-
 
 /** The authority reads a request makes before its agent runs: its last one is the final recheck before the reservation. */
-async function readsBeforeAgent(w, run) {
-  const start = w.state.authorityReads;
-  let atAgent = null;
-  w.agent.onWork = () => { atAgent = w.state.authorityReads; };
-  await run();
-  w.agent.onWork = () => {};
-  return atAgent - start;
-}
-
 
 // P11a1b: real durable continuation artifacts, counting effects and injected clocks.
-const EFFECTS = [PATHS.proposals, PATHS.commitments, PATHS.commitmentSignature, ...CONTINUING];
+
 const assertRefusedWithoutWork = async (w, path, work, code) => {
   const before = w.journalFiles(), calls = { ...w.agent.calls };
   const answer = await work();
@@ -67,10 +45,17 @@ const assertRefusedWithoutWork = async (w, path, work, code) => {
   return answer;
 };
 
-async function heldState(t, evidence, options) {
+const orderOf = (w, jobId) => ({ jobId, buyer: buyer.claim, seller: seller.claim, listingPin: PIN, profile: w.buyerWire.binding.profile });
+
+async function heldState(t, evidence, { twoSided = false, ...options }) {
   const w = await world(t, { ...options, readOnly: true });
   const { jobId, agreementHash, body } = await proposeJob(w, 'held-state');
   await w.agent.receiveProposal(body);
+  if (twoSided) {
+    // The order keeps the buyer's saved admission and has lost its profile.
+    saveBuyerAdmission(w.handle.store, orderOf(w, jobId), NOW);
+    assert.equal(sellerStoreInternals(w.handle.store).db.prepare('DELETE FROM kit_purchase_profiles WHERE job = ?').run(jobId).changes, 1);
+  }
   const operation = wireOperationId({ seller: seller.claim, jobId, path: PATHS.payments });
   const source = `
     import Database from 'better-sqlite3';
@@ -138,7 +123,9 @@ for (const [label, evidence, open, readPaymentState, unreadable, delivered] of [
   ['delivery', 'claim', false, () => ({ started: true, paid: true }), false, true],
   ['confirmed nonpayment', 'claim', false, () => ({ started: false, paid: false })],
 ]) test('missing profile responses across restart with ' + label, async t => {
-  const w = await heldState(t, evidence, { readPaymentState });
+  // The orders with a sign of payment are two-sided. The others stay ordinary: only an ordinary order without its profile is not held.
+  const w = await heldState(t, evidence, { twoSided: open || Boolean(delivered), readPaymentState,
+    ...(delivered ? { wireOperationView: ({ path }) => path === PATHS.payments ? { state: 'completed', delivered: true } : { state: 'none' } } : {}) });
   if (delivered) w.state.session = ['final', 'ised'].join('');
   await checkMissingProfile(w, open, unreadable);
 });
@@ -166,7 +153,7 @@ test('a held purchase records one diagnostic per job across repeated requests an
     process.stdout.write(JSON.stringify(lines), () => process.kill(process.pid, 'SIGKILL'));`;
   const expected = ['first', 'second'].map(label => 'seller-profile-gate: ' + JSON.stringify({ code: 'PROFILE-JOB-HELD', jobId: jobFor(label) }));
   for (const lines of [expected, []]) {
-    const child = spawnSync(process.execPath, ['--input-type=module', '-e', source, directory]);
+    const child = spawnSync(process.execPath, ['--import', privateProfile, '--input-type=module', '-e', source, directory]);
     assert.equal(child.signal, 'SIGKILL', child.stderr.toString());
     assert.deepEqual(JSON.parse(child.stdout), lines);
   }
@@ -191,18 +178,52 @@ test('every wire route checks the payment evidence of a purchase without a kept 
   }
 });
 
-for (const [label, closure, claim, readPaymentState, expected, released = false] of [
-  ['aborted proposal without payment reader', ['aborted', 'by', 'self'].join('-'), false, null, 'replay'],
-  ['finalised payment with null session and without payment reader', ['final', 'ised'].join(''), true, null, 'replay'],
+// Without its profile a two-sided order is answered only once its end is proven, and that proof also gives its place back. Until then it is
+// held (seller-wire-requests.mjs, admitWireRoute). An ordinary order's own completed answer needs no second proof.
+const unpaidRecords = view => sellerRecords(() => ({ started: false, paid: false }), view);
+
+test('a final payment answer alone cannot end an older two-sided proposal as abandoned', async t => {
+  let observe = () => null;
+  const records = unpaidRecords(target => inspectWireOperation(w.handle.wire.journal, target));
+  const w = await world(t, { records: { ...records, contextSessionState: input => observe(input) } });
+  const { store, wire, capacity } = w.handle;
+  const port = sellerStoreInternals(store);
+  const job = await proposeJob(w, 'abandonment');
+  const order = orderOf(w, job.jobId);
+  startTwoSidedOrder(store, order, NOW);
+  port.transaction(() => capacity.allocateWithin(order));
+  assert.equal((await job.post()).status, 200);
+  const target = { jobId: job.jobId, seller: seller.claim, path: PATHS.payments };
+  const effect = reserveEffect(journalStore(wire.journal), { ...target, key: contentHash({ target }),
+    binding: contentHash(target), requestHash: contentHash({ jobId: job.jobId }) });
+  completeWireEffect(wire.journal, effect, { status: 200, text: JSON.stringify({ status: 'delivered' }) });
+  assert.equal(records.wireOperationView(target).state, 'completed');
+  const start = port.db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(job.jobId);
+  const deadline = NOW + 60_000;
+  observe = createAbandonedPurchaseState({ ...records, now: w.clock, agreementDeadline: () => deadline,
+    admissionRecord: () => JSON.parse(start.record),
+    operationState: input => operationStateForAbandonment(input.path, records.wireOperationView({ ...input, seller: seller.claim })) });
+  w.state.time = deadline + ABANDONED_PURCHASE_MS;
+  assert.equal(port.orderKind(job.jobId), 'two-sided');
+  assert.deepEqual(port.terminalSession(job.jobId, PATHS.payments), { terminal: false, state: null });
+  assert.equal(port.db.prepare('SELECT state FROM kit_allocations WHERE jobId = ?').get(job.jobId).state, 'live');
+});
+
+for (const [label, closure, claim, readPaymentState, expected, kind = 'two-sided', released = false] of [
+  ['aborted proposal without payment reader', ['aborted', 'by', 'self'].join('-'), false, null, 'replay', 'proven', true],
+  ['aborted proposal without payment reader or seller records', ['aborted', 'by', 'self'].join('-'), false, null, 'held'],
+  ['finalised payment with null session and without payment reader', ['final', 'ised'].join(''), true, null, 'replay', 'ordinary'],
   ['aborted proposal with payment reader on', ['aborted', 'by', 'self'].join('-'), false, () => ({ started: true, paid: true }), 'held'],
   ['finalised payment with null session and payment reader on', ['final', 'ised'].join(''), true, () => ({ started: true, paid: true }), 'held'],
   // A real retirement also removes the saved request, so this ordinary order's place is released.
-  ['aborted proposal with its place released and payment reader on', ['aborted', 'by', 'self'].join('-'), false, () => ({ started: false, paid: false }), 'replay', true],
+  ['aborted proposal with its place released and payment reader on', ['aborted', 'by', 'self'].join('-'), false, () => ({ started: false, paid: false }), 'replay', 'ordinary', true],
 ]) test('completed proposal replay of a retired job without its tuple or job row: ' + label, async t => {
   let journal = null;
-  const w = await world(t, { readPaymentState, wireOperationView: target => (journal ? inspectWireOperation(journal, target) : null) });
+  const wireOperationView = target => (journal ? inspectWireOperation(journal, target) : null);
+  const w = await world(t, { readPaymentState, ...(kind === 'proven' ? { records: unpaidRecords(wireOperationView) } : {}), wireOperationView });
   journal = w.handle.wire.journal;
   const job = await proposeJob(w, 'retired-replay');
+  if (kind !== 'ordinary') startTwoSidedOrder(w.handle.store, orderOf(w, job.jobId), NOW);
   const first = await job.post();
   assert.equal(first.status, 200);
   assert.equal(w.agent.calls.proposals, 1);
@@ -221,11 +242,11 @@ for (const [label, closure, claim, readPaymentState, expected, released = false]
       if (released === '1') db.prepare('DELETE FROM kit_saved_requests WHERE job = ?').run(jobId);
     })();
     process.kill(process.pid, 'SIGKILL');`;
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', retire, w.storePath, job.jobId, closure, claim ? '1' : '0', txId, paymentOp, String(NOW), released ? '1' : '0']);
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', retire, w.storePath, job.jobId, closure, claim ? '1' : '0', txId, paymentOp, String(NOW), released && kind === 'ordinary' ? '1' : '0']);
   assert.equal(child.signal, 'SIGKILL', child.stderr.toString());
   for (const restart of [false, true]) {
     if (restart) { w.reopen(); journal = w.handle.wire.journal; }
-    w.state.session = null;
+    w.state.session = kind === 'proven' ? closure : null;
     assert.equal(w.handle.store.jobSlotReleased(job.jobId), released);
     const calls = w.signing.calls;
     const replay = await job.post();
@@ -237,35 +258,19 @@ for (const [label, closure, claim, readPaymentState, expected, released = false]
     } else {
       assert.deepEqual([replay.status, replay.signed, replay.body.error], [503, false, 'PROFILE-JOB-HELD']);
       assert.equal(w.signing.calls, calls);
-      assert.equal(sellerStoreInternals(w.handle.store).slotReleasedForReplay(job.jobId), false);
+      // Without a payment reader this reads the retirement marker alone. The missing proof is what holds the order then.
+      assert.equal(sellerStoreInternals(w.handle.store).slotReleasedForReplay(job.jobId), readPaymentState === null);
+      assert.equal(w.agent.calls.proposals, 1);
     }
   }
 });
 
-const BARRIER_REQUEST_MS = 10;
 /**
  * The final recheck in the deferred wire reservation, after accounting commits. `send` makes one request that expires
  * BARRIER_REQUEST_MS after the check starts; time passes at that request's last authority read before the reservation. One
  * millisecond short of the expiry it is answered, at the expiry it is refused `peer_expired`, and a withdrawn authority there
  * keeps its own code; both stay charged without publishing or reaching the agent.
  */
-async function assertFinalBarrier(w, path, send, answeredStatus = 200) {
-  const start = w.state.authorityReads;
-  assert.equal((await send()).status, answeredStatus, `${path}: the unpaused request is answered`);
-  const readsToReservation = w.state.readsAtReserve - start;
-  w.state.lapseMs = BARRIER_REQUEST_MS - 1;
-  w.state.lapseAtRead = w.state.authorityReads + readsToReservation;
-  assert.equal((await send()).status, answeredStatus, `${path}: 1 ms before the expiry`);
-  w.state.lapseMs = BARRIER_REQUEST_MS;
-  w.state.lapseAtRead = w.state.authorityReads + readsToReservation;
-  await assertRefusedWithoutWork(w, path, send, 'peer_expired');
-  w.state.lapseAtRead = null;
-  w.state.withdrawAtRead = w.state.authorityReads + readsToReservation;
-  await assertRefusedWithoutWork(w, path, send, 'tp1_participant_refused');
-  w.state.withdrawAtRead = null;
-}
 
-function accountingRows(w) {
-  const db = new DatabaseSync(w.storePath, { readonly: true });
-  try { return db.prepare('SELECT * FROM kit_reservations ORDER BY rowid').all(); } finally { db.close(); }
-}
+
+

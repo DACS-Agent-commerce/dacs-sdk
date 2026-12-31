@@ -151,6 +151,42 @@ for (const committed of [false, true]) {
   });
 }
 
+test('an ordinary order without a saved profile starts again beside a held two-sided order', async t => {
+  const { bytes } = await privateOrder(t, false);
+  const { f, request, answer } = await ordinaryOrder(t);
+  await save(f, sessionOf(bytes));
+  sql(f.storePath, db => {
+    db.prepare("INSERT OR IGNORE INTO peer_jobs (job, context) VALUES (?, '{}')").run(ordinary);
+    db.prepare('DELETE FROM kit_purchase_profiles').run();
+  });
+  assert.deepEqual(checkSellerStart(dirname(f.dir)), new Set([JOB, ordinary]), 'the check names both');
+  for (let turn = 0; turn < 2; turn++) {
+    const agent = await f.open();
+    try {
+      assert.equal(agent.durableSessionOf(ordinary).jobId, ordinary);
+      assert.deepEqual(await agent.receiveProposal(request), answer);
+      assert.throws(() => agent.durableSessionOf(JOB), held);
+    } finally { await agent.close(); }
+  }
+});
+
+test('a start reads the whole store once under the lock and not again for ordinary orders', async t => {
+  const { f } = await ordinaryOrder(t);
+  const root = dirname(f.dir), checks = t.mock.method(Database.prototype, 'pragma');
+  const count = () => checks.mock.calls.filter(call => call.arguments[0] === 'quick_check').length;
+  const lock = await acquireSellerStateLock(root);
+  try {
+    assert.equal(count(), 2, 'the transport store and the seller state, once each');
+    const agent = await f.open();
+    try { assert.equal(agent.durableSessionOf(ordinary).jobId, ordinary); } finally { await agent.close(); }
+    assert.equal(count(), 2);
+  } finally { lock.release(); }
+  put(f, JOB, canonicalize(TP1_WITH_TUPLE));
+  await assert.rejects(acquireSellerStateLock(root), { code: 'previous_purchase_open' });
+  put(f, JOB, canonicalize(PUBLIC_PROFILE));
+  (await acquireSellerStateLock(root)).release();
+});
+
 test('the ordinary wire refuses an empty profile after startup, a marked order is held at startup', async t => {
   const { f } = await ordinaryOrder(t);
   const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: TEST_CONNECTION, readAuthority: authorityReader() });

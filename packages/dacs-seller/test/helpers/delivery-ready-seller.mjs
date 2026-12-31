@@ -7,6 +7,7 @@ import { scriptedDemosNode } from './native-payment-node.mjs';
 import { JOB, buyer, seller, fixtureRecord } from './protocol-fixture.mjs';
 import { readInactiveForkNetworkInfo } from './network-info.mjs';
 import { loadRecoveryStart, RECOVERY_PROFILE } from './seller-recovery-profile.mjs';
+import { PUBLIC_PROFILE } from './wire-authority-fixture.mjs';
 
 // The delivery capability imports the seller lock, which loads the startup reader.
 await loadRecoveryStart();
@@ -76,7 +77,7 @@ export async function readySeller(t, { journal = false, evidence = true } = {}) 
       rpcUrl: node.rpcUrl, fetchImpl: node.fetchImpl, anchorEvidence: payments.anchorEvidence,
     }),
     reconcilePaymentEvidence: payments.reconcilePaymentEvidence,
-    twoSided: () => ({ beforeSigning() {}, commitmentStart: () => ({ height: 0 }), listed: async () => true }),
+    twoSided: () => ({ beforeSigning() {}, commitmentStart: () => ({ height: 0 }), finalResultFrom: 'not-active', listed: async () => true }),
   });
   const state = await createSellerDurableState({ dir, integritySigner: f.config.signer, listingPin: listingPin(f.listing) });
   t.after(() => state.close());
@@ -85,6 +86,7 @@ export async function readySeller(t, { journal = false, evidence = true } = {}) 
     f.local.controls.timestamp = f.config.now();
     // The ordinary TP-1 seller verifies both parties. Use the same signed challenge ledger,
     // seller database, native node and wallet for the two orders.
+    if (ordinary) f.profiles.set(jobId, PUBLIC_PROFILE);
     const sellerRecord = ordinary ? { verifier: { claim: seller.claim, sign: seller.signBytes } } : {};
     const request = await f.proposal(agent, jobId, { sellerRecord });
     if (ordinary) f.contexts.get(jobId).vetRequirements[1].verifier = seller.claim;

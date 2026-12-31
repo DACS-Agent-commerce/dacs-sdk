@@ -159,7 +159,7 @@ function captureAnswer(answer, context) {
   const disposition = answer.disposition;
   if (HELD.includes(disposition)) {
     const rfq = listing?.pricing?.kind === 'negotiable';
-    const code = answer.code, members = heldContextMembers(answer);
+    const code = answer.code, members = heldContextMembers(answer, context.twoSided);
     if (code === 'party_vet_non_pass' && !members.errorClass) return held('indeterminate', rfq ? 'Check the saved job.' : 'DEM delivery Vet refusal is malformed');
     return { ...held(disposition, rfq ? 'Check the saved job.' : answer.reason ?? 'context unavailable'), ...members, ...(HELD_CODES.has(code) ? { code } : {}) };
   }
@@ -207,19 +207,25 @@ export async function resolveDemDeliveryBuyerContext(capability, { db, operation
     if (kind !== 'rfq') throw error;
     return held('rejected', 'This talk is unavailable.');
   }
-  const viaRoute = configured.kind === 'seller-route';
+  const viaRoute = configured.kind === 'seller-route', twoSided = operation.terms.protocol?.partyCheck === 'two-sided';
   let answer;
   try {
     answer = viaRoute ? await routeAnswer(scope, buyerBundle, { writable, route }, kind)
       : await configured.resolveBuyer(structuredClone({ scope, buyerIdentityBundle: buyerBundle }), ...(writable ? [{ writable }] : []));
   } catch (error) {
     if (viaRoute && !sellerAnswerError(error)) throw error;
-    answer = refusalAnswer(error);
+    answer = refusalAnswer(error, twoSided);
     if (!answer) return held('indeterminate', kind === 'rfq' ? 'Check the saved job.' : `DEM delivery context failed: ${failureText(error)}`);
   }
   let captured, readThrew = false;
   const checkSeller = (d, o, b) => { try { return sellerIdentityMatches(d, o, b); } catch (error) { readThrew = true; throw error; } };
-  try { captured = captureAnswer(answer, { scope, listing, buyerBundle, db, operation, twoSided: twoSidedOrder(operation), checkSeller }); }
+  try {
+    const terms = operation.terms.protocol;
+    // A legacy value alone does not turn an ordinary answer into an unreadable one.
+    const marked = terms.partyCheck === 'two-sided' || Object.hasOwn(terms, 'requirementHash') ||
+      Object.hasOwn(terms, 'credentialLimits') || operation.state?.protocol?.vet !== undefined;
+    captured = captureAnswer(answer, { scope, listing, buyerBundle, db, operation, twoSided: marked && twoSidedOrder(operation), checkSeller });
+  }
   catch (error) { if (readThrew) throw error; return held('indeterminate', 'DEM_DELIVERY_CONTEXT_FAILED: unreadable answer'); }
   return captured.disposition === 'present' ? { ...captured, scope, authority: configured.authority } : captured;
 }

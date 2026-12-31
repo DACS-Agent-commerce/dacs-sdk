@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { ageLimits, BASE_REQUIREMENT, DEFAULT_AGES, requiredStanding, requirementHash } from '@kynesyslabs/dacs';
 import { admitParticipant, expectParticipant, stillAdmitted } from '@kynesyslabs/dacs/ingress/v1';
-import { TESTNET_PROFILE_TP1 } from '@kynesyslabs/dacs/wire';
+import { partyCheck, twoSidedProfile, vettedProtocol } from './two-sided-order.mjs';
 import { createOwnListStore, OWN_LIST_TABLE } from '../../src/host/own-list-store.mjs';
 
 // Seed admission before hashing the terms or saving the approval. Reopening a
@@ -21,8 +21,8 @@ export function payOrder(db, accountId) {
     const answer = admitParticipant(expected.value, ask, time);
     assert.ok(answer.ok);
     Object.assign(terms.protocol, {
-      wireProfile: { ...terms.protocol.wireProfile, modules: TESTNET_PROFILE_TP1.tuple, recordWrites: 'before-agreement/v1' },
-      partyCheck: 'two-sided', requirement: BASE_REQUIREMENT, requirementHash: requirementHash(BASE_REQUIREMENT),
+      wireProfile: twoSidedProfile(terms.protocol.wireProfile),
+      ...partyCheck, requirement: BASE_REQUIREMENT, requirementHash: requirementHash(BASE_REQUIREMENT),
       credentialLimits: ageLimits(DEFAULT_AGES),
     });
     state.protocol.versionAdmission = answer.value;
@@ -38,14 +38,14 @@ export function payOrder(db, accountId) {
   return { seed, admission };
 }
 
-export function timedHost({ db, transaction, accountId, provenUnpaid, identity }) {
+export function timedHost({ db, transaction, accountId, provenUnpaid, identity, startHeight = () => 6 }) {
   const { seed, admission } = payOrder(db, accountId);
   const unused = () => assert.fail('unexpected vet or closing action');
   const checks = {
     admission, provenUnpaid, requiredCredentials: (row, time) => requiredStanding(row.terms.protocol.requirement, null, time),
     walletFactsSync: () => ({ signed: 'none', claim: 'none' }), closeUnpaid: unused, closingText: () => null,
     proofStart() {
-      const height = 6, hash = 'c'.repeat(64), refreshBlocks = [];
+      const height = startHeight(), hash = 'c'.repeat(64), refreshBlocks = [];
       const digest = createHash('sha256').update(JSON.stringify(['dacs-saved-start-v1', identity, height, hash, refreshBlocks])).digest('hex');
       return { height, hash, genesisHash: identity, refreshBlocks, digest };
     },
@@ -53,7 +53,7 @@ export function timedHost({ db, transaction, accountId, provenUnpaid, identity }
   };
   let clock;
   const methods = {
-    vetStep: unused, usePaymentClock(fn) { clock = fn; },
+    ...vettedProtocol, usePaymentClock(fn) { clock = fn; },
     refreshCredentials: (row, { signal }) => !signal.aborted && checks.requiredCredentials(row, clock()) === 'current',
     twoSidedStep: (row, save, { signal }) => transaction(db, () => {
       signal.throwIfAborted();

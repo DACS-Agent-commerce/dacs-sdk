@@ -11,8 +11,9 @@ import { buyer } from './protocol-fixture.mjs';
 export const NODE_ENDPOINT = 'https://rpc.example.invalid/';
 const NODE_AUTHORITY = 'vector-authority';
 const CHAIN = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
-/** The TP-1 profile every enrolled party declares. */
-export const TP1_PROFILE = Object.freeze({ id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION, chainIdentity: CHAIN, pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion });
+/** The profile every enrolled party declares. The private build adds its record rule, as authorityReader does. */
+export const TP1_PROFILE = Object.freeze({ id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION, chainIdentity: CHAIN, pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion,
+  ...(TP1_PROFILE_REVISION === 'TP-1' ? {} : { recordWrites: TESTNET_PROFILE_TP1.recordWrites }) });
 
 export const jsonResponse = (text) => new Response(text, { headers: { 'content-type': 'application/json' } });
 const nodeAnswer = (response) => jsonResponse(JSON.stringify({ result: 200, response, require_reply: false, extra: null }));

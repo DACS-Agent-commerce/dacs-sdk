@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { finalizeFixedPriceAgreementContributions, sha256Hex } from '@kynesyslabs/dacs';
-import { contributionVerifier } from '../src/dacs/purchase-protocol.mjs';
-import { agreementCreateProjection } from './helpers/agreement-create-projection.mjs';
-import { commitmentFixture } from './helpers/commitment-fixture.mjs';
-import { buyer, JOB } from './helpers/protocol-fixture.mjs';
+import { loadRecoveryStart, RECOVERY_PROFILE } from './helpers/seller-recovery-profile.mjs';
+
+await loadRecoveryStart();
+const { contributionVerifier } = await import('../src/dacs/purchase-protocol.mjs');
+const { agreementCreateProjection } = await import('./helpers/agreement-create-projection.mjs');
+const { commitmentFixture } = await import('./helpers/commitment-fixture.mjs');
+const { buyer, JOB } = await import('./helpers/protocol-fixture.mjs');
 
 function withReferenceBlock(tx, referenceBlock = 100) {
   tx.content.reference_block = referenceBlock;
@@ -15,7 +18,7 @@ function withReferenceBlock(tx, referenceBlock = 100) {
 
 // P1.9 — Only a complete room-10 window proof frees the buyer's early slot; a used number does not.
 test('a second early commitment can replace an excluded Agreement for the same buyer', async t => {
-  const f = await commitmentFixture(t, { early: true });
+  const f = await commitmentFixture(t, { early: true, vetMode: 'counterparty', recoveryProfile: RECOVERY_PROFILE });
   let exclusion = { kind: 'number-used', hash: sha256Hex('other transaction'), blockNumber: 104 };
   const check = t.mock.fn(() => exclusion);
   f.native.agreementExclusion = check;

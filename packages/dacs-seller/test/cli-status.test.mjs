@@ -44,8 +44,9 @@ const CHILD_TIMEOUT_MS = 60_000;
 const LOCK_FORMAT = 'dacs-seller-state-lock/v2';
 // A read that returns at most this many bytes, standing for a file system that answers short reads.
 const SHORT_READ_BYTES = 64;
-const NO_HOLDS = ['profile-holds: ok', '  none'];
-const NO_PAYMENTS = ['payments-to-check: ok', '  none', 'domain-links: none'];
+// An ordinary report has no line for profile holds or domain links while there are none.
+const NO_HOLDS = [];
+const NO_PAYMENTS = ['payments-to-check: ok', '  none'];
 const NO_WALLET = 'wallet: closed';
 const FRESH = ['guard: on', 'kill: absent', 'suspensions: ok', '  none', 'lock: absent', 'approvals: ok', '  none', ...NO_HOLDS, ...NO_PAYMENTS, NO_WALLET];
 const host = /^[A-Za-z0-9._:/-]{1,128}$/.test(hostname()) ? hostname() : JSON.stringify(hostname());
@@ -363,7 +364,7 @@ test('status shows when the deployment record ends, and after it that paid order
     "  Paid orders that are not delivered yet are kept and wait for this seller's update. Install the newer release and run start again. Buyers do not pay again."]]);
 });
 
-const paymentsOf = ({ lines }) => lines.slice(lines.findIndex((line) => line.startsWith('payments-to-check: ')), lines.findIndex((line) => line.startsWith('domain-links: ')));
+const paymentsOf = ({ lines }) => lines.slice(lines.findIndex((line) => line.startsWith('payments-to-check: ')), lines.findIndex((line) => line.startsWith('wallet: ')));
 
 test('status lists the payments to check oldest first with their order, transfer, code and ages, and only reads them', async (t) => {
   const { parent, dataDirectory } = await seller(t);

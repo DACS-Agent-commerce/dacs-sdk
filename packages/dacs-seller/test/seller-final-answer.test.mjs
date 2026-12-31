@@ -41,8 +41,13 @@ function readPlace(path) {
   } finally { db.close(); }
 }
 
+// The seller keeps the Vet operation of a two-sided order beside its admission. Nothing else tells this order from an ordinary one.
+const markTwoSided = (db, party = { buyer: buyer.claim, seller: seller.claim, listingPin: PIN }) => db.prepare("INSERT INTO kit_context_admissions VALUES (?, ?, ?, 'settled', 1, ?)")
+  .run(JOB, party.buyer, T0, JSON.stringify({ jobId: JOB, vetOperationId: 'TEST-vet', seller: party.seller, listingPin: party.listingPin }));
+
 // A long-idle purchase. Each process opens the same store and reads the evidence anew.
-async function checkOrder(path, kind, step) {
+async function checkOrder(path, order, step) {
+  const kind = order.replace(/^two-sided /, '');
   const paid = ['delivered', 'paid'].includes(kind), now = () => T0 + 365 * 86400000;
   const state = ({ path }) => path === PATHS.commitmentSignature && kind === 'open' ? 'pending'
     : path === PATHS[kind] || (path === PATHS.payments && paid) ? 'completed' : 'none';
@@ -68,6 +73,7 @@ async function checkOrder(path, kind, step) {
       keepPurchaseProfileWithin(JOB, PUBLIC_PROFILE, T0);
       db.prepare('INSERT INTO kit_job_holds VALUES (?, ?, ?, ?, 1)').run(JOB, buyer.claim, seller.claim, JSON.stringify(PIN));
       db.prepare('INSERT INTO kit_job_owners (job, buyer, seller, pin) VALUES (?, ?, ?, ?)').run(JOB, buyer.claim, seller.claim, JSON.stringify(PIN));
+      if (order !== kind) markTwoSided(db);
       if (kind === 'unexplained effect') db.prepare('INSERT INTO peer_effect_jobs VALUES (?, ?)').run('TEST-effect', JOB);
     });
     // On restart the seller checks its signed context even for an unstarted order.
@@ -89,7 +95,7 @@ async function checkOrder(path, kind, step) {
   } else {
     transaction(() => retireSlotsWithin(now()));
     if (step === 'read') {
-      assert.equal(store.jobSlotReleased(JOB), ['delivered', 'unpaid'].includes(kind));
+      assert.equal(store.jobSlotReleased(JOB), ['paid', 'payments', 'delivered', 'unpaid'].includes(order));
       store.close();
       return;
     }
@@ -121,13 +127,16 @@ function repeat(store, payload, wireBody) {
 if (process.argv[2] === 'order') await checkOrder(...process.argv.slice(3));
 else {
   // Phase 0 records a terminal observation even when releasing the place is still unsafe.
+  // A completed payment gives the place of an ordinary order back, as it does there. A two-sided order also needs its proven delivery.
   for (const [kind, allocation, closure] of [
-    ['paid', 'live', 'finalised'],
+    ['paid', 'released', 'finalised'],
+    ['two-sided paid', 'live', 'finalised'],
     ['open', 'live', 'commit-failed'],
     ['unreadable', 'live', 'finalised'],
     ['delivered', 'released', 'finalised'],
     ['unpaid', 'released', 'aborted-by-self'],
-    ['payments', 'live', 'aborted-by-self'],
+    ['payments', 'released', 'aborted-by-self'],
+    ['two-sided payments', 'live', 'aborted-by-self'],
     ['commitments', 'live', 'aborted-by-self'],
     ['commitmentSignature', 'live', 'aborted-by-self'],
     ['unconfirmed finalisation', 'live', 'finalised'],
@@ -145,7 +154,8 @@ else {
     });
   }
 
-  test('a charged payment needs a proven closure to repeat its exact answer even at capacity', async t => {
+  for (const order of ['ordinary', 'two-sided']) test(order === 'ordinary' ? 'a repeated payment request of an ordinary order is refused before and after closing, as in Phase 0'
+    : 'a charged two-sided payment needs a proven closure to repeat its exact answer even at capacity', async t => {
     let delivered = true;
     const inspect = target => inspectWireOperation(f.journal, target);
     const f = await accountingFixture(t, { leaveCapacityToTest: true, maxRecords: 1,
@@ -156,11 +166,17 @@ else {
     const request = { ...input, checked: { body: checked.body, wireBody, reserve: () => checked.reserve() } };
     const outcome = { status: 200, text: '{"status":"delivered"}' };
     completeWireEffect(f.journal, await f.reserve(request), outcome);
+    if (order === 'two-sided') markTwoSided(f.db, input.payload);
     const replay = { code: 'peer_request_replayed', status: 409 };
     const coordinator = createReservationCoordinator({ accounting: store.reservationAccounting, capacity: store.boundCapacity, inspectOperation: inspect });
-    await assert.rejects(coordinator.reserveCoordinated({ ...request, retainedWork: true, answersCompletedAtCapacity: true }), replay);
+    const atCapacity = () => coordinator.reserveCoordinated({ ...request, retainedWork: true, answersCompletedAtCapacity: true });
+    // As in Phase 0, a full seller answers an ordinary buyer from the stored outcome.
+    if (order === 'ordinary') assert.deepEqual((await atCapacity()).outcome, outcome);
+    else await assert.rejects(atCapacity(), replay);
+    await assert.rejects(repeat(store, input.payload, wireBody), replay);
     sellerStoreInternals(store).sessionState({ jobId: JOB }, 'cleanup', 'finalised');
-    assert.deepEqual((await repeat(store, input.payload, wireBody)).outcome, outcome);
+    if (order === 'ordinary') await assert.rejects(repeat(store, input.payload, wireBody), replay);
+    else assert.deepEqual((await repeat(store, input.payload, wireBody)).outcome, outcome);
     await assert.rejects(repeat(store, input.payload, wireBody + ' '), replay);
     const changed = JSON.stringify({ ...checked.body, txHash: sha256Hex('other payment') });
     await assert.rejects(repeat(store, { ...input.payload, bodyHash: sha256Hex(changed) }, changed), replay);
@@ -213,7 +229,7 @@ else {
     assert.deepEqual((await replay()).outcome, outcome);
   });
 
-  test('the seller saves a self-signed payment answer once and replays its bytes across retirement and restart', async t => {
+  test('the seller saves a self-signed payment answer once and gives it to a new request after retirement and restart, but not to the same request again', async t => {
     const root = directory(t), tape = join(root, 'events'), file = join(root, 'spec.json');
     const directories = { data: join(root, 'data'), wallet: join(root, 'wallet') };
     for (const path of Object.values(directories)) mkdirSync(path, { mode: 0o700 });
@@ -225,13 +241,18 @@ else {
     };
     let stored, original;
     for (const kill of ['delivered 1', 'own answer 1', 'retirement 1']) {
-      run({ kill, captureRequest: kill === 'delivered 1', retire: kill === 'retirement 1' });
+      run({ kill, captureRequest: kill === 'delivered 1', buyerAsks: kill === 'own answer 1', retire: kill === 'retirement 1' });
       const events = readFileSync(tape, 'utf8').trim().split('\n').map(line => JSON.parse(line));
       const last = events.at(-1);
       assert.equal(last.killed, kill);
       spec.retained = last.retained;
       spec.job = events.find(event => event.job).job;
       if (kill === 'own answer 1') {
+        // The restarted seller leaves the delivered order alone: nothing is answered, signed or sent before the buyer asks.
+        assert.deepEqual(events.find(event => event.beforeAsk).beforeAsk, { stored: null, place: ['live', null],
+          counts: { deliverable: 1, evidence: 1, deliveryEvidence: 1, signedDeliverables: 1 },
+          own: { evidenceSignatures: 0, walletSignatures: 0, walletBroadcasts: 0, resends: 0 } });
+        assert.deepEqual(last.place, ['released', null]);
         stored = events.at(-2).stored;
         assert.equal(JSON.parse(stored).delivery.status, 'delivered');
       }
@@ -252,10 +273,15 @@ else {
     }
     const { answer, counts, own } = JSON.parse(run({ replay: true }).trim().split('\n').at(-1));
     assert.equal(answer.stored, stored);
-    for (const reply of [answer.first, answer.repeat]) {
+    {
+      const reply = answer.first;
       assert.equal(reply.status, 200, reply.body.error);
-      assert.equal(reply.text, stored);
+      // As in Phase 0 the stored answer of an ordinary order leaves its public delivery records out, and each reply adds them.
+      const { publicSignedCreates, ...kept } = JSON.parse(reply.text);
+      assert.equal(JSON.stringify(kept), stored);
+      assert.ok(publicSignedCreates[JSON.parse(stored).delivery.logicalAddress]);
     }
+    assert.deepEqual([answer.repeat.status, answer.repeat.body.error], [409, 'peer_request_replayed'], 'an ordinary order, as in Phase 0');
     for (const other of [answer.changed, answer.foreign]) {
       assert.notEqual(other.status, 200);
       assert.notEqual(other.text, stored);
@@ -267,8 +293,7 @@ else {
     const store = createSellerTransportStore({ path, readPaymentState: () => ({ started: true, paid: true }),
       wireOperationView: target => ({ ...inspectWireOperation(journal, target), delivered: true }) });
     try {
-      const answer = await repeat(store, original.payload, original.wireBody);
-      assert.deepEqual(answer.outcome, { status: 200, text: stored });
+      await assert.rejects(repeat(store, original.payload, original.wireBody), { code: 'peer_request_replayed', status: 409 });
       const { db, transaction, retireSlotsWithin } = sellerStoreInternals(store);
       db.prepare('INSERT INTO kit_payment_requests VALUES (?, ?, ?)').run(nonceKey(original.payload), JSON.stringify(original.payload), original.wireBody);
       transaction(() => retireSlotsWithin(Date.now()));

@@ -1,27 +1,21 @@
 // A purchase whose payment the host's relay began and that never got further: which cancel closes and ends it, and what keeps it open
 // with nothing written. Everything runs through the real purchase service, protocol, stores, wallet journal and native transport;
 // closing-relay.mjs stands in for the host. Keys, the seller and the node are synthetic, and nothing leaves this machine.
-import { BOUND_PIN_VERSION, NOW, confirmPayment, leasePayment, openPaymentRelay, sendPayment, signPayment } from './helpers/native-payment-relay.mjs'; // first: it installs the purchase-admission hook
+import { BOUND_PIN_VERSION, NOW, signPayment } from './helpers/native-payment-relay.mjs'; // first: it installs the purchase-admission hook
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
+
+import { contentHash } from '@kynesyslabs/dacs';
 import './helpers/wire-client-fixture.mjs';
 import { beginPayment, closePayment, signedLane } from './helpers/closing-relay.mjs';
-import { networkInfoBeforeNonceFork, networkInfoWithoutHashRule, releaseNetworkInfo } from './helpers/network-info.mjs';
-import { ownNetwork } from './helpers/own-network.mjs';
-import { PAYEE, PAYER, passiveNativeWorld } from './helpers/passive-native-world.mjs';
+import { networkInfoBeforeNonceFork, networkInfoWithoutHashRule } from './helpers/network-info.mjs';
+
 import { createEphemeralWallet } from './fixtures/wallet.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
-import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
 
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld } = await import('./helpers/retained-native-lane-world-two-sided.mjs');
-const { decideWalletRelease, paymentToClose } = await import('../src/devnet-demo/issued-readback.mjs');
-const { BUYER_CANCEL, finishPaymentClose } = await import('../src/dacs/protocol-purchases.mjs');
-const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
-const { OperationError } = await import('../src/client-errors.mjs');
+
 const { purchaseCommitment } = await import('../src/dacs/retained-native-lane-proof.mjs');
 const { checkpoint } = await import('./helpers/payment-proof-world.mjs');
 
@@ -31,10 +25,10 @@ function forBoth(name, run) {
 }
 
 const HELD = 'This payment is still unresolved. The wallet remains held.';
-const OTHER = 'b2'.repeat(32), OTHER_WALLET = `0x${'c3'.repeat(32)}`;
+const OTHER = 'b2'.repeat(32);
 const failureUnproven = (hash) => `Not cancelled: this payment, transaction ${hash}, failed on the chain, but either nothing proves that it is never applied again, or another `
   + 'write of this wallet is still open. The payment stays held and the wallet cannot start another purchase. No second payment is sent for this purchase.';
-const PROOF = 'closed-before-signing';
+
 const iso = (ms) => new Date(ms).toISOString();
 const code = (expected) => (error) => error?.code === expected;
 const uncertain = code('payment_recovery_uncertain');
@@ -82,31 +76,18 @@ const LISTS = { claims: ['transfer-claims', 'transferClaims', 'native-transfer-c
 const listKey = (w, name) => `devnet/${LISTS[name][0]}/${JSON.stringify([w.native.source.pins.network, w.native.source.pins.chainIdentity, w.wallet.address])}`;
 const listOf = (name, rows) => ({ [LISTS[name][1]]: `dacs-chatgpt-plugin/${LISTS[name][2]}`, [LISTS[name][3]]: rows });
 const putList = (w, name, rows) => w.durable.put(listKey(w, name), listOf(name, rows));
-const cancellations = async (w) => (await w.durable.get(listKey(w, 'cancelled'))).transfers;
-const claimOf = (transfer, change) => ({ ...transfer, leaseId: 'TEST-lease', expiresAt: iso(NOW - 60_000), ...change });
-const refusalOf = (transfer, change) => ({ ...transfer, gate: 'signature', refusedAt: iso(NOW - 60_000), ...change });
+
 const cancellationOf = (transfer, operationId, change) => ({ ...transfer, operationId, cancelledAt: iso(NOW - 60_000), ...change });
 
 // Every saved row: the purchase file, the relay's row and the wallet journal.
-const stateOf = async (w) => JSON.stringify([w.rows(), w.table('TEST_relay'), await w.durable.entries()]);
+
 // The cancel answers that the payment is unresolved, and the purchase as it is stored.
 async function staysHeld(w, p, why) {
   const { cancelled, message, operation, ...more } = await cancel(w, p);
   assert.deepEqual([cancelled, message, more, operation], [false, HELD, {}, w.operation(p)], why);
 }
-async function waitsForJournal(w, p) {
-  const before = w.operation(p);
-  await assert.rejects(cancel(w, p), { code: 'purchase_store_failed', message: /saving.*held/i });
-  assert.deepEqual(w.operation(p), before);
-}
+
 // The purchase is ended: one entry of the source, one confirmed close and one end, and the next purchase is handed out.
-async function endedOnce(w, p, why) {
-  assert.equal(w.operation(p).status, 'cancelled', why);
-  assert.equal((await cancellations(w)).filter((entry) => entry.operationId === p.operationId).length, 1, why);
-  const { payloadHash, nonceFence } = w.coordinates.get(p.operationId), [checked, ended] = w.history(p).slice(-2);
-  assert.deepEqual([checked.type, checked.data, ended.type, ended.data.nonceFence], ['payment_close_checked', { payloadHash, nonceFence }, 'cancelled', nonceFence], why);
-  assert.deepEqual([eventsOf(w, p, 'payment_close_checked').length, eventsOf(w, p, 'cancelled').length], [1, 1], why);
-}
 
 // ---- one doubt at a time ----
 
@@ -124,83 +105,10 @@ const event = (type, data) => ({ w, p }) => {
   sql(w, 'INSERT INTO operation_events VALUES (?, ?, ?, ?, ?)', p.operationId, seq, iso(NOW), type, JSON.stringify(data ?? last.data));
   return () => sql(w, 'DELETE FROM operation_events WHERE operation_id = ? AND seq = ?', p.operationId, seq);
 };
-const lostEvent = ({ w, p }) => {
-  const row = w.db.prepare('SELECT rowid AS place, * FROM operation_events WHERE operation_id = ? AND seq = 2').get(p.operationId);
-  sql(w, 'DELETE FROM operation_events WHERE operation_id = ? AND seq = 2', p.operationId);
-  return () => sql(w, 'INSERT INTO operation_events (rowid, operation_id, seq, at, type, data) VALUES (?, ?, ?, ?, ?, ?)', row.place, row.operation_id, row.seq, row.at, row.type, row.data);
-};
-const list = (name, rows) => async (world) => { await putList(world.w, name, rows(world)); return () => putList(world.w, name, []); };
-const listValue = (name, value) => async ({ w }) => { await w.durable.put(listKey(w, name), value); return () => putList(w, name, []); };
-const reads = (read) => ({ relay }) => { relay.read = read; return () => { relay.read = null; }; };
-const journalGetFails = ({ w }) => { const { get } = w.native.journal; w.native.journal.get = async () => { throw new Error('TEST-get-failed'); }; return () => { w.native.journal.get = get; }; };
 
-const DOUBTS = [
-  ['an observation is saved', cell('write_coordinates', 'observation', () => '{"status":"pending"}')],
-  ['its history holds a hash', event('TEST-later', { txHash: OTHER })],
-  ['its history says that a hash was named', event('TEST-later', { hashNamed: true })],
-  ['its history holds a nonce above the saved one', event('TEST-later', { nonce: 99 })],
-  ['an event of its history is lost', lostEvent],
-  ['it was handed over twice', event('payment_handoff')],
-  ['its approval is of other terms', cell('approvals', 'terms_hash', () => 'd'.repeat(64))],
-  ['another wallet approved it', cell('approvals', 'signer_address', () => OTHER_WALLET)],
-  ['its terms name another price', cell('operations', 'terms', json((terms) => { terms.price.amountOs = '1'; }))],
-  ['its terms name another chain', cell('operations', 'terms', json((terms) => { terms.domain.chainIdentity = OTHER; }))],
-  ['its saved payload is another one', cell('write_coordinates', 'payload', json((payload) => { payload.content.timestamp += 1; }))],
-  ['a live claim names it', list('claims', ({ transfer }) => [claimOf(transfer, { expiresAt: iso(NOW + 60_000) })])],
-  ['an expired claim names it', list('claims', ({ transfer }) => [claimOf(transfer)])],
-  ['an expired claim names its terms with another payload', list('claims', ({ transfer }) => [claimOf(transfer, { payloadDigest: OTHER })])],
-  ['a claim names its payload under other terms', list('claims', ({ transfer }) => [claimOf(transfer, { nonce: 99 })])],
-  ['the claims have another version', listValue('claims', { ...listOf('claims', []), transferClaims: 'TEST-v2' })],
-  ['it was refused after its signature', async (world) => {
-    await putList(world.w, 'cancelled', [cancellationOf({ ...world.transfer, payloadDigest: OTHER }, 'TEST-other-purchase')]);
-    const undo = await list('refusals', ({ transfer }) => [refusalOf(transfer, { gate: 'confirmTx' })])(world);
-    return async () => { await undo(); await putList(world.w, 'cancelled', []); };
-  }],
-  ['it was refused for a cancellation that is not kept', list('refusals', ({ transfer }) => [refusalOf(transfer)])],
-  ['the refusals hold a malformed row', list('refusals', ({ transfer }) => [refusalOf(transfer, { nonce: 99, payloadDigest: OTHER, gate: 'TEST-gate' })])],
-  ['the cancellations hold a malformed row', list('cancelled', ({ transfer }) => [cancellationOf({ ...transfer, payloadDigest: 'TEST-digest' }, 'TEST-other-purchase')])],
-  ['another purchase\'s cancellation names its payload under other terms', list('cancelled', ({ transfer }) => [cancellationOf({ ...transfer, nonce: 99 }, 'TEST-other-purchase')])],
-  ['the source keeps its cancellation twice', list('cancelled', ({ p, transfer }) => [cancellationOf(transfer, p.operationId), cancellationOf(transfer, p.operationId)])],
-  ['the source keeps its cancellation with other terms', list('cancelled', ({ p, transfer }) => [cancellationOf({ ...transfer, nonce: 99, payloadDigest: OTHER }, p.operationId)])],
-  ['another purchase has two different cancellations', list('cancelled', ({ transfer }) => [1, 2].map((n) => cancellationOf({ ...transfer, nonce: 90 + n, payloadDigest: String(n).repeat(64) }, 'TEST-other-purchase')))],
-  ['the source keeps its cancellation while the payment is open', list('cancelled', ({ p, transfer }) => [cancellationOf(transfer, p.operationId)]), 1],
-  ['the source\'s journal cannot be read', ({ w }) => { w.failEntries(); return () => {}; }, 0, waitsForJournal],
-  ['the source\'s lists cannot be read', journalGetFails, 0, waitsForJournal],
-  ['the relay reader throws', reads(() => { throw new Error('TEST-reader-failed'); })],
-  ['the relay reader answers a promise', reads(async () => 'signed')],
-  ['the relay reader answers a promise that rejects', reads(() => Promise.reject(new Error('TEST-late-reader')))],
-  ['the relay reader answers a word it does not have', reads(() => 'unknown')],
-  ['the relay reader answers nothing', reads(() => undefined)],
-];
-const chainAnswers = (name, answer) => ({ w }) => { const read = w.chain[name]; w.chain[name] = answer; return () => { w.chain[name] = read; }; };
-const FIRST = [
-  ['the payer nonce is below the saved one', ({ w, p }) => { w.chainNonce = p.createNonce - 1; return () => { w.chainNonce = p.createNonce; }; }],
-  ['the payer nonce has no answer', chainAnswers('getAddressNonce', async () => null)],
-  ['the payer nonce cannot be read', chainAnswers('getAddressNonce', async () => { throw new Error('TEST-node-down'); })],
-  ['the node is on another chain', ({ w }) => { const { observedIdentity } = w; w.observedIdentity = OTHER; return () => { w.observedIdentity = observedIdentity; }; }],
-  ['the relay reader answers signed only at its second read', (world) => { const answers = ['unsigned']; return reads(() => answers.shift() ?? 'signed')(world); }],
-  ['the relay reader answers unsigned and then throws', (world) => { const answers = ['unsigned']; return reads(() => { if (answers.length) return answers.shift(); throw new Error('TEST-reader-failed'); })(world); }],
-];
-const SECOND = [
-  ['its status changed', cell('operations', 'status', () => 'payment_uncertain')],
-  ['its saved row changed', cell('write_coordinates', 'saved_at', () => iso(NOW + 1))],
-  ['the relay reader answers unsigned', reads(() => 'unsigned')],
-];
 // Runs `work` once, after the first pass of the next cancel: when it asks for the payer's lane lock, before the lock is taken.
-function betweenPasses(w, work) {
-  const { withWalletLock } = w.native.journal, lane = nativeWalletLaneKey(w.native.source.pins, w.wallet.address);
-  w.native.journal.withWalletLock = async (key, inside) => {
-    if (key === lane) { w.native.journal.withWalletLock = withWalletLock; await work(); }
-    return withWalletLock(key, inside);
-  };
-}
-
-const intentOf = async (w, p, { hash, tx }) => ({ stage: 'failed', hash, nonce: p.expectedNonce, signedTransaction: tx, networkBinding: await w.native.source.observeBinding() });
 
 // ---- the two answers of the close ----
-
-const WRONG = [['throws', () => { throw new Error('TEST-refused'); }], ['is a promise of the right word', (right) => Promise.resolve(right)], ['is a promise that rejects', () => Promise.reject(new Error('TEST-late'))],
-  ['is the other step\'s word', (right) => (right === 'closed' ? 'checked' : 'closed')], ['is true', () => true], ['is missing', () => undefined], ['is an object', (right) => ({ answer: right })]];
 
 // ---- a payment the relay never took, whose number another write used ----
 
@@ -208,7 +116,7 @@ const { transferContent } = await import('./helpers/retained-native-lane-world-t
 const REFUSED = 'native payment refused by the operator source (a cancelled payment\'s terms), and its own signed payment is proven never executed';
 const deferred = (w, p) => eventsOf(w, p, 'cancel_deferred').map(({ data }) => data.usedNonce);
 // Puts a used number on record as a check that decided nothing does.
-const noted = (usedNonce) => event('cancel_deferred', { reason: 'the payer nonce is used and nothing is decided about it yet', usedNonce });
+
 const usedNonces = (w, p) => eventsOf(w, p, 'payment_nonce_used').map(({ data }) => data);
 
 // A payment that its relay never took, which the source refuses for another purchase's cancelled terms. Its payer nonce is used by the
@@ -234,13 +142,7 @@ async function overtaken(t, { write = {}, sameTerms = false, refused = true, own
   return { ...begin, reads, saveWrite };
 }
 // The source's next read of the transfers it refused runs `work` first, after the reader answered and before the source names a write.
-function whileDeciding(w, work) {
-  const { get } = w.native.journal;
-  w.native.journal.get = async (key) => {
-    if (key === listKey(w, 'refusals')) { w.native.journal.get = get; await work(); }
-    return get(key);
-  };
-}
+
 const endsNow = async ({ w, p, asked }, why) => {
   const { cancelled } = await cancel(w, p);
   assert.deepEqual([cancelled, w.operation(p).status, eventsOf(w, p, 'cancelled').length, asked], [true, 'cancelled', 1, []], why);
@@ -290,20 +192,6 @@ function failedOnce({ w, p, asked, hash }) {
 }
 
 // ---- a stop at each write, and two processes ----
-
-function child(fixture, input, onLine = () => {}) {
-  return new Promise((resolve, reject) => {
-    const path = fileURLToPath(new URL(`./fixtures/${fixture}.mjs`, import.meta.url));
-    const process_ = spawn(process.execPath, [...process.execArgv, path, JSON.stringify(input)], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, NODE_TEST_CONTEXT: '' } });
-    let stdout = '', stderr = '';
-    process_.stdout.on('data', (chunk) => { stdout += chunk; if (stdout.includes('\n')) onLine(process_); });
-    process_.stderr.on('data', (chunk) => { stderr += chunk; });
-    process_.on('error', reject);
-    process_.on('close', (_code, signal) => resolve({ signal, stdout, stderr }));
-  });
-}
-const cancelElsewhere = (w, p, options, onLine) => child('payment-close-child-two-sided', { directory: w.directory, wallet: w.wallet.address, operationId: p.operationId, chainNonce: w.chainNonce, ...options }, onLine);
-
 
 forBoth('a payment the relay never took ends once another write is read back at its number and its own signed payment is proven over, as without a close, and the next purchase goes through', async (t, order) => {
   const ends = [];

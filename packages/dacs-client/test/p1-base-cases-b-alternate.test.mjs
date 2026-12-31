@@ -49,7 +49,7 @@ test('P1.7 an alternate payment refusal is answered in its own lane without susp
   const protocol = createProtocolPurchases({ db: p.db, ops: p.ops, store: createSqlitePurchaseStore(), passiveOnly: true,
     admission: w.admission, now: () => w.state.time, coordinates: { unresolvedForSender: () => [] },
     dacsProtocol: { ...p.config, demDeliveryContext, nativeDemDelivery }, ...FIXTURE_RECEIPT_LIMITS, ...p.factory });
-  if (!protocol.readAlternateDelivery) return t.skip('requires private alternate payments');
+  assert.equal(typeof protocol.readAlternateDelivery, 'function');
   const txHash = sha256Hex('TEST-alternate-payment');
   await protocol.readAlternateDelivery(p.get(), null, { txHash, blockNumber: 9, signerDiffers: true, eligible: true });
 

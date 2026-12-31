@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {proposalAdmissionFixture,proposalForInput} from './helpers/proposal-admission-fixture.mjs';
-import {JOB,NOW} from './helpers/protocol-fixture.mjs';
-import {canonicalize,identityBundleHash} from '@kynesyslabs/dacs';
-import {createDemDeliveryContext} from '../src/dacs/dem-delivery-context-consumer.mjs';
+import { loadRecoveryStart } from './helpers/seller-recovery-profile.mjs';
+import { canonicalize,identityBundleHash} from '@kynesyslabs/dacs';
+
+await loadRecoveryStart();
+const {proposalAdmissionFixture,proposalForInput}=await import('./helpers/proposal-admission-fixture.mjs');
+const {JOB,NOW}=await import('./helpers/protocol-fixture.mjs');
+const {createDemDeliveryContext}=await import('../src/dacs/dem-delivery-context-consumer.mjs');
 
 const MINIMUM_REPORT_SIZE=Buffer.byteLength(canonicalize({jobId:'0'.repeat(26),agreementHash:'0'.repeat(64),settlementId:`demos:${'0'.repeat(64)}`}));
 const REFUSED_REPORT_SIZES=[null,MINIMUM_REPORT_SIZE-1,...[1,2,3,4].map(offset=>MINIMUM_REPORT_SIZE+offset)];

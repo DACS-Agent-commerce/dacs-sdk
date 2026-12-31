@@ -12,98 +12,39 @@
 // scripted TEST node. No network, chain or funds.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { TP1_APPROVED_IDENTITY_RECORD, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
+
 import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
-import { boundaryWorld, createEffectBoundary, cutAppend, flush, refusedAfterContext, setPurchaseAdmission, settleUntil, signedBytes } from './helpers/effect-boundary-fixture.mjs';
 
 // Loaded after the admission hook, so everything under test sees the admission double.
-const { NetworkBindingError } = await import('../src/dacs/network-binding.mjs');
-const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
-const { sendThenDrop } = await import('./helpers/windowed-commitment.mjs');
-const { boundedCreateWorld } = await import('./helpers/native-create-boundary.mjs');
-const { JOB_IDS } = await import('./helpers/native-create-world.mjs');
-const { CURRENT_PIN, IDENTITY, LANE_PREFIX, PINS, RETIRED_PIN, nativeWorld: world } = await import('./helpers/native-effect-world.mjs');
-const { inPass } = await import('./helpers/pass-context-fixture.mjs');
 
-const LEASE_MS = 1000;
-const OTHER_PURCHASE = '0x' + '9'.repeat(64);
+const { IDENTITY, LANE_PREFIX, nativeWorld: world } = await import('./helpers/native-effect-world.mjs');
+
 const states = records => records.map(record => record.state);
 
 // A signed TEST transfer pays a 1 DEM network fee and a 1 DEM rpc fee, plus the SDK's 1 DEM gas, whatever its amount.
-const SIGNED_FEES_OS = 3_000_000_000n;
 
 // Broadcast and recovery through the boundary.
-const RECORD_REFUSALS = [[{ ...TP1_APPROVED_IDENTITY_RECORD, recordId: 'self-made/2026-01-01' }, 'tp1_identity_unapproved'],
-  [{ ...TP1_APPROVED_IDENTITY_RECORD, network: 'demos-mainnet' }, 'tp1_identity_record_invalid'],
-  [{ ...TP1_APPROVED_IDENTITY_RECORD, chainIdentity: TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES[0] }, 'tp1_identity_fixture']];
-const CHANGES = [['a stop', 'writes_stopped', w => { w.stopped = true; }],
-  ['a re-hold', 'profile_not_admitted', () => setPurchaseAdmission('held')],
-  ['a reconnect behind the fence', 'tp1_local_binding_changed', w => { w.bound.current.connectionId = 'TEST-reconnected'; }]];
-const NOTHING_SENT = { confirmTx: 1, broadcastTx: 1 };
+
 // A recovery sends the same bytes again no sooner than this after the last send.
-const RESEND_GAP_MS = 10 * 60_000;
+
 const settled = promise => promise.then(value => ({ value }), error => ({ error }));
 
 // Makes `target.stopped` a counted stop read that answers false; read number `changeAt` first moves the live connection.
-function changeConnectionAtRead(target, bound, changeAt) {
-  const reads = { count: 0 };
-  Object.defineProperty(target, 'stopped', { configurable: true, set() {},
-    get() { if (++reads.count === changeAt) bound.current.connectionId = 'TEST-reconnected'; return false; } });
-  return reads;
-}
 
 // A boundary bound by the approved record whose signer counts its calls; `readsAtSign` is the stop read count when the signer ran.
-async function countingSigner(t, changeAt) {
-  const b = await boundaryWorld(t), reads = { count: 0 }, counts = { signatures: 0, readsAtSign: null };
-  b.resetBoundary({ stopped: async () => { if (++reads.count === changeAt) b.current.connectionId = 'TEST-reconnected'; return false; } });
-  const sign = () => b.boundary.signPass(b.op, () => { counts.readsAtSign ??= reads.count; counts.signatures++; return signedBytes; });
-  return { sign, counts };
-}
 
 // Each send runs on approved retained bytes; `changeAt` moves the live connection at that stop read. Each returns the send's
 // transmission count, the stop read count when it reached the node, and the outcome.
-const SENDS = [
-  ['initial confirmation', async (t, changeAt) => {
-    const bound = await bindFixture(), w = world(t, { bound }), reads = changeConnectionAtRead(w, bound, changeAt);
-    w.open({});
-    await w.lease();
-    const tx = w.signedTransfer(1), atNode = { value: null };
-    // The node reads its confirmation gate once per confirmation it receives.
-    Object.defineProperty(w.node, 'confirmGate', { get() { atNode.value ??= reads.count; return null; } });
-    const outcome = await settled(w.confirm(tx));
-    assert.ok(states(await w.records(tx)).includes('signed'), 'the approved signed bytes are retained');
-    return { outcome, sent: w.node.confirms, atNode: atNode.value };
-  }],
-  ['initial broadcast', async (t, changeAt) => {
-    const bound = await bindFixture(), w = world(t, { bound }), reads = changeConnectionAtRead(w, bound, changeAt);
-    w.open({});
-    const lease = await w.lease(), tx = w.signedTransfer(1), confirmation = await w.confirm(tx);
-    await w.prepareBroadcast(lease.leaseId, tx.hash);
-    const atNode = { value: null }, applied = w.node.applied, set = applied.set.bind(applied);
-    applied.set = (key, value) => { atNode.value ??= reads.count; return set(key, value); };
-    const outcome = await settled(w.broadcast(confirmation));
-    return { outcome, sent: w.node.broadcasts.length, atNode: atNode.value };
-  }],
-  ['recovery resend', async (t, changeAt) => {
-    const c = await boundedCreateWorld(t), reads = changeConnectionAtRead(c, c.bound, changeAt), tx = await sendThenDrop(c), atNode = { value: null };
-    c.elapsedMs = RESEND_GAP_MS;
-    c.nodeHook = message => { if (message === 'broadcastTx') atNode.value ??= reads.count; };
-    const outcome = await settled(c.world.recover(tx));
-    return { outcome, sent: c.calls.broadcastTx - 1, atNode: atNode.value };
-  }],
-];
 
 // The tests below run the real Node wallet session over the real transport, effect boundary and SQLite journal, with only the node scripted.
 const { fork } = await import('node:child_process');
 const { once } = await import('node:events');
 const { fileURLToPath } = await import('node:url');
 const { finalizedWorld, cutHistory } = await import('./helpers/finalized-node-world.mjs');
-const { agreementRequest } = await import('./helpers/tp1-node-fixture.mjs');
-const { createDemosSr2WalletBridge } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
-const { gateWorld, inPass: inGatePass, openPass } = await import('./helpers/effect-gate-world.mjs');
+
+const { gateWorld, openPass } = await import('./helpers/effect-gate-world.mjs');
 const { passContext } = await import('../src/wallet/pass-context.mjs');
-const { OS_IDENTITY } = await import('../src/wallet/holder-incarnation.mjs');
-const { resumeRetainedConfirmation } = await import('./helpers/resume-retained-confirmation.mjs');
+
 const CHILD = fileURLToPath(new URL('./helpers/finalized-node-child.mjs', import.meta.url));
 
 test('a job pass whose authority is withdrawn before the broadcast is withheld before any lane record is written, and the wallet can send again', async t => {
@@ -130,41 +71,17 @@ test('a job pass whose authority is withdrawn before the broadcast is withheld b
   assert.equal(w.node.broadcasts.length, 1);
 });
 
-const { ARTIFACT_SEPARATORS, canonicalize, paymentEvidenceAddress, signComponentArtifact } = await import('@kynesyslabs/dacs');
 const { sha, signedTransaction, signingWallet } = await import('./helpers/seller-facade-confirm.mjs');
 
 // What becomes of a payment evidence CREATE the node lost: the broadcasts it saw and the resends the wallet started.
-const LOST_EVIDENCE = {
-  'the one resend is lost too': { broadcasts: 2, resends: 1 },
-  'the one resend was counted and never left': { broadcasts: 1, resends: 1 },
-  'the first answer was lost': { broadcasts: 1, resends: 0 },
-};
 
 // A send whose confirmation was acknowledged and whose process died before its broadcast intent was written, restarted once
 // over the same journal under the approved record, with its retained operation registered for one explicit reopen. Stop reads
 // are counted from the reopen on; `replaceAt` replaces the live connection at that read.
-async function retainedReopenWorld(t, replaceAt) {
-  let cut = true;
-  const first = await finalizedWorld(t, { journalWrap: journal => ({ ...journal, appendUnderLock: async (lane, key, record) => {
-    if (cut && record.state === 'dispatch-started') { cut = false; throw new Error('TEST-before-broadcast-intent'); }
-    return journal.appendUnderLock(lane, key, record);
-  } }) });
-  await first.build(); await first.send();
-  assert.equal(first.node.broadcasts.length, 0);
-  const next = await first.restart(), records = await next.records();
-  const signed = records.find(record => record.state === 'signed' && record.bytes), restored = records.find(record => record.state === 'confirm-acknowledged');
-  const tx = JSON.parse(Buffer.from(signed.bytes, 'base64').toString()), wallet = await signingWallet(next);
-  const reads = { counting: false, count: 0, beforeBroadcast: null };
-  next.state.onStop = () => { if (reads.counting && ++reads.count === replaceAt) next.owner.replaceConnection(); };
-  next.node.intercept = row => { if (row.body?.params?.[0]?.extra === 'broadcastTx') reads.beforeBroadcast ??= reads.count; };
-  const capability = next.session.withheldReopen.register({ operationId: signed.operationId, lane: signed.lane, hash: tx.hash, operationClass: 'job-resume', currentAuthorization: () => true });
-  const { bindPaymentLane } = await import('../src/wallet/payment-proof-lane.mjs');
-  bindPaymentLane({}, next.session.transport, await reopenPurchase(t, tx, next.clock.now()));
-  const reopen = () => { reads.counting = true; return settled(next.session.withheldReopen.reopen({ capability, signRpc: async message => wallet.signBytes(Buffer.from(message)).toString('hex') })); };
-  return { next, signed, restored, tx, reads, reopen, confirms: next.node.confirms.length };
-}
 
-async function reopenPurchase(t, tx, nowMs) {
+// Only a saved two-sided payment is held by an unanswered dispatch start, so the saved order carries its mark and its checkpoint.
+async function reopenPurchase(t, tx, nowMs, twoSided = true) {
+  const { checkpoint } = await import('./helpers/payment-proof-world.mjs');
   const { openDatabase, createOperationStore } = await import('./helpers/composed-purchase-store.mjs');
   const { createCoordinateStore } = await import('../src/dacs/wallet-transactions.mjs');
   const { savePaymentApproval } = await import('./helpers/payment-approval.mjs');
@@ -175,7 +92,7 @@ async function reopenPurchase(t, tx, nowMs) {
   const { tmpdir } = await import('node:os');
   const dir = mkdtempSync(join(tmpdir(), 'retained-reopen-store-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const db = openDatabase(join(dir, 'store.sqlite'));
+  const db = openDatabase(join(dir, 'store.sqlite'), { twoSided });
   t.after(() => db.close());
   const ops = createOperationStore({ db, handoffSecret: 'TEST-marker-'.repeat(4), now: () => nowMs });
   const coordinates = createCoordinateStore({ db, now: () => nowMs });
@@ -183,14 +100,14 @@ async function reopenPurchase(t, tx, nowMs) {
   const jobId = generateCanonicalJobId();
   const terms = { network: 'testnet', domain: { network: 'testnet', chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity },
     buyer: { wallet: tx.content.from }, seller: { payee: tx.content.to }, price: { amountOs: String(tx.content.amount) },
-    protocol: { jobId, wireProfile: { modules: TESTNET_PROFILE_TP1.tuple, recordWrites: 'before-agreement/v1', id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION,
+    protocol: { jobId, ...(twoSided ? { partyCheck: 'two-sided' } : {}), wireProfile: { modules: TESTNET_PROFILE_TP1.tuple, recordWrites: 'before-agreement/v1', id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION,
       chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion } } };
   const { operation } = ops.createIdempotent({ accountId: 'local', kind: 'purchase', request: {}, idempotencyKey: 'retained-reopen-1', status: 'approved',
     terms, termsHash: contentHash(terms), state: { protocol: { stage: 'seller-committed' } }, jobId, expiresAt: new Date(nowMs + 3600_000).toISOString() });
   savePaymentApproval(db, operation, nowMs);
-  coordinates.save({ operationId: operation.id, kind: 'dem-transfer', network: 'testnet', from: tx.content.from, nonceFence: tx.content.nonce - 1,
+  const { payloadHash } = coordinates.save({ operationId: operation.id, kind: 'dem-transfer', network: 'testnet', from: tx.content.from, nonceFence: tx.content.nonce - 1,
     expectedNonce: tx.content.nonce, target: tx.content.to, amountOs: String(tx.content.amount), payload: { content: tx.content } });
-  ops.transition(operation.id, 'approved', 'payment_handoff');
+  ops.transition(operation.id, 'approved', 'payment_handoff', { data: { expectedNonce: tx.content.nonce, nonceFence: tx.content.nonce - 1, payloadHash, ...(twoSided ? { proofStart: checkpoint(100) } : {}) } });
   return db;
 }
 
@@ -215,7 +132,8 @@ async function restartDispatch(t, cut, waitMs = 60_000) {
   assert.equal(stopped.record.state, cut === 'second-start' ? 'dispatch-started' : cut);
   assert.deepEqual(stopped.effects, ['confirmTx']);
   const tx = JSON.parse(Buffer.from(stopped.signed.bytes, 'base64').toString());
-  const db = await reopenPurchase(t, tx, stopped.now);
+  // A payment without its two wallet rows is reopened from its history alone only for an ordinary order.
+  const db = await reopenPurchase(t, tx, stopped.now, cut !== 'dispatch-withheld');
   const result = await run('reopen', db.location(), String(waitMs));
   assert.equal(db.prepare('SELECT status FROM operations').get().status, 'payment_handoff');
   assert.deepEqual(result.records.at(-1), stopped.record);
@@ -236,6 +154,7 @@ function assertHeld(result, status = 'earlier-possible') {
   assert.equal(result.proofs, 0);
   assert.equal(result.leaseError, 'outcome_unknown');
   assert.equal(result.sent, false);
+  assert.equal(result.otherSent, false);
   assert.equal(result.unnamed, 'outcome_unknown');
   assert.deepEqual(result.effects, []);
 }
@@ -275,7 +194,8 @@ for (const [name, waitMs] of [['a minute', 60_000], ['a year', 365 * 24 * 3600_0
 }
 
 // This process takes its lease and sends through the transport itself, as a wallet behind the relay does; the other one is a Node wallet.
-for (const [when, confirms, status] of [['before', 0, 'earlier-possible'], ['after', 1, 'never-transmitted']]) {
+// 'after' has no wallet rows for its own bytes: a two-sided payment without both rows is unavailable, never reopened (ac94fc992c).
+for (const [when, confirms, status] of [['before', 0, 'earlier-possible'], ['after', 1, 'unavailable']]) {
   test(`a lease that names its payment sends nothing once another process started that payment ${when} its confirmation and was killed`, async t => {
     const { nativePayloadDigest } = await import('../src/wallet/payload-helpers.mjs');
     const w = await finalizedWorld(t), run = childRuns(t, w.path, 'other-start');
@@ -286,6 +206,8 @@ for (const [when, confirms, status] of [['before', 0, 'earlier-possible'], ['aft
     Object.assign(payload.content, { from_ed25519_address: address, transaction_fee: { network_fee: '1000000000', rpc_fee: '0', additional_fee: '0', rpc_address: null },
       gcr_edits: [edit('balance', 'remove', address, amount), edit('balance', 'add', to, amount), edit('balance', 'remove', address, '1000000000'), edit('nonce', 'add', address, 1)] });
     const tx = signedTransaction(wallet, payload);
+    const { bindPaymentLane } = await import('../src/wallet/payment-proof-lane.mjs');
+    bindPaymentLane({}, transport, await reopenPurchase(t, tx, w.clock.now()));
     let ticks = 0;
     const rpc = (extra, data) => {
       const identity = 'ed25519:' + address, timestamp = String(w.clock.now() + ++ticks);
@@ -321,10 +243,13 @@ for (const [when, confirms, status] of [['before', 0, 'earlier-possible'], ['aft
 
 test('an open dispatch start that cannot be read as a native transfer holds the payment', async t => {
   const { createEffectHistory } = await import('../src/wallet/effect-history.mjs');
+  const { bindPaymentLane } = await import('../src/wallet/payment-proof-lane.mjs');
   for (const [name, kind, bytes] of [['without its kind', undefined, null], ['with damaged signed bytes', { kind: 'native' }, 'TEST']]) await t.test(name, async t => {
     const w = world(t, { bound: await bindFixture(), agreement: true });
     w.open();
-    const tx = w.signedTransfer(1), payload = { content: tx.content }, history = createEffectHistory({ journal: w.journal() });
+    const tx = w.signedTransfer(1);
+    bindPaymentLane({}, w.transport(), await reopenPurchase(t, tx, Date.now()));
+    const payload = { content: tx.content }, history = createEffectHistory({ journal: w.journal() });
     const record = { operationId: 'TEST-op', lane: `${LANE_PREFIX}${JSON.stringify(['testnet', IDENTITY, w.address])}`, artifactHash: 'a'.repeat(64), passId: 'p1', ...kind };
     assert.equal(await w.transport().nativeTransferClaimed(w.address, payload), null);
     if (bytes) await history.append({ ...record, state: 'signed', bytes });

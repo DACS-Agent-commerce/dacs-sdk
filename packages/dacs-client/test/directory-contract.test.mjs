@@ -433,6 +433,20 @@ test('search lists a revoked row with its revocation and an active row without o
   assert.equal(result.listings[1].revocation.listingId, 'revoked-listing');
   assert.equal(Object.hasOwn(result.listings[1], 'revocationBinding'), false);
 });
+test('an ordinary list ignores the name of a trust source and shortens a long price as in Phase 0; a two-sided one refuses and leaves out', async () => {
+  const read = async (page, twoSided) => createDirectoryClient({ origin: ORIGIN, twoSided, fetchImpl: async () => jsonResponse(page) }).search();
+  const plain = await read({ listings: [activeRow()] });
+  const named = { listings: [activeRow({ trustRoot: 'TEST' })] };
+  assert.deepEqual(await read(named), plain);
+  assert.deepEqual(await read({ listings: [activeRow()], trusted_node: 'TEST' }), plain);
+  assert.deepEqual([(await read(named, true)).listings.length, (await read(named, true)).rejected], [0, 1]);
+  await assert.rejects(read({ listings: [activeRow()], trusted_node: 'TEST' }, true), { kind: 'invalid', member: 'authority-member' });
+
+  const long = '1' + '0'.repeat(78), priced = { listings: [activeRow({ pricing: { kind: 'fixed', priceHint: long, currency: 'DEM' } })] };
+  assert.equal((await read(priced)).listings[0].pricingHint.priceHint, long.slice(0, 64));
+  assert.match((await read(priced, true)).listings[0].pricingHint.priceHint, /^not shown/);
+});
+
 test('a page with more listings than the integer limit sent is refused, not truncated', async () => {
   const sent = [];
   const directory = createDirectoryClient({ origin: ORIGIN, fetchImpl: async (input) => {

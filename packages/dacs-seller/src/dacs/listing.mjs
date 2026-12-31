@@ -21,6 +21,7 @@ import {
   canonicalDemosAgentPublicKey,
   isIdentityBundle,
   isListingDraft,
+  sha256Hex,
   validateListingArtifact,
   listingAddress,
   baseUnits,
@@ -29,9 +30,9 @@ import {
   BASE_REQUIREMENT, NO_CHOICE, requirementFor, SELLER_FULFILMENT_VET_MODES,
   VERSION as DACS_SDK_VERSION,
 } from '@kynesyslabs/dacs';
-import { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
+import { PHASE1_PROFILE_REVISION, PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { hasListingDraftShape, oversizedListingOctets } from '@kynesyslabs/dacs/listing/read-only';
-import { inspectListingTerms } from '@kynesyslabs/dacs/wire';
+import { TP1_PROFILE_REVISION, inspectListingTerms } from '@kynesyslabs/dacs/wire';
 import { addressForClaim, claimForAddress, claimIdentityMatcher, decodeSignature, isCanonicalEd25519Signature, isSmallOrderPublicKey } from './demos-claims.mjs';
 import { OS_INTEGER } from './chain.mjs';
 import { MAX_STORAGE_ARTIFACT_BYTES } from './wallet-transactions.mjs';
@@ -51,6 +52,9 @@ export const SDK_PROVENANCE = Object.freeze({
 });
 
 const LISTING_SEPARATOR = 'dacs-listing:v1:';
+
+/** Whether a new Listing's identity has no session nonce: only under the two-sided profile. Otherwise it is made as in Phase 0. */
+export const LISTING_WITHOUT_NONCE = TP1_PROFILE_REVISION === PHASE1_PROFILE_REVISION;
 
 // Zero bytes of an ed25519 signature's length, for sizes needed before anything is signed. Only measured, never stored or sent.
 const signaturePlaceholder = () => new Uint8Array(64);
@@ -73,11 +77,11 @@ function listingDraftBytes(draft) {
 }
 
 /**
- * Throws OperationError `listing_identity_session_nonce` when `identity`, the seller's identity of a Listing to be signed, has a
- * `sessionNonce`: a session nonce belongs to a session, and a Listing to none (DACS-1 §6.3.2).
+ * Under the two-sided profile, throws OperationError `listing_identity_session_nonce` when `identity`, the seller's identity of
+ * a Listing to be signed, has a `sessionNonce`: a session nonce belongs to a session, and a Listing to none (DACS-1 §6.3.2).
  */
 export function assertNoSessionNonce(identity) {
-  if (identity?.sessionNonce !== undefined) throw new OperationError('listing_identity_session_nonce', 'A Listing\'s identity must not carry a session nonce.');
+  if (LISTING_WITHOUT_NONCE && identity?.sessionNonce !== undefined) throw new OperationError('listing_identity_session_nonce', 'A Listing\'s identity must not carry a session nonce.');
 }
 // Wallets sign raw UTF-8 messages; DACS signed_bytes are UTF-8(separator || hex hash),
 // so the wallet message is exactly that string. A draft that attachListingSignature
@@ -105,16 +109,18 @@ export function verifyComponent(input) {
 
 // `sessionNonce`, when given, is the challenge the seller issued for this
 // presentation (CORE SN-1..SN-3: lowercase hex, 32 to 128 characters) and is
-// presented as it is; without it the bundle has no such field, as a Listing's
-// identity, and a seller host refuses it for a session.
-export function buildUnsignedIdentityBundle({ address, presentedAt, sessionNonce, claims = [] }) {
+// presented as it is; without it the nonce is derived from `sessionSeed`, which
+// a seller host that issues its own challenges refuses. Under the two-sided
+// profile the bundle then has no such field.
+export function buildUnsignedIdentityBundle({ address, presentedAt, sessionSeed, sessionNonce, claims = [] }) {
   const claim = claimForAddress(address);
   if (sessionNonce !== undefined && (typeof sessionNonce !== 'string' || !/^[0-9a-f]{32,128}$/.test(sessionNonce))) throw new TypeError('sessionNonce must be the issued challenge: lowercase hex of 32 to 128 characters');
+  const nonce = sessionNonce ?? (LISTING_WITHOUT_NONCE ? undefined : sha256Hex(`dacs-chatgpt-plugin:${sessionSeed}:${claim}:${presentedAt}`));
   const bundle = {
     bundleVersion: '1',
     presentedBy: claim,
     presentedAt,
-    ...(sessionNonce === undefined ? {} : { sessionNonce }),
+    ...(nonce === undefined ? {} : { sessionNonce: nonce }),
     claims: [{ ref: claim }, ...claims],
   };
   const { recordHash: bundleHash, bytes } = identityPresentationInput(bundle);
@@ -256,7 +262,11 @@ function assertSignableDraft(draft) {
   if (isDraft || isOversizedListingDraft(unsigned)) {
     refuseOverStorageLimit(unsigned, measuredBytes({ ...unsigned, signature: { algorithm: 'ed25519', signer: unsigned.seller.identity.presentedBy, value: PLACEHOLDER_SIGNATURE_VALUE } }));
   }
-  if (!isDraft) throw new Error('the pinned SDK rejected this listing draft');
+  if (!isDraft) {
+    // The size predicate also returns false when the signed scope has no canonical form.
+    if (hasListingDraftShape(unsigned)) contentHash(unsigned);
+    throw new Error('the pinned SDK rejected this listing draft');
+  }
 }
 
 export function attachListingSignature(draft, walletSignature) {
@@ -293,7 +303,7 @@ function refuseOverStorageLimit(draft, signedBytes) {
   if (signedBytes <= limitBytes) return;
   const unsignedBytes = canonicalBytes(draft);
   throw new OperationError('listing_too_large', `the signed Listing would be ${signedBytes} bytes (${unsignedBytes} without its signature), over the ${limitBytes} bytes one storage CREATE carries; `
-    + 'shorten its text, or publish the long text elsewhere and name it in offering.extendedDescriptionUrl with offering.extendedDescriptionHash; a Listing of this size is not signed, stored or sent',
+    + 'shorten its text, or publish the long text elsewhere and name it in offering.extendedDescriptionUrl with offering.extendedDescriptionHash; the Listing was not signed, stored or sent',
   { unsignedBytes, signedBytes, limitBytes });
 }
 

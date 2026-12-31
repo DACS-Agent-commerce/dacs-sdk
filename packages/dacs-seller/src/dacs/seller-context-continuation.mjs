@@ -48,7 +48,7 @@ export function createContinuationCheck({ ledger, completedOutcomeOf }) {
 }
 
 /**
- * The continuation of an accepted presentation. `continueAccepted(request, { body, delegationExpiresAt }, { accepted })` checks that the presented bundle is
+ * The continuation of an accepted presentation. `continueAccepted(request, { body, delegationExpiresAt }, { accepted, twoSided })` checks that the presented bundle is
  * the kept one and that the kept admission still binds it (`session_admission_unavailable` 503 otherwise), runs `checkPolicy` again and
  * re-reads the job's admission row. No challenge expiry, generatedAt, profile admission, start limit, hold or start is checked or made.
  * Resolves with the stored `{ status, text }` of a settled admission, which reserves nothing and is answered after `revalidate`, and with
@@ -57,10 +57,12 @@ export function createContinuationCheck({ ledger, completedOutcomeOf }) {
  */
 export function createAcceptedContinuation({ wire, seller, pin, checkPolicy, admissionRecord, revalidate, assertLive }) {
   const readCompletedOutcome = createCompletedOutcomeReader({ journal: wire.journal, seller }).completedOutcomeWithoutReservation;
-  return async function continueAccepted(request, { body, delegationExpiresAt }, { accepted }) {
-    const bundle = body.buyerIdentityBundle;
+  return async function continueAccepted(request, { body, delegationExpiresAt }, { accepted, twoSided }) {
+    const bundle = body.buyerIdentityBundle, kept = wire.tuple(request.jobId);
+    // An ordinary order saved before profiles were kept has no row; it goes on without one. A two-sided order needs its profile.
+    const purchaseProfile = twoSided === true ? kept : kept ?? undefined;
     if (canonicalize(bundle) !== accepted.buyerBundleText || identityBundleHash(bundle) !== accepted.buyerBundleHash
-        || sessionAdmissionProblem(accepted.admission, { jobId: request.jobId, buyer: bundle.presentedBy, buyerBundleHash: accepted.buyerBundleHash, seller, listingPin: pin, purchaseProfile: wire.tuple(request.jobId) }) !== null) {
+        || sessionAdmissionProblem(accepted.admission, { jobId: request.jobId, buyer: bundle.presentedBy, buyerBundleHash: accepted.buyerBundleHash, seller, listingPin: pin, purchaseProfile }) !== null) {
       throw new SellerTransportError('session_admission_unavailable', 503);
     }
     await checkPolicy(request);

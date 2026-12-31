@@ -34,7 +34,9 @@ const isWindowElapsedFor = (preparedAt, wallNow) => {
 };
 const POSITIVE_INTEGER = /^[1-9][0-9]*$/;
 const BUY_OPTIONS = new Set(['state-dir', 'seller-data-dir', 'rpc', 'transport-authority', 'keystore', 'buyer-address', 'directory-origin',
-  'listing-id', 'listing-version', 'seller-claim', 'seller-enrollment-file', 'fee-ceiling-os', 'payment-inclusion-margin-ms', 'purchase-policy', 'result']);
+  'listing-id', 'listing-version', 'seller-claim', 'seller-enrollment-file', 'fee-ceiling-os', 'purchase-policy', 'result']);
+// Only a two-sided purchase takes the margin.
+const PRIVATE_BUY_OPTIONS = new Set([...BUY_OPTIONS, 'payment-inclusion-margin-ms']);
 const READBACK_OPTIONS = new Set(['state-dir', 'rpc', 'transport-authority', 'keystore', 'buyer-address', 'seller-enrollment-file',
   'purchase-policy', 'result']);
 const PATH_OPTIONS = new Set(['state-dir', 'seller-data-dir', 'keystore', 'seller-enrollment-file', 'purchase-policy', 'result']);
@@ -43,7 +45,7 @@ const USAGE_LINES = [
   '  testnet-buy.mjs buy --state-dir <new absolute dir> --seller-data-dir <dir> --rpc <https root> --transport-authority <token>',
   '    --keystore <file> --buyer-address <Demos address> --directory-origin <https origin> --listing-id <id>',
   '    --listing-version <positive integer> --seller-claim <did:demos:agent claim> --seller-enrollment-file <absolute file>',
-  '    --fee-ceiling-os <decimal OS> [--payment-inclusion-margin-ms <1..419999>] --purchase-policy <absolute config file> --result <new file>',
+  '    --fee-ceiling-os <decimal OS> --purchase-policy <absolute config file> --result <new file>',
   '  testnet-buy.mjs readback --state-dir <existing dir> --rpc <https root> --transport-authority <token> --keystore <file>',
   '    --buyer-address <Demos address> --seller-enrollment-file <absolute file> --purchase-policy <absolute config file> --result <new file>',
   '',
@@ -64,7 +66,6 @@ const NO_WALLET_MESSAGE = 'no wallet configured: pass --keystore <absolute path 
 
 const usageError = (message) => Object.assign(new Error(message), { code: 'cli_usage' });
 
-// Only a two-sided purchase needs the margin. An ordinary one may leave it out.
 function parsePaymentMargin(raw) {
   if (raw === undefined) return undefined;
   const value = typeof raw === 'string' && POSITIVE_INTEGER.test(raw) ? Number(raw) : NaN;
@@ -80,12 +81,12 @@ function insideStateRoot(resultPath, stateDir) {
   return target === root || target.startsWith(`${root}${sep}`);
 }
 
-function parseOptions(argv) {
+function parseOptions(argv, twoSided) {
   if (!Array.isArray(argv) || argv.length === 0) throw usageError('a command is required');
   if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) return { help: true };
   const [command, ...rest] = argv;
   if (command !== 'buy' && command !== 'readback') throw usageError(`unknown command: ${String(command)}`);
-  const allowed = command === 'buy' ? BUY_OPTIONS : READBACK_OPTIONS;
+  const allowed = command === 'readback' ? READBACK_OPTIONS : twoSided ? PRIVATE_BUY_OPTIONS : BUY_OPTIONS;
   const values = Object.create(null);
   for (let index = 0; index < rest.length; index += 2) {
     const flag = rest[index], value = rest[index + 1];
@@ -519,14 +520,14 @@ async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNo
  * wallet and every refusal before the result file opens. `io` supplies `{ stdin, stdout, stderr, now }`; `clock` is the
  * monotonic `{ now, setTimer, clearTimer }`; `fetchImpl` is the buyer's network read and `spawnImpl` the seller child.
  * The 30-minute timer is disarmed on every exit, including a thrown seller stop or record write.
- * `privateRun` is given only by `private-buy.mjs`, for a two-sided purchase inside its private network scope.
+ * `privateRun` is given only for a two-sided purchase inside its private network scope.
  */
 export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalThis.fetch, spawnImpl = spawn, privateRun = null }) {
   const wallNow = io.now ?? Date.now;
   const input = io.stdin ?? process.stdin, output = io.stdout ?? process.stdout, errorOutput = io.stderr ?? process.stderr;
   let parsed;
   try {
-    parsed = parseOptions(argv);
+    parsed = parseOptions(argv, privateRun !== null);
     if (parsed.help) { output.write(`${USAGE_LINES}\n`); return 0; }
     const walletCheck = checkArguments(parsed.command, parsed.values);
     if (walletCheck !== null) { errorOutput.write(`${walletCheck.message}\n`); return walletCheck.exitCode; }

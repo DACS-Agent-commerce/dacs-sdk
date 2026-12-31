@@ -21,7 +21,7 @@ test('only a saved two-sided purchase can recover by account without sending a c
   await w.restart();
   w.node.set(purchase, tx);
   const recheck = t.mock.fn(async row => row);
-  const service = w.serviceWith({ ...w.protocol, recheck }, { withStop: false });
+  const service = w.serviceWith({ ...w.protocol, recheck }, { withStop: false, purchaseChecks: { finalResultFrom: 'not-active' } });
   for (let attempt = 0; attempt < 2; attempt++) {
     const { operation, verification } = await service.protocolRecheck(owner);
     assert.equal(operation.terms.protocol.partyCheck, 'two-sided');

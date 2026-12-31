@@ -1,3 +1,4 @@
+await import('../../../test/wire/privateProfile.mjs');
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -5,8 +6,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { OperationError } from '../src/client-errors.mjs';
-import { api, world } from './helpers/two-sided-service.mjs';
+const { OperationError } = await import('../src/client-errors.mjs');
+const { api, world } = await import('./helpers/two-sided-service.mjs');
 
 const held = ['payment_state_unknown', api.PURCHASE_HELD];
 const admission = 'this seller is no longer on your own list for this version; nothing was signed or sent';

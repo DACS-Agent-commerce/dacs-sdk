@@ -19,7 +19,7 @@ function saveBuyer(t, world, answer) {
   const dir = mkdtempSync(join(tmpdir(), 'saved-replies-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, 'purchases.sqlite');
-  const db = openDatabase(path);
+  const db = openDatabase(path, { twoSided: true });
   const accountId = 'local:' + buyer.address, commandId = randomUUID();
   const { request, clock } = world, { jobId } = request;
   const begin = request.requestId.replace(/-reply-1$/, '');
@@ -49,7 +49,7 @@ function saveBuyer(t, world, answer) {
     id = operation.id;
   } finally { db.close(); }
   return () => {
-    const reopened = openDatabase(path);
+    const reopened = openDatabase(path, { twoSided: true });
     try {
       const current = store(reopened).get(accountId, id);
       assert.equal(current.terms.protocol.jobId, jobId);

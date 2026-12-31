@@ -13,7 +13,9 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
+const revision = vi.hoisted(() => ({ phaseOneWire: false }));
+vi.mock("../../src/wire/revision.js", () => revision);
 
 import { crashFulfilmentWorker } from "../helpers/fulfilmentCrash.js";
 import { canonicalize, sha256Hex } from "../../src/canonical/index.js";
@@ -149,11 +151,27 @@ function lockDirectory(directory: string, settlementKey: string): string {
 }
 
 describe("filesystem x402 paywall settlement store", () => {
+  afterEach(() => { revision.phaseOneWire = false; });
+  test.each([false, true])("store methods and lock errors with Phase 1 = %s", async enabled => {
+    revision.phaseOneWire = enabled;
+    const dir = await temporaryStoreDirectory();
+    const store = await createFsX402PaywallSettlementStore({ dir, lockTimeoutMs: 10 });
+    expect(Object.hasOwn(store, "saveOpenOrderReason")).toBe(enabled);
+    const intent = intentFor();
+    const lock = lockDirectory(dir, intent.settlementKey);
+    await mkdir(lock, { mode: 0o700 });
+    await writeFile(join(lock, "owner.json"), JSON.stringify({ pid: process.pid, token: "held" }), { mode: 0o600 });
+    const error = await store.claim(intent).catch(reason => reason);
+    expect(error.message).toBe("timed out acquiring x402 paywall settlement lock");
+    expect(error.constructor.name).toBe(enabled ? "LockTimeout" : "DacsError");
+  });
+
   test.for([
     ["access-start-before-session-update", "the access term starts before the latest session update"],
     ["access-start-in-future", "the access term starts after the current clock"],
     ["delivery-block-before-access-start", "the delivery block precedes the access term"],
   ] as const)("retains %s across a restart", { timeout: 65_000 }, async ([code, reason], { task }) => {
+    revision.phaseOneWire = true;
     const jobId = "0".repeat(26);
     const dir = await crashFulfilmentWorker(import.meta.url, task.name, async (path, crash) => {
       const store = await createFsX402PaywallSettlementStore({ dir: path });
@@ -169,6 +187,7 @@ describe("filesystem x402 paywall settlement store", () => {
   });
 
   test("requires a known access reason and a valid observation time", async () => {
+    revision.phaseOneWire = true;
     const dir = await temporaryStoreDirectory();
     const store = await createFsX402PaywallSettlementStore({ dir });
     const jobId = "0".repeat(26);

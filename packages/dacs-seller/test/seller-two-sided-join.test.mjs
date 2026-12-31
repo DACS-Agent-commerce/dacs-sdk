@@ -102,7 +102,9 @@ test('ordinary recovery still needs a missing write or the proof of a landed kep
   assert.equal(await resume({ keptStart: true }), 'present');
   cut = { writes: 0, kept: 'refused' };
   await assert.rejects(resume({ keptStart: true }), { vetWriteRefused: true });
-  assert.deepEqual(calls, ['read', 'check', 'resolve', 'read', 'check', 'read', 'check', 'resolve', 'read', 'check']);
+  cut = { again: true };
+  await assert.rejects(resume({}), { cause: 'context_recovery_held' });
+  assert.deepEqual(calls, ['read', 'check', 'resolve', 'read', 'check', 'read', 'check', 'resolve', 'read', 'check', 'read', 'check']);
 });
 
 test('a repeated context request needs a saved pass and a live purchase', async () => {
@@ -118,7 +120,7 @@ test('a repeated context request needs a saved pass and a live purchase', async 
     resumableBuyer: (_, { writable }) => resumableTwoSided({ directedVet, seller: 'seller', jobId: job.jobId, open: writable }),
     resolveBuyer(value) { assert.notEqual(body.scope, value.scope); return ++resolved; },
   };
-  const resume = () => resumeContext(provider, body)({ writable: () => open });
+  const resume = () => resumeContext(provider, body, { twoSided: true })({ writable: () => open });
   decision = 'pass';
   assert.equal(await resume(), 1);
   for (decision of ['fail', null, 'error', 'indeterminate', 'pass']) {
@@ -223,7 +225,7 @@ test('an interrupted read accounts for each named credential and preserves the l
   bundle.claims.push({ ref: 'web2:domain:example.com' }, { ref: 'domain:second.com' },
     { ref: 'lei:5493001KJTIIGC8Y1R12' }, { ref: 'cci-web2:github:example' });
   const input = { bundle, jobId, checkedBy: seller, signedBy: 'b'.repeat(64), requiredDomainMethod: null,
-    earlier: null, limits: { domain: 60, lei: 90 }, evaluatedAt: 123, acceptInCode: false };
+    requiredLei: { scheme: 'lei', verificationRequired: true }, earlier: null, limits: { domain: 60, lei: 90 }, evaluatedAt: 123, acceptInCode: false };
   const answer = indeterminateCredentials(input);
   const domain = { standing: 'checked', decision: 'indeterminate', reason: 'record-unavailable', controlled: false,
     verifiedAt: null, validUntil: null, limitSec: 60, countsUntil: null, fetchedAt: 123, readFor: jobId,

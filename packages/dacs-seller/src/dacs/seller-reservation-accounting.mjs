@@ -55,6 +55,9 @@ export function createReservationAccounting({ store, now, limits, contextRecords
     }
   }
 
+  // Whether this request belongs to a two-sided order. A missing mark counts as ordinary; a mark that cannot be read does not.
+  const twoSidedRequest = payload => Object.hasOwn(payload.profile, 'modules') || Boolean(store.orderKind && store.orderKind(payload.jobId) !== 'ordinary');
+
   // The job belongs to the parties and Agreement already holding it; an existing purchase must hold this exact tuple.
   // Returns whether the job has its purchase (job row) already.
   function checkJobWithin(payload, keepProfile, { allowClosed, replay, paymentTx }) {
@@ -64,8 +67,8 @@ export function createReservationAccounting({ store, now, limits, contextRecords
     const tuple = canonicalize(keepProfile);
     if (canonicalize(payload.profile) !== tuple) fail('tp1_purchase_profile_mismatch', 500);
     const purchase = ledger.purchaseWithin(payload.jobId, keepProfile);
-    if ((!purchase && ledger.purchaseWithin(payload.jobId) || purchase?.profile === null) && !replay) fail('PROFILE-JOB-HELD', 503);
-    if (purchase && purchase.profile !== null && purchase.profile !== tuple) fail('tp1_purchase_profile_mismatch', 500);
+    if ((!purchase && ledger.purchaseWithin(payload.jobId) || purchase?.profile === null) && !replay && twoSidedRequest(payload)) fail('PROFILE-JOB-HELD', 503);
+    if (purchase && purchase.profile !== tuple && !(replay && purchase.profile === null)) fail('tp1_purchase_profile_mismatch', 500);
     return Boolean(purchase);
   }
 
@@ -106,12 +109,13 @@ export function createReservationAccounting({ store, now, limits, contextRecords
     const at = now();
     if (!uint(at) || !uint(at + RESERVATION_LEASE_MS)) fail('peer_clock_invalid', 503);
     // A closed owner's bound payment answer needs no new reservation or transaction claim.
-    const prior = paymentTx !== null && input.checked.wireBody !== undefined &&
+    const twoSided = paymentTx !== null && twoSidedRequest(payload);
+    const prior = twoSided && input.checked.wireBody !== undefined &&
       get('SELECT requestHash, state FROM kit_reservations WHERE key = ?', key);
     if (prior && (prior.requestHash !== requestHash || !RESULTS.has(prior.state) || sha256Hex(input.checked.wireBody) !== payload.bodyHash)) fail('peer_request_replayed', 409);
     const completed = ledger.closedPaymentWithin(payload, Boolean(prior));
     const replay = !prior && !completed && ledger.retiredReplayWithin(payload, operationId);
-    if ((completed || replay) && paymentTx !== null && !get(
+    if ((completed || replay) && twoSided && !get(
       'SELECT 1 FROM kit_payment_transactions WHERE jobId = ? AND operationId = ? AND tx = ?', payload.jobId, operationId, paymentTx)) {
       // A fresh report can name a different transfer both before and after retirement.
       if (!prior && get('SELECT 1 FROM kit_payment_transactions WHERE jobId = ? AND operationId = ?', payload.jobId, operationId)) fail('payment_already_recorded', 409);
@@ -356,12 +360,18 @@ export function createReservationCoordinator({ accounting, capacity, inspectOper
     }
     return refuseByGates(Object.freeze({ route, jobId: payload.jobId, payload, inspection }), checked);
   }
-  async function reserveUnderMutex({ retainedWork, answersCompletedAtCapacity, ...accounted }) {
+  async function reserveUnderMutex({ retainedWork, answersCompletedAtCapacity, ...accounted }, restartContext) {
     const { payload, route } = accounted;
     capacity.flushTerminalObservations();
     const inspection = inspectOperation(payload);
     const pending = refuseBeforeAccounting(accounted, inspection);
     const { checked } = accounted;
+    // A previous host may already have charged this exact context. Only the
+    // startup reader can restore it, under the same job lease and admission gates.
+    if (route === PATHS.context && restartContext && accounting.reservedRequest(payload)) {
+      const restored = await restartContext(payload, checked, inspection);
+      if (restored !== null) return restored;
+    }
     if (route === PAYMENT_PATH && checked?.recoverPending) {
       // A prepared seller request still needs the same live attempt after the wait. Check it
       // in the charge transaction and publish only after commit, all under the operation mutex.
@@ -383,8 +393,10 @@ export function createReservationCoordinator({ accounting, capacity, inspectOper
       const classified = classify();
       if (classified.class === 'completed-at-capacity') {
         const direct = route === PAYMENT_PATH && checked?.wireBody !== undefined;
-        const kind = direct ? orderReaders.get(accounting)?.(payload.jobId) : 'ordinary';
-        if (kind == null) fail('PROFILE-JOB-HELD', 503);
+        // Without a reader only the request's own profile can name a two-sided order. A mark that cannot be read keeps the order held.
+        const readKind = orderReaders.get(accounting) ?? (() => Object.hasOwn(payload.profile, 'modules') ? null : 'ordinary');
+        const kind = direct ? readKind(payload.jobId) : 'ordinary';
+        if (kind === null) fail('PROFILE-JOB-HELD', 503);
         if (kind === 'ordinary') return Object.freeze({ state: 'completed', outcome: classified.outcome });
       }
     }
@@ -443,7 +455,7 @@ export function createReservationCoordinator({ accounting, capacity, inspectOper
         fail('wire_input_invalid', 500);
       }
       const release = await enter(input, ownership);
-      try { return await reserveUnderMutex(input); } finally { release(); }
+      try { return await reserveUnderMutex(input, ownership?.restartContext); } finally { release(); }
     },
   };
 }

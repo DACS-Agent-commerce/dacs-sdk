@@ -22,6 +22,7 @@ import { privateModule } from './helpers/private-module.mjs';
 import { FIXTURE_ENDPOINT } from './helpers/wire-buyer.mjs';
 import { createDelegatedSessionRoutes } from '../src/dacs/seller-delegated-sessions.mjs';
 import { LISTING, world as routesWorld } from './helpers/wire-routes-world.mjs';
+import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const WINDOW_REQUESTS = 120;
@@ -357,9 +358,10 @@ test('early refusals spend the general window and release their places', async (
 const admission = await privateModule(new URL('../src/dacs/seller-http.mjs', import.meta.url), [], (source) =>
   source.replace('const auth = wireAuthenticator(wire, agent);', 'const auth = {};'));
 
-function admissionRequests(options) {
+// `profile` is the seller's own; without it the handler follows the build.
+function admissionRequests({ profile, ...options }) {
   const agent = { claim: 'seller', transportAgreementOf: assert.fail, retainsPaymentWork() {}, assertSettlementCredit() {} };
-  const wire = { signer: { claim: agent.claim }, stopped: () => false, publicEndpoint: null, requireDelegation: Boolean(options.delegatedCommands) };
+  const wire = { signer: { claim: agent.claim }, stopped: () => false, publicEndpoint: null, requireDelegation: Boolean(options.delegatedCommands), ...(profile && { binding: { profile } }) };
   const publicRoutes = { serves: (url) => url === '/health', answer: () => ({ status: 200, bytes: '{}' }) };
   const handler = admission.createSellerHttpHandler(agent, { wire, publicRoutes, maxRequestsPerWindow: 1, ...options });
   return async (url, body = '') => {
@@ -372,16 +374,16 @@ function admissionRequests(options) {
   };
 }
 
-test('rate limiting leaves the refused message count unchanged', async () => {
+test('rate limiting leaves the refused message count of a two-sided seller unchanged', async () => {
   const refused = [];
   let now = NOW;
   const context = { path: DACS_SELLER_HTTP_PATHS.context, challengePath: DACS_SELLER_HTTP_PATHS.contextChallenge, challengeOnWire() {}, handleContext() {},
     messageLimit: { enter: () => assert.fail('invalid JSON reached the message limit'), refused: (address) => refused.push(address) } };
-  const send = admissionRequests({ context, now: () => now });
+  const send = admissionRequests({ profile: FIXTURE_PROFILE, context, now: () => now });
   assert.equal(await send('/health'), 200);
   assert.equal(await send(context.path, '{'), 429);
   const replies = DACS_SELLER_SESSION_PATHS.replies;
-  const reply = admissionRequests({ context, now: () => now, sessionRoutes: { handlers: { [replies]: () => assert.fail() } } });
+  const reply = admissionRequests({ profile: FIXTURE_PROFILE, context, now: () => now, sessionRoutes: { handlers: { [replies]: () => assert.fail() } } });
   assert.equal(await reply('/health'), 200);
   assert.equal(await reply(replies, '{'), 429);
   assert.deepEqual(refused, []);
@@ -392,12 +394,31 @@ test('rate limiting leaves the refused message count unchanged', async () => {
   assert.deepEqual(refused, ['127.0.0.1', '127.0.0.1']);
 });
 
-test('absent lookup uses shared admission and identity requires a message limit', async () => {
+test('a two-sided identity enters the connection limit and an oversized message is counted once', async () => {
+  const events = [], identity = DACS_SELLER_SESSION_PATHS.identity;
+  const context = { path: DACS_SELLER_HTTP_PATHS.context, challengePath: DACS_SELLER_HTTP_PATHS.contextChallenge, challengeOnWire() {}, messageLimit: {
+    enter({ connection, jobId, code }) { events.push({ connection, jobId, code }); return { answered: status => events.push(status) }; },
+    refused(address) { events.push(['refused', address]); },
+  } };
+  const handler = ({ connection }) => {
+    events.push(connection);
+    return { status: 400, bodyBytes: '{}', proofHeader: 'test' };
+  };
+  const send = admissionRequests({ profile: FIXTURE_PROFILE, context, sessionRoutes: { handlers: { [identity]: handler } }, maxRequestsPerWindow: WINDOW_REQUESTS });
+  const body = JSON.stringify({ scope: { jobId: 'job' }, buyerIdentityBundle: { sessionNonce: 'nonce' } });
+  assert.equal(await send(identity, body), 400);
+  assert.deepEqual(events, [{ connection: '127.0.0.1', jobId: 'job', code: 'nonce' }, '127.0.0.1', 400]);
+  events.length = 0;
+  assert.equal(await send(identity, body.padEnd(MAX_BODY_BYTES + 1)), 413);
+  assert.deepEqual(events, [['refused', '127.0.0.1']]);
+});
+
+test('absent lookup uses shared admission and two-sided identity requires a message limit', async () => {
   for (const absent of [null, undefined]) {
     const identity = DACS_SELLER_SESSION_PATHS.identity;
     const context = { path: DACS_SELLER_HTTP_PATHS.context, challengePath: DACS_SELLER_HTTP_PATHS.contextChallenge, challengeOnWire() {}, messageLimit: absent };
     const sessionRoutes = { handlers: { [identity]: () => ({ status: 200, bodyBytes: '{}', proofHeader: 'test' }) }, jobOf: absent };
-    assert.throws(() => admissionRequests({ context, sessionRoutes }), TypeError);
+    assert.throws(() => admissionRequests({ profile: FIXTURE_PROFILE, context, sessionRoutes }), TypeError);
     const messageLimit = { enter: () => ({ answered() {} }), refused: assert.fail };
     const send = admissionRequests({ context: { ...context, messageLimit }, sessionRoutes });
     assert.equal(await send(identity, '{}'), 200);

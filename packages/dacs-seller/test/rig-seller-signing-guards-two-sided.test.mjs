@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign as edSign } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -11,34 +11,25 @@ import {
   createFixedPriceAgreementSigningPlan,
   deriveFixedPriceAgreement,
   finalizeFixedPriceAgreementContributions,
-  logicalToStorageProgramName,
   sha256Hex,
 } from '@kynesyslabs/dacs';
 import { agreementInput, contributionVerifier } from '../src/dacs/purchase-protocol.mjs';
 import { anchorWriteMessage } from '../src/dacs/fixture-anchors.mjs';
-import { withRigProfile, withRigRecovery } from '@kynesyslabs/dacs/rig';
+import { withRigProfile } from '@kynesyslabs/dacs/rig';
 import { fakeNode, silentStderr } from './helpers/rig-test-fixture.mjs';
-import * as sigDomain from '../src/dacs/signature-domain.mjs';
-import { createAgentEffectSigner } from '../src/dacs/agent-effect-signer.mjs';
-import { createAnswerSigners } from '../src/dacs/answer-signers.mjs';
-import { createPaymentEvidenceWalletJournal } from '../src/dacs/payment-evidence-wallet-journal.mjs';
+import '../src/dacs/signature-domain.mjs';
+
 import { createSellerAgent } from '../src/dacs/seller-agent.mjs';
 import { createEffectBoundary } from '../src/dacs/effect-boundary.mjs';
 import { createEffectHistory } from '../src/dacs/effect-history.mjs';
 import { createOperationSuspensions } from '../src/dacs/operation-suspension.mjs';
 import { bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { MONOTONIC_CLOCK } from './helpers/agent-signing.mjs';
-import { anchorFixture } from './helpers/anchor-isolated-fixture.mjs';
+
 import { confirmedTransfer, observeConfirmedNativeTransfer } from './helpers/confirmed-native-transfer-fixture.mjs';
 import { localAnchor } from './helpers/local-anchor-fixture.mjs';
-import { seller as fixtureSeller, JOB as FIXTURE_JOB } from './helpers/protocol-fixture.mjs';
+
 import { buildListingDraft, buildUnsignedIdentityBundle, attachIdentityPresentation, attachListingSignature, listingSigningMessage } from '../src/dacs/listing.mjs';
-import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
-import { createExactOperatorApproval, parsePolicyLedger, policyRefusal, SELLER_POLICY_DEFAULTS } from '../src/devnet-demo/operator-approval.mjs';
-import { address as policyAddress, agreementHash, artifactAuthority, buyer as policyBuyer, JOBS, pin, requestFor, seller as policySeller, transportBinding } from './helpers/d5-policy-fixtures.mjs';
-import { appendApprovalLedgerLine } from '../src/devnet-demo/approval-ledger-append.mjs';
-import { createAnchorProjectionChecker } from '../src/devnet-demo/artifact-projection-check.mjs';
-import { makeProfile } from '../../../scripts/rig/make-profile.mjs';
 
 function makeEd25519Identity() {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -58,10 +49,6 @@ function makeTempDir(t) {
 }
 
 // The getNetworkInfo answer of a node on the profile's own network.
-const networkInfoOf = (rig) => ({
-  chainId: rig.signatureChainId,
-  forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: rig.signatureDomainActivationHeight } },
-});
 
 test('seller agent refuses receipt save and delivery if scope closes between proven payment and receipt, then finishes once', async (t) => {
   const nodeA = await fakeNode(t);

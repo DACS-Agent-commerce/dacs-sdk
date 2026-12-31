@@ -72,16 +72,16 @@ export const routeStatus = async (host, path) => (await routeAnswer(host, path))
 export const sendStop = () => process.emit('SIGTERM', 'SIGTERM');
 
 /**
- * Runs start over `world` (purchaseWorld's) with `identity` (the fixture identity by default) until it listens or ends, with
- * useWorldNode's clock and fetch. Resolves
+ * Runs start (`run`, the shipped runStart by default) over `world` (purchaseWorld's) with `identity` (the fixture identity by
+ * default) until it listens or ends, with useWorldNode's clock and fetch. Resolves
  * `{ outcome, stdout, host, started, stop() }`: `outcome` resolves `{ error }` (null when start resolved) once start ends; `host`
  * is the started host and `started` the purchase world's `{ host, walletSession, buyerAccess, approve, binding, buyer }` over it,
  * both null when start ended first; `stop()` sends SIGTERM and resolves `outcome`. After the test a running start is stopped.
  */
-export async function runStartOver(t, world, { identity = fixtureIdentity, stdout = callbackSink() } = {}) {
+export async function runStartOver(t, world, { identity = fixtureIdentity, stdout = callbackSink(), run = runStart } = {}) {
   useWorldNode(t, world);
   const starts = hostStarts.length;
-  const outcome = runStart({ dataDirectory: world.dataDirectory, identity, stdout }).then(() => ({ error: null }), (error) => ({ error }));
+  const outcome = run({ dataDirectory: world.dataDirectory, identity, stdout }).then(() => ({ error: null }), (error) => ({ error }));
   let ended = false;
   outcome.then(() => { ended = true; });
   const stop = () => { if (!ended) sendStop(); return outcome; };

@@ -278,7 +278,7 @@ export function commitmentReader(anchors, orchestrator) {
 // read that names it; it saves the identity with the purchase, and a throw or
 // rejection refuses that call, which then sends nothing.
 // `proposalResultGate` verifies and saves complete proposal answers before either anchor mode; saved results are revalidated.
-export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, agreementSignature, seller, anchorAdapter, retainTransportIdentity, proposalResultGate, commitOnSignature = false, workerId = 'plugin-buyer' }) {
+export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, agreementSignature, seller, anchorAdapter, retainTransportIdentity, proposalResultGate, commitOnSignature = false, twoSided, workerId = 'plugin-buyer' }) {
   assertPurchaseActionsAdmitted();
   if (!anchorAdapter) throw new TypeError('native Agreement anchor adapter is required');
   if (typeof retainTransportIdentity !== 'function') throw new TypeError('the Agreement exchange needs retainTransportIdentity');
@@ -304,7 +304,7 @@ export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, 
     const reason = await anchorRefusal(input);
     return reason === null ? work(input, fence) : { disposition: 'indeterminate', reason: cutText(reason, 200) };
   };
-  const signatureAnchor = signatureCommitmentAnchor(anchorAdapter, seller, commitOnSignature);
+  const signatureAnchor = signatureCommitmentAnchor(anchorAdapter, seller, commitOnSignature, twoSided);
   const progress = await advanceFixedPriceAgreementDurable(
     { draft, buyer: { party: buyerClaim, algorithm: 'ed25519', sign: walletSignature } },
     {

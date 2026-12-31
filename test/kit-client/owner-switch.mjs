@@ -12,6 +12,6 @@ if (switched) {
   const history = process.argv[3];
   if (history === 'early' || history === 'activated') register('./whole-purchase-inputs.mjs', import.meta.url);
   // A complete purchase declares the profile in the loaded copy of the policy table only.
-  const declareProfile = history === 'early' || history === undefined;
+  const declareProfile = history === 'early' || history === 'pending-payment-result' || history === undefined;
   register('./seller-release-fixture.mjs', import.meta.url, { data: { omit: 'complete', early: history === 'early', declareProfile } });
 }

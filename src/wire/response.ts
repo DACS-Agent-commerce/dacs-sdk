@@ -48,7 +48,7 @@ export async function signWireResponse(supplied: WireRequestPayload, status: num
   if (window !== undefined) fail("seller_configuration_invalid", 500);
   const lifetimeMs = messageLifetime(override, "seller_configuration_invalid", DACS_SELLER_HTTP_LIMITS.maxSignedLifetimeMs);
   if (Buffer.byteLength(text) > DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes) fail("peer_response_too_large", 500);
-  const bytes = admitOutgoingBody(text, DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes);
+  const bytes = admitOutgoingBody(text, DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes, "reply");
   const payload: WireResponsePayload = {
     ...request, kind: "response", bodyHash: sha256Hex(bytes), expiresAt: (now as number) + lifetimeMs,
     requestHash, status,

@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { BASE_REQUIREMENT, compositeVerificationAddress, contentHash, evaluationDigest, expectedEvaluations,
-  identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
+import { BASE_REQUIREMENT, canonicalize, compositeVerificationAddress, contentHash, decodeDemosAnchorReceiptProof,
+  evaluationDigest, expectedEvaluations, identityBundleHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { createDevnetDemoAgreementContextProvider } from '../src/devnet-demo/agreement-context.mjs';
 import { verifyFixtureReceipt } from '../src/dacs/fixture-anchors.mjs';
 import { world } from './helpers/seller-checks-world.mjs';
 import { LISTING, PIN } from './helpers/seller-directed-join.mjs';
+import { receiptFor } from './helpers/directed-vet-agreement.mjs';
 import { buyer, seller, fixtureRecord, JOB, NOW } from './helpers/protocol-fixture.mjs';
 import { productionFixture, recordFor } from './helpers/vet-production-fixture.mjs';
 import { inCodeSessionRegistry } from './helpers/session-registry-fixture.mjs';
@@ -16,8 +17,19 @@ import { inCodeSessionRegistry } from './helpers/session-registry-fixture.mjs';
 const writable = () => true;
 const next = '01ARZ3NDEKTSV4RRFFQ69G5FAW';
 const parties = { buyer: buyer.claim, seller: seller.claim };
-const receipt = (record, writer) => fixtureRecord(
-  compositeVerificationAddress(record.jobId, record.evaluatedParty), record, writer).receipt;
+const receipt = (record, writer) => {
+  const raw = fixtureRecord(compositeVerificationAddress(record.jobId, record.evaluatedParty), record, writer).receipt;
+  const { logicalAddress, observedAt, contentHash: valueHash } = raw;
+  const value = { proofVersion: '1', chainIdentity: 'a'.repeat(64), writer: writer.address, operation: 'create',
+    signedTransactionHash: 'b'.repeat(64), finalityProofHash: 'c'.repeat(64),
+    nativeRead: { observedAt, programName: logicalToStorageProgramName(logicalAddress), valueHash } };
+  const built = { ...raw, substrate: 'demos', nonce: '2', finalityProfile: 'demos-bft-confirmed-native-read',
+    transactionRef: { ...raw.transactionRef, kind: 'demos-storage-program' },
+    evidence: { kind: 'demos-bft-write-proof-v1', value: Buffer.from(canonicalize(value)).toString('base64url') } };
+  fixtureReceipts.set(built.transactionRef.value, raw);
+  return built;
+};
+const fixtureReceipts = new Map();
 
 async function setup(t) {
   const directory = mkdtempSync(join(tmpdir(), 'seller-presence-'));
@@ -44,11 +56,17 @@ async function setup(t) {
   }
   function provider(overrides = {}) {
     const context = createDevnetDemoAgreementContextProvider({ ...f.config, listing: LISTING, counterparty: null,
-      anchor: { ...f.anchor, verifyReceipt: ({ receipt, logicalAddress, artifact, verifier }) =>
-        verifyFixtureReceipt({ receipt, logicalAddress, hash: contentHash(artifact), expectedWriter: verifier }) } });
+      anchor: { ...f.anchor, verifyReceipt: ({ receipt, logicalAddress, artifact, verifier }) => {
+        const raw = fixtureReceipts.get(receipt?.transactionRef?.value);
+        if (!raw) return 'invalid';
+        const proof = decodeDemosAnchorReceiptProof(receipt);
+        if (proof.operation !== 'create' || proof.nativeRead.programName !== logicalToStorageProgramName(logicalAddress)
+          || proof.nativeRead.valueHash !== contentHash(artifact)) return 'invalid';
+        return verifyFixtureReceipt({ receipt: raw, logicalAddress, hash: contentHash(artifact), expectedWriter: verifier });
+      } } });
     context.bindCounterparty({ ...ports, counterparty: f.counterparty, endCheck: assert.fail,
       directedVet: { saved, finish: saved },
-      receiptOf: record => ({ from: 'chain', receipt: receipt(record, buyer) }),
+      receiptOf: record => ({ from: 'chain', receipt: receiptFor(record, NOW) }),
       async otherSide(rows, copies, question, deps, read) {
         questions.push({ question, deps });
         return ports.otherSide(rows, copies, question, deps, read);
@@ -77,7 +95,7 @@ test('step 09 authenticates the buyer copy and the final context', async t => {
     const { provider, input } = await setup(t);
     // Isolate the last check from the earlier stop, keeping both signed records and fixture receipts.
     const context = provider({ otherSide(_rows, [{ record }]) {
-      return { state: 'fetched', copies: [{ verification: { status: 'valid', record }, receipt: receipt(record, buyer) }] };
+      return { state: 'fetched', copies: [{ verification: { status: 'valid', record }, receipt: receiptFor(record, NOW) }] };
     } });
     assert.equal((await context.resolveBuyer(input, { writable })).disposition, 'present');
   });
@@ -144,7 +162,7 @@ test('a buyer reply cannot establish its own receipt or change the seller pin du
   const changed = provider({ receiptOf(record) {
     const registryHash = sha256Hex('replacement');
     decisions.set(JOB, { ...good, registryHash, presence: { sessionRecipeRegistrySnapshotHash: registryHash } });
-    return { from: 'chain', receipt: receipt(record, buyer) };
+    return { from: 'chain', receipt: receiptFor(record, NOW) };
   } });
   await assert.rejects(changed.resolveBuyer(input, { writable }), { code: 'seller_vet_reconciliation_required' });
   decisions.set(JOB, good);

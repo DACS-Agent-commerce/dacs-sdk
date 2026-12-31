@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { dirname } from 'node:path';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { listingPin } from '../src/dacs/purchase-protocol.mjs';
-import { checkSellerStart } from '../src/dacs/seller-start.mjs';
-import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
-import { commitmentFixture } from './helpers/commitment-fixture.mjs';
-import { buyer, JOB, NOW, seller } from './helpers/protocol-fixture.mjs';
 import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
+// Load the restart reader before linking any seller modules.
+await import('./helpers/order-revisions.mjs');
+const { listingPin } = await import('../src/dacs/purchase-protocol.mjs');
+const { checkSellerStart } = await import('../src/dacs/seller-start.mjs');
+const { sellerStoreInternals } = await import('../src/dacs/seller-transport-auth.mjs');
+const { commitmentFixture } = await import('./helpers/commitment-fixture.mjs');
+const { buyer, JOB, NOW, seller } = await import('./helpers/protocol-fixture.mjs');
 
 test('seller restart holds only the two-sided peer whose saved opening disappeared', async t => {
   const f = await commitmentFixture(t, { vetMode: 'counterparty', recoveryProfile: FIXTURE_PROFILE });

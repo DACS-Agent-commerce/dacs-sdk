@@ -12,23 +12,29 @@ const plainJson = value => JSON.parse(canonicalize(value));
 
 /**
  * The buyer's signed CREATE a signature commitment carries as `signedProjectionText`, the JSON text of the CREATE as the wallet
- * built it. Its exact bytes are admitted before use, and its key order is kept, because the CREATE's hash covers that order.
- * Returns the frozen plain object, or undefined when `text` is not a string, is refused or holds anything else.
+ * built it. It is parsed with its key order kept, because the CREATE's hash covers that order. For a two-sided order (`twoSided`)
+ * the exact bytes are admitted first, so a repeated member name or an inexact number is refused. Returns the plain object, or
+ * undefined when `text` is not a string, is refused or holds anything else.
  */
-export function signedProjectionOfText(text) {
+export function signedProjectionOfText(text, twoSided = false) {
   if (typeof text !== 'string') return undefined;
-  const taken = capture(Buffer.from(text, 'utf8')), value = taken.ok ? taken.value.value : undefined;
+  let value;
+  if (twoSided) {
+    const taken = capture(Buffer.from(text, 'utf8'));
+    if (taken.ok) value = taken.value.value;
+  } else try { value = JSON.parse(text); } catch { return undefined; }
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
 }
 
 /**
  * A commitment route's body as the agent takes it. A body with `signedProjectionText` (the buyer's signed CREATE as the JSON text
  * its wallet built, as a delegated command carries it) has the text parsed into `signedProjection` with its key order kept; any
- * other body is returned unchanged. Refuses bad_request (400) for a body with both members or a text that is not a plain object's.
+ * other body is returned unchanged. `twoSided` is the kind of the order. Refuses bad_request (400) for a body with both members or a
+ * text that is not a plain object's.
  */
-export function commitmentBody(body) {
+export function commitmentBody(body, twoSided = false) {
   if (body === null || typeof body !== 'object' || !Object.hasOwn(body, 'signedProjectionText')) return body;
-  const { signedProjectionText, ...rest } = body, signedProjection = signedProjectionOfText(signedProjectionText);
+  const { signedProjectionText, ...rest } = body, signedProjection = signedProjectionOfText(signedProjectionText, twoSided);
   if (Object.hasOwn(rest, 'signedProjection') || signedProjection === undefined) throw new SellerTransportError('bad_request', 400);
   return { ...rest, signedProjection };
 }

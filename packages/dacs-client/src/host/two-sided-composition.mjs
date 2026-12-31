@@ -11,6 +11,7 @@ import { addressForClaim, claimForAddress } from '../signatures.mjs';
 import { createAuthenticatedReceiptReader } from '../dacs/sr2-receipts.mjs';
 import { keepPolicyRecord } from '../dacs/two-sided-vet.mjs';
 import { createDemosSr2WalletBridge, createPathOf, recoverBuyerRecord } from '../dacs/demos-sr2-wallet-bridge.mjs';
+import { buyerCheckState, heldCheck, movedCheck } from '../dacs/buyer-check-plans.mjs';
 import { DemosSr2Error } from '../dacs/demos-sr2-adapter.mjs';
 import { walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 import { buyerRelease, composePurchaseChecks, composeTwoSidedVet, recordHolds, recordProgress, startBlockCatchUp } from './purchase-checks.mjs';
@@ -321,7 +322,22 @@ export function recordPorts({ db, operationFor, walletAgreement, walletFactoryFo
       return receipt ? { from: 'chain', receipt } : null;
     } };
   }
-  async function write({ record, logicalAddress, lastCheck }) {
+  const write = request => send(request, 'anchor');
+  // The write has begun but may have stopped before the wallet. The same record goes on only while the journal proves that nothing was handed out.
+  async function resume(request) {
+    const { id, terms } = operationFor(request.record.jobId);
+    const state = await buyerCheckState(walletAgreement, { writer: claimForAddress(terms.buyer.wallet), logicalAddress: request.logicalAddress });
+    if (state === 'held') throw new OperationError('vet_not_passed', heldCheck(id));
+    if (state !== 'unused') return null;
+    try { return await send(request, 'resumeCheck'); }
+    catch (error) {
+      // Another tab handed it out first. Its write is only read back here.
+      if (error?.code === 'handoff-already-issued') return null;
+      if (error?.code === 'stale-plan') throw new OperationError('vet_not_passed', movedCheck(id), undefined, { cause: error });
+      throw error;
+    }
+  }
+  async function send({ record, logicalAddress, lastCheck }, path) {
     const job = record.jobId;
     const operation = operationFor(job);
     const [own] = directions(operation);
@@ -331,12 +347,12 @@ export function recordPorts({ db, operationFor, walletAgreement, walletFactoryFo
     guard();
     const bridge = createDemosSr2WalletBridge({ ...walletAgreement, now,
       walletFactory: options => walletFactoryForVet(options, guard) });
-    // The durable writing claim is made by ownRecord before this call. No retry or resume here.
-    const result = await createPathOf(bridge).anchor({ logicalAddress, artifact: record, artifactKind,
+    // The durable writing claim is made by ownRecord before this call.
+    const result = await createPathOf(bridge)[path]({ logicalAddress, artifact: record, artifactKind,
       writer: own.expectedWriter }, buyerRecordClaim(operation, record, guard, vetFeeCeilingOs), vetFeeCeilingOs);
     return result?.status === 'native-read-visible' ? result.receipt : null;
   }
-  return { write, records: { fetch, agreementStored, begin: job => hold(job, 0, recordProgress(db, start).startAt(Number.MAX_SAFE_INTEGER).checkpoint.height, true) }, proofFor };
+  return { write, resume, records: { fetch, agreementStored, begin: job => hold(job, 0, recordProgress(db, start).startAt(Number.MAX_SAFE_INTEGER).checkpoint.height, true) }, proofFor };
 }
 
 // Invoked only by a host that has selected the two-sided program. Protocol construction
@@ -399,7 +415,9 @@ export async function composeBuyerTwoSided(input) {
   const ports = recordPorts({ ...input, operationFor, source, start, clock });
   const twoSidedVet = composeTwoSidedVet({ db, ops, twoSidedPorts, registry, clientFor, clock, ...ports });
   // The values this buyer runs with, as one record. A value that nobody supplied stays null, and such a record is never approved.
-  const { chainIdentity, pinVersion, ...versions } = input.currentProfile;
+  const versions = { ...input.currentProfile };
+  delete versions.chainIdentity;
+  delete versions.pinVersion;
   const { shardSize, commitLock, widePoolFrom } = start.signing;
   keepPolicyRecord(twoSidedVet, { versions, jobIds: 'JID-1', sellerRequirement: input.baseRequirement ?? BASE_REQUIREMENT,
     maxClockError: clockUncertaintyMs, maxFutureSkewMs, signing: { shardSize, commitLock, widePoolFrom },

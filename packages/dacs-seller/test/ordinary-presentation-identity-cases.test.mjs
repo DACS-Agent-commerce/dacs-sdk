@@ -12,8 +12,8 @@ const OTHER = testWallet(13);
 const stateOf = (w, nonce) => withDatabase(w.path, (db) => db.prepare('SELECT state FROM kit_challenges WHERE nonce = ?').get(nonce)?.state);
 // Saves an order whose challenge the one-sided host issued as a two-sided one on that host.
 const saveAsTwoSided = (path, jobId) => withDatabase(path, (db) => {
-  for (const { nonce, evaluationInputs } of db.prepare('SELECT nonce, evaluationInputs FROM kit_challenges WHERE jobId = ?').all(jobId)) {
-    db.prepare('UPDATE kit_challenges SET evaluationInputs = ? WHERE nonce = ?').run(canonicalize({ ...JSON.parse(evaluationInputs), profile: FIXTURE_PROFILE }), nonce);
+  for (const { nonce, ...inputs } of db.prepare('SELECT nonce, jobId, buyer, challengeScopeHash FROM kit_challenges WHERE jobId = ?').all(jobId)) {
+    db.prepare('UPDATE kit_challenges SET evaluationInputs = ? WHERE nonce = ?').run(canonicalize({ ...inputs, profile: FIXTURE_PROFILE }), nonce);
   }
 });
 

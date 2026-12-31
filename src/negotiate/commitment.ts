@@ -17,6 +17,7 @@ import {
   TransientError,
 } from "../errors.js";
 import { sameCanonicalClaimIdentity } from "../identity/claimReference.js";
+import { phaseOneWire } from "../wire/revision.js";
 import { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
 import {
   COMPONENT_SIGNATURE_ALGORITHMS,
@@ -1221,10 +1222,13 @@ async function requireSignature(
 }
 
 function recordBytes(
-  record: unknown,
-  kind: "PayeeBoundAgreementDocument" | "FinalityCommitmentRecord",
+  record: unknown, kind: "PayeeBoundAgreementDocument" | "FinalityCommitmentRecord",
   check: (value: unknown) => boolean,
 ): Uint8Array {
+  if (!phaseOneWire) {
+    const domain = kind === "FinalityCommitmentRecord" ? FINALITY_COMMITMENT_SEPARATOR : "dacs-payee-bound-agreement:v1:";
+    return signedBytes(domain, contentHash(record as Record<string, unknown>));
+  }
   const input = signingBytesFor(record, kind, check);
   if (!input.ok) throw new DacsError(`${kind} has no bytes to sign or check (${input.error.code})`);
   return input.value.bytes;
@@ -1627,16 +1631,11 @@ async function commitAgreementForPattern(
     signer: input.commitmentSigner.signer,
     value: PLACEHOLDER_SIGNATURE_VALUE,
   };
-  const signing = signingBytesFor(unsigned, "FinalityCommitmentRecord", (value) =>
-    isRecord(value) && isFinalityCommitmentRecord({ ...value, signature: placeholder }));
-  if (!signing.ok) {
+  const normative = (value: unknown) => isRecord(value) && isFinalityCommitmentRecord({ ...value, signature: placeholder });
+  if (!(phaseOneWire ? signingBytesFor(unsigned, "FinalityCommitmentRecord", normative).ok : normative(unsigned))) {
     throw new DacsError("finality commitment draft is not normative");
   }
-  const record = await signComponentArtifact(
-    unsigned,
-    FINALITY_COMMITMENT_SEPARATOR,
-    input.commitmentSigner,
-  );
+  const record = await signComponentArtifact(unsigned, FINALITY_COMMITMENT_SEPARATOR, input.commitmentSigner);
   if (!isFinalityCommitmentRecord(record)) {
     throw new DacsError("signed finality commitment is not normative");
   }

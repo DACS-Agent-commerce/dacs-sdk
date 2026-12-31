@@ -15,9 +15,10 @@ import { canonicalize } from "../canonical/jcs.js";
 import { PLACEHOLDER_SIGNATURE_VALUE } from "../ingress/v1/signing/record-signing-bytes.js";
 import { commitmentReceiptTime, MAX_WIRE_ARTIFACT_BYTES, TP1_COMMIT_PHASE, type CommitmentReceiptReader } from "./commitment.js";
 import { assertPeerProfile, assertTp1Binding, assertTp1Authority, isTp1WireProfile, TP1_CAPABILITIES, TP1_RFQ_CAPABILITIES, type Tp1Binding, type Tp1WireProfile } from "./profile.js";
+import { phaseOneWire } from "./revision.js";
 import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_V1, isReadRoute } from "./routes.js";
 import {
-  admitWireJson, claimKey, cloneJson, envelopeSignatureBytes, fail, hasKeys, isClaim, isHash, isListingPin, isRecord, isUint,
+  admitWireJson, readOrderJson, claimKey, cloneJson, envelopeSignatureBytes, fail, hasKeys, isClaim, isHash, isListingPin, isRecord, isUint,
   lacksProfile, ownedArtifact, ownedBytes, ownedConfig, ownedFields, uncurry, sameCanonical, verifyEd25519, WireError, withCanonicalClaims, type JsonRecord, type ListingPin, type WireSigner,
 } from "./validate.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
@@ -82,32 +83,34 @@ function payloadValid(p: unknown): p is DiscoveryPayload {
     p.expiresAt - p.issuedAt <= DACS_SELLER_HTTP_LIMITS.maxDiscoveryLifetimeMs;
 }
 
+// Price ranges and the sentences for people belong to the Phase 1 revision. TP-1 names a refusal by its code alone.
 type ListingPair =
   | { pricingKind: "fixed"; negotiation: "negotiate-fixed-price" }
   | { pricingKind: "negotiable"; negotiation: "negotiate-rfq" };
 
+// Price ranges and the two sentences below belong to the Phase 1 revision. Without it only the fixed price is known.
 function unsupportedListing(error = new WireError("listing_unsupported", 500)): never {
-  error.message = "This Listing cannot be used for this purchase.";
+  if (phaseOneWire) error.message = "This Listing cannot be used for this purchase.";
   throw error;
 }
 
 function unsupportedCapabilities(status: number): never {
   const error = new WireError("discovery_capabilities_unsupported", status);
-  error.message = "The seller does not support this purchase.";
+  if (phaseOneWire) error.message = "The seller does not support this purchase.";
   throw error;
 }
 
 function advertisedPricing(capabilities: unknown, status: number): ListingPair["pricingKind"] {
   if (isRecord(capabilities)) {
     if (sameCanonical(capabilities, TP1_CAPABILITIES)) return "fixed";
-    if (sameCanonical(capabilities, TP1_RFQ_CAPABILITIES)) return "negotiable";
+    if (phaseOneWire && sameCanonical(capabilities, TP1_RFQ_CAPABILITIES)) return "negotiable";
   }
   return unsupportedCapabilities(status);
 }
 
 function listingPair(pricingKind: unknown, negotiation: unknown): ListingPair {
   if (pricingKind === "fixed" && negotiation === "negotiate-fixed-price") return { pricingKind, negotiation };
-  if (pricingKind === "negotiable" && negotiation === "negotiate-rfq") return { pricingKind, negotiation };
+  if (phaseOneWire && pricingKind === "negotiable" && negotiation === "negotiate-rfq") return { pricingKind, negotiation };
   return unsupportedListing();
 }
 
@@ -133,7 +136,7 @@ export async function signDiscoveryDocument(supplied: DiscoveryPayload, signer: 
   if (signer.claim !== payload.seller) fail("discovery_signer_wrong", 500);
   // A document this signer built is its own fault (500); a received one is the seller's (502).
   if (!payloadValid(payload)) fail("discovery_invalid", 500);
-  if (pricing === "negotiable" || readListingEligibility !== undefined) {
+  if (phaseOneWire && (pricing === "negotiable" || readListingEligibility !== undefined)) {
     for (const listingPin of payload.listings) {
       const listing = { seller: payload.seller, publicEndpoint: payload.publicEndpoint, listingPin };
       const decision = await readListingDecision(readListingEligibility, listing, payload.issuedAt, pricing);
@@ -294,13 +297,15 @@ async function commitmentTime(commitment: unknown, agreement: unknown, listing: 
   if (commitment === undefined || (request && !isContinuingRoute(request.path) && !isReadRoute(request.path))) return undefined;
   if (!request) fail("continuation_commitment_invalid", 500, "CONTINUATION-REQUEST-REQUIRED");
   // Verify and compare the endpoint from the same admitted, frozen Listing.
-  const signedListing = types.isUint8Array(listing) ? admitWireJson(ownedBytes(listing, "continuation_listing_invalid", 500,
-    { maxBytes: MAX_WIRE_ARTIFACT_BYTES, code: "continuation_listing_invalid", status: 500 }), MAX_WIRE_ARTIFACT_BYTES, "continuation_listing_invalid", 500) : listing;
+  const signedListing = types.isUint8Array(listing) ? readOrderJson(ownedBytes(listing, "continuation_listing_invalid", 500,
+    { maxBytes: MAX_WIRE_ARTIFACT_BYTES, code: "continuation_listing_invalid", status: 500 }), MAX_WIRE_ARTIFACT_BYTES, "continuation_listing_invalid", 500, "artifact") : listing;
   const committedAt = await commitmentReceiptTime(commitment, agreement, signedListing, reader, { binding: scope.binding, seller: scope.seller, listingPin: scope.listingPin,
     request: { jobId: request.jobId, agreementHash: request.agreementHash, buyer: request.buyer } });
   if (!isRecord(signedListing) || !isRecord(signedListing.seller) || signedListing.seller.publicEndpoint !== scope.publicEndpoint) {
     fail("continuation_listing_invalid", 500, "ENDPOINT");
   }
+  // The commitment check above already held a TP-1 Listing to its fixed-price phases.
+  if (!phaseOneWire) return { committedAt, pricingKind: "fixed", negotiation: "negotiate-fixed-price" };
   const { pricing, pipeline } = signedListing;
   if (!isRecord(pricing) || !Array.isArray(pipeline) || !isRecord(pipeline[0])) unsupportedListing();
   return { committedAt, ...listingPair(pricing.kind, pipeline[0].kind) };

@@ -7,8 +7,9 @@ import { savePaymentApproval } from './payment-approval.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { compositeVerificationAddress, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { TESTNET_PROFILE_TP1 } from '@kynesyslabs/dacs/wire';
-import { createCoordinateStore, createSqlitePurchaseStore, createProtocolPurchases, createPurchaseService, PURCHASE_STATE_SCHEMA,
+import { createCoordinateStore, createSqlitePurchaseStore, createProtocolPurchases, createPurchaseService, PURCHASE_STATE_SCHEMA, TWO_SIDED_PURCHASE_SCHEMA,
   createPurchaseOperations, createPurchaseChallenges, createLocalPurchaseAccount, createNativePaymentEvidenceConsumer, createSourceDemoSellerTransport, PAID_WRITE_FEE_CEILING_OS } from '../../src/index.mjs';
+import { buildNativeTransferPayload } from '../../src/dacs/wallet-transactions.mjs';
 import { createDevnetNativeCommitmentCapability } from '../../src/devnet-demo/commitment-consumer.mjs';
 import { NO_PAYMENT_REQUEST } from '../../src/dacs/unpaid-closing.mjs';
 import { OFFLINE_AGREEMENT_MODE, OFFLINE_AGREEMENT_PROFILE } from '../../src/dacs/protocol-purchases.mjs';
@@ -44,10 +45,10 @@ const CHALLENGE_TTL_MS = 300_000;
 const RECEIPT_LIMITS = { receiptFeeCeilings: { payFeeCeilingOs: '1000', anchorFeeCeilingOs: '2000' }, buyerMandateCapOs: '100000000000' };
 
 // A fresh database with only the package schema.
-function freshDatabase() {
+function freshDatabase(twoSided) {
   const db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys = ON');
-  db.exec(PURCHASE_STATE_SCHEMA);
+  db.exec(twoSided ? TWO_SIDED_PURCHASE_SCHEMA : PURCHASE_STATE_SCHEMA);
   return db;
 }
 // The three host objects the package ships, on one database and store.
@@ -81,11 +82,12 @@ export function presentAnswer({ scope, buyerIdentityBundle }, listing) {
  * host's per-write fee ceiling (the exported testnet value by default); the chain double's fee is 1 OS. `native` may also be a
  * function of the world's `{ payer, payee }` returning the native world. `accountsFor(accounts)` replaces the service's accounts
  * provider, `buyerAccess` the protocol's counting buyer-access capability, and `nonceSlotProof` sets that service setting.
+ * `openState` opens the database of the shipped adapters instead of a fresh one.
  * `twoSidedVet` is a two-sided check capability for the protocol; without it the composition has no such check. A service that can act needs `purchaseChecks` with it.
  */
 export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, ready = () => true, contextGate = Promise.resolve(), demDeliveryContext = null, withoutContext = false, unpaid = false, stopped,
   passiveOnly = false, native: nativeOption = passiveNativeWorld(), shippedAdapters = false, feeCeilingOs = PAID_WRITE_FEE_CEILING_OS, accountsFor = (accounts) => accounts,
-  buyerAccess, nonceSlotProof, twoSidedVet, purchaseChecks, operatorContext, openState = freshDatabase, clock = () => NOW } = {}) {
+  buyerAccess, nonceSlotProof, twoSidedVet, purchaseChecks, operatorContext, openState = () => freshDatabase(Boolean(twoSidedVet)), clock = () => NOW } = {}) {
   // The fixture authority's answer, with every participant it was asked about (the buyer and seller of the session
   // delegation) on the bound profile; its gate, failure and call count still apply.
   const authority = createAuthorityFixture();
@@ -94,7 +96,7 @@ export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, re
   const admission = { binding, currentLocal };
   const wallet = createEphemeralWallet(), seller = createEphemeralWallet();
   const native = typeof nativeOption === 'function' ? nativeOption({ signer: wallet, payer: wallet.address, payee: seller.address }) : nativeOption;
-  const db = shippedAdapters ? freshDatabase() : openDatabase(':memory:'), store = createSqlitePurchaseStore();
+  const db = shippedAdapters ? openState() : openDatabase(':memory:', { twoSided: Boolean(twoSidedVet) }), store = createSqlitePurchaseStore();
   t.after(() => db.close());
   // Every protocol call that reaches a seller (its discovery reads, the first seller contact) or the buyer-access seam is counted.
   let discovery;
@@ -189,7 +191,10 @@ export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, re
     const { operation } = ops.createIdempotent({ accountId, kind: 'purchase', idempotencyKey: key, request: {}, status, terms, termsHash: IDENTITY, state, expiresAt });
     if (status === 'approved') savePaymentApproval(db, operation, NOW);
     if (reportedTxHash || handoff) {
-      coordinates.save({ operationId: operation.id, kind: 'native-dem-transfer', network: 'testnet', from: wallet.address, nonceFence: HANDOFF_NONCE_FENCE, expectedNonce: 7, target: seller.address, amountOs: '2500000000', payload: {} });
+      const payload = protocolTerms?.nativePayment
+        ? buildNativeTransferPayload({ from: wallet.address, to: seller.address, amountOs: '2500000000', nonce: 7, timestamp: NOW, encoding: 'os-string' })
+        : {};
+      coordinates.save({ operationId: operation.id, kind: 'native-dem-transfer', network: 'testnet', from: wallet.address, nonceFence: HANDOFF_NONCE_FENCE, expectedNonce: 7, target: seller.address, amountOs: '2500000000', payload });
       if (reportedTxHash) coordinates.reportHash(operation.id, reportedTxHash);
     }
     for (let index = 0; index < events; index++) ops.record(operation.id, 'TEST-seeded-event', { index, ...eventData });

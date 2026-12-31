@@ -90,7 +90,7 @@ describe("recordWrites in the Phase 1 profile (phaseOneWire = true)", () => {
 
   it("refuses other value, missing key, and extra key on both sides before signing", async () => {
     const { b, x, scope, grant, request, document, verifyDiscovery } = await loadPhaseOne();
-    const { recordWrites: _omit, ...missing } = x.binding.profile as Profile;
+    const missing = Object.fromEntries(Object.entries(x.binding.profile as Profile).filter(([key]) => key !== "recordWrites"));
     const variants: unknown[] = [
       missing,
       { ...(x.binding.profile as Profile), recordWrites: "after-agreement/v1" },
@@ -184,8 +184,8 @@ describe("recordWrites in the Phase 1 profile (phaseOneWire = true)", () => {
       error: { code: "POLICY-OTHER-VERSIONS" },
     });
 
-    const { recordWrites: _omit, ...versionsWithoutKey } = basePolicy.versions;
-    expect(onePolicy([{ ...basePolicy, versions: versionsWithoutKey } as Policy])).toMatchObject({
+    const versionsWithoutKey = Object.fromEntries(Object.entries(basePolicy.versions).filter(([key]) => key !== "recordWrites"));
+    expect(onePolicy([{ ...basePolicy, versions: versionsWithoutKey } as unknown as Policy])).toMatchObject({
       ok: false,
       error: { code: "POLICY-OTHER-VERSIONS" },
     });

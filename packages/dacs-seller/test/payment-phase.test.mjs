@@ -230,11 +230,13 @@ test('the saved job names every marked order until all required receipts are pre
 
 const child = fileURLToPath(new URL('./helpers/open-payment-process.mjs', import.meta.url));
 const guard = new URL('./helpers/kit-guard-fixture.mjs', import.meta.url).href;
-function paymentProcess(t, program = child) {
+// The order of `child` is a two-sided one: only the private build saves such a profile with it.
+const privateBuild = ['--import', new URL('../../../test/wire/privateProfile.mjs', import.meta.url).href];
+function paymentProcess(t, program = child, build = program === child ? privateBuild : []) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'open-payment-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const name of ['data', 'wallet']) mkdirSync(join(dir, name), { mode: 0o700 });
-  const run = (...args) => spawnSync(process.execPath, ['--import', guard, program, dir, ...args], { encoding: 'utf8' });
+  const run = (...args) => spawnSync(process.execPath, ['--import', guard, ...build, program, dir, ...args], { encoding: 'utf8' });
   const open = () => {
     const db = new Database(join(dir, 'data', 'seller', 'seller-state.sqlite'), { readonly: true });
     try { return openJobs(db); } finally { db.close(); }

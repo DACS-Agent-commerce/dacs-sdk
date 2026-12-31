@@ -6,7 +6,10 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { contentHash } from '@kynesyslabs/dacs';
-import { sessionCapabilityInputs, startCliFixtureNode } from './helpers/cli-fixture-node.mjs';
+import { loadRecoveryStart, RECOVERY_PROFILE } from './helpers/seller-recovery-profile.mjs';
+
+await loadRecoveryStart();
+const { sessionCapabilityInputs, startCliFixtureNode } = await import('./helpers/cli-fixture-node.mjs');
 
 const { buildSessionCapabilities, PARTY_VET_STORE_FILE } = await import('../src/cli/testnet-capabilities.mjs');
 const { demDeliveryContextHost } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
@@ -188,7 +191,7 @@ test('the configured Agreement reader keeps a buyer place on an unreadable addre
   const { finalizeFixedPriceAgreementContributions, sha256Hex } = await import('@kynesyslabs/dacs');
   const fixture = startCliFixtureNode(t);
   const { inputs } = await sessionCapabilityInputs(t, fixture);
-  const f = await commitmentFixture(t, { early: true });
+  const f = await commitmentFixture(t, { early: true, vetMode: 'counterparty', recoveryProfile: RECOVERY_PROFILE });
   f.config.agreementAnchor = (await buildSessionCapabilities(inputs)).agreementAnchor;
   let proof = null, calls = 0;
   f.native.agreementExclusion = async projection => {

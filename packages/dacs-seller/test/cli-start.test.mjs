@@ -4,7 +4,7 @@
 // recording double. The guard-off bin row runs the bin in a child with no guard loader. The rows "through the bin", and the
 // signal, lock and held-write rows, run the shipped bin from a test copy of the package in a child against the same fixture
 // node served over HTTPS (helpers/cli-start-child.mjs), and drive its buyer from this process.
-import { DEFAULT_AGE_REPORT } from './helpers/credential-age-report.mjs';
+import { START_AGE_REPORT } from './helpers/credential-age-report.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess, { spawnSync } from 'node:child_process';
@@ -22,7 +22,7 @@ import { callbackSink, fixtureIdentity, hostStarts, routeAnswer, routeStatus, ru
 import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const { finalityCommitmentAddress } = await import('@kynesyslabs/dacs');
-const { DACS_SELLER_HTTP_PATHS } = await import('@kynesyslabs/dacs/wire');
+const { DACS_SELLER_HTTP_PATHS, TP1_PROFILE_REVISION } = await import('@kynesyslabs/dacs/wire');
 const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
 const { DEPLOYMENT_MAX_AGE_MS, approveAsk, packageCopy, runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
 const { ENDPOINT, T0 } = await import('./helpers/seller-node-wallet-world.mjs');
@@ -150,7 +150,7 @@ test('start composes the host from seller.json with every required capability an
   const run = await runStartOver(t, world);
   assert.ok(run.host, 'start listens');
   assert.equal(await routeStatus(run.host, '/ready'), 200);
-  assert.equal(run.stdout.text, `listening: ${run.host.url}\npublic origin: ${world.config.publicOrigin}\n${DEFAULT_AGE_REPORT}`);
+  assert.equal(run.stdout.text, `listening: ${run.host.url}\npublic origin: ${world.config.publicOrigin}\n${START_AGE_REPORT}`);
   assert.equal(hostStarts.at(-1).args[0].dataDirectory, world.dataDirectory);
   const { result } = startEvidence.builds.at(-1);
   assert.equal(typeof result.signer.sign, 'function');
@@ -461,7 +461,7 @@ async function heldContext(child, jobId) {
 test('start composes the host from seller.json with every required capability and serves /ready on the fixture node (through the bin)', CHILD_TEST, async (t) => {
   const world = await startChildWorld(t), child = runStartChild(world), host = await child.host();
   assert.equal(await routeStatus(host, '/ready'), 200);
-  assert.equal(child.stdout.text, `listening: ${host.url}\npublic origin: ${world.config.publicOrigin}\n${DEFAULT_AGE_REPORT}`);
+  assert.equal(child.stdout.text, `listening: ${host.url}\npublic origin: ${world.config.publicOrigin}\n${START_AGE_REPORT}`);
   assert.deepEqual(child.recordsOf('startSellerHost').map(({ dataDirectory }) => dataDirectory), [world.dataDirectory]);
   const [factory] = child.recordsOf('factoryResult'), [walletSession] = child.recordsOf('walletSession');
   assert.deepEqual(factory.signerRoles, ['sign', 'readOnlyAnswerSigner', 'integritySigner'], 'the host\'s signer is the key\'s roles object');
@@ -839,6 +839,8 @@ test('another job claiming the same settlement while the first job\'s delivery s
   ]);
 });
 
+// Only the two-sided build reads the packaged profile before it starts. The ordinary build starts as Phase 0 did.
+const TWO_SIDED = TP1_PROFILE_REVISION !== 'TP-1';
 const PROFILE_HINT = 'This installation is damaged. Reinstall the same version of the package and keep the data folder. Orders that are already paid go on after that.';
 
 test('start and doctor give installation instructions only for the packaged profile', async (t) => {
@@ -866,9 +868,12 @@ test('start and doctor give installation instructions only for the packaged prof
       assert.equal(await run([command, '--data-dir', data], { stdout, stderr }), 1);
       assert.ok(!(stderr.text + stdout.text).includes(marker));
       if (command === 'start') {
-        assert.deepEqual(JSON.parse(stderr.text), { code, field, cause, effect: 'none', next, ...(local ? {} : { hint: PROFILE_HINT }) });
+        assert.deepEqual(JSON.parse(stderr.text), local || TWO_SIDED ? { code, field, cause, effect: 'none', next, ...(local ? {} : { hint: PROFILE_HINT }) }
+          : { code: 'seller_identity_unavailable' });
       } else {
         const line = stdout.text.split('\n').find(row => row.startsWith('profile: '));
+        // The profile check belongs to two-sided orders. An ordinary doctor has no such line, as in Phase 0.
+        if (!TWO_SIDED) { assert.equal(line, undefined); return; }
         assert.ok(line.startsWith(`profile: FAIL ${code}{${field}}`), line);
         assert.ok(line.endsWith(` cause=${cause} effect=none next=${next}${local ? '' : ' hint=' + PROFILE_HINT}`), line);
         if (local) assert.ok(!stdout.text.includes(PROFILE_HINT));
@@ -898,12 +903,15 @@ async function paidOrderAcrossRepair(t, repairProfile) {
   if (repairProfile) {
     const file = join(world.kit, 'PROFILE.json'), original = readFileSync(file);
     rmSync(file);
-    const damaged = runStartChild(world);
-    assert.equal((await damaged.exited).code, 1);
-    assert.deepEqual(JSON.parse(damaged.stderr.text.trimEnd().split('\n').at(-1)), {
-      code: 'profile_file_unavailable', field: 'PROFILE.json', cause: 'unavailable', effect: 'none', next: 'operator', hint: PROFILE_HINT,
-    });
-    writeFileSync(file, original);
+    // The ordinary build goes on to deliver without the file.
+    if (TWO_SIDED) {
+      const damaged = runStartChild(world);
+      assert.equal((await damaged.exited).code, 1);
+      assert.deepEqual(JSON.parse(damaged.stderr.text.trimEnd().split('\n').at(-1)), {
+        code: 'profile_file_unavailable', field: 'PROFILE.json', cause: 'unavailable', effect: 'none', next: 'operator', hint: PROFILE_HINT,
+      });
+      writeFileSync(file, original);
+    }
   } else {
     writeConfig(world.dataDirectory, { ...published, service: { ...published.service, text: `${published.service.text} changed` } });
     const changed = runStartChild(world);

@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 
+import { phaseOneWire } from "../wire/revision.js";
 import type { ListingRef } from "../artifacts/types.js";
 import {
   runDurableFulfilmentToDeliveryReady,
@@ -922,7 +923,7 @@ export function createX402SellerSpine<T = unknown>(
   const paymentIntakeDeps = capturePaymentDeps(options.paymentIntakeDeps, receiptStore);
   const fulfilmentDeps = captureFulfilmentDeps(options.fulfilmentDeps, receiptStore);
   const fulfilmentDurability = captureDurability(options.fulfilmentDurability);
-  const saveReason = options.saveOpenOrderReason;
+  const saveReason = phaseOneWire ? options.saveOpenOrderReason : undefined;
   const saveOpenOrderReason = typeof saveReason === "function" ? bind(saveReason, options) : undefined;
   const renderResponse = bind(options.renderResponse, options);
   const deliveryReadySource = options.deliveryReady;
@@ -930,10 +931,7 @@ export function createX402SellerSpine<T = unknown>(
     ? undefined
     : bind(deliveryReadySource.renderResponse, deliveryReadySource);
 
-  const openOrder = async (
-    jobId: string,
-    result: Extract<SellerFulfilmentResult, { decision: "indeterminate" }>,
-  ) => {
+  const openOrder = async (jobId: string, result: Extract<SellerFulfilmentResult, { decision: "indeterminate" }>) => {
     const { code, reasons } = result;
     const response = { disposition: "indeterminate" as const, reason: code };
     if (code !== "access-term-passed-while-waiting" &&
@@ -1329,7 +1327,8 @@ export function createX402SellerSpine<T = unknown>(
             reason: `seller-fulfilment-${result.errorClass}`,
           };
         }
-        if (result.decision === "indeterminate") return openOrder(session.jobId, result);
+        if (result.decision === "indeterminate") return phaseOneWire
+          ? openOrder(session.jobId, result) : { disposition: "indeterminate", reason: result.code };
         return { disposition: "indeterminate", reason: "seller-delivery-ready-result-unavailable" };
       }
       if (ready.result.jobId !== session.jobId ||
@@ -1408,7 +1407,7 @@ export function createX402SellerSpine<T = unknown>(
       return { disposition: "failed", reason: result.code };
     }
     if (result.decision === "indeterminate") {
-      return openOrder(session.jobId, result);
+      return phaseOneWire ? openOrder(session.jobId, result) : { disposition: "indeterminate", reason: result.code };
     }
     if (result.decision === "failed") {
       if (!consumedAuthorization) {

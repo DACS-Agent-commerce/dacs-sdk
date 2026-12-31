@@ -140,7 +140,7 @@ export async function commandWorld(t, { dataDirectory: existing = null, listing:
 
 /** Publishes `w`'s stage 1 for `version` as the command does for a new Listing presented at `presentedAt`; resolves the record. */
 export async function storeIntent(w, { version = 1, presentedAt = Date.now() } = {}) {
-  const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: w.address, presentedAt });
+  const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: w.address, presentedAt, sessionSeed: `dacs-seller-listing:${w.config.listing.listingId}:${version}` });
   const notBefore = presentedAt - NOT_BEFORE_MARGIN_MS;
   return publishListingStage(w.dataDirectory, w.config.listing.listingId, 1, { listingVersion: version, terms: listingTermsFromConfig(w.config, w.claim, version), presentedAt, notBefore,
     notAfter: notBefore + NEW_LISTING_VALIDITY_MS, unsignedIdentityBundle: bundle, bundleHash, message });

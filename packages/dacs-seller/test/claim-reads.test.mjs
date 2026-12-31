@@ -42,15 +42,33 @@ test('a presentation check reads the presenter the same number of times for 1 an
     const bundle = listingWith(value => { value.presentedBy = QUALIFIED; }, wallet.claim, total - 1).seller.identity;
     const hash = identityBundleHash(bundle);
     let valid;
-    const times = await timesRead(QUALIFIED, () => { valid = identityPresentationValid(bundle, hash); });
+    const counts = { validation: 0, presentation: 0 };
+    const original = String.prototype.normalize;
+    const originalLimit = Error.stackTraceLimit;
+    Error.stackTraceLimit = 40;
+    String.prototype.normalize = function (form) {
+      if (String(this) === QUALIFIED) {
+        if ((new Error().stack ?? '').includes('signingBytesFor')) counts.validation += 1;
+        else counts.presentation += 1;
+      }
+      return original.call(this, form);
+    };
+    try { valid = identityPresentationValid(bundle, hash); } finally {
+      String.prototype.normalize = original;
+      Error.stackTraceLimit = originalLimit;
+    }
     assert.equal(valid, true);
-    return times;
+    return counts;
   };
   const one = await count(1), many = await count(600);
   // 1: signingBytesFor canonicalize(record); 2: canonicalize(copy); 3: isIdentityBundle carriesClaim;
   // 4: capture canonicalize; 5: identityBundleHash canonicalize; 6: claimIdentityMatcher; 7: verifyComponent canonicalDemosAgentPublicKey.
-  assert.equal(many, one, `read ${one} times for 1 signature and ${many} times for 600`);
-  assert.ok(one <= 7, `read ${one} times`);
+  assert.equal(many.validation, one.validation, `validation read ${one.validation} times for 1 signature and ${many.validation} times for 600`);
+  assert.equal(many.presentation, one.presentation, `presentation read ${one.presentation} times for 1 signature and ${many.presentation} times for 600`);
+  assert.ok(one.validation >= 1 && one.validation <= 5, `validation read ${one.validation} times`);
+  // Phase 0 presentation check budget: once for the entries and once for the key.
+  assert.ok(one.presentation >= 1 && one.presentation <= 2, `presentation read ${one.presentation} times`);
+  assert.ok(one.validation + one.presentation <= 7, `read ${one.validation + one.presentation} times`);
 });
 
 test('a presentation check judges the captured copy even if the caller mutates the bundle after hashing', () => {

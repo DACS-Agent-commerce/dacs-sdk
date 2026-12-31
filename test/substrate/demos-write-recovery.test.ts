@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { it, vi } from "vitest";
 import { canonicalize, sha256Hex } from "../../src/canonical/index.js";
 import { TransactionPostNotSentError } from "../../src/rails/demosClient.js";
@@ -6,10 +9,13 @@ import { AnchorWaitError } from "../../src/substrate/AnchorWaitError.js";
 import { DemosAdapter } from "../../src/substrate/DemosAdapter.js";
 import { demosSignedTransactionProofHash } from "../../src/substrate/demosWriteEvidence.js";
 import { hasWriteFailureProof } from "../../src/substrate/demosWriteFailure.js";
-import { createInMemoryDemosWriteJournal, type DemosWriteJournalRecord } from "../../src/substrate/demosWriteJournal.js";
+import { createInMemoryDemosWriteJournal, type DemosWriteJournalLease, type DemosWriteJournalRecord } from "../../src/substrate/demosWriteJournal.js";
+import { createFsDemosWriteJournal } from "../../src/substrate/demosWriteJournalFs.js";
 import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
 import { fundDemosWallet } from "../helpers/funded-demos-wallet.js";
 
+const revision = vi.hoisted(() => ({ phaseOneWire: false }));
+vi.mock("../../src/wire/revision.js", () => revision);
 vi.mock("@kynesyslabs/demosdk/websdk", () => ({
   Demos: class {
     tx = {};
@@ -475,7 +481,7 @@ async function liveWrite() {
   const confirm = vi.fn(async () => ok({ data: { valid: true, transaction: { hash }, reference_block: 102 } }));
   const broadcast = vi.fn(async (): Promise<unknown> => ({ result: 400 }));
   const release = vi.spyOn(lease, "release");
-  const reads = vi.fn(async (_txRef: string) => node.row);
+  const reads = vi.fn<(txRef: string) => Promise<unknown>>(async () => node.row);
   Object.assign(adapter, {
     acquireWriteLease: async () => lease,
     prepareAnchorPayload: async () => ({
@@ -600,3 +606,142 @@ it("keeps the lease fenced when broadcast throws synchronously after confirmatio
   assert.equal(release.mock.calls.length, 1);
   sentOnce();
 });
+
+const walletKey = { ...key, wallet: signer.address };
+/** A write whose broadcast reply never comes: its caller times out, and later callers wait on their own deadlines. */
+async function silentWrite(acquire: () => Promise<DemosWriteJournalLease>) {
+  const f = await liveWrite();
+  f.broadcast.mockImplementation(() => new Promise(() => {}));
+  const startProxy = vi.fn(async () => ({ status: 200, body: "ok" }));
+  const createDahr = vi.fn(async () => ({ startProxy }));
+  Object.assign(f.adapter, { acquireWriteLease: acquire });
+  Object.assign(f.adapter.raw, { web2: { createDahr } });
+  const write = (timeoutMs: number) => f.adapter.anchorAndWait("entry", entry, { completion: "accepted", timeoutMs, pollMs: 5 });
+  return { ...f, createDahr, write };
+}
+
+// Only the Phase 1 journal says that a lease is lost for good. The Phase 0 journal gives no code, and each caller waits on its own deadline.
+async function loseLease(phaseOneWire: boolean) {
+  const dir = await mkdtemp(join(tmpdir(), "dacs-held-lease-"));
+  revision.phaseOneWire = phaseOneWire;
+  try {
+    const mine = await (await createFsDemosWriteJournal({ dir })).acquire(walletKey);
+    const f = await silentWrite(async () => mine);
+    await assert.rejects(f.write(2_000), { code: "timeout" });
+    f.sentOnce();
+    const outcomes: unknown[] = [];
+    const waiting = [f.write(15_000), f.adapter.proxyFetch({ url: "https://service.invalid" })];
+    for (const call of waiting) void call.catch((error: unknown) => outcomes.push(error));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(outcomes.length, 0);
+
+    // Another process takes the wallet over: the old lock is gone and a newer generation is saved.
+    const locks = join(dir, "locks");
+    for (const name of await readdir(locks)) if (name.endsWith(".lock")) await rm(join(locks, name), { recursive: true });
+    const other = await (await createFsDemosWriteJournal({ dir })).acquire(walletKey);
+    await vi.waitFor(() => assert.equal(outcomes.length, 2), { timeout: 2_000, interval: 5 });
+    for (const error of outcomes) {
+      assert.ok(error instanceof AnchorWaitError);
+      assert.equal(error.code, "demos-write-unresolved");
+      assert.deepEqual([error.receipt.state, error.receipt.txRef], ["broadcast-unknown", hash]);
+    }
+    f.sentOnce();
+    assert.equal(f.createDahr.mock.calls.length, 0);
+
+    // The in-process queue goes on and the next caller reaches the journal, where the undecided row still waits.
+    Object.assign(f.adapter, { acquireWriteLease: async () => { throw new Error("asked the journal"); } });
+    await assert.rejects(f.write(1_000), /asked the journal/);
+    // The other owner still holds the undecided write.
+    await other.assertCurrent();
+    assert.equal(other.snapshot.records[0]?.stage, "broadcast-intent");
+    assert.equal(other.snapshot.records[0]?.failureProof, undefined);
+    f.sentOnce();
+    await other.release();
+  } finally {
+    revision.phaseOneWire = false;
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+it("Phase 1: ends the waiting callers as unknown when the lease of a held write is lost, and leaves the new owner's lease",
+  () => loseLease(true), 30_000);
+
+it("keeps a held write when its lease only could not be checked", async () => {
+  const f = await liveWrite();
+  const job = await f.start("accepted");
+  await assert.rejects(job.result, { code: "broadcast-failed" });
+  const check = vi.spyOn(f.lease, "assertCurrent").mockRejectedValue(new Error("the disk did not answer"));
+  await vi.waitFor(() => assert.ok(check.mock.calls.length >= 3), { interval: 5 });
+  assert.equal(f.release.mock.calls.length, 0);
+  check.mockRestore();
+  f.include();
+  await job.safe;
+  assert.equal(f.release.mock.calls.length, 1);
+  f.sentOnce();
+});
+
+it("gives up a proxy after 120 seconds behind a held write, and the write keeps the wallet", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
+  try {
+    let first: DemosWriteJournalLease | undefined;
+    const f = await silentWrite(async () => {
+      if (first) return f.journal.acquire(walletKey);
+      return first = f.lease;
+    });
+    const lost = assert.rejects(f.write(1_000), { code: "timeout" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await lost;
+    const outcomes: unknown[] = [];
+    void f.adapter.proxyFetch({ url: "https://service.invalid" }).then((value) => outcomes.push(value), (error: unknown) => outcomes.push(error));
+    await vi.advanceTimersByTimeAsync(119_999);
+    assert.equal(outcomes.length, 0);
+    await vi.advanceTimersByTimeAsync(1);
+    const [outcome] = outcomes;
+    assert.ok(outcome instanceof AnchorWaitError);
+    assert.deepEqual([outcome.code, outcome.receipt.state], ["timeout", "not-broadcast"]);
+    assert.equal(f.createDahr.mock.calls.length, 0);
+    assert.equal(f.release.mock.calls.length, 0);
+
+    // Once the write is decided the next proxy runs, and the one that gave up does not.
+    f.include();
+    const next = f.adapter.proxyFetch({ url: "https://service.invalid/next" });
+    await vi.advanceTimersByTimeAsync(10_000);
+    assert.equal((await next).body, "ok");
+    assert.equal(f.createDahr.mock.calls.length, 1);
+    assert.equal(f.release.mock.calls.length, 1);
+    f.sentOnce();
+  } finally { vi.useRealTimers(); }
+});
+
+it("does not count a proxy's time behind a write that is not held", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
+  try {
+    let first: DemosWriteJournalLease | undefined;
+    const f = await silentWrite(async () => {
+      if (first) return f.journal.acquire(walletKey);
+      return first = f.lease;
+    });
+    let confirmed!: () => void;
+    const answer = await f.confirm();
+    f.confirm.mockReset().mockImplementation(async () => {
+      await new Promise<void>((resolve) => { confirmed = resolve; });
+      return answer;
+    });
+    f.include();
+    f.broadcast.mockResolvedValue({ result: 200, response: { hash } });
+    const write = f.write(400_000);
+    void write.catch(() => undefined);
+    const proxy = f.adapter.proxyFetch({ url: "https://service.invalid" });
+    let settled = false;
+    void proxy.then(() => { settled = true; }, () => { settled = true; });
+    await vi.advanceTimersByTimeAsync(200_000);
+    assert.equal(settled, false);
+    confirmed();
+    await vi.advanceTimersByTimeAsync(10_000);
+    assert.equal((await proxy).body, "ok");
+    assert.equal(f.createDahr.mock.calls.length, 1);
+  } finally { vi.useRealTimers(); }
+});
+
+it("Phase 0: ends the waiting callers as unknown when the lease of a held write is lost, and leaves the new owner's lease",
+  () => loseLease(false), 30_000);

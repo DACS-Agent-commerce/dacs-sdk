@@ -33,7 +33,7 @@ async function seller(t, orderProfile) {
   let current;
   const binding = await wire.bindTp1Profile({ record, local: LOCAL, readAuthority: async scope => ({
     local: { ...scope.local }, chainIdentity: record.chainIdentity, provenance: 'test-only-independent-authority/v1', sessionId: scope.sessionId,
-    participants: scope.participants.map(claim => { const profile = own(current); return { claim, profile, modules: profile.modules }; }),
+    participants: scope.participants.map(claim => { const profile = own(current); return { claim, profile, modules: profile.modules ?? wire.TESTNET_PROFILE_TP1.tuple }; }),
   }) });
   current = binding.profile;
   setKitOperationGuardForTest('testnet-tp1');
@@ -43,6 +43,23 @@ async function seller(t, orderProfile) {
   return { binding, current, role };
 }
 const earlier = profile => ({ ...profile, revision: EARLIER });
+const ordinary = ({ id, base, chainIdentity, pinVersion }) => ({ id, revision: 'TP-1', base, chainIdentity, pinVersion });
+
+test('an order saved as ordinary gets its signed answer under its own profile, and discovery never names that profile', async t => {
+  const { binding, current, role } = await seller(t, ordinary), kept = ordinary(current);
+  const request = { ...requestPayload(binding, PATH), profile: kept };
+  const signer = await role('read-answer', { body: BODY });
+  const header = await wire.signWireResponse(request, 200, BODY, { signer, binding, local: LOCAL, now: T0, purchaseProfile: kept });
+  const signed = JSON.parse(Buffer.from(header, 'base64url').toString());
+  assert.deepEqual(signed.payload.profile, kept);
+  assert.ok(verifiesUnder(SELLER, wire.wireEnvelopeSigningBytes(signed.payload), Buffer.from(signed.signature, 'base64url')));
+  const before = cryptoCalls.signs, unreadable = await role('read-answer', { body: BODY });
+  const answer = { ...responsePayload(request, 200, BODY), profile: { ...kept, pinVersion: 'another-pin' } };
+  assert.equal((await refusalOf(() => unreadable.sign(wire.wireEnvelopeSigningBytes(answer))))?.details, 'wrong-binding-or-seller');
+  const discovery = await role('discovery');
+  assert.equal((await refusalOf(() => discovery.sign(wire.discoverySigningBytes(discoveryPayload(binding, { profile: kept })))))?.details, 'wrong-binding-or-seller');
+  assert.equal(cryptoCalls.signs, before);
+});
 
 test('an order kept under an earlier known profile gets its signed answer under that profile', async t => {
   const { binding, current, role } = await seller(t, earlier), kept = earlier(current);

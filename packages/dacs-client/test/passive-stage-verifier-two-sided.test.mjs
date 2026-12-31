@@ -5,28 +5,22 @@ import { withTransaction } from '../src/dacs/transfer-record.mjs';
 // adapters; chain reads are TEST doubles or the native source over a fake node.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
-import { copyWithAdmission, installPackedPair } from './helpers/packed-install.mjs';
 
 installPurchaseAdmissionHook();
 const { setPurchaseAdmission } = await loadAdmissionDouble();
 const { compositionWorld } = await import('./helpers/public-composition-world.mjs');
-const { passiveNativeWorld, HASH, IDENTITY } = await import('./helpers/passive-native-world.mjs');
-const { verifyDealPassive, OperationError } = await import('../src/index.mjs');
-const { createDemosPublicChainReader } = await import('../src/substrate/demos.mjs');
+const { passiveNativeWorld, HASH } = await import('./helpers/passive-native-world.mjs');
 
 const admitted = (t) => { setPurchaseAdmission('testnet-tp1'); t.after(() => setPurchaseAdmission('held')); };
 const NATIVE_TERMS = { profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', nativePayment: 'native-dem-once-after-public-agreement-and-fixture-commitment', sellerAgreementProjection: 'public-signed-create' };
 const PRICE_OS = '2500000000', NONCE = 7, BLOCK = 7;
-const TAKER = '9'.repeat(64), OTHER_HASH = '8'.repeat(64), OTHER_ADDRESS = '0x' + '6'.repeat(64);
+const TAKER = '9'.repeat(64), OTHER_ADDRESS = '0x' + '6'.repeat(64);
 const READS = ['networkIdentity', 'observePassiveTransfer', 'getTransaction', 'getAddressNonce', 'findTransferAtNonce'];
 const NO_READS = Object.fromEntries(READS.map((name) => [name, 0]));
-const typeError = (message) => (error) => error instanceof TypeError && error.message === message;
-const notFound = (error) => error instanceof OperationError && error.code === 'not_found';
+
 const unavailable = (operation, stage = 'payment') => ({ status: 'unavailable', stage, operationId: operation.id });
-const verified = (operation, hash = HASH) => ({ status: 'verified', stage: 'payment', operationId: operation.id, evidence: { txHash: hash, nonce: NONCE, chainIdentity: IDENTITY } });
 
 // Counts every chain read the service makes, on the chain object it holds, and keeps the options each read received.
 function countReads(chain) {
@@ -80,9 +74,6 @@ const assertNoEffects = (world) => assert.deepEqual({ broadcasts: world.chain.br
 // The slot taker of the reserved nonce: a confirmed transfer from the buyer wallet to another payee.
 const takerReads = (world, operation, overrides = {}, options = {}) => decisiveReads(world, [transfer(world, operation, { hash: TAKER, payee: OTHER_ADDRESS, amountOs: '1000000000', ...overrides })],
   { accountNonce: NONCE + 1, slot: { status: 'found', hash: TAKER }, ...options });
-
-
-
 
 test('a confirmed other transaction at the reserved nonce cannot prove the outcome of this purchase\'s own payment', async (t) => {
   admitted(t);

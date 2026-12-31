@@ -2,6 +2,7 @@
 // report a clear message on status and recheck (including after a real process kill and restart),
 // say "signed by another key" only when the signer was read and differed, keep the pointer rule
 // intact so a later approved transfer settles and shows both hashes, and open older files cleanly.
+import '../../../test/wire/privateProfile.mjs';
 import './helpers/wire-client-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -15,7 +16,7 @@ import { withTransaction } from '../src/dacs/transfer-record.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 
 const standIns = installRetainedReadbackStandIns();
-const { BOUND_PIN_VERSION, signPayment } = await import('./helpers/native-payment-relay.mjs');
+const { BOUND_PIN_VERSION, NOW, signPayment } = await import('./helpers/native-payment-relay.mjs');
 const { retainedLaneWorld } = await import('./helpers/retained-native-lane-world-two-sided.mjs');
 const { walletPaymentContent } = await import('./helpers/signed-transfer.mjs');
 const { checkpoint } = await import('./helpers/payment-proof-world.mjs');
@@ -91,6 +92,7 @@ async function issued(t, name, { twoSided = true } = {}) {
     const purchase = await seed(...args);
     const row = w.ops.get(w.accountId, purchase.operationId);
     row.terms.protocol.wireProfile.modules = TESTNET_PROFILE_TP1.tuple;
+    row.terms.protocol.wireProfile.recordWrites = 'before-agreement/v1';
     if (twoSided) prepare(row);
     w.db.prepare('UPDATE operations SET terms = ?, terms_hash = ?, state = ? WHERE id = ?')
       .run(JSON.stringify(row.terms), contentHash(row.terms), JSON.stringify(row.state), row.id);
@@ -139,6 +141,7 @@ function nodeAnswerFor(w, p, hash, content, { amountOs, payer, payee, blockNumbe
       payee: payee ?? coords.target,
       amountOs: amountOs ?? coords.amountOs,
       blockNumber,
+      includedAt: NOW,
       sourceDisposition: 'included',
     }, body),
     body,
@@ -398,6 +401,7 @@ for (const stage of ['before approval', 'after approval', 'after guard']) {
     const p = await w.seedCommitted('TEST-clock-' + stage);
     const row = w.operation(p);
     row.terms.protocol.wireProfile.modules = TESTNET_PROFILE_TP1.tuple;
+    row.terms.protocol.wireProfile.recordWrites = 'before-agreement/v1';
     prepare(row);
     w.db.prepare('UPDATE operations SET terms = ?, terms_hash = ?, state = ? WHERE id = ?')
       .run(JSON.stringify(row.terms), contentHash(row.terms), JSON.stringify(row.state), row.id);

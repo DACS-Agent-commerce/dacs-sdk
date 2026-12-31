@@ -1,6 +1,6 @@
 {
   "name": "@kynesyslabs/dacs-node",
-  "version": "0.1.0-alpha.4",
+  "version": "0.1.0-alpha.5",
   "description": "Production Node.js host contracts and adapters for the DACS SDK.",
   "keywords": [
     "dacs",
@@ -88,7 +88,7 @@
     "provenance": true
   },
   "peerDependencies": {
-    "@kynesyslabs/dacs": "0.1.0-alpha.4"
+    "@kynesyslabs/dacs": "0.1.0-alpha.5"
   },
   "optionalDependencies": {
     "better-sqlite3": "12.6.2"

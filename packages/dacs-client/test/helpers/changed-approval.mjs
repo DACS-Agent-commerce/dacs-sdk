@@ -21,6 +21,7 @@ async function seed(w) {
   protocol.stage = 'payment-observed';
   protocol.sessionBegin = { approvalSnapshot: { purchaseId: id, valuesDigest } };
   terms.price.amountOs = '101';
+  w.db.prepare('UPDATE write_coordinates SET amount_os = ? WHERE operation_id = ?').run('101', id);
   w.db.prepare('UPDATE operations SET job_id = ?, terms = ?, terms_hash = ?, state = ? WHERE id = ?')
     .run(jobId, JSON.stringify(terms), contentHash(terms), JSON.stringify({ protocol }), id);
   return id;

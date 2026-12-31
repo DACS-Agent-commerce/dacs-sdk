@@ -124,7 +124,8 @@ export async function refusalOf(run) {
  */
 export async function controlledBinding() {
   const record = wire.TP1_APPROVED_IDENTITY_RECORD;
-  const profile = { id: wire.TP1_PROFILE_ID, revision: wire.TP1_PROFILE_REVISION, base: wire.TP1_BASE_REVISION, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion };
+  const profile = { id: wire.TP1_PROFILE_ID, revision: wire.TP1_PROFILE_REVISION, base: wire.TP1_BASE_REVISION, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion,
+    ...(wire.TP1_PROFILE_REVISION === 'TP-1' ? {} : { recordWrites: wire.TESTNET_PROFILE_TP1.recordWrites }) };
   const control = { answer: () => undefined, decide: (admitted) => admitted, calls: [] };
   const readAuthority = async (scope) => {
     control.calls.push(scope);

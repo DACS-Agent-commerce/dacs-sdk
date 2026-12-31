@@ -7,7 +7,7 @@ import { bindHostStop } from '../src/host-stop.mjs';
 import { createPublicPurchaseService } from '../src/purchases.mjs';
 import {
   OperationError,
-  PURCHASE_STATE_SCHEMA,
+  TWO_SIDED_PURCHASE_SCHEMA as PURCHASE_STATE_SCHEMA,
   createCoordinateStore,
   createLocalPurchaseAccount,
   createPurchaseOperations,
@@ -153,7 +153,8 @@ test('createSavedPurchaseReader exposes no signing, sending, or write surface ev
   });
   assert.equal(Object.isFrozen(reader), true);
   assert.equal(reader.actionsAdmitted, false);
-  assert.deepEqual(Object.keys(reader).sort(), ['actionsAdmitted', 'planRunning', 'portalEvidence', 'portalOperation', 'status']);
+  assert.deepEqual(Object.keys(reader).sort(), ['actionsAdmitted', 'planRunning', 'portalEvidence', 'portalOperation', 'readSavedDelivery', 'status']);
+  assert.equal(typeof reader.readSavedDelivery, 'function');
   for (const forbidden of [
     'prepare', 'issueApprovalChallenge', 'approve', 'prepareHandoff', 'nativePaymentLane',
     'reportWalletResult', 'cancel', 'closeBeforePayment', 'acknowledgePaidOrders',
@@ -161,7 +162,7 @@ test('createSavedPurchaseReader exposes no signing, sending, or write surface ev
     'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation',
     'agreementIdentityAccept', 'agreementContextAccept', 'vetStep', 'agreementPlan',
     'agreementSubmit', 'completionRequest', 'completionCountersign', 'protocolRecheck',
-    'sendApprovedStep', 'readApprovalPrompt', 'readSavedDelivery', 'verifyDeal',
+    'sendApprovedStep', 'readApprovalPrompt', 'verifyDeal',
     'verifyDealPassive', 'nativePaymentLaneRead',
   ]) {
     assert.equal(reader[forbidden], undefined, `expected ${forbidden} to be absent`);

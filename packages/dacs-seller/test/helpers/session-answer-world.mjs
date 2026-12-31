@@ -39,7 +39,7 @@ export async function signingWorld(t) {
 
 /**
  * A signing world over a delegated custody (custodyWorld) with its session and capability stores. `complete(path, requestId,
- * requestBytes)` runs completeSessionAnswer at the world's clock; `restart()` closes the host side and opens the same files anew,
+ * requestBytes, twoSided)` runs completeSessionAnswer at the world's clock, for a two-sided host when asked; `restart()` closes the host side and opens the same files anew,
  * keeping the key roles, binding and wire.
  */
 export async function sessionAnswerWorld(t, signing = null, dataDirectory = undefined) {
@@ -47,7 +47,7 @@ export async function sessionAnswerWorld(t, signing = null, dataDirectory = unde
   const custody = await custodyWorld(t, dataDirectory === undefined ? {} : { dataDirectory });
   const answers = sellerSessionStore(custody.custody.internals), capabilities = sellerCapabilityStore(custody.custody.internals);
   const lease = custody.custody.hostLease;
-  const complete = (path, requestId, requestBytes) => completeSessionAnswer({ internals: custody.custody.internals, store: answers, lease, wire: keys.wire,
+  const complete = (path, requestId, requestBytes, twoSided = false) => completeSessionAnswer({ twoSided, internals: custody.custody.internals, store: answers, lease, wire: keys.wire,
     publicEndpoint: ENDPOINT, path, requestId, requestBytes, now: () => custody.clock.time });
   const restart = async () => {
     custody.close();

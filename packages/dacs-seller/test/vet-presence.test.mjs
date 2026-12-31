@@ -160,6 +160,8 @@ for (const equivalent of [true, false]) test(`presence presentation checks canon
 
 function mutateAfterHash(mutate, run) {
   const original = String.prototype.normalize;
+  const previousLimit = Error.stackTraceLimit;
+  Error.stackTraceLimit = Math.max(previousLimit, 50);
   let mutated = false;
   String.prototype.normalize = function (form) {
     // Trigger once signingBytesFor starts hashing its copy, before the caller object is read again.
@@ -169,7 +171,10 @@ function mutateAfterHash(mutate, run) {
     }
     return original.call(this, form);
   };
-  try { return { result: run(), mutated }; } finally { String.prototype.normalize = original; }
+  try { return { result: run(), mutated }; } finally {
+    String.prototype.normalize = original;
+    Error.stackTraceLimit = previousLimit;
+  }
 }
 
 test('identityPresentationValid and vetRecordProblem read one plain copy and refuse proxies or changing values', async () => {

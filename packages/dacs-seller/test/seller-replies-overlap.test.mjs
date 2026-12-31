@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { bytes, conflict, next, openReplies } from './helpers/seller-replies-store.mjs';
 import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
+// Load the restart reader before linking any seller modules.
+await import('./helpers/order-revisions.mjs');
+const { bytes, conflict, next, openReplies } = await import('./helpers/seller-replies-store.mjs');
 
 function saveProfile(w, { jobId }) {
   w.db.prepare('INSERT INTO kit_purchase_profiles VALUES (?, ?, ?)').run(jobId, bytes(FIXTURE_PROFILE).toString(), w.clock.time);

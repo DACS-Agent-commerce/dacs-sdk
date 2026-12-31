@@ -28,7 +28,8 @@ function failNextIdentityRead(db, count = 1) {
 }
 
 function signed(wallet, source, changes) {
-  const { presentation, ...bundle } = { ...source, ...changes };
+  const bundle = { ...source, ...changes };
+  delete bundle.presentation;
   const signature = wallet.signBytes(dacs.presentationSignedBytes(bundle)).toString('base64url');
   return { ...bundle, presentation: { kind: 'per-claim', signatures: [{ ref: wallet.claim, signature }] } };
 }

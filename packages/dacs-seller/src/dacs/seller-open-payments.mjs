@@ -246,7 +246,9 @@ export function createOpenPaymentPass({ agent, wire, commands, finishAccepted, t
     }
     if (!wire.store) return;
     const { db } = sellerStoreInternals(wire.store);
-    for (const { job, profile } of db.prepare('SELECT job, profile FROM kit_purchase_profiles').all()) {
+    // Only a two-sided order's saved profile names its modules. An ordinary or unreadable one gives this pass nothing to do.
+    for (const { job, profile } of db.prepare(`SELECT job, profile FROM kit_purchase_profiles
+      WHERE CASE WHEN json_valid(profile) THEN json_type(profile, '$.modules') END IS NOT NULL`).all()) {
       if (kept.has(job) || finished.has(job)) continue;
       assertRunning();
       try { await finishDirect(db, job, profile); }

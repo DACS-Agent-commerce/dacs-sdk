@@ -79,7 +79,7 @@ for (const history of ['activated', 'early']) {
   const name = early ? 'two-sided whole purchase proves a network BEFORE activation'
     : 'two-sided whole purchase at 120350 holds on receipt-not-final';
   test(name, async t => {
-    // The early purchase is complete, with an interrupted payment step (36). The other one stops at its first record.
+    // The early purchase is complete, with an interrupted payment step (36). The other one stops after both check records: neither is final.
     const child = forkPurchase(t, 'counterparty', history, ...(early ? ['36'] : []));
     const proofs = [];
     let stops, refusal;
@@ -93,15 +93,16 @@ for (const history of ['activated', 'early']) {
     assert.equal(exit, 0);
     assert.ok(proofs.length > 0);
     // The seller proves its own record first. In the complete purchase each side proves its own record and the other side's.
+    // Without final results the seller doesn't come to the buyer's record.
     assert.deepEqual([proofs[0].direction, proofs[0].height], ['own', early ? '120250' : '120350']);
     assert.deepEqual([...new Set(proofs.map(({ direction, height }) => direction + ' ' + height))].sort(),
-      early ? ['own 120250', 'own 120252', 'peer 120250', 'peer 120252'] : ['own 120350']);
+      early ? ['own 120250', 'own 120252', 'peer 120250', 'peer 120252'] : ['own 120350', 'own 120352', 'peer 120350']);
     for (const proof of proofs) {
       assert.deepEqual(proof, {
-        direction: early ? proof.direction : 'own', activation: 120348,
+        direction: proof.direction, activation: 120348, height: proof.height,
         ...(early
-          ? { height: proof.height, checkpoint: 120246, state: 'stored', reason: 'verified' }
-          : { height: '120350', checkpoint: 120346, state: 'unknown', reason: 'receipt-not-final', next: 'new-check' }),
+          ? { checkpoint: 120246, state: 'stored', reason: 'verified' }
+          : { checkpoint: 120346, state: 'unknown', reason: 'receipt-not-final', next: 'new-check' }),
       });
     }
     assert.equal(stops[16], '17 session: passed');

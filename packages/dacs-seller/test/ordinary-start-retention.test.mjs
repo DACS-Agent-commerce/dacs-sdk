@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
-import { ordinaryStarts } from './helpers/ordinary-start.mjs';
+import { loadRecoveryStart } from './helpers/seller-recovery-profile.mjs';
+
+await loadRecoveryStart();
+const { FIXTURE_PROFILE } = await import('./helpers/wire-authority-fixture.mjs');
+const { ordinaryStarts } = await import('./helpers/ordinary-start.mjs');
 
 test('a new begin three hours later leaves the earlier ordinary answer, key and report intact', async t => {
   const w = await ordinaryStarts(t);

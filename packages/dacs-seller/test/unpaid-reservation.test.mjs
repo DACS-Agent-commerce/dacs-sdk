@@ -6,16 +6,20 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { DACS_SELLER_HTTP_PATHS as paths } from '@kynesyslabs/dacs/wire';
-import { createContextWorkRegistry } from '../src/dacs/context-work-registry.mjs';
-import { deadRefusedCreate, PASSIVE_RETAINED_READ, provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
-import { createCheckEnd, createSellerVetRowState, createVetAddressEvidence } from '../src/dacs/unpaid-reservation.mjs';
-import { agentFixture, firstPayment } from './helpers/seller-agent-isolated-fixture.mjs';
 import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
-import { job, openWorld, seller } from './helpers/unpaid-reservation-world.mjs';
+// Load the restart reader before linking any seller modules.
+await import('./helpers/order-revisions.mjs');
+const { createContextWorkRegistry } = await import('../src/dacs/context-work-registry.mjs');
+const { deadRefusedCreate, PASSIVE_RETAINED_READ, provenUnsignedAbsence } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
+const { createCheckEnd, createSellerVetRowState, createVetAddressEvidence } = await import('../src/dacs/unpaid-reservation.mjs');
+const { agentFixture, firstPayment } = await import('./helpers/seller-agent-isolated-fixture.mjs');
+const { job, openWorld, seller } = await import('./helpers/unpaid-reservation-world.mjs');
+const { saveTwoSidedAdmission } = await import('./helpers/saved-two-sided-order.mjs');
 
 const id = job();
 const unreadable = () => { throw new Error('unreadable'); };
 const tick = () => new Promise(resolve => setImmediate(resolve));
+const revisions = new URL('./helpers/order-revisions.mjs', import.meta.url).href;
 const child = fileURLToPath(new URL('./helpers/unpaid-reservation-world.mjs', import.meta.url));
 
 function fixture(t, single = false) {
@@ -29,7 +33,7 @@ function fixture(t, single = false) {
     return current;
   };
   const crash = (cut, decision = 'fail') => {
-    const result = spawnSync(process.execPath, [child, directory, cut, decision], { encoding: 'utf8' });
+    const result = spawnSync(process.execPath, ['--import', revisions, child, directory, cut, decision], { encoding: 'utf8' });
     assert.equal(result.signal, 'SIGKILL', result.stderr);
   };
   return { directory, open, crash };
@@ -174,7 +178,7 @@ for (const decision of ['fail', 'indeterminate', 'error']) test('the switch hold
     await assert.rejects(w.reservation().end(job()), { code: 'kit_operation_guard_off' });
     assert.deepEqual(await (await w.recover()).finished, [{ jobId: job(), ok: false, code: 'kit_operation_guard_off' }]);
     w.close();`;
-  const off = spawnSync(process.execPath, ['--input-type=module', '-e', program, f.directory],
+  const off = spawnSync(process.execPath, ['--import', revisions, '--input-type=module', '-e', program, f.directory],
     { cwd: fileURLToPath(new URL('.', import.meta.url)), env: { ...process.env, NODE_OPTIONS: heldNodeOptions() }, encoding: 'utf8' });
   assert.equal(off.status, 0, off.stderr);
   assert.equal(existsSync(join(f.directory, id + '.signed')), false);
@@ -485,6 +489,9 @@ test('a settlement recorded during the evidence read prevents release across res
 test('saved proof cannot replace fresh commitment, payment or send evidence', async t => {
   const f = fixture(t, true);
   f.crash('proof');
+  // An ordinary order ends on its saved proof, as in Phase 0. This one is two-sided.
+  const saved = await f.open(), { buyer, admittedAt } = saved.row(id);
+  saveTwoSidedAdmission(saved.db, id, buyer, admittedAt);
   for (const options of [
     { orderReaders: { retainsCommitmentWork: undefined } },
     { orderReaders: { holdsPayment: unreadable } },

@@ -225,9 +225,13 @@ test('a mixed row or damaged start holds the commitment and payment lookup', asy
 
 test('each walk reads the refresh blocks of its latest saved advance', async t => {
   const reads = [];
-  const nodeSource = { async fetch({ from }) {
-    reads.push(from);
-    const response = { headers: [{ number: from }] };
+  const validators = [];
+  const nodeSource = { async fetch({ ask, from, height }) {
+    if (ask === 'validators') validators.push(height);
+    else { assert.equal(ask, 'blocks'); reads.push(from); }
+    const response = ask === 'validators' ? { validators: [] } : {
+      headers: [{ number: from, contentBytes: JSON.stringify({ validator_set_hash: 'a'.repeat(64) }) }],
+    };
     return { complete: true, reachedTip: false, replies: [{ bytes: Buffer.from(JSON.stringify({ response })) }] };
   } };
   const { wire, work, addBuyer } = open(t, { provider: { nodeSource }, parts: {
@@ -247,6 +251,7 @@ test('each walk reads the refresh blocks of its latest saved advance', async t =
   assert.equal(await wire.agent.listed({ jobId, txHash, blockNumber: 1600, proofStart, onReached: b => progress.push(b) }), false);
   assert.deepEqual(progress, [savedBlock(1500)]);
   assert.deepEqual(reads, [800, 720, 1500, 1440]);
+  assert.deepEqual(validators, [801, 1501]);
 });
 
 test('only the requested hash in its signed block counts and an unanswered lookup is shared for fifteen seconds', async t => {
@@ -269,6 +274,24 @@ test('only the requested hash in its signed block counts and an unanswered looku
   result.resolve({ state: 'listed', txHash, block: block(2) });
   assert.equal(await joined, true);
   assert.equal(calls, 3);
+});
+
+test('the background walk reports a starting node and ends its wait before the next hour', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let asks = 0, ended = null;
+  const nodeSource = { async fetch() { asks++; return { complete: false, decision: { reason: 'evidence-unavailable' }, replies: [{ httpStatus: 503 }] }; } };
+  const catchUp = async ({ read }) => { try { await read(1, 2); } catch (error) { ended = error.message; return { stopped: { reason: 'evidence-unavailable' } }; } };
+  const { wire, log } = open(t, { provider: { nodeSource }, parts: { catchUp } });
+  await wire.recover();
+  const pass = async minutes => { for (let i = 0; i < minutes; i++) { await new Promise(resolve => setImmediate(resolve)); t.mock.timers.tick(60_000); } };
+  await pass(5);
+  assert.deepEqual(log, ['Seller background reading waits for the node to start.']);
+  await pass(55);
+  assert.equal(ended, 'block evidence unavailable');
+  assert.equal(log.at(-1), 'Seller background reading stopped: evidence-unavailable');
+  const total = asks;
+  await pass(10);
+  assert.equal(asks, total);
 });
 
 test('one walk halves only oversized ranges and returns the validator list with the headers', async t => {

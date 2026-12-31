@@ -163,10 +163,14 @@ test('buildListingDraft names the size of a draft over 16,384 canonical bytes', 
   assert.throws(() => build(`test.${'a'.repeat(padding + 1)}`), /^Error: the Listing draft has 16385 canonical bytes/);
 });
 
-test('a signed Listing on chain counts as whole at any size', () => {
-  for (const bytes of [2_000, 16_384, 16_385]) assert.equal(listingModule.isSignedListing(signWith('dacs-listing:v1:', draftOf(bytes))), true);
-  assert.equal(listingModule.isSignedListing({ ...listing, listingVersion: 0 }), false);
-  assert.equal(listingModule.isSignedListing(draftOf(16_385)), false);
+test('a signed Listing on chain counts as whole at any size for a two-sided order, and within the limit for an ordinary one', () => {
+  for (const twoSided of [false, true]) {
+    for (const bytes of [2_000, 16_384, 16_385]) {
+      assert.equal(listingModule.isSignedListing(signWith('dacs-listing:v1:', draftOf(bytes)), { twoSided }), twoSided || bytes < 16_385);
+    }
+    assert.equal(listingModule.isSignedListing({ ...listing, listingVersion: 0 }, { twoSided }), false);
+    assert.equal(listingModule.isSignedListing(draftOf(16_385), { twoSided }), false);
+  }
 });
 
 test('bounded JSON transport marks declared and streamed oversized responses response_byte_limit', async () => {

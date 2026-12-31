@@ -1,20 +1,15 @@
-import { setTimeout as wait } from 'node:timers/promises';
-import { buyerDecisionPorts, saveBuyerCheck, timedRequirement } from './buyer-credential-read.mjs';
+import { buyerDecisionPorts, timedRequirement } from './buyer-credential-read.mjs';
 import { directedPairReader } from '../devnet-demo/agreement-context.mjs';
 import { SellerAgentError } from './seller-agent.mjs';
-import { AsyncLocalStorage } from 'node:async_hooks';
+import { withClosedVetWrite } from './closed-vet-write.mjs';
+export { endedVetWrite } from './closed-vet-write.mjs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { authenticateInCodeRecipeSnapshot, createFsFencedSessionStore, ed25519Verify, publicKeyFromRaw, sha256Hex, vetKey,
-  pinSessionRecipeRegistrySnapshot, recoverSessionRecipeRegistrySnapshot, SESSION_RECIPE_REGISTRY_SNAPSHOT_CHECKPOINT_KEY,
-  CONTROL_PROVED, decidePair, evaluationDigest, ownSide,
-  BASE_REQUIREMENT, compositeVerificationAddress, decodeDemosAnchorReceiptProof, expectedEvaluations, otherSide, possibleRequirements, signedRecord,
-  DACS_STANDARD_PIN, DEMOS_CCI_RESPONSE_LIMITS, canonicalDemosAgentPublicKey, canonicalize, contentHash, domainLinkNotices,
-  ageLimits, inCodeDomainRecipe, ownCredentialClaims, parseCciRecord, readAgeSetting, readCredentials, readListedSocialLinks, unprovenDomainLink } from '@kynesyslabs/dacs';
+import { authenticateInCodeRecipeSnapshot, createFsFencedSessionStore, ed25519Verify, publicKeyFromRaw, sha256Hex, vetKey, pinSessionRecipeRegistrySnapshot, recoverSessionRecipeRegistrySnapshot, SESSION_RECIPE_REGISTRY_SNAPSHOT_CHECKPOINT_KEY, CONTROL_PROVED, decidePair, evaluationDigest, ownSide, BASE_REQUIREMENT, compositeVerificationAddress, decodeDemosAnchorReceiptProof, expectedEvaluations, otherSide, possibleRequirements, signedRecord, DACS_STANDARD_PIN, DEMOS_CCI_RESPONSE_LIMITS, canonicalDemosAgentPublicKey, canonicalize, contentHash, ageLimits, inCodeDomainRecipe, readAgeSetting, readListedSocialLinks } from '@kynesyslabs/dacs';
 import { PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION, admitParticipant, expectParticipant, stillAdmitted } from '@kynesyslabs/dacs/ingress/v1';
 import { EVIDENCE_HARD_LIMITS, catchUp, paymentProgressStatus, startFor } from '@kynesyslabs/dacs/evidence';
-import { replaceFile } from '../devnet-demo/durable-file.mjs';
 import { signRetainedInPass } from '../devnet-demo/wallet-signature-pass.mjs';
+import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { writeDiagnosticLine } from '../seller-diagnostics.mjs';
 import { fetchBoundedJson } from '../util/http.mjs';
 import { prepareSellerAnswer, checkAnswer } from './seller-presentation.mjs';
@@ -26,11 +21,11 @@ import { OWN_LIST_TABLE, createOwnListStore } from './own-list-store.mjs';
 import { readSavedRequestFromDb } from './seller-saved-request.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
 import { settledWithoutContext } from './unpaid-reservation.mjs';
+import { ownLinks, walkReader, count, credentialPorts, decisionRows } from './two-sided-vet-ports.mjs';
 
 const HOUR = 3_600_000;
 const own = Object.freeze({ base: DACS_STANDARD_PIN, revision: PHASE1_PROFILE_REVISION, modules: PHASE1_MODULE_VERSIONS });
 const providers = new WeakMap();
-const closedWrite = new AsyncLocalStorage();
 
 export function bindSellerProvider(context, inputs) {
   if (providers.has(context)) throw new TypeError('seller provider already bound');
@@ -43,12 +38,6 @@ export function sellerPairReader(context) {
 
 export function sellerPolicyDigest(context) {
   return providers.get(context)?.policyDigest ?? null;
-}
-
-// A closed job authorizes just this publication, only while the saved failure is being written.
-export function endedVetWrite(record) {
-  const scope = closedWrite.getStore();
-  return scope?.active === true && scope.hash === contentHash(record) && scope.ended();
 }
 
 function buyerChecks({ db, store, admission, log }) {
@@ -116,122 +105,6 @@ function sellerRegistry(recipes, dataDirectory, now) {
   };
 }
 
-function credentialPorts({ db, now, seller, signal, readIdentity, domainRecipe, provenLink = unprovenDomainLink }) {
-  db.exec(`CREATE TABLE IF NOT EXISTS credential_passes (checked_by TEXT NOT NULL, claim TEXT NOT NULL,
-    method TEXT NOT NULL, valid_until INTEGER NOT NULL, pass TEXT NOT NULL CHECK (length(CAST(pass AS BLOB)) <= 16384),
-    PRIMARY KEY (checked_by, claim, method))`);
-  const select = db.prepare('SELECT pass, valid_until FROM credential_passes WHERE checked_by = ? AND claim = ? AND method = ?');
-  const remove = db.prepare('DELETE FROM credential_passes WHERE checked_by = ? AND claim = ? AND method = ?');
-  const put = db.prepare('INSERT OR REPLACE INTO credential_passes VALUES (?, ?, ?, ?, ?)');
-  function savedPass({ checkedBy, claim, method }) {
-    const row = select.get(checkedBy, claim, method);
-    if (!row) return null;
-    if (row.valid_until < now()) return null;
-    return JSON.parse(row.pass);
-  }
-  return {
-    read: (input) => readCredentials({ ...input, checkedBy: seller }, { listedLinks: account => readIdentity(account, signal),
-      provenLink, domainRecipe, savedPass }),
-    // The admission transaction owns the read and its pass changes together.
-    save({ keep, drop }) {
-      if (!db.inTransaction) throw new TypeError('credential passes need the admission transaction');
-      for (const { claim, method } of drop) remove.run(seller, claim, method);
-      for (const pass of keep) {
-        if (pass.checkedBy !== seller) throw new TypeError('credential pass belongs to another checker');
-        put.run(seller, pass.claim, pass.method, pass.validUntil, JSON.stringify(pass));
-      }
-    },
-  };
-}
-
-// The context admission owns the directed row. Its ordinary patches preserve the
-// rest of the JSON record. Compare that exact record, just like admission.update.
-// No second database commit can separate the decision from its operation id.
-function decisionRows({ db, store, seller, listing, transaction, credentials, buyerCredentials }) {
-  const byJob = db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?');
-  const byKey = db.prepare("SELECT jobId, record FROM kit_context_admissions WHERE json_extract(record, '$.sellerDecision.key') = ?");
-  const put = db.prepare('UPDATE kit_context_admissions SET record = ? WHERE jobId = ? AND record = ?');
-  const requirementHash = sha256Hex(canonicalize(listing.buyerRequirement));
-  const changed = () => { throw Object.assign(new Error('Seller decision changed'), { code: 'vet.record_changed' }); };
-  // An admission that keeps the buyer's date reads it back before signing. It is saved in the same record.
-  const dated = typeof transaction.recheckBuyer === 'function';
-  let saving;
-
-  function check(jobId, record) {
-    const { sellerDecision: { key, row, read, digest } } = record;
-    if (record.jobId !== jobId || record.seller !== seller || key !== vetKey(seller, jobId) ||
-        row.evaluator !== seller || row.body.jobId !== jobId || row.operationId !== record.vetOperationId ||
-        row.body.evaluatedParty !== record.vetPresenters.buyer || row.body.requirementHash !== requirementHash ||
-        read.jobId !== jobId || read.bundleHash !== row.body.bundleHash || !count(read.judgedAt) ||
-        !Array.isArray(read.credentials) || digest !== sha256Hex(canonicalize({ row, read }))) changed();
-    return record.sellerDecision;
-  }
-
-  function save({ checkedBy, requirementHash: hash, answer }) {
-    if (!saving || saving.read || checkedBy !== seller || hash !== requirementHash) changed();
-    const { read, keep } = answer;
-    for (const pass of keep) {
-      if (pass.readFor !== read.jobId || !count(pass.validUntil) || !read.credentials.some(c =>
-        c.controlled === true && c.claim === pass.claim && c.method === pass.method && c.standing === 'checked' &&
-        c.decision === 'pass' && c.validUntil === pass.validUntil)) changed();
-    }
-    saving.read = structuredClone(read);
-    db.prepare('DELETE FROM credential_passes WHERE checked_by = ? AND valid_until < ?').run(seller, read.judgedAt);
-    credentials.save(answer);
-  }
-  function buyerDate(record, { jobId }, decision) {
-    const opening = db.prepare('SELECT policy_digest FROM kit_saved_requests WHERE job = ?').get(jobId);
-    const job = opening?.policy_digest === buyerCredentials.policyDigest ? store.challenges.jobBinding(jobId) : null;
-    return saveBuyerCheck(buyerCredentials, record, job, record.vetOperationId, decision);
-  }
-  function keepVetOperation(jobId, operationId, decision) {
-    if (decision) save(decision);
-    if (!saving || saving.operationId || saving.read?.jobId !== jobId || !operationId) changed();
-    saving.operationId = operationId;
-    saving.decision = decision;
-  }
-  const update = db.transaction((key, change) => {
-    const found = byKey.get(key);
-    const prior = found && JSON.parse(found.record);
-    const current = prior ? check(found.jobId, prior) : null;
-    const pending = {};
-    let row;
-    saving = current ? null : pending;
-    try { row = change(current ? structuredClone(current.row) : null); }
-    finally { saving = null; }
-    if (row === undefined) {
-      if (pending.read || pending.operationId) changed();
-      return current?.row ?? null;
-    }
-    const jobId = row.body.jobId;
-    const before = found ?? byJob.get(jobId);
-    const record = prior ?? JSON.parse(before.record);
-    if (!current) {
-      if (!['admitted', 'running'].includes(record.state) || record.vetOperationId !== null ||
-          record.sellerDecision !== undefined || pending.operationId !== row.operationId) changed();
-      record.vetOperationId = pending.operationId;
-      if (dated && pending.decision) Object.assign(record, buyerDate(record, row.body, pending.decision));
-    }
-    const read = current ? current.read : pending.read;
-    record.sellerDecision = { key, row, read, digest: sha256Hex(canonicalize({ row, read })) };
-    check(jobId, record);
-    if (put.run(JSON.stringify(record), jobId, before.record).changes !== 1) changed();
-    return row;
-  });
-  const rows = {
-    update: update.immediate,
-    entries() {
-      return db.prepare("SELECT jobId, record FROM kit_context_admissions WHERE json_extract(record, '$.vetOperationId') IS NOT NULL")
-        .all().map(({ jobId, record }) => {
-          try { return [vetKey(seller, jobId), check(jobId, JSON.parse(record)).row]; }
-          catch { return [vetKey(seller, jobId), null]; }
-        });
-    },
-  };
-  return { rows, save, admission: { vetOperation: transaction.vetOperation, keepVetOperation },
-    credentialRead: jobId => check(jobId, JSON.parse(byJob.get(jobId).record)).read };
-}
-
 function identityReader({ node, fetchImpl }) {
   return async (account, signal) => {
     const answer = await fetchBoundedJson(node, { method: 'POST', timeoutMs: 10_000, expectedOrigin: new URL(node).origin,
@@ -240,71 +113,6 @@ function identityReader({ node, fetchImpl }) {
       fetchImpl: (url, init) => fetchImpl(url, { ...init, signal: AbortSignal.any([signal, init.signal]) }) });
     if (answer?.result !== 200 || readListedSocialLinks(account, answer) === null) throw new Error('identity record unavailable');
     return answer;
-  };
-}
-
-function ownLinks({ dataDirectory, readIdentity, seller, chosen, signal, now, log }) {
-  const account = Buffer.from(canonicalDemosAgentPublicKey(seller)).toString('hex');
-  let current = Object.freeze([]);
-  async function refresh() {
-    const record = await readIdentity(account, signal);
-    signal.throwIfAborted();
-    const claims = ownCredentialClaims({ account, record, chosen });
-    const links = claims.flatMap(({ metadata }) => {
-      const domain = metadata?.demosGcrDomain;
-      return domain ? [{ host: domain.hostname, recordedAt: domain.recordedAt }] : [];
-    });
-    // An undated link cannot go in the bundle, but still needs a notice.
-    const missing = new Set(chosen.filter(ref => typeof ref === 'string' && ref.startsWith('domain:')));
-    for (const { host } of links) missing.delete('domain:' + host);
-    if (missing.size && record) {
-      for (const { platform, ref } of parseCciRecord(seller, record).web2) {
-        if (platform === 'domain' && missing.delete(ref)) links.push({ host: ref.slice('domain:'.length), recordedAt: null });
-      }
-    }
-    const messages = domainLinkNotices(links, now());
-    await replaceFile(join(dataDirectory, 'domain-links.json'), JSON.stringify(links));
-    current = claims;
-    for (const message of messages) log(message);
-  }
-  return { refresh, claims: () => current };
-}
-
-function walkReader(source, signal, background = false) {
-  async function question(ask) {
-    signal.throwIfAborted();
-    let answer = await source.fetch(ask, { signal });
-    // Payment reads keep their original bounds. Only background work waits on 503.
-    for (let delay = 1000; background && !answer.complete && answer.replies?.[0]?.httpStatus === 503;
-      delay = Math.min(delay * 2, 60_000)) {
-      await wait(delay, undefined, { signal });
-      signal.throwIfAborted();
-      answer = await source.fetch(ask, { signal });
-    }
-    if (!answer.complete) {
-      if (ask.ask === 'blocks' && answer.decision?.reason === 'input-too-large' && ask.count > 2) {
-        return question({ ...ask, count: Math.max(2, Math.floor(ask.count / 2)) });
-      }
-      throw new Error('block evidence unavailable');
-    }
-    const { response } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(answer.replies[0].bytes));
-    return { response, reachedTip: answer.reachedTip };
-  }
-  return async (from, count, refresh = []) => {
-    const { response, reachedTip } = await question({ ask: 'blocks', from, count });
-    const blocks = response.headers, validatorLists = [], seen = new Set(), refreshBlocks = [];
-    // The verifier also needs the list that the last block names.
-    for (const block of blocks) {
-      const hash = JSON.parse(block.contentBytes).validator_set_hash;
-      if (seen.has(hash)) continue;
-      seen.add(hash);
-      const validators = await question({ ask: 'validators', height: block.number + 1 });
-      validatorLists.push(validators.response.validators);
-    }
-    for (const { height } of refresh) {
-      if (height < from) refreshBlocks.push((await question({ ask: 'blocks', from: height, count: 1 })).response.headers[0]);
-    }
-    return { blocks, validatorLists, refreshBlocks, reachedTip };
   };
 }
 
@@ -420,7 +228,7 @@ function blockChecks({ db, chain, signing, nodeSource, signal, track, log, now, 
   async function refresh() {
     const from = startFor(chain, signing, readStart());
     let refreshBlocks = from.refreshBlocks;
-    const backgroundRead = walkReader(nodeSource, signal, true);
+    const backgroundRead = walkReader(nodeSource, signal, () => log('Seller background reading waits for the node to start.'));
     const result = await walk({ start: from, signal, read: (height, count) => backgroundRead(height, count, refreshBlocks),
       async save(block) {
         signal.throwIfAborted();
@@ -457,8 +265,6 @@ function blockChecks({ db, chain, signing, nodeSource, signal, track, log, now, 
   }
   return { refresh, proofStart, listed, recordStart, recordReached, recordProven: holdRecord };
 }
-
-const count = value => Number.isSafeInteger(value) && value >= 0;
 function missingProof(part) {
   throw Object.assign(new TypeError('seller record proof missing ' + part), { code: 'two_sided_' + part + '_missing' });
 }
@@ -586,17 +392,18 @@ function sellerRecordPorts({ vetStore, seller, anchor, runCreate, signBytes, sig
     if (matches.length !== 1 || !matches[0][1].body?.jobId) throw new Error('seller record unavailable');
     const lane = 'job-' + matches[0][1].body.jobId;
     const currentAuthorization = () => { signal.throwIfAborted(); lastCheck(); return true; };
-    return signRetainedInPass({ runCreate, operationId, lane, operationClass: 'job-create', currentAuthorization }, async () => {
+    return signRetainedInPass({ runCreate, operationId, lane, operationClass: 'job-create', currentAuthorization, twoSided: true }, async () => {
       currentAuthorization();
       return Buffer.from(await signBytes(bytes)).toString('base64url');
     });
   }
-  async function write({ logicalAddress, record, lastCheck }, recoverOnly = false) {
+  async function write({ logicalAddress, record, lastCheck, signal: callSignal }, recoverOnly = false) {
+    const readSignal = callSignal ? AbortSignal.any([signal, callSignal]) : signal;
     const artifactKind = 'CompositeVerificationRecord';
     const input = { logicalAddress, artifactKind, fresh: true };
     const failed = record.overallDecision !== 'pass', job = failed ? '/' + record.jobId : record.jobId;
     recordProven(job, 0, failed, !recoverOnly);
-    let read = await anchor.readRetained({ ...input, proofOfNoIntent: true }, { resend: false });
+    let read = await anchor.readRetained({ ...input, proofOfNoIntent: true }, { resend: false, signal: readSignal });
     if (read?.status !== 'present') {
       if (recoverOnly || !isProvenUnsignedAbsence(read)) return null;
       const scope = { hash: contentHash(record), active: true, ended: () => ended(record) };
@@ -608,14 +415,14 @@ function sellerRecordPorts({ vetStore, seller, anchor, runCreate, signBytes, sig
       };
       authorize();
       try {
-        read = await closedWrite.run(scope, () => anchor.publish({ logicalAddress, artifactKind, artifact: record,
+        read = await withClosedVetWrite(scope, () => anchor.publish({ logicalAddress, artifactKind, artifact: record,
           awaitInclusion: true, authorize, authorizeSigning: authorize, currentAuthorization: authorize, operationClass: 'job-create' }));
       } finally { scope.active = false; }
     }
-    if (record.signature?.signer !== seller || !await provenRead(read, { logicalAddress, record, stored, signal })) return null;
+    if (record.signature?.signer !== seller || !await provenRead(read, { logicalAddress, record, stored, signal: readSignal })) return null;
     const { receipt } = read;
     const verdict = await anchor.verifyReceipt({ ...input, receipt, artifact: record, verifier: seller });
-    if (signal.aborted || verdict !== 'valid') return null;
+    if (readSignal.aborted || verdict !== 'valid') return null;
     recordProven(job, failed ? 3 : 1);
     return receipt;
   }
@@ -716,6 +523,14 @@ export function wireTwoSidedHost({ context, db, store, dataDirectory, seller, li
     }
     recordProven(jobId, 0, true, true);
   }
+  async function checkUnsigned(jobId, buyer) {
+    const logicalAddress = compositeVerificationAddress(jobId, buyer);
+    const read = await inputs.anchor.readRetained({ logicalAddress, artifactKind: 'CompositeVerificationRecord',
+      fresh: true, proofOfNoIntent: true }, { resend: false });
+    if (!isProvenUnsignedAbsence(read)) return false;
+    purchaseOpen(jobId);
+    return true;
+  }
   const replies = createSellerReplies();
   const peer = counterpartyPorts({ inputs, admission, seller, signal, stored: storage.peer, recordProven, now });
   let directedVet, reservation, endCheck, vetRowState, decisions, ownPorts, registry;
@@ -746,7 +561,7 @@ export function wireTwoSidedHost({ context, db, store, dataDirectory, seller, li
     provider.bindCounterparty({ ...peer,
       counterparty: replies.counterparty, directedVet, endCheck, readRegistry: jobId => registry(jobId, true), ownCredentialClaims: links.claims });
     // The answer is staged during the first decision. Its mark then saves it with the date and the operation id.
-    return { directedVet, endCheck, credentials: decision.credentials, registry, BASE_REQUIREMENT };
+    return { directedVet, endCheck, credentials: decision.credentials, registry, BASE_REQUIREMENT, checkUnsigned };
   }
   async function recover() {
     const recovery = await recoverSellerVetAtStartup({ admission: admission(), directedVet, track, stopped: () => signal.aborted || stopped(),
@@ -811,6 +626,7 @@ export function wireTwoSidedHost({ context, db, store, dataDirectory, seller, li
   }
   // Same key and descriptor as agreement-context's partyVetState. Never search another job for an answer.
   async function readVetPair({ jobId, evaluations, context, buyerBundle, sellerBundle, buyerChallenge }, limits) {
+    assertKitOperationAdmitted('twoSidedHost.readVetPair');
     const fail = () => { throw new SellerTransportError('PROFILE-JOB-HELD', 503); };
     const same = (left, right) => canonicalize(left) === canonicalize(right);
     const key = 'party-vet/' + sha256Hex(canonicalize([seller, jobId]));
@@ -850,8 +666,10 @@ export function wireTwoSidedHost({ context, db, store, dataDirectory, seller, li
 
     // Authenticate the seller's retained CREATE without publishing. Only observation times may differ.
     const identity = receipt => {
-      const { observedAt, evidence, ...fields } = receipt;
-      const { nativeRead: { observedAt: readTime, ...nativeRead }, ...proof } = decodeDemosAnchorReceiptProof(receipt);
+      const fields = { ...receipt };
+      for (const name of ['observedAt', 'evidence']) delete fields[name];
+      const { nativeRead: read, ...proof } = decodeDemosAnchorReceiptProof(receipt), nativeRead = { ...read };
+      delete nativeRead.observedAt;
       return { fields, proof, nativeRead };
     };
     limits.signal.throwIfAborted();
@@ -861,7 +679,7 @@ export function wireTwoSidedHost({ context, db, store, dataDirectory, seller, li
     const cleanup = () => limits.signal.removeEventListener('abort', onAbort);
     const peerRead = Promise.resolve().then(() => peer.receiptOf(kept.counterpartyRecord, peerAbort.signal));
     peerRead.catch(() => {});
-    const ownRead = Promise.resolve().then(() => ownPorts.recover({ logicalAddress: input.buyer.vetRecordRef.anchor.locator, record }));
+    const ownRead = Promise.resolve().then(() => ownPorts.recover({ logicalAddress: input.buyer.vetRecordRef.anchor.locator, record, signal: limits.signal }));
     const [ownResult] = await Promise.allSettled([ownRead]);
     if (limits.signal.aborted || ownResult.status === 'rejected') {
       peerAbort.abort();

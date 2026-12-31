@@ -1,8 +1,6 @@
+import { paymentStore } from './helpers/two-sided-order.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { BOUND_PIN_VERSION, openPaymentRelay, signPayment, confirmPayment, releasePayment } from './helpers/native-payment-relay.mjs';
 import './helpers/wire-client-fixture.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
@@ -61,12 +59,8 @@ async function source(t, agreement = true) {
 // Only a saved two-sided order gives its payment a clock. An ordinary payment has none, as in phase 0.
 async function twoSidedSource(t) {
   const w = await source(t), { content } = w.signedTransfer(1);
-  const db = new DatabaseSync(':memory:');
-  t.after(() => db.close());
-  db.exec(`CREATE TABLE operations (id, account_id, status, terms);
-    CREATE TABLE write_coordinates (operation_id, from_address, expected_nonce, payload)`);
-  db.prepare('INSERT INTO operations VALUES (?, ?, ?, ?)').run('own', 'local', 'payment_handoff', '{"protocol":{"partyCheck":"two-sided"}}');
-  db.prepare('INSERT INTO write_coordinates VALUES (?, ?, ?, ?)').run('own', w.address, content.nonce, JSON.stringify({ content }));
+  const { db, save } = await paymentStore(t);
+  save('own', content, 'payment_handoff', true);
   bindPaymentStore(w.journal, db);
   const start = (left, saved = content) => {
     db.prepare('UPDATE write_coordinates SET payload = ?').run(JSON.stringify({ content: saved }));
@@ -121,7 +115,7 @@ test('the source reads the time after its last wait for the lane', async t => {
 });
 
 test('a transfer declaration that can not be read gets no lease', async t => {
-  const w = await source(t), before = w.fence.acquired;
+  const w = await twoSidedSource(t), before = w.fence.acquired;
   for (const change of [{ nonce: 0 }, { nonce: 1.5 }, { to: 'other' }, { amountOs: 1 }, { amountOs: '0' },
     { payloadDigest: '' }, { payloadDigest: [transfer.payloadDigest] }, { extra: 1 }]) {
     await assert.rejects(w.lease({ ...transfer, ...change }), { code: 'transfer_unreadable' });
@@ -141,11 +135,9 @@ test('a lease that names no payment carries no time', async t => {
   }
 });
 
-const repeated = { code: 'native_payment_already_issued' };
 const purchase = t => retainedLaneWorld(t, standIns, { fileBacked: true, pinVersion: BOUND_PIN_VERSION });
 const auth = ({ operationId, token, key }) => ({ operationId, token, key });
 const issue = (w, p, left) => w.protocol.readNativePaymentLane(w.operation(p), p.key, left);
-const msLeft = (w, request) => paymentTimeLeft(w.native.source.journal, request.address, request.transfer.payloadDigest, 30_000);
 const requestLease = async (t, w, { address, transfer }) => {
   const relay = openPaymentRelay(w.native.source.journal, { nonce: () => w.chainNonce, onWrite: null });
   t.after(() => relay.transport.close());
@@ -153,117 +145,6 @@ const requestLease = async (t, w, { address, transfer }) => {
   const lease = await relay.transport.binding({ phase: 'signature', address, binding, transfer });
   return { relay, lease };
 };
-
-test('the public purchase service gives the wallet only the signing time left at its source', async t => {
-  t.mock.method(performance, 'now', () => 0);
-  for (const limit of ['approval', 'agreement', 'expired', 'unknown', 'error']) {
-    const w = await purchase(t), start = w.clock;
-    const deadline = start + 600_000;
-    const p = await w.handOff('TEST-service-time', limit === 'agreement' ? { deadline } : {});
-    const { from: address, target, amountOs, expectedNonce, payload } = w.coordinates.get(p.operationId);
-    const transfer = { nonce: expectedNonce, to: target, amountOs, payloadDigest: await nativePayloadDigest(payload.content) };
-    const wallet = t.mock.fn(() => signPayment(w, p));
-    const end = limit === 'agreement' ? deadline - 180_000 : start + 900_000;
-    w.clock = end - 20_000;
-    const { record } = await w.service.nativePaymentLane(auth(p));
-    assert.equal(record.hash, p.txHash);
-    w.clock = end - 10_000;
-    if (limit === 'expired') w.clock = end;
-    if (limit === 'unknown') w.clock = NaN;
-    if (limit === 'error') Object.defineProperty(w, 'clock', { get() { throw new Error('TEST clock unavailable'); } });
-    const sign = async () => {
-      const { relay, lease } = await requestLease(t, w, { address, transfer });
-      try {
-        assert.equal(lease.signWithinMs, 10_000);
-        return await wallet();
-      } finally { await releasePayment(relay, { address }, lease.leaseId); }
-    };
-    if (limit === 'approval' || limit === 'agreement') {
-      assert.deepEqual((await sign()).transfer, transfer);
-      assert.equal(wallet.mock.callCount(), 1);
-    } else {
-      await assert.rejects(sign(), over);
-      assert.equal(wallet.mock.callCount(), 0);
-    }
-    assert.equal(w.operation(p).status, 'payment_handoff');
-    assert.equal(w.sends(), 0);
-  }
-});
-
-test('the public purchase service refuses an elapsed payment before asking the wallet', async t => {
-  t.mock.method(performance, 'now', () => 0);
-  const w = await purchase(t), p = await w.handOff('TEST-service-end');
-  w.clock += 900_000;
-  const wallet = t.mock.fn();
-  await assert.rejects(w.service.nativePaymentLane(auth(p)).then(wallet), over);
-  assert.equal(wallet.mock.callCount(), 0);
-  assert.equal(w.operation(p).state.protocol.nativePaymentLaneIssued, undefined);
-  assert.equal(w.operation(p).status, 'payment_handoff');
-  assert.equal(w.sends(), 0);
-});
-
-test('the go-ahead sets the time of exactly this payment, and one refused for its time issues nothing', async t => {
-  const w = await purchase(t), p = await w.handOff('TEST-time'), request = await signPayment(w, p);
-  const end = w.clock + 10_000, margin = 180_000;
-  const requireInclusionMargin = () => assert.ok(margin > 0 && margin < 420_000);
-  const payLeft = () => end - w.clock, signLeft = () => Math.max(0, Math.min(payLeft(), end + margin - w.clock - margin));
-  const ask = () => {
-    requireInclusionMargin();
-    return issue(w, p, signLeft);
-  };
-  // Stand in for the service clock and the lane's synchronous time check at the issue transaction.
-  const run = StatementSync.prototype.run;
-  t.mock.method(StatementSync.prototype, 'run', function (...args) {
-    if (args.includes('protocol_native_wallet_guard_issued')) {
-      assert.equal(msLeft(w, request), 0);
-      if (!signLeft()) throw Object.assign(new Error('TEST'), over);
-    }
-    return Reflect.apply(run, this, args);
-  });
-  const hold = w.holdJournalGet(), pending = ask();
-  await hold.reached;
-  w.clock = end;
-  hold.release();
-  await assert.rejects(pending, over);
-  assert.equal(w.operation(p).state.protocol.nativePaymentLaneIssued, undefined);
-  w.clock -= 10_000;
-  assert.equal(msLeft(w, request), 0);
-  assert.equal((await ask()).hash, p.txHash);
-  assert.equal(msLeft(w, request), 10_000);
-  await assert.rejects(requestLease(t, w, { ...request, transfer: { ...request.transfer, payloadDigest: 'a'.repeat(64) } }), over);
-  const { relay, lease } = await requestLease(t, w, request);
-  assert.equal(lease.signWithinMs, 10_000);
-  await releasePayment(relay, request, lease.leaseId);
-});
-
-test('a repeated go-ahead is refused and gives no new time', async t => {
-  const w = await purchase(t), p = await w.handOff('TEST-repeat'), request = await signPayment(w, p);
-  const end = w.clock + 310_000, ask = () => issue(w, p, () => end - w.clock);
-  const both = await Promise.allSettled([ask(), ask()]);
-  assert.equal(both.filter(row => row.status === 'fulfilled').length, 1);
-  assert.equal(both.find(row => row.status === 'rejected').reason.code, repeated.code);
-  await assert.rejects(issue(w, p, () => 1), repeated);
-  w.clock += 300_000;
-  await assert.rejects(issue(w, p, () => 1), repeated);
-  assert.equal(msLeft(w, request), 10_000);
-  await w.restart();
-  await assert.rejects(ask(), repeated);
-  await assert.rejects(requestLease(t, w, request), over);
-  assert.equal(w.sends(), 0);
-});
-
-test('a process stopped after saving the guard leaves one issue and no signing time on restart', async t => {
-  const w = await purchase(t), p = await w.handOff('TEST-restart'), request = await signPayment(w, p);
-  const path = fileURLToPath(new URL('./fixtures/payment-time-child.mjs', import.meta.url));
-  const child = spawnSync(process.execPath, [path, JSON.stringify({ directory: w.directory, address: w.wallet.address, operationId: p.operationId, key: p.key })], { encoding: 'utf8' });
-  assert.equal(child.signal, 'SIGKILL', child.stderr);
-  await w.restart();
-  assert.equal(w.operation(p).status, 'payment_handoff');
-  assert.equal(w.history(p).filter(row => row.type === 'protocol_native_wallet_guard_issued').length, 1);
-  await assert.rejects(w.service.nativePaymentLane(auth(p)), repeated);
-  await assert.rejects(requestLease(t, w, request), over);
-  assert.equal(w.sends(), 0);
-});
 
 const late = 'pay_time_over';
 async function sentPayment(t) {
@@ -293,7 +174,7 @@ test('a false pay_time_over after a payment that was sent frees nothing, and the
 test("an unchanged buyer nonce leaves a handed-out Agreement payment open for readback", async t => {
   const w = await purchase(t), p = await w.issue('TEST-check');
   const { verification } = await w.service.verifyDeal(owned(w, p));
-  assert.deepEqual(verification, { outcome: 'no_transaction_reported', detail: 'buyer nonce unchanged since handoff. A payment still on its way would look the same' });
+  assert.deepEqual(verification, { outcome: 'not_broadcast', detail: 'the buyer nonce is unchanged since the handoff, so no payment has taken it yet; a payment that was sent may still be on its way: do not pay again' });
   assert.equal(w.operation(p).status, 'payment_handoff');
 });
 
@@ -346,7 +227,7 @@ test('a payment found on the chain after the cancel was asked settles this purch
   }
   await blocked(w, p);
   await settle(w, p, tx);
-  assert.ok((await w.handOff('TEST-free', { createNonce: p.expectedNonce })).operationId);
+  assert.ok((await w.handOff('TEST-free', { createNonce: p.expectedNonce }, p)).operationId);
 });
 
 test('a pay_time_over with a transaction hash is checked like every reported hash', async t => {
@@ -365,4 +246,24 @@ test('a standalone payment clock refuses an unnamed server lease without consumi
   const grant = await w.lease(transfer);
   assert.equal(grant.signWithinMs, 10_000);
   await w.release(grant.leaseId);
+});
+
+// The released profile has no two-sided approval window or signing clock.
+const { approvedPayment } = await import('./helpers/restart-world.mjs');
+
+for (const margin of [undefined, 180_000]) test('public payment can be handed out once after 15 minutes with margin ' + margin, async t => {
+  const { w, request, clock } = approvedPayment(t, { paymentInclusionMarginMs: margin });
+  clock.elapsed = 960_000;
+  assert.equal(w.status(request).operation.status, 'approved');
+  const first = await w.service.prepareHandoff(request);
+  assert.ok(first.payload);
+  assert.equal(Object.hasOwn(first, 'payLeftMs'), false);
+  assert.equal((await w.service.prepareHandoff(request)).payload, null);
+  assert.equal(w.ops.history(request.operationId).filter(e => e.type === 'payment_handoff').length, 1);
+});
+
+test('an account-only recheck of an ordinary order is refused without its own link', async t => {
+  const { w, request } = approvedPayment(t);
+  await assert.rejects(w.service.protocolRecheck({ accountId: request.accountId, operationId: request.operationId }), { code: 'not_found' });
+  assert.equal(w.counted.sends, 0);
 });

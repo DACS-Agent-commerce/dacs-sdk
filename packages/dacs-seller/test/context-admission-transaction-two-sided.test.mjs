@@ -5,24 +5,19 @@
 import test from 'node:test';
 import Database from 'better-sqlite3';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+
 import { createHash, createPrivateKey, createPublicKey } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+
 // The stored PROFILE below includes the private module tuple. Use the same
 // build on both sides of a restart, with all startup checks still installed.
 await import('../../../test/wire/privateProfile.mjs');
-const { canonicalize, compositeVerificationAddress, generateCanonicalJobId, identityBundleHash } = await import('@kynesyslabs/dacs');
-const { DACS_SELLER_HTTP_PATHS, TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION, inspectWireOperation, openWireRequestJournal,
-  completeWireEffect, wireOperationBinding, wireOperationId } = await import('@kynesyslabs/dacs/wire');
-const { journalStore, reserveEffect } = await import('../../../dist/wire/journal.js');
+const { canonicalize, generateCanonicalJobId, identityBundleHash } = await import('@kynesyslabs/dacs');
+const { DACS_SELLER_HTTP_PATHS, TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION, wireOperationBinding, wireOperationId } = await import('@kynesyslabs/dacs/wire');
+
 const { SELLER_PROFILE, SESSION_CHALLENGE_LIFETIME_MS } = await import('../src/dacs/session-admission.mjs');
-const { createSellerContextAdmission, parsePolicyLedger, releaseSellerContextHolds } = await import('../src/devnet-demo/operator-approval.mjs');
-const { createContextAttempt } = await import('../src/dacs/seller-context-attempt.mjs');
-const { SellerTransportError } = await import('../src/dacs/seller-transport-auth.mjs');
-import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const T0 = Date.UTC(2026, 9, 27, 12), HOUR = 3600000, POLICY_MS = 10000;
 const hash = text => createHash('sha256').update(String(text)).digest('hex');
@@ -31,26 +26,19 @@ const claim = seed => {
   const key = createPrivateKey({ key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.alloc(32, seed)]), format: 'der', type: 'pkcs8' });
   return 'did:demos:agent:' + createPublicKey(key).export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex');
 };
-const BUYER = claim(1), SELLER = claim(2), OTHER = claim(4), EQUIVALENT_BUYER = `${BUYER}?jurisdiction=GB`;
+const BUYER = claim(1), SELLER = claim(2);
 const PIN = { listingId: 'tp1-vector-listing', version: 1, contentHash: hash('contracts-vector-listing') };
 const PROFILE = Object.freeze({ modules: TESTNET_PROFILE_TP1.tuple, recordWrites: 'before-agreement/v1', id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION,
   chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion });
 const outcome = { status: 200, text: ' {"disposition":"present","fixture":true} ' };
 // What the sink answers for a context: the scope the row names, and each party's Vet record reference.
 const SCOPE = { agreement: 'context-scope-vector' };
-const vetRef = tag => ({ vetRecordRef: { anchor: { kind: 'storage-program', locator: `vet-${tag}` }, contentHash: hash(tag) } });
-const presented = (jobId, input = {}, scope = SCOPE) => ({ status: 200, text: JSON.stringify({ disposition: 'present', value: { scope, input: { jobId, buyer: vetRef('buyer'), seller: vetRef('seller'), ...input } } }) });
+
 // The agent stores a Vet non-pass as a 200 context answer (transportOutcome does not count that code as a rejection).
-const nonPass = { status: 200, text: JSON.stringify({ disposition: 'rejected', reason: 'buyer Vet decision: fail', code: 'party_vet_non_pass', errorClass: 'permanent' }) };
-const deferred = () => {
-  let resolve;
-  const promise = new Promise((done) => { resolve = done; });
-  return { promise, resolve };
-};
-const flush = () => new Promise(resolve => setImmediate(resolve));
-let createContextAdmissionTransaction, createPurchaseCapacity, admissionTransactionInternals, admissionRecordReader, sellerStoreInternals, createSellerTransportStore, importFailure;
+
+let createContextAdmissionTransaction, createPurchaseCapacity, sellerStoreInternals, createSellerTransportStore, importFailure;
 try {
-  ({ createContextAdmissionTransaction, admissionTransactionInternals, admissionRecordReader } = await import('../src/dacs/seller-admission-transaction.mjs'));
+  ({ createContextAdmissionTransaction } = await import('../src/dacs/seller-admission-transaction.mjs'));
   ({ createPurchaseCapacity } = await import('../src/dacs/seller-purchase-capacity.mjs'));
   ({ createSellerTransportStore, sellerStoreInternals } = await import('../src/dacs/seller-transport-auth.mjs'));
   if (typeof sellerStoreInternals !== 'function') throw new Error('sellerStoreInternals is not exported');
@@ -164,18 +152,12 @@ function world(t, config = {}) {
 }
 // The live-begin registry is closure-private (the sweep of P09bb reads it from inside the module); the shipped module hands the same reader
 // of one transaction instance to this package's tests through `admissionTransactionInternals`, and not through the transaction's API.
-const owned = (w, jobId, rev) => admissionTransactionInternals(w.admission).ownedIntent(jobId, rev);
+
 // A policy whose `reserve` for a gated job waits on that job's barrier (and answers its value, default a granted hold).
-function gatedPolicy(w) {
-  const gates = new Map();
-  w.options.policy = { reserve: async request => { w.calls.reserve++; const gate = gates.get(request.jobId); if (gate) { gate.entered.resolve(); return gate.barrier.promise; } return null; },
-    release: async () => { w.calls.release++; } };
-  return jobId => { const gate = { entered: deferred(), barrier: deferred() }; gates.set(jobId, gate); return gate; };
-}
+
 const reject = (promise, code, status) => assert.rejects(promise, { code, ...(status ? { status } : {}) });
 
 async function running(w, p) { await w.admission.begin(p.input); return w.admission.reserveContext(p.input.jobId, w.reserveWire); }
-const openHolds = path => parsePolicyLedger(readFileSync(path, 'utf8')).rows.filter(entry => entry.contextHold && !entry.released).length;
 
 const attachAcceptance = (t, w) => {
   const path = join(w.directory, 'test-acceptance.sqlite');
@@ -235,7 +217,6 @@ test('admission-capability-identity', async t => {
 const drained = (w, jobId) => w.admission.jobEffectMutex(jobId).run(() => {});
 const sweepTwice = async (w, startup = false) => { await w.admission.sweep({ startup }); await w.admission.sweep({ startup: false }); };
 const restart = async w => { w.reopen(); await sweepTwice(w, true); };
-const DIRECT_LIFETIME_MS = 300_000;
 
 test('an accepted admission keeps its owner and allocation until nonpayment is proven', async t => {
   let facts;
@@ -260,50 +241,8 @@ test('an accepted admission keeps its owner and allocation until nonpayment is p
 
 const failedWith = (w, p, code) => assert.equal(w.store.challenges.retained(p.input.nonce).failure.code, code);
 // A row that is running whose context outcome is durable in the wire but not yet settled: the cut falls between D7 and D8a.
-async function crashAfterPublish(w, p, answer) {
-  const capability = await running(w, p);
-  w.cut('before-commit', () => w.row(p.input.jobId).state === 'settled');
-  await assert.rejects(capability.complete(answer), /cut-before-commit/);
-  assert.equal(w.row(p.input.jobId).state, 'running');
-  return capability;
-}
-const COMPLETED_CLASSES = [['success', jobId => presented(jobId)], ['vet-non-pass', () => nonPass], ['other', () => ({ status: 200, text: '{"disposition":"indeterminate"}' })],
-  ['other', jobId => ({ ...presented(jobId), status: 503 })]];
-const ENVELOPE = JSON.stringify({ error: 'party_vet_non_pass', message: 'buyer Vet decision: fail' });
-const presentedWith = (jobId, extra, inValue = false) => {
-  const { value, ...rest } = JSON.parse(presented(jobId).text);
-  return { status: 200, text: JSON.stringify(inValue ? { ...rest, value: { ...value, ...extra } } : { ...rest, value, ...extra }) };
-};
-const OTHER_OUTCOMES = [
-  ['a present answer for another scope', jobId => presented(jobId, {}, { agreement: 'another' })],
-  ['a present answer for another job', () => presented(job(0x99))],
-  ['a present answer without the buyer record', jobId => presented(jobId, { buyer: {} })],
-  ['a present answer without the seller record', jobId => presented(jobId, { seller: { vetRecordRef: null } })],
-  ['a present answer whose two references are empty objects', jobId => presented(jobId, { buyer: { vetRecordRef: {} }, seller: { vetRecordRef: {} } })],
-  ['a present answer whose buyer reference is empty', jobId => presented(jobId, { buyer: { vetRecordRef: {} } })],
-  ['a present answer whose references lack an anchor', jobId => presented(jobId, { buyer: { vetRecordRef: { contentHash: hash('buyer') } }, seller: { vetRecordRef: { contentHash: hash('seller') } } })],
-  ['a present answer whose seller reference has an unknown anchor kind', jobId => presented(jobId, { seller: { vetRecordRef: { anchor: { kind: 'elsewhere', locator: 'x' }, contentHash: hash('seller') } } })],
-  ['a present answer whose buyer reference has a malformed content hash', jobId => presented(jobId, { buyer: { vetRecordRef: { anchor: { kind: 'https', locator: 'x' }, contentHash: 'not-a-hash' } } })],
-  ['a present answer whose seller reference carries an extra key', jobId => presented(jobId, { seller: { vetRecordRef: { ...vetRef('seller').vetRecordRef, extra: true } } })],
-  ['a present answer whose buyer reference names a malformed signer', jobId => presented(jobId, { buyer: { vetRecordRef: { ...vetRef('buyer').vetRecordRef, signer: 'not-a-claim' } } })],
-  ['an absent answer', () => ({ status: 200, text: '{"disposition":"absent"}' })],
-  ['a rejection that is not a Vet non-pass', () => ({ status: 409, text: '{"disposition":"rejected","code":"other_refusal"}' })],
-  ['text that is not JSON', () => ({ status: 200, text: 'not json' })],
-  ['a JSON array', () => ({ status: 200, text: '[]' })],
-  ['a JSON scalar', () => ({ status: 200, text: '7' })],
-  ['JSON null', () => ({ status: 200, text: 'null' })],
-  // The buyer reads a stored response by its status first: a valid body at another status is not the answer the body says.
-  ...[409, 201, 503, '200', undefined].map(status => [`a valid present answer stored with status ${String(status)}`, jobId => ({ ...presented(jobId), status })]),
-  ...[409, 503].map(status => [`a Vet non-pass rejection stored with status ${status}`, () => ({ ...nonPass, status })]),
-  ...[200, 503, 429, 408].map(status => [`the Vet non-pass error envelope stored with status ${status}`, () => ({ status, text: ENVELOPE })]),
-  ['a present answer with an extra top-level key', jobId => presentedWith(jobId, { extra: true })],
-  ['a present answer whose value has an extra key', jobId => presentedWith(jobId, { extra: true }, true)],
-  ['an indeterminate answer that carries the Vet non-pass error', () => ({ status: 200, text: '{"disposition":"indeterminate","error":"party_vet_non_pass"}' })],
-  ['an absent answer that carries the Vet non-pass error', () => ({ status: 422, text: '{"disposition":"absent","error":"party_vet_non_pass"}' })],
-  ['a refusal envelope with another error', () => ({ status: 422, text: '{"error":"other_refusal"}' })],
-];
+
 // The Vet non-pass error envelope of the statuses the buyer reads as a refusal, at both ends of the range.
-const ENVELOPE_NON_PASS = [409, 422, 400, 499].map(status => ['vet-non-pass', () => ({ status, text: ENVELOPE }), `the Vet non-pass error envelope stored with status ${status}`]);
 
 test('P09b-T35 a D4 acceptance hook that refuses compensates exactly as D4\'s limit race (challenge `failed` with its code, hold released); one that succeeds commits with the acceptance; a crash inside D4 leaves neither', async t => {
   const refused = world(t), p = refused.prepare(), refusedCount = attachAcceptance(t, refused);
@@ -325,20 +264,8 @@ test('P09b-T35 a D4 acceptance hook that refuses compensates exactly as D4\'s li
 });
 
 // Moves the mocked clock on in steps until `promise` settles, letting every pending turn run between steps; fails if it never settles.
-async function driveUntil(t, promise, stepMs = 1000) {
-  let done = false; promise.then(() => { done = true; }, () => { done = true; });
-  for (let step = 0; step < 200 && !done; step++) { await flush(); t.mock.timers.tick(stepMs); }
-  await flush(); assert.equal(done, true, 'the call settled within the mocked deadlines');
-  return promise;
-}
-const killedAtTheHoldLine = async (w, p) => {
-  w.control.beforeReserve = () => { w.control.killed = true; w.db.close(); return null; };
-  await assert.rejects(w.admission.begin(p.input), Error); w.control.beforeReserve = null; w.reopen();
-};
 
 // K11: every entry that reaches the wire, the journal or the policy refuses while the guard is off, before it takes the job lease.
-const guard = await import('../src/kit-operation-guard.mjs');
-const guardOff = (promise, entry) => assert.rejects(promise, { code: 'kit_operation_guard_off', entry });
 
 // D21: accounting sees durable K1 rows before any purchase tuple exists, as well as after restart.
 const accountingInput = (jobId, path, buyer = BUYER) => {
@@ -396,24 +323,10 @@ test('a retired context still needs positive nonpayment proof after its live ses
   check(true);
 });
 
-
 // Exercise the claiming boundaries against the same fresh-store contract.
-const PROPOSALS = '/dacs/v1/agreements/proposals';
+
 // Two buyers with an open challenge for one job: the ledger issues the first, and the second is inserted beside it.
-const claimPair = w => {
-  const first = w.store.challenges.issue({ jobId: job(0x11), buyer: BUYER }, hash('challenge-scope')), second = { sessionNonce: hash('second challenge') };
-  w.db.prepare(`INSERT INTO kit_challenges (nonce, jobId, buyer, challengeScopeHash, issuedAt, expiresAt, state)
-    SELECT ?, jobId, ?, challengeScopeHash, issuedAt, expiresAt, state FROM kit_challenges WHERE nonce = ?`).run(second.sessionNonce, OTHER, first.sessionNonce);
-  return [w.prepare(0x11, BUYER, { issued: first }), w.prepare(0x11, OTHER, { issued: second })];
-};
-const claimAt = (w, boundary, input, buyer = input.buyer) => {
-  if (boundary === 'admission') return w.admission.begin(input);
-  const args = accountingInput(input.jobId, PROPOSALS, buyer);
-  args.payload.nonce = hash(input.jobId + buyer);
-  return w.store.reservationAccounting.reserveAccounted({ ...args, checked: { body: {}, reserve: async () => ({ state: 'new' }) } });
-};
-const workSnapshot = w => Object.fromEntries(['peer_jobs', 'peer_effects', 'kit_context_admissions', 'kit_purchase_profiles', 'kit_job_holds', 'kit_reservations', 'kit_slot_retirements', 'kit_job_owners']
-  .map(table => [table, w.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()]));
+
 const ownerRow = (w, jobId) => w.db.prepare('SELECT * FROM kit_job_owners WHERE job = ?').get(jobId);
 
 for (const stage of ['intent', 'hold marker', 'acceptance', 'challenge deadline', 'delegation deadline']) {

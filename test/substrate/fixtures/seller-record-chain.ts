@@ -15,6 +15,10 @@ import { recordWrite, pins } from "../../../packages/dacs-seller/test/helpers/se
 import { sellerRecordProof } from "../../../packages/dacs-seller/src/devnet-demo/seller-wallet-session.mjs";
 // @ts-expect-error plain ESM seller kit
 import { twoSidedParts } from "../../../packages/dacs-seller/src/dacs/two-sided-parts.mjs";
+// @ts-expect-error plain ESM seller kit
+import { READ_PEER_CREATE } from "../../../packages/dacs-seller/src/dacs/demos-sr2-adapter.mjs";
+
+type PeerRead = { signal?: AbortSignal; [READ_PEER_CREATE]?: (hash: string, address: string, stop?: AbortSignal) => Promise<unknown> };
 
 /** The first block of the chain, one full walk, and the most one pass can walk. */
 export const FIRST = 100, WALK = 255, PASS = 40 * WALK;
@@ -38,7 +42,7 @@ export function recordChain(heights: readonly number[], length: number, decision
   const cleanup = async () => { for (const close of cleanups.splice(0).reverse()) await close(); };
 
   function scenario(tip: number) {
-    const node = { tip, state: null as number | null, most: 256, pad: 0, padPerBlock: 0, down: false, txDown: false, onSegment: (_from: number) => {}, change: (block: Reply) => block };
+    const node = { tip, state: null as number | null, most: 256, pad: 0, padPerBlock: 0, down: false, txDown: false, onSegment: (() => {}) as (from: number) => void, change: (block: Reply) => block };
     const froms: number[] = [];
     const candidates = new Map(all.map(([height, w]) => {
       const block = blockAt(height);
@@ -86,7 +90,12 @@ export function recordChain(heights: readonly number[], length: number, decision
     }
     const dir = mkdtempSync(join(tmpdir(), "seller-start-"));
     cleanups.push(async () => rmSync(dir, { recursive: true, force: true }));
-    const read = async (logicalAddress: string) => candidates.get(logicalAddress);
+    // Like the real reader, it reads the CREATE of a peer record through the hook of the host.
+    const read = async (logicalAddress: string, options?: PeerRead) => {
+      const candidate = candidates.get(logicalAddress);
+      if (candidate) await options?.[READ_PEER_CREATE]?.(candidate.signedProjection.hash, candidate.receipt.nativeAddress, options.signal);
+      return candidate;
+    };
     const publish = vi.fn();
     function open(parts = {}) {
       const w = world(dir, { parts: { signing: chain.signing, stored: twoSidedParts.stored, createDemosSource: twoSidedParts.createDemosSource, ...parts },

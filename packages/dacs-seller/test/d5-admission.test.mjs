@@ -182,3 +182,13 @@ test('L8 context refusal ledger lines must retain their exact key and integer-ti
  const row={format:'dacs-node2-seller-context-admission/v1',event:'refused',jobId:JOBS[0],buyer,reason:'limit',recordedAt:T0};assert.equal(parsePolicyLedger(JSON.stringify(row)).rows.length,0);
  for(const change of [{extra:1},{reason:null},{recordedAt:T0+0.5}])assert.throws(()=>parsePolicyLedger(JSON.stringify({...row,...change})));
 });
+
+// These requests have no exact bytes a yes could be for: the policy answers, throws nothing and signs nothing.
+for(const request of [null,5,{},undefined])test(`a ${JSON.stringify(request)??'undefined'} write request is refused as request-shape without throwing`,async t=>{
+ const {p,evidencePath}=await policy(t);
+ assert.equal(await p.prepare(request),false);
+ const logged=request===undefined?[]:['request-shape'];
+ const text=await readFile(evidencePath,'utf8').catch(error=>{if(error.code!=='ENOENT')throw error;return '';});
+ assert.deepEqual(text.split('\n').filter(Boolean).map(JSON.parse).filter(line=>line.decision==='rejected').map(line=>line.policyReason),logged);
+ assert.equal(parsePolicyLedger(text).rows.some(row=>row.signAuthorized),false);
+});

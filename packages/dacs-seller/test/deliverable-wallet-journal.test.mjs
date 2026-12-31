@@ -584,7 +584,7 @@ test('the delivery journal awaits payment after approval and before each send of
   journal.close();
   journal = w.open();
   t.after(() => journal.close());
-  assert.equal((await ask('resume')).status, 'pending');
+  await assert.rejects(ask('resume'), /transfer unavailable/);
   assert.equal(w.calls.broadcast.length, 0);
   current = true;
   assert.equal((await ask('resume')).txHash, kept.hash);

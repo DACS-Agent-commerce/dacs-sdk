@@ -8,7 +8,7 @@ import { SELLER_REQUEST_POLICY } from '../src/dacs/seller-http.mjs';
 const { command } = await privateModule(new URL('../src/dacs/protocol-purchases.mjs', import.meta.url), [], source => source + `
   export function command(pipe, twoSided, admitCommand, runCommand, reaskWait) {
     const contextAskEnd = () => Infinity;
-    ${source.match(/  const joined = operation => \{[\s\S]*?\n  \};/)[0]}
+    ${source.match(/ {2}const joined = operation => \{[\s\S]*?\n {2}\};/)[0]}
     ${source.slice(source.indexOf('  async function contextCommand('), source.indexOf('  // What is left of the wait'))}
     return contextCommand;
   }

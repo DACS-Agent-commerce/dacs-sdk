@@ -56,10 +56,14 @@ export function assertNewText(input: unknown): void {
   }
 }
 export function normalizeNfc(value: string): string {
-  assertCombiningMarkLimit(value);
+  // TP-1 limits only new text, which assertNewText checks where it comes in. Here it normalizes any text.
+  if (phaseOneWire) assertCombiningMarkLimit(value);
   return value.normalize("NFC");
 }
+// The packaged copies end above normalizeNfc, so they carry neither the switch nor this import.
+import { phaseOneWire } from "../wire/revision.js";
 
+/** The NFC form, or null for text over the limit of Phase 1. */
 export function tryNormalizeNfc(value: string): string | null {
   try {
     return normalizeNfc(value);

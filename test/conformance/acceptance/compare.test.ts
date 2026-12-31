@@ -1121,7 +1121,7 @@ describe("ordered trace comparator", () => {
   const readPaymentReasonsFromSources = (): string[] => {
     const intakeSrc = readFileSync(new URL("../../../src/seller/paymentIntake.ts", import.meta.url), "utf8");
     const directRejects = readDirectRejects(intakeSrc);
-    expect(directRejects.length).toBe(30);
+    expect(directRejects.length).toBe(31);
     const listingReasons = [...new Set([...intakeSrc.matchAll(/return "(phase-[^"]+)"/g)].map((m) => m[1]!))];
     const conflictReasons = [...new Set([...intakeSrc.matchAll(/"(settlement-[^"]+)"/g)].map((m) => m[1]!))];
 
@@ -1386,7 +1386,7 @@ describe("ordered trace comparator", () => {
   it("holds an unpaid purchase given any payment reason as cause-unknown", () => {
     const baseJob = expected.cases.find((c) => c.case === "buy-refused")!.jobs[0]!;
     const paymentReasons = readPaymentReasonsFromSources();
-    expect(paymentReasons.length).toBe(36);
+    expect(paymentReasons.length).toBe(37);
     for (const end of ["closed", "not started", "open"] as const) {
       const endExp = readExpected(Buffer.from(JSON.stringify({
         format: "dacs-acceptance-expected/v1",

@@ -75,7 +75,7 @@
 import { admitRawJson, canonicalDemosAgentPublicKey, sameCanonicalClaimIdentity, canonicalize, checkListingRevocation, compositeVerificationAddress, contentHash, ed25519Verify, identityBundleHash, isAnchorReceipt, isCanonicalBase64Url, isCompositeVerificationRecord, isDurableSessionRecipeRegistrySnapshot, isIdentityBundle, publicKeyFromRaw, resolveRecipe as authenticatePinnedRecipe, SELLER_FULFILMENT_VET_MODES, selectDurableSessionRecipe, verifyCompositeVerificationRecord } from '@kynesyslabs/dacs';
 import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { activeRig } from '@kynesyslabs/dacs/rig';
-import { TESTNET_PROFILE_TP1, isKnownProfile, isTp1WireProfile } from '@kynesyslabs/dacs/wire';
+import { TESTNET_PROFILE_TP1, isTp1WireProfile, savedOrderKind } from '@kynesyslabs/dacs/wire';
 import { verifyComponent } from './listing.mjs';
 import { claimIdentityMatcher, isCanonicalEd25519Signature, isSmallOrderPublicKey } from './demos-claims.mjs';
 
@@ -97,8 +97,14 @@ function ownProfile() {
 export function twoSidedProfile(profile) {
   if (profile === undefined) return false;
   if (isTp1WireProfile(profile) && profile.id === OWN_PROFILE.id && Object.hasOwn(profile, 'modules')) return true;
-  if (!isKnownProfile(profile, ownProfile())) throw new TypeError('invalid saved purchase profile');
+  if (savedOrderKind(profile, ownProfile()) !== 'ordinary') throw new TypeError('invalid saved purchase profile');
   return false;
+}
+
+// Whether neither the seller's saved order nor its kept profile names a two-sided purchase. An unreadable profile is no such answer.
+export function ordinaryOrder(session, readProfile) {
+  if (!session || Object.hasOwn(session, 'twoSidedProfile') || Object.hasOwn(session, 'proofStart')) return false;
+  try { return !twoSidedProfile(readProfile()); } catch { return false; }
 }
 
 // The most revocation surfaces one reading may name.
@@ -175,7 +181,7 @@ export function sessionAdmissionConfig(value) {
 export function sessionAdmissionProblem(answer, { jobId, buyer, buyerBundleHash, seller, listingPin, purchaseProfile }) {
   if (!exactKeys(answer, ADMITTED_KEYS) || answer.disposition !== 'admitted') return 'the session is not admitted';
   if (answer.jobId !== jobId || answer.buyer !== buyer || answer.buyerBundleHash !== buyerBundleHash || !same(answer.listingPin, listingPin)) return 'the admission names another job, buyer, bundle or Listing';
-  const expected = purchaseProfile === undefined ? SELLER_PROFILE : isKnownProfile(purchaseProfile, ownProfile()) ? { standardRevision: purchaseProfile.base, documentVersions: purchaseProfile.modules ?? SELLER_PROFILE.documentVersions } : null;
+  const expected = purchaseProfile === undefined ? SELLER_PROFILE : savedOrderKind(purchaseProfile, ownProfile()) !== 'unreadable' ? { standardRevision: purchaseProfile.base, documentVersions: purchaseProfile.modules ?? SELLER_PROFILE.documentVersions } : null;
   if (!expected) return 'the purchase profile is not active or kept here';
   const participants = answer.participants;
   if (!Array.isArray(participants) || participants.length !== 2) return 'the profile admission does not name exactly the buyer and the seller';
@@ -452,9 +458,9 @@ function vetEvidenceContent(reply, resultContent = false) {
       let decoded;
       try { decoded = boundedAdmissionValue(admitRawJson(value, { maxBytes: REVOCATION_READ_LIMITS.maxBytes }), REVOCATION_READ_LIMITS); }
       catch (error) {
-        // Only a byte bound says the evidence source could not answer; every
-        // other admission failure is a deterministic malformed document.
-        if (error instanceof RangeError || error?.code === 'BYTE-LIMIT-EXCEEDED') throw error;
+        // Only a reply limit says the evidence source could not answer; every other admission failure is a deterministic malformed
+        // document. The byte limit was already checked on the whole reply, which is longer than the bytes it encodes.
+        if (error instanceof RangeError) throw error;
         throw malformedEvidence(`the Vet evidence content reply is malformed: ${String(error?.message ?? error).slice(0, 120)}`);
       }
       if (object(decoded)) return { encoding: 'canonical-json', value: decoded };

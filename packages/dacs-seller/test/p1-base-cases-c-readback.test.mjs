@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { commitmentFixture } from './helpers/commitment-fixture.mjs';
-import { JOB } from './helpers/protocol-fixture.mjs';
+import { loadRecoveryStart, RECOVERY_PROFILE } from './helpers/seller-recovery-profile.mjs';
+
+await loadRecoveryStart();
+const { commitmentFixture } = await import('./helpers/commitment-fixture.mjs');
+const { JOB } = await import('./helpers/protocol-fixture.mjs');
 
 // P2.4 — The two-sided profile must authorize even an explicit read of a retained commitment.
 test('a refused read-back stops readCommitment before reading the retained artifact', async t => {
-  const f = await commitmentFixture(t, { vetMode: 'counterparty' });
+  const f = await commitmentFixture(t, { vetMode: 'counterparty', recoveryProfile: RECOVERY_PROFILE });
   const admission = f.config.sessionAdmission;
   const gate = admission.profileGate;
   const acts = [];

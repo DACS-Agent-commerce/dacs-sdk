@@ -4,6 +4,7 @@ import { contentHash, generateCanonicalJobId } from '@kynesyslabs/dacs';
 import { TESTNET_PROFILE_TP1 } from '@kynesyslabs/dacs/wire';
 import { restartLater } from './helpers/used-number-start.mjs';
 import { savePaymentApproval } from './helpers/payment-approval.mjs';
+import { ordersForReview } from './helpers/order-review.mjs';
 import { withTransaction } from '../src/dacs/transfer-record.mjs';
 // When a confirmed transaction shows that a wallet transaction number (nonce) is used. A transaction of the wallet's own key uses
 // it, also when its read is overtaken by another reported hash. Whoever used it, a purchase stays open for its own payment. The purchase service,
@@ -21,19 +22,29 @@ const { HANDED_TO_WALLET } = await import('../src/dacs/unpaid-closing.mjs');
 const { purchaseCommitment, sellerCommitmentWitness } = await import('../src/dacs/retained-native-lane-proof.mjs');
 const { createPurchaseService } = await import('../src/purchases.mjs');
 const { createSqlitePurchaseStore, PAID_WRITE_FEE_CEILING_OS } = await import('../src/index.mjs');
+const { createTwoSidedVet } = await import('../src/dacs/two-sided-vet.mjs');
+const { unpaidProofOf } = await import('../src/dacs/protocol-purchases.mjs');
+const { timedLane } = await import('./helpers/two-sided-order.mjs');
 
-const [A, B, C] = ['a1', 'b2', 'c3'].map((byte) => byte.repeat(32));
-const OTHER_KEY = `0x${'d4'.repeat(32)}`, OTHER_CHAIN = 'e5'.repeat(32), BLOCK = 7;
+const [A, B] = ['a1', 'b2', 'c3'].map((byte) => byte.repeat(32));
+const OTHER_KEY = `0x${'d4'.repeat(32)}`, BLOCK = 7;
 const OLD_NONCE = 1, NUMBER = 2;
 const verify = (w, p, txHash, service = w.service) => service.verifyDeal({ accountId: w.accountId, operationId: p.operationId, token: p.token, ...(txHash ? { txHash } : {}) });
+// The blocks of these tests come before the network's rule for signed results, so a two-sided payment needs no proof of its result.
+const beforeResultRule = { finalResultFrom: 'not-active' };
+const withResultRule = w => { w.service = w.serviceWith(w.protocol, { purchaseChecks: beforeResultRule }); };
 const statusOf = (w, p) => w.operation(p).status;
 const saved = (w, p) => w.coordinates.get(p.operationId);
 const uses = (w) => JSON.parse(w.table('wallet_nonce_consumptions')).map((row) => [row.from_address, row.network, row.nonce, row.tx_hash, row.operation_id]);
 const everythingElse = (w) => JSON.parse(w.rows()).filter(([name]) => name !== 'wallet_nonce_consumptions');
 
 // The world with one approved purchase, whose own handoff has not run.
-async function approvedPurchase(t, { revision, nonceSlotProof } = {}) {
+// With `ownCreate`, the wallet's last Agreement CREATE before the handed-off payment is that payment's own, as in a real purchase:
+// the wallet's store names a signed payment's order by it. `create` is the order that holds it.
+async function approvedPurchase(t, { revision, nonceSlotProof, ownCreate = false } = {}) {
   const w = await retainedLaneWorld(t, standIns, { fileBacked: true, nonceSlotProof });
+  const create = ownCreate ? await w.seedCommitted('TEST-own-create', { createNonce: OLD_NONCE }) : null;
+  if (create) w.ops.transition(create.operationId, 'awaiting_approval', 'cancelled', { data: {} });
   const next = await w.seedCommitted('TEST-next', { status: 'approved', createNonce: OLD_NONCE });
   // This scripted chain needs the full profile. Save it before copying terms to the other handoffs.
   const terms = structuredClone(w.operation(next).terms);
@@ -41,11 +52,11 @@ async function approvedPurchase(t, { revision, nonceSlotProof } = {}) {
   const hash = contentHash(terms);
   w.db.prepare('UPDATE operations SET terms = ?, terms_hash = ? WHERE id = ?').run(JSON.stringify(terms), hash, next.operationId);
   w.db.prepare('UPDATE approvals SET terms_hash = ? WHERE operation_id = ?').run(hash, next.operationId);
-  return { w, next };
+  return { w, next, create };
 }
-// Another purchase of the wallet with `next`'s terms, whose payment was handed off at NUMBER.
-function handedOff(w, next, key, { chainIdentity, timestamp = NOW, twoSided, issued = twoSided } = {}) {
-  const like = w.operation(next), terms = structuredClone(like.terms), { network, seller: { payee }, price: { amountOs } } = terms;
+// Another purchase of the wallet with `next`'s terms, whose payment was handed off at NUMBER. It has the Agreement of `create`, or else `next`'s.
+function handedOff(w, next, key, { chainIdentity, timestamp = NOW, twoSided, issued = twoSided, create = null } = {}) {
+  const like = { ...w.operation(next), state: w.operation(create ?? next).state }, terms = structuredClone(like.terms), { network, seller: { payee }, price: { amountOs } } = terms;
   const jobId = generateCanonicalJobId(), from = w.wallet.address;
   terms.protocol.jobId = jobId;
   if (twoSided) terms.protocol.partyCheck = 'two-sided';
@@ -84,20 +95,8 @@ function answers(w, p, hash, { observation, body, content } = {}) {
 }
 
 // `second` is given the hash of the transaction, signed by `from`, that already paid `first`.
-async function givenAPaidHash(t, from) {
-  const { w, next } = await approvedPurchase(t), first = handedOff(w, next, 'TEST-first');
-  answers(w, first, A, { content: from ? { from } : {} });
-  assert.equal((await verify(w, first, A)).verification.outcome, 'verified');
-  return { w, first, second: handedOff(w, next, 'TEST-second') };
-}
 
 // The purchase `second` still waits for its own payment, which settles it once.
-async function assertStillPayable(w, second, verification, service) {
-  assert.deepEqual([verification.outcome, verification.supersededBy, statusOf(w, second), saved(w, second).reportedTxHash], ['mismatch_unproven', undefined, 'payment_uncertain', null]);
-  answers(w, second, B);
-  assert.equal((await verify(w, second, B, service)).verification.outcome, 'verified');
-  assert.deepEqual([statusOf(w, second), saved(w, second).reportedTxHash, w.sends()], ['settled_verified', B, 0]);
-}
 
 // Reads A for `p`; while the node answers, `during` runs. Resolves the read's answer and the tables from just before it came back.
 async function overtaken(w, p, during) {
@@ -114,7 +113,7 @@ async function overtaken(w, p, during) {
 }
 // The usual case: an earlier, cancelled purchase whose A is replaced by the pending B while A is read.
 async function cancelledEarlier(t, answer, { sign = false, revision, twoSided } = {}) {
-  const { w, next } = await approvedPurchase(t, { revision }), earlier = handedOff(w, next, 'TEST-earlier', { issued: sign, twoSided });
+  const { w, next, create } = await approvedPurchase(t, { revision, ownCreate: sign }), earlier = handedOff(w, next, 'TEST-earlier', { issued: sign, twoSided, create });
   const tx = sign ? await recordPayment(w, earlier) : null, replacement = tx?.hash ?? B;
   w.ops.transition(earlier.operationId, 'payment_handoff', 'cancelled', { data: {} });
   answers(w, earlier, A, answer);
@@ -142,6 +141,7 @@ async function confirmPayment(w, purchase) {
 // These orders require the signed handoff. The ordinary TP-1 cases above accept another signing key.
 async function givenSignedHandoff(t, from, { timestamp, nonceSlotProof } = {}) {
   const { w, next } = await approvedPurchase(t, { nonceSlotProof });
+  withResultRule(w);
   const first = handedOff(w, next, 'TEST-first', { twoSided: true });
   let hash;
   if (from) {
@@ -160,16 +160,20 @@ for (const cancelled of [false, true]) {
     assert.deepEqual([statusOf(w, first), saved(w, first).reportedTxHash, uses(w)], ['payment_uncertain', null, []]);
     assert.equal(statusOf(w, second), 'payment_handoff');
   });
-  test(`a ${cancelled ? 'cancelled' : 'handed-off'} purchase given the exact saved bytes of another purchase settles its own payment after a restart`, async (t) => {
+  test(`a ${cancelled ? 'cancelled' : 'handed-off'} purchase given the exact saved bytes of another purchase stays held after a restart, also for its own payment at the same number`, async (t) => {
     const { w, first, hash, second } = await givenSignedHandoff(t, undefined, { timestamp: NOW + 1 }), open = cancelled ? 'cancelled' : 'payment_uncertain';
     if (cancelled) w.ops.transition(second.operationId, 'payment_handoff', 'cancelled', { data: {} });
     const { verification } = await verify(w, second, hash);
     assert.deepEqual([verification.outcome, verification.mismatches], ['mismatch_unproven', ['transaction already settled another purchase']]);
     assert.deepEqual([statusOf(w, second), saved(w, second).reportedTxHash, uses(w).map((use) => [use[3], use[4]])], [open, null, [[hash, first.operationId], [hash, second.operationId]]]);
     await w.restart();
+    withResultRule(w);
+    // Both purchases saved the same transfer at the same number, so either could own a signed payment: neither settles by it (Phase 0 rule).
     const own = await confirmPayment(w, second);
-    assert.equal((await verify(w, second, own)).verification.outcome, 'verified');
-    assert.deepEqual([statusOf(w, second), uses(w).map((use) => [use[3], use[4]])], ['settled_verified', [[hash, first.operationId], [hash, second.operationId], [own, second.operationId]]]);
+    await assert.rejects(verify(w, second, own), { code: 'payment_recovery_uncertain', message: /the retained handoff needs confirmation/ });
+    // The report itself is saved; the payment is not.
+    assert.deepEqual([statusOf(w, second), saved(w, second).verifiedAt, w.sends()], [cancelled ? 'cancelled' : 'broadcast_reported', null, 0]);
+    assert.deepEqual(uses(w).map((use) => [use[3], use[4]]), [[hash, first.operationId], [hash, second.operationId]]);
   });
 }
 
@@ -188,7 +192,7 @@ test('another key\'s payment leaves the first purchase held with the account set
 test('the exact saved payment of another purchase leaves this one open with the account setting', async (t) => {
   const { w, first, second, hash } = await givenSignedHandoff(t);
   const service = createPurchaseService({ paymentInclusionMarginMs: 180_000, db: w.db, ops: w.ops, coordinates: w.coordinates, chain: w.chain, protocol: w.compose({ withStop: false }).protocol, verifier: w.verifier,
-    store: createSqlitePurchaseStore(), purposes: { APPROVE_PURCHASE: 'approve-purchase' }, now: () => NOW, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, config: { nonceSlotProof: 'account' } });
+    store: createSqlitePurchaseStore(), purposes: { APPROVE_PURCHASE: 'approve-purchase' }, now: () => NOW, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, config: { nonceSlotProof: 'account' }, purchaseChecks: beforeResultRule });
   const { verification } = await verify(w, second, hash, service);
   assert.deepEqual([verification.outcome, verification.supersededBy, statusOf(w, second)], ['mismatch_unproven', undefined, 'payment_uncertain']);
   assert.deepEqual([statusOf(w, first), saved(w, second).reportedTxHash], ['settled_verified', null]);
@@ -197,7 +201,16 @@ test('the exact saved payment of another purchase leaves this one open with the 
 // Review the open orders through the service. This does not resolve any payment or change its nonce.
 const acknowledge = (w, next, ...orders) => w.service.acknowledgePaidOrders({
   operationId: next.operationId, token: next.token, operationIds: orders.map(p => p.operationId),
-});
+}, ordersForReview(w, next.operationId));
+
+// An ordinary order's next handoff follows Phase 0: the reviewed orders and the recorded numbers decide. A two-sided order also needs this
+// proof that no signed payment of the wallet is open, read here for the same journal and stores.
+const provenUnpaid = (w, p) => unpaidProofOf(w.protocol)(w.operation(p));
+async function nextNumberHandedOut(w, next, earlier) {
+  const { payload } = await w.service.prepareHandoff({ operationId: next.operationId, token: next.token });
+  assert.equal(payload.content.nonce, NUMBER + 1);
+  assert.deepEqual([statusOf(w, earlier), saved(w, earlier).verifiedAt, w.sends()], ['cancelled', null, 0]);
+}
 
 for (const restart of [false, true]) {
   test(`the next handoff, at an older nonce answer, is refused after a detached overtaken read recorded the number${restart ? ' and a restart' : ''}`, async (t) => {
@@ -229,6 +242,11 @@ test('reopening with a purchase of the old profile revision is refused and chang
   const { w, earlier } = await cancelledEarlier(t, undefined, { sign: false, revision: 'TP-1' });
   await overtaken(w, earlier, async () => w.coordinates.clearRejectedPointer(earlier.operationId, A));
   const before = w.rows(), dbFile = join(w.directory, 'purchases.sqlite');
+  // Only a program with the two-sided check reads the saved purchases at its start; an ordinary one goes on with them as before.
+  const unused = () => assert.fail('the start check asks nobody');
+  w.twoSidedVet = createTwoSidedVet({ accountId: w.accountId, ownList: { read: unused }, registry: unused, credentials: { read: unused },
+    requirementFor: unused, write: unused, signatures: { verify: unused, resolvePublicKey: unused }, replies: unused, records: { fetch: unused },
+    clock: () => ({ now: NOW, uncertainty: 0 }), currentProfile: { ...w.binding.profile, modules: TESTNET_PROFILE_TP1.tuple } });
   await assert.rejects(restartLater(w), (error) => error?.code === 'previous_purchase_open');
   const check = new DatabaseSync(dbFile, { readOnly: true });
   try {
@@ -238,12 +256,12 @@ test('reopening with a purchase of the old profile revision is refused and chang
   } finally { check.close(); }
 });
 
-test('a higher node nonce alone, with no saved settlement or number use, still refuses the next handoff', async (t) => {
+test('a higher node nonce alone, with no saved settlement or number use, gives an ordinary order the next number and proves nothing for a two-sided one', async (t) => {
   const { w, next, earlier } = await cancelledEarlier(t, undefined, { sign: true });
   await acknowledge(w, next, earlier);
   w.chainNonce = NUMBER;
-  await assert.rejects(w.service.prepareHandoff({ operationId: next.operationId, token: next.token }), (error) => error?.code === 'unresolved_payment');
-  assert.deepEqual([statusOf(w, next), saved(w, next), w.sends()], ['approved', null, 0]);
+  assert.equal(provenUnpaid(w, next), false);
+  await nextNumberHandedOut(w, next, earlier);
 });
 
 test('another transaction recorded at the same number does not free a cancelled purchase\'s signed payment', async (t) => {
@@ -251,12 +269,12 @@ test('another transaction recorded at the same number does not free a cancelled 
   // A saved number use counts only for the transfer whose own hash it names.
   w.coordinates.recordWalletNonceConsumption({ from: w.wallet.address, network: 'testnet', nonce: NUMBER, txHash: A, operationId: earlier.operationId });
   await acknowledge(w, next, earlier);
-  for (const chainNonce of [OLD_NONCE, NUMBER]) {
-    w.chainNonce = chainNonce;
-    await assert.rejects(w.service.prepareHandoff({ operationId: next.operationId, token: next.token }), (error) => error?.code === 'unresolved_payment');
-    assert.deepEqual([statusOf(w, next), saved(w, next), w.sends()], ['approved', null, 0]);
-    assert.deepEqual([statusOf(w, earlier), saved(w, earlier).verifiedAt], ['cancelled', null]);
-  }
+  w.chainNonce = OLD_NONCE;
+  await assert.rejects(w.service.prepareHandoff({ operationId: next.operationId, token: next.token }), (error) => error?.code === 'nonce_readback_unavailable');
+  assert.deepEqual([statusOf(w, next), saved(w, next), w.sends()], ['approved', null, 0]);
+  w.chainNonce = NUMBER;
+  assert.equal(provenUnpaid(w, next), false);
+  await nextNumberHandedOut(w, next, earlier);
 });
 
 test('a saved number use naming the cancelled purchase\'s own signed payment lets the next handoff proceed at a higher nonce', async (t) => {
@@ -264,8 +282,8 @@ test('a saved number use naming the cancelled purchase\'s own signed payment let
   w.coordinates.recordWalletNonceConsumption({ from: w.wallet.address, network: 'testnet', nonce: NUMBER, txHash: replacement, operationId: earlier.operationId });
   await acknowledge(w, next, earlier);
   w.chainNonce = NUMBER;
-  const retried = await w.service.prepareHandoff({ operationId: next.operationId, token: next.token });
-  assert.equal(retried.payload.content.nonce, NUMBER + 1);
+  assert.equal(provenUnpaid(w, next), true);
+  await nextNumberHandedOut(w, next, earlier);
 });
 
 test('a saved number use whose operation terms name another network does not free the signed payment', async (t) => {
@@ -280,10 +298,54 @@ test('a saved number use whose operation terms name another network does not fre
   w.coordinates.recordWalletNonceConsumption({ from: w.wallet.address, network: 'testnet', nonce: NUMBER, txHash: replacement, operationId: other.operationId });
   await acknowledge(w, next, earlier, other);
   w.chainNonce = NUMBER;
-  await assert.rejects(w.service.prepareHandoff({ operationId: next.operationId, token: next.token }), (error) => error?.code === 'unresolved_payment');
-  assert.deepEqual([statusOf(w, next), saved(w, next), w.sends()], ['approved', null, 0]);
-  assert.deepEqual([statusOf(w, earlier), saved(w, earlier).verifiedAt], ['cancelled', null]);
+  assert.equal(provenUnpaid(w, next), false);
+  await nextNumberHandedOut(w, next, earlier);
 });
+
+// The next order is two-sided too: it is refused with an answer, not an error, until the cancelled order's signed payment is proven used.
+// The control case records exactly that use, so the refusals come from the missing proof and not from this world.
+for (const [use, chainNonce, handedOut] of [
+  ['no saved use', NUMBER, false],
+  ['another transaction', OLD_NONCE, false],
+  ['another transaction', NUMBER, false],
+  ['the signed payment under an order of another network', NUMBER, false],
+  ['the signed payment under its own order', NUMBER, true],
+]) {
+  test(`a two-sided handoff ${handedOut ? 'proceeds' : 'is refused without a payload'} after a cancelled signed payment: ${use}, node nonce ${chainNonce}`, async (t) => {
+    const w = await timedLane(await retainedLaneWorld(t, standIns, { fileBacked: true }));
+    const earlier = await w.handOff('TEST-earlier', { createNonce: OLD_NONCE });
+    const { hash } = await recordPayment(w, earlier);
+    w.ops.transition(earlier.operationId, 'payment_handoff', 'cancelled', { data: {} });
+    const next = await w.seedCommitted('TEST-next', { status: 'approved', createNonce: OLD_NONCE });
+    assert.deepEqual([earlier, next].map(p => w.operation(p).terms.protocol.partyCheck), ['two-sided', 'two-sided']);
+    const open = [earlier];
+    if (use !== 'no saved use') {
+      let owner = earlier;
+      if (use.endsWith('another network')) {
+        owner = handedOff(w, next, 'TEST-other-network');
+        w.ops.transition(owner.operationId, 'payment_handoff', 'cancelled', { data: {} });
+        const terms = { ...w.operation(owner).terms, network: 'TEST-other-network' };
+        w.db.prepare('UPDATE operations SET terms = ?, terms_hash = ? WHERE id = ?').run(JSON.stringify(terms), contentHash(terms), owner.operationId);
+        open.push(owner);
+      }
+      w.coordinates.recordWalletNonceConsumption({ from: w.wallet.address, network: 'testnet', nonce: NUMBER,
+        txHash: use === 'another transaction' ? A : hash, operationId: owner.operationId });
+    }
+    await acknowledge(w, next, ...open);
+    w.chainNonce = chainNonce;
+    assert.equal(provenUnpaid(w, next), handedOut);
+    const rows = () => [earlier, next].map(p => [w.operation(p), saved(w, p)]), before = rows(), usesBefore = uses(w);
+    const answer = await w.service.prepareHandoff({ operationId: next.operationId, token: next.token });
+    if (handedOut) {
+      assert.deepEqual([answer.refused, answer.payload?.content.nonce, statusOf(w, next)], [undefined, NUMBER + 1, 'payment_handoff']);
+      assert.deepEqual(rows()[0], before[0]);
+    } else {
+      assert.deepEqual([answer.refused, answer.payload], ['payment_state_unknown', null]);
+      assert.deepEqual([rows(), uses(w)], [before, usesBefore]);
+    }
+    assert.equal(w.sends(), 0);
+  });
+}
 
 test('an ordinary cancelled purchase accepts a pending replacement while the first hash is being read', async (t) => {
   const { w, earlier, replaced } = await cancelledEarlier(t, undefined, { sign: false });
@@ -313,6 +375,7 @@ test('a pending signed payment cannot displace a reported hash on a two-sided pu
 
 test('a two-sided purchase can replace a pending report with its confirmed signed payment', async (t) => {
   const { w, next } = await approvedPurchase(t);
+  withResultRule(w);
   const p = handedOff(w, next, 'TEST-correction', { twoSided: true });
   answers(w, p, A, { observation: { status: 'pending' } });
   assert.equal((await verify(w, p, A)).verification.outcome, 'awaiting_inclusion');

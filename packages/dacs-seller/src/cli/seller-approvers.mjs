@@ -130,7 +130,7 @@ function composeApprovers(channel, { config, dataDirectory, claim, listing, buye
   const { retained } = composed;
   const approve = gated(fenced);
   Object.assign(approve, { expired: composed.expired, confirm: gated(composed.confirm), settle: gated(composed.settle), releaseUnsent: gated(composed.releaseUnsent),
-    approvedCreateRequests: composed.approvedCreateRequests, reconcile: composed.reconcile, filingApprovals: composed.filingApprovals,
+    approvedCreateRequests: composed.approvedCreateRequests, reconcile: composed.reconcile, proveUnanswered: composed.proveUnanswered, filingApprovals: composed.filingApprovals,
     retained: Object.freeze({ prepare: gated(retained.prepare), open: retained.open, reopen: gated(retained.reopen), confirm: gated(retained.confirm),
       settle: retained.settle, revocationGeneration: retained.revocationGeneration }) });
   const bindSourceBinding = (binding) => {

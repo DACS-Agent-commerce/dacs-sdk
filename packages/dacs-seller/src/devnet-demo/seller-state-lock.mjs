@@ -1,4 +1,3 @@
-import { checkSellerStart } from '../dacs/seller-start.mjs';
 // Seller records: one process owns a seller state directory (its approval
 // ledger, journal binding and issuance journals) for its whole lifetime.
 // The lock file is published whole (a synced temporary file linked into
@@ -172,8 +171,8 @@ function takeOver(directory, path, text) {
 }
 
 /**
- * Checks the lock and store, takes the process lease and publishes or takes over an exited lock,
- * then re-checks the store and releases the lock on failure.
+ * Checks the lock, takes the process lease and publishes or takes over an exited lock,
+ * then checks the store once and releases the lock on failure.
  * Rejects with code seller_state_locked and `reason` 'held' while another live
  * process (or this one) holds it, 'doubt' when its holder can't be proven
  * gone, or 'takeover' when its holder is proven gone but the takeover section
@@ -188,14 +187,24 @@ function takeOver(directory, path, text) {
  * return a non-negative safe integer (the lock's own check would not read it back).
  */
 export async function acquireSellerStateLock(directory, { now = Date.now } = {}) {
+  const { checkStoredOrders } = await import('../dacs/seller-start.mjs');
+  return acquireLock(directory, now, checkStoredOrders);
+}
+
+// Backup reads a consistent snapshot under the same exclusive lock. It opens no orders.
+export async function acquireSellerBackupLock(directory) {
+  return acquireLock(directory, Date.now, null);
+}
+
+function acquireLock(directory, now, checkStart) {
   const text = `${JSON.stringify(lockRecord(acquiredAtOrThrow(now())))}\n`;
   const canonical = realpathSync(directory), path = join(canonical, SELLER_STATE_LOCK_FILE);
   const existing = readLockOrRefuse(path);
   if (existing !== null) { const state = lockState(canonical, existing); if (state !== 'exited') throw refuse(state, path); }
-  checkSellerStart(canonical, undefined, { now });
   takeLease(canonical);
+  // One check, under the published lock: no other process can change the store after it.
   const finish = lock => {
-    try { checkSellerStart(canonical, undefined, { now }); return lock; }
+    try { checkStart?.(canonical, undefined, { now }); return lock; }
     catch (error) { lock.release(); throw error; }
   };
   // A lock that vanishes between the failed link and its read was just

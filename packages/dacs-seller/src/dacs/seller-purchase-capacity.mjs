@@ -45,7 +45,7 @@ export function ownsPurchaseCapacity(store, capacity) {
 /**
  * Creates the purchase capacity on `store`'s SQLite owner (one per store and `maxRecords`); `sessionState` must be that store's own
  * observation adapter (`sellerStoreInternals(store).sessionState`) and `now` its clock. With `journalRoom` (createWalletJournalRoom) it
- * gives that room its open orders, each live allocation's job and open routes, and a new purchase must fit there too. The cleanup closes a job
+ * gives that room its open orders, each live allocation's job and open routes, and a new purchase must fit there too. The cleanup closes a two-sided job
  * that `finishedOrder(jobId)` answers true for as `finalised`; its reads stay answered while its profile is kept. It binds the store's terminal cleanup, so a
  * terminal job's closure and the release of its allocation commit together. `terminalSession(jobId)` and `flushTerminalObservations()`
  * forward to the store's check and pending-observation barrier. Throws TypeError for an option it cannot use, or a store that already has
@@ -130,7 +130,8 @@ export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RE
     if (purchaseStage(input, allocation, exactBinding)) return Object.freeze({ class: 'purchase-stage', allocationId: allocation.allocationId, allocationRev: allocation.rev, route });
     // Old four-slot orders have no early-commitment slot and must use the ordinary commitment route.
     if (commitOnSignature && route === PATHS.commitmentSignature && inspection.state === 'none'
-      && allocation?.state === 'live' && sameParties(allocation, input) && !Object.hasOwn(allocation.slots, route)) {
+      && allocation?.state === 'live' && sameParties(allocation, input) && !Object.hasOwn(allocation.slots, route)
+      && internals.orderKind(jobId) !== 'ordinary') {
       fail('signature_commitment_disabled', 422);
     }
     if (free < 1) fail(STORE_CAPACITY_CODE, 503);
@@ -156,7 +157,8 @@ export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RE
     if (typeof allocationId !== 'string' || !isUint(allocationRev)) throw new TypeError('a return names the allocation id and its revision');
     const held = byId(allocationId);
     if (held?.state !== 'live' || held.rev !== allocationRev || (route !== undefined && held.slots[route]?.state !== 'open')) return 0;
-    if (route === undefined && refused !== true && !internals.finishedOrUnpaid(held.jobId, { allowUncharged: true })) return 0;
+    if (route === undefined && refused !== true && internals.orderKind(held.jobId) !== 'ordinary'
+      && !internals.finishedOrUnpaid(held.jobId, { allowUncharged: true })) return 0;
     const closing = Object.entries(held.slots).filter(([name, slot]) => slot.state === 'open' && (route === undefined || name === route));
     const closed = new Set(closing.map(([name]) => name));
     const record = { allocationId, jobId: held.jobId, buyer: held.buyer, seller: held.seller, listingPin: held.listingPin,
@@ -179,11 +181,12 @@ export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RE
   // The store's adapter observes each live allocation's job (a closure answers first); a terminal one is closed and released by the
   // store's writer in a transaction of its own, so a failure leaves neither the closure nor the release. A job that `keepOpen({ jobId, seller })`
   // answers true for is not observed at all, so cleanup writes no closure for it and its allocation stays live.
+  const canFinishFromDelivery = jobId => finishedOrder !== null && internals.orderKind(jobId) === 'two-sided';
   function releaseTerminalAllocations(keepOpen = () => false) {
     if (db.inTransaction) throw new TypeError('terminal cleanup opens its own transaction');
     for (const { jobId, seller } of liveAllocations()) {
       if (keepOpen({ jobId, seller })) continue;
-      try { sessionState({ jobId }, 'cleanup', finishedOrder?.(jobId) === true ? 'finalised' : null); }
+      try { sessionState({ jobId }, 'cleanup', canFinishFromDelivery(jobId) && finishedOrder(jobId) === true ? 'finalised' : null); }
       catch (error) {
         if (error?.code !== 'session_admission_unavailable' || error.status !== 503) throw error;
       }
@@ -194,7 +197,7 @@ export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RE
     requirePurchase(input);
     if (typeof input.stageAuthorized !== 'boolean') throw new TypeError('the retained-stage flag needs the host\'s stageAuthorized boolean');
     const allocation = input.stageAuthorized && routes.includes(input.route) ? byJob(input.jobId) : null;
-    return allocation?.state === 'live' && sameParties(allocation, input) && Object.hasOwn(allocation.slots, input.route);
+    return allocation?.state === 'live' && sameParties(allocation, input) && (Object.hasOwn(allocation.slots, input.route) || internals.orderKind(input.jobId) === 'ordinary');
   }
   function capacityReport() {
     const { used, allotted, free } = totals();
@@ -205,7 +208,7 @@ export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RE
   }
 
   // The coordinator's checks, which the store owns: its closure, its observer and its pending-observation barrier.
-  const terminalSession = (jobId, route) => internals.terminalSession(jobId, route, finishedOrder !== null);
+  const terminalSession = (jobId, route) => internals.terminalSession(jobId, route, canFinishFromDelivery(jobId));
   const flushTerminalObservations = () => internals.flushTerminalObservations();
 
   const capacity = Object.freeze({ allotment, fitsNewPurchase, allocateWithin, allocationWithin, classify, recordExhaustion,

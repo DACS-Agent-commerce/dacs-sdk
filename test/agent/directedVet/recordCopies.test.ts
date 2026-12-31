@@ -518,7 +518,8 @@ describe.each(DIRECTIONS)("copies of the other party's record, %s", (direction) 
     const wrong = makeRows();
     await ask(wrong, [first], world.chain({ contentHash: contentHash(second) }));
     expect(list(wrong).proven[0]!.receipt).toBeUndefined();
-    const { evidence: _removed, ...partial } = world.receiptOf(first);
+    const partial: Partial<AnchorReceipt> = { ...world.receiptOf(first) };
+    delete partial.evidence;
     const incomplete = makeRows();
     await ask(incomplete, [first], async () => ({ from: "chain", receipt: partial as AnchorReceipt }));
     expect(list(incomplete).proven[0]!.receipt).toBeUndefined();

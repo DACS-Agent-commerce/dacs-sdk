@@ -16,6 +16,10 @@ import { recordWrite, pins } from "../../../packages/dacs-seller/test/helpers/se
 import { sellerRecordProof } from "../../../packages/dacs-seller/src/devnet-demo/seller-wallet-session.mjs";
 // @ts-expect-error plain ESM seller kit
 import { twoSidedParts } from "../../../packages/dacs-seller/src/dacs/two-sided-parts.mjs";
+// @ts-expect-error plain ESM seller kit
+import { READ_PEER_CREATE } from "../../../packages/dacs-seller/src/dacs/demos-sr2-adapter.mjs";
+
+type PeerRead = { signal?: AbortSignal; [READ_PEER_CREATE]?: (hash: string, address: string, stop?: AbortSignal) => Promise<unknown> };
 
 // Only this test process has a trusted first block. The unmodified release has none.
 let checkpoint: KnownBlock | null;
@@ -54,7 +58,12 @@ function scenario(peer = false, shared = signedPair()) {
     blockRef: { height: "103", id: block.hash, timestamp: block.timestampMs },
     evidence: { kind: "demos-bft-write-proof-v1", value: Buffer.from(canonicalize(proof)).toString("base64url") } };
   const candidate = { status: "present", artifact: record, receipt, signedProjection: tx };
-  const verifyReceipt = vi.fn(async () => "valid"), read = vi.fn(async () => candidate), publish = vi.fn();
+  const verifyReceipt = vi.fn(async () => "valid"), publish = vi.fn();
+  // Like the real reader, it reads the CREATE of a peer record through the hook of the host.
+  const read = vi.fn(async (_address: unknown, options?: PeerRead) => {
+    await options?.[READ_PEER_CREATE]?.(tx.hash, storageAddress, options.signal);
+    return candidate;
+  });
   const transaction = vi.fn((_path, request) => ({ result: 200, response:
     request.params[0].message === "getTransactionStatus" ? { state: "included", blockNumber: 103 }
       : { ...tx, status: "confirmed", blockNumber: 103 } }));
@@ -170,15 +179,14 @@ it.each([
 });
 
 it("reports a missing job registry before the seller decision", async () => {
-  const s = scenario();
-  const { vet } = s.open();
-  await expect(vet.decide({})).rejects.toMatchObject({ code: "two_sided_registry_missing" });
+  const s = scenario(), { vet } = s.open();
+  const session = { job: s.record.jobId };
+  // A snapshot in the question does not replace the signed recipe list of the seller's own release, which is missing here.
+  // seller-decision.test.mjs checks that a host with one pins its own snapshot and decides with it.
+  for (const question of [{}, { session }, { registry: { jobId: "another" } }, { session, registry: { jobId: session.job } }]) {
+    await expect(vet.decide(question)).rejects.toMatchObject({ code: "two_sided_registry_missing" });
+  }
   expect(s.decide).not.toHaveBeenCalled();
-  // A given snapshot goes unchanged to the decision, which authenticates it and matches its job.
-  const question = { registry: { jobId: "another" } };
-  s.decide.mockRejectedValueOnce(new Error("refused by the decision"));
-  await expect(vet.decide(question)).rejects.toThrow("refused by the decision");
-  expect(s.decide).toHaveBeenCalledWith(question, undefined);
   expect(s.publish).not.toHaveBeenCalled();
 });
 

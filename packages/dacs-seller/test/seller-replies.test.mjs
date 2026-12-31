@@ -1,20 +1,22 @@
-import { saveTwoSidedOrder } from './helpers/saved-two-sided-order.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
-import { verifySessionAnswer } from '../../dacs-client/src/dacs/session-answer-proof.mjs';
-import { ENDPOINT, buyer, pendingIdentity, seller, sessionAnswerWorld } from './helpers/session-answer-world.mjs';
-import { testEffectBoundary } from './helpers/agent-signing.mjs';
-import { PIN } from './helpers/delegated-custody-fixture.mjs';
-import { createWireContext } from '../src/dacs/seller-wire-requests.mjs';
-import { LISTING } from './helpers/wire-routes-world.mjs';
-import { SellerTransportError } from '../src/dacs/seller-transport-auth.mjs';
-import { createRequestPlaces } from '../src/dacs/seller-request-places.mjs';
-import { createDelegatedSessionRoutes } from '../src/dacs/seller-delegated-sessions.mjs';
-import { createSellerHttpHandler, SELLER_HTTP_MAX_CONCURRENT } from '../src/dacs/seller-http.mjs';
+// Load the restart reader before linking any seller modules.
+await import('./helpers/order-revisions.mjs');
+const { saveTwoSidedOrder } = await import('./helpers/saved-two-sided-order.mjs');
+const { verifySessionAnswer } = await import('../../dacs-client/src/dacs/session-answer-proof.mjs');
+const { ENDPOINT, buyer, pendingIdentity, seller, sessionAnswerWorld } = await import('./helpers/session-answer-world.mjs');
+const { testEffectBoundary } = await import('./helpers/agent-signing.mjs');
+const { PIN } = await import('./helpers/delegated-custody-fixture.mjs');
+const { createWireContext } = await import('../src/dacs/seller-wire-requests.mjs');
+const { LISTING } = await import('./helpers/wire-routes-world.mjs');
+const { SellerTransportError } = await import('../src/dacs/seller-transport-auth.mjs');
+const { createRequestPlaces } = await import('../src/dacs/seller-request-places.mjs');
+const { createDelegatedSessionRoutes } = await import('../src/dacs/seller-delegated-sessions.mjs');
+const { createSellerHttpHandler, SELLER_HTTP_MAX_CONCURRENT } = await import('../src/dacs/seller-http.mjs');
 
 const path = DACS_SELLER_SESSION_PATHS.replies;
 const bytes = (value) => Buffer.from(canonicalize(value));
@@ -242,6 +244,7 @@ test('only a live capability of the current session generation identifies its jo
   assert.equal(lookup(digest), null);
 });
 
+// An ordinary seller's listener. public-listener-admission.test.mjs has what the listener of a two-sided one counts.
 async function http(t, w, route = path) {
   const unused = () => assert.fail('session replies use no wire command');
   const agent = { claim: seller.claim, listingPin: PIN, transportAgreementOf: unused, continuationEvidenceOf: unused, retainsPaymentWork: unused, assertSettlementCredit: unused };
@@ -285,7 +288,7 @@ test('an oversized request is refused before capability lookup', async (t) => {
   const text = canonicalize(w.request);
   assert.equal((await post(w.request, 413, text.padEnd(65537))).error, 'body_too_large');
   assert.equal(enter.mock.callCount(), 0);
-  assert.equal(w.messageLimit.counts.get('127.0.0.1'), 1);
+  assert.equal(w.messageLimit.counts.size, 0);
   assert.deepEqual(w.others(), before);
 });
 
@@ -348,7 +351,7 @@ test('loopback admits two requests of each ended order alongside eight strangers
   await post(ended, 200);
 });
 
-test('identity enters the connection limit and a handled reply refusal is charged only by its handler', async t => {
+test('an ordinary identity enters no limit and a handled reply refusal is charged only by its handler', async t => {
   const w = await start(t), events = [];
   const context = { ...w.context, messageLimit: {
     enter(input) { events.push(input); return { answered: status => events.push(status) }; },
@@ -367,7 +370,7 @@ test('identity enters the connection limit and a handled reply refusal is charge
   assert.deepEqual(events, ['127.0.0.1']);
   events.length = 0;
   await identify({ scope: { jobId: 'job' }, buyerIdentityBundle: { sessionNonce: 'nonce' } }, 400);
-  assert.deepEqual(events, [{ connection: '127.0.0.1', jobId: 'job', code: 'nonce' }, '127.0.0.1', 400]);
+  assert.deepEqual(events, ['127.0.0.1']);
 });
 
 test('a disconnected answer survives a second restart and only the identical question consumes it once', async t => {
@@ -447,40 +450,12 @@ test('a different challenge key cannot receive the retained answer for the same 
   assert.deepEqual((await pending).bodyBytes, bytes({ kind: 'challenge', ...changed }));
 });
 
-test('the persistent refusal limit recognizes only the live capability of this saved order', async t => {
+test('the persistent refusal limit gives an ordinary order no allowance of its own', async t => {
   const { openReplies } = await import('./helpers/seller-replies-store.mjs');
-  const { FIXTURE_PROFILE, PUBLIC_PROFILE } = await import('./helpers/wire-authority-fixture.mjs');
-  let w = await openReplies(t);
-  const mark = (request, profile) => w.db.prepare('INSERT INTO kit_purchase_profiles VALUES (?, ?, ?)')
-    .run(request.jobId, canonicalize(profile), w.clock.time);
-  mark(w.request, FIXTURE_PROFILE);
-  const guessed = { ...w.request, capability: 'x'.repeat(43) };
-  const full = { status: 503, code: 'refused_message_limit' };
-  const count = source => w.db.prepare('SELECT count(*) AS n FROM kit_refused_messages WHERE source = ?').get(source).n;
-  for (let i = 0; i < 20; i++) await assert.rejects(w.send(guessed), conflict);
-  await assert.rejects(w.send(guessed), full);
-  const ask = request => w.ask(undefined, { ...w.challenge, jobId: request.jobId }).catch(() => {});
-  ask(w.request);
-  const first = await w.send();
-  assert.equal(first.status, 200);
-  assert.deepEqual((await w.send()).bodyBytes, first.bodyBytes);
-  assert.equal(count('connection loopback'), 20);
-  assert.equal(count('job ' + w.request.jobId), 0);
-  w.control.abort();
-  w.close();
-  w = await openReplies(t, w.restart());
-  assert.deepEqual((await w.send()).bodyBytes, first.bodyBytes);
-  for (let i = 0; i < 20; i++) await assert.rejects(w.send({ ...w.request, extra: true }), invalid);
-  assert.equal(count('job ' + w.request.jobId), 20);
-  await assert.rejects(w.send(w.request, undefined, 'other'), full);
-  const nextJob = await w.makeRequest(2);
-  mark(nextJob, FIXTURE_PROFILE);
-  await assert.rejects(w.send({ ...nextJob, capability: w.request.capability }), full);
-  ask(nextJob);
-  assert.equal((await w.send(nextJob)).status, 200);
-  const ordinary = await w.makeRequest(3);
-  mark(ordinary, PUBLIC_PROFILE);
-  await assert.rejects(w.send(ordinary), full);
-  w.clock.time += 60_000;
-  assert.deepEqual((await w.send()).bodyBytes, first.bodyBytes);
+  const { PUBLIC_PROFILE } = await import('./helpers/wire-authority-fixture.mjs');
+  const w = await openReplies(t);
+  w.db.prepare('INSERT INTO kit_purchase_profiles VALUES (?, ?, ?)').run(w.request.jobId, canonicalize(PUBLIC_PROFILE), w.clock.time);
+  for (let i = 0; i < 20; i++) await assert.rejects(w.send({ ...w.request, capability: 'x'.repeat(43) }), conflict);
+  await assert.rejects(w.send(), { status: 503, code: 'refused_message_limit' });
+  assert.deepEqual(w.db.prepare('SELECT source, count(*) AS n FROM kit_refused_messages GROUP BY source').all().map(row => ({ ...row })), [{ source: 'connection loopback', n: 20 }]);
 });

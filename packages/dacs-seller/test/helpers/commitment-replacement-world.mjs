@@ -1,5 +1,5 @@
-// Unshipped test helper: an order's commitment the node refused, whose account number another transaction used, so its one replacement
-// is due. The anchor runs over the isolated wallet of anchor-isolated-fixture.mjs, which signs a write exactly as it is asked to.
+// Unshipped test helper: an order's commitment the node refused, which can never run and whose account number is still unused, so its one
+// replacement is due at that number. The anchor runs over the isolated wallet of anchor-isolated-fixture.mjs, which signs a write exactly as it is asked to.
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as core from '@kynesyslabs/dacs';
@@ -45,9 +45,10 @@ function writesIn(file) {
  * the key signed, `w.chain` the ones that were sent. `w.cut(point)` ends the process at that point of the next request, by `stop`, which
  * throws by default. `w.row()` is the order's saved row as [key, row]. `lost: false` leaves the first commitment unmade. `journals`
  * replaces the memory journals; `recorded` signs with the SDK's edits and keeps the approvals; with `directory`, what was signed and sent is kept there, and a world whose `journals` already hold the
- * refused commitment goes on from it.
+ * refused commitment goes on from it. `policy` opens the anchor as a seller in policy mode does, whose ledger and not the saved row says that
+ * the key was asked: a row left by a stop at the key then has no request mark and is asked for again.
  */
-export async function replacementWorld({ lost = true, journals = {}, time = START, directory = null, recorded = false, stop = (point) => { throw new Error(`TEST the process ended: ${point}`); } } = {}) {
+export async function replacementWorld({ lost = true, journals = {}, time = START, directory = null, recorded = false, policy = false, stop = (point) => { throw new Error(`TEST the process ended: ${point}`); } } = {}) {
   const clock = { time }, w = await anchorFixture({ signRpc: async () => 'TEST rpc authentication', now: () => clock.time, ...journals });
   const { writes: keyed, add: addKeyed } = writesIn(directory && join(directory, 'keyed.jsonl')), { writes: chain, add: addSent } = writesIn(directory && join(directory, 'chain.jsonl'));
   const row = async () => (await w.journal.entries()).find(([, value]) => value?.input?.logicalAddress === ADDRESS);
@@ -79,6 +80,7 @@ export async function replacementWorld({ lost = true, journals = {}, time = STAR
   };
   w.controls.approval = async () => { ends('while the operator is asked'); };
   if (recorded) recordCommitmentApprovals(w);
+  if (policy) w.controls.reconcileApprovals = async () => ({ released: [], held: [] });
   if (recorded && directory) {
     // The decisions of every process over this directory, as the seller's approval ledger keeps them.
     const { writes: decisions, add } = writesIn(join(directory, 'approvals.jsonl')), { approval, approvedCreateRequests } = w.controls;
@@ -113,10 +115,7 @@ export async function replacementWorld({ lost = true, journals = {}, time = STAR
     await publish();
     clock.time = time;
   }
-  if (lost) {
-    await over();
-    use(1);
-  }
+  if (lost) await over();
   w.captured.length = 0;
   // The replacement starts at the head of the original proof. Its last block is 39 and its proof runs through 55.
   // A directory's chain goes on from the first process, which starts at START.

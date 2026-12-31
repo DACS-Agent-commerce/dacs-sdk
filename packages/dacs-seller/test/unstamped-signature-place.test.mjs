@@ -9,7 +9,7 @@ await loadRecoveryStart();
 const { durableFixture } = await import('./helpers/durable-state-fixture.mjs');
 
 const next = JOB.slice(0, -1) + 'B';
-const session = { jobId: JOB, buyerBundle: { presentedBy: buyer.claim } };
+const session = { twoSidedProfile: true, jobId: JOB, buyerBundle: { presentedBy: buyer.claim } };
 const attempt = { ...session, signatureCommitmentAttempt: true,
   agreementSignedProjection: { hash: 'a'.repeat(64), content: { reference_block: 100 } } };
 const proof = { kind: 'room-10', hash: 'a'.repeat(64), blockNumber: 116, blockHash: 'b'.repeat(64), checkedThroughBlock: 116 };
@@ -32,6 +32,18 @@ async function places(t, twoSided) {
     saved: () => store.loadSession(JOB),
   };
 }
+
+test('only a two-sided job takes a signature place when the context lacks a Vet stamp', async t => {
+  for (const directed of [false, true]) {
+    const f = await durableFixture(t, { twoSided: directed });
+    try {
+      const row = { ...attempt };
+      if (!directed) delete row.twoSidedProfile;
+      await f.store.withJob(JOB, () => f.store.saveSession(row));
+      assert.equal(f.store.pendingSignatureCommitment(buyer.claim), directed ? JOB : null);
+    } finally { f.store.close(); }
+  }
+});
 
 test('an unstamped signature attempt excludes the next job across retry and restart', async t => {
   const p = await places(t, true);

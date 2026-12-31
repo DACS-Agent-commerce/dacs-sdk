@@ -16,6 +16,7 @@ import { types as nodeTypes } from "node:util";
 
 import { canonicalize, sha256Hex } from "../canonical/index.js";
 import { DacsError } from "../errors.js";
+import { phaseOneWire } from "../wire/revision.js";
 import { requireCanonicalJobId } from "../negotiate/jobId.js";
 import {
   atomicWritePrivateFile,
@@ -674,7 +675,8 @@ export async function createFsX402PaywallSettlementStore(
         if (await publishLockCandidate(candidate, path)) break;
         await maybeReclaimStale(path);
         if (performance.now() >= deadline) {
-          throw new LockTimeout("timed out acquiring x402 paywall settlement lock");
+          const Timeout = phaseOneWire ? LockTimeout : DacsError;
+          throw new Timeout("timed out acquiring x402 paywall settlement lock");
         }
         await wait(options.lockPollMs);
       } finally {
@@ -748,15 +750,13 @@ export async function createFsX402PaywallSettlementStore(
     await atomicWrite(recordPath(captured.intent.settlementKey), captured);
   }
 
-  return {
+  const store: X402PaywallSettlementStore = {
     async saveOpenOrderReason({ jobId, code, observedAt }) {
       requireCanonicalJobId(jobId);
       const reason = OPEN_ORDER_REASONS.get(code);
-      if (reason === undefined || !Number.isSafeInteger(observedAt) || observedAt < 0) {
+      if (reason === undefined || !Number.isSafeInteger(observedAt) || observedAt < 0)
         throw new DacsError("invalid open order observation");
-      }
-      const name = `${jobId}.${code}.json`;
-      const path = join(root, name);
+      const name = `${jobId}.${code}.json`, path = join(root, name);
       const active = reasonSaves.get(path);
       if (active) {
         active.range.first = Math.min(active.range.first, observedAt);
@@ -804,9 +804,7 @@ export async function createFsX402PaywallSettlementStore(
               retries--;
             }
           }
-        } finally {
-          reasonSaves.delete(path);
-        }
+        } finally { reasonSaves.delete(path); }
       }
       const done = drain();
       reasonSaves.set(path, { range, done });
@@ -874,4 +872,6 @@ export async function createFsX402PaywallSettlementStore(
       });
     },
   };
+  if (!phaseOneWire) delete store.saveOpenOrderReason;
+  return store;
 }

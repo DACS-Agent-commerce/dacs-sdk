@@ -162,7 +162,7 @@ test('sample purchase input matches member names, member order and value lengths
   assert.notEqual(sampleA.agreement.signatures[0].value, sampleB.agreement.signatures[0].value);
   assert.notEqual(sampleA.agreement.signatures[1].value, sampleB.agreement.signatures[1].value);
   assert.notEqual(sampleA.listing.seller.identity.presentedAt, sampleB.listing.seller.identity.presentedAt);
-  for (const { listing } of [sampleA, sampleB]) assert.equal(Object.hasOwn(listing.seller.identity, 'sessionNonce'), false, 'a new Listing\'s identity has no session nonce');
+  assert.notEqual(sampleA.listing.seller.identity.sessionNonce, sampleB.listing.seller.identity.sessionNonce);
   assert.notEqual(sampleA.listing.validity.notBefore, sampleB.listing.validity.notBefore);
   assert.notEqual(sampleA.listing.validity.notAfter, sampleB.listing.validity.notAfter);
   assert.notEqual(sampleA.listing.signature.value, sampleB.listing.signature.value);
@@ -172,9 +172,10 @@ test('sample purchase input matches member names, member order and value lengths
 test('a report that holds the seller\'s identity is sized by the published Listing\'s identity: one with a session nonce adds its member, and the seller starts and delivers one Deliverable', async (t) => {
   const modulePath = join(tempModuleDir(t), 'identity.mjs'), sessionNonce = 'ab'.repeat(32), service = { kind: 'text-module', modulePath };
   writeFileSync(modulePath, 'export default ({ listing }) => JSON.stringify(listing.seller.identity);\n');
-  const config = { ...completeConfig('/x'), service }, sizeWithout = await resolveServiceReportSize(config, SELLER_CLAIM, 1);
+  const config = { ...completeConfig('/x'), service }, sizeWithout = await resolveServiceReportSize(config, SELLER_CLAIM, 1, { identity: {} });
   const size = await resolveServiceReportSize(config, SELLER_CLAIM, 1, { identity: { sessionNonce } });
   assert.equal(size - sizeWithout, JSON.stringify(`"sessionNonce":"${sessionNonce}",`).length - 2, 'the escaped member');
+  assert.equal(await resolveServiceReportSize(config, SELLER_CLAIM, 1), size, 'a new Listing is sized with its nonce');
   // seller.json declares the size only while the Listing is made; the start measures it.
   const world = await purchaseWorld(t, { listingSessionNonce: sessionNonce, config: (initial) => ({ ...initial, service: { ...service, expectedSizeBytes: size } }) });
   delete world.config.service.expectedSizeBytes;

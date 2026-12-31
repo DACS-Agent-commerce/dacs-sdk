@@ -121,7 +121,7 @@ test('two delegated orders at the job limit refuse a third and keep the first pa
     capabilities: built => ({ ...built, maxJobs: 2, maxStartsPerHour: 12 }),
   } } });
   const { b, p } = w;
-  const other = await w.purchaseAgain();
+  const other = await w.purchaseAgain({ earlier: p });
   assert.notEqual(other.jobId, p.jobId);
   assert.equal(await outcomeOf(w.purchaseAgain), 'peer_job_capacity');
   assert.equal(protocolOf(b, other).stage, 'seller-committed');

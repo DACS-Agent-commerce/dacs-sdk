@@ -3,7 +3,7 @@
 // never does. The release values come from the build alone, never from an option, a file, a message or the node.
 import { RELEASE_BLOCKS } from '@kynesyslabs/dacs/evidence';
 import { activeRig } from '@kynesyslabs/dacs/rig';
-import { createAgeSettingStore, transferClaimsKey } from '@kynesyslabs/dacs-client';
+import { createAgeSettingStore, transferClaimsKey, TWO_SIDED_PURCHASE_SCHEMA } from '@kynesyslabs/dacs-client';
 import { createDemosChainReader } from '../../packages/dacs-client/src/dacs/chain.mjs';
 import { createOwnListStore } from '../../packages/dacs-client/src/host/own-list-store.mjs';
 import { composeBuyerTwoSided } from '../../packages/dacs-client/src/host/two-sided-composition.mjs';
@@ -25,12 +25,14 @@ export function privateBuyerRelease({ clockUncertaintyMs, maxFutureSkewMs, vetFe
   if (!rig) throw refusal('private_network_required', 'a two-sided run needs an active private network profile');
   const found = releases.filter(({ genesisHash }) => genesisHash === rig.chain.genesisHash);
   const [release] = found;
-  if (found.length !== 1 || !release.signing || !release.recipes || release.finalResultFrom === undefined || !release.approvedPolicyDigest) {
+  const maxEncodedWriteBytes = release?.maxEncodedWriteBytes !== undefined ? release.maxEncodedWriteBytes : release?.policy?.maxEncodedWriteBytes;
+  if (found.length !== 1 || !release.signing || !release.recipes || release.finalResultFrom === undefined || !release.approvedPolicyDigest
+    || !Number.isSafeInteger(maxEncodedWriteBytes) || maxEncodedWriteBytes <= 0) {
     throw refusal('two_sided_release_missing', 'this build holds no complete two-sided release for the private network');
   }
   return Object.freeze({ recipes: release.recipes, signing: release.signing, finalResultFrom: release.finalResultFrom,
     evidenceChain: Object.freeze({ genesisHash: release.genesisHash }), leaseMs: REGISTRY_LEASE_MS,
-    clockUncertaintyMs, maxFutureSkewMs, vetFeeCeilingOs });
+    clockUncertaintyMs, maxFutureSkewMs, vetFeeCeilingOs, maxEncodedWriteBytes });
 }
 
 // The public reader leaves identity links out. Take them from the full reader and keep the pinned fee reads.
@@ -40,10 +42,12 @@ function identityChain(options, feeChain) {
   return Object.freeze(Object.defineProperties({}, members));
 }
 
-/** Adds the column the two-sided service needs to a purchase database this run may write. */
+/** Adds the column and the tables the two-sided service needs to a purchase database this run may write. */
 export function prepareTwoSidedStore(db) {
-  if (db.prepare('PRAGMA table_info(operations)').all().some(({ name }) => name === 'vet_operation_id')) return;
-  db.exec('ALTER TABLE operations ADD COLUMN vet_operation_id TEXT');
+  if (!db.prepare('PRAGMA table_info(operations)').all().some(({ name }) => name === 'vet_operation_id')) {
+    db.exec('ALTER TABLE operations ADD COLUMN vet_operation_id TEXT');
+  }
+  db.exec(TWO_SIDED_PURCHASE_SCHEMA);
 }
 
 /**
@@ -62,5 +66,11 @@ export async function joinTwoSidedBuyer({ release, approval, session, owner, lis
   let catchUp = null;
   return Object.freeze({ twoSidedVet: selected.twoSidedVet, purchaseChecks: selected.purchaseChecks, ownList: createOwnListStore({ db, accountId }),
     start() { catchUp ??= selected.startCatchUp(); },
-    stop() { controller.abort(); catchUp?.stop(); } });
+    async stop() {
+      let first;
+      try { controller.abort(); } catch (error) { first ??= error; }
+      try { catchUp?.stop(); } catch (error) { first ??= error; }
+      try { await selected.close(); } catch (error) { first ??= error; }
+      if (first) throw first;
+    } });
 }

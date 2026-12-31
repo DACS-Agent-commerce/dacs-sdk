@@ -41,7 +41,7 @@ test('after a restart a new lease is answered from the retained confirmation wit
 });
 
 test('the signature lease takes its time from this journal and this payment, including after a restart', async t => {
-  const { setPaymentTime } = await import('../src/wallet/payment-time.mjs');
+  const { bindPaymentStore, setPaymentTime } = await import('../src/wallet/payment-time.mjs');
   const w = world(t, { bound: await bindFixture(), agreement: true });
   const transfer = { nonce: 1, to: '0x' + '7'.repeat(64), amountOs: '100', payloadDigest: 'a'.repeat(64) };
   w.open({});
@@ -53,39 +53,29 @@ test('the signature lease takes its time from this journal and this payment, inc
   await w.release(grant.leaseId);
   left = 0;
   await assert.rejects(lease(), { code: 'pay_time_over' });
-  left = 1234;
   await w.restart({});
+  // The reopened journal reads the kind and the time of the payment from its purchase store.
+  const saved = { id: 'one', account_id: 'buyer', terms: JSON.stringify({ protocol: { partyCheck: 'two-sided' } }), state: '{}',
+    payload: JSON.stringify({ content: w.signedTransfer(1).content }), has_start: 1 };
+  bindPaymentStore(w.journal(), { prepare: () => ({ all: () => [saved] }) });
   await assert.rejects(lease(), { code: 'pay_time_over' });
   assert.equal(w.fence.acquired, w.fence.released);
   assert.deepEqual(w.node.broadcasts, []);
 });
 
-test('a withheld payment closed during connection acquisition gets no lease or RPC signature', async t => {
-  const { bindPaymentLane } = await import('../src/wallet/payment-proof-lane.mjs');
-  const { createReopenGrants } = await import('../src/wallet/withheld-reopen-grants.mjs');
-  const w = world(t, { bound: await bindFixture(), agreement: true });
-  const grants = createReopenGrants();
-  w.open({}, { reopenGrants: { consume: grants.consume } });
-  w.node.gas = fees('1000000000', '1000000000', '0');
-  const tx = w.signedTransfer(1), lease = await w.lease();
-  await w.confirm(tx);
-  await w.release(lease.leaseId);
-  const { operationId, lane, kind, paidWrite, debitOs, pinVersion, artifactHash } = (await w.records(tx)).find(r => r.state === 'signed');
-  const pass = { operationId, lane, kind, paidWrite, debitOs, pinVersion, artifactHash, passId: 'held' };
-  await w.history.append({ ...pass, state: 'dispatch-started' });
-  await w.history.append({ ...pass, state: 'dispatch-withheld', cause: { code: 'writes_stopped' } });
-  const row = { stage: 'broadcast-started', hash: tx.hash, nonce: 1, signedTransaction: tx };
-  await w.plant(lane, row);
-  await w.plant('devnet/native-transfer/' + tx.hash, row);
-  let reads = 0, signatures = 0;
-  bindPaymentLane({}, w.transport(), { prepare: () => ({
-    all: () => [{ id: 'one', from_address: w.address, payload: JSON.stringify(tx) }],
-    get: () => ({ status: ++reads === 1 ? 'payment_uncertain' : 'cancelled', reported_tx_hash: tx.hash,
-      target: tx.content.to, amount_os: '2500000000' }),
-  }) });
-  const capability = grants.register({ operationId, lane, hash: tx.hash });
-  await assert.rejects(w.transport().reopenWithheldBroadcast({ capability, signRpc: async () => { signatures++; } }), { code: 'outcome_unknown' });
+test('a withheld two-sided payment closed during connection acquisition gets no lease or RPC signature', async t => {
+  const { paymentWorld } = await import('./helpers/reopen-payment.mjs');
+  const p = await paymentWorld(t), order = await p.seed(1), db = p.store(), prepare = db.prepare.bind(db);
+  let reads = 0;
+  // The order is open at the first look and closed before the look under the wallet lock.
+  db.prepare = sql => {
+    const statement = prepare(sql);
+    return !sql.startsWith('SELECT o.status, c.reported_tx_hash') ? statement : { get: (...values) => {
+      const row = statement.get(...values);
+      if (++reads === 1) prepare("UPDATE operations SET status = 'cancelled'").run();
+      return row;
+    } };
+  };
+  await p.refused(order);
   assert.equal(reads, 2);
-  assert.equal(signatures, 0);
-  assert.deepEqual(w.node.broadcasts, []);
 });

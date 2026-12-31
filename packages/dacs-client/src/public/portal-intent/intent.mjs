@@ -37,6 +37,7 @@ const DID_PREFIX = 'did:demos:agent:';
 const DID = /^did:demos:agent:[0-9a-f]{64}$/;
 const ADDRESS = /^0x[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
+const NETWORK = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const JOB = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
 const OS = /^[1-9][0-9]*$/;
 const DECIMAL = /^(?:0|[1-9][0-9]*)(?:\.[0-9]*[1-9])?$/;
@@ -171,10 +172,12 @@ export function intentProfile(terms) {
 // Agreement material derived from it exactly as the SDK's
 // deriveFixedPriceAgreement does: deliverable, price, rail, deadline term,
 // validity window and the seller identity hash.
-async function listingTerms(input, t, seller, verify, privateDeal) {
+async function listingTerms(input, t, seller, verify, privateDeal, ordinary) {
   const bad = (reason) => refuse('listing', `the pinned Listing ${reason}`);
   if (!plain(input)) bad('is missing from the purchase start');
-  const checked = await checkListing(new TextEncoder().encode(canonicalJson(input)), verify);
+  // An ordinary fixed purchase checks only the Listing hash, as in Phase 0. Any other one also needs the seller's signature.
+  const checked = ordinary ? { ok: true, value: { value: input, hash: await sha256Hex(canonicalJson(withoutKeys(input, ['signature', 'signatures']))) } }
+    : await checkListing(new TextEncoder().encode(canonicalJson(input)), verify);
   if (!checked.ok) refuse('listing', 'the seller’s signature on the Listing could not be confirmed in this browser');
   const { value: listing, hash } = checked.value;
   if (hash !== t.listing.contentHash) bad('does not match the Listing hash of this purchase');
@@ -233,11 +236,12 @@ function boundDelegation(payload, { buyer, seller, listing, job, now, expiresAt 
 // The page supplies the connected wallet, local approval time and Listing verifier.
 // Check the original terms digest, including the source of any retained Vet records.
 export async function buildIntent({ view, start, wallet, now, verify, privateDeal }) {
-  const t = view?.terms;
-  if (t?.profile !== PURCHASE_PROFILE) refuse('profile', 'this page does not know this kind of purchase');
-  const binding = t.protocol?.transportBinding;
-  if (!binding) refuse('network', 'this purchase names another network than this page accepts');
-  const rfq = start?.listing?.pricing?.kind === 'negotiable';
+  const t = view?.terms, rfq = start?.listing?.pricing?.kind === 'negotiable';
+  // An ordinary fixed purchase keeps the Phase 0 rules. A two-sided purchase or a price talk is held to this page's own network.
+  const strict = rfq || t?.protocol?.partyCheck !== undefined;
+  if (strict && t?.profile !== PURCHASE_PROFILE) refuse('profile', 'this page does not know this kind of purchase');
+  const binding = t?.protocol?.transportBinding;
+  if (strict && !binding) refuse('network', 'this purchase names another network than this page accepts');
   const retained = rfq && privateDeal && [DEM_DELIVERY_CONTEXT, OPERATOR_CONTEXT].includes(t.protocol.agreementContext);
   const profile = intentProfile(retained ? { ...t, protocol: withoutKeys(t.protocol, ['agreementContext']) } : t);
   if (!profile) refuse('profile', 'this purchase profile is not covered by a Start approval');
@@ -258,16 +262,17 @@ export async function buildIntent({ view, start, wallet, now, verify, privateDea
   } else if (amountOs === null || amountOs <= 0n || !OS.test(t.price.amountOs ?? '') || BigInt(t.price.amountOs) !== amountOs) refuse('price', 'the price is malformed');
   const pageNetwork = validatePageNetwork(PAGE_NETWORK);
   if (!pageNetwork) refuse('network', 'this page network record is invalid');
-  const { name, chainIdentity } = pageNetwork;
-  if (t.network !== name || t.domain?.network !== name || binding.network !== name
-    || t.domain.chainIdentity !== chainIdentity || binding.chainIdentity !== chainIdentity) refuse('network', 'this purchase names another network than this page accepts');
+  const pinned = strict || pageNetwork.profileHash !== 'public', chained = pinned || profile.kind === 'devnet';
+  const name = pinned ? pageNetwork.name : t.network, chainIdentity = pinned ? pageNetwork.chainIdentity : chained ? t.domain.chainIdentity : null;
+  if (typeof name !== 'string' || !NETWORK.test(name) || t.network !== name || t.domain?.network !== name || (chained && (binding?.network !== name
+    || !HEX64.test(chainIdentity ?? '') || t.domain.chainIdentity !== chainIdentity || binding.chainIdentity !== chainIdentity))) refuse('network', 'this purchase names another network than this page accepts');
   if (t.rail !== DEM_RAIL || t.domain.rail !== DEM_RAIL) refuse('network', 'the network or payment rail is malformed');
   if (!HEX64.test(view.termsHash ?? '') || typeof view.id !== 'string' || !PURCHASE_ID.test(view.id)) refuse('purchase', 'the purchase reference is malformed');
   // The terms hash every later server binding names (purchases.mjs contentHash(terms)).
   if (await sha256Hex(canonicalJson(t)) !== view.termsHash) refuse('terms', 'the purchase terms do not match their terms hash');
   const server = start?.intent;
   if (typeof server?.id !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(server.id)) refuse('purchase', 'the server issued no Start record');
-  const material = await listingTerms(start?.listing, t, seller, verify, privateDeal);
+  const material = await listingTerms(start?.listing, t, seller, verify, privateDeal, !strict);
   if (rfq !== Boolean(material.range)) refuse('listing', 'This talk is unavailable.');
   const generatedAt = start?.agreement?.generatedAt;
   if (!rfq && (!safeInt(generatedAt) || generatedAt > now + CLOCK_SKEW_MS || generatedAt < now - DAY_MS)) refuse('agreement', 'the approved Agreement generation time is out of range');
@@ -286,6 +291,7 @@ export async function buildIntent({ view, start, wallet, now, verify, privateDea
   const intent = {
     version: INTENT_VERSION, record: server.id, purchase: view.id, account: t.buyer.accountId,
     wallet: address, buyer: didOf(address), termsHash: view.termsHash, profile: profile.kind, job,
+    ...(t.protocol.partyCheck === undefined ? {} : { partyCheck: t.protocol.partyCheck }),
     listing: Object.freeze(pin),
     seller: Object.freeze({ did: seller, address: t.seller.payee }),
     ...(rfq ? {} : { price: Object.freeze({ amount: t.price.amount, amountOs: amountOs.toString(), asset: 'DEM' }) }),
@@ -338,7 +344,7 @@ export function describeIntent(intent) {
   }
   const { listingRef, parties: [buyer, seller], generatedAt, terms, jobId } = intent.draft.value;
   const { price, deliverable, deadline, payoutBindings } = terms;
-  const d = intent.delegation;
+  const d = intent.delegation, { network, partyCheck } = intent, twoSided = partyCheck !== undefined;
   const supplied = ['the purchase number', 'account', 'job'];
   if (d) supplied.push('the app’s session key');
   if (intent.writes.length) supplied.push('the planned wallet write number');
@@ -347,7 +353,7 @@ export function describeIntent(intent) {
     ...ownLine,
     `Start this purchase with one approval (purchase ${intent.purchase}).`,
     '',
-    `Listing: ${listingRef.listingId}, version ${listingRef.version} (signed by the seller below; this does not show who the seller is)`,
+    `Listing: ${listingRef.listingId}, version ${listingRef.version}${twoSided ? ' (signed by the seller below; this does not show who the seller is)' : ''}`,
     `Listing hash: ${listingRef.contentHash}`,
     `Seller: ${payoutBindings[0].payeeAddress}`,
     `Seller DID: ${seller.primaryClaim}`,
@@ -357,14 +363,15 @@ export function describeIntent(intent) {
     `Delivery deadline: ${new Date(deadline).toISOString()} (${duration(deadline - generatedAt)} after generation, from the Listing)`,
     `Buyer identity: hash ${buyer.bundleHash}, presented ${new Date(intent.identity.presentedAt).toISOString()}`,
     `Seller identity: hash ${seller.bundleHash}`,
-    `Network: ${pageNetwork.name} · ${DEM_RAIL} · chain ${pageNetwork.chainIdentity} (fixed in this page; the current state of the chain is not checked here)`,
+    twoSided ? `Network: ${pageNetwork.name} · ${DEM_RAIL} · chain ${pageNetwork.chainIdentity} (fixed in this page; the current state of the chain is not checked here)`
+      : `Network: ${network.name} · ${network.rail}${network.chainIdentity ? ` · chain ${network.chainIdentity} (explicit independently supplied source pin; single node, finality not established)` : ' (SIMULATED fixture chain)'}`,
     `Your wallet: ${intent.wallet}`,
     `Account: ${intent.account}`,
     `Job: ${jobId}`,
     `Terms hash: ${intent.termsHash}`,
     ...(d ? [`App session key: ${d.sessionPublicKey}, for this seller, Listing and job only, from ${new Date(d.notBefore).toISOString()} until ${new Date(d.expiresAt).toISOString()}`] : []),
-    `The site supplies ${supplied.join(', ')} and ${last}. This page cannot independently confirm these details or whether the Listing is still offered.`,
-    'This page cannot check the seller’s credentials or whether the seller is on your list for this version. Before you pay, confirm that both checks passed.',
+    ...(twoSided ? [`The site supplies ${supplied.join(', ')} and ${last}. This page cannot independently confirm these details or whether the Listing is still offered.`,
+    'This page cannot check the seller’s credentials or whether the seller is on your list for this version. Before you pay, confirm that both checks passed.'] : []),
     '',
     `This approval lets the wallet sign, in order and once each:`,
     ...intent.steps.map((step, i) => `${i + 1}. ${STEPS[step]}`),

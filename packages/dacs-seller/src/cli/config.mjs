@@ -9,12 +9,12 @@ import { TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, T
   TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES, installedRelays, isPublicEndpoint, parseRelay, selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
 import { SELLER_PROFILE } from '../dacs/session-admission.mjs';
 import { normalizeDemAmount, rebuildListingDraft } from '../dacs/listing.mjs';
-import { listingDraftTerms } from '../dacs/listing.mjs';
+import { LISTING_WITHOUT_NONCE, listingDraftTerms } from '../dacs/listing.mjs';
 import { MAX_STORAGE_ARTIFACT_BYTES } from '../dacs/wallet-transactions.mjs';
 import { purchasedReportSize } from '../devnet-demo/deliverable.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from '../dacs/seller-capacity-defaults.mjs';
 import { receiptFeeCeilingsConfig } from '../dacs/receipt-fee-ceilings.mjs';
-import { sellerApprovalSettings, SELLER_POLICY_DEFAULTS } from '../devnet-demo/operator-approval.mjs';
+import { sellerApprovalSettings, SELLER_POLICY_DEFAULTS } from '../devnet-demo/approval-settings.mjs';
 import { SellerConfigError } from './config-error.mjs';
 
 // The size limit of seller.json, the format string it carries and the names of the four files in the data directory:
@@ -63,6 +63,8 @@ const fail = (field, cause, code = 'seller_config_invalid', canonical) => {
 };
 const requireValue = (valid, field) => { if (!valid) fail(field); };
 const pathOf = (prefix, key) => prefix ? prefix + '.' + key : key;
+// Whether a refusal names only known fields: in the two-sided build and in the groups that only two-sided orders have.
+const knownFieldsOnly = field => LISTING_WITHOUT_NONCE || /^(negotiation|profile|ownCredentials|credentialAges)\b/.test(field);
 function isPlainObject(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
@@ -70,7 +72,7 @@ function isPlainObject(value) {
 }
 function closed(value, keys, prefix, required = keys) {
   requireValue(value !== null && typeof value === 'object' && !Array.isArray(value), prefix || '$');
-  for (const key of Object.keys(value)) requireValue(keys.includes(key), prefix || '$');
+  for (const key of Object.keys(value)) requireValue(keys.includes(key), knownFieldsOnly(prefix) ? prefix || '$' : pathOf(prefix, key));
   for (const key of required) requireValue(Object.hasOwn(value, key), pathOf(prefix, key));
 }
 
@@ -170,7 +172,7 @@ function checkRawValues(bytes, numericCause) {
   let index = 0;
   const text = token => {
     const decoded = JSON.parse(token);
-    if (!isNfc(decoded)) fail('$', new TypeError('non-NFC JSON text'));
+    if (LISTING_WITHOUT_NONCE ? !isNfc(decoded) : decoded.normalize('NFC') !== decoded) fail('$', new TypeError('non-NFC JSON text'));
     return decoded;
   };
   function value(field) {
@@ -194,11 +196,11 @@ function checkRawValues(bytes, numericCause) {
   }
   value('');
 }
-// A number the profile refused fails at its own field when allowlisted, otherwise at the document.
+// A number the profile refused fails at its own field, or at the document where only known fields are named.
 function assertNumberAdmitted(token, field, numericCause) {
   try { admitRawJson(Buffer.from(token)); } catch {
     if (Object.hasOwn(CLOCK_ERRORS, field)) fail(field, numericCause, CLOCK_ERRORS[field]);
-    fail(KNOWN_NUMERIC_FIELDS.has(field) ? field : '$', numericCause);
+    fail(KNOWN_NUMERIC_FIELDS.has(field) || !knownFieldsOnly(field) ? field || '$' : '$', numericCause);
   }
 }
 const significantDigits = token => token.split(/[eE]/)[0].replace(/[-.]/g, '').replace(/^0+/, '').length;
@@ -346,6 +348,9 @@ export async function verifyPackagedProfile(profilePath) {
   return null;
 }
 
+/** `verifyPackagedProfile` for a command. An ordinary seller doesn't depend on the packaged file; a test names its own copy. */
+export const commandProfileRefusal = async profilePath => profilePath === undefined && !LISTING_WITHOUT_NONCE ? null : verifyPackagedProfile(profilePath);
+
 /** Parses bounded closed seller.json bytes, returning validated settings and capacity defaults; throws field refusals with causes. */
 export function parseSellerConfig(bytes) {
   return parseSellerConfigForInstallation(bytes, { installedRelays });
@@ -360,15 +365,23 @@ export function parseSellerConfigForInstallation(bytes, installation) {
 
 const shortDeadline = ({ listing }) => listing?.deadlineSecAfterCommit != null && listing.deadlineSecAfterCommit < 61;
 
-function parseSettings(bytes, installation = { installedRelays }) {
-  if (!nodeTypes.isUint8Array(bytes)) fail('$', new TypeError('seller.json must be Uint8Array'));
-  bytes = Buffer.copyBytesFrom(bytes, 0, CONFIG_MAX_BYTES + 1);
-  const captured = capture(bytes, { maxBytes: CONFIG_MAX_BYTES });
-  if (!captured.ok) {
-    if (captured.error.code?.startsWith('NUMBER-')) checkRawValues(bytes, captured.error);
-    fail('$', captured.error);
+// The document's value. The two-sided build reads it through its shared capture, an ordinary one through the raw JSON admission.
+function readSettings(bytes) {
+  if (LISTING_WITHOUT_NONCE && !nodeTypes.isUint8Array(bytes)) fail('$', new TypeError('seller.json must be Uint8Array'));
+  let refusal;
+  if (LISTING_WITHOUT_NONCE) {
+    const captured = capture(bytes, { maxBytes: CONFIG_MAX_BYTES });
+    if (captured.ok) return captured.value.value;
+    refusal = captured.error;
+  } else {
+    try { return admitRawJson(bytes, { maxBytes: CONFIG_MAX_BYTES }); } catch (cause) { refusal = cause; }
   }
-  const config = captured.value.value;
+  if (refusal.code?.startsWith('NUMBER-')) checkRawValues(bytes, refusal);
+  return fail('$', refusal);
+}
+function parseSettings(bytes, installation = { installedRelays }) {
+  if (nodeTypes.isUint8Array(bytes)) bytes = Buffer.copyBytesFrom(bytes, 0, CONFIG_MAX_BYTES + 1);
+  const config = readSettings(bytes);
   checkRawValues(bytes);
   closed(config, CONFIG_KEYS, '', CONFIG_KEYS.filter(key => !OPTIONAL_KEYS.includes(key)));
   for (const field of Object.keys(CLOCK_ERRORS)) if (Object.hasOwn(config, field)) clockSetting(config, field);
@@ -462,7 +475,7 @@ async function readConfigBytes(path) {
  * `keyPath`, and seller_data_directory_unavailable with the filesystem error as `cause` (ENOENT before init, ELOOP for a link).
  */
 export async function readBoundSellerConfig(dataDirectory, profilePath) {
-  const profileRefusal = await verifyPackagedProfile(profilePath);
+  const profileRefusal = await commandProfileRefusal(profilePath);
   if (profileRefusal !== null) throw new SellerConfigError(profileRefusal.code, profileRefusal.field);
   const config = parseSettings(await readConfigBytes(join(dataDirectory, SELLER_CONFIG_FILE)));
   assertConfigBindsDirectory(config, dataDirectory);

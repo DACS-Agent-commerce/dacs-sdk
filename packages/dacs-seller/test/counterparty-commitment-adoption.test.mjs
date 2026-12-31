@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { contentHash, sha256Hex } from '@kynesyslabs/dacs';
-import { listingPin } from '../src/dacs/purchase-protocol.mjs';
-import { createSellerDurableState, SELLER_STATE_SIGNING_DOMAIN } from '../src/dacs/seller-durable-state.mjs';
-import { commitmentFixture } from './helpers/commitment-fixture.mjs';
-import { JOB, buyer, seller } from './helpers/protocol-fixture.mjs';
-import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
+import { loadRecoveryStart } from './helpers/seller-recovery-profile.mjs';
+
+await loadRecoveryStart();
+const { listingPin } = await import('../src/dacs/purchase-protocol.mjs');
+const { createSellerDurableState, SELLER_STATE_SIGNING_DOMAIN } = await import('../src/dacs/seller-durable-state.mjs');
+const { commitmentFixture } = await import('./helpers/commitment-fixture.mjs');
+const { JOB, buyer, seller } = await import('./helpers/protocol-fixture.mjs');
+const { FIXTURE_PROFILE } = await import('./helpers/wire-authority-fixture.mjs');
 
 test('a saved proposal without any attempt adopts only the verified chain commitment', async t => {
   const f = await commitmentFixture(t, { vetMode: 'counterparty', recoveryProfile: FIXTURE_PROFILE });

@@ -51,11 +51,11 @@ export function createVetDecision({
   admission, checkSeller,
 }) {
   const inFlight = new Map();
-  function own({ answer, question, sign, writer, receipt = null } = {}) {
+  function own({ answer, question, sign, writer, resume, receipt = null } = {}) {
     return createBuyerDirectedVet({
       createOwnRecord(direction, ports) {
         // keep runs only for a new decision, inside the transaction that writes its body and id.
-        const recover = async () => receipt;
+        const recover = resume ?? (async () => receipt);
         if (!answer) return dacs.createOwnRecord(direction, { ...ports, recover });
         const keep = (job, id) => {
           const { operation: op } = byJob(job);

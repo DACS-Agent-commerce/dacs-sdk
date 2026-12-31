@@ -263,20 +263,27 @@ export function paidText(p, why = 'the seller has not confirmed the delivery; as
 
 const answerInvalid = () => { throw new OperationError('seller_command_answer_invalid', 'the seller command answer does not match the saved command'); };
 // Read each signed CREATE from its exact JSON text in the key order it was signed in.
-function signedCreateOf(text) {
-  const taken = typeof text === 'string' ? capture(Buffer.from(text, 'utf8')) : null;
-  const create = taken?.ok ? taken.value.value : null;
+function signedCreateOf(text, twoSided) {
+  let create;
+  try {
+    if (typeof text === 'string') {
+      if (twoSided) {
+        const taken = capture(Buffer.from(text, 'utf8'));
+        if (taken.ok) create = taken.value.value;
+      } else create = JSON.parse(text);
+    }
+  } catch { /* refused below */ }
   return isRecord(create) ? create : answerInvalid();
 }
 // `answer` with its signed CREATEs read from their text: each `publicSignedCreates` value and a `signedProjection` that is not null.
 // Throws seller_command_answer_invalid when one of them is not the JSON text of an object.
-function withSignedCreates(answer) {
+function withSignedCreates(answer, twoSided) {
   if (!isRecord(answer)) return answer;
   const creates = answer.publicSignedCreates;
   if (creates !== undefined && !isRecord(creates)) answerInvalid();
   return { ...answer,
-    ...(creates === undefined ? {} : { publicSignedCreates: Object.fromEntries(Object.entries(creates).map(([address, text]) => [address, signedCreateOf(text)])) }),
-    ...(answer.signedProjection === undefined || answer.signedProjection === null ? {} : { signedProjection: signedCreateOf(answer.signedProjection) }) };
+    ...(creates === undefined ? {} : { publicSignedCreates: Object.fromEntries(Object.entries(creates).map(([address, text]) => [address, signedCreateOf(text, twoSided)])) }),
+    ...(answer.signedProjection === undefined || answer.signedProjection === null ? {} : { signedProjection: signedCreateOf(answer.signedProjection, twoSided) }) };
 }
 
 /**
@@ -288,7 +295,7 @@ function withSignedCreates(answer) {
  * Throws seller_command_answer_invalid when the bytes are not a JSON object with a result answer, a refusal's answer is not one
  * of those closed shapes, or a signed CREATE is not the JSON text of an object.
  */
-export function answeredHandoffEntry(entry, request, bodyBytes, status) {
+export function answeredHandoffEntry(entry, request, bodyBytes, status, operation) {
   let outer = null;
   try { outer = JSON.parse(Buffer.from(bodyBytes).toString('utf8')); } catch { /* refused below */ }
   const answer = isRecord(outer?.result) && Object.hasOwn(outer.result, 'answer') ? outer.result.answer : undefined, refused = status < 200 || status > 299;
@@ -296,12 +303,20 @@ export function answeredHandoffEntry(entry, request, bodyBytes, status) {
   const withheld = members === 'cause,error,message' && named && entry.route === DACS_SELLER_HTTP_PATHS.payments && status === 503 && answer.error === 'seller_stopped'
     && answer.cause === EXPLICIT_RESUME_REQUIRED;
   if (answer === undefined || (refused && !(members === 'error,message' && named) && !withheld)) answerInvalid();
-  withSignedCreates(answer);
+  withSignedCreates(answer, operation?.terms?.protocol?.partyCheck === 'two-sided');
   const { answerClass } = classifySellerAnswer({ status, signed: true, body: answer }, { path: entry.route, dispatched: true, continuation: false, newPurchase: false });
-  const code = refused ? peerCode(answer.error) : undefined;
+  // Only a two-sided order replaces the verified fields with a fixed refusal.
+  const twoSided = operation?.terms?.protocol?.partyCheck === 'two-sided';
+  const code = refused && twoSided ? peerCode(answer.error) : answer?.error;
   const kept = { ...request, listingPin: { ...request.listingPin } };
   return { ...entry, request: kept, wireBodyHash: kept.wireBodyHash, answer: { request: outer.request, result: { answer } },
-    ...(refused ? { refusal: { status, error: code, message: peerRefusalText(code), ...(withheld ? { cause: answer.cause } : {}) } } : {}), answerClass, stage: 'answered' };
+    ...(refused ? { refusal: { status, error: code, message: twoSided ? peerRefusalText(code) : answer.message,
+      ...(withheld ? { cause: answer.cause } : {}) } } : {}), answerClass, stage: 'answered' };
+}
+
+export function refusalErrorFor(operation, refusal, txHash) {
+  if (operation?.terms?.protocol?.partyCheck === 'two-sided') return savedRefusalError(refusal, txHash);
+  return new OperationError(refusal.error, refusal.message, { status: refusal.status });
 }
 
 /** Build the displayed error from a saved seller refusal and the buyer's own payment hash, when present. */
@@ -312,15 +327,15 @@ export function savedRefusalError({ status, error }, txHash) {
 
 /**
  * The answer saved on answered handoff entry `entry`, with each signed CREATE read from its text; a saved seller refusal is thrown
- * as OperationError with its plain code, fixed message and `{status}`. A two-sided command naming a payment also supplies `txHash`
+ * as OperationError with its saved code and message (fixed for two-sided orders) and `{status}`. A two-sided command naming a payment also supplies `txHash`
  * from the buyer's saved command. A signed CREATE outside the JSON object profile throws seller_command_answer_invalid.
  */
 export function savedAnswer(entry, operation) {
   if (entry.refusal) {
     const hash = operation?.terms?.protocol?.partyCheck === 'two-sided' ? savedCommandBody(entry).body.payload.txHash : undefined;
-    throw savedRefusalError(entry.refusal, hash);
+    throw refusalErrorFor(operation, entry.refusal, hash);
   }
-  return withSignedCreates(entry.answer.result.answer);
+  return withSignedCreates(entry.answer.result.answer, operation?.terms?.protocol?.partyCheck === 'two-sided');
 }
 
 /**

@@ -10,6 +10,7 @@ import Database from 'better-sqlite3';
 import { isPrivateDirectory } from '../private-directory.mjs';
 import { join } from 'node:path';
 import { admitRawJson, domainLinkNotices } from '@kynesyslabs/dacs';
+import { LISTING_WITHOUT_NONCE } from '../dacs/listing.mjs';
 import { suspensionState } from '../dacs/operation-suspension.mjs';
 import { PAYMENTS_PER_ORDER, PAYMENTS_TO_CHECK_DIRECTORY, parsePaymentsToCheck } from '../dacs/payments-to-check.mjs';
 import { packagedDeploymentRecordEnd } from '../devnet-demo/deployment-qualification.mjs';
@@ -229,10 +230,18 @@ async function section(name, produce) {
   }
 }
 
+// An ordinary seller's report has a section of two-sided orders or domain links only when saved rows are there. A source that is
+// missing, empty or can't be opened adds no line to it.
+async function shownSection(name, produce) {
+  const lines = await section(name, produce);
+  const rows = lines[1] !== '  none' && [header(name, 'ok'), header(name, INCOMPLETE), header(name, unreadable('record-invalid'))].includes(lines[0]);
+  return LISTING_WITHOUT_NONCE || rows ? lines : [];
+}
+
 /**
  * Prints the seller's state in `dataDirectory` (canonical) to `stdout` in one write: the `guard`, `kill`, `suspensions`, `lock`,
  * `deployment-record`, `approvals`, `profile-holds`, `payments-to-check`, `domain-links` and `wallet` sections, each a header `<name>: <state>` and, for a complete list, at most
- * STATUS_ROW_LIMIT rows and an `... and <n> more` count. The `wallet` section is one line: `free`, `held` with the write that
+ * STATUS_ROW_LIMIT rows and an `... and <n> more` count. An ordinary seller's `profile-holds` and `domain-links` stand only with something to show. The `wallet` section is one line: `free`, `held` with the write that
  * holds the wallet, or `closed` while no seller has the wallet journals open (readHeldWrite). The optional orders-to-review
  * section keeps proven delivery ends visible even when the approval ledger is unreadable. A source over its bound shows
  * `incomplete{report_limit_exceeded}` and one that cannot be read `unreadable{<cause>}`, with no rows. It reads only: it creates no file, opens nothing for writing, takes no lock, makes no
@@ -249,9 +258,9 @@ export async function runStatus({ dataDirectory, stdout }) {
     section('lock', () => lockSection(dataDirectory, now)),
     section('deployment-record', () => deploymentRecordSection(now)),
     section('approvals', () => approvalsSection(dataDirectory, now)),
-    section('profile-holds', () => profileHoldsSection(dataDirectory)),
+    shownSection('profile-holds', () => profileHoldsSection(dataDirectory)),
     paymentReviewLines(dataDirectory, now),
-    section('domain-links', () => domainSection(dataDirectory, config, now)),
+    shownSection('domain-links', () => domainSection(dataDirectory, config, now)),
     section('wallet', () => walletSection(dataDirectory, now)),
   ]);
   stdout.write(`${sections.flat().join('\n')}\n`);

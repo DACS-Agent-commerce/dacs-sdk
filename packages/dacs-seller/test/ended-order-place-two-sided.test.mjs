@@ -2,16 +2,13 @@
 // nothing can still be. Real transport store and wire journal; `records` is what the seller's own records say of the order.
 import test, { describe } from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+
 import assert from 'node:assert/strict';
 import { sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS, completeWireEffect, inspectWireOperation } from '@kynesyslabs/dacs/wire';
-import { createAbandonedPurchaseState } from '../src/dacs/abandoned-purchase.mjs';
-import { DEFAULT_SELLER_MAX_JOBS } from '../src/dacs/seller-capacity-defaults.mjs';
-import { createPurchaseCapacity, SLOT_UNITS } from '../src/dacs/seller-purchase-capacity.mjs';
-import { createReservationCoordinator } from '../src/dacs/seller-reservation-accounting.mjs';
+import { completeWireEffect } from '@kynesyslabs/dacs/wire';
+
 import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
-import { nativePaymentWorld } from './helpers/native-payment-wire-fixture.mjs';
+
 import { accountingFixture, BUYER, CONTEXT, JOB, JOB2, PAYMENTS, PIN, PROPOSALS, SELLER, T0 } from './helpers/reservation-accounting-fixture.mjs';
 
 const HOUR = 3_600_000;
@@ -19,7 +16,6 @@ const COMMITMENTS = '/dacs/v1/commitments';
 const PAID_TX = sha256Hex('the transfer of the order');
 const DELIVERED = { status: 200, text: '{"status":"payment-evidenced","delivery":{"status":"delivered"}}' };
 const KEPT = { code: 'peer_job_capacity', status: 503 };
-const fails = () => { throw new Error('TEST the record cannot be read'); };
 
 /**
  * A store with room for one order, whose operator names `session.state` for JOB. JOB's proposal is answered and, unless `commit` is

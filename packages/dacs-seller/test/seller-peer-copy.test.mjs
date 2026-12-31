@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BASE_REQUIREMENT, compositeVerificationAddress, contentHash, expectedEvaluations,
+import { BASE_REQUIREMENT, contentHash, expectedEvaluations,
   otherSide, possibleRequirements, signedRecord, CONTROL_PROVED } from '@kynesyslabs/dacs';
 import { createDevnetDemoAgreementContextProvider } from '../src/devnet-demo/agreement-context.mjs';
 import { prepareSellerAnswer, checkAnswer } from '../src/dacs/seller-presentation.mjs';
@@ -12,9 +12,7 @@ import { indexedPeer } from './helpers/seller-peer-index.mjs';
 import { createProvenChain } from '../../../test/kit-client/proven-chain.mjs';
 import { inCodeSessionRegistry } from './helpers/session-registry-fixture.mjs';
 
-const receipt = record => ({ transactionRef: { value: contentHash(record) }, writer: record.signature.signer, contentHash: contentHash(record), state: 'finalized',
-  nativeAddress: 'stor-' + contentHash(record).slice(0, 40), blockRef: { height: '3', id: 'a'.repeat(64), timestamp: NOW },
-  observationDisposition: 'established', logicalAddress: compositeVerificationAddress(record.jobId, record.evaluatedParty) });
+import { receiptFor as receipt } from './helpers/vet-receipt.mjs';
 const held = { code: 'seller_vet_reconciliation_required' };
 
 async function setup() {

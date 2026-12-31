@@ -14,14 +14,17 @@ import { buyer, seller } from '../../dacs-seller/test/helpers/protocol-fixture.m
 import { PUBLIC_PROFILE } from '../../dacs-seller/test/helpers/wire-authority-fixture.mjs';
 import { createSellerTransportStore, sellerStoreInternals } from '../../dacs-seller/src/dacs/seller-transport-auth.mjs';
 import { createSellerDurableState } from '../../dacs-seller/src/dacs/seller-durable-state.mjs';
+import { checkSellerStart } from '../../dacs-seller/src/dacs/seller-start.mjs';
 import { acquireSellerStateLock } from '../../dacs-seller/src/devnet-demo/seller-state-lock.mjs';
 import { assertBuyerStoreReady } from '../src/wallet/durable-journal.mjs';
 import { saveBuyer } from './helpers/purchase-start-buyer.mjs';
 import { digest, directory, edit, paths, state, transport } from './helpers/purchase-start-files.mjs';
 
 const refused = { code: 'previous_purchase_open' };
+// The seller start checks two-sided orders only and leaves an ordinary one to its own reader (81a87773cc; join 9, decision 3).
+const twoSided = { ...PUBLIC_PROFILE, revision: PHASE1_PROFILE_REVISION, modules: PHASE1_MODULE_VERSIONS, recordWrites: 'before-agreement/v1' };
 
-async function saveSeller(root, stage = 'proposed') {
+async function saveSeller(root, stage = 'proposed', profile = PUBLIC_PROFILE) {
   const jobId = generateCanonicalJobId();
   const listingPin = { listingId: 'restart', version: 1, contentHash: contentHash({ test: 'listing' }) };
   mkdirSync(join(root, 'transport'), { mode: 0o700 });
@@ -31,9 +34,10 @@ async function saveSeller(root, stage = 'proposed') {
   try {
     store.bind({ seller: seller.claim, listingPin });
     const { transaction, keepPurchaseProfileWithin } = sellerStoreInternals(store);
-    transaction(() => keepPurchaseProfileWithin(jobId, PUBLIC_PROFILE));
+    transaction(() => keepPurchaseProfileWithin(jobId, profile));
     await durable.withJob(jobId, () => durable.saveSession({
       jobId, stage, buyerBundle: { presentedBy: buyer.claim }, commitCreatedAt: Date.now(),
+      ...(profile.modules && { twoSidedProfile: sha256Hex(canonicalize(profile)) }),
     }));
   } finally { durable.close(); store.close(); }
   return jobId;
@@ -47,7 +51,8 @@ function stores(root) {
 async function start(side, root) {
   const before = stores(root);
   try {
-    if (side === 'buyer') assert.equal(typeof await assertBuyerStoreReady(...paths(root)), 'function');
+    if (side === 'two-sided') return [...checkSellerStart(root, [PHASE1_PROFILE_REVISION])];
+    else if (side === 'buyer') assert.equal(typeof await assertBuyerStoreReady(...paths(root)), 'function');
     else {
       const lock = await acquireSellerStateLock(root);
       try { assert.ok(lock.held()); } finally { lock.release(); }
@@ -80,7 +85,8 @@ for (const side of ['buyer', 'seller']) {
     for (const change of [{ revision: 'TP-0' }, { revision: 'future' }, { base: '0'.repeat(40) }, { pinVersion: 'other' },
       { id: 'other' }, { chainIdentity: 'a'.repeat(64) }, { modules: TESTNET_PROFILE_TP1.tuple }]) {
       alterProfile(side, root, { ...PUBLIC_PROFILE, ...change });
-      await assert.rejects(start(side, root), refused);
+      if (side === 'seller' && !change.modules) await start(side, root);
+      else await assert.rejects(start(side, root), refused);
     }
     alterProfile(side, root, PUBLIC_PROFILE);
     await start(side, root);
@@ -103,17 +109,28 @@ for (const side of ['buyer', 'seller']) {
       await assert.rejects(start(side, root), refused);
       return;
     }
-    const older = await saved(t);
+    const unknown = directory(t);
+    await saveSeller(unknown, 'unknown');
+    await start(side, unknown);
+    // A two-sided order carries a mark of its own profile. A changed one is held by name and does not stop the others (11449b37b6).
+    const older = directory(t), job = await saveSeller(older, undefined, twoSided);
+    assert.deepEqual(await start('two-sided', older), []);
+    for (const change of [{ revision: 'TP-0' }, { revision: 'future' }, { base: '0'.repeat(40) }, { pinVersion: 'other' },
+      { id: 'other' }, { chainIdentity: 'a'.repeat(64) }, { modules: { ...PHASE1_MODULE_VERSIONS, CORE: '99.0' } }, { recordWrites: 'other' }]) {
+      alterProfile(side, older, { ...twoSided, ...change });
+      assert.deepEqual(await start('two-sided', older), [job], JSON.stringify(change));
+    }
+    alterProfile(side, older, twoSided);
+    assert.deepEqual(await start('two-sided', older), []);
     edit(transport(older), db => {
       const row = db.prepare("SELECT value FROM peer_meta WHERE key='config'").get();
       db.prepare("UPDATE peer_meta SET value=? WHERE key='config'").run(canonicalize({ ...JSON.parse(row.value), storeVersion: '0' }));
     });
-    await assert.rejects(start(side, older), refused);
-    const unknown = directory(t);
-    await saveSeller(unknown, 'unknown');
-    await assert.rejects(start(side, unknown), refused);
-    edit(state(root), db => db.exec('UPDATE seller_jobs SET revision=revision+1'));
-    await assert.rejects(start(side, root), refused);
+    await assert.rejects(start('two-sided', older), refused);
+    const changed = directory(t);
+    await saveSeller(changed, undefined, twoSided);
+    edit(state(changed), db => db.exec('UPDATE seller_jobs SET revision=revision+1'));
+    await assert.rejects(start('two-sided', changed), refused);
   });
 
   test(side + ' reopening an open order neither signs, sends nor starts another payment', async t => {
@@ -226,15 +243,16 @@ test('seller retains the proposal without a payment record and does not request 
 
 test('seller refuses unresolved retired work even beside a current order with a retained profile', async t => {
   const root = directory(t);
-  const job = await saveSeller(root);
+  const job = await saveSeller(root, 'committed', twoSided);
   const store = createSellerTransportStore({ path: transport(root) });
   try {
     const { transaction, keepPurchaseProfileWithin } = sellerStoreInternals(store);
-    transaction(() => keepPurchaseProfileWithin(generateCanonicalJobId(), PUBLIC_PROFILE));
+    transaction(() => keepPurchaseProfileWithin(generateCanonicalJobId(), twoSided));
   } finally { store.close(); }
-  await start('seller', root);
+  await start('two-sided', root);
   edit(transport(root), db => db.prepare('INSERT INTO kit_slot_retirements(job, job_retired, context_retired) VALUES (?,1,1)').run(job));
+  await assert.rejects(start('two-sided', root), refused);
   await assert.rejects(start('seller', root), refused);
   edit(transport(root), db => db.prepare('DELETE FROM kit_purchase_profiles WHERE job=?').run(job));
-  await assert.rejects(start('seller', root), refused);
+  assert.deepEqual(await start('two-sided', root), [job]);
 });

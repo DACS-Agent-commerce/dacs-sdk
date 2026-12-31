@@ -1,141 +1,30 @@
-import { provenUnpaid, statesUnpaid } from './abandoned-purchase.mjs';
-import { SAVED_REQUEST_TABLE, readSavedRequestFromDb, readSellerPaymentRecords, readSellerProfileFacts, validateSavedRequest } from './seller-saved-request.mjs';
-import { checkSellerStart, PAYMENT_ATTEMPTS_TABLE, TERMINAL_CONTEXT_STATES } from './seller-start.mjs';
+import { readSavedRequestFromDb, readSellerPaymentRecords, readSellerProfileFacts, validateSavedRequest } from './seller-saved-request.mjs';
+import { checkSellerStart, TERMINAL_CONTEXT_STATES } from './seller-start.mjs';
 // The seller's transport store and the Agreement-context scope helpers; the wire authenticates each request.
 import { randomBytes } from 'node:crypto';
-import { constants, closeSync, lstatSync, openSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
-import DatabaseSync from 'better-sqlite3';
-import { canonicalize, contentHash, createFixedPriceAgreementSigningPlan, isCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
-import { admitParticipant } from '@kynesyslabs/dacs/ingress/v1';
-import { assertRigWrite, readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
+import { canonicalize } from '@kynesyslabs/dacs';
+import { stampEvidence } from '@kynesyslabs/dacs/rig';
 import { DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_HTTP_LIMITS, isTp1WireProfile, rememberNetwork, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { createOrderProof } from './abandoned-purchase.mjs';
-import { isCanonicalEd25519Signature } from './demos-claims.mjs';
+import { STORE_VERSION, holdDamagedOrders, openTransportDatabase } from './seller-transport-file.mjs';
+import { CHALLENGE_RATE_WINDOW_MS, RESERVATION_LEDGER, boundFinal, createLedgerSources, createOrderReads, createReclaimPlans, orderKindOf } from './seller-transport-reads.mjs';
 import { createSellerChallengeLedger } from './seller-challenge-ledger.mjs';
 import { assertKitOperationAdmitted, kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { bindPaymentAttempts } from './payment-attempts.mjs';
 import { createReservationAccounting } from './seller-reservation-accounting.mjs';
-import { DELEGATED_KEY_TABLES, RETIRABLE_RESERVATION } from './seller-transport-schema.mjs';
+import { RETIRABLE_RESERVATION } from './seller-transport-schema.mjs';
 import { closedUnstartedContext, unstartedOnly } from './unstarted-reservations.mjs';
-import { dropEmptyObsoleteTables } from './seller-obsolete-store-tables.mjs';
-import { retiredReports, UNPAID_LINE_TABLE, closeUnpaidOrderWithin, lineCompleted, lineKeeps } from './unpaid-order-line.mjs';
+import { retiredReports, closeUnpaidOrderWithin, lineCompleted, lineKeeps } from './unpaid-order-line.mjs';
+import { isHash, uint, requestIdentity, requireJobId, fail, readSellerSessionState, PAYMENT, STATE, PROPOSAL, CONTEXT, exact } from './seller-transport-body.mjs';
+export { RESERVATION_LEDGER } from './seller-transport-reads.mjs';
+export { pinValid, SellerTransportError, SELLER_RFQ_CHALLENGE_SCOPE_KEYS, SELLER_RFQ_CONTEXT_SCOPE_KEYS, SELLER_CONTEXT_SCOPE_KEYS, sellerContextScopeHash, sellerContextChallengeScope, readSellerSessionState, validateBody } from './seller-transport-body.mjs';
 
 const MAX_TRANSPORT_LIFETIME_MS = 60_000;
 // The answer of a store that is given no reader of the seller's commitments, which cannot tell a committed order from another.
 const NO_COMMITMENT_READER = () => true;
-const HASH = /^[0-9a-f]{64}$/;
-const isHash = value => typeof value === 'string' && HASH.test(value);
-const PROPOSAL = '/dacs/v1/agreements/proposals';
-const STATE = '/dacs/v1/agreements/state';
-const PAYMENT = '/dacs/v1/payments';
-// The Vet and Agreement-context step (seller context route) precedes the
-// Agreement, so its envelope carries the hash of the exact context scope in
-// the agreementHash slot. It never binds the job's Agreement in peer_jobs.
-// Presentations use a seller-issued, durable, single-use challenge bound to
-// the context scope without its bundle hash. Exact retained-effect retries
-// read their old answer; they never admit another presentation.
-const CONTEXT = PATHS.context;
 const ENTRY = '/dacs/v1/negotiations/entry';
-// The plugin's Agreement-context scope without its own account and operation ids.
-export const SELLER_CONTEXT_SCOPE_KEYS = Object.freeze(['source', 'wallet', 'jobId', 'buyer', 'buyerBundleHash', 'seller', 'listingPin', 'rail', 'payee', 'price', 'generatedAt']);
-export const SELLER_RFQ_CONTEXT_SCOPE_KEYS = Object.freeze(SELLER_CONTEXT_SCOPE_KEYS.filter(key => key !== 'price' && key !== 'generatedAt'));
-export const SELLER_RFQ_CHALLENGE_SCOPE_KEYS = Object.freeze(SELLER_RFQ_CONTEXT_SCOPE_KEYS.filter(key => key !== 'buyerBundleHash'));
-export const sellerContextChallengeScope = (value) => { requireJobId(value?.jobId); const { buyerBundleHash, ...scope } = value; return scope; };
-export const sellerContextScopeHash = (scope) => { requireJobId(scope?.jobId); return sha256Hex(canonicalize(scope)); };
 const READ_ROUTES = new Set([STATE, '/dacs/v1/bundles/buyer-copy']);
-const exact = (a, b) => canonicalize(a) === canonicalize(b);
-const record = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-const keys = (v, expected) => record(v) && Object.keys(v).length === expected.length && expected.every((k) => Object.hasOwn(v, k));
-const uint = (v) => Number.isSafeInteger(v) && v >= 0 && !Object.is(v, -0);
-const fail = (code, status = 401) => { throw new SellerTransportError(code, status); };
-function requireJobId(jobId) {
-  if (!isCanonicalJobId(jobId)) fail('peer_job_invalid', 409);
-}
-
-/** Transport refusal with a stable code, HTTP status and optional original cause. */
-export class SellerTransportError extends Error {
-  static isAuthorityTimeout(error) {
-    return [error, error?.cause, error?.cause?.cause].some(cause => cause?.code === 'tp1_authority_timeout');
-  }
-  constructor(code, status = 401, options) { super(code, options); this.code = code; this.status = status; }
-}
-
-/** Internal synchronous session read: returns a state or null; throws unavailable 503 with the original cause. */
-export function readSellerSessionState(source, jobId) {
-  try {
-    const state = source({ jobId });
-    if (state === null || typeof state === 'string') return state;
-    if (typeof state?.then === 'function') Promise.resolve(state).then(undefined, () => {});
-    throw new TypeError('sessionState must answer a state string or null', { cause: state });
-  } catch (cause) {
-    if (cause instanceof SellerTransportError && cause.code === 'session_admission_unavailable' && cause.status === 503) throw cause;
-    throw new SellerTransportError('session_admission_unavailable', 503, { cause });
-  }
-}
-
-/** True for a Listing pin of exactly `{ listingId, version, contentHash }` with a non-empty id, a positive version and a SHA-256 hex hash. */
-export function pinValid(pin) {
-  return keys(pin, ['listingId', 'version', 'contentHash']) &&
-    typeof pin.listingId === 'string' && pin.listingId.length > 0 && pin.listingId.length <= 256 &&
-    uint(pin.version) && pin.version > 0 && typeof pin.contentHash === 'string' && isHash(pin.contentHash);
-}
-
-function requestIdentity(p) {
-  requireJobId(p?.jobId);
-  return { jobId: p.jobId, buyer: p.buyer, seller: p.seller, listingPin: p.listingPin, agreementHash: p.agreementHash };
-}
-
-/**
- * The seller's own checks of an authenticated request's body against the request's payload (the wire leaves them to the
- * seller): the job and identity it names, and the proposal or payment it carries. Returns nothing; throws a SellerTransportError.
- */
-export function validateBody(p, body, { retainedCommitmentWork = false, kind = 'fixed' } = {}) {
-  if (!record(body)) fail('peer_body_invalid', 409);
-  if (kind !== 'fixed' && kind !== 'rfq') fail('peer_context_mismatch', 409);
-  if (p.path === PATHS.contextChallenge) {
-    const fields = kind === 'rfq' ? SELLER_RFQ_CHALLENGE_SCOPE_KEYS : SELLER_CONTEXT_SCOPE_KEYS.filter(k => k !== 'buyerBundleHash');
-    if (!keys(body, ['scope']) || !keys(body.scope, fields) ||
-        body.scope.jobId !== p.jobId || body.scope.buyer !== p.buyer || body.scope.seller !== p.seller ||
-        !exact(body.scope.listingPin, p.listingPin) || sellerContextScopeHash(body.scope) !== p.agreementHash) fail('peer_context_mismatch', 409);
-    return;
-  }
-  if (p.path === CONTEXT) {
-    const scope = body.scope;
-    if (!record(scope) || scope.jobId !== p.jobId) fail('peer_job_mismatch', 409);
-    if (!keys(body, ['scope', 'buyerIdentityBundle']) || !keys(scope, kind === 'rfq' ? SELLER_RFQ_CONTEXT_SCOPE_KEYS : SELLER_CONTEXT_SCOPE_KEYS) || scope.buyer !== p.buyer || scope.seller !== p.seller ||
-        !exact(scope.listingPin, p.listingPin) || body.buyerIdentityBundle?.presentedBy !== p.buyer || sellerContextScopeHash(scope) !== p.agreementHash) fail('peer_context_mismatch', 409);
-    return;
-  }
-  const identity = body.transportIdentity;
-  // A body that names its job twice names the signed one both times, whichever field a consumer reads.
-  const namedJobs = [identity?.jobId, body.jobId].filter((named) => named !== undefined);
-  if (namedJobs.length === 0 || namedJobs.some((named) => named !== p.jobId)) fail('peer_job_mismatch', 409);
-  // The early signature route carries exactly the job, the Agreement and the buyer's signed CREATE, as an object projection or as
-  // the JSON text a delegated command carries it in (the route parses that text before it reserves anything). A body that does not
-  // is refused here, before the transport reserves an effect, so every send of it is answered the same way, a repeat included.
-  // A job that retains early commitment work keeps it: the request reaches recovery, which reconciles that work first.
-  if (!retainedCommitmentWork && p.path === PATHS.commitmentSignature) {
-    const projection = Object.hasOwn(body, 'signedProjection'), text = Object.hasOwn(body, 'signedProjectionText');
-    if (projection && text) fail('bad_request', 400);
-    if (!keys(body, ['agreement', 'jobId', projection ? 'signedProjection' : 'signedProjectionText']) || !record(body.agreement)) fail('signature_agreement_invalid', 422);
-  }
-  if (p.path === PROPOSAL || p.path === STATE) {
-    if (!record(identity) || identity.buyer !== p.buyer || identity.seller !== p.seller || identity.agreementHash !== p.agreementHash) fail('peer_agreement_mismatch', 409);
-  }
-  if (p.path === PROPOSAL) {
-    const proposal = body.proposal;
-    let plan;
-    try { plan = createFixedPriceAgreementSigningPlan(proposal?.plan?.draft); } catch { fail('peer_proposal_invalid', 422); }
-    const material = { proposalVersion: proposal.proposalVersion, plan: proposal.plan, buyerContribution: proposal.buyerContribution };
-    if (!exact(plan, proposal.plan) || plan.draft.jobId !== p.jobId || !exact(plan.draft.listingRef, p.listingPin) ||
-        plan.agreementHash !== p.agreementHash || plan.planHash !== identity.planHash ||
-        proposal.proposalHash !== identity.proposalHash || sha256Hex(canonicalize(material)) !== identity.proposalHash ||
-        body.buyerIdentityBundle?.presentedBy !== p.buyer ||
-        !exact(plan.requiredSigners, [{ role: 'buyer', party: p.buyer }, { role: 'seller', party: p.seller }])) fail('peer_proposal_mismatch', 409);
-  }
-  if (p.path === PAYMENT && (body.payerPayingKey !== p.buyer || typeof body.txHash !== 'string' || !/^(?:0x)?[0-9a-fA-F]{64}$/.test(body.txHash))) fail('peer_payment_mismatch', 409);
-}
 
 // Durable intent precedes effects; ambiguous work stays fenced across restart.
 // Lazy context admissions own pre-Agreement jobs and their unpaid-start limits.
@@ -144,30 +33,10 @@ const CONTEXT_EFFECT_INDEX = 'CREATE INDEX IF NOT EXISTS peer_context_admissions
 // Trusted seller state retains terminal ownership; unknown state retains challenges.
 // Read-only membership test for the challenge ledger; nothing may add to it.
 export { TERMINAL_CONTEXT_STATES };
-const CHALLENGE_RATE_WINDOW_MS = 3600000;
+
 const CLOSURE_SOURCES = new Set(['cleanup', 'effect-path', 'session-observer']);
 const NOT_TERMINAL = Object.freeze({ terminal: false, state: null });
 const storeInternals = new WeakMap();
-// The version `bind` writes into the store's binding.
-const STORE_VERSION = '1';
-/**
- * The one list of the records behind each reservation limit. Reservation accounting counts only these, so
- * a record any of these tables holds counts against every limit. Each source selects `job`, or a unit's
- * `buyer` and `at`; an owner source also selects the buyer, seller and Listing pin that hold the job.
- * Total records are the accounting rows that still count (see RETIRABLE_RESERVATION).
- */
-export const RESERVATION_LEDGER = Object.freeze({
-  buyerUnits: Object.freeze(['SELECT buyer, at FROM kit_reservations']),
-  jobs: Object.freeze(['SELECT job FROM peer_jobs', 'SELECT job FROM peer_context_admissions', 'SELECT jobId AS job FROM kit_job_holds', 'SELECT jobId AS job FROM kit_context_admissions']),
-  contextRecords: Object.freeze(['SELECT job FROM peer_context_admissions', 'SELECT jobId AS job FROM kit_job_holds WHERE context = 1', 'SELECT jobId AS job FROM kit_context_admissions']),
-  owners: Object.freeze([
-    'SELECT job, buyer, seller, pin FROM kit_job_owners',
-    "SELECT job, json_extract(context, '$.buyer') AS buyer, json_extract(context, '$.seller') AS seller, json_extract(context, '$.listingPin') AS pin FROM peer_jobs",
-    'SELECT job, buyer, seller, listing_pin AS pin FROM peer_context_admissions',
-    'SELECT jobId AS job, buyer, seller, listing_pin AS pin FROM kit_job_holds',
-    "SELECT job, json_extract(owner, '$.buyer') AS buyer, json_extract(owner, '$.seller') AS seller, json_extract(owner, '$.listingPin') AS pin FROM kit_slot_retirements WHERE owner IS NOT NULL",
-    "SELECT jobId AS job, buyer, json_extract(record, '$.seller') AS seller, json_extract(record, '$.listingPin') AS pin FROM kit_context_admissions"]),
-});
 const NO_DELEGATION = Object.freeze({ assertStillLive: () => {} });
 const NO_VIEW = () => null;
 // Admission counts accepted starts across restarts, up to five per buyer and twelve overall per rolling hour.
@@ -224,67 +93,11 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   if (![maxNoncesPerBuyerPerWindow, nonceWindowMs].every(n => uint(n) && n > 0)) throw new Error('positive nonce limits required');
   if (!['maxStartsPerHour', 'maxStartsPerBuyerPerHour'].every(key => uint(contextStartLimits?.[key]) && contextStartLimits[key] > 0)) throw new TypeError('positive context start limits required');
   const parent = dirname(path);
-  if (buyerAdmission) checkSellerStart(dirname(parent), undefined, { now, path, readPaymentState });
-  const directory = lstatSync(parent);
-  if (!directory.isDirectory() || directory.isSymbolicLink() || (directory.mode & 0o077) !== 0 ||
-      directory.uid !== process.getuid?.() || realpathSync(parent) !== parent) throw new Error('transport store needs a private, real host-local directory');
-  assertRigWrite();
-  try {
-    closeSync(openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600));
-  } catch (error) { if (error.code !== 'EEXIST') throw error; }
-  const file = lstatSync(path);
-  if (!file.isFile() || file.isSymbolicLink() || (file.mode & 0o077) !== 0 || file.uid !== process.getuid?.()) throw new Error('transport store file must be private and regular');
-  const db = new DatabaseSync(path, { timeout: 1000 });
-  let range = null;
-  try {
-    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'peer_meta'").get()) {
-      const existingConfig = db.prepare("SELECT value FROM peer_meta WHERE key = 'config'").get();
-      let saved = {};
-      try { saved = JSON.parse(existingConfig?.value ?? '{}'); } catch { /* bind refuses a config that is not its own */ }
-      if (existingConfig) readEvidence(saved);
-      if (saved.kind === 'rfq') range = saved;
-    }
-  } catch (error) { db.close(); throw error; }
-  db.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 1000');
-  db.exec(`CREATE TABLE IF NOT EXISTS peer_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS peer_jobs (job TEXT PRIMARY KEY, context TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS peer_effects (effect TEXT PRIMARY KEY, owner TEXT NOT NULL, state TEXT NOT NULL, status INTEGER, response TEXT);
-    CREATE TABLE IF NOT EXISTS peer_effect_jobs (effect TEXT PRIMARY KEY, job TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS kit_purchase_profiles (job TEXT PRIMARY KEY, profile TEXT NOT NULL, kept_at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS kit_slot_retirements (job TEXT PRIMARY KEY, job_retired INTEGER NOT NULL DEFAULT 0, context_retired INTEGER NOT NULL DEFAULT 0, owner TEXT);
-    CREATE TABLE IF NOT EXISTS kit_job_owners (job TEXT PRIMARY KEY, buyer TEXT NOT NULL, seller TEXT NOT NULL, pin TEXT NOT NULL, agreement_hash TEXT, closed INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE IF NOT EXISTS kit_context_admissions (jobId TEXT PRIMARY KEY, buyer TEXT NOT NULL, admittedAt INTEGER, state TEXT NOT NULL, rev INTEGER NOT NULL, record TEXT NOT NULL);
-    CREATE INDEX IF NOT EXISTS kit_context_admissions_starts ON kit_context_admissions(admittedAt, buyer);
-    CREATE TABLE IF NOT EXISTS kit_job_holds (jobId TEXT PRIMARY KEY, buyer TEXT NOT NULL, seller TEXT NOT NULL,
-      listing_pin TEXT NOT NULL, context INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS kit_reservations (key TEXT PRIMARY KEY, buyer TEXT NOT NULL, jobId TEXT NOT NULL REFERENCES kit_job_holds(jobId),
-      operationId TEXT NOT NULL, route TEXT NOT NULL, allocationId TEXT, class TEXT NOT NULL, requestHash TEXT NOT NULL,
-      at INTEGER NOT NULL, state TEXT NOT NULL, code TEXT, rev INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS ${PAYMENT_ATTEMPTS_TABLE};
-    CREATE TABLE IF NOT EXISTS kit_reservation_results (key TEXT PRIMARY KEY, result TEXT NOT NULL);
-    CREATE INDEX IF NOT EXISTS kit_reservations_buyer_at ON kit_reservations(buyer, at);
-    CREATE INDEX IF NOT EXISTS kit_reservations_job ON kit_reservations(jobId);
-    CREATE TABLE IF NOT EXISTS kit_payment_transactions (tx TEXT PRIMARY KEY, jobId TEXT NOT NULL, operationId TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS kit_late_payment_reports (jobId TEXT NOT NULL, tx TEXT NOT NULL, binding TEXT NOT NULL, reason TEXT, PRIMARY KEY(jobId, tx));
-    DROP INDEX IF EXISTS kit_late_payment_open;
-    CREATE INDEX IF NOT EXISTS kit_pending_late_reports ON kit_late_payment_reports(jobId, tx) WHERE reason IS NULL;
-    CREATE TABLE IF NOT EXISTS kit_terminal_closures (jobId TEXT PRIMARY KEY, state TEXT NOT NULL, observedAt INTEGER NOT NULL,
-      source TEXT NOT NULL CHECK (source IN ('cleanup', 'effect-path', 'session-observer')));
-    CREATE INDEX IF NOT EXISTS peer_effect_jobs_job ON peer_effect_jobs(job);`);
-  db.exec(SAVED_REQUEST_TABLE);
-  db.exec('CREATE TABLE IF NOT EXISTS kit_profile_holds (job TEXT PRIMARY KEY, held_at INTEGER NOT NULL)');
-  // One damaged order holds itself, not the seller: it is listed and named at every start, and the others go on.
-  const damaged = new Set();
-  if (buyerAdmission) for (const { job } of db.prepare(`SELECT job FROM peer_jobs WHERE job NOT IN (SELECT job FROM kit_purchase_profiles)
-    AND job NOT IN (SELECT job FROM kit_slot_retirements WHERE job_retired = 1)`).all()) {
-    damaged.add(job);
-    db.prepare('INSERT OR IGNORE INTO kit_profile_holds VALUES (?, ?)').run(job, now());
-    process.stderr.write(`Seller order ${JSON.stringify(job)} held: its saved purchase profile is missing. Nothing is signed, sent or freed for it. Restore the profile and start again.\n`);
-  }
-  db.exec('CREATE TABLE IF NOT EXISTS kit_payment_requests (key TEXT PRIMARY KEY REFERENCES kit_reservations(key), payload TEXT NOT NULL, wireBody TEXT NOT NULL)');
-  if (delegatedKeys) db.exec(DELEGATED_KEY_TABLES);
-  db.exec(UNPAID_LINE_TABLE);
-  try { dropEmptyObsoleteTables(db, STORE_VERSION); } catch (error) { db.close(); throw error; }
+  const setAside = [];
+  if (buyerAdmission) checkSellerStart(dirname(parent), undefined, { now, path, readPaymentState, onHeld: (job, reason) => { setAside.push([job, reason]); } });
+  const opened = openTransportDatabase(path, parent, delegatedKeys), { db } = opened;
+  let { range } = opened;
+  const damaged = holdDamagedOrders(db, { checked: Boolean(buyerAdmission), setAside, now });
   // rollback: always roll back (a read-only run, such as contextHoldState), or a function that says so for the result.
   // A result that is a Promise or thenable rolls back too.
   function immediate(fn, rollback = false) {
@@ -313,8 +126,8 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     const at = now();
     if (!uint(at)) fail('peer_clock_invalid', 503);
     db.prepare('INSERT OR IGNORE INTO kit_terminal_closures VALUES (?, ?, ?, ?)').run(jobId, state, at, source);
-    // An order that waits for its final check keeps its units with its place.
-    if (!needsUnits(jobId) && !awaitsFinalCheck(jobId) && finishedOrUnpaid(jobId, { allowUncharged: true })) releaseWithin(jobId);
+    // An order that waits for its final check keeps its units with its place. Any but an ordinary order also needs its own proof here.
+    if (!needsUnits(jobId) && !awaitsFinalCheck(jobId) && (orderKind(jobId) === 'ordinary' || finishedOrUnpaid(jobId, { allowUncharged: true }))) releaseWithin(jobId);
   }
   function releaseWithin(jobId) {
     const cleaned = cleanupWithin(jobId);
@@ -371,7 +184,8 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     if (db.inTransaction) throw new TypeError('terminalSession runs outside a store transaction');
     const state = contextSessionState({ jobId }, 'effect-path'), reads = READ_ROUTES.has(route) || [PATHS.bundleRequest, PATHS.bundleCountersignature].includes(route);
     if (keepsFinished && state === 'finalised' && reads && keptProfileText(jobId) !== null) return NOT_TERMINAL;
-    if (TERMINAL_CONTEXT_STATES.has(state) && reads && !orderEnded(jobId)) {
+    // An ordinary order's session ends for every route. Only a two-sided order, or one whose kind cannot be read, waits for its own end.
+    if (TERMINAL_CONTEXT_STATES.has(state) && reads && orderKind(jobId) !== 'ordinary' && !orderEnded(jobId)) {
       if (keptProfileText(jobId) !== null || priorPurchase(jobId)) return NOT_TERMINAL;
       if (reservationLedger.jobRetiredWithin(jobId) || get('SELECT 1 FROM kit_job_owners WHERE job = ? AND agreement_hash IS NOT NULL', jobId)) fail('PROFILE-JOB-HELD', 503);
     }
@@ -388,41 +202,11 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   }
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
+  const orderKind = jobId => orderKindOf({ db, get, immediate }, jobId);
   const readSessionStateWithin = jobId => contextSessionState({ jobId });
-  // A finished delivery can have its proof in the seller's records alone. It never completes an open wire attempt.
-  const delivered = view => ['none', 'ended'].includes(view?.state) && view.delivered === true;
   const sellerOf = jobId => get(`SELECT seller FROM (${ledgerSources('owners').join(' UNION ALL ')}) WHERE job = ? LIMIT 1`, jobId).seller;
-  // A completed commitment step reads as closed only when its view says so and a reader of the order's unpaid proof is bound.
-  const stepState = (view, jobId) => view?.state === 'completed' && view.closed === true && lineFor?.(jobId)?.jobId === jobId
-    ? 'closed' : view?.state;
-  // Whether a commitment step answered without that proof. Without a wire reader the accounting tells which steps answered.
-  const commitmentAnswered = (jobId, seller) => [PATHS.commitments, PATHS.commitmentSignature].some(path => {
-    const view = wireOperationView({ jobId, seller, path });
-    return view ? stepState(view, jobId) === 'completed' : Boolean(get("SELECT 1 FROM kit_reservations WHERE jobId = ? AND route = ? AND state = 'completed' LIMIT 1", jobId, path));
-  });
-  const deliveredOrUnpaid = jobId => {
-    try {
-      const seller = sellerOf(jobId);
-      const payment = wireOperationView({ jobId, seller, path: PAYMENT });
-      if (payment?.state === 'completed') {
-        const kind = orderKind(jobId);
-        return kind === 'ordinary' || (kind === 'two-sided' && payment.delivered === true);
-      }
-      if (delivered(payment)) return true;
-      const operationState = target => target.path === PAYMENT ? payment?.state : stepState(wireOperationView({ ...target, seller }), jobId);
-      const known = retainsOrder(jobId) === true;
-      // Without a wire reader the accounting ledger can independently prove completion of every reserved operation.
-      // Require a stored answer for each operation and a known unpaid order with no answered commitment. A malformed view is never such proof.
-      if (payment === null && known && [PROPOSAL, PATHS.commitments, PATHS.commitmentSignature].every(path => wireOperationView({ jobId, seller, path }) === null)) {
-        const answers = db.prepare("SELECT MAX(state = 'completed') AS complete FROM kit_reservations WHERE jobId = ? GROUP BY operationId").all(jobId);
-        return answers.length > 0 && answers.every(row => row.complete === 1) && !commitmentAnswered(jobId, seller) && retainsCommitmentWork(jobId) === false && holdsPayment(jobId) === false;
-      }
-      // Earlier stores kept the purchase steps alongside the context effect. Only the admission's own effect is context alone.
-      if (!known && get(`SELECT 1 FROM peer_effect_jobs m WHERE m.job = ?
-        ${admissions() ? 'AND NOT EXISTS (SELECT 1 FROM peer_context_admissions a WHERE a.job = m.job AND a.effect = m.effect)' : ''} LIMIT 1`, jobId)) return false;
-      return provenUnpaid(jobId, { operationState, retainsCommitmentWork, holdsPayment, retainsOrder: () => known });
-    } catch { return false; }
-  };
+  const { stepState, commitmentAnswered, deliveredOrUnpaid, neverPaid, neverCommitted } = createOrderReads({ db, get, sellerOf, orderKind,
+    admissions: () => admissions(), unpaidLine: jobId => lineFor?.(jobId), wireOperationView, retainsCommitmentWork, holdsPayment, retainsOrder });
   // A committed order keeps its open slots, and with them its room in the wallet journals, until its delivery is verified or complete
   // records prove that nothing was paid, whatever ended its session. A reader that fails keeps them. A later cleanup pass gives them back.
   const needsUnits = jobId => {
@@ -451,23 +235,6 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     hasPurchaseEffect: jobId => Boolean(get(`SELECT 1 FROM peer_effect_jobs m WHERE m.job = ?
       ${admissions() ? 'AND NOT EXISTS (SELECT 1 FROM peer_context_admissions a WHERE a.job = m.job AND a.effect = m.effect)' : ''} LIMIT 1`, jobId)) });
   const terminalForReclamation = jobId => sessionEnded(jobId) && !awaitsFinalCheck(jobId) && deliveredOrUnpaid(jobId) && (jobId === finalCheck || orderEnded(jobId));
-  // An unpaid order has no payment step and no recorded payment. A completed, open, ended or unreadable one is no such proof.
-  // An unpaid order has no payment step and no recorded payment. An ended step needs the watcher's saved rejections, which the
-  // retirement compares again. A completed, open or unreadable step is no such proof.
-  const neverPaid = ({ jobId, seller, reports }) => {
-    let payment;
-    try { payment = wireOperationView({ jobId, seller, path: PAYMENT }); } catch { /* Still read the seller record. */ }
-    return holdsPayment(jobId) === false
-      && (payment?.state === 'none' || (payment?.state === 'ended' && reports?.view?.state === 'ended'))
-      && payment.delivered !== true;
-  };
-  // No commitment step began, no Agreement is bound and the seller retains no commitment work. Anything unreadable is no such proof.
-  const neverCommitted = (jobId, seller) => {
-    try {
-      return retainsCommitmentWork(jobId) === false && !get('SELECT 1 FROM kit_job_owners WHERE job = ? AND agreement_hash IS NOT NULL', jobId)
-        && [PROPOSAL, PATHS.commitments, PATHS.commitmentSignature].every(path => wireOperationView({ jobId, seller, path })?.state === 'none');
-    } catch { return false; }
-  };
   const purchaseProfileText = (profile) => {
     if (!isTp1WireProfile(profile)) fail('tp1_purchase_profile_mismatch', 500);
     return canonicalize(profile);
@@ -484,30 +251,11 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     return profile;
   };
   const readSavedRequest = jobId => readSavedRequestFromDb(db, transaction, jobId);
-  // Only this order's saved buyer admission distinguishes the two-sided path.
-  // An ordinary opening can also have a policy digest, but no buyer admission.
-  function orderKind(jobId) {
-    try {
-      const { saved, admission } = readSavedRequestFromDb(db, db.inTransaction ? read => read() : immediate, jobId);
-      if (saved === undefined || admission === undefined) return null;
-      if (admission !== null) {
-        const { admittedAt, ...expected } = admission;
-        const party = get('SELECT buyer FROM kit_job_owners WHERE job = ?', jobId)?.buyer ?? admission.party;
-        return admitParticipant(expected, { jobId, role: 'buyer', party }, admittedAt).ok ? 'two-sided' : null;
-      }
-      // A retained Vet operation still names a two-sided job after its copy was retired.
-      const context = get('SELECT record FROM kit_context_admissions WHERE jobId = ?', jobId);
-      if (context) {
-        const row = JSON.parse(context.record);
-        if (row.jobId !== jobId) return null;
-        if (row.vetOperationId != null) return saved === null ? 'two-sided' : null;
-      }
-      return 'ordinary';
-    } catch { return null; }
-  }
+  // An ordinary order keeps its place rules of Phase 0 on a two-sided seller too.
+  const phase0Place = jobId => !buyerAdmission || orderKind(jobId) === 'ordinary';
   function provenReports(jobId) {
     const owner = get('SELECT seller FROM kit_job_owners WHERE job = ? AND closed = 1', jobId);
-    return owner && retiredReports(db, jobId, owner.seller, !buyerAdmission);
+    return owner && retiredReports(db, jobId, owner.seller, phase0Place(jobId));
   }
   const paymentCharged = jobId => get('SELECT 1 FROM kit_reservations WHERE jobId = ? AND route = ?', jobId, PAYMENT)
     || paymentRecorded(jobId);
@@ -533,16 +281,8 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     || (allowUncharged && (unchargedAllocation(jobId) || (endedByOperator(jobId) && !needsUnits(jobId)))) || releaseProof(jobId)?.units === true;
   const orderEnded = jobId => releaseProof(jobId)?.order === true || (endedByOperator(jobId) && deliveredOrUnpaid(jobId));
   const paymentMayBeOpen = jobId => !orderEnded(jobId);
-  // Whether a job without its saved profile is held. An ordinary order needs a sign of payment for that; without one it keeps Phase 0's answer.
-  const heldWithoutProfile = jobId => {
-    if (orderKind(jobId) !== 'ordinary') return paymentMayBeOpen(jobId);
-    if (readPaymentState === null || orderEnded(jobId)) return false;
-    try {
-      const state = readPaymentState(jobId), unpaid = statesUnpaid(state);
-      if (get('SELECT 1 FROM kit_reservations WHERE jobId = ? AND route = ?', jobId, PAYMENT)) return true;
-      return paymentRecorded(jobId) ? !unpaid : state?.paid === true;
-    } catch { return true; }
-  };
+  // Whether a job without its saved profile is held. An ordinary order is refused as in phase 0 instead.
+  const heldWithoutProfile = jobId => orderKind(jobId) !== 'ordinary' && paymentMayBeOpen(jobId);
   function releaseProof(jobId) {
     try {
       const current = db.inTransaction ? writes.get() : null;
@@ -588,26 +328,6 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
       return proven;
     } catch { return null; }
   }
-  // The gate checks the same saved profile for paid and uncertain work.
-  function countProfileHolds(agent, profileGate, seller, local) {
-    const jobs = new Set((agent.durableSessions?.() ?? []).map(session => session.jobId));
-    for (const { job } of db.prepare(`SELECT job FROM kit_job_owners UNION SELECT job FROM peer_jobs
-      UNION SELECT job FROM kit_purchase_profiles UNION SELECT job FROM kit_saved_requests
-      UNION SELECT jobId FROM kit_context_admissions UNION SELECT jobId FROM kit_payment_transactions
-      UNION SELECT jobId FROM kit_job_holds UNION SELECT job FROM peer_effect_jobs
-      ${admissions() ? 'UNION SELECT job FROM peer_context_admissions' : ''}`).iterate()) jobs.add(job);
-    let held = 0;
-    for (const jobId of jobs) {
-      if (damaged.has(jobId) || finishedOrUnpaid(jobId)) continue;
-      try {
-        const buyer = db.prepare('SELECT buyer FROM kit_job_owners WHERE job = ?').get(jobId)?.buyer;
-        const result = profileGate.verify({ role: 'seller', seller, local, jobId, buyer, ...readSavedRequest(jobId), payment: undefined });
-        if (result.ok === true) continue;
-      } catch { /* unreadable facts keep new purchases closed */ }
-      held++;
-    }
-    return held;
-  }
   const readProfileFacts = (jobId, ports) => readSellerProfileFacts({ jobId, readSavedRequest,
     readPayment: () => readSellerPaymentRecords({ ...ports, jobId,
       commitmentProvenUnsigned: ports.provenUnsignedCommitment ? async id => (await ports.provenUnsignedCommitment(id))?.proven === true : ports.commitmentProvenUnsigned }) });
@@ -646,32 +366,9 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
       && (p.path !== ENTRY || row.contextScopeHash === p.agreementHash)
       && keptProfileText(p.jobId) === canonicalize(p.profile);
   }
-  function boundFinal(p) {
-    if (!isHash(p.agreementHash) || range.boundAgreementHashOf?.(p.jobId) !== p.agreementHash) return false;
-    const agreement = range.transportAgreementOf?.(p.jobId);
-    const parties = agreement?.parties, signatures = agreement?.signatures;
-    return agreement?.derivedFromPattern === 'rfq' && agreement.jobId === p.jobId && record(agreement.listingRef) && exact(agreement.listingRef, p.listingPin)
-      && Array.isArray(parties) && parties.length === 2 && parties[0]?.role === 'buyer' && parties[0].primaryClaim === p.buyer
-      && parties[1]?.role === 'seller' && parties[1].primaryClaim === p.seller
-      && Array.isArray(signatures) && signatures.length === 2
-      && parties.every(({ primaryClaim }) => signatures.some(signature => signature?.party === primaryClaim
-        && signature.algorithm === 'ed25519' && isCanonicalEd25519Signature(signature.value)))
-      && contentHash(agreement) === p.agreementHash;
-  }
   const admissions = () => Boolean(get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'peer_context_admissions'"));
   if (admissions()) db.exec(CONTEXT_EFFECT_INDEX);
-  // RESERVATION_LEDGER's sources in this store: the context admission table exists only once a first admission commits.
-  const activeK1 = (job, slot) => `SELECT 1 FROM kit_context_admissions k WHERE k.jobId = ${job} AND k.state <> 'aborted' AND NOT EXISTS (SELECT 1 FROM kit_slot_retirements r WHERE r.job = k.jobId AND r.${slot}_retired = 1)`;
-  const activeHold = job => `SELECT 1 FROM kit_job_holds h WHERE h.jobId = ${job} AND NOT EXISTS (SELECT 1 FROM kit_slot_retirements r WHERE r.job = h.jobId AND r.job_retired = 1)`;
-  const paymentTracked = column => readPaymentState === null ? `EXISTS (SELECT 1 FROM kit_saved_requests s WHERE s.job = ${column})` : '1';
-  const ledgerSources = (kind) => {
-    const hasAdmissions = kind !== 'buyerUnits' && admissions();
-    return RESERVATION_LEDGER[kind].filter(sql => hasAdmissions || !sql.includes('peer_context_admissions')).map(sql =>
-    kind === 'jobs' && sql === 'SELECT job FROM peer_jobs' ? `${sql} WHERE NOT EXISTS (SELECT 1 FROM kit_slot_retirements r WHERE r.job = peer_jobs.job AND r.job_retired = 1)` :
-    kind !== 'owners' && sql.includes('peer_context_admissions') ? `${sql} WHERE NOT EXISTS (SELECT 1 FROM kit_slot_retirements r WHERE r.job = peer_context_admissions.job AND r.${kind === 'jobs' ? 'job' : 'context'}_retired = 1)` :
-    kind !== 'owners' && sql.includes('kit_job_holds') ? `${sql}${sql.includes('WHERE') ? ' AND' : ' WHERE'} EXISTS (${activeHold('kit_job_holds.jobId')})` :
-    kind !== 'owners' && sql.includes('kit_context_admissions') ? `${sql} WHERE EXISTS (${activeK1('kit_context_admissions.jobId', kind === 'jobs' ? 'job' : 'context')})` : sql);
-  };
+  const { activeK1, activeHold, paymentTracked, ledgerSources } = createLedgerSources({ admissions, readPaymentState });
   // Finish the query before asking for proof. The session reader uses this same connection.
   const ledgerJobs = (kind) => `SELECT job FROM (${ledgerSources(kind).join(' UNION ')})`;
   // A retired owner can supply the durable finalisation only. Both readers
@@ -687,9 +384,13 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     if (get('SELECT 1 FROM kit_unpaid_order_lines WHERE jobId = ?', job)) {
       try {
         const proof = provenReports(job);
-        if (proof === false) return false;
+        if (proof === false) {
+          // A later payment contradicts the line. Only its delivered answer ends a two-sided order, as before its place was returned.
+          const payment = wireOperationView({ jobId: job, seller: sellerOf(job), path: PAYMENT });
+          return payment?.state === 'completed' && payment.delivered === true && orderKind(job) === 'two-sided';
+        }
         // A Phase 0 line without payment attempts has no refusal reports to replay.
-        if ((proof || (proof === null && !buyerAdmission)) && holdsPayment(job) === false) return true;
+        if ((proof || (proof === null && phase0Place(job))) && holdsPayment(job) === false) return true;
       } catch { return false; }
     }
     if (retiredUnpaidOwner(job, closed)) {
@@ -697,7 +398,8 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
       const facts = orderProof(job, true, { requireJournal: true });
       const unpaid = facts?.unpaid === true && deliveredOrUnpaid(job);
       if (before !== writes.get()) return false;
-      if (!facts?.payment) return unpaid;
+      // As in Phase 0, a completed payment ends an ordinary order. releaseProof names that payment for no other order here.
+      if (!facts?.payment) return unpaid || releaseProof(job)?.payment?.state === 'completed';
     }
     return orderEnded(job);
   }
@@ -787,8 +489,9 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     jobRetiredWithin: jobId => Boolean(get('SELECT 1 FROM kit_slot_retirements WHERE job = ? AND job_retired = 1', jobId)),
     // The wire's own record reopens a closed owner for an ordinary order only, as in phase 0.
     jobClosedWithin: p => get('SELECT closed FROM kit_job_owners WHERE job = ?', p.jobId)?.closed === 1 && !(wireHoldsWithin(p) && orderKind(p.jobId) === 'ordinary'),
+    // The stored answer is for a two-sided order only; an ordinary order refuses a repeated request, as in phase 0.
     closedPaymentWithin: (p, exactRetry = false) => {
-      if (p.path !== PAYMENT || (!exactRetry && (!reservationLedger.jobClosedWithin(p) || reservationLedger.jobRetiredWithin(p.jobId)))) return null;
+      if (p.path !== PAYMENT || (!Object.hasOwn(p.profile, 'modules') && orderKind(p.jobId) !== 'two-sided') || (!exactRetry && (!reservationLedger.jobClosedWithin(p) || reservationLedger.jobRetiredWithin(p.jobId)))) return null;
       if (!TERMINAL_CONTEXT_STATES.has(closureOf.get(p.jobId)?.state)) return null;
       const view = releaseProof(p.jobId)?.payment;
       return view?.state === 'completed' && view.delivered === true && view.binding === wireOperationBinding(p) ? view : null;
@@ -832,96 +535,36 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
       return view?.state === 'completed' && view.binding === wireOperationBinding(p);
     },
     // Only the first proposal, the first payment and a context start make a job; any other route needs its job row.
+    // An ordinary order is known by its job row alone, as in phase 0.
     unknownJobWithin: (p) => {
-      if (preAgreement(p) || reservationLedger.purchaseWithin(p.jobId)) return false;
+      if (preAgreement(p) || (orderKind(p.jobId) === 'ordinary' ? get('SELECT 1 FROM peer_jobs WHERE job = ?', p.jobId) : reservationLedger.purchaseWithin(p.jobId))) return false;
       if (!range) return p.path !== PROPOSAL && p.path !== PAYMENT;
-      return p.path !== PATHS.commitments || !settledContext(p) || !boundFinal(p);
+      return p.path !== PATHS.commitments || !settledContext(p) || !boundFinal(range, p);
     },
   });
   // An effect with no job binding conservatively prevents job-row reclamation.
   transaction(() => {
     if (admissions()) run('INSERT OR IGNORE INTO peer_effect_jobs SELECT effect, job FROM peer_context_admissions');
   });
-  function emptyBinding(job) {
-    if (get('SELECT 1 FROM peer_effect_jobs WHERE job = ?', job) ||
-        (admissions() && get('SELECT 1 FROM peer_context_admissions WHERE job = ?', job))) return false;
-    if (get(`SELECT 1 FROM kit_job_owners WHERE job = ? UNION ALL SELECT 1 FROM kit_saved_requests WHERE job = ?
-      UNION ALL SELECT 1 FROM kit_payment_transactions WHERE jobId = ? UNION ALL SELECT 1 FROM kit_reservations WHERE jobId = ?
-      UNION ALL SELECT 1 FROM kit_job_holds WHERE jobId = ? UNION ALL SELECT 1 FROM kit_context_admissions WHERE jobId = ?`, job, job, job, job, job, job)) return false;
-    return keptProfileText(job) === null;
-  }
-  // `skip` holds jobs another plan already frees, so one job never counts as leaving twice.
-  function reclaimableJobs(needed, jobId, time, skip = new Set()) {
-    if (!needed || get('SELECT 1 FROM peer_effects e WHERE NOT EXISTS (SELECT 1 FROM peer_effect_jobs m WHERE m.effect = e.effect) LIMIT 1')) return [];
-    const hasAdmissions = admissions();
-    const jobs = [];
-    for (const { job } of db.prepare(`SELECT j.job FROM peer_jobs j WHERE
-      ${jobId === undefined ? '' : 'j.job = ? AND '}
-      NOT EXISTS (SELECT 1 FROM kit_slot_retirements r WHERE r.job = j.job AND r.job_retired = 1 AND ${paymentTracked('r.job')})
-      AND NOT EXISTS (SELECT 1 FROM peer_effect_jobs m WHERE m.job = j.job)
-      AND NOT EXISTS (${activeHold('j.job')})
-      AND NOT EXISTS (${activeK1('j.job', 'job')})
-      ${hasAdmissions ? 'AND NOT EXISTS (SELECT 1 FROM peer_context_admissions a WHERE a.job = j.job)' : ''}
-      `).iterate(...(jobId === undefined ? [] : [jobId]))) {
-      if (!skip.has(job) && (emptyBinding(job) || terminalForReclamation(job))) jobs.push(job);
-      if (jobs.length === needed) break;
-    }
-    if (time === undefined || jobs.length === needed) return jobs;
-    // Complete terminal jobs, admission-only ones included, retire only after the context retention window.
-    // Active accounted holds and admission holders fence reclamation.
-    for (const { job } of db.prepare(`SELECT job FROM (SELECT job FROM peer_jobs${hasAdmissions ? ' UNION SELECT job FROM peer_context_admissions' : ''}) j
-      WHERE (EXISTS (SELECT 1 FROM peer_jobs p WHERE p.job = j.job AND NOT ${paymentTracked('p.job')})
-        OR NOT EXISTS (SELECT 1 FROM kit_slot_retirements r WHERE r.job = j.job AND r.job_retired = 1))
-      AND NOT EXISTS (${activeHold('j.job')})
-      AND NOT EXISTS (${activeK1('j.job', 'job')}) AND NOT EXISTS (
-      SELECT 1 FROM peer_effect_jobs m LEFT JOIN peer_effects e ON e.effect = m.effect WHERE m.job = j.job
-      AND (e.state IS NULL OR e.state <> 'complete'))
-      ${hasAdmissions ? 'AND NOT EXISTS (SELECT 1 FROM peer_context_admissions a WHERE a.job = j.job AND a.admitted_at > ?)' : ''}`)
-      .iterate(...(hasAdmissions ? [time - CHALLENGE_RATE_WINDOW_MS] : []))) {
-      if (!jobs.includes(job) && !skip.has(job) && terminalForReclamation(job)) jobs.push(job);
-      if (jobs.length === needed) break;
-    }
-    return jobs;
-  }
-  // Plan reclamation with reads only. Full-capacity refusals must execute no
-  // mutations, even ones a transaction could roll back. Only terminal context
-  // slots may retire; unresolved effects and live requests fence retirement.
-  function reclaimableContexts(time, count) {
-    if (!admissions()) return [];
-    count ??= reservationLedger.contextCountWithin();
-    const needed = Math.max(0, count - maxContextRecords + 1);
-    if (!needed) return [];
-    const rows = [];
-    for (const row of db.prepare(`SELECT a.job, a.effect FROM peer_context_admissions a
-      JOIN peer_effects e ON e.effect = a.effect WHERE a.admitted_at <= ? AND e.state = 'complete'
-      AND NOT EXISTS (SELECT 1 FROM kit_slot_retirements r WHERE r.job = a.job AND r.context_retired = 1)
-      AND NOT EXISTS (${activeHold('a.job')})
-      AND NOT EXISTS (${activeK1('a.job', 'context')})`).iterate(time - CHALLENGE_RATE_WINDOW_MS)) {
-      if (terminalForReclamation(row.job)) rows.push(row);
-      if (rows.length === needed) break;
-    }
-    return rows;
-  }
+  const { emptyBinding, reclaimableJobs, reclaimableContexts, unretiredJobs, countProfileHolds } = createReclaimPlans({ db, get, admissions, activeHold, activeK1,
+    paymentTracked, keptProfileText, terminalForReclamation, finishedOrUnpaid, readSavedRequest, damaged, contextCount: () => reservationLedger.contextCountWithin(), maxContextRecords });
   const dropPurchase = (job, reclaimPeer = false) => {
-    run('DELETE FROM kit_payment_requests WHERE key IN (SELECT key FROM kit_reservations WHERE jobId = ?)', job);
     const tracked = readPaymentState !== null || get('SELECT 1 FROM kit_saved_requests WHERE job = ?', job);
     if (!tracked && !reclaimPeer && get('SELECT 1 FROM peer_jobs WHERE job = ?', job)) return;
     let keep = true;
     try { keep = keepsPurchase(job) !== false; } catch { /* retain the late payment tuple */ }
     if (!keep && keptProfileText(job) !== null && run('DELETE FROM kit_purchase_profiles WHERE job = ?', job).changes !== 1) return;
+    if (!keep) run('DELETE FROM kit_payment_requests WHERE key IN (SELECT key FROM kit_reservations WHERE jobId = ?)', job);
     if (!keep) run('DELETE FROM kit_saved_requests WHERE job = ?', job);
     if (tracked || reclaimPeer) run('DELETE FROM peer_jobs WHERE job = ?', job);
   };
-  const unretiredJobs = (time, jobId) => db.prepare(`SELECT job FROM (SELECT jobId AS job FROM kit_context_admissions WHERE state = 'settled' AND admittedAt <= ? UNION SELECT jobId AS job FROM kit_job_holds) candidates
-      WHERE NOT EXISTS (SELECT 1 FROM kit_slot_retirements r WHERE r.job = candidates.job AND r.job_retired = 1 AND r.context_retired = 1)${jobId === undefined ? '' : ' AND job = ?'}`)
-    .all(time - CHALLENGE_RATE_WINDOW_MS, ...(jobId === undefined ? [] : [jobId])).map(row => row.job);
   // One order in one transaction: its place, units, rows and line change together once the final check answers true. Any other answer, or an
   // error, rolls all of it back. Returns true, false for an order that stays held, or undefined for one that is not due yet.
   function retireUnpaidOrder(job, time) {
     return immediate(() => {
       let order, unpaid = false;
       try { order = lineFor(job); unpaid = order?.jobId === job && neverPaid(order); } catch { /* An unreadable order stays held. */ }
-      finalCheck = unpaid ? job : null;
+      finalCheck = unpaid || orderKind(job) === 'ordinary' ? job : null;
       // The release is provisional until the exact reports and retained line
       // have both been rechecked. A failed proof rolls back the allocation too.
       try {
@@ -957,7 +600,7 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
       AND (EXISTS (SELECT 1 FROM kit_saved_requests s WHERE s.job = r.job)
         OR EXISTS (SELECT 1 FROM kit_payment_requests JOIN kit_reservations USING(key) WHERE jobId = r.job)
         ${readPaymentState === null ? '' : 'OR EXISTS (SELECT 1 FROM kit_purchase_profiles p WHERE p.job = r.job) OR EXISTS (SELECT 1 FROM peer_jobs j WHERE j.job = r.job)'})
-      ${jobId === undefined ? '' : 'AND job = ?'}`).all(...(jobId === undefined ? [] : [jobId]))) if (terminalForReclamation(job)) dropPurchase(job);
+      ${jobId === undefined ? '' : 'AND job = ?'}`).all(...(jobId === undefined ? [] : [jobId]))) if (orderKind(job) !== 'ordinary' && terminalForReclamation(job)) dropPurchase(job);
     // A job retired here gives its row back in the same transaction, whatever the caller planned.
     const retired = new Set();
     for (const job of unretiredJobs(time, jobId)) {
@@ -993,7 +636,7 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
       if (owner) run(`INSERT INTO kit_slot_retirements(job, job_retired, context_retired, owner) VALUES (?, ?, ?, ?)
         ON CONFLICT(job) DO UPDATE SET job_retired = MAX(job_retired, excluded.job_retired), context_retired = MAX(context_retired, excluded.context_retired), owner = excluded.owner`,
       job, closed, contextRetired, canonicalize({ buyer: owner.buyer, seller: owner.seller, listingPin: JSON.parse(owner.pin) }));
-      if (contextRetired && !jobs.includes(job)) dropPurchase(job);
+      if (contextRetired && !jobs.includes(job) && orderKind(job) !== 'ordinary') dropPurchase(job);
     }
     for (const job of jobs) dropPurchase(job, true);
   }
@@ -1034,8 +677,6 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
       }
       return ledger.issue({ jobId: request?.jobId, buyer: request?.buyer }, challengeScopeHash, authorization, onIssueWithin, jobDeadline);
     } });
-  // Profiles retain purchase identity without holding an execution slot.
-  const retainedJobs = () => ledgerJobs('jobs');
   const reservationAccounting = createReservationAccounting({
     store: { get, run, transaction, ledger: reservationLedger, orderKind, holdJobWithin, keepJobWithin, retireSlotsWithin },
     now, limits: { maxRecords, maxJobs, maxContextRecords, maxNoncesPerBuyerPerWindow },
@@ -1065,7 +706,7 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     purchaseProfile(jobId) {
       requireJobId(jobId);
       let text = keptProfileText(jobId);
-      if (text === null && readPaymentState !== null && boundProfile) {
+      if (text === null && buyerAdmission && readPaymentState !== null && boundProfile) {
         try { if (!orderEnded(jobId)) text = priorPurchase(jobId)?.profile ?? null; } catch { return null; }
       }
       return text === null ? null : JSON.parse(text);

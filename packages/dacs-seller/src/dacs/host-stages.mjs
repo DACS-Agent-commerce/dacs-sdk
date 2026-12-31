@@ -49,7 +49,7 @@ function checkWalletSession(walletSession) {
  * input's TypeError, the binding's own error (`tp1_*`; `tp1_authority_timeout` after 10,000 ms) or the failing finalize
  * step's error, each after closing what the stages acquired.
  */
-export async function openSellerStages({ walletSession, participantImplementations, sellerClaim, listingPin, retainedJob, maxConcurrent }) {
+export async function openSellerStages({ walletSession, participantImplementations, sellerClaim, listingPin, retainedJob, savedProfile, maxConcurrent }) {
   checkWalletSession(walletSession);
   const local = () => {
     const { endpoint, transportAuthority, connectionId } = walletSession.authority.context();
@@ -64,7 +64,7 @@ export async function openSellerStages({ walletSession, participantImplementatio
   try {
     bootstrap = createBootstrapScopes({ sellerClaim, listingPin, retainedJob, maxConcurrent });
     const reader = createSellerAuthorityReader({ connectionAuthority: walletSession.connectionAuthority, identityRecord: networkIdentityRecord(),
-      claim: sellerClaim, listingPin, bootstrap, retainedJob, participantImplementations });
+      claim: sellerClaim, listingPin, bootstrap, retainedJob, savedProfile, participantImplementations });
     // Each read gets its own signal, aborted when the read ends or its deadline passes, so the host's enrollment source can stop.
     const readAuthority = (scope) => {
       const read = new AbortController();

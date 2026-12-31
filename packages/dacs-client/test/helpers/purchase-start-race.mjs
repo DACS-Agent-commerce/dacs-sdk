@@ -64,7 +64,7 @@ async function openBuyer() {
   };
   if (side === 'testnet' || side === 'testnet-empty') {
     const { openBuyerState } = await import('../../../../scripts/testnet-buy/buyer.mjs');
-    return openBuyerState({ stateDir: root, mode: 'buy' });
+    return openBuyerState({ stateDir: root, mode: 'buy', twoSided: true });
   }
   const { readSync } = fs;
   fs.readSync = function (fd, ...args) {
@@ -79,7 +79,9 @@ async function openBuyer() {
   const trustedNode = { chainIdentity: networkIdentityRecord().chainIdentity, publicKey: Buffer.alloc(32, 7).toString('base64url') };
   fs.writeFileSync(configPath, JSON.stringify({ buyerKeystorePath: join(root, 'unused'), buyerAddress: 'TEST', buyerPassphraseFd: '3',
     durableStoreDir: root, chainRpcOrigin: publicOrigin, directoryOrigin: publicOrigin, publicOrigin, listingId, trustedNode, buyerMandateCapOs: '1', paymentInclusionMarginMs: 180_000 }));
-  return composeBuyer({ configPath, stopped: () => false, input: { buyerPublicOrigin: publicOrigin, listing: { listingId } } });
+  return composeBuyer({ configPath, stopped: () => false, input: { buyerPublicOrigin: publicOrigin, listing: { listingId },
+    // Only a two-sided start asks the start check.
+    terms: { protocol: { partyCheck: 'two-sided' } } } });
 }
 
 if (side !== 'seller') {
@@ -111,7 +113,7 @@ if (side !== 'seller') {
     return openSync(path, flags, ...args);
   };
   syncBuiltinESMExports();
-  await assert.rejects(acquireSellerStateLock(root), refusal);
+  await assert.rejects(acquireSellerStateLock(root), { code: refusal.code, message });
   assert.ok(saved);
   assert.deepEqual(digest(root), saved);
   assert.equal(edit(transport(root), db => db.prepare('SELECT count(*) AS n FROM kit_payment_transactions').get().n), 1);

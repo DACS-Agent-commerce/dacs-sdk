@@ -3,24 +3,16 @@
 // wallet is imported first, because it installs the client's hooks before any client module links.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, cpSync, readdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { journalRows, setJournalLimits } from './helpers/wallet-journal-room-world.mjs';
-import { roomShop } from './helpers/wallet-journal-room-shop.mjs';
-import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL } from './helpers/seller-node-wallet-world.mjs';
 
-const { openDurableWalletJournal } = await import('../../dacs-client/src/wallet/durable-journal.mjs');
-const { runDoctor } = await import('../src/cli/doctor.mjs');
+import { journalRows, setJournalLimits } from './helpers/wallet-journal-room-world.mjs';
+
 const { sellerDiagnostic } = await import('../src/seller-diagnostics.mjs');
 const { openLiveStore, storeJob } = await import('./helpers/doctor-store-world.mjs');
-const { countingSignatures, doctorWorld, runDoctorWith } = await import('./helpers/doctor-world.mjs');
-const { identityDouble } = await import('./helpers/init-identity-fixture.mjs');
+
 const { commandWorld } = await import('./helpers/listing-publish-command-world.mjs');
-const { SELLER_SEED, directorySnapshot } = await import('./helpers/listing-publish-world.mjs');
 
 const ORDER_ROWS = 72, LISTING_ROWS = 12;
 // A row of the largest size a journal takes, as JSON text of one string.
-const LARGEST_ROW = 'x'.repeat(256 * 1024 - 2);
 
 test('listing publish of a stopped seller takes no room kept for an open order, signs no CREATE without room, and publishes once there is room', async (t) => {
   t.after(() => setJournalLimits());
@@ -40,17 +32,5 @@ test('listing publish of a stopped seller takes no room kept for an open order, 
 });
 
 // Doctor over a copy of `from`'s journals and transport store, beside its own seller.json.
-async function doctorOver(t, from) {
-  const world = await doctorWorld(t);
-  for (const name of readdirSync(from).filter((entry) => entry.startsWith(COMPOSITION_JOURNAL) || entry.startsWith(ARTIFACT_JOURNAL) || entry === 'transport')) {
-    cpSync(join(from, name), join(world.dataDirectory, name), { recursive: true });
-    // Node 22 gives a copied directory the process's default mode, and the doctor reads only a private one.
-    if (name === 'transport') chmodSync(join(world.dataDirectory, name), 0o700);
-  }
-  return { ...world, check: async () => {
-    const { result: run, signatures } = await countingSignatures(() => runDoctorWith({ dataDirectory: world.dataDirectory, identity: identityDouble(SELLER_SEED), runDoctor }));
-    assert.equal(signatures(), 0);
-    return { ...run.check('wallet-journals'), output: run.output, passed: run.passed };
-  } };
-}
-const withoutDisk = ({ stores, ordersFit, short }) => ({ stores, ordersFit, short });
+
+

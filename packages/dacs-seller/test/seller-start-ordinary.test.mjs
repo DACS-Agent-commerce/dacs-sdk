@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { gunzipSync } from 'node:zlib';
 import Database from 'better-sqlite3';
-import { checkSellerStart } from '../src/dacs/seller-start.mjs';
+import { checkSellerStart, checkStoredOrders } from '../src/dacs/seller-start.mjs';
 
 function directory(t) {
   const root = mkdtempSync(join(tmpdir(), 'ordinary-start-'));
@@ -35,6 +35,24 @@ test('the ordinary order saved by the phase 0 writer stays unmarked across start
   } finally { db.close(); }
   for (let turn = 0; turn < 2; turn++) assert.deepEqual(checkSellerStart(root), new Set());
   assert.deepEqual(readFileSync(file), bytes);
+});
+
+test('an ordinary seller goes on over a store that cannot be checked, unless a two-sided order is in it', t => {
+  for (const [bytes, stops] of [['TEST not a database', false], ['TEST not a database "twoSidedProfile":', true]]) {
+    const { root, file } = directory(t);
+    mkdirSync(join(root, 'seller'), { mode: 0o700 });
+    writeFileSync(file, bytes, { mode: 0o600 });
+    assert.throws(() => checkSellerStart(root), { code: 'previous_purchase_open' });
+    if (stops) assert.throws(() => checkStoredOrders(root), { code: 'previous_purchase_open' });
+    else assert.deepEqual(checkStoredOrders(root), new Set());
+    assert.equal(readFileSync(file, 'utf8'), bytes);
+  }
+});
+
+test('a store file that cannot be read fails closed instead of reading as empty', t => {
+  const { root, file } = directory(t);
+  mkdirSync(file, { recursive: true, mode: 0o700 });
+  assert.throws(() => checkStoredOrders(root), { code: 'previous_purchase_open' });
 });
 
 test('a database with no seller tables has no marks', t => {

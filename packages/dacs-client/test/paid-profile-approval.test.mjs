@@ -1,3 +1,4 @@
+import '../../../test/wire/privateProfile.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { privateModule } from '../../dacs-seller/test/helpers/private-module.mjs';
@@ -7,6 +8,7 @@ const { PHASE1_POLICY } = await import('../../../dist/ingress/v1/profile/policy.
 const pins = { chainIdentity: 'a'.repeat(64), pinVersion: 'TEST' };
 const earlier = { ...PHASE1_POLICY.active, ...pins };
 useNextProfile(earlier);
+const { partyCheck } = await import('./helpers/two-sided-order.mjs');
 const { PHASE1_POLICY: next } = await import('../../../dist/ingress/v1/profile/policy.js');
 const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
 const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
@@ -26,7 +28,7 @@ const sourceCapability = { readRpc: async (_, request) =>
 
 function report(proof, profile = earlier) {
   const buyer = claimForAddress(wallet), purchaseId = 'TEST-order';
-  const terms = { protocol: { wireProfile: profile }, price: { amountOs: '100' }, buyer: { wallet }, seller: { payee } };
+  const terms = { protocol: { ...partyCheck, wireProfile: profile }, price: { amountOs: '100' }, buyer: { wallet }, seller: { payee } };
   const signedDelegation = { payload: { profile, buyer }, signature: 'TEST-signature' };
   const rev = digest(signedDelegation), deadlines = { originalDeadline: 20, currentDeadline: 20 };
   const approved = { approvedAmountOs: '100', approvedAt: 10 };
@@ -71,6 +73,7 @@ test('a paid report keeps the signed profile and all the other approval checks',
 
 // Exercise the actual guard with a controlled final read. No signer, network or wallet is needed.
 const { readGuard } = await privateModule(new URL('../src/dacs/protocol-purchases.mjs', import.meta.url), [], source => `
+  import { paymentLaneRequest } from './purchase-issuance.mjs';
   export function readGuard({ operation, ops, nativePayment, requireApprovedValues, save, payLeft }) {
     const assertPurchaseOpen = () => {}, assertBuyerAccess = () => {}, usesNativeAgreementPayment = () => true;
     const coordinates = { get: () => ({ payload: {} }) }, sourceCapability = null, chain = {}, feeCeilingOs = 5n;

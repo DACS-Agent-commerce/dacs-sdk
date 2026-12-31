@@ -4,6 +4,7 @@
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { SESSION_ANSWER_DOMAIN } from '../seller-key.mjs';
+import { twoSidedChallenge } from './seller-challenge-ledger.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
 import { twoSidedProfile } from './session-admission.mjs';
 
@@ -53,27 +54,30 @@ function storeCall(run) {
 }
 
 // A refusal's public request projection can omit the job. Use the actual answer's
-// job in both cases. Before admission there is no purchase profile to renew under.
-function renewsProof(db, seller, requestId) {
-  const { profile } = db.prepare(`SELECT p.profile FROM seller_delegated_answers a
+// job in both cases. Before admission there is no purchase profile to renew under,
+// but the job's challenge already tells whether the start is two-sided.
+function answerRules(db, seller, requestId) {
+  const { jobId, profile } = db.prepare(`SELECT a.jobId, p.profile FROM seller_delegated_answers a
     LEFT JOIN kit_purchase_profiles p ON p.job = a.jobId WHERE a.seller = ? AND a.requestId = ?`).get(seller, requestId);
-  if (profile === null) return false;
+  if (profile === null) return { renew: false, checked: jobId !== null && twoSidedChallenge(db, jobId) };
   const saved = JSON.parse(profile);
   if (!saved || canonicalize(saved) !== profile) unavailable();
-  return twoSidedProfile(saved);
+  const renew = twoSidedProfile(saved);
+  return { renew, checked: renew };
 }
 
 /**
  * Completes or replays one admitted session answer and returns the frozen `{ status, bodyBytes, proofHeader }` to write.
  * `store` is the delegated session store (`sellerSessionStore(internals)`), `internals` and `lease` the custody's handle and host
  * lease, and `path`, `requestId` and `requestBytes` the admitted request; `wire`, `publicEndpoint` and `now` are signSessionAnswer's.
- * The row read checks the lease. Ordinary repeats return the committed proof. Signing checks the saved scope and permission
- * before and after the call, then checks the host and lease. Only a two-sided caller returns its own proof in a race.
+ * The row read checks the lease. Ordinary repeats return the committed proof. For a two-sided host (`twoSided`) or start, the
+ * saved scope and permission are checked before and after signing; an ordinary answer is signed and replayed without that check.
+ * Then the host and lease are checked. Only a two-sided caller returns its own proof in a race.
  * Missing or reserved rows, refused signatures, a lost lease, a stopped host or a failed write leave the row untouched and throw
  * `seller_session_answer_unavailable` (503). A different request hash, ID or path throws `seller_session_request_conflict` (409).
  * A failed row check, including a sealed identity body that does not open, passes through as `seller_session_row_invalid`.
  */
-export async function completeSessionAnswer({ internals, store, lease, wire, publicEndpoint, path, requestId, requestBytes, now }) {
+export async function completeSessionAnswer({ internals, store, lease, wire, publicEndpoint, path, requestId, requestBytes, now, twoSided = false }) {
   const seller = wire.signer.claim;
   const row = storeCall(() => store.readAnswerRow({ seller, requestId, lease }));
   if (row === null || row.state === 'reserved') unavailable();
@@ -85,19 +89,19 @@ export async function completeSessionAnswer({ internals, store, lease, wire, pub
     if (path === DACS_SELLER_SESSION_PATHS.begin) throw new SellerTransportError('seller_session_request_invalid', 400);
     throw new SellerTransportError(permissionExpiresAt <= scopeExpiresAt ? 'peer_delegation_expired' : 'seller_session_expired', 408);
   };
-  const issuedAt = checkTime();
-  const renew = storeCall(() => renewsProof(internals.db, seller, requestId));
+  const { renew, checked } = storeCall(() => answerRules(internals.db, seller, requestId)), strict = twoSided || checked;
+  const issuedAt = strict ? checkTime() : null;
   if (row.state === 'completed' && !renew) {
     return Object.freeze({ status: row.status, bodyBytes: row.bodyBytes, proofHeader: row.proofHeader });
   }
   let proofHeader;
   try {
     proofHeader = await signSessionAnswer({ wire, publicEndpoint, path, requestId, requestBytes, status: row.status, bodyBytes: row.bodyBytes,
-      jobId: row.request.jobId, buyer: row.request.buyer, now: () => issuedAt });
+      jobId: row.request.jobId, buyer: row.request.buyer, now: strict ? () => issuedAt : now });
   } catch (cause) {
     unavailable(cause);
   }
-  checkTime();
+  if (strict) checkTime();
   if (wire.stopped?.() === true) unavailable();
   if (row.state === 'completed') {
     storeCall(() => internals.assertLease(lease));

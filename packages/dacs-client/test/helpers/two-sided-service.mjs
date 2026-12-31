@@ -1,8 +1,9 @@
+import { partyCheck, twoSidedProfile } from './two-sided-order.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { OperationError } from '../../src/client-errors.mjs';
 import { ageLimits, canonicalize, challengeDigest, contentHash, expectedEvaluations, generateCanonicalJobId,
   identityBundleHash, readAgeSetting, requirementHash, sha256Hex } from '@kynesyslabs/dacs';
-import { TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
+import { TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_PROFILE_ID } from '@kynesyslabs/dacs/wire';
 import { expectParticipant, admitParticipant, stillAdmitted } from '@kynesyslabs/dacs/ingress/v1';
 import { BASE_REQUIREMENT, requiredStanding } from '../../../../dist/credentials/requirement.js';
 
@@ -12,7 +13,7 @@ installPurchaseAdmissionHook();
 
 const { setPurchaseAdmission } = await loadAdmissionDouble();
 setPurchaseAdmission('testnet-tp1');
-const { PURCHASE_STATE_SCHEMA } = await import('../../src/purchase-state-schema.mjs');
+const { TWO_SIDED_PURCHASE_SCHEMA: PURCHASE_STATE_SCHEMA } = await import('../../src/purchase-state-schema.mjs');
 const { createPurchaseOperations } = await import('../../src/host/purchase-ops.mjs');
 const { OWN_LIST_TABLE, createOwnListStore } = await import('../../src/host/own-list-store.mjs');
 const { createSqlitePurchaseStore } = await import('../../src/seams/purchase-store-not-wired.mjs');
@@ -27,8 +28,7 @@ const { checkpoint } = await import('./payment-proof-world.mjs');
 export const at = Date.parse('2035-01-01');
 const iso = time => new Date(time).toISOString();
 const identity = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
-const wireProfile = Object.freeze({ modules: TESTNET_PROFILE_TP1.tuple, recordWrites: 'before-agreement/v1', id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION,
-  chainIdentity: identity, pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion });
+const wireProfile = Object.freeze(twoSidedProfile(TP1_APPROVED_IDENTITY_RECORD));
 const accountId = 'owner';
 const price = { amount: '1', amountOs: '1000000000' };
 const domain = { network: 'testnet', rail: 'demos-native:DEM', chainIdentity: identity, mode: 'public-chain-read' };
@@ -55,7 +55,8 @@ function saveAnswer(db, operation, parties, read) {
   db.prepare('INSERT INTO credential_reads VALUES (?, ?, ?, ?, ?)').run(jobId, saved.bundleHash, digest, saved.judgedAt, JSON.stringify(saved));
 }
 
-export function world(t, path = ':memory:', { single = false, reopen = false, parties } = {}) {
+// With `released`, a single order has the exact form phase 0 saved: five profile fields, no row about the other side and no request mark.
+export function world(t, path = ':memory:', { single = false, reopen = false, released = false, parties } = {}) {
   const wallet = parties?.buyer.address ?? '0x' + 'a'.repeat(64);
   const payee = parties?.seller.address ?? '0x' + 'b'.repeat(64);
   const party = 'did:demos:agent:' + payee.slice(2);
@@ -119,8 +120,9 @@ export function world(t, path = ':memory:', { single = false, reopen = false, pa
     },
     closingText: state => state?.why && 'Nothing was paid.',
   };
-  const protocolTerms = { profile: OFFLINE_AGREEMENT_PROFILE, wireProfile, nativePayment: NATIVE_AGREEMENT_PAYMENT, sellerAgreementProjection: SELLER_SR2_PUBLIC_PROJECTION,
-    ...(!single && { partyCheck: 'two-sided' }) };
+  const releasedFields = { id: TP1_PROFILE_ID, base: TP1_BASE_REVISION, revision: 'TP-1', chainIdentity: identity, pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion };
+  const protocolTerms = { profile: OFFLINE_AGREEMENT_PROFILE, wireProfile: released ? releasedFields : wireProfile, nativePayment: NATIVE_AGREEMENT_PAYMENT, sellerAgreementProjection: SELLER_SR2_PUBLIC_PROJECTION,
+    ...(!single && partyCheck) };
   function termsForCheck() {
     if (!savedChecks) return protocolTerms;
     const requirement = w.requirement ?? BASE_REQUIREMENT;
@@ -184,7 +186,7 @@ export function world(t, path = ':memory:', { single = false, reopen = false, pa
     const versionAdmission = admitParticipant(expected.value, ask(jobId), at).value;
     const terms = { approvalExpiresAt: iso(end), network: domain.network, rail: domain.rail, domain, buyer: { accountId, wallet }, seller: { payee, claim: party },
       protocol: { ...termsForCheck(), jobId }, price, listing: { listingId: 'item', version: 1, contentHash: identity } };
-    const state = { protocol: { versionAdmission, ...(savedChecks && { listing: { buyerRequirement: BASE_REQUIREMENT } }), stage: 'seller-committed', session: 'settle-pending', paymentRequest: 'no payment request yet',
+    const state = { protocol: { ...(!released && { versionAdmission, paymentRequest: 'no payment request yet' }), ...(savedChecks && { listing: { buyerRequirement: BASE_REQUIREMENT } }), stage: 'seller-committed', session: 'settle-pending',
       attempts: [], walletAnchor: anchor, agreement: { ...agreement, artifact: { terms: { deadline: end } } }, commitment: { contentHash: hash, signer: party } } };
     const { operation } = ops.createIdempotent({ accountId, kind: 'purchase', idempotencyKey: key, request: {}, status, terms, termsHash: contentHash(terms), jobId, state, expiresAt: iso(end) });
     if (savedChecks) saveAnswer(db, operation, parties, w.read);

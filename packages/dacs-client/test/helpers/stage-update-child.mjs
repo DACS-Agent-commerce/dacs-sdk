@@ -1,3 +1,4 @@
+import '../../../../test/wire/privateProfile.mjs';
 // Separate process runner for profile-update-stages.test.mjs.
 // mode: 'both' | 'seller' | 'buyer'
 import assert from 'node:assert/strict';

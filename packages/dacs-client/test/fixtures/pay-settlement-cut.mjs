@@ -1,8 +1,9 @@
+await import('../../../../test/wire/privateProfile.mjs');
 // Reopen the purchase made by the parent. There is only a journal reader and a scripted node.
 import { readFileSync } from 'node:fs';
-import { world, payee } from '../helpers/payment-proof-world.mjs';
-import { withTransaction } from '../../src/dacs/transfer-record.mjs';
-import { BARE_HASH_DOMAIN } from '../../src/dacs/transaction-signature-domain.mjs';
+const { world, payee } = await import('../helpers/payment-proof-world.mjs');
+const { withTransaction } = await import('../../src/dacs/transfer-record.mjs');
+const { BARE_HASH_DOMAIN } = await import('../../src/dacs/transaction-signature-domain.mjs');
 const { createPurchaseService } = await import('../../src/purchases.mjs');
 const [path, id, cut] = process.argv.slice(2);
 const own = JSON.parse(readFileSync(0, 'utf8'));

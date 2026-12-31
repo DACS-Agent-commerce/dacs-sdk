@@ -2,6 +2,7 @@
 // still hold the wallet, and each signed transaction by its hash. It reads, signs and sends nothing itself.
 import { indexKeptSignatureDomains } from './artifact-projection-check.mjs';
 import { OPERATOR_CLOSING } from './operator-approval.mjs';
+import { unanswered } from './retained-create-recovery.mjs';
 import { artifactRowSuppression, expiredCommitment, isReleasedRow, retiredVet } from './wallet-lane-hold.mjs';
 
 // The durable wallet outcome is independent of readback stage. Older readers
@@ -43,7 +44,7 @@ export function publicationSnapshot(sourceRows,walletRows) {
     const hashes=addressHashes.get(address);
     if(!['observed','verified'].includes(row?.stage) && !row?.included
       && (unused.has(row?.hash) || (!row?.hash && hashes?.size===1 && unused.has([...hashes][0])))) return false;
-    return row?.signedTransaction || row?.hash || classify(address,row)!=='unsigned' && row?.error!=='user_rejected' && !['closing','unsigned','rejected'].includes(row?.stage);
+    return row?.signedTransaction || row?.hash || unanswered(row) || classify(address,row)!=='unsigned' && row?.error!=='user_rejected' && !['closing','unsigned','rejected'].includes(row?.stage);
   });
   return {classify,live,addresses,addressHashes,sourceRows,walletRows,unused,keptDomains:indexKeptSignatureDomains(sourceRows,walletRows),superseded,rejected,projection:hash=>{const text=projections.get(hash);return text?JSON.parse(text):null;}};
 }

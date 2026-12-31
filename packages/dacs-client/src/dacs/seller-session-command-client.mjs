@@ -14,7 +14,7 @@ import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATH
 import { busyBootstrap } from './seller-start-wait.mjs';
 import { OperationError } from '../client-errors.mjs';
 import { isRecord } from './chain.mjs';
-import { EXPLICIT_RESUME_REQUIRED, SELLER_REQUEST_POLICY, statusCause } from './seller-http.mjs';
+import { EXPLICIT_RESUME_REQUIRED, sellerRequestPolicy, statusCause } from './seller-http.mjs';
 import { SELLER_ANSWER_CLASS } from './seller-response-class.mjs';
 import { verifySessionAnswer } from './session-answer-proof.mjs';
 
@@ -61,14 +61,15 @@ const outerHash = (body) => sha256Hex(canonicalize(Object.fromEntries(Object.ent
 
 // The `{envelope, request}` of a derived request header. Throws seller_command_answer_invalid when the header is over its
 // bound, not canonical unpadded base64url of canonical JSON, or holds other members than the envelope's three and the request's fifteen.
-function decodeDerived(header) {
+function decodeDerived(header, twoSided) {
   if (typeof header !== 'string' || Buffer.byteLength(header) > DERIVED_REQUEST_HEADER_MAX_BYTES || !BASE64URL.test(header)) throw commandRefused();
   const bytes = Buffer.from(header, 'base64url');
   let value = null;
   try {
-    const parsed = admitRawJson(bytes);
+    const text = STRICT_UTF8.decode(bytes);
+    const parsed = twoSided ? admitRawJson(bytes) : JSON.parse(text);
     assertNewText(parsed);
-    if (canonicalize(parsed) === STRICT_UTF8.decode(bytes)) value = parsed;
+    if (canonicalize(parsed) === text) value = parsed;
   } catch { /* refused below */ }
   if (bytes.toString('base64url') !== header || !sameNames(value, ['envelope', 'request']) || !sameNames(value.envelope, ['payload', 'signature', 'delegation'])
     || !sameNames(value.request, REQUEST_MEMBERS)) throw commandRefused();
@@ -100,8 +101,8 @@ export function verifiedChallengePeer({ terms, state }) {
 
   const body = delegatedCommandBody(p, requestId, route, {}, null), text = canonicalize(body);
   const expected = commandExpectation(p, body);
-  const { envelope, request } = decodeDerived(replay.headers[DERIVED_REQUEST_HEADER]);
-  const { kind, status, bodyHash, requestHash, expiresAt, ...identity } = payload;
+  const { envelope, request } = decodeDerived(replay.headers[DERIVED_REQUEST_HEADER], true);
+  const { status, bodyHash, requestHash, ...identity } = payload;
   const original = envelope.payload;
   if (!same(body, contextChallenge.body) || record.bodyHash !== sha256Hex(text) || record.bodyB64 !== Buffer.from(text).toString('base64url') ||
       !same(envelope.delegation, expected.delegation) || !expectedHolds(request, expected.request, route) ||
@@ -233,7 +234,7 @@ function unsignedForm({ status, body }, expectedStatus, code, field = 'error') {
  * a scope that is not exactly that object with nonempty strings and a lowercase SHA-256 hex hash, whose header would pass 4096
  * characters, or on a command whose inner route is not `/dacs/v1/payments`, and for a lookup that names a scope or is not a payment command.
  */
-export function createSellerSessionCommandClient({ endpoint, seller, connector, requestRecords, admission, assertNotStopped, now, waitOnBusy = true }) {
+export function createSellerSessionCommandClient({ endpoint, seller, connector, requestRecords, admission, assertNotStopped, now, partyCheck, waitOnBusy = partyCheck === 'two-sided' }) {
   if (typeof endpoint !== 'string' || !endpoint || typeof seller !== 'string' || typeof connector?.send !== 'function' || typeof requestRecords?.start !== 'function'
     || !admission?.binding || typeof admission.currentLocal !== 'function' || typeof assertNotStopped !== 'function' || typeof now !== 'function') {
     throw new TypeError('the session client needs an endpoint, a seller claim, a connector, request records, an admission, a stop check and a clock');
@@ -259,7 +260,7 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     }
 
     if (attempt.replay && !readback && !late) return { answer: attempt.replay, attempt, route, replayed: true };
-    const policy = SELLER_REQUEST_POLICY[path];
+    const policy = sellerRequestPolicy(path);
     if (Buffer.byteLength(attempt.text) > policy.maxRequestBodyBytes) {
       attempt.finish(SELLER_ANSWER_CLASS.NOT_SENT);
       throw new OperationError('seller_request_invalid', 'the stored seller session request exceeds the route request byte limit');
@@ -312,6 +313,8 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     try { attempt.undecided?.(); } catch { /* the answer still needs its proof */ }
   }
 
+  const checksBoth = (attempt) => partyCheck === 'two-sided' || attempt.partyCheck === 'two-sided';
+
   const admissionStep = (path) => async ({ body }) => {
     const sent = await exchange(path, body);
     const { answer, attempt } = sent;
@@ -320,7 +323,7 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
       markUndecided(sent);
     }
     const { bodyBytes } = verifySessionAnswer({ header: answer.headers[SESSION_ANSWER_HEADER], status: answer.status, bodyBytes: answer.body,
-      requestBytes: Buffer.from(attempt.text), requestId: body.requestId, path, endpoint, seller, now });
+      requestBytes: Buffer.from(attempt.text), requestId: body.requestId, path, endpoint, seller, now, twoSided: checksBoth(attempt) });
     return verified(path, sent, { bodyBytes });
   };
 
@@ -340,7 +343,7 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
   function lateAnswer(path, sent, body, route) {
     const { answer, attempt } = sent, { requestId, bodyHash, body: { jobId } } = body;
     const { bodyBytes } = verifySessionAnswer({ header: answer.headers[SESSION_ANSWER_HEADER], status: answer.status, bodyBytes: answer.body,
-      requestBytes: Buffer.from(attempt.text), requestId, path, endpoint, seller, now });
+      requestBytes: Buffer.from(attempt.text), requestId, path, endpoint, seller, now, twoSided: checksBoth(attempt) });
     const request = { requestId, route, jobId, bodyHash };
     if (answer.status !== 200 || bodyHash !== outerHash(body) || !outerCarries(bodyBytes, request)) throw commandRefused();
     return verified(path, sent, { bodyBytes, request });
@@ -368,10 +371,11 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
         && unsignedForm(answer, 202, 'payment_reported_after_release', 'status')) error.retryLateReport = 'seller-review';
       throw error;
     }
-    const { envelope, request } = decodeDerived(answer.headers[DERIVED_REQUEST_HEADER]);
+    const twoSided = checksBoth(sent.attempt);
+    const { envelope, request } = decodeDerived(answer.headers[DERIVED_REQUEST_HEADER], twoSided);
     const { binding } = admission;
     const opened = await openWireEnvelope(Buffer.from(canonicalize(envelope)).toString('base64url'), 'request',
-      { binding, local: admission.currentLocal(), purchaseProfile: expected?.delegation?.payload?.profile, principal: expected?.request?.buyer, requireDelegation: true });
+      { binding, local: admission.currentLocal(), purchaseProfile: twoSided ? expected?.delegation?.payload?.profile : binding.profile, principal: expected?.request?.buyer, requireDelegation: true });
     await verifyWireResponse(opened.payload, { binding, local: admission.currentLocal(), header: peerHeader, status: answer.status, body: answer.body, now: now() });
     const route = body.body.route;
     if (request.bodyHash !== outerHash(body) || request.bodyHash !== body.bodyHash || request.requestId !== body.requestId || request.path !== route || request.route !== route
@@ -397,7 +401,7 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     const sender = () => {
       try {
         verifySessionAnswer({ header: answer.headers[SESSION_ANSWER_HEADER], status: answer.status, bodyBytes: bytes,
-          requestBytes: Buffer.from(attempt.text), requestId, path, endpoint, seller, now });
+          requestBytes: Buffer.from(attempt.text), requestId, path, endpoint, seller, now, twoSided: checksBoth(attempt) });
       } catch { return null; }
       if (answer.status !== 200) return null;
       attempt.finish(SELLER_ANSWER_CLASS.RESULT, answer);

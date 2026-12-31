@@ -1,8 +1,10 @@
+import { beforePaymentLimits, hourlyShare, sellerApprovalSettings, sellerPurchaseSource, SELLER_POLICY_MAX_WRITES } from './approval-settings.mjs';
+export { hourlyShare, sellerApprovalSettings, sellerPurchaseSource, sellerStartsPerHour, SELLER_POLICY_DEFAULTS, SELLER_POLICY_MAX_WRITES } from './approval-settings.mjs';
 import { activeRig, readEvidence } from '@kynesyslabs/dacs/rig';
 import { rememberNetwork, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
 import { PHASE1_PROFILE_REVISION } from '@kynesyslabs/dacs/ingress/v1';
 import { twoSidedProfile } from '../dacs/session-admission.mjs';
-import { endedVetWrite } from '../dacs/two-sided-host.mjs';
+import { endedVetWrite } from '../dacs/closed-vet-write.mjs';
 import { vetDecisionHistory } from './unsigned-vet.mjs';
 import { addressHistory } from './approval-history.mjs';
 import { appendApprovalLedgerLine, assertApprovalLedgerDirectoryCreatable, syncApprovalLedger as syncContextLedger } from './approval-ledger-append.mjs';
@@ -31,7 +33,6 @@ const SIGN_FORMAT='dacs-node2-seller-policy-sign-authorization/v1';
 const CONTEXT_FORMAT='dacs-node2-seller-context-admission/v1';
 const ASKED_FORMAT='dacs-node2-seller-policy-wallet-asked/v1';
 const CLOSED_FORMAT='dacs-node2-seller-policy-wallet-closed/v1';
-export const SELLER_POLICY_MAX_WRITES=6;
 export const SELLER_POLICY_WINDOW_MS=3_600_000;
 
 // Decision windows belong to live requests. Recorded expiry belongs to the matching ledger entry.
@@ -47,16 +48,8 @@ function decisionWindow(clock,start,recordExpiry){
 // Each payment phase has a rolling hour across all jobs. The fee cap covers
 // the larger of the declared debit and confirmed sender removals.
 const CONTEXT_START_PLACES=10;
-// Preserve the before-payment ceilings when the CLI passes validated settings to the policy.
-const beforeLimits=new WeakMap();
-export const SELLER_POLICY_DEFAULTS=Object.freeze({maxWriteTotalOs:'50000000000',maxWritesPerHour:24,maxTotalOsPerHour:'1200000000000'});
 const count=(value)=>Number.isSafeInteger(value)&&value>=0;
 const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&&canonicalize(Object.keys(value).sort())===canonicalize([...keys].sort());
-// The seller kit has one purchase source. Reject stale app configuration.
-export function sellerPurchaseSource(value){
-  if(value!==undefined&&value!=='seller')throw new TypeError('sellerApproval.purchaseSource must be "seller"');
-  return 'seller';
-}
 // With seller records, an otherwise approvable write before payment is held
 // for exact manual approval: the seller has no record of the job before the
 // proposal reaches it, and is never told of a buyer-side cancellation.
@@ -78,45 +71,6 @@ const FINAL_VET_REFUSALS=new Set([
   'operator-fee-budget','request-shape','debit','write-fee-cap','artifact','artifact-structure','logical-address',
   'purchase-closed','evaluated-party','job-write-limit','request-changed',
 ]);
-// Validates the optional operator config field. Absent, it is seller policy
-// with the limits above. Manual stays exactly {mode:'manual'}; policy may set
-// its limits, each defaulting as above. purchaseSource is validated on its own
-// and is not part of the settings.
-export function sellerApprovalSettings(value){
-  if(value===undefined)value={mode:'policy'};
-  if(beforeLimits.has(value))return value;
-  if(value&&typeof value==='object'&&!Array.isArray(value)&&Object.hasOwn(value,'purchaseSource')){const{purchaseSource,...rest}=value;sellerPurchaseSource(purchaseSource);value=rest;}
-  if(!value||typeof value!=='object'||Array.isArray(value)||!['manual','policy'].includes(value.mode)||(value.mode==='manual'&&!exact(value,['mode'])))throw new TypeError('sellerApproval must name exact manual or policy mode');
-  if(value.mode==='manual')return Object.freeze({mode:'manual'});
-  if(Object.keys(value).some(key=>key!=='mode'&&!Object.hasOwn(SELLER_POLICY_DEFAULTS,key)))throw new TypeError('sellerApproval policy accepts only maxWriteTotalOs, maxWritesPerHour and maxTotalOsPerHour');
-  const limits={mode:'policy',...SELLER_POLICY_DEFAULTS,...value};
-  if(typeof limits.maxWriteTotalOs!=='string'||!POSITIVE_OS.test(limits.maxWriteTotalOs))throw new TypeError('sellerApproval.maxWriteTotalOs must be a positive canonical OS string');
-  if(!Number.isSafeInteger(limits.maxWritesPerHour)||limits.maxWritesPerHour<1||limits.maxWritesPerHour>1000)throw new TypeError('sellerApproval.maxWritesPerHour must be an integer from 1 to 1000');
-  if(typeof limits.maxTotalOsPerHour!=='string'||!POSITIVE_OS.test(limits.maxTotalOsPerHour)||BigInt(limits.maxTotalOsPerHour)<BigInt(limits.maxWriteTotalOs))throw new TypeError('sellerApproval.maxTotalOsPerHour must be a positive canonical OS string of at least maxWriteTotalOs');
-  const cap=BigInt(limits.maxWriteTotalOs),total=BigInt(limits.maxTotalOsPerHour);
-  if(TP1_PROFILE_REVISION===PHASE1_PROFILE_REVISION&&sellerStartsPerHour(limits)<1)
-    throw new TypeError('sellerApproval.maxWritesPerHour and sellerApproval.maxTotalOsPerHour must allow six writes per hour for one whole purchase');
-  const configured=Object.keys(SELLER_POLICY_DEFAULTS).some(key=>Object.hasOwn(value,key));
-  beforeLimits.set(limits,{
-    limitStarts:!Object.hasOwn(value,'maxWritesPerHour'),
-    maxWritesPerHour:configured&&limits.maxWritesPerHour>=SELLER_POLICY_MAX_WRITES?limits.maxWritesPerHour-3:limits.maxWritesPerHour,
-    maxTotalOsPerHour:configured&&total>=cap*BigInt(SELLER_POLICY_MAX_WRITES)?total-3n*cap:total,
-  });
-  return Object.freeze(limits);
-}
-
-/** Writes after observed payment get half of each hourly limit, rounded up. */
-export function hourlyShare({maxWritesPerHour,maxTotalOsPerHour},paid){
-  const total=BigInt(maxTotalOsPerHour),writes=Math.floor(maxWritesPerHour/2),totalOs=total/2n;
-  return paid?{writes:maxWritesPerHour-writes,totalOs:total-totalOs}:{writes,totalOs};
-}
-
-/** Each start needs room for two Vet writes and a commitment at the per-write ceiling. */
-export function sellerStartsPerHour(limits){
-  const{writes,totalOs}=hourlyShare(limits,false),byDem=totalOs/(3n*BigInt(limits.maxWriteTotalOs));
-  return byDem<BigInt(Math.floor(writes/3))?Number(byDem):Math.floor(writes/3);
-}
-
 // A held write is one attempt with one durable attemptId: its hold line (a
 // refused policy line with a hold reason) opens it, and its manual line and
 // its confirmation (a policy reservation with policyHold) carry the same id.
@@ -452,7 +406,7 @@ function budgetRefusal({jobId,totalOs,at,limits,writes,snapshot,converting=null,
   // Phase 1 splits each hourly limit between the two phases, as its start pace assumes. TP-1 keeps a full limit for each.
   const share=TP1_PROFILE_REVISION===PHASE1_PROFILE_REVISION?hourlyShare(limits,phase==='after'):null;
   const {maxWritesPerHour,maxTotalOsPerHour,limitStarts}=share?{maxWritesPerHour:share.writes,maxTotalOsPerHour:share.totalOs}
-    :phase==='before'&&!converted?beforeLimits.get(limits):limits;
+    :phase==='before'&&!converted?beforePaymentLimits(limits):limits;
   if(waived!=='hourly-write-limit'&&recent.writes+writes>maxWritesPerHour)return 'hourly-write-limit';
   if(waived!=='hourly-dem-limit'&&recent.totalOs+BigInt(totalOs)>BigInt(maxTotalOsPerHour))return 'hourly-dem-limit';
   if(converting===null&&writes===2&&limitStarts){
@@ -602,6 +556,8 @@ export function composeSellerApproval({mode,policy,manual}){
   if(signing?.filingApprovals)approve.filingApprovals=signing.filingApprovals;
   if(typeof signing?.releaseUnsent==='function')approve.releaseUnsent=signing.releaseUnsent;
   if(mode==='policy'&&typeof policy?.reconcile==='function')approve.reconcile=policy.reconcile;
+  const ledger=mode==='policy'?policy:manual;
+  if(typeof ledger?.proveUnanswered==='function')approve.proveUnanswered=ledger.proveUnanswered;
   return approve;
 }
 
@@ -989,7 +945,10 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   const decide=(request,{attempt=true}={})=>locked(async()=>{
     const previous=records.get(request);
     if(previous&&!previous.reservation&&(previous.attemptId||previous.signIds))throw pendingError();
-    const bytes=JSON.stringify(request),copy=JSON.parse(bytes),snapshot=await readableLedger(copy);
+    // Nothing to hash or log: undefined, a function and a symbol have no JSON text.
+    const bytes=JSON.stringify(request);
+    if(bytes===undefined)return{outcome:'refused',reason:'request-shape',attemptId:null};
+    const copy=JSON.parse(bytes),snapshot=await readableLedger(copy);
     const record={bytes,attemptId:null,reason:null,reservation:null},line=resumeLine(request,snapshot);
     const reason=await testnetWaiver(copy,bytes,await signRefusal(copy,snapshot),'sign-refusal')
       ??await testnetWaiver(copy,bytes,await reread(request,record),'sign-reread');
@@ -1361,6 +1320,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   // The anchor's reader proves inclusion of this request's retained CREATE. Uncertain reads keep its approval held.
   // A fresh ledger read and completion under one lock make repeated recovery idempotent; it never resends. It releases
   // only an open session line that `proof` shows was never signed or can never run, and keeps `proof` for the later sign gates.
+  approve.proveUnanswered=(line,proof)=>locked(async()=>proof(line,evidencePath,(await readPolicyLedger(evidencePath)).rows));
   approve.reconcile=(included,proof=null,operationId)=>locked(async()=>{
     if(!policyMode)return{released:[],held:[]};
     neverSigned=proof??neverSigned;
@@ -1441,13 +1401,13 @@ export function createSellerContextAdmission({evidencePath,sellerApproval,transp
       if(!isCanonicalJobId(jobId)||typeof effect!=='string'||!HASH.test(effect)||!Number.isSafeInteger(writes)||writes<1||writes>SELLER_POLICY_MAX_WRITES||typeof hold!=='string'||!hold)return 'request-shape';
       const snapshot=await readContextLedger(evidencePath);
       const retained=snapshot.rows.find(row=>row.contextHold===hold);
+      const at=now();
+      if(!Number.isSafeInteger(at)||at<0)throw new RangeError('context hold time must be a nonnegative safe integer');
       if(retained){
         if(retained.jobId!==jobId||retained.effect!==effect||retained.writes!==writes||retained.totalOs!==settings.maxWriteTotalOs)return 'hold-conflict';
         if(retained.released)return 'hold-released';
         syncContextLedger(evidencePath);return null;
       }
-      const at=now();
-      if(!Number.isSafeInteger(at)||at<0)throw new RangeError('context hold time must be a nonnegative safe integer');
       const refusal=budgetRefusal({jobId,totalOs:BigInt(settings.maxWriteTotalOs)*BigInt(writes),at,limits:settings,writes,snapshot});
       if(refusal)return refusal;
       await append({event:'hold',holdId:hold,jobId,effect,writes,totalOs:settings.maxWriteTotalOs,recordedAt:at});
@@ -1556,6 +1516,8 @@ const isPaymentEvidence=(request)=>{
   return (adapter||c?.kind===SETTLEMENT_EVIDENCE_KIND)&&c.artifactKind==='SettlementEvidence'&&exact(request,REQUEST_KEYS)
     &&exact(c,[...(adapter?PAYMENT_EVIDENCE_CONTENT_KEYS:REQUEST_CONTENT_KEYS),...(hasRigReference(c)?['referenceBlock']:[])])&&(!adapter||exact(c.debit,PAYMENT_EVIDENCE_DEBIT_KEYS));
 };
+// isSettlementEvidence takes any finite number; the packaged wallet signs only a whole nonnegative time.
+const isEvidenceTime=(at)=>Number.isSafeInteger(at)&&at>=0;
 const WRITE_KINDS=new Map([
   ['CompositeVerificationRecord',{kind:DEVNET_DEMO_ARTIFACT_KIND,
     artifact:(a,c,policy)=>isCompositeVerificationRecord(a)&&a.signature.signer===policy.seller,
@@ -1571,11 +1533,11 @@ const WRITE_KINDS=new Map([
     address:c=>`dacs4:deliverable:${c.jobId}`}],
   ['SettlementEvidence:pay-dem',{kind:SETTLEMENT_EVIDENCE_KIND,
     artifact:(a,c,policy)=>exact(a,PAYMENT_EVIDENCE_KEYS)&&isSettlementEvidence(a)&&a.outcome==='success'&&a.paymentTxRefs.length===1&&exact(a.paymentTxRefs[0],['kind','txHash','blockNumber'])&&a.paymentTxRefs[0].kind==='demos'
-      &&a.settlementFinality.model==='bft-final'&&a.settlementFinality.finalityObservedAt===a.observedAt&&a.signature.signer===policy.seller,
+      &&a.settlementFinality.model==='bft-final'&&isEvidenceTime(a.observedAt)&&a.settlementFinality.finalityObservedAt===a.observedAt&&a.signature.signer===policy.seller,
     bound:(a,p)=>!same(a.paymentAmount,{amount:demString(BigInt(p.amountOs)),currency:'DEM'})?'payment-amount':same(a.paymentTxRefs[0],p.paymentTxRef)?null:'payment-tx',
     address:(c,a,policy)=>{const index=listingPhaseIndex(policy.paymentPhaseIndex);return index===null?null:paymentEvidenceAddress(c.jobId,'demos-native:DEM',index);}}],
   ['SettlementEvidence:deliver-storage-program',{kind:DEVNET_DEMO_ARTIFACT_KIND,
-    artifact:(a,c,policy)=>exact(a,DELIVERY_EVIDENCE_KEYS)&&isSettlementEvidence(a)&&a.outcome==='success'&&HASH.test(a.dacsSdkAuditSourceHash)&&HASH.test(a.deliverableContentHash)
+    artifact:(a,c,policy)=>exact(a,DELIVERY_EVIDENCE_KEYS)&&isSettlementEvidence(a)&&isEvidenceTime(a.observedAt)&&a.outcome==='success'&&HASH.test(a.dacsSdkAuditSourceHash)&&HASH.test(a.deliverableContentHash)
       &&same(a.deliverableAnchor,{kind:'storage-program',locator:`dacs4:deliverable:${c.jobId}`})&&a.signature.signer===policy.seller,
     bound:(a,p,c,policy)=>deliveredHash(policy,c.jobId)===a.deliverableContentHash?null:'deliverable',
     address:c=>`dacs4:evidence:${c.jobId}`}],

@@ -31,7 +31,7 @@ async function signedList() {
 
 async function setup(t) {
   const dir = mkdtempSync(join(tmpdir(), 'reply-restart-')), path = join(dir, 'purchase.sqlite');
-  const db = openDatabase(path), at = Date.now(), expiresAt = at + 1800000;
+  const db = openDatabase(path, { twoSided: true }), at = Date.now(), expiresAt = at + 1800000;
   const children = new Set();
   t.after(async () => {
     for (const child of children) { const exited = once(child, 'exit'); child.kill('SIGKILL'); await exited; }
@@ -46,8 +46,9 @@ async function setup(t) {
   db.prepare('INSERT INTO accounts (id, auth_issuer, auth_subject, created_at) VALUES (?, ?, ?, ?)').run(accountId, 'TEST', 'TEST', 'TEST');
   const ownList = createOwnListStore({ db, accountId });
   ownList.add(seller.claim, at);
-  const wireProfile = { base: DACS_STANDARD_PIN, revision: PHASE1_PROFILE_REVISION, modules: PHASE1_MODULE_VERSIONS };
-  const admission = expectParticipant(ownList.read(accountId), wireProfile, { jobId, party: seller.claim, role: 'seller' });
+  const versions = { base: DACS_STANDARD_PIN, revision: PHASE1_PROFILE_REVISION, modules: PHASE1_MODULE_VERSIONS };
+  const wireProfile = { ...versions, recordWrites: 'before-agreement/v1' };
+  const admission = expectParticipant(ownList.read(accountId), versions, { jobId, party: seller.claim, role: 'seller' });
   assert.ok(admission.ok);
   const scope = { jobId, buyer: buyer.claim, seller: seller.claim };
   const command = randomUUID(), begin = randomUUID(), requirement = BASE_REQUIREMENT;

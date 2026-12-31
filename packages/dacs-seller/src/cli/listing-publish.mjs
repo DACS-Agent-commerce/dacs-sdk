@@ -1,4 +1,4 @@
-import { assertNoSessionNonce } from '../dacs/listing.mjs';
+import { LISTING_WITHOUT_NONCE, assertNoSessionNonce } from '../dacs/listing.mjs';
 // `dacs-seller listing publish`: publishes the seller's Listing once and reports it. A new Listing goes through five stage
 // files, each published before it is used: the intent (version, terms, times and the presentation message), the presentation
 // signature, the draft, the Listing signature and, only after an authenticated finalized readback, the published Listing. A
@@ -174,12 +174,13 @@ async function assertAttemptFitsStorage([intent, , stored, signed], credentialAg
 }
 
 // Refuses a stored, unfinished attempt that this key and seller.json cannot continue: seller_key_claim_mismatch for an intent of
-// another seller, a session nonce in the identity, an oversized Listing or a change in terms. The attempt is kept.
+// another seller, a session nonce in a two-sided Listing's identity, an oversized two-sided Listing or a change in terms. The attempt is kept.
 async function assertSameAttempt(stages, { config, claim, connection }) {
   const [intent] = stages;
   if (intent.terms.seller !== claim) throw listingRefusal('seller_key_claim_mismatch');
   assertNoSessionNonce(intent.unsignedIdentityBundle);
-  await assertAttemptFitsStorage(stages, config.credentialAges);
+  // An ordinary attempt is refused at its publication, as before this check was made.
+  if (LISTING_WITHOUT_NONCE) await assertAttemptFitsStorage(stages, config.credentialAges);
   const expectedSizeBytes = await resolveServiceReportSize(config, claim, intent.listingVersion);
   if (!sameChoice(intent.unsignedIdentityBundle, config) ||
       (stages.length === 1 && canonicalize(intent.unsignedIdentityBundle.claims.slice(1)) !== canonicalize(await chosenClaims(connection, claim, config.ownCredentials))) ||
@@ -196,7 +197,7 @@ const intentDraft = ({ terms, listingVersion, notBefore, notAfter }, identityBun
 // once signed is refused listing_too_large before stage 1, so no attempt is left that a shortened seller.json would differ from.
 async function publishIntent({ dataDirectory, config, claim, claims }, terms, version) {
   const { listingId } = config.listing, presentedAt = Date.now(), notBefore = presentedAt - NOT_BEFORE_LEAD_MS;
-  const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: addressForClaim(claim), claims, presentedAt });
+  const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: addressForClaim(claim), claims, presentedAt, sessionSeed: `dacs-seller-listing:${listingId}:${version}` });
   const intent = { listingVersion: version, terms, presentedAt, notBefore, notAfter: notBefore + NEW_LISTING_VALIDITY_MS, unsignedIdentityBundle: bundle, bundleHash, message };
   const draft = buildListingDraft({ ...terms, identityBundle: identityBundleAtSignedSize(bundle), listingVersion: version, notBefore, notAfter: intent.notAfter });
   await assertListingFitsStorage(draft);

@@ -389,7 +389,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     }
     let rows;
     try { rows = await journal.entries(); }
-    catch (error) { unpaid?.begin(); throw error; }
+    catch (error) { unpaid?.begin(null); throw error; }
     unpaid?.begin(rows);
     for (const [key, row] of rows) if (key.startsWith('demo/wallet/') && row?.included) included.add(row.hash);
     return rows.map(([key, row]) => [key, forReview(row)]);
@@ -409,6 +409,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
   }, ended, retryNow);
   closers.set(journal, { close, ended, sweep: async (reader, startup, stop) => {
     unpaid ??= reader;
+    unpaid?.begin();
     await sweep(startup, stop);
     unpaid?.report();
   } });

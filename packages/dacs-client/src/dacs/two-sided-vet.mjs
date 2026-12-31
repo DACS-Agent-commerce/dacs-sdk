@@ -44,7 +44,11 @@ export function sellerIdentityMatches(db, operation, bundle) {
     const terms = fixed(operation);
     if (!terms || identity.presentedBy !== terms.session.parties.seller) return false;
     if (same(bundle, identity)) return true;
-    const stable = ({ presentation, presentedAt, sessionNonce, ...rest }) => rest;
+    const stable = (whole) => {
+      const rest = { ...whole };
+      for (const name of ['presentation', 'presentedAt', 'sessionNonce']) delete rest[name];
+      return rest;
+    };
     if (!same(stable(bundle), stable(identity))) return false;
     const expected = dacs.expectedEvaluations(terms.session, terms.requirements);
     reading = true;
@@ -121,13 +125,15 @@ export function isSlowBuyerWindowOpen(input) {
   return dacs.isInTime({ now, uncertainty }, limit);
 }
 
-export function createTwoSidedVet({ accountId, ownList, registry, credentials, requirementFor, write, signatures, replies, records, clock, currentProfile, releaseProfiles = [currentProfile] }) {
+export function createTwoSidedVet({ accountId, ownList, registry, credentials, requirementFor, write, resume, signatures, replies, records, clock, currentProfile, releaseProfiles = [currentProfile] }) {
   if ([ownList?.read, registry, credentials?.read, requirementFor, write, signatures?.verify, signatures?.resolvePublicKey,
     replies, records?.fetch, clock].some(fn => typeof fn !== 'function') || !currentProfile?.base || !currentProfile.revision || !currentProfile.modules) {
     throw new TypeError('two-sided checks require all ports and a profile');
   }
+  // Optional: a host without it only reads a begun write back.
+  if (resume !== undefined && typeof resume !== 'function') throw new TypeError('resume must be a function when it is given');
   const capability = Object.freeze({});
-  made.set(capability, { accountId, ownList, registry, credentials, requirementFor, write, signatures, replies, records, clock, currentProfile, releaseProfiles: structuredClone(releaseProfiles) });
+  made.set(capability, { accountId, ownList, registry, credentials, requirementFor, write, resume, signatures, replies, records, clock, currentProfile, releaseProfiles: structuredClone(releaseProfiles) });
   return capability;
 }
 export const isTwoSidedVet = value => made.has(value);
@@ -161,7 +167,7 @@ export function buyerPolicyDigest(profile) {
 }
 
 export function joinTwoSidedVet(capability, { db, store, ops, transaction, binding, journal, claimsKey, freeEndedPlans, now, transport, assertPurchaseOpen }) {
-  const { accountId: listOwner, ownList, registry, credentials, requirementFor, write, signatures, replies, records, clock, currentProfile, releaseProfiles } = made.get(capability);
+  const { accountId: listOwner, ownList, registry, credentials, requirementFor, write, resume, signatures, replies, records, clock, currentProfile, releaseProfiles } = made.get(capability);
   const { base, revision, modules } = currentProfile, pin = { base, revision, modules };
   const rows = { ...directedVetRows(db, store), requireStoredProof: true };
   let own, saved, failureOf, check, inspect, decision, readBack, snapshot, verificationInputs;
@@ -504,8 +510,19 @@ export function joinTwoSidedVet(capability, { db, store, ops, transaction, bindi
     return current;
   }
 
+  // Two requests for the identity message can meet. The first one is saved. The order of the second is still open and only its steps moved on.
+  function requireNotOvertaken(op) {
+    const { operation: current, withdrawn } = byJob(op.terms.protocol.jobId);
+    if (!withdrawn && current.id === op.id && current.accountId === op.accountId && current.status === 'agreement_pending' && op.status === current.status
+      && current.expiresAt === op.expiresAt && current.termsHash === op.termsHash && same(current.terms, op.terms)
+      && current.state.protocol.session === 'vet-pending' && !same(current.state.protocol, op.state.protocol)) {
+      throw new OperationError('purchase_not_open', 'Another request for this purchase was saved at the same moment, so this one was not. Nothing was issued twice. Try again.');
+    }
+  }
+
   function commit(op, save, { identity, proof, signal }) {
     const result = transaction(db, () => {
+      if (identity) requireNotOvertaken(op);
       const current = live(op, signal), { jobId, wireProfile } = current.terms.protocol;
       const state = current.state.protocol, terms = fixed(current), at = time();
       const deadline = Math.min(Date.parse(current.expiresAt), state.planned?.draft.terms.deadline ?? Infinity,
@@ -655,6 +672,14 @@ export function joinTwoSidedVet(capability, { db, store, ops, transaction, bindi
     };
   }
 
+  // The orders whose own record this process is writing now. Another call for one of them only reads.
+  const writes = new Map();
+  async function writing(id, work) {
+    writes.set(id, (writes.get(id) ?? 0) + 1);
+    try { return await work(); }
+    finally { if (writes.get(id) > 1) writes.set(id, writes.get(id) - 1); else writes.delete(id); }
+  }
+
   async function signature(operation, answer) {
     await open();
     const job = operation.terms.protocol.jobId;
@@ -692,11 +717,20 @@ export function joinTwoSidedVet(capability, { db, store, ops, transaction, bindi
       throw waiting;
     }
     try {
+      const guarded = port => request => port({ ...request, lastCheck() { request.lastCheck(); guard(); } });
       if (!row.writing && !row.receipt) {
-        const writer = request => write({ ...request, lastCheck() { request.lastCheck(); guard(); } });
-        await own({ sign, writer }).finish(row.evaluator, job);
+        await writing(op.id, () => own({ sign, writer: guarded(write) }).finish(row.evaluator, job));
       }
       await readBack(op);
+      // A write that had begun before this call and that the read-back did not settle may have stopped before the wallet.
+      const left = resume && row.writing && !row.receipt ? await saved(op) : null;
+      const unsettled = left?.writing && !left.receipt && !left.endedCreateHash && !left.endedRequestHash
+        && (failure || !payment.ENDED_STATUSES.has(ops.get(op.accountId, op.id).status));
+      if (unsettled && !writes.has(op.id)) {
+        guard();
+        await writing(op.id, () => own({ sign, resume: guarded(resume) }).finish(row.evaluator, job));
+        await readBack(op);
+      }
     } catch (error) {
       if (error !== waiting) throw error;
     }

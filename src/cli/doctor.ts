@@ -1,3 +1,4 @@
+import { phaseOneWire } from "../wire/revision.js";
 import { isRecord } from "../internal/isRecord.js";
 import { DACS_STANDARD_PIN, VERSION } from "../version.js";
 import { PAY_D402_AVAILABILITY } from "../rails/index.js";
@@ -6,11 +7,11 @@ import { capture } from "../ingress/v1/bytes/capture.js";
 import type { Cause, NextStep } from "../ingress/v1/contract/types.js";
 import { profileGate } from "../ingress/v1/profile/gate.js";
 import {
-  MODULE_NAMES, PHASE1_MODULE_VERSIONS, PHASE1_POLICY, PHASE1_PROFILE_ID, PHASE1_PROFILE_REVISION, PHASE1_RECORD_WRITES,
+  MODULE_NAMES, PHASE1_MODULE_VERSIONS, PHASE1_POLICY, PHASE1_RECORD_WRITES,
   type ModuleVersions, type Profile,
 } from "../ingress/v1/profile/policy.js";
 import {
-  TP1_APPROVED_IDENTITY_RECORD, TP1_REFUSED_CHAIN_IDENTITIES, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES,
+  TP1_APPROVED_IDENTITY_RECORD, TP1_PROFILE_ID, TP1_PROFILE_REVISION, TP1_REFUSED_CHAIN_IDENTITIES, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES,
 } from "../wire/profile.js";
 import nodeBuildPin from "../substrate/demosNodeBuild.json" with { type: "json" };
 import { readFileSync } from "node:fs";
@@ -60,7 +61,7 @@ export interface DoctorReport {
   sdkVersion: string;
   generatedAt: string;
   mode: DoctorMode;
-  profile: DoctorProfileSummary;
+  profile?: DoctorProfileSummary;
   checks: DoctorCheck[];
   exitCode: number;
 }
@@ -321,14 +322,21 @@ function checkLocalProfileBlock(
   return null;
 }
 
+type ProfileOptions = Pick<DoctorOptions, "profile" | "peerProfile" | "localPolicyDigests" | "enable" | "profileKind">;
+
+export function doctorProfileRequested(options: ProfileOptions): boolean {
+  return phaseOneWire || options.profile !== undefined || options.peerProfile !== undefined ||
+    options.localPolicyDigests !== undefined || options.enable !== undefined || options.profileKind !== undefined;
+}
+
 export function evaluateDoctorProfile(
-  options: Pick<DoctorOptions, "profile" | "peerProfile" | "localPolicyDigests" | "enable" | "profileKind">,
+  options: ProfileOptions,
   testActiveProfile?: Readonly<{ id: string; revision: string; enabled: boolean }>,
 ): { readonly summary: DoctorProfileSummary; readonly check: DoctorCheck; readonly passed: boolean } {
   const active: ActiveProfileDescriptor = testActiveProfile ?? {
-    id: PHASE1_PROFILE_ID,
-    revision: PHASE1_PROFILE_REVISION,
-    enabled: PHASE1_POLICY.declared.some((e) => e.id === PHASE1_PROFILE_ID && e.revision === PHASE1_PROFILE_REVISION),
+    id: TP1_PROFILE_ID,
+    revision: TP1_PROFILE_REVISION,
+    enabled: PHASE1_POLICY.declared.some((e) => e.id === TP1_PROFILE_ID && e.revision === TP1_PROFILE_REVISION),
   };
 
   if (options.profileKind !== undefined && (typeof options.profileKind !== "string" || !SUPPORTED_PROFILE_KINDS.has(options.profileKind))) {
@@ -501,6 +509,11 @@ async function nodeBuildCheck(
       });
 }
 
+export function runDoctor(options: DoctorOptions & (
+  { profile: DoctorProfileInput } | { peerProfile: Uint8Array } | { localPolicyDigests: readonly unknown[] } |
+  { enable: boolean } | { profileKind: string }
+)): Promise<DoctorReport & { profile: DoctorProfileSummary }>;
+export function runDoctor(options?: DoctorOptions): Promise<DoctorReport>;
 export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorReport> {
   const checks: DoctorCheck[] = [];
   const generatedAt = (options.now?.() ?? new Date()).toISOString();
@@ -539,8 +552,8 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     }),
   );
 
-  const profileEvaluation = evaluateDoctorProfile(options);
-  checks.push(profileEvaluation.check);
+  const profileEvaluation = doctorProfileRequested(options) ? evaluateDoctorProfile(options) : undefined;
+  if (profileEvaluation) checks.push(profileEvaluation.check);
 
   checks.push(
     options.walletSecret
@@ -551,7 +564,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   );
 
   let adapter: DoctorAdapter | null = null;
-  if (!profileEvaluation.passed) {
+  if (profileEvaluation && !profileEvaluation.passed) {
     const skipSummary =
       profileEvaluation.check.status === "unsupported"
         ? "Profile unsupported; network and wallet checks not run"
@@ -674,7 +687,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   } else {
     checks.push(
       check("rail.availability", "fail", "Unknown rail selected", {
-        data: { code: "unknown_rail", field: "rail" },
+        data: profileEvaluation ? { code: "unknown_rail", field: "rail" } : { rail: options.rail },
         remediation: "Use x402, evm-erc20, or pay-d402.",
       }),
     );
@@ -691,7 +704,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     sdkVersion: VERSION,
     generatedAt,
     mode: options.offline ? "offline" : "read-only",
-    profile: profileEvaluation.summary,
+    ...(profileEvaluation && { profile: profileEvaluation.summary }),
     checks,
     exitCode: exitCodeFor(checks),
   };
@@ -715,7 +728,7 @@ export function formatDoctorText(report: DoctorReport): string {
     "dacs doctor",
     `mode: ${report.mode}`,
     `sdk: ${report.sdkVersion}`,
-    ...formatProfileLines(report.profile),
+    ...(report.profile ? formatProfileLines(report.profile) : []),
     ...report.checks.flatMap((c) => [
       `${c.id}: ${c.status} - ${c.summary}`,
       ...(c.detail ? [`  detail: ${c.detail}`] : []),

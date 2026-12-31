@@ -144,6 +144,8 @@ function receipt(protocol) {
   return value;
 }
 
+const twoSided = operation => operation.terms.protocol.partyCheck === 'two-sided';
+
 // A saved signature goes back through the same public step. The service owns the request bytes,
 // authenticated refusals and replay of an unfinished exchange.
 async function plan(session) {
@@ -163,7 +165,7 @@ async function plan(session) {
     delegationSignature = await sign(session, delegation.message);
   }
   // An ordinary order may ask the wallet again for an unanswered identity signature; a two-sided order may not.
-  if (!p.identity || !p.challenge || p.sessionDelegation?.bootstrapRefusal || (!p.buyerBundle && current.terms.protocol.partyCheck !== 'two-sided')) {
+  if (!p.identity || !p.challenge || p.sessionDelegation?.bootstrapRefusal) {
     const given = await service.agreementDelegation({ ...auth, delegationSignature });
     p = given.operation.state.protocol;
     identityMessage = given.message;
@@ -179,7 +181,8 @@ async function plan(session) {
   if (!text(saved) && (p.buyerBundle || p.sessionCommandCapability || p.contextChallenge || p.planned)) {
     refuse('bad_signature', 'missing retained identity presentation');
   }
-  if (!text(saved) && !text(identityMessage)) refuse('identity_signature_unknown', 'the wallet was already asked for this identity signature and no answer was saved; cancel this purchase and start a new one');
+  if (!twoSided(current)) identityMessage = p.identity?.message;
+  else if (!text(saved) && !text(identityMessage)) refuse('identity_signature_unknown', 'the wallet was already asked for this identity signature and no answer was saved; cancel this purchase and start a new one');
   const signature = saved ?? await sign(session, identityMessage);
   const refused = record => p.delegatedCommandHandoffs?.[record?.requestId]?.refusal;
   if (!p.contextChallenge?.answer || p.sessionDelegation.identityRefusal || refused(p.contextChallenge)) {
@@ -188,7 +191,7 @@ async function plan(session) {
   if (!p.contextAcceptance?.resolved || refused(p.contextAcceptance)) {
     p = (await service.agreementContextAccept(auth)).operation.state.protocol;
   }
-  if (current.terms.protocol.partyCheck === 'two-sided') {
+  if (twoSided(current)) {
     if (typeof service.vetStep !== 'function') refuse('two_sided_check_off', 'The two-sided check is switched off.');
     let result = await service.vetStep(auth);
     if (result.message !== null) {
@@ -223,6 +226,7 @@ async function submit(session) {
 
 const lastAttempt = ({ state: { protocol: { attempts = [] } } }) => canonicalize([attempts.length, attempts.at(-1) ?? null]);
 
+const ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 // How long the seller may hold a request it did not finish.
 const SELLER_HOLD_MS = 5 * 60 * 1000;
 
@@ -246,9 +250,11 @@ function commitmentMissing(before, operation) {
   const [latest] = last?.step === 'commitment' ? routeEntries(protocol, DACS_SELLER_HTTP_PATHS.commitments) : [];
   const answer = latest?.[1].refusal;
   if (answer) {
-    const { code, message, details } = savedRefusalError(answer);
-    const attempt = { ...last, code, reason: message };
-    const told = purchase + ' still has no seller commitment; the seller last answered ' + (details.status ?? 'with unknown status') + (code === answer.error ? ' ' + code : '');
+    const error = twoSided(operation) ? savedRefusalError(answer) : null;
+    const attempt = error ? { ...last, code: error.code, reason: error.message } : last;
+    const status = error ? (error.details.status ?? 'with unknown status') : answer.status;
+    const showCode = error ? error.code === answer.error : ERROR_CODE.test(answer.error);
+    const told = purchase + ' still has no seller commitment; the seller last answered ' + status + (showCode ? ' ' + answer.error : '');
     if (!refusedWithoutResult(DACS_SELLER_HTTP_PATHS.commitments, answer)) refuse('commitment_required', told + ', which is final', attempt);
     // An expired request is asked under a new ID at once; for a request the seller still holds, five minutes have to pass.
     refuse('commitment_required', told + again(answer.status === 408 ? 'now' : 'after five minutes'), attempt);
@@ -339,7 +345,9 @@ async function recheckDelivery({ service, auth }, operation, deadline = performa
 async function settle(session, operation) {
   const { input, service, auth } = session;
   const verify = () => service.verifyDeal({ accountId: input.accountId, ...auth });
+  const paired = twoSided(operation);
   if (operation.status === 'settled_verified') {
+    if (!paired) return { result: await verify() };
     if (pendingEvidence(operation)) await recheckDelivery(session, operation);
     let result = await verify();
     // This check can be the first to take a saved payment to the seller. Wait for the payment record as after a new payment.
@@ -352,9 +360,10 @@ async function settle(session, operation) {
   const handoff = await offer(session, operation);
   if (HELD_HANDOFF.includes(handoff?.refused)) refuse(handoff.refused, 'the node gave no clear answer, so no payment was handed out; call again to go on with this purchase');
   if (handoff?.refused === 'payment_time_too_short') refuse(handoff.refused, 'too little time is left for a payment of purchase ' + operation.id + ', so no payment was handed out and nothing was paid; cancel this purchase, then prepare a new one');
-  if (handoff?.refused === 'pay_time_over' || handoff?.refused === 'approval_scope_changed') refuse(handoff.refused, handoff.refusal);
+  if ((paired && handoff?.refused === 'pay_time_over') || handoff?.refused === 'approval_scope_changed') refuse(handoff.refused, handoff.refusal);
   const sent = handoff?.payload ? await send(session, handoff) : null;
-  const result = await recheckDelivery(session, sent?.report.operation ?? operation, sent?.deadline);
+  const result = paired ? await recheckDelivery(session, sent?.report.operation ?? operation, sent?.deadline)
+    : await service.protocolRecheck(auth);
   const verification = result.verification ?? sent?.report.verification;
   if (!verification && result.operation.status === 'settled_verified') return { result: await verify(), sent };
   if (verification?.outcome !== 'verified' && READBACK.includes(result.operation.status)) {

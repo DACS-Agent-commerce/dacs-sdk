@@ -6,36 +6,8 @@ import { DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
+const { challenge, checkStatus, ends, expired, purchases } = await import('./helpers/challenge-expiry.mjs');
 const { purchaseNext } = await import('../src/index.mjs');
-
-const message = "The seller's challenge expired. Nothing was paid. Start a new purchase when you are ready.";
-const expired = { code: 'context_challenge_expired', message };
-const ends = (w, id) => w.events(id).filter(e => e.data.stage === 'bootstrap-failed').length;
-const purchases = w => w.db.prepare("SELECT count(*) AS n FROM operations WHERE kind = 'purchase'").get().n;
-
-async function challenge(w) {
-  const p = w.purchase();
-  const begin = await p.call('agreementBeginRequest', { address: w.address });
-  await p.call('agreementBeginAccept', { buyerProofSignature: w.walletSign(begin.message) });
-  const identity = await p.call('agreementIdentity', { address: w.address });
-  const delegationSignature = w.walletSign(identity.delegation.message);
-  const presentation = await p.call('agreementDelegation', { delegationSignature });
-  const presentationSignature = w.walletSign(presentation.message);
-  return { ...p, delegationSignature, presentationSignature, expiresAt: w.stored(p.id).state.protocol.challenge.expiresAt };
-}
-
-function checkStatus(w, p) {
-  const row = w.stored(p.id);
-  assert.equal(row.status, 'agreement_rejected');
-  assert.equal(row.state.protocol.stage, 'bootstrap-failed');
-  assert.deepEqual(row.state.protocol.bootstrapEnd, { kind: 'failed-bootstrap', code: expired.code, local: true });
-  assert.equal(row.state.protocol.buyerBundle, undefined);
-  const status = w.service.status(row.accountId, p.id, p.token);
-  assert.equal(status.next, message);
-  assert.equal(status.protocol.next, message);
-  assert.equal(w.service.portalEvidence(p.id, p.token).next, message);
-  assert.equal(ends(w, p.id), 1);
-}
 
 test('the buyer distinguishes a seller session conflict from local challenge expiry', async t => {
   const w = await delegatedBuyerWorld(t, { ownClocks: true, paidHost: { capabilities: (built) => ({ ...built, maxStartsPerHour: 12 }) } });
@@ -72,13 +44,12 @@ test('two requests on the same saved start read one end and the same expiry guid
 });
 
 test('payment and Agreement evidence determine the expiry guidance', async t => {
-  const w = await delegatedBuyerWorld(t), p = await challenge(w);
+  const w = await delegatedBuyerWorld(t), marked = await challenge(w), p = await challenge(w);
   w.advanceBoth(p.expiresAt - w.now());
-  w.seedProtocol(p.id, { paymentRequest: 'handed to the wallet' });
-  await assert.rejects(p.call('agreementPlan', { signature: p.presentationSignature }), { code: 'unresolved_payment' });
-  assert.equal(w.stored(p.id).status, 'agreement_pending');
-  assert.equal(ends(w, p.id), 0);
-  w.seedProtocol(p.id, { paymentRequest: 'no payment request yet' });
+  // An ordinary order with a payment mark ends without the promise. A two-sided one stays open: wire-challenge-expiry-two-sided.test.mjs.
+  w.seedProtocol(marked.id, { paymentRequest: 'handed to the wallet' });
+  await assert.rejects(marked.call('agreementPlan', { signature: marked.presentationSignature }), { code: expired.code, message: /not known yet/ });
+  assert.equal(ends(w, marked.id), 1);
   await assert.rejects(p.call('agreementPlan', { signature: p.presentationSignature }), expired);
   checkStatus(w, p);
   for (const patch of [{ paymentRequest: null }, { nativePaymentLaneIssued: true }, { signatures: {} }, { agreement: {} },
@@ -90,7 +61,7 @@ test('payment and Agreement evidence determine the expiry guidance', async t => 
   }
   w.seedProtocol(p.id, { signatures: { agreement: 'TEST' } });
   await assert.rejects(p.call('agreementDelegation', { delegationSignature: p.delegationSignature }), { code: expired.code, message: /not known yet/ });
-  assert.equal(purchases(w), 1);
+  assert.equal(purchases(w), 2);
 });
 
 for (const point of ['before', 'after']) {

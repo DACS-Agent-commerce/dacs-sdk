@@ -215,7 +215,9 @@ export async function runSellerReplies({ client, read, commandId, signal, presen
         }
       }
     } catch (error) {
-      if (!prior && error?.code === 'stored_request_mismatch' && current()) continue;
+      // Go on only with the reply another process saved here. Without one, the same request would be refused again.
+      const latest = !prior && error?.code === 'stored_request_mismatch' ? current() : null;
+      if (latest && saved(latest, index)) continue;
       if (error instanceof OperationError && !signal.aborted) throw error;
       if (error?.causeCode === 'oversized') refusal = 'too-large';
     }

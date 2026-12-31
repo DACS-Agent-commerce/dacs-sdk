@@ -6,8 +6,8 @@
 import https from 'node:https';
 import { Readable } from 'node:stream';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_V1, TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_CAPABILITIES, TP1_PROFILE_ID,
-  TP1_PROFILE_REVISION, discoverySigningBytes } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_V1, TP1_CAPABILITIES, discoverySigningBytes } from '@kynesyslabs/dacs/wire';
+import { PUBLIC_PROFILE } from './wire-authority-fixture.mjs';
 import { DacsPublicHttpsFetchError } from '@kynesyslabs/dacs-node/public-fetch';
 import { identityDouble } from './init-identity-fixture.mjs';
 import { ADMITTED_ADDRESS, LOOPBACK, SELLER_HOST, harnessTlsPair, servedCertificate } from './doctor-running-world.mjs';
@@ -25,9 +25,6 @@ export const PUBLIC_ORIGIN = `https://${SELLER_HOST}`;
 export const RUNNER_NOW_MS = NOW;
 const DISCOVERY_LIFETIME_MS = 600_000;
 const IDENTITY = identityDouble(SELLER_SEED);
-const RECORD = TP1_APPROVED_IDENTITY_RECORD;
-const PROFILE = Object.freeze({ modules: TESTNET_PROFILE_TP1.tuple, recordWrites: 'before-agreement/v1', id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION, chainIdentity: RECORD.chainIdentity,
-  pinVersion: RECORD.pinVersion });
 
 /**
  * A data directory with a complete seller.json for PUBLIC_ORIGIN (`config` merged into it) and the seller's Listing built from
@@ -61,7 +58,7 @@ export async function runnerWorld(t, { config = {}, listing = {}, origin = 'adop
  * wire's signing bytes; `payload` replaces payload members. Returns `{ bytes, payload }`.
  */
 export function discoveryDocument(listing, { now = RUNNER_NOW_MS, ready = true, signer = seller, payload: changes = {} } = {}) {
-  const payload = { format: DACS_SELLER_DISCOVERY_FORMAT, profile: PROFILE, seller: signer.claim, publicEndpoint: listing.seller.publicEndpoint,
+  const payload = { format: DACS_SELLER_DISCOVERY_FORMAT, profile: PUBLIC_PROFILE, seller: signer.claim, publicEndpoint: listing.seller.publicEndpoint,
     transport: [DACS_SELLER_HTTP_V1], listings: [listingPin(listing)], capabilities: TP1_CAPABILITIES, ready, issuedAt: now, expiresAt: now + DISCOVERY_LIFETIME_MS, ...changes };
   const signature = signer.signBytes(discoverySigningBytes(payload)).toString('base64url');
   return { bytes: Buffer.from(canonicalize({ payload, signature })), payload };

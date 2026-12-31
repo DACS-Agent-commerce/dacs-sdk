@@ -443,7 +443,8 @@ test('late inclusion loads the active signature domain after restart for untagge
 
 test('late inclusion preserves an existing observed lane row and verifies mismatched active rows', async t => {
   const { w, intent, lane, prior, read } = await lateInclusion(t);
-  const { failure: _failure, ...active } = prior;
+  const active = { ...prior };
+  delete active.failure;
   const { content } = prior.signedTransaction;
   const keptObserved = {
     ...active,
@@ -686,6 +687,7 @@ test('reopenWithheldBroadcast refuses in grant when the intent row changes befor
   const grants = createReopenGrants();
   let inLock = false;
   const base = { get: (k) => w.journal().get(k), put: (k, v) => w.journal().put(k, v), entries: () => w.journal().entries(),
+    putPaymentPair: (...args) => w.journal().putPaymentPair(...args),
     withWalletLock: (k, work) => w.journal().withWalletLock(k, async () => { inLock = true; try { return await work(); } finally { inLock = false; } }) };
   let tx;
   const journal = { ...base, get: async (k) => {
@@ -707,8 +709,9 @@ test('reopenWithheldBroadcast refuses in grant when the intent row changes befor
   await w.journal().put(lane, row);
   await w.journal().put(INTENT_KEY(tx.hash), row);
   const { db, ops, coordinates } = openPurchaseFixture(t);
+  // Only a two-sided payment is proven unsent again under the wallet lock before its lease is granted.
   seedPurchaseRow(db, ops, coordinates, { key: 'race', wallet: w.address, payee: tx.content.to, amountOs: String(tx.content.amount),
-    nonce: tx.content.nonce, payload: { content: tx.content }, status: 'payment_handoff' });
+    nonce: tx.content.nonce, payload: { content: tx.content }, status: 'payment_handoff', twoSided: true });
   bindPaymentLane({}, w.transport(), db);
   const confirmsBefore = w.node.confirms;
   const capability = grants.register({ operationId: 'TEST-op', lane, hash: tx.hash });

@@ -39,7 +39,7 @@ const ENCODER = new TextEncoder();
 describe("root CLI profile checks", () => {
   it("doctor prints the active candidate profile as not enabled in text and JSON", async () => {
     const report = await runDoctor({
-      offline: true,
+      offline: true, profile: {},
       now: () => new Date("2026-07-16T00:00:00.000Z"),
     });
     const text = formatDoctorText(report);
@@ -103,7 +103,7 @@ describe("root CLI profile checks", () => {
       ["documentVersions", { documentVersions: { ...PHASE1_MODULE_VERSIONS, CORE: "0.9" } }, "profile_versions_mismatch", "conflict", "stop", "profile.documentVersions"],
       ["chainIdentity", { chainIdentity: "a".repeat(64) }, "profile_chain_mismatch", "conflict", "stop", "profile.chainIdentity"],
       ["fixture chainIdentity", { chainIdentity: TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES[0] }, "profile_chain_mismatch", "conflict", "stop", "profile.chainIdentity"],
-      ["enabled", { enabled: true }, "profile_candidate_not_enabled", "denied", "stop", "profile.enabled"],
+      ["enabled", { enabled: true }, "PROFILE-CANDIDATE-NOT-ENABLED", "denied", "stop", "profile.enabled"],
     ];
 
     for (const [label, profile, code, cause, next, field] of cases) {
@@ -261,7 +261,26 @@ describe("root CLI profile checks", () => {
     expect(JSON.stringify(report)).not.toContain("made-up-secret-word");
   });
 
-  it("doctor never repeats refused inputs, unknown flags, env names, file paths, unknown rails, secrets, keys or session codes", async () => {
+  it("ordinary doctor keeps TP-1 option, environment and file errors", async () => {
+    const cases: [string[], string][] = [
+      [["--bad-flag"], "unknown option: --bad-flag"],
+      [["--rpc-env", "DACS_TEST_UNSET_RPC"], "DACS_TEST_UNSET_RPC is not set"],
+      [["--wallet-secret-env", "DACS_TEST_UNSET_KEY"], "DACS_TEST_UNSET_KEY is not set"],
+      [["--rpc-file", "test-input"], "read failed for test-input"],
+      [["--wallet-secret-file", "test-input"], "read failed for test-input"],
+      [["--rpc-file", "test-input", "--wallet-secret-env", "A", "--wallet-secret-file", "B"], "read failed for test-input"],
+    ];
+    for (const [args, expected] of cases) {
+      let stderr = "";
+      const code = await runCli(["doctor", "--offline", ...args], {
+        stdout: () => {}, stderr: (chunk) => { stderr += chunk; },
+      }, { readFile: () => { throw new Error("read failed for test-input"); } });
+      expect(code).toBe(2);
+      expect(stderr.split("\n")[0]).toBe(expected);
+    }
+  });
+
+  it("profile checks never repeat refused inputs, unknown flags, env names, file paths, unknown rails, secrets, keys or session codes", async () => {
     const marker = "f00dfeed";
     const usageCases: readonly [string[], string][] = [
       [["doctor", `--bad-${marker}`], "unknown option"],
@@ -281,7 +300,7 @@ describe("root CLI profile checks", () => {
         stderr: (c) => {
           stderr += c;
         },
-      });
+      }, { profile: {} });
       expect(code, args.join(" ")).toBe(2);
       expect(stderr, args.join(" ")).toContain(expected);
       expect(stdout + stderr, args.join(" ")).not.toContain(marker);
@@ -316,7 +335,7 @@ describe("root CLI profile checks", () => {
         stderr: (c) => {
           stderr += c;
         },
-      });
+      }, { profile: {} });
       expect(code, flag).toBe(2);
       expect(stderr, flag).toContain("unknown option");
       expect(stderr, flag).not.toContain(flag);
@@ -354,11 +373,16 @@ describe("root CLI profile checks", () => {
   it("shared profile examples match every recorded answer", () => {
     const peerExamples = standIn.examples("profile.peer");
     const answeredIds: string[] = [];
+    // The recorded answers are those of a program on the Phase 1 profile. This build is on TP-1 while Phase 1 is off.
+    const phaseOne = { id: PHASE1_PROFILE_ID, revision: PHASE1_PROFILE_REVISION, enabled: false };
+    const accepted = peerExamples.find((ex) => ex.expected === "accepted");
+    expect(evaluateDoctorProfile({ peerProfile: ENCODER.encode(accepted?.input.peer?.rawUtf8Text) }).summary)
+      .toMatchObject({ revision: TP1_PROFILE_REVISION, state: "refused", refusal: { code: "PROFILE-PEER-NEWER" } });
 
     for (const ex of peerExamples) {
       const rawText = ex.input.peer?.rawUtf8Text;
       expect(typeof rawText, ex.id).toBe("string");
-      const result = evaluateDoctorProfile({ peerProfile: ENCODER.encode(rawText) });
+      const result = evaluateDoctorProfile({ peerProfile: ENCODER.encode(rawText) }, phaseOne);
       answeredIds.push(ex.id);
       if (ex.expected === "accepted") {
         expect(result.passed, ex.id).toBe(true);

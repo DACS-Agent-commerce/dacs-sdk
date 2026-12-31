@@ -132,7 +132,7 @@ function continuation(row) {
 const REPLAY_ANSWERS = Object.freeze({
   accepted: continuation,
   attempted: () => refused('context_attempt_pending', 503),
-  failed: (row) => row.failure?.code === 'unsupported' ? refused('unsupported') : refused('context_challenge_failed', 409, row.failure?.code),
+  failed: (row, twoSided) => twoSided && row.failure?.code === 'unsupported' ? refused('unsupported') : refused('context_challenge_failed', 409, row.failure?.code),
 });
 
 // A row past `issued` answers only its own party presenting the stored presentation hash, on the context path or its one continuation;
@@ -141,7 +141,7 @@ function replayAnswer(row, input, twoSided) {
   if (twoSided && row.failure?.code === 'context_challenge_mismatch' && input.presentationHash === row.presentationHash) return refused('context_challenge_mismatch');
   const matched = isRowParty(row, input) && (onContextPath(input) || isContinuation(row, input))
     && input.presentationHash === row.presentationHash && Object.hasOwn(REPLAY_ANSWERS, row.state);
-  return matched ? REPLAY_ANSWERS[row.state](row) : refused('context_challenge_consumed');
+  return matched ? REPLAY_ANSWERS[row.state](row, twoSided) : refused('context_challenge_consumed');
 }
 
 /**
@@ -476,6 +476,10 @@ export function createSellerChallengeLedger({ db, transaction, now, generation, 
   function attempt(input, onAttemptWithin) {
     if (!isRecord(input) || (input.path !== 'context' && input.path !== 'proposal')) throw new TypeError('attempt needs an input naming its path, context or proposal');
     const normalised = normaliseAttempt(input), seen = now();
+    if (!isUint(seen)) {
+      const job = retained(normalised.nonce)?.jobId ?? normalised.jobId;
+      if (!isCanonicalJobId(job) || !twoSidedJob(job, rowsOfJob(job))) fail('peer_clock_invalid', 503);
+    }
     return transaction(() => {
       // Share this job's choice under the lock without changing the public ledger answer.
       const selection = onAttemptWithin === undefined ? null : {};

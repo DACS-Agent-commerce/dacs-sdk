@@ -1,7 +1,7 @@
 // CI runs this file after both builds. Supply a built Base checkout for the two-installation exchange.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, realpathSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -47,9 +47,12 @@ function install(t, root, limit) {
     const path = join(scope, name.split("/")[1]);
     assert.equal(realpathSync(path), path);
   }
-  for (const name of ["ingress", "portal-intent"]) {
-    assert.equal(existsSync(join(scope, "dacs-client/src/public", name)), false);
-  }
+  // The buyer's approval hold reads the two reviewed checks of a peer's answers; no other page source is packed.
+  const pages = ["ingress", "portal-intent"].flatMap((name) => {
+    const path = join(scope, "dacs-client/src/public", name);
+    return existsSync(path) ? readdirSync(path).map((file) => `${name}/${file}`) : [];
+  });
+  assert.deepEqual(pages.sort(), root === sdkDir ? ["ingress/check.mjs", "ingress/network.mjs"] : []);
   t.diagnostic(JSON.stringify({ root: root === sdkDir ? "current" : "base", artifacts }));
   return { app, scope, artifacts };
 }
@@ -74,6 +77,7 @@ test("installed peers and Directory readers answer the shared examples", t => {
     const cwd = pkg === "dacs" ? sdkDir : join(sdkDir, "packages", pkg);
     const args = file.endsWith(".ts") ? [join(sdkDir, "node_modules/vitest/vitest.mjs"), "run", file] : ["--test", file];
     step(cwd, args, {
+      NODE_OPTIONS: "--import=" + new URL("./consumers/two-sided-package.mjs", import.meta.url).href,
       DACS_INGRESS_RESULTS_DIR: dir,
       DACS_INGRESS_RUN_INFO: JSON.stringify({
         packageRoot: pathToFileURL(join(scope, pkg) + "/").href, contractSha256: PINNED_CONTRACT_SHA256, artifacts,

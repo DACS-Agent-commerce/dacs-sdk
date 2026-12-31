@@ -38,8 +38,8 @@ function record(status = "ISSUED", number = id) {
 // The JSON:API form of an answer about one record. Not a recorded answer of the register.
 const body = JSON.stringify({ data: record() });
 function local(reply = () => new Response(body)) {
-  const request = vi.fn(async (_: Readonly<DacsPublicHttpsRequestV1>) => reply());
-  const resolveHost = vi.fn(async (_: string) => ["8.8.8.8"]);
+  const request = vi.fn<(options: Readonly<DacsPublicHttpsRequestV1>) => Promise<Response>>(async () => reply());
+  const resolveHost = vi.fn<(hostname: string) => Promise<string[]>>(async () => ["8.8.8.8"]);
   const proveRead = vi.fn(() => true);
   const savedPass = vi.fn((): SavedPass | null => null);
   const leiRegistry = {
@@ -63,7 +63,7 @@ function local(reply = () => new Response(body)) {
 test("only the side demanding verification looks up the LEI, including on fallback", async () => {
   const localRead = local();
   const { deps, request, resolveHost, proveRead, savedPass } = localRead;
-  const { requiredLei: _omitted, ...legacy } = input;
+  const legacy = Object.fromEntries(Object.entries(input).filter(([name]) => name !== "requiredLei")) as Omit<typeof input, "requiredLei">;
   expect((await readCredentials(legacy, deps)).read.credentials[0]?.standing).toBe("claimed");
   for (const requiredLei of [null, { scheme: "lei", verificationRequired: false }]) {
     const optional = { ...input, requiredLei };

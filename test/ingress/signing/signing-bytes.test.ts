@@ -255,8 +255,8 @@ describe("signing bytes", () => {
     for (const file of ["signing/signing-bytes.ts", "signing/record-signing-bytes.ts", "bytes/capture.ts", "bytes/values.ts"]) {
       visit(source(file), together);
     }
-    for (const file of ["combining.ts", "combiningData.ts", "retainedNfc.ts"]) {
-      const url = new URL("../../../src/canonical/" + file, import.meta.url).href;
+    for (const file of ["canonical/combining.ts", "canonical/combiningData.ts", "canonical/retainedNfc.ts", "wire/revision.ts"]) {
+      const url = new URL("../../../src/" + file, import.meta.url).href;
       expect(signing.delete(url)).toBe(true);
       expect(together.delete(url)).toBe(true);
     }

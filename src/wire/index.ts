@@ -42,6 +42,8 @@ export {
   assertPurchaseProfile,
   isTp1WireProfile,
   isKnownProfile,
+  savedOrderKind,
+  type SavedOrderKind,
   type BindTp1Options,
   type LocalNetworkBinding,
   type TestnetIdentityRecord,
@@ -54,6 +56,7 @@ export {
 } from "./profile.js";
 export { rememberNetwork, selectedRig, type NetworkGuard } from "../internal/rig-context.js";
 export { canonicalNodeEndpoint } from "./node-endpoint.js";
+export { wireOperationBinding, wireOperationId } from "./operation.js";
 export {
   isWirePayload,
   wireEnvelopeSigningBytes,
@@ -63,8 +66,6 @@ export {
   checkWireRequest,
   admitPreAgreementRequest,
   authorizeWireRequest,
-  wireOperationId,
-  wireOperationBinding,
   admitWireRequestBody,
   admitWireResponseBody,
   type CheckedWireRequest,

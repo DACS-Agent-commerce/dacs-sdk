@@ -34,7 +34,7 @@ const POLICY: Policy = {
   finalResultFrom: null,
 };
 
-const POLICY_DIGEST = "eafe045ec7849cac262b011de54bb335ea0180e8d63c2c643d1a7a3dfa35adda";
+const POLICY_DIGEST = "11e10e842ee6297458c86cc06b4a90ab7ef3a017e1b4cdb068270662cd145f83";
 
 const COMPLETE: Policy = {
   ...POLICY,
@@ -106,8 +106,8 @@ describe("compatibility", () => {
     const later = mustAccept([COMPLETE]);
 
     expect(unknown.policy.signing).not.toHaveProperty("widePoolFrom");
-    expect(unknown.digest).toBe("30db66342343151c00c00b5c1824f490f6b9e2a5797f4759d1f20ae288053259");
-    expect(later.digest).toBe("9a4f78f9ccd5293483ab485906ce46539213c9b30ec128d99cb17fdd37caf4da");
+    expect(unknown.digest).toBe("686b4e3d1037215d912506b71e3b9f0d0b13d30d853c74e28839180da254be92");
+    expect(later.digest).toBe("fa44fdf39ae6142ba7a4f8574565af0649c09c0b773fe9d6468bfc2694c677f6");
     expect(new Set([unknown.digest, never.digest, genesis.digest, later.digest]).size).toBe(4);
     expect(policyIn([never.digest], never)).toStrictEqual({ ok: true, value: never });
     expect(policyIn([never.digest], unknown)).toStrictEqual(policyError("POLICY-NOT-APPROVED", "unsupported", "stop"));

@@ -18,6 +18,9 @@ describe("dacs doctor", () => {
     });
 
     expect(report.mode).toBe("offline");
+    expect(report).not.toHaveProperty("profile");
+    expect(report.checks.some((c) => c.id === "profile.active")).toBe(false);
+    expect(formatDoctorText(report)).not.toContain("profile:");
     expect(report.exitCode).toBe(5);
     expect(report.checks.find((c) => c.id === "runtime.node")?.status).toBe("pass");
     expect(report.checks.find((c) => c.id === "rpc.reachable")?.status).toBe("skip");
@@ -163,7 +166,13 @@ describe("dacs doctor", () => {
     const report = await runDoctor({ offline: true, rail: "mystery" });
 
     expect(report.exitCode).toBe(1);
-    expect(report.checks.find((c) => c.id === "rail.availability")?.status).toBe("fail");
+    expect(report.checks.find((c) => c.id === "rail.availability")).toMatchObject({
+      status: "fail", data: { rail: "mystery" },
+    });
+    const explicit = await runDoctor({ offline: true, rail: "mystery", enable: false });
+    expect(explicit.profile.state).toBe("candidate");
+    expect(explicit.checks.find((c) => c.id === "rail.availability")?.data)
+      .toEqual({ code: "unknown_rail", field: "rail" });
   });
 
   it("reports pay-d402 as operator_gated (§9.4.4 vocabulary)", async () => {

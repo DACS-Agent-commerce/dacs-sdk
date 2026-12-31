@@ -73,7 +73,7 @@ async function openAwaitingPaymentFixture(t, { deliveryEvidenceEnabled = true, w
       anchorEvidence: evidenceJournal.anchorEvidence,
     }),
     reconcilePaymentEvidence: evidenceJournal.reconcilePaymentEvidence,
-    twoSided: () => ({ beforeSigning() {}, commitmentStart: () => ({ height: 0 }), listed: async () => true }),
+    twoSided: () => ({ beforeSigning() {}, commitmentStart: () => ({ height: 0 }), finalResultFrom: 'not-active', listed: async () => true }),
   });
 
   const { agent, agreement } = await f.prepare();

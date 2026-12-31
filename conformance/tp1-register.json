@@ -14,9 +14,9 @@
   "relationToStandard": "SDK declaration of the SDK's testnet release; it does not change or extend the DACS Standard",
   "identityBinding": {
     "tuple": { "id": "dacs-testnet-tp1", "revision": "TP-1", "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20" },
-    "rule": "Every discovery document and signed request, response and delegation carries the profile identifier, profile revision and full base commit inside its signed bytes. New purchases require the current profile. Signed purchases keep their saved profile through late payment, the signed answer, delivery and receipts. A missing, unknown or mismatched profile is refused before any effect, with no fallback to identifier and base alone.",
+    "rule": "Every discovery document and signed request, response and delegation carries the profile identifier, profile revision and full base commit inside its signed bytes. Each party requires an exact match with the tuple it selected locally and with the tuple kept for that purchase; a missing, unknown or mismatched value is refused before any effect, with no fallback to identifier and base alone.",
     "status": "approved on 2026-10-15 at 21:23Z, as proposed",
-    "wire": "profile member {id, revision, base, chainIdentity, pinVersion}. The local authority checks the six module versions separately. The chainIdentity and pinVersion are the approved record's pins",
+    "wire": "profile member {id, revision, base, chainIdentity, pinVersion}; chainIdentity and pinVersion are the approved record's pins",
     "pinnedBy": ["src/wire/profile.ts", "src/wire/envelope.ts", "src/wire/response.ts", "test/wire/validation.test.ts", "test/wire/networkIdentity.test.ts", "test/wire/approvedIdentity.test.ts"]
   },
   "network": {
@@ -166,7 +166,7 @@
       "summary": "The wire requires independent authenticated connection and participant/session module evidence. Seller Node: Blocked: repository package tests have not proved both signature and broadcast refusal; client Node: Blocked: repository package tests have not proved both signature and broadcast refusal; ChatGPT browser and stdio: checked outside this package by each plugin's own tests.",
       "evidence": [ { "source": "plugin implementation (not public)", "provenance": "prov-03" } ],
       "pinnedBy": ["src/wire/profile.ts", "test/wire/authority.test.ts", "test/wire/validation.test.ts"],
-      "tp1": "Every signed dacs-seller-http/v1 message carries {id, revision, base, chainIdentity, pinVersion}. A trusted local readAuthority independently authenticates the active connection and every participant profile and complete six-module tuple for the exact job before signing or acceptance; evidence is rechecked on reuse. Seller Node: Blocked: repository package tests have not proved both signature and broadcast refusal. Client Node: Blocked: repository package tests have not proved both signature and broadcast refusal. ChatGPT browser and stdio: checked outside this package by each plugin's own tests.",
+      "tp1": "Every signed dacs-seller-http/v1 message carries {id, revision, base, chainIdentity, pinVersion}. A trusted local readAuthority independently authenticates the active connection and every participant profile and complete six-module tuple for the exact job before signing or acceptance; evidence is rechecked on reuse. Wire bytes are unchanged. Seller Node: Blocked: repository package tests have not proved both signature and broadcast refusal. Client Node: Blocked: repository package tests have not proved both signature and broadcast refusal. ChatGPT browser and stdio: checked outside this package by each plugin's own tests.",
       "classification": null,
       "label": "declaration only",
       "closedBy": "qualify the composition; any path marked Blocked also needs the evidence its state names",

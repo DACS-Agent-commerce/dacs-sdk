@@ -16,7 +16,7 @@ import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { createDevnetPurchasedReportProducer } from '../src/devnet-demo/deliverable.mjs';
 import { SELLER_STATE_SIGNING_DOMAIN } from '../src/dacs/seller-durable-state.mjs';
 import { ARTIFACT_SEPARATORS, canonicalize, createFsSellerReceiptStore, sha256Hex } from '@kynesyslabs/dacs';
-import { assertInProgress, assertReceipt, atRead, attempts, crashHere, expiryWorld, fencedWorld, HOLDS, lookUp, ONE_OF_EACH, PAST_LEASE_MS,
+import { assertInProgress, assertReceipt, atRead, attempts, crashHere, expiryWorld, fencedWorld, lookUp, ONE_OF_EACH, PAST_LEASE_MS,
   PAYMENT_ANSWER_WAIT_MS, SESSION_MS } from './helpers/payment-expiry-world.mjs';
 import { transportPath } from './helpers/delegated-custody-fixture.mjs';
 

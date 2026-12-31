@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PassThrough } from 'node:stream';
@@ -102,12 +102,11 @@ test('buy verifies delivery, writes one record, stops the seller and disarms the
 
 function argumentsFor(command, result) {
   const { stateDir, rpcUrl, keystorePath, buyerAddress, transportAuthority, directoryOrigin, feeCeilingOs,
-    paymentInclusionMarginMs, sellerEnrollmentFile, selection } = world.options;
+    sellerEnrollmentFile, selection } = world.options;
   const values = { 'state-dir': stateDir, rpc: rpcUrl, 'transport-authority': transportAuthority, keystore: keystorePath,
     'buyer-address': buyerAddress, 'seller-enrollment-file': sellerEnrollmentFile, 'purchase-policy': join(world.root, 'policy.json'), result };
   if (command === 'buy') Object.assign(values, { 'seller-data-dir': world.dataDirectory, 'directory-origin': directoryOrigin,
-    'listing-id': selection.listingId, 'listing-version': String(selection.version), 'seller-claim': selection.seller, 'fee-ceiling-os': feeCeilingOs,
-    'payment-inclusion-margin-ms': String(paymentInclusionMarginMs) });
+    'listing-id': selection.listingId, 'listing-version': String(selection.version), 'seller-claim': selection.seller, 'fee-ceiling-os': feeCeilingOs });
   return [command, ...Object.entries(values).flatMap(([name, value]) => ['--' + name, value])];
 }
 

@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { holdLock, openWorld, presentationOf } from './helpers/buyer-presentation-world.mjs';
 
 const { BUYER_CHALLENGE_LIFETIME_MS } = await import('../src/dacs/buyer-presentation.mjs');
-const { PURCHASE_STATE_SCHEMA } = await import('../src/purchase-state-schema.mjs');
+const { TWO_SIDED_PURCHASE_SCHEMA: PURCHASE_STATE_SCHEMA } = await import('../src/purchase-state-schema.mjs');
 
 const CLOSED = { status: 409, code: 'context_job_closed' };
 const EXPIRED = { status: 409, code: 'context_challenge_expired' };

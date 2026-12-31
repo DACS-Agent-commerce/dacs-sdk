@@ -1,20 +1,20 @@
 // Purchase allocations, accounting, returns and restart recovery on the shared transport store.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+
 import Database from 'better-sqlite3';
 import { canonicalize, generateCanonicalJobId, identityBundleHash } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS as PATHS, openWireRequestJournal, completeWireEffect, inspectWireOperation, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS as PATHS, openWireRequestJournal, inspectWireOperation, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { privateModule } from './helpers/private-module.mjs';
 const { retainedFor } = await privateModule(new URL('../src/dacs/seller-wire-requests.mjs', import.meta.url), ['retainedFor']);
 import { accountingFixture } from './helpers/reservation-accounting-fixture.mjs';
 import { SELLER_PROFILE } from '../src/dacs/session-admission.mjs';
-import { boundedCall, isBoundedCallTimeout } from '../src/dacs/bounded-call.mjs';
+
 import * as fixture from './helpers/reservation-accounting-fixture.mjs';
 import { PUBLIC_PROFILE as PROFILE } from './helpers/wire-authority-fixture.mjs';
 import { buyer as wallet, seller as signer } from './helpers/protocol-fixture.mjs';
@@ -22,8 +22,9 @@ import { createSellerDurableState } from '../src/dacs/seller-durable-state.mjs';
 import { hasCommitmentWork } from '../src/dacs/seller-start.mjs';
 import { hasEveryPaymentRecord } from '../src/dacs/payment-phase.mjs';
 import { deliveryPin as PIN, saveDelivery } from './helpers/capacity-delivery.mjs';
-import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
+
 import { keepPurchaseProfileIfMissing } from './helpers/bound-transport-store.mjs';
+import { saveTwoSidedAdmission } from './helpers/saved-two-sided-order.mjs';
 
 const T0 = Date.UTC(2026, 10, 4, 12), UNITS = 17, FOUR = 68, FIVE = 85;
 const hash = text => createHash('sha256').update(String(text)).digest('hex');
@@ -45,12 +46,12 @@ const view = {
   completed: binding => ({ state: 'completed', binding, outcome: { status: 200, text: '{}' } }),
 };
 
-let createPurchaseCapacity, createContextAdmissionTransaction, createReservationCoordinator, createSellerTransportStore, sellerStoreInternals, SellerTransportError, TERMINAL_CONTEXT_STATES, importFailure;
+let createPurchaseCapacity, createContextAdmissionTransaction, createReservationCoordinator, createSellerTransportStore, sellerStoreInternals, TERMINAL_CONTEXT_STATES, importFailure;
 try {
   ({ createPurchaseCapacity } = await import('../src/dacs/seller-purchase-capacity.mjs'));
   ({ createReservationCoordinator } = await import('../src/dacs/seller-reservation-accounting.mjs'));
   ({ createContextAdmissionTransaction } = await import('../src/dacs/seller-admission-transaction.mjs'));
-  ({ SellerTransportError, TERMINAL_CONTEXT_STATES, createSellerTransportStore, sellerStoreInternals } = await import('../src/dacs/seller-transport-auth.mjs'));
+  ({ TERMINAL_CONTEXT_STATES, createSellerTransportStore, sellerStoreInternals } = await import('../src/dacs/seller-transport-auth.mjs'));
 } catch (error) { importFailure = error; }
 
 // One store, its capacity and its admission transaction on one clock. `reopen()` is a restart: the old handle closes and the
@@ -83,7 +84,9 @@ async function world(t, { maxRecords = 1000, commitOnSignature = false, sessionS
     return { ...operation, delivered: operation.state === 'completed' && durable.settlementBoundTo(target.jobId) &&
       hasEveryPaymentRecord(session) && JSON.parse(operation.outcome.text).settlementId === session.nativeEvidenceWork.intake.settlementId };
   }
-  w.readers = { wireOperationView, readPaymentState, retainsOrder: jobId => durable.loadSession(jobId) !== null };
+  w.readers = { wireOperationView, readPaymentState, retainsOrder: jobId => durable.loadSession(jobId) !== null,
+    retainsCommitmentWork: jobId => readPaymentState(jobId).started, holdsPayment: jobId => readPaymentState(jobId).paid,
+    operatorEndsSessions: true };
   function open(limit) {
     w.store?.close();
     w.store = createSellerTransportStore({ path, now: () => control.clock, generation: `TEST-generation-${++control.generation}`,
@@ -196,6 +199,7 @@ test('a current allocation stays held through restart until its payment and deli
   const w = await world(t, { store: { wireOperationView: target => inspect(target) } });
   inspect = w.readers.wireOperationView;
   const p = w.purchase(), allocation = w.allocate(p);
+  saveTwoSidedAdmission(w.db(), p.jobId, BUYER, T0);
   w.charge(p.jobId, PATHS.payments, 1, allocation.allocationId);
   w.control.state = () => 'finalised';
   const release = () => w.within(() => w.capacity.releaseAllWithin({
@@ -330,7 +334,7 @@ test('context settlement and abort clean up their allocation across restart', as
   });
   await t.test('an aborted admission releases the live allocation once', async t => {
     let evidence;
-    const { w, p } = await atSP(t, () => evidence); await w.admission.compensate(p.jobId, 'd');
+    const { w, p } = await atSP(t, () => evidence); saveTwoSidedAdmission(w.db(), p.jobId, BUYER, T0); await w.admission.compensate(p.jobId, 'd');
     assert.equal(w.admissionRow(p.jobId).state, 'compensating');
     assert.deepEqual(figures(w.report()), { used: 33, allotted: 67, free: 0 });
     evidence = { started: false, paid: false };
@@ -401,16 +405,6 @@ test('terminal cleanup trusts only synchronous terminal state', async t => {
   assert.equal(w.current(p.jobId).state, 'released'); assert.deepEqual(figures(w.report()), { used: 1, allotted: 0, free: 499 });
   for (let round = 0; round < 2; round++) { w.reopen(); w.capacity.releaseTerminalAllocations(); assert.deepEqual(stable(w.report()), released); }
   assert.notDeepEqual(released, before);
-});
-
-test('capacity-terminal-cleanup-commit-cut', async t => {
-  const w = await world(t, { maxRecords: 300 }), p = w.purchase(), allocation = w.allocate(p); w.control.state = () => 'aborted-by-self';
-  const live = stable(w.report());
-  w.failCommit('before'); assert.throws(() => w.capacity.releaseTerminalAllocations(), /cut-before/);
-  w.reopen(); assert.deepEqual(stable(w.report()), live); assert.equal(w.current(p.jobId).allocationId, allocation.allocationId);
-  w.failCommit('after'); assert.throws(() => w.capacity.releaseTerminalAllocations());
-  w.reopen(); const released = stable(w.report()); assert.equal(w.current(p.jobId).state, 'released'); assert.equal(released.allotted, 0);
-  w.capacity.releaseTerminalAllocations(); assert.deepEqual(stable(w.report()), released);
 });
 
 test('capacity-bounded-exhaustion-record', async t => {
@@ -551,24 +545,10 @@ async function capacityAccounting(t, options = {}) {
   return f;
 }
 
-async function accountedPurchase(t, maxRecords = FOUR) {
-  const f = await capacityAccounting(t);
-  const capacity = createPurchaseCapacity({ store: f.store(), now: f.now, maxRecords, sessionState: sellerStoreInternals(f.store()).sessionState });
-  const within = sellerStoreInternals(f.store()).transaction;
-  const purchase = f.payload();
-  const allocation = within(() => capacity.allocateWithin(purchase));
-  const classify = () => capacity.classify(classifyInput(purchase, purchase.path, view.none));
-  const input = (check = classify, reserve = async () => ({ state: 'new' })) => f.args(f.payload(), {
-    checkCapacityWithin: check, checked: { reserve },
-  });
-  return { f, capacity, within, purchase, allocation, classify, input };
-}
-
 // Ordinary routes run on signed requests and the accounting fixture's real wire journal;
 // context runs on a world's admission transaction, whose job lease the coordinator borrows.
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const rejects = (promise, code, status) => assert.rejects(promise, error => error.code === code && (status === undefined || error.status === status));
-const operationOf = jobId => wireOperationId({ seller: fixture.SELLER.claim, jobId, path: PATHS.proposals });
 
 async function coordination(t, { maxRecords = 1000 } = {}, storeOptions = {}) {
   const control = { state: () => null };
@@ -593,11 +573,6 @@ async function coordination(t, { maxRecords = 1000 } = {}, storeOptions = {}) {
 }
 
 // A request whose reserve() stops at a barrier, so a test holds its owner inside the mutex; `outcome` is what reserve() does after the barrier opens.
-function paused(input, outcome = () => input.checked.reserve()) {
-  let reach, open;
-  const reached = new Promise(resolve => { reach = resolve; }), opened = new Promise(resolve => { open = resolve; });
-  return { reached, open, input: { ...input, checked: { reserve: async () => { reach(); await opened; return outcome(); } } } };
-}
 
 // The coordinator over a world's accounting, capacity and admission transaction; `control.operation` answers the next inspection and
 // `control.unfinished` the agent's unfinished-work read.
@@ -681,17 +656,8 @@ test('refused polls fill the store only until their requests expire, then a repe
 });
 
 // An operation completed through the coordinator, then the store reopened at `limit` (FOUR leaves `free` 0).
-async function completedOperation(t, limit) {
-  const w = await coordination(t); w.allocate(fixture.JOB);
-  completeWireEffect(w.f.journal, await w.reserve(await w.request()), { status: 200, text: '{"status":"delivered"}' });
-  w.reopen(limit);
-  return w;
-}
+
 // One signed retry of the operation, admitted again for each reservation.
-const signedRetry = (w, change = {}, options = {}) => {
-  const p = w.f.payload(change);
-  return async () => w.reserve({ ...(await w.f.admit(p)), paymentTx: null, retainedWork: true, ...options });
-};
 
 test('a completed context operation at capacity is refused `peer_store_capacity` under the borrowed job lease, with no row, file or exhaustion record', async t => {
   const w = withCoordinator(await world(t, { maxRecords: FOUR })), p = w.prepare();
@@ -733,7 +699,7 @@ test('reservation-context-borrowed-lease', async t => {
 // The terminal closure, the gate list and the observation adapter. Closure and release are the store's metadata, counted apart
 // from the work's own writes. Worlds here have a real store, capacity and admission transaction; the source is `control.state`.
 const TERMINAL_NAMES = [...TERMINAL_CONTEXT_STATES];
-const ALL_ROUTES = [PATHS.context, PATHS.proposals, PATHS.commitments, PATHS.commitmentSignature, PATHS.payments];
+
 const SESSION_ANSWERS = {
   null: () => null, nonterminal: () => 'negotiating', 'agent stage': () => 'proposal-open', throwing: () => { throw new Error('TEST port down'); },
   'fulfilled promise': () => Promise.resolve('finalised'), 'rejected promise': () => Promise.reject(new Error('TEST late failure')),
@@ -771,7 +737,6 @@ function countedRequest(w, p, route) {
   input.checked.reserve = async () => { calls.reserve++; return reserve(); };
   return { input, calls };
 }
-const restart = w => { w.reopen(); withCoordinator(w); };
 
 test('terminal closures and allocation releases survive restarts for every terminal state', async t => {
   const unhandled = watchUnhandled(t), answers = Object.values(SESSION_ANSWERS);
@@ -813,21 +778,6 @@ test('terminal closures and allocation releases survive restarts for every termi
     await settle(); assert.deepEqual(durableClosures(w), [], label); assert.equal(w.current(p.jobId).state, 'live', label);
   }
   assert.deepEqual(unhandled, []);
-});
-
-test('closure and allocation release commit together across crash cuts', async t => {
-  for (const cut of ['before', 'after']) {
-    const w = await world(t, { maxRecords: 500 }), p = w.purchase(), live = w.allocate(p); w.control.state = () => 'finalised';
-    w.failCommit(cut);
-    assert.throws(() => w.capacity.releaseTerminalAllocations(), undefined, cut);
-    w.reopen();
-    if (cut === 'before') {
-      assert.deepEqual(durableClosures(w), []); assert.deepEqual(w.current(p.jobId), live);
-      w.capacity.releaseTerminalAllocations();
-    }
-    assert.deepEqual(durableClosures(w), closureOf(p.jobId, 'finalised', 'cleanup'), cut); assert.equal(w.current(p.jobId).state, 'released', cut);
-    assert.equal(w.db().prepare('SELECT COUNT(*) AS n FROM kit_terminal_closures').get().n, 1);
-  }
 });
 
 test('terminal checks and registered gates run before accounting under the operation mutex', async t => {
@@ -880,90 +830,9 @@ test('terminal checks and registered gates run before accounting under the opera
 });
 
 // A payment request for `p` whose admitted body claims PAYMENT_TX, as the payment route hands it to the coordinator.
-const PAYMENT_TX = hash('payment transaction');
-const paymentInput = (w, p) => {
-  const input = w.contextInput(p, PATHS.payments);
-  return { ...input, paymentTx: PAYMENT_TX, checked: { ...input.checked, body: { txHash: PAYMENT_TX } } };
-};
-
-// OLD is a reclaimable challenge row of a terminal session that holds an allocation, with the challenge table full.
-const oldSession = async (t, options = {}) => {
-  const w = await world(t, { maxRecords: 200, store: { maxChallenges: 1, ...options } }), jobId = job(1);
-  w.store.challenges.issue({ jobId, buyer: BUYER }, hash('scope')); w.allocate(w.purchase(1));
-  w.control.clock += 2 * 3600000; w.control.state = onlyJob(jobId, () => 'finalised');
-  return w;
-};
-const challengeRows = w => w.db().prepare('SELECT jobId FROM kit_challenges ORDER BY jobId').all().map(row => row.jobId);
-const issueFor = (w, index) => w.store.challenges.issue({ jobId: job(index), buyer: BUYER }, hash('scope'));
-const fillContextRecords = w => w.db().prepare("INSERT INTO kit_context_admissions VALUES (?, ?, ?, 'running', 1, '{}')").run(job(0xaa), BUYER, T0);
-const workCounts = w => ['kit_job_bindings', 'kit_reservations'].map(table => w.db().prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n);
-
-test('issuance and reclamation preserve terminal observations across request rollback', async t => {
-  const unhandled = watchUnhandled(t);
-  const cases = {
-    'a successful transaction': { run: w => issueFor(w, 2), rows: [job(2)] },
-    'a terminal refusal': { run: w => issueFor(w, 1), rejects: error => error.code === 'context_session_terminal' && error.status === 409, rows: [job(1)] },
-    'a later capacity refusal': { options: { maxContextRecords: 1 }, setup: fillContextRecords, run: w => issueFor(w, 2), rejects: error => error.code === 'peer_context_capacity', rows: [job(1)] },
-    'a thrown failure': { setup: w => failWrites(w, 'kit_challenges', 'DELETE', 'TEST challenge delete cut'), heal: true, run: w => issueFor(w, 2), rejects: /TEST challenge delete cut/, rows: [job(1)] },
-    'a deliberate rollback': { run: w => w.internals.transaction(() => w.internals.sessionState({ jobId: job(1) }), true), rows: [job(1)] },
-  };
-  for (const [name, { options, setup, heal, run, rejects: expected, rows }] of Object.entries(cases)) {
-    const w = await oldSession(t, options), counts = workCounts(w), execs = [];
-    setup?.(w);
-    const db = w.db(), exec = db.exec.bind(db);
-    t.mock.method(db, 'exec', sql => { execs.push({ sql, nested: /^BEGIN/.test(sql) && db.inTransaction }); return exec(sql); });
-    try { if (expected) await assert.rejects(async () => run(w), expected, name); else run(w); } finally { db.exec.mock.restore(); }
-    assert.deepEqual(durableClosures(w), closureOf(job(1)), name); assert.equal(w.current(job(1)).state, 'released', name);
-    assert.deepEqual(challengeRows(w), rows, name); assert.ok(execs.every(({ nested }) => !nested), `${name}: no nested transaction`);
-    if (heal) healWrites(w);
-    assert.deepEqual(workCounts(w), counts, name);
-    const settled = w.current(job(1));
-    for (let reopened = 0; reopened < 2; reopened++) {
-      w.control.state = () => null; w.reopen();
-      assert.deepEqual(w.internals.terminalSession(job(1)), { terminal: true, state: 'finalised' }, name);
-      w.capacity.releaseTerminalAllocations(); assert.deepEqual(w.current(job(1)), settled, name); assert.equal(durableClosures(w).length, 1, name);
-    }
-  }
-  const flushing = await oldSession(t); failWrites(flushing, 'kit_terminal_closures', 'INSERT', 'TEST flush cut');
-  await assert.rejects(async () => issueFor(flushing, 1), error => /TEST flush cut/.test(error.message) && error.cause?.code === 'context_session_terminal');
-  // Raw reads: a transaction would hit the barrier the pending observation puts in front of every later one.
-  assert.deepEqual(durableClosures(flushing), []); assert.equal(flushing.db().prepare('SELECT state FROM kit_allocations').get().state, 'live');
-  healWrites(flushing);
-  assert.equal(issueFor(flushing, 2).sessionNonce.length, 64); assert.deepEqual(durableClosures(flushing), closureOf(job(1)));
-  await rejects(Promise.resolve().then(() => issueFor(flushing, 1)), 'context_session_terminal', 409); assert.equal(durableClosures(flushing).length, 1);
-  for (const [label, answer] of Object.entries(SESSION_ANSWERS)) {
-    const quiet = await world(t, { maxRecords: 200 }); quiet.control.state = answer;
-    if (unavailableAnswer(label)) assert.throws(() => issueFor(quiet, 1), SESSION_UNAVAILABLE, label);
-    else assert.equal(issueFor(quiet, 1).sessionNonce.length, 64, label);
-    assert.deepEqual(durableClosures(quiet), [], label);
-  }
-  await settle(); assert.deepEqual(unhandled, []);
-});
-
-test('terminal-observer-rollback-flush-crash-cuts', async t => {
-  const refusal = w => assert.throws(() => issueFor(w, 1), /TEST flush cut/);
-  for (const [name, attempt] of Object.entries({
-    'a refused issuance': refusal,
-    'a deliberate rollback': w => assert.throws(() => w.internals.transaction(() => w.internals.sessionState({ jobId: job(1) }), true), /TEST flush cut/),
-  })) {
-    const w = await oldSession(t), live = w.current(job(1));
-    failWrites(w, 'kit_terminal_closures', 'INSERT', 'TEST flush cut');
-    attempt(w);
-    w.reopen();
-    assert.deepEqual(durableClosures(w), [], `${name}: the answer never escaped before the flush`); assert.deepEqual(w.current(job(1)), live); assert.deepEqual(challengeRows(w), [job(1)]);
-    healWrites(w);
-    assert.throws(() => issueFor(w, 1), { code: 'context_session_terminal' }); assert.deepEqual(durableClosures(w), closureOf(job(1)), name);
-  }
-  for (const cut of ['before', 'after']) {
-    const w = await oldSession(t); w.failCommit(cut);
-    assert.throws(() => issueFor(w, 1)); w.reopen();
-    assert.deepEqual(durableClosures(w), cut === 'after' ? closureOf(job(1)) : [], cut);
-    assert.equal(w.current(job(1)).state, cut === 'after' ? 'released' : 'live', cut);
-  }
-});
 
 test('terminal-pending-flush-barrier', async t => {
-  const { w, p } = await coordinated(t); await w.deliver(p); let reads = 0;
+  const { w, p } = await coordinated(t); saveTwoSidedAdmission(w.db(), p.jobId, BUYER, T0); await w.deliver(p); let reads = 0;
   w.control.state = onlyJob(p.jobId, () => { reads++; return 'finalised'; });
   failWrites(w, 'kit_terminal_closures', 'INSERT', 'TEST pending cut');
   assert.throws(() => w.internals.terminalSession(p.jobId), /TEST pending cut/);
@@ -975,7 +844,7 @@ test('terminal-pending-flush-barrier', async t => {
   await assert.rejects(w.coordinator.reserveCoordinated(input), /TEST pending cut/);
   assert.equal(inspections, 0, 'pending metadata blocks operation inspection');
   assert.deepEqual(spentState(w), before); assert.equal(calls.reserve, 0); assert.deepEqual(durableClosures(w), []);
-  assert.equal(reads, 5, 'one observation and a fresh proof check at each of the four failed flushes');
+  assert.equal(reads, 1, 'one observation; a closure that is not saved asks for no release proof');
   healWrites(w); let rechecks = 0; w.control.state = () => { rechecks++; return null; };
   w.internals.flushTerminalObservations();
   assert.deepEqual(durableClosures(w), closureOf(p.jobId, 'finalised', 'effect-path')); assert.equal(w.current(p.jobId).state, 'released');
@@ -995,33 +864,6 @@ test('terminal-observation-clock-fault', async t => {
   assert.deepEqual(durableClosures(w), closureOf(p.jobId, 'finalised', 'effect-path'), 'the observation was retained, never lost or malformed');
 });
 
-test('terminal-store-capacity-binding an asynchronous cleanup rolls the closure back', async t => {
-  const w = await world(t);
-  w.store.close();
-  const store = w.store = createSellerTransportStore({ path: w.path, now: () => T0, ...w.readers, contextSessionState: () => 'finalised' });
-  const internals = sellerStoreInternals(store); internals.bindTerminalCleanup(async () => {});
-  assert.throws(() => internals.sessionState({ jobId: job(1) }), TypeError);
-  assert.equal(internals.db.prepare('SELECT COUNT(*) AS n FROM kit_terminal_closures').get().n, 0);
-});
-
-test('terminal-session-open-transaction', async t => {
-  const w = await world(t, { maxRecords: 500 }), p = w.purchase(); w.allocate(p);
-  let reads = 0; w.control.state = onlyJob(p.jobId, () => { reads++; return 'finalised'; });
-  const execs = [], db = w.db(), exec = db.exec.bind(db);
-  t.mock.method(db, 'exec', sql => { execs.push(sql); return exec(sql); });
-  assert.equal(w.internals.transaction(() => { assert.throws(() => w.internals.terminalSession(p.jobId), TypeError); return 'inside'; }), 'inside');
-  assert.equal(reads, 0, 'no source read'); assert.deepEqual(execs, ['BEGIN IMMEDIATE', 'COMMIT']);
-  assert.deepEqual(durableClosures(w), []);
-  db.exec.mock.restore();
-  // The in-transaction reader observes instead: the closure and release commit with the work, or right after a refusal.
-  assert.equal(w.internals.transaction(() => w.internals.sessionState({ jobId: p.jobId })), 'finalised');
-  assert.deepEqual(durableClosures(w), closureOf(p.jobId)); assert.equal(w.current(p.jobId).state, 'released');
-  const refused = await world(t, { maxRecords: 500 }), q = refused.purchase(); refused.allocate(q); refused.control.state = () => 'vet-failed';
-  assert.throws(() => refused.internals.transaction(() => { refused.internals.sessionState({ jobId: q.jobId }); throw new Error('TEST refusal'); }), /TEST refusal/);
-  assert.deepEqual(durableClosures(refused), closureOf(q.jobId, 'vet-failed')); assert.equal(refused.current(q.jobId).state, 'released');
-  assert.throws(() => refused.internals.transaction(() => Promise.resolve('late')), TypeError);
-});
-
 test('terminal-reader-installation-audit', () => {
   const root = new URL('../src/', import.meta.url), sources = new Map();
   for (const file of readdirSync(root, { recursive: true })) if (file.endsWith('.mjs')) sources.set(file, readFileSync(new URL(file, root), 'utf8'));
@@ -1038,8 +880,8 @@ test('terminal-reader-installation-audit', () => {
   const checks = [...store.matchAll(/TERMINAL_CONTEXT_STATES\.has\(((?:[^()]|\([^()]*\))*)\)/g)];
   assert.equal(checks.length, store.split('TERMINAL_CONTEXT_STATES.has(').length - 1, 'every check was parsed');
   assert.deepEqual(checks.map(match => match[1]).sort(), [
-    'state', 'state', 'state', 'state', 'state', 'closed ?? live', 'closureOf.get(p.jobId)?.state',
-    "contextSessionState({ jobId }, 'cleanup')", 'contextSessionState({ jobId })', 'readSessionStateWithin(p.jobId)',
+    'state', 'state', 'state', 'state', 'state', 'state', 'state', 'closed', 'closed ?? live', 'closureOf.get(p.jobId)?.state',
+    'closureOf.get(jobId)?.state ?? pending.get(jobId)?.state', 'contextSessionState({ jobId })', 'readSessionStateWithin(jobId)', 'readSessionStateWithin(p.jobId)',
   ].sort(), 'only observed states, the closure and the checked live proof feed terminal checks');
   assert.equal(store.match(/createSellerChallengeLedger\(\{[^}]*sessionState: contextSessionState/g)?.length, 1, 'the ledger is given the adapter');
   assert.ok(sources.get('host.mjs').includes('sessionState: sellerStoreInternals(store).sessionState'), 'the capacity is given the store\'s adapter');

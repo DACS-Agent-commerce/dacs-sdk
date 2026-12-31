@@ -13,7 +13,7 @@ const planId = plan => sha256Hex(canonicalize([plan.scope, plan.writer, plan.log
 export async function releasedAgreementPlan(plan, journal, source) {
   const { pins } = source, { retirement, nonce, owner, payload } = plan;
   if (plan.artifactKind === BUYER_RECORD) {
-    if (retirement?.reason !== 'refused-before-signature' || !signedBuyerCreate(payload.content)) return false;
+    if (!['refused-before-signature', 'purchase-ended-before-handoff'].includes(retirement?.reason) || !signedBuyerCreate(payload.content)) return false;
   } else if (plan.artifactKind !== 'Agreement') return false;
   if (plan.handoffMark !== 1 || plan.planId !== planId(plan)
     || owner !== addressForClaim(plan.writer) || !Number.isSafeInteger(nonce) || nonce < 1

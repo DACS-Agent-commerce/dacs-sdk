@@ -1,3 +1,4 @@
+import { twoSidedProfile } from './helpers/two-sided-order.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -15,6 +16,7 @@ registerHooks({ resolve(name, context, next) {
   const source = `export * from '${next(name, context).url}'; export const TP1_PROFILE_REVISIONS = Object.freeze(${JSON.stringify(kept)});`;
   return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(source) };
 } });
+const { SELLER_STATE_LOCK_REFUSALS } = await import('../../dacs-seller/src/devnet-demo/seller-state-lock.mjs');
 const { createSellerDurableState, SELLER_STATE_SIGNING_DOMAIN } = await import('../../dacs-seller/src/dacs/seller-durable-state.mjs');
 const { checkSellerStart } = await import('../../dacs-seller/src/dacs/seller-start.mjs');
 const { createSellerTransportStore, sellerStoreInternals } = await import('../../dacs-seller/src/dacs/seller-transport-auth.mjs');
@@ -31,7 +33,7 @@ function profile(dir, revision) {
   mkdirSync(join(dir, 'transport'), { recursive: true, mode: 0o700 });
   const store = createSellerTransportStore({ path: transport(dir) });
   const { transaction, keepPurchaseProfileWithin } = sellerStoreInternals(store);
-  try { transaction(() => keepPurchaseProfileWithin(job, { ...FIXTURE_PROFILE, revision })); }
+  try { transaction(() => keepPurchaseProfileWithin(job, { ...twoSidedProfile(FIXTURE_PROFILE), revision })); }
   finally { store.close(); }
   return job;
 }
@@ -126,7 +128,8 @@ for (const revision of ['TP-2', 'TP-1']) test('seller lock acquisition follows h
     const child = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--disable-warning=UNDICI-EHPA',
       worker('child'), 'lock', dir, mode], { encoding: 'utf8' });
     if (!allowed) assert.deepEqual(digest(dir), before);
-    assert.equal(child.stderr, allowed ? '' : refusal.message + '\n');
+    const expected = mode === 'check' ? SELLER_STATE_LOCK_REFUSALS.held + '; lock file: ' + join(dir, 'seller-state.lock') : refusal.message;
+    assert.equal(child.stderr, allowed ? '' : expected + '\n');
     assert.equal(child.status, allowed ? 0 : 1);
   };
   try {

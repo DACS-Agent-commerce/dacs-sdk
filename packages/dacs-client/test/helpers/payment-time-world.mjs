@@ -29,7 +29,7 @@ const iso = ms => new Date(ms).toISOString();
 
 export function connect(file, time, paired = false, profile = wireProfile) {
   setPurchaseAdmission('testnet-tp1');
-  const db = openDatabase(file);
+  const db = openDatabase(file, { twoSided: paired });
   const w = { db, file, time, asks: 0, consumed: 0, reads: 0 }, now = () => w.time;
   const ops = createOperationStore({ db, handoffSecret: 'TEST-'.repeat(8), now }), coordinates = createCoordinateStore({ db, now });
   const chain = { network: 'testnet', pinnedIdentity: profile.chainIdentity, networkIdentity: async () => ({ identity: profile.chainIdentity, mode: 'public-chain-read' }),
@@ -57,7 +57,7 @@ export function connect(file, time, paired = false, profile = wireProfile) {
   };
   const config = { publicOrigin: 'https://portal.invalid', demAmountEncoding: 'os-string',
     purchaseLimits: { maxUnpaidPerAccount: 1, maxUnpaidPerWallet: 1, maxStartsPerHour: 10 } };
-  const purchaseChecks = { provenUnpaid: createProvenUnpaid({ db, journal: { entriesSync: () => [] }, claimsKey: () => 'TEST-claims', now }) };
+  const purchaseChecks = { provenUnpaid: createProvenUnpaid({ db, journal: { entriesSync: () => w.entries ? w.entries() : [] }, claimsKey: () => 'TEST-claims', now }) };
   const host = paired && timedHost({ db, transaction, accountId, provenUnpaid: purchaseChecks.provenUnpaid, identity: profile.chainIdentity });
   if (host) {
     Object.assign(protocol, host.methods);
@@ -82,6 +82,8 @@ export function connect(file, time, paired = false, profile = wireProfile) {
     if (host) {
       terms.seller.claim = 'did:demos:agent:' + payee.slice(2);
       host.seed(terms, state, now());
+      // The released profile names no modules; its orders keep it, so that they continue after a restart.
+      if (!profile.modules) terms.protocol.wireProfile = profile;
     }
     const { operation } = ops.createIdempotent({ accountId, kind: 'purchase', idempotencyKey: key, request: {}, status, terms, termsHash: contentHash(terms), expiresAt, state, jobId });
     if (status === 'approved') savePaymentApproval(db, operation, now());
@@ -89,7 +91,7 @@ export function connect(file, time, paired = false, profile = wireProfile) {
   };
   const next = () => service.prepare({ accountId, listingId, version: 1, seller, idempotencyKey: 'TEST-next', walletAddress: wallet, protocol: OFFLINE_AGREEMENT_MODE });
   const offer = () => service.prepareHandoff(w.request);
-  return Object.assign(w, { ops, service, serviceFor, auth, accountId, wallet, row, open, next, offer,
+  return Object.assign(w, { ops, service, serviceFor, purchaseChecks, auth, accountId, wallet, row, open, next, offer,
     close: () => service.closeBeforePayment(w.request), status: () => service.status(accountId, w.request.operationId).operation.status,
     events: () => ops.history(w.request.operationId), count: () => db.prepare('SELECT count(*) n FROM write_coordinates').get().n });
 }

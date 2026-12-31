@@ -44,6 +44,7 @@ export const GUARD_SITES = {
   'src/dacs/seller-delegated-keys.mjs': ['sellerDelegatedKey.sign'],
   'src/dacs/seller-http.mjs': ['createSellerHttpHandler', 'createSellerAgentClient', ...CLIENT_METHODS],
   'src/dacs/seller-transport-auth.mjs': ['terminalSession'],
+  'src/dacs/two-sided-host.mjs': ['twoSidedHost.readVetPair'],
   'src/dacs/seller-reservation-accounting.mjs': ['reserveAccounted', 'reserveCoordinated'],
   'src/dacs/seller-durable-state.mjs': ['signOnce', 'anchor'],
   'src/dacs/effect-boundary.mjs': ['effectBoundary'],
@@ -74,9 +75,10 @@ export const GUARD_SITES = {
  * constructors guard only a TP-1 token, which the off-state probe cannot make (tp1-authority.test.mjs). The Vet provider's
  * entries, the kit client's methods, the seller Node wallet's `paymentEvidenceAdapter` and its `withheldReopen` members exist
  * only on a capability built while the guard is on (seller-effect-paths.test.mjs), and so do the wallet's own `approveAhead`,
- * `approveRecorded` and `releaseRecordedUnsent` (the last two pinned off by kit-operation-switch.test.mjs).
+ * `approveRecorded` and `releaseRecordedUnsent` (the last two pinned off by kit-operation-switch.test.mjs). The two-sided host's
+ * `readVetPair` needs the host's stores (preswitch-guards.test.mjs).
  */
-export const SEPARATELY_PROBED_GUARD_ENTRIES = ['sellerDirectedVet', 'complete', 'terminalSession', 'sellerWalletSession.finalize', ...TOKEN_CONSTRUCTORS, ...PROVIDER_ENTRIES, ...CLIENT_METHODS,
+export const SEPARATELY_PROBED_GUARD_ENTRIES = ['sellerDirectedVet', 'twoSidedHost.readVetPair', 'complete', 'terminalSession', 'sellerWalletSession.finalize', ...TOKEN_CONSTRUCTORS, ...PROVIDER_ENTRIES, ...CLIENT_METHODS,
   ...WALLET_ADAPTER_ENTRIES, VET_RESUME_ENTRY, ...WITHHELD_REOPEN_ENTRIES, WALLET_APPROVE_AHEAD, ...RECORDED_APPROVAL_ENTRIES];
 
 /**

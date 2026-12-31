@@ -146,9 +146,9 @@ for (const code of ['write-fee-cap', 'writes_stopped', 'paid_approval_expired', 
   });
 }
 
-test('restart before processing a refusal cannot use the uncalled row alone', async t => {
+test('restart before processing a refusal cannot use the closed row alone', async t => {
   const w = await restart(t, 'refused');
-  assert.ok(rows(w).some(row => row?.stage === 'request-taken'));
+  assert.ok(rows(w).some(row => row?.stage === 'key-closed'));
   w.node.head += EXECUTION_WINDOW_BLOCKS * 3;
   for (let i = 0; i < 2; i++) {
     assert.ok(!(await w.read(w.record)).ended);
@@ -169,20 +169,20 @@ test('a refusal code without a wallet request cannot release a buyer check', asy
   assert.deepEqual(calls(w), [1, 0, 0, 0]);
 });
 
-test('the live proof needs the same request id and the closed request must stay readable', async t => {
+test('the live proof needs its own closed request, which must stay readable', async t => {
   const w = await buyerWallet(t);
-  let key, taken;
+  let key, closed;
+  // The wallet closes its own row before it answers. Another request with the same bytes takes the place of that row here.
   w.controls.afterRequest = async () => {
-    [key, taken] = w.journal.entriesSync().find(([, row]) => row?.stage === 'request-taken');
-    await w.journal.put(key, { ...taken, requestId: 'different' });
+    [key, closed] = w.journal.entriesSync().find(([, row]) => row?.stage === 'key-closed');
+    await w.journal.put(key, { stage: 'request-taken', requestHash: closed.requestHash, nonce: plan(w).nonce, requestId: 'different' });
   };
   assert.equal((await w.buy(undefined, '1')).code, 'write-fee-cap');
   const { artifact } = plan(w);
   assert.ok(!(await w.read(artifact)).ended);
   await assert.rejects(w.buy(nextJob), { code: 'wallet-fenced' });
-  await w.journal.put(key, taken);
-  assert.equal((await w.read(artifact)).ended.requestHash, taken.requestHash);
-  const closed = await w.journal.get(key);
+  await w.journal.put(key, closed);
+  assert.equal((await w.read(artifact)).ended.requestHash, closed.requestHash);
   await w.journal.put(key, { ...closed, requestHash: '0'.repeat(64) });
   assert.ok(!(await w.read(artifact)).ended);
   await assert.rejects(w.buy(nextJob), { code: 'wallet-fenced' });

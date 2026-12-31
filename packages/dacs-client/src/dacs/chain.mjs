@@ -119,6 +119,13 @@ function slotRow(tx, wallet) {
   return { nonce, hash: tx.hash };
 }
 
+// The hash of the wallet's own failed row at `nonce`, read by the same checks as a confirmed one, or null. It only names a transaction to
+// read back: whether the failure used the number depends on the node's rule for its block.
+function failedSlotHash(tx, wallet, nonce) {
+  const row = tx?.status === 'failed' ? slotRow({ ...tx, status: 'confirmed' }, wallet) : null;
+  return row?.nonce === nonce ? row.hash : null;
+}
+
 /** The `code` of the refusal to start a purchase while the node asks for an additional fee. */
 export const ADDITIONAL_FEE_UNSUPPORTED = 'additional_fee_unsupported';
 
@@ -271,6 +278,8 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   // page is not the end, because a node may cut a page.
   // Returns { status: 'found', hash } for exactly one own row at the nonce on
   // pages whose own rows are newest first by nonce, else { status: 'unknown' }.
+  // With `failed: true` it answers { status: 'failed', hash } instead of unknown when
+  // the pages it read hold no own confirmed row at the nonce and exactly one own failed one.
   // It never answers free or skipped: the node orders the history by signed
   // timestamp, so a page can drop the slot's row and still hold own rows on
   // both sides of it.
@@ -279,11 +288,12 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   // OutboundError 'invalid' for a history that is not a list within the page,
   // and whatever nodeCall throws (timeout, refused, oversized, the caller's
   // abort) with its own kind.
-  async function findTransferAtNonce(address, nonce, { limit = HISTORY_PAGE_SIZE, pages = 1, signal, observeHash } = {}) {
+  async function findTransferAtNonce(address, nonce, { limit = HISTORY_PAGE_SIZE, pages = 1, signal, observeHash, failed = false } = {}) {
     if (!Number.isSafeInteger(nonce) || nonce < 0) throw new OutboundError('invalid', 'the nonce is not a non-negative safe integer');
     if (!Number.isInteger(limit) || limit < 1 || limit > HISTORY_PAGE_SIZE) throw new OutboundError('invalid', `the history page size is not a whole number from 1 to ${HISTORY_PAGE_SIZE}`);
     if (!Number.isInteger(pages) || pages < 1 || pages > HISTORY_MAX_PAGES) throw new OutboundError('invalid', `the history page count is not a whole number from 1 to ${HISTORY_MAX_PAGES}`);
     const wallet = normalizeDemosAddress(address);
+    const failures = new Set();
     let found = null, last = Infinity;
     async function* rows() {
       for (let page = 0, start = 0; page < pages && last > nonce; page += 1) {
@@ -299,12 +309,17 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
     for await (const tx of rows()) {
       const row = slotRow(tx, wallet);
       if (row === 'unknown') return SLOT_UNKNOWN;
-      if (row === 'skip') continue;
+      if (row === 'skip') {
+        const hash = failed ? failedSlotHash(tx, wallet, nonce) : null;
+        if (hash !== null) failures.add(hash);
+        continue;
+      }
       if (row.nonce > last || (row.nonce === nonce && found !== null)) return SLOT_UNKNOWN;
       last = row.nonce;
       if (row.nonce === nonce) found = row.hash;
     }
-    return found !== null ? { status: 'found', hash: found } : SLOT_UNKNOWN;
+    if (found !== null) return { status: 'found', hash: found };
+    return failures.size === 1 ? { status: 'failed', hash: [...failures][0] } : SLOT_UNKNOWN;
   }
 
   // Exact account balance in OS, read as the deployment's

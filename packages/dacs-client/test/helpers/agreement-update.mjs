@@ -1,3 +1,4 @@
+import '../../../../test/wire/privateProfile.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
@@ -7,6 +8,8 @@ import { deserialize, serialize } from 'node:v8';
 import { sourceText, useNextProfile, useTP2 } from './next-profile.mjs';
 
 const [directory, step, change] = process.argv.slice(2);
+// The world fixes Date.now at its opening. A saved holder is judged by the computer's own time.
+const realNow = Date.now.bind(Date);
 const file = (name) => join(directory, name);
 const prior = ['takeover', 'resume'].includes(step) ? deserialize(readFileSync(file('start'))) : null;
 if (prior) useNextProfile(change === 'profile removed' ? null : prior.delegation.payload.profile);
@@ -39,8 +42,15 @@ const paidHost = { deadlineSecAfterCommit: 3600, nativeOptions: { directories, r
   capabilities(built) { railAuthority ??= built.railAuthority; return { ...built, railAuthority }; } };
 const answers = prior?.answers ?? new Map();
 const agreementStore = { answers, journal, connection: { ...TEST_CONNECTION, connectionId: 'TEST-' + (change === 'journal changed' && prior ? 'signed' : step) } };
-const b = await delegatedBuyerWorld(t, { paid: true, sessionLifetimeMs: 30 * 60_000, agreementStore,
+const opened = delegatedBuyerWorld(t, { paid: true, sessionLifetimeMs: 30 * 60_000, agreementStore,
   savedBuyer: file('purchase.sqlite'), createBuyer: !prior, paidHost });
+// A seller that no longer knows the profile of an open order does not start, so nothing of the order goes on.
+if (change === 'profile removed' && prior) {
+  await assert.rejects(opened, { code: 'previous_purchase_open' });
+  for (const cleanup of cleanups.reverse()) await cleanup();
+  process.exit(0);
+}
+const b = await opened;
 registerWalletBinding(b.admission.binding, journal, b.native.buyerKey.claim);
 const count = (kind) => b.native.node.applied.filter(({ artifactKind }) => artifactKind === kind).length;
 
@@ -51,7 +61,8 @@ function stop(order) {
 }
 
 async function begin() {
-  b.advanceBoth(Math.ceil(Date.now() / 1000) * 1000 + 60_000 - b.now());
+  // The order starts at the computer's time, by which the next process reads the same order and its saved holder.
+  b.advanceBoth(Math.ceil(realNow() / 1000) * 1000 + 60_000 - b.now());
   const { p, signature } = await plannedPaidPurchase(b);
   globalThis.stopAgreement = () => {
     const { state: { protocol }, status } = b.stored(p.id);
@@ -65,7 +76,7 @@ async function begin() {
     stop({ order: { id: p.id, jobId: p.jobId, token: p.token }, delegation, signatures: protocol.signatures, railAuthority });
   };
   await p.call('agreementSubmit', signature);
-  assert.fail('the Agreement must reach its saved step');
+  assert.fail('the Agreement must reach its saved step: ' + b.stored(p.id).state.protocol.attempts.at(-1)?.reason);
 }
 
 async function resume() {
@@ -73,10 +84,11 @@ async function resume() {
   const row = () => b.stored(id), protocol = () => row().state.protocol;
   const { sessionBegin } = protocol(), saved = sessionBegin.approvalSnapshot;
   const { holderState } = journalHolders.get(journal);
+  b.native.setClock(change === 'approval at its end' ? Math.min(saved.currentDeadline, saved.originalDeadline, saved.expiresAt) : Math.max(prior.now, realNow()) + 1000);
+  mock.method(Date, 'now', () => b.now());
   assert.equal(holderState(saved.holder), 'ended');
   assert.equal(b.admission.binding.profile.revision, 'TEST-next');
-  assert.equal(isKnownProfile(delegation.payload.profile, b.admission.binding.profile), change !== 'profile removed');
-  b.native.setClock(change === 'approval at its end' ? Math.min(saved.currentDeadline, saved.originalDeadline, saved.expiresAt) : prior.now + 1000);
+  assert.equal(isKnownProfile(delegation.payload.profile, b.admission.binding.profile), true);
   if (change === 'changed amount') {
     const { terms } = row();
     terms.price.amountOs = String(BigInt(terms.price.amountOs) + 1n);

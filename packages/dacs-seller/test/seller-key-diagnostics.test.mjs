@@ -12,7 +12,6 @@ import { join } from 'node:path';
 import { inspect } from 'node:util';
 import { privateModule } from './helpers/private-module.mjs';
 import { productionFixture } from './helpers/vet-production-fixture.mjs';
-import { commitmentFixture } from './helpers/commitment-fixture.mjs';
 import { JOB } from './helpers/protocol-fixture.mjs';
 import { composeSellerApproval, createExactOperatorApproval } from '../src/devnet-demo/operator-approval.mjs';
 import * as policyFixture from './helpers/d5-policy-fixtures.mjs';
@@ -21,6 +20,7 @@ import {
 } from './helpers/seller-key-fixture.mjs';
 
 const { openSellerKey } = await importSellerKey();
+const { commitmentFixture } = await import('./helpers/commitment-fixture.mjs');
 
 const encodingsOf = (bytes) => [bytes.toString('hex'), bytes.toString('base64'), bytes.toString('base64url'), bytes.toString('utf8')];
 const mnemonic = mnemonicFor(2);

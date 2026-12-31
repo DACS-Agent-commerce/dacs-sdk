@@ -1,4 +1,3 @@
-const X = 'c3'.repeat(32);
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 // A purchase whose payment outcome is unknown blocks its wallet. These tests show which proof frees the wallet, which reads do
@@ -8,17 +7,18 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './helpers/wire-client-fixture.mjs';
+import { ordersForReview } from './helpers/order-review.mjs';
 import { networkInfoBeforeNonceFork, networkInfoWithoutHashRule } from './helpers/network-info.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 
 const standIns = installRetainedReadbackStandIns();
-const { retainedLaneWorld, transferContent, NOW } = await import('./helpers/retained-native-lane-world-two-sided.mjs');
-const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transactions.mjs');
-const { withTransaction } = await import('../src/dacs/transfer-record.mjs');
-const { decideWalletRelease, paymentToClose } = await import('../src/devnet-demo/issued-readback.mjs');
-const { rejectedPaymentReport } = await import('../src/devnet-demo/rejected-payment-report.mjs');
+const { retainedLaneWorld, transferContent } = await import('./helpers/retained-native-lane-world-two-sided.mjs');
 
-const B = 'b2'.repeat(32), OTHER_KEY = `0x${'d4'.repeat(32)}`, OTHER_PRICE_OS = '3000000000';
+const { savedTwoSidedHandoff, readbackService, recordPayment } = await import('./helpers/saved-two-sided-handoff.mjs');
+const { checkpoint } = await import('./helpers/payment-proof-world.mjs');
+const { withTransaction } = await import('../src/dacs/transfer-record.mjs');
+
+const B = 'b2'.repeat(32), X = 'c3'.repeat(32), OTHER_KEY = `0x${'d4'.repeat(32)}`, OTHER_PRICE_OS = '3000000000';
 const code = (expected) => (error) => error?.code === expected;
 const verify = (w, p, txHash) => w.service.verifyDeal({ accountId: w.accountId, operationId: p.operationId, ...(txHash ? { txHash } : {}) });
 const cancel = (w, p) => w.service.cancel({ accountId: w.accountId, operationId: p.operationId });
@@ -36,29 +36,14 @@ function chainAnswers(w, p, hash, change) {
   const { content, ...fields } = change.body ?? {};
   const body = { hash, status: 'confirmed', blockNumber: 7, content: { ...transferContent(coords), ...content }, ...fields };
   const observation = change.observation ?? { status: 'included', execution: 'executed', nonce: body.content.nonce,
-    txHash: hash, payer: coords.from, payee: coords.target, amountOs: coords.amountOs, blockNumber: 7 };
+    txHash: hash, payer: coords.from, payee: coords.target, amountOs: coords.amountOs, blockNumber: 7, includedAt: w.clock };
   w.node.answer(hash, { observation: withTransaction(observation, change.body === null ? null : body), body });
-}
-// Holds the next call of one chain read until `release`, after `passed` calls that run; with `answered` the read was answered before the hold.
-function holdNext(chain, name, { answered = false, passed = 0 } = {}) {
-  const read = chain[name];
-  let enter, release, left = passed;
-  const reached = new Promise((resolve) => { enter = resolve; }), released = new Promise((resolve) => { release = resolve; });
-  chain[name] = async (...args) => {
-    if (left-- > 0) return read(...args);
-    chain[name] = read;
-    const early = answered ? await read(...args) : null;
-    enter();
-    await released;
-    return answered ? early : read(...args);
-  };
-  return { reached, release };
 }
 
 const blocked = (w, p) => assert.rejects(w.handOff('TEST-too-early', { createNonce: p.createNonce }), code('unresolved_payment'));
 // The wallet's next purchase, whose own Agreement took a later nonce, is approved and handed to the wallet.
-async function nextPurchaseIsHandedOut(w, p, review = false) {
-  const next = await w.issue('TEST-next', { createNonce: p.expectedNonce + 1 }, review ? p : undefined);
+async function nextPurchaseIsHandedOut(w, p) {
+  const next = await w.issue('TEST-next', { createNonce: p.expectedNonce + 1 }, p);
   assert.deepEqual([statusOf(w, next), next.expectedNonce], ['payment_handoff', p.expectedNonce + 2]);
 }
 function assertPaidOnce(w, p, hash) {
@@ -68,29 +53,38 @@ function assertPaidOnce(w, p, hash) {
 }
 
 // The portal reports the payment the journal holds and the node lists as failed.
-async function failedPayment(t) {
-  const w = await retainedLaneWorld(t, standIns), p = await w.issue('TEST-failed'), payment = w.signedTransfer(p);
-  await w.sendRecorded(p, payment);
+async function failedPayment(t, { fileBacked = false, held = false } = {}) {
+  const w = await retainedLaneWorld(t, standIns, { fileBacked });
+  const p = savedTwoSidedHandoff(w, await w.issue('TEST-failed'));
+  if (held) {
+    // A held handoff needs the node to explain any used number before it can close.
+    const { data } = w.history(p).find(event => event.type === 'payment_handoff');
+    w.db.prepare("UPDATE operation_events SET data = ? WHERE operation_id = ? AND type = 'payment_handoff'")
+      .run(JSON.stringify({ ...data, proofStart: checkpoint(0) }), p.operationId);
+  }
+  w.service = readbackService(w);
+  const payment = w.signedTransfer(p);
+  const sent = await recordPayment(w, payment);
   w.node.set(p, { ...payment, mode: 'failed' });
   const { operation, verification } = await w.reportPortal(p, payment.hash);
   assert.deepEqual([operation.status, verification.outcome], ['payment_uncertain', 'execution_failed']);
-  return { w, p, payment };
+  return { w, p, payment, sent, hash: payment.hash };
 }
-async function cancelledPayment(t) {
-  const result = await failedPayment(t);
-  assert.equal((await cancel(result.w, result.p)).cancelled, true);
+
+// By default model an older wallet snapshot beside the cancelled purchase.
+// A replacement in the same lane needs the original end proof as well.
+async function cancelledPayment(t, { restoreJournal = true, ...options } = {}) {
+  const result = await failedPayment(t, options);
+  const { w, p, sent } = result;
+  assert.equal((await cancel(w, p)).cancelled, true);
+  assert.equal(statusOf(w, p), 'cancelled');
+  if (restoreJournal) {
+    await w.durable.put(intentFor(sent), sent);
+    await w.durable.put(laneFor(sent), sent);
+  }
   return result;
 }
-// Another purchase of this wallet, at another price, handed off at the nonce the cancelled payment of `p` was to use.
-async function handedOffAtSameNonce(w, p) {
-  const { operationId, token } = await w.seedCommitted('TEST-replacement', { status: 'approved', createNonce: p.createNonce });
-  w.db.prepare("UPDATE operations SET terms = json_set(terms, '$.price.amount', '3', '$.price.amountOs', ?) WHERE id = ?").run(OTHER_PRICE_OS, operationId);
-  const { network, from, target, nonceFence, expectedNonce } = w.coordinates.get(p.operationId);
-  w.coordinates.save({ operationId, kind: 'dem-transfer', network, from, nonceFence, expectedNonce, target, amountOs: OTHER_PRICE_OS,
-    payload: buildNativeTransferPayload({ from, to: target, amountOs: OTHER_PRICE_OS, nonce: expectedNonce, timestamp: NOW, encoding: 'os-string' }) });
-  w.ops.transition(operationId, 'approved', 'payment_handoff', { data: { nonceFence, expectedNonce } });
-  return { operationId, token, createNonce: p.createNonce, expectedNonce };
-}
+
 // Purchases whose Agreements all landed before the first payment, so each payment is handed off at the same next nonce.
 async function committedPurchases(t, count) {
   const w = await retainedLaneWorld(t, standIns), purchases = [];
@@ -105,58 +99,6 @@ async function approve(w, { operationId, token }) {
 
 const node = (options) => (w, p, payment) => w.node.set(p, { ...payment, ...options });
 const chain = (change) => (w, p, payment) => chainAnswers(w, p, payment.hash, change);
-
-// The node confirms another key's storage write on a cancelled purchase.
-async function otherKeyUsedTheNonce(t) {
-  const { w, p, payment } = await cancelledPayment(t);
-  const other = w.signedTransfer(p, { from: OTHER_KEY, type: 'storageProgram', data: ['storageProgram', {}] });
-  w.node.set(p, other);
-  const { operation, verification } = await verify(w, p, other.hash);
-  assert.deepEqual([operation.status, verification.outcome, verification.slotConsumed, verification.signedByAlternateKey], ['cancelled', 'invalid_observation', true, true]);
-  assert.equal(pointer(w, p), other.hash);
-  return { w, p, payment, other };
-}
-
-async function reportedPayment(t, { begin = true, committed, refused = false, intervening = false, walletError = false } = {}) {
-  const { beginPayment, closePayment, signedLane } = await import('./helpers/closing-relay.mjs');
-  const w = await retainedLaneWorld(t, standIns, { ownRpc: false,
-    signedLane: question => signedLane(w.db, question),
-    closePayment: question => closePayment(w.db, question, () => committed?.(w, question)) });
-  const owner = await w.issue('TEST-owner'), signed = w.signedTransfer(owner);
-  beginPayment(w.db, owner.operationId);
-  w.networkInfo = networkInfoBeforeNonceFork();
-  await w.sendRecorded(owner, signed);
-  w.node.set(owner, { ...signed, mode: 'failed' });
-  assert.equal((await w.reportPortal(owner, signed.hash)).verification.outcome, 'execution_failed');
-  assert.equal((await cancel(w, owner)).cancelled, true);
-  w.price = { amount: '3', amountOs: OTHER_PRICE_OS };
-  const p = await w.issue('TEST-report', { createNonce: owner.createNonce });
-  if (begin) beginPayment(w.db, p.operationId);
-  if (refused) {
-    const { observedIdentity } = w;
-    w.observedIdentity = B;
-    assert.equal((await w.reportPortal(p, signed.hash)).verification.outcome, 'network_identity_mismatch');
-    if (intervening) w.ops.record(p.operationId, 'wallet_error', { message: 'TEST' });
-    w.observedIdentity = observedIdentity;
-    assert.equal((await verify(w, p)).verification.outcome, 'pointer_rejected');
-  } else if (walletError) {
-    assert.equal((await w.reportWalletError(p, signed.hash)).verification.outcome, 'pointer_rejected');
-  } else {
-    assert.equal((await w.reportPortal(p, signed.hash)).verification.outcome, 'pointer_rejected');
-  }
-  return { w, p, owner, hash: signed.hash };
-}
-
-function reportRows(w, p) {
-  const operation = w.operation(p), coordinates = w.coordinates.get(p.operationId);
-  const approval = w.db.prepare('SELECT * FROM approvals WHERE operation_id = ?').get(p.operationId);
-  return { sourceCapability: w.native.source, operation, coordinates, events: w.history(p), original: coordinates, approval };
-}
-
-function checkReport(w, { operation, coordinates }) {
-  return rejectedPaymentReport({ db: w.db, ops: w.ops, coordinates: w.coordinates, assertBuyerAccess: () => {}, operation, coords: coordinates });
-}
-
 
 const { intentFor, laneFor } = await import('./helpers/unpaid-world.mjs');
 
@@ -173,11 +115,13 @@ async function restartAtSettlement(w, p, hash, at) {
   })], { encoding: 'utf8', env: { ...process.env, NODE_TEST_CONTEXT: '' } });
   assert.equal(child.signal, 'SIGKILL', child.stderr);
   await w.restart();
+  w.service = readbackService(w);
 }
 
-
 test('a failed payment with an unused nonce stays held through cancellation', async (t) => {
-  const { w, p } = await failedPayment(t);
+  const { w, p } = await failedPayment(t, { held: true });
+  w.chainNonce = p.expectedNonce - 1;
+  w.networkInfo = networkInfoWithoutHashRule();
   await blocked(w, p);
   const { cancelled, operation } = await cancel(w, p);
   assert.deepEqual([cancelled, operation.status, paid(w, p)], [false, 'payment_uncertain', false]);
@@ -188,11 +132,12 @@ test('a failed payment with an unused nonce stays held through cancellation', as
 });
 
 test('while the fork is not active a failed payment is not cancelled and keeps the wallet blocked once the wallet nonce has moved', async (t) => {
-  const { w, p } = await failedPayment(t);
+  const { w, p } = await failedPayment(t, { held: true });
   w.networkInfo = networkInfoBeforeNonceFork();
   w.chainNonce = p.expectedNonce;
   const { cancelled, operation } = await cancel(w, p);
-  assert.deepEqual([cancelled, operation.status, times(w, p, 'cancel_refused')], [false, 'payment_uncertain', 1]);
+  assert.deepEqual([cancelled, operation.status, times(w, p, 'cancelled')], [false, 'payment_uncertain', 0]);
+  assert.deepEqual(w.history(p).filter(event => event.type === 'cancel_deferred').map(event => event.data.usedNonce), [p.expectedNonce]);
   await blocked(w, p);
 });
 
@@ -231,7 +176,7 @@ test('a late receipt requires the same sender, hash and number and a complete bl
 test('ordinary settlement keeps the purchase held across a stop after recording payment and settles once', async t => {
   for (const at of ['lane', 'intent', 'settled_verified']) {
     const w = await retainedLaneWorld(t, standIns, { fileBacked: true }), p = await w.issue('TEST-ordinary');
-    const sent = await w.sendRecorded(p), { hash } = sent;
+    const sent = await recordPayment(w, w.signedTransfer(p)), { hash } = sent;
     assert.equal(statusOf(w, p), 'payment_handoff');
     await restartAtSettlement(w, p, hash, at);
     const saved = await w.durable.get(intentFor(sent));
@@ -291,9 +236,13 @@ test('a late receipt replaces a failed row saved by an earlier version', async t
 
 for (const replacementState of ['payment_handoff', 'payment_uncertain']) {
   test(`a cancelled payment that lands late is paid once and leaves the ${replacementState} purchase at its nonce open`, async (t) => {
-    const { w, p, hash } = await cancelledPayment(t), replacement = await w.parallelHandoff(p, '3', OTHER_PRICE_OS);
+    const { w, p, hash } = await cancelledPayment(t, { restoreJournal: replacementState === 'payment_handoff' });
+    const replacement = await w.parallelHandoff(p, '3', OTHER_PRICE_OS);
     if (replacementState === 'payment_uncertain') {
-      const { hash: own } = await w.sendRecorded(replacement);
+      const prior = await w.durable.get(intentFor({ hash }));
+      assert.equal(prior.stage, 'failed');
+      assert.equal(prior.failure.nonceFence, prior.nonce - 1);
+      const { hash: own } = await recordPayment(w, w.signedTransfer(replacement));
       nodeReports(w, replacement, own, { mode: 'failed' });
       await w.reportPortal(replacement, own);
     }
@@ -313,7 +262,7 @@ for (const [label, arrange, outcome, thenConfirmed = false] of [
   ['the transaction has an unknown status', chain({ body: { status: 'unknown' } }), 'transaction_unconfirmed'],
   ['the transaction names another block', chain({ body: { blockNumber: 8 } }), 'invalid_observation'],
   ['the observation is invalid', chain({ observation: { status: 'invalid', reason: 'TEST-invalid' } }), 'invalid_observation'],
-  ['only the observer says failed', chain({ observation: { status: 'failed', reason: 'TEST-failed' } }), 'failed_unconfirmed'],
+  ['only the observer says failed', chain({ observation: { status: 'failed', reason: 'TEST-failed' }, body: null }), 'failed_unconfirmed'],
   ['only the observer says pending', chain({ observation: { status: 'pending' } }), 'awaiting_inclusion'],
   ['the chain is unavailable', chain({ observation: { status: 'unavailable', reason: 'TEST-down' } }), 'chain_unavailable'],
   ['the payment failed, and is confirmed later', node({ mode: 'failed' }), 'execution_failed', true],
@@ -321,29 +270,57 @@ for (const [label, arrange, outcome, thenConfirmed = false] of [
   ['the transaction has no hash, and is confirmed later', chain({ body: { hash: undefined } }), 'transaction_unconfirmed', true],
 ]) {
   test(`a cancelled payment keeps its transfer evidence when a later read says ${label}`, async (t) => {
-    const { w, p } = await cancelledPayment(t);
-    arrange(w, p);
-    for (const txHash of [undefined, p.paymentHash]) {
+    const { w, p, payment } = await cancelledPayment(t);
+    arrange(w, p, payment);
+    for (const txHash of [undefined, payment.hash]) {
       const { operation, verification } = await verify(w, p, txHash);
       assert.deepEqual([verification.outcome, operation.status, statusOf(w, p), paid(w, p)], [outcome, 'cancelled', 'cancelled', false]);
     }
     if (thenConfirmed) {
-      chainAnswers(w, p, p.paymentHash, null);
-      nodeReports(w, p, p.paymentHash);
+      chainAnswers(w, p, payment.hash, null);
+      nodeReports(w, p, payment.hash);
       assert.equal((await verify(w, p)).verification.outcome, 'verified');
-      assertPaidOnce(w, p, p.paymentHash);
+      assertPaidOnce(w, p, payment.hash);
       await nextPurchaseIsHandedOut(w, p);
-    } else await blocked(w, p);
+    } else {
+      // The cancelled terms still cannot be handed out at this same nonce.
+      const next = await w.seedCommitted('TEST-too-early', { createNonce: p.createNonce });
+      const refused = await approve(w, next);
+      assert.deepEqual([refused.refused, refused.payload, statusOf(w, next)], ['payment_terms_cancelled', null, 'approved']);
+      assert.deepEqual(w.history(next).filter(e => e.type === 'handoff_refused').map(e => e.data),
+        [{ reason: 'payment_terms_cancelled', expectedNonce: p.expectedNonce }]);
+      assert.equal(w.coordinates.get(next.operationId), null);
+      assert.equal(w.sends(), 0);
+    }
   });
 }
 
 test('a transfer with another signature leaves the wallet held and an own payment records the nonce', async (t) => {
   for (const [signer, refusal] of [[OTHER_KEY, 'unresolved_payment'], [undefined, 'nonce_readback_unavailable']]) {
-    const { w, purchases: [first, second] } = await committedPurchases(t, 2);
+    // With no named key row the latest CREATE before the transfer identifies
+    // its order. Pay that order first so the other approval tests the nonce
+    // guard, not recovery of a previously issued payment with the same terms.
+    const { w, purchases: [second, first] } = await committedPurchases(t, 2);
     await approve(w, first);
-    const hash = signer ? X : (await w.sendRecorded(first)).hash;
-    nodeReports(w, first, hash, { signer });
+    savedTwoSidedHandoff(w, first);
+    w.service = readbackService(w);
+    const payment = w.signedTransfer(first, { from: signer ?? w.wallet.address }), { hash } = payment;
+    const coords = w.coordinates.get(first.operationId);
+    assert.equal(coords.nonceFence, first.createNonce);
+    assert.equal(payment.content.nonce, coords.expectedNonce);
+    if (!signer) await recordPayment(w, payment);
+    w.node.set(first, payment);
     assert.equal((await w.reportPortal(first, hash)).operation.status, signer ? 'payment_uncertain' : 'settled_verified');
+    assert.deepEqual(usedByWallet(w), signer ? [] : [hash]);
+    assert.deepEqual(w.coordinates.walletConsumedSenderNonce(coords.from, coords.network, coords.expectedNonce)
+      .map(row => row.operationId), signer ? [] : [first.operationId]);
+    const reviewed = ordersForReview(w, second.operationId);
+    if (!signer) {
+      assert.deepEqual(reviewed.map(row => row.operationId), [first.operationId]);
+      await w.service.acknowledgePaidOrders({ operationId: second.operationId, token: second.token, operationIds: [first.operationId] }, reviewed);
+    }
+    // Keep the node one number behind the payment when the next handoff reads it.
+    w.chainNonce = coords.nonceFence;
     const handoff = await approve(w, second).catch((error) => error);
     assert.deepEqual([handoff.code, statusOf(w, second), w.coordinates.get(second.operationId)], [refusal, signer ? 'awaiting_approval' : 'approved', null]);
   }

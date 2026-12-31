@@ -9,7 +9,7 @@
 import { createHash, createPrivateKey, createPublicKey, sign as signEd25519 } from 'node:crypto';
 import { dirname, isAbsolute } from 'node:path';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, isKnownProfile, assertTp1Authority, assertTp1Binding, discoverySigningBytes, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, savedOrderKind, assertTp1Authority, assertTp1Binding, discoverySigningBytes, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
 import { loadDacsSecretV1 } from '@kynesyslabs/dacs-node/secrets';
 import { assertAnswerPurpose, assertClosedRefusalBody } from './dacs/answer-body-check.mjs';
 import { matchesCommandRefusal } from './dacs/delegated-answer.mjs';
@@ -246,8 +246,8 @@ function assertReadOnlyBytes(scope, bytes) {
   if (session) return assertSessionAnswer(scope, text.slice(domain.length));
   const { payload, bytes: recomputed } = wireBytesFor(purpose, text.slice(domain.length));
   if (!Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length).equals(recomputed)) throw refusedRole('not-the-wire-bytes');
-  // An answer carries the profile kept for its order, which may be an earlier known one. Discovery always names the current one.
-  const expected = discovery ? canonicalize(payload.profile) === canonicalize(binding.profile) : isKnownProfile(payload.profile, binding.profile);
+  // An answer carries the profile kept for its order, which may be ordinary or an earlier known one. Discovery always names the current one.
+  const expected = discovery ? canonicalize(payload.profile) === canonicalize(binding.profile) : savedOrderKind(payload.profile, binding.profile) !== 'unreadable';
   if (!expected || payload.seller !== claim) throw refusedRole('wrong-binding-or-seller');
   if (!discovery && !commandRefusal(scope, payload)) assertAnswerPurpose(scope, payload, refusedRole);
   return payload;

@@ -1,3 +1,4 @@
+import { includedBlock } from './two-sided-order.mjs';
 import { signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { setPaymentTime } from '../../src/wallet/payment-time.mjs';
 // Purchases of one buyer wallet that meet at one transaction number, read by one or more processes. Each process has its own
@@ -6,7 +7,7 @@ import { BOUND_PIN_VERSION, writingBoundary } from './transport-boundary.mjs'; /
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
-import { HANDED_TO_WALLET, issuedTransfer, signedWrite, walletContent } from './unpaid-world.mjs';
+import { HANDED_TO_WALLET, issuedTransfer } from './unpaid-world.mjs';
 import * as client from '../../src/index.mjs';
 import { createDevnetNativeCommitmentCapability } from '../../src/devnet-demo/commitment-consumer.mjs';
 import { nativePayloadDigest } from '../../src/public/portal/embedded-wallet/sdk-provider.mjs';
@@ -15,7 +16,7 @@ import { buildNativeTransferPayload } from '../../src/dacs/wallet-transactions.m
 import { createDevnetAgreementTransport, nativeWalletLaneKey } from '../../src/wallet/devnet-native-transport.mjs';
 import { openDurableWalletJournal } from '../../src/wallet/durable-journal.mjs';
 import { bindFixture } from '../fixtures/tp1-authority-reader.mjs';
-import { networkInfo } from './network-info.mjs';
+
 import { releaseNetworkInfo } from './network-info.mjs';
 import { DAY_MS, IDENTITY, NOW, retainedLaneWorld, transferContent } from './retained-native-lane-world-two-sided.mjs';
 import { FIXTURE_RECEIPT_LIMITS } from './wire-client-fixture.mjs';
@@ -48,7 +49,7 @@ export function createNode(signHex) {
     const { content, state } = known.get(hash) ?? { state: 'not-found' };
     if (state !== 'included') return { status: state };
     return withTransaction({ status: state, execution: 'executed', nonce: content.nonce, txHash: hash,
-      payer: content.from_ed25519_address, payee: content.to, amountOs: content.amount, blockNumber: BLOCK }, node.transaction(hash));
+      payer: content.from_ed25519_address, payee: content.to, amountOs: content.amount, ...includedBlock(BLOCK, NOW) }, node.transaction(hash));
   };
   node.defaultObserve = node.observe;
   node.fetch = async (_url, init) => {
@@ -98,7 +99,7 @@ async function openProcess(w, node, headers, cleanups) {
   const observe = (hash, options) => (node.observe === node.defaultObserve ? reader.observePassiveTransfer(hash, { ...options, allowUnretained: true }) : node.observe(hash, options));
   const chain = { network: 'testnet', evidenceMode: 'public-chain-read', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }), getAddressBalance: async () => 10n ** 20n,
     getTransactionFees: async () => 1n, getAddressNonce: async () => node.nonce, observePurchaseTransfer: observePurchase, observeTransfer: observe, observePassiveTransfer: reader.observePassiveTransfer,
-    getTransaction: async (hash) => node.transaction(hash), findTransferAtNonce: async () => ({ status: 'unknown' }) };
+    getTransaction: async (hash, options) => (node.observe === node.defaultObserve ? reader.getTransaction(hash, options) : node.transaction(hash)), findTransferAtNonce: async () => ({ status: 'unknown' }) };
   const shared = { db, ops, coordinates, store, admission: { binding, currentLocal }, now, chain, feeCeilingOs: client.PAID_WRITE_FEE_CEILING_OS };
   const protocol = client.createProtocolPurchases({ ...shared, ...FIXTURE_RECEIPT_LIMITS, buyerAccess: { assertWallet() {} }, listingVerifier: w.verifier, service: { kind: 'fixed-text' },
     dacsProtocol: { walletAgreement: { sourceCapability: source, network: 'testnet', rpcUrl: pins.endpoint, journal, bridgeFor: () => ({}) },

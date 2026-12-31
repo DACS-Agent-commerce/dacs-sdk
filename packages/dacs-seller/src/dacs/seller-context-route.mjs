@@ -16,6 +16,7 @@ import { AGREEMENT_CONTEXT_SOURCE } from './agreement-context-consumer.mjs';
 import { DEM_RAIL, canonicalize, purchaseSupport, verifyComponent } from './listing.mjs';
 import { inlineDeliverySizeProblem } from './inline-delivery.mjs';
 import { listingPin } from './purchase-protocol.mjs';
+import { twoSidedProfile } from './session-admission.mjs';
 import * as presentations from './seller-presentation.mjs';
 import { deepFreeze } from '../util/plain-values.mjs';
 import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
@@ -26,6 +27,7 @@ import { openWireRequest } from './seller-wire-requests.mjs';
 import { createContextAttempt } from './seller-context-attempt.mjs';
 import { createAcceptedContinuation, createContextOutcomeRevalidation, createContinuationCheck } from './seller-context-continuation.mjs';
 import { resumeContext } from './seller-context-recovery.mjs';
+import { createContextRestart, savedContextDecision } from './seller-context-restart.mjs';
 import { createPlannedAgreementReader } from './seller-planned-agreement.mjs';
 import { isResumeAnswer, refuseResume, resumeRequired } from './explicit-resume.mjs';
 import { SELLER_CONTEXT_SCOPE_KEYS, SELLER_RFQ_CHALLENGE_SCOPE_KEYS, SELLER_RFQ_CONTEXT_SCOPE_KEYS,
@@ -112,14 +114,15 @@ function requireContextJob(request, body) {
 /**
  * The final check of K1 issue step 16 for a wire request, which the ledger runs inside its transaction after its own guard and
  * stop checks: the admitted request's expiry, then its delegation's (`null` on a direct request), against the seller clock read
- * again, in the wire's order. Returns the `authorization` the ledger takes; its `assertStillLive()` throws `peer_expired` or
- * `peer_delegation_expired` (408).
+ * again, in the wire's order, then `assertAt(at)` with that same reading. Returns the `authorization` the ledger takes; its
+ * `assertStillLive()` throws `peer_expired` or `peer_delegation_expired` (408), or what `assertAt` throws.
  */
-const expiryRecheck = (now, request, delegationExpiresAt) => ({
+const expiryRecheck = (now, request, delegationExpiresAt, assertAt = () => {}) => ({
   assertStillLive: () => {
     const at = now();
     if (!Number.isSafeInteger(at) || at < 0 || request.expiresAt <= at) throw new SellerTransportError('peer_expired', 408);
     if (delegationExpiresAt !== null && delegationExpiresAt <= at) throw new SellerTransportError('peer_delegation_expired', 408);
+    assertAt(at);
   },
 });
 
@@ -232,6 +235,9 @@ export function createSellerContextRoute({ listing, assertBuyerAccess, knownJob 
   // The challenge scope has no bundle hash; the transport has already bound the job and the buyer, so this checks the rest against the seller's own values.
   const challengeScopeProblem = (scope) => scopeTermsProblem(scope, null, { seller, pin, support, now, newOrdersUntil });
   const checkPolicy = buyerPolicyCheck({ assertBuyerAccess, knownJob });
+  // A session under a Listing outside its validity interval would be refused at its proposal, so no challenge is issued for one. Both ends count.
+  const { notBefore, notAfter = Infinity } = listing.validity;
+  const assertListingCurrent = (at) => { if (at < notBefore || at > notAfter) refuse('context_generated_at', 'the Listing is outside its validity interval'); };
   return Object.freeze({
     path: PATHS.context,
     challengePath: PATHS.contextChallenge,
@@ -271,10 +277,11 @@ export function createSellerContextRoute({ listing, assertBuyerAccess, knownJob 
           const currentProblem = challengeScopeProblem(current.body.scope);
           if (currentProblem) refuse(currentProblem);
         }
+        assertListingCurrent(wire.now());
         checkAdmission(sellerStoreInternals(wire.store).buyerAdmission, request.jobId, request.buyer);
-        const authorization = expiryRecheck(wire.now, request, current.delegationExpiresAt);
-        authorization.evaluationInputs = evaluationInputs(request, scopeHash, { seller, listingPin: pin, profile: wire.binding.profile, buyerRequirement });
-        return wire.store.challenges.issue(request, scopeHash, authorization, onIssueWithin, null);
+        const authorization = expiryRecheck(wire.now, request, current.delegationExpiresAt, assertListingCurrent);
+        if (twoSidedProfile(wire.binding.profile)) authorization.evaluationInputs = evaluationInputs(request, scopeHash, { seller, listingPin: pin, profile: wire.binding.profile, buyerRequirement });
+        return wire.store.challenges.issue(request, scopeHash, authorization, onIssueWithin);
       } catch (error) {
         throw error instanceof KitOperationGuardError ? new SellerTransportError(error.code, 503, { cause: error }) : error;
       }
@@ -386,8 +393,7 @@ function providerOutcome(answer, scope) {
  * TypeError for a missing port, an unsupported Listing, a capacity of another store or a provider pinned to another seller presenter.
  */
 export function createWireSellerContextRoute({ listing, wire, store, ledger, admissionTransaction, coordinator, capacity, provider, assertBuyerAccess, knownJob, ready, stopped, now, monotonicNow, trackContextWork, explicitResume = null, newOrdersUntil = Infinity, reserveTalk,
-  directedVet: vet = null, savedEvaluation, credentials, BASE_REQUIREMENT, registry,
-  attemptBuyerAnswer = presentations.attemptBuyerAnswer, checkAnswer = presentations.checkAnswer, challengeOfRow = presentations.challengeOfRow }) {
+  directedVet: vet = null, savedEvaluation = null, credentials, BASE_REQUIREMENT, registry, checkUnsigned, attemptBuyerAnswer = presentations.attemptBuyerAnswer, checkAnswer = presentations.checkAnswer, challengeOfRow = presentations.challengeOfRow }) {
   const support = contextSupport(listing);
   const ports = [assertBuyerAccess, ready, stopped, now, monotonicNow, trackContextWork, wire?.admitPresentation, wire?.bindPlannedAgreementReader, coordinator?.reserveCoordinated, admissionTransaction?.begin, ledger?.attempt,
     provider?.resolveBuyer, provider?.bindRetainedScope];
@@ -398,12 +404,13 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
     throw new TypeError('the wire context route needs a supported Listing, the wire, its stores, ports and provider, buyer access and clocks');
   }
   const seller = listing.seller.identity.presentedBy, pin = listingPin(listing), terms = { seller, pin, support, now, newOrdersUntil };
+  const twoSided = twoSidedProfile(wire.binding.profile);
   const checkPolicy = buyerPolicyCheck({ assertBuyerAccess, knownJob });
-  const running = new Map(), deciding = new Set();
+  const running = new Map(), deciding = new Set(), openStarts = new Map();
   // The refusals of a provider that failed by itself, not one that was stopped at the deadline or by `closeAttempts`.
   const failedProviders = new WeakSet();
-  const openStarts = new Map();
   const { db, kind, transaction, keepPurchaseProfileWithin, buyerAdmission } = sellerStoreInternals(store);
+  const restartContext = directedVet && wire.requireDelegation && checkUnsigned ? createContextRestart({ db, directedVet, checkUnsigned }) : null;
   if (kind !== (support.kind ?? 'fixed')) throw new TypeError('the transport store and Listing must have the same purchase kind');
   const messageLimit = presentations.createRefusedMessageLimit({ db, transaction, now });
   admissionTransaction.addAcceptanceHook(({ jobId, purchaseProfile, savedRequest, accepted }) => {
@@ -453,7 +460,7 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
   function attemptChallenge(request, body) {
     const input = challengeAttemptInput(request, body);
     if (sizeProblem && !ledger.retained(input.nonce)?.accepted) refuse('unsupported_inline_delivery', sizeProblem);
-    const result = attemptBuyerAnswer(ledger, input, body.buyerIdentityBundle, { seller, savedEvaluation });
+    const result = twoSided ? attemptBuyerAnswer(ledger, input, body.buyerIdentityBundle, { seller, savedEvaluation }) : { ...ledger.attempt(input), twoSided: false };
     if (result.kind === 'refused') throw new SellerTransportError(result.code, result.status, { cause: result.cause });
     if (typeof result.twoSided !== 'boolean') throw new SellerTransportError('session_admission_unavailable', 503);
     if (result.kind === 'continuation') return { accepted: result.accepted, twoSided: result.twoSided };
@@ -550,7 +557,7 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
         if (recovering && !holdsAttempt(jobId, capability)) throw new SellerTransportError('context_admission_closed', 409);
         attempt = createContextAttempt({ jobId, effect: capability.effect, capability, admissionTransaction, now, monotonicNow });
         running.set(attempt, jobId);
-        const run = attempt.run(recovering ? (options) => resumeContext(provider, body)({ ...options, admitResume, expectedAgreementHash, keptStart: openStarts.has(jobId) }) : (options) => provider.resolveBuyer(body, options));
+        const run = attempt.run(recovering ? (options) => resumeContext(provider, body, { twoSided })({ ...options, admitResume, expectedAgreementHash, keptStart: openStarts.has(jobId) }) : (options) => provider.resolveBuyer(body, options));
         settled = run.settled;
         const result = await run.result.catch((error) => { failedOnItsOwn = !attempt.isClosed(); throw error; });
         const final = providerOutcome(result, body.scope);
@@ -594,14 +601,14 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
         if (deciding.has(request.jobId)) throw new SellerTransportError('context_attempt_pending', 503);
         const settledOutcome = await continueAccepted(request, admitted, challenge);
         if (settledOutcome !== null) return { status: settledOutcome.status, text: settledOutcome.text, request };
-        if (jobVet && !await jobVet.saved(seller, request.jobId)) throw new SellerTransportError('operation_uncertain', 503);
+        if (jobVet) await savedContextDecision(jobVet, seller, request.jobId);
       }
       // Completed answers may replay; new and unfinished accepted attempts refuse before any Vet write.
       if (sizeProblem) refuse('unsupported_inline_delivery', sizeProblem);
       if (challenge.accepted === undefined) {
         if (jobVet !== null) deciding.add(request.jobId);
         try { await admitFirstContact(request, admitted, challenge); } catch (error) {
-          if (error?.code === 'SQLITE_BUSY') throw error;
+          if (challenge.twoSided && error?.code === 'SQLITE_BUSY') throw error;
           const { code, status } = refusalOf(error);
           // A challenge that cannot be failed here is closed by the startup pass.
           try { ledger.recordFailed(challenge.owner, challenge.nonce, code, status); } catch { /* the owner's record is retried at startup */ }
@@ -614,7 +621,8 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
       let capability = kept;
       try {
         capability ??= await admissionTransaction.reserveContext(request.jobId, (jobLease) => coordinator.reserveCoordinated({ checked: admitted, payload: request, route: request.path,
-          operationId: wireOperationId(request), paymentTx: null, keepProfile: wire.binding.profile, retainedWork: false }, { jobLease }));
+          operationId: wireOperationId(request), paymentTx: null, keepProfile: wire.tuple(request.jobId) ?? wire.binding.profile, retainedWork: false },
+        { jobLease, restartContext: jobVet && challenge.accepted !== undefined ? restartContext : null }));
       } catch (error) {
         // A resend never ends the job: an attempt of its own may be running it, or have settled it while this one waited, which is answered from its stored outcome.
         const stored = error?.code === 'context_admission_closed' && challenge.accepted !== undefined ? await continueAccepted(request, admitted, challenge) : null;
@@ -644,8 +652,8 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
         // can never land ends it as a failed start.
         const open = openStarts.has(request.jobId) || (failedProviders.has(error) && error.cause?.vetWriteUnknown === true);
         let ends = !jobVet && failedProviders.has(error) && !withheld && (open ? error.vetWriteRefused === true : !recovering);
-        // An order accepted before a restart keeps its place while its counterparty gives no answer, until its deadline. The sweep ends it after that.
-        if (ends && !open && challenge.accepted !== undefined
+        // A two-sided order accepted before a restart keeps its place while its counterparty gives no answer, until its deadline. The sweep ends it after that.
+        if (ends && !open && challenge.twoSided && challenge.accepted !== undefined
           && (error.code === 'counterparty_vet_unavailable' || error.cause?.code === 'counterparty_vet_unavailable')) {
           const at = now(), challengeEnd = ledger.retained(body.buyerIdentityBundle.sessionNonce)?.expiresAt;
           ends = Number.isSafeInteger(at) && [challengeEnd, admitted.delegationExpiresAt].some(end => Number.isSafeInteger(end) && end <= at);
@@ -656,7 +664,7 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
       }
       return { status: final.status, text: final.text, request };
     } catch (error) {
-      if (error?.code === 'PROFILE-JOB-HELD' || (error?.code === 'buyer_access_closed' && error.status === 403)) throw error;
+      if ((twoSided && error?.code === 'PROFILE-JOB-HELD') || (buyerAdmission !== null && error?.code === 'buyer_access_closed' && error.status === 403)) throw error;
       if (isResumeAnswer(error)) return { status: error.status, text: JSON.stringify({ error: error.code, message: error.message, cause: error.cause }), request };
       const { code, status, message, cause } = refusalOf(error);
       return { status, text: JSON.stringify({ error: code, message: refusalMessage(message, cause) }), request };

@@ -1,3 +1,4 @@
+import "../wire/private/revision.js";
 import { createHmac, randomBytes } from "node:crypto";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";

@@ -238,7 +238,8 @@ async function purchase(t) {
     buyerInput = { input, configPath };
     writeFileSync(configPath, JSON.stringify({ buyerKeystorePath: keystorePath, buyerAddress, buyerPassphraseFd: '3',
       durableStoreDir: stateDir, chainRpcOrigin: new URL(rpcUrl).origin, directoryOrigin, publicOrigin: buyerPublicOrigin,
-      listingId, trustedNode: TEST_ENROLLMENT_KEY.trustedNode, buyerMandateCapOs: '100000000000', paymentInclusionMarginMs }), { mode: 0o600 });
+      listingId, trustedNode: TEST_ENROLLMENT_KEY.trustedNode, buyerMandateCapOs: '100000000000',
+      ...(twoSided && { paymentInclusionMarginMs }) }), { mode: 0o600 });
     t.mock.method(globalThis, 'fetch', world.options.fetchImpl);
     openBuyer = async () => composeBuyer({ configPath, input,
       ...(twoSided && { twoSided: await simulatedBuyerRelease({ early, historyCase }) }),
@@ -364,6 +365,9 @@ async function purchase(t) {
     await step('unpaid reservation', () => expiry
       ? expireReservation({ world, buyer, auth, prepared, restartBuyer })
       : compensate({ world, service, accountId, auth, jobId, twoSided, links }), { stopId: '13' });
+    // A freed place does not take back the issued start. With the default limits a two-sided seller spaces starts by
+    // 75 minutes / 4 (seller-start-share.mjs), so the next session is asked for after that pause.
+    if (twoSided && !expiry) world.clock.advance(1_125_000);
     presentationSignature = await step('next session after compensation', async () => {
       const { listingId, version, seller, protocol } = world.selection(buyer);
       const { operation } = await service.prepare({ accountId, listingId, version, seller, protocol,
@@ -401,21 +405,28 @@ async function purchase(t) {
       signatures.push(message);
       return sign(message);
     }), { code: 'seller_command_answer_invalid' });
-    assert.deepEqual(signatures, []);
-    const tx = writtenOnce(world, 'CompositeVerificationRecord');
-    const record = tx.content.data[1].data;
-    assert.equal(record.jobId, jobId);
-    assert.equal(record.overallDecision, 'pass');
-    assert.equal(record.signature.signer, world.signer.claim);
-    verifyCompositeSignature(record);
+    // The seller's check is finished with "pass", also while its written record is not final. The buyer then signs and
+    // writes its own check record once. Nothing of the agreement or the payment is signed.
+    assert.equal(signatures.length, 1);
+    assert.match(signatures[0], /^dacs-composite:v1:[0-9a-f]{64}$/);
+    assert.deepEqual(world.prompts.slice(before).map(({ method, content }) => content?.artifactKind ?? method), ['sign', 'CompositeVerificationRecord']);
+    const { claimForAddress } = await import('../../packages/dacs-client/src/signatures.mjs');
     const chain = world.node.provenChain;
     const height = 120350;
-    assert.equal(chain.blockOf(tx.hash), height);
-    assert.equal(chain.head, height + 1);
-    assert.equal(chain.getTxByHash(tx.hash).status, 'confirmed');
+    const writes = writtenCount(world, 'CompositeVerificationRecord', 2);
+    for (const [i, signer, evaluated] of [[0, world.signer.claim, claimForAddress(address)], [1, claimForAddress(address), world.signer.claim]]) {
+      const tx = writes[i], record = tx.content.data[1].data;
+      assert.equal(record.jobId, jobId);
+      assert.equal(record.overallDecision, 'pass');
+      assert.equal(record.signature.signer, signer);
+      assert.equal(record.evaluatedParty, evaluated);
+      verifyCompositeSignature(record);
+      assert.equal(chain.blockOf(tx.hash), height + i * 2);
+      assert.equal(chain.getTxByHash(tx.hash).status, 'confirmed');
+    }
+    assert.equal(chain.head, height + 3);
     assertNotWritten(world, ['Agreement', 'FinalityCommitmentRecord', 'native', 'SettlementEvidence', 'Deliverable']);
     assert.deepEqual(world.nativeSignatures, []);
-    assert.equal(world.prompts.length, before);
     const current = await service.portalOperation(operationId, token);
     assert.equal(current.status, 'agreement_pending');
     assert.ok(!current.state.protocol.contextAcceptance?.resolved);
@@ -464,7 +475,10 @@ async function purchase(t) {
       ({ operation } = await service.protocolRecheck(auth));
     }
     const { stage, agreement } = operation.state.protocol;
-    assert.equal(stage, 'seller-committed');
+    if (stage !== 'seller-committed') {
+      const { outcome, causeCode } = operation.state.protocol.attempts?.at(-1) ?? {};
+      throw Object.assign(new Error(), { code: ['not committed', stage, operation.state.protocol.sellerSuspension?.cause, outcome, causeCode].filter(Boolean).join(' ') });
+    }
     assert.equal(operation.status, 'awaiting_approval');
     const { artifact } = agreement;
     assert.equal(artifact.jobId, jobId);

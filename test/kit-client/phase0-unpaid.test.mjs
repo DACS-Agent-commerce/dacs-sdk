@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { TP1_PROFILE_REVISIONS } from '@kynesyslabs/dacs/wire';
 import { assertBuyerStoreReady } from '../../packages/dacs-client/src/wallet/durable-journal.mjs';
-import { directory, edit, inspect, paths, refusal, state } from '../../packages/dacs-client/test/helpers/purchase-start-files.mjs';
+import { digest, directory, edit, inspect, paths, state } from '../../packages/dacs-client/test/helpers/purchase-start-files.mjs';
 import { buildWriter, copyStore, program } from './profile-build.mjs';
 
 const PHASE0 = 'b38fa65c9d592700d52a9a57b3bf89bdd1c6e14b';
@@ -23,12 +23,14 @@ test('an unpaid order of phase 0 keeps its place until it ends, then the next pu
         assert.equal(typeof await assertBuyerStoreReady(...paths(join(root, 'buyer'))), 'function');
       }
     });
-    if (stage !== 'prepared') await t.test('a seller signature without its signed record stays held', c => {
+    if (stage !== 'prepared') await t.test('the seller start leaves a signature without its signed record to the reader of an ordinary order', c => {
       const copy = copyStore(c, root), file = state(join(copy, 'seller'));
       const row = edit(file, db => db.prepare('SELECT * FROM seller_jobs').get());
       edit(file, db => db.exec('DELETE FROM seller_jobs'));
-      for (let i = 0; i < 2; i++) assert.throws(() => startSeller(copy), refusal);
-      // It ends when the original record is back.
+      // The start check holds two-sided orders only; phase 0 has none.
+      const before = digest(copy);
+      for (let i = 0; i < 2; i++) startSeller(copy);
+      assert.deepEqual(digest(copy), before);
       edit(file, db => db.prepare(`INSERT INTO seller_jobs (${Object.keys(row)}) VALUES (${Object.keys(row).map(() => '?')})`).run(...Object.values(row)));
       startSeller(copy);
     });
@@ -42,6 +44,7 @@ test('an unpaid order of phase 0 keeps its place until it ends, then the next pu
       program(writer, cancelled, 'free-cancel', stage);
       program(writer, cancelled, 'next', stage);
       program(writer, copyStore(c, root), 'free-expire', stage);
+      if (ways.includes('claim')) program(writer, copyStore(c, root), 'free-claim', stage);
     });
   });
 });

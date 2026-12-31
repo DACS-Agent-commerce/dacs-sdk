@@ -336,34 +336,71 @@ function mismatch(field) {
   };
 }
 
-test('the purchase start accepts only the network, profile and seller signature it can check', async t => {
+const twoSidedTerms = () => set(termsFor(), 'protocol.partyCheck', 'two-sided');
+function simulatedTerms(terms = termsFor()) {
+  terms.domain.mode = 'simulated-fixture';
+  terms.protocol.profile = FIXTURE_PROFILE;
+  delete terms.protocol.transportBinding;
+  return terms;
+}
+
+test('a two-sided purchase start accepts only the network, profile and seller signature it can check', async t => {
   const names = ['network', 'domain.network', 'protocol.transportBinding.network'];
   const chains = ['domain.chainIdentity', 'protocol.transportBinding.chainIdentity'];
   for (const paths of [names, chains, ...[...names, ...chains, 'rail', 'domain.rail'].map(key => [key])]) {
-    const terms = termsFor();
+    const terms = twoSidedTerms();
     for (const path of paths) set(terms, path, chains.includes(path) ? 'c'.repeat(64) : marker);
     await assert.rejects(buildIntent(startFor(listing, terms)), mismatch('network'), paths.join());
   }
-  const simulated = termsFor();
-  simulated.domain.mode = 'simulated-fixture';
-  simulated.protocol.profile = FIXTURE_PROFILE;
-  delete simulated.protocol.transportBinding;
-  await assert.rejects(buildIntent(startFor(listing, simulated)), mismatch('network'));
+  await assert.rejects(buildIntent(startFor(listing, simulatedTerms(twoSidedTerms()))), mismatch('network'));
   for (const path of ['profile', 'protocol.profile']) {
-    await assert.rejects(buildIntent(startFor(listing, set(termsFor(), path, marker))), mismatch('profile'));
+    await assert.rejects(buildIntent(startFor(listing, set(twoSidedTerms(), path, marker))), mismatch('profile'));
   }
   const forged = set(structuredClone(listing), 'pricing.price.amount', '35');
-  for (const input of [startFor(forged), startFor(kit.data, termsFor()), startFor(listing, set(termsFor(), 'listing.contentHash', '0'.repeat(64)))]) {
+  for (const input of [startFor(forged, twoSidedTerms()), startFor(kit.data, termsFor()), startFor(forged, termsFor()), startFor(listing, set(termsFor(), 'listing.contentHash', '0'.repeat(64)))]) {
     await assert.rejects(buildIntent(input), mismatch('listing'));
   }
   const decode = t.mock.method(globalThis, 'atob');
-  await assert.rejects(buildIntent({ ...startFor(), verify: undefined }), mismatch('listing'));
+  // Only a two-sided purchase needs the check of the seller's signature. An ordinary one compares the Listing hash, as in Phase 0.
+  await assert.rejects(buildIntent({ ...startFor(listing, twoSidedTerms()), verify: undefined }), mismatch('listing'));
+  assert.ok((await buildIntent({ ...startFor(listing, termsFor()), verify: undefined })).draft);
+  assert.ok((await buildIntent(startFor(forged))).draft);
   assert.equal(decode.mock.callCount(), 0);
-  assert.ok((await buildIntent(startFor())).draft);
+  assert.ok((await buildIntent(startFor(listing, twoSidedTerms()))).draft);
+});
+
+test('an ordinary purchase start accepts the test profiles and networks of Phase 0', async () => {
+  const other = termsFor();
+  for (const path of ['network', 'domain.network', 'protocol.transportBinding.network']) set(other, path, 'test-network');
+  for (const path of ['domain.chainIdentity', 'protocol.transportBinding.chainIdentity']) set(other, path, 'c'.repeat(64));
+  const intent = await buildIntent(startFor(listing, set(other, 'profile', 'older-profile')));
+  assert.deepEqual([intent.network.name, intent.network.chainIdentity, 'partyCheck' in intent], ['test-network', 'c'.repeat(64), false]);
+
+  const start = { ...startFor(listing, simulatedTerms()), verify: undefined };
+  const simulated = await buildIntent(start);
+  assert.deepEqual([simulated.profile, simulated.network.chainIdentity, simulated.writes], ['fixture', null, []]);
+  assert.match(describeIntent(simulated), /^Network: demos-testnet · demos-native:DEM \(SIMULATED fixture chain\)$/m);
+  const changed = { ...start, start: { ...start.start, listing: { ...listing, listingVersion: 2 } } };
+  await assert.rejects(buildIntent(changed), mismatch('listing'));
+
+  for (const [path, value] of [['domain.network', marker], ['protocol.transportBinding.network', marker], ['rail', marker], ['domain.rail', marker],
+    ['domain.chainIdentity', 'c'.repeat(64)], ['protocol.transportBinding.chainIdentity', 'c'.repeat(64)]]) {
+    await assert.rejects(buildIntent(startFor(listing, set(termsFor(), path, value))), mismatch('network'), path);
+  }
+  await assert.rejects(buildIntent(startFor(listing, set(termsFor(), 'protocol.profile', marker))), mismatch('profile'));
+});
+
+test('an ordinary purchase start shows the Phase 0 text', async () => {
+  const dialog = describeIntent(await buildIntent(startFor()));
+  const lines = dialog.split('\n');
+  assert.ok(lines.includes(`Listing: ${listing.listingId}, version 1`));
+  assert.ok(lines.includes(`Network: demos-testnet · demos-native:DEM · chain ${chainIdentity} (explicit independently supplied source pin; single node, finality not established)`));
+  assert.ok(lines.includes('Price: 34 DEM (34000000000 OS), paid later in a separate approval'));
+  assert.doesNotMatch(dialog, /The site supplies|credentials|fixed in this page/);
 });
 
 test('the purchase start shows the Agreement that will be signed', async () => {
-  const intent = await buildIntent(startFor());
+  const intent = await buildIntent(startFor(listing, twoSidedTerms()));
   const draft = intent.draft.value;
   const dialog = describeIntent(intent);
   const other = { ...intent, listing: {}, price: {}, seller: {}, network: {}, job: marker,

@@ -13,6 +13,7 @@ import { canonicalize, isCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_LIMITS, isWirePayload, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { addressForClaim, claimForAddress, decodeSignature } from './demos-claims.mjs';
+import { twoSidedChallenge } from './seller-challenge-ledger.mjs';
 import { twoSidedProfile } from './session-admission.mjs';
 import { deepFreeze } from '../util/plain-values.mjs';
 import { SELLER_CONTEXT_SCOPE_KEYS, SellerTransportError, sellerContextScopeHash, sellerStoreInternals } from './seller-transport-auth.mjs';
@@ -751,12 +752,13 @@ export function sellerSessionStore(internals) {
     if (!isOpenTransaction(tx) || !isCanonicalJobId(jobId) || !isHash(nonce) || !isClaim(seller) || !isClaim(buyer) || !isHash(contextScopeHash)
       || !isRequestId(consumedBy)) requestInvalid();
     const use = useRow.get(jobId, nonce);
-    const issued = ledgerNonce.get(nonce);
-    if (issued?.state !== 'issued' || issued.jobId !== jobId || issued.buyer !== buyer || issued.challengeScopeHash !== contextScopeHash) conflict();
+    // The ledger's own state and a readable clock are asked for a two-sided start alone.
+    const twoSided = twoSidedChallenge(db, jobId), issued = ledgerNonce.get(nonce);
+    if (twoSided && (issued?.state !== 'issued' || issued.jobId !== jobId || issued.buyer !== buyer || issued.challengeScopeHash !== contextScopeHash)) conflict();
     if (use?.state !== 'issued' || use.seller !== seller || use.buyer !== buyer || use.contextScopeHash !== contextScopeHash) conflict();
     if (!liveClaim(tx.readSession(jobId), use.claim)) conflict();
     const time = now();
-    if (!uint(time)) refuse('peer_clock_invalid', 503);
+    if (twoSided && !uint(time)) refuse('peer_clock_invalid', 503);
     if (use.nonceExpiresAt <= time || consumeUse.run(consumedBy, jobId, nonce, use.revision).changes !== 1) conflict();
     return Object.freeze({ nonceExpiresAt: use.nonceExpiresAt, bootstrapRequestId: use.bootstrapRequestId });
   };

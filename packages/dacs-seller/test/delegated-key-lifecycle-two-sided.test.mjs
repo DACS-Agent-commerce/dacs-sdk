@@ -2,28 +2,21 @@
 // startup and periodic sweep, shutdown, the host's key copy and the private handle the host gives its own routes.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fork, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
-import { copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { sha256Hex } from '@kynesyslabs/dacs';
-import { wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
-import { staleSetupReason } from '../../../scripts/prepare-seller-consumer.mjs';
-import { sellerDelegatedKeyInternals, sellerDelegatedKeyProbe, validateDelegatedSessions } from '../src/dacs/seller-delegated-keys.mjs';
-import { listingPin } from '../src/dacs/purchase-protocol.mjs';
-import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
-import { createSellerTransportStore } from './helpers/bound-transport-store.mjs';
-import { createOperatorBuyerAccess } from '../src/devnet-demo/buyer-access.mjs';
-import { SELLER_STATE_LOCK_FILE } from '../src/devnet-demo/seller-state-lock.mjs';
-import { KEY, LIFETIME_MS, NOW, OTHER_KEY, PIN, buyer, builtinCalls, custodyWorld, delegatedHostWorld, fileBytes, jobOf, keyRows, openDelegatedRequest,
-  reportRows, requestFor, seller, transportPath, wireSignerFor, withDatabase } from './helpers/delegated-custody-fixture.mjs';
-import { testWallet } from './helpers/protocol-fixture.mjs';
 
-const WORKER = fileURLToPath(new URL('./helpers/delegated-custody-worker.mjs', import.meta.url));
-const INSTALLED_RUN_TIMEOUT_MS = 120_000;
+import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+// The two-sided build must be in place before any part of the SDK is loaded.
+await import(new URL('../../../test/wire/privateProfile.mjs', import.meta.url).href);
+const { sha256Hex } = await import('@kynesyslabs/dacs');
+const { wireEnvelopeSigningBytes } = await import('@kynesyslabs/dacs/wire');
+const { sellerStoreInternals } = await import('../src/dacs/seller-transport-auth.mjs');
+const { SELLER_STATE_LOCK_FILE } = await import('../src/devnet-demo/seller-state-lock.mjs');
+const { LIFETIME_MS, NOW, PIN, buyer, builtinCalls, custodyWorld, fileBytes, jobOf, keyRows, openDelegatedRequest, requestFor, transportPath, wireSignerFor } = await import('./helpers/delegated-custody-fixture.mjs');
+const { testWallet } = await import('./helpers/protocol-fixture.mjs');
+
 const OTHER_BUYER = testWallet(13).claim, OTHER_SELLER = testWallet(14).claim;
-const PROOF_UNAVAILABLE = 'seller_session_retirement_proof_unavailable', RETIREMENT_FAILED = 'seller_session_retirement_failed';
+
 const refusal = (code, status) => (error) => error?.code === code && (status === undefined || error.status === status) && error.cause === undefined;
 const stoppedRefusal = refusal('seller_stopped', 503);
 const invalidRequest = refusal('seller_session_request_invalid', 400);
@@ -169,6 +162,4 @@ test('the private key handle signs and seals only for a live row under the curre
 });
 
 // True when `path` resolves above this repository's root.
-function relativePathIsOutside(path) {
-  return !realpathSync(path).startsWith(realpathSync(fileURLToPath(new URL('../../../', import.meta.url))));
-}
+

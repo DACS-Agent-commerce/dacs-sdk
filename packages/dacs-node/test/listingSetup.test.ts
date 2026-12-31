@@ -1,30 +1,47 @@
 import { generateKeyPairSync, sign } from "node:crypto";
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ListingDraft } from "@kynesyslabs/dacs/artifacts";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-const authenticated = vi.hoisted(() => ({ value: true }));
-vi.mock("@kynesyslabs/dacs", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@kynesyslabs/dacs")>()),
-  isAuthenticatedRailDefinition: () => authenticated.value,
-  getAuthenticatedRailProvenance: () => authenticated.value ? { registryVersion: 1 } : null,
-}));
+const authenticated = { value: true };
 
-import { rawPublicKey, signedBytes } from "@kynesyslabs/dacs/crypto";
-import { demosAgentClaimRef, identityBundleHash } from "@kynesyslabs/dacs/identity";
-import { isListing, type ListingDraft } from "@kynesyslabs/dacs/artifacts";
-import { canonicalize, contentHash } from "@kynesyslabs/dacs/canonical";
+async function loadListingBuild(phaseOneWire: boolean) {
+  vi.resetModules();
+  vi.doMock("../../../src/wire/revision.js", () => ({ phaseOneWire }));
+  vi.doMock("@kynesyslabs/dacs", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("@kynesyslabs/dacs")>()),
+    isAuthenticatedRailDefinition: () => authenticated.value,
+    getAuthenticatedRailProvenance: () => authenticated.value ? { registryVersion: 1 } : null,
+  }));
+  const { TWO_SIDED_BUILD } = await import("../src/twoSidedBuild.js");
+  const { rawPublicKey, signedBytes } = await import("@kynesyslabs/dacs/crypto");
+  const { demosAgentClaimRef, identityBundleHash } = await import("@kynesyslabs/dacs/identity");
+  const { isListing } = await import("@kynesyslabs/dacs/artifacts");
+  const { canonicalize, contentHash } = await import("@kynesyslabs/dacs/canonical");
+  const { createDacsListingSetupExecutorV1, prepareDacsListingSetupV1 } = await import("../src/listingSetup.js");
+  return {
+    TWO_SIDED_BUILD, rawPublicKey, signedBytes, demosAgentClaimRef, identityBundleHash, isListing,
+    canonicalize, contentHash, createDacsListingSetupExecutorV1, prepareDacsListingSetupV1,
+  };
+}
 
-import {
-  createDacsListingSetupExecutorV1,
-  prepareDacsListingSetupV1,
-} from "../src/listingSetup.js";
+// Load TP-1 last so the recovery cases also import their stores under TP-1.
+const twoSided = await loadListingBuild(true);
+const ordinary = await loadListingBuild(false);
+const { createDacsListingSetupExecutorV1, prepareDacsListingSetupV1 } = ordinary;
+
+beforeAll(() => {
+  expect(twoSided.TWO_SIDED_BUILD).toBe(true);
+  expect(ordinary.TWO_SIDED_BUILD).toBe(false);
+});
 
 const PAYEE = `0x${"2".repeat(40)}`;
 const ASSET = `0x${"3".repeat(40)}`;
 const RESOURCE = "https://seller.example/buy";
 const LISTING_REF = `stor-${"4".repeat(40)}`;
 
-function fixture() {
+function fixture(build = ordinary) {
+  const { rawPublicKey, signedBytes, demosAgentClaimRef, identityBundleHash } = build;
   const sellerKeys = generateKeyPairSync("ed25519");
   const buyerKeys = generateKeyPairSync("ed25519");
   const publicKey = rawPublicKey(sellerKeys.publicKey);
@@ -355,8 +372,9 @@ describe("guarded Listing setup", () => {
   });
 
   /** The fixture with a signer that counts its calls, and its draft padded in an extension to `bytes` canonical bytes. */
-  function countingFixture(bytes?: number) {
-    const value = fixture();
+  function countingFixture(build: typeof ordinary, bytes?: number) {
+    const { canonicalize, prepareDacsListingSetupV1 } = build;
+    const value = fixture(build);
     const signComponent = vi.fn(value.seller.signComponent);
     const seller = { ...value.seller, signComponent };
     const draft = value.draft as Record<string, unknown>;
@@ -383,14 +401,14 @@ describe("guarded Listing setup", () => {
   }
 
   it("prepares a draft of 16,384 canonical bytes with one signature for the Listing and one for its preflight", async () => {
-    const { signComponent, prepare } = countingFixture(16_384);
+    const { signComponent, prepare } = countingFixture(twoSided, 16_384);
     const { listing } = await prepare();
-    expect(isListing(listing)).toBe(true);
+    expect(twoSided.isListing(listing)).toBe(true);
     expect(signComponent).toHaveBeenCalledTimes(2);
   });
 
   it("refuses a draft of 16,385 canonical bytes before it asks the signer or reads the history", async () => {
-    const { value, signComponent, prepare } = countingFixture(16_385);
+    const { value, signComponent, prepare } = countingFixture(twoSided, 16_385);
     await expect(prepare()).rejects.toMatchObject({
       name: "DacsListingSetupError",
       reasonCode: "listing-candidate-too-large",
@@ -403,14 +421,15 @@ describe("guarded Listing setup", () => {
   });
 
   it.each(["an oversized draft", "another seller"])("executes no signature for a prepared Listing with %s", async (change) => {
-    const { value, seller, draft, signComponent, prepare } = countingFixture();
+    // The pre-sign check belongs to the two-sided profile.
+    const { value, seller, draft, signComponent, prepare } = countingFixture(twoSided);
     const prepared = await prepare();
     signComponent.mockClear();
-    const executor = createDacsListingSetupExecutorV1({
+    const executor = twoSided.createDacsListingSetupExecutorV1({
       prepared: change === "an oversized draft"
         ? { ...prepared, draft: { ...draft, futureOptionalMetadata: "x".repeat(16_384) } as never }
         : prepared,
-      seller: (change === "another seller" ? { ...seller, authority: fixture().seller.authority } : seller) as never,
+      seller: (change === "another seller" ? { ...seller, authority: fixture(twoSided).seller.authority } : seller) as never,
       rail: value.rail as never,
       discovery: { publishActive: vi.fn() },
     });
@@ -433,11 +452,56 @@ describe("guarded Listing setup", () => {
     expect(value.adapter.anchorWriteOnce).not.toHaveBeenCalled();
   });
 
-  it("signs, reads and writes nothing for a draft whose identity carries a session nonce", async () => {
+  it("goes on with an ordinary draft whose identity carries a session nonce", async () => {
     const value = fixture();
+    const identity: Record<string, unknown> = { ...value.draft.seller.identity };
+    delete identity.signature;
+    const draft = { ...value.draft, seller: { ...value.draft.seller, identity: { ...identity, sessionNonce: "ab".repeat(32) } } };
+    const listing = { ...draft, signature: { algorithm: "ed25519", signer: value.seller.authority, value: Buffer.alloc(64).toString("base64url") } };
+    const plan = { kind: "setup", listingContentHash: ordinary.contentHash(listing as unknown as Record<string, unknown>) };
+    const executor = createDacsListingSetupExecutorV1({
+      prepared: { draft, listing, plan } as never,
+      seller: value.seller as never,
+      rail: value.rail as never,
+      discovery: { publishActive: vi.fn() },
+    });
+    // The placeholder signature stops it at the next check, after the session nonce was accepted.
+    await expect(executor({ plan: plan as never, consent: {} as never, fence: {} as never })).resolves.toMatchObject({
+      reasonCode: "listing-setup-publication-mismatch",
+    });
+  });
+
+  it("asks the signer for an oversized prepared draft without the two-sided profile, as in Phase 0, and publishes nothing", async () => {
+    const { value, seller, draft, signComponent, prepare } = countingFixture(ordinary);
+    const prepared = await prepare();
+    signComponent.mockClear();
+    const executor = createDacsListingSetupExecutorV1({
+      prepared: { ...prepared, draft: { ...draft, futureOptionalMetadata: "x".repeat(16_384) } as never },
+      seller: seller as never,
+      rail: value.rail as never,
+      discovery: { publishActive: vi.fn() },
+    });
+    await expect(executor({
+      plan: prepared.plan,
+      consent: {} as never,
+      fence: {
+        mode: "perform",
+        effectId: prepared.plan.effectId,
+        planHash: prepared.plan.planHash,
+        generation: 1,
+        idempotencyKey: "setup",
+        assertCurrent: async () => undefined,
+      },
+    })).resolves.toMatchObject({ status: "operator-action" });
+    expect(signComponent).toHaveBeenCalledOnce();
+    expect(value.adapter.anchorWriteOnce).not.toHaveBeenCalled();
+  });
+
+  it("signs, reads and writes nothing for a two-sided draft whose identity carries a session nonce", async () => {
+    const value = fixture(twoSided);
     const signComponent = vi.fn(value.seller.signComponent);
     const seller = { ...value.seller, signComponent };
-    const prepare = (draft: object) => prepareDacsListingSetupV1({
+    const prepare = (draft: object) => twoSided.prepareDacsListingSetupV1({
       draft,
       buyerAuthority: value.buyerAuthority,
       seller: seller as never,
@@ -460,10 +524,10 @@ describe("guarded Listing setup", () => {
     const listing = withNonce(prepared.listing);
     const plan = {
       ...prepared.plan,
-      listingContentHash: contentHash(listing as unknown as Record<string, unknown>),
+      listingContentHash: twoSided.contentHash(listing as unknown as Record<string, unknown>),
     };
     const publishActive = vi.fn();
-    const executor = createDacsListingSetupExecutorV1({
+    const executor = (build: typeof ordinary) => build.createDacsListingSetupExecutorV1({
       prepared: { draft: withNonce(prepared.draft), listing, plan } as never,
       seller: seller as never,
       rail: value.rail as never,
@@ -476,7 +540,7 @@ describe("guarded Listing setup", () => {
       reasonCode: "listing-candidate-session-nonce",
     });
     const assertCurrent = vi.fn(async () => undefined);
-    await expect(executor({
+    const run = (build: typeof ordinary) => executor(build)({
       plan: plan as never,
       consent: {} as never,
       fence: {
@@ -487,7 +551,8 @@ describe("guarded Listing setup", () => {
         idempotencyKey: "setup",
         assertCurrent,
       },
-    })).resolves.toEqual({
+    });
+    await expect(run(twoSided)).resolves.toEqual({
       status: "operator-action",
       reasonCode: "listing-candidate-session-nonce",
     });
@@ -496,6 +561,10 @@ describe("guarded Listing setup", () => {
     expect(value.adapter.scanOwnAnchorsByNamePrefix).not.toHaveBeenCalled();
     expect(value.adapter.anchorWriteOnce).not.toHaveBeenCalled();
     expect(publishActive).not.toHaveBeenCalled();
+    // Without the two-sided profile the executor signs the draft again and goes on, as in Phase 0.
+    // This Listing was signed without the nonce, so the comparison that follows refuses it.
+    expect(await run(ordinary)).toMatchObject({ reasonCode: "listing-setup-publication-mismatch" });
+    expect(signComponent).toHaveBeenCalledOnce();
   });
 
   it("rejects a rail whose authenticated provenance has been lost", async () => {

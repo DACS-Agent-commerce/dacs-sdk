@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -13,6 +13,7 @@ const { sweepCommitments, trackCommitments } = await import('../src/devnet-demo/
 const { watchUnpaidCommitments } = await import('../src/devnet-demo/unpaid-commitment.mjs');
 const { scriptedChain, WINDOW_BUILD } = await import('./helpers/asked-line-world.mjs');
 const { createSellerTransportStore } = await import('./helpers/bound-transport-store.mjs');
+const { buyerAdmission, saveBuyerAdmission, settledStart } = await import('./helpers/two-sided-order.mjs');
 const { FIXTURE_PROFILE } = await import('./helpers/wire-authority-fixture.mjs');
 const { accountingFixture, BUYER, JOB, JOB2, PIN, SELLER, T0 } = await import('./helpers/reservation-accounting-fixture.mjs');
 
@@ -23,9 +24,10 @@ const proposal = { status: 200, text: '{"proposal":"kept"}' };
 // The store tests also exercise the accounting port independently of the disk wire journal.
 function accountingPort(t, options) {
   const dir = mkdtempSync(join(tmpdir(), 'TEST-job-count-'));
+  mkdirSync(join(dir, 'transport'), { mode: 0o700 });
   let time = T0, sequence = 0;
   const now = () => time, profile = FIXTURE_PROFILE, proposals = new Map();
-  const open = () => createSellerTransportStore({ path: join(dir, 'transport.sqlite'), now, ...options });
+  const open = () => createSellerTransportStore({ path: join(dir, 'transport', 'transport.sqlite'), now, ...options });
   let store = open();
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
   const payload = change => ({ version: '1', kind: 'request', method: 'POST', path: paths.proposals, buyer, seller, listingPin: PIN,
@@ -68,7 +70,7 @@ async function shop(t, fixture = accountingPort) {
     return f.inspect ? f.inspect(target) : inspectWireOperation(f.journal, target);
   }
   const f = await fixture(t, {
-    maxJobs: 1, transportSubdir: 'transport', keepsPurchase: () => true,
+    buyerAdmission, maxJobs: 1, transportSubdir: 'transport', keepsPurchase: () => true,
     holdsPayment: () => false, retainsOrder: () => true, retainsUnfinishedWork: () => false,
     contextSessionState: ({ jobId }) => orders.has(jobId) ? 'aborted-by-self' : null,
     retainsCommitmentWork: job => orders.has(job) && !watch.ended(job),
@@ -79,26 +81,30 @@ async function shop(t, fixture = accountingPort) {
   });
   const { profile } = f.payload();
   const agent = { durableSessionOf: job => orders.get(job), retainsPaymentWork: () => false, holdsRecordedPayment: () => false };
-  const admissionRecord = jobId => ({ jobId, seller, buyer, state: 'settled', admittedAt: T0, contextOutcome: 'success' });
+  const orderOf = jobId => ({ jobId, seller, buyer, listingPin: PIN, profile });
+  const admissionRecord = jobId => settledStart(orderOf(jobId), T0);
   function open() {
     const { db, closeUnpaidOrder } = sellerStoreInternals(f.store());
     watch = watchUnpaidCommitments({ agent, db, admissionRecord, inspectOperation, profile, seller, now: f.now, held: () => true });
     closeUnpaidOrder(watch.lineFor);
-    const session = { address: SELLER.address, artifactJournal: artifacts, transport: { pins, journal: { entries: async () => [] } } };
+    const session = { address: SELLER.address, artifactJournal: artifacts, transport: { pins, journal: { entries: async () => [], get: async () => undefined } } };
     trackCommitments({ session, claim: seller, chain: node.proof, stateLock: { held: () => true } });
   }
   open();
   const reserve = async (jobId, agreementHash) => f.reserve(await f.admit(f.payload({ jobId, agreementHash })));
   async function retire(jobId) {
-    const agreement = { jobId, parties: [{ role: 'buyer', primaryClaim: buyer }, { role: 'seller', primaryClaim: seller }],
+    const agreement = { jobId, listingRef: PIN, parties: [{ role: 'buyer', primaryClaim: buyer }, { role: 'seller', primaryClaim: seller }],
       terms: { payoutBindings: [{ payeeAddress: SELLER.address }], price: { amount: '1', currency: 'DEM' }, deadline } };
     const agreementHash = contentHash(agreement), record = { jobId, agreementHash }, logicalAddress = 'dacs3:commit:' + jobId;
+    // The opening must precede the proposal. The settled Vet operation
+    // continues to identify this order after its signed copy retires.
+    saveBuyerAdmission(f.store(), orderOf(jobId), T0);
     const effect = await reserve(jobId, agreementHash);
     assert.equal(effect.state, 'new');
     if (f.complete) f.complete(effect, proposal);
     else completeWireEffect(f.journal, effect, proposal);
     const { db, transaction, retireSlots } = sellerStoreInternals(f.store());
-    const admission = { ...admissionRecord(jobId), listingPin: PIN, cleanup: { releasePending: false, holdCall: 'none', cause: null } };
+    const admission = { ...admissionRecord(jobId), cleanup: { releasePending: false, holdCall: 'none', cause: null } };
     transaction(() => {
       db.prepare("INSERT INTO kit_context_admissions VALUES (?, ?, ?, 'settled', 1, ?)").run(jobId, buyer, T0, JSON.stringify(admission));
       f.store().boundCapacity.allocateWithin(admission);

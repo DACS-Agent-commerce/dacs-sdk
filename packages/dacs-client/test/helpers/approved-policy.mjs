@@ -6,7 +6,7 @@ export const approved = globalThis.approvedPolicies ??= [];
 registerHooks({ load(url, context, next) {
   const result = next(url, context);
   if (!url.endsWith('/ingress/v1/contract/compatibility.js')) return result;
-  const empty = 'APPROVED_POLICY_DIGESTS = Object.freeze([])', source = String(result.source);
+  const empty = 'APPROVED_POLICY_DIGESTS = Object.freeze([])', source = typeof result.source === 'string' ? result.source : Buffer.from(result.source).toString('utf8');
   assert.equal(source.split(empty).length, 2, 'the product approves no policy record');
   return { ...result, source: source.replace(empty, 'APPROVED_POLICY_DIGESTS = globalThis.approvedPolicies') };
 } });

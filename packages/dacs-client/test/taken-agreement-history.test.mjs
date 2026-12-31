@@ -238,7 +238,8 @@ function successor(binding, programNameFor) {
 test('closed take stays provable through a second purchase at the same nonce, including reopen at every step', async () => {
   const a = fixture(), { rows, expected } = a, b = successor();
   // The slot survives updates at its old sequence. B's per-hash intent and signed history are new.
-  rows.set(b.wallet, { signedTransaction: { content: { nonce: 6, to: 'previous' } } });
+  const prevContent = { type: 'native', nonce: 6, to: 'previous' }, prevHash = sha256Hex(JSON.stringify(prevContent));
+  rows.set(b.wallet, { hash: prevHash, nonce: 6, signedTransaction: { content: prevContent, hash: prevHash, signature: { type: 'ed25519', data: 'b'.repeat(128) } } });
   await retire(a);
   await locked(handle(rows).journal, async history => {
     const check = async step => {
@@ -494,7 +495,7 @@ function signedEnd(b, failed) {
     : { ...b.issued, stage: 'never-included', retirement: { reason: 'signed-create-ended', proof: { hash, nonce, neverExecuted: true } } };
   const key = 'devnet/native-transfer/' + hash;
   const rows = new Map([[b.planKey, plan], [b.key, call], [b.name + 'signed', b.signed],
-    [key, intent], [lane, structuredClone(intent)], [b.wallet, failed ? { hash, signedTransaction: b.tx } : null]]);
+    [key, intent], [lane, structuredClone(intent)], ...(failed ? [[b.wallet, { hash, signedTransaction: b.tx }]] : [])]);
   return { rows, intent, key, plan };
 }
 
@@ -607,7 +608,8 @@ test('a prior signed end must already have its exact closing proof when A is tak
   // Retirement independently refuses a shared slot still at this number.
   await assert.rejects(retire(a, false, binding), { code: 'agreement_handoff_issued' });
   await recheck(a);
-  a.rows.set(lane, { signedTransaction: { content: { nonce: 8, to: 'another-address' } } });
+  const otherContent = { type: 'native', nonce: 8, to: 'another-address' }, otherHash = sha256Hex(JSON.stringify(otherContent));
+  a.rows.set(lane, { hash: otherHash, nonce: 8, signedTransaction: { content: otherContent, hash: otherHash, signature: { type: 'ed25519', data: 'c'.repeat(128) } } });
   await retire(a, false, binding);
   await recheck(a);
 });

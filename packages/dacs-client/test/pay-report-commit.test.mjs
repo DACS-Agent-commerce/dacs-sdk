@@ -1,9 +1,10 @@
+await import('../../../test/wire/privateProfile.mjs');
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { dirname } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { settlement } from './helpers/settlement-readback.mjs';
+const { settlement } = await import('./helpers/settlement-readback.mjs');
 
 const worker = fileURLToPath(new URL('./fixtures/pay-settlement-cut.mjs', import.meta.url));
 

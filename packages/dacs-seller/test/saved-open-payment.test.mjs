@@ -59,10 +59,16 @@ test('a sweep recovers only the accepted direct payment and later the next deliv
   await sweep();
   assert.deepEqual(seen, [[JOB, wireBody, input.paymentTx]]);
   keep(JOB2);
-  f.db.prepare('UPDATE kit_purchase_profiles SET profile = ? WHERE job = ?').run('{', JOB2);
-  sweep = restart();
-  await sweep();
-  assert.equal(seen.length, 1, 'a damaged tuple grants nothing');
+  const { modules, ...ordinary } = input.keepProfile, lines = t.mock.method(process.stderr, 'write', () => true);
+  assert.ok(modules);
+  for (const profile of ['{', 'null', JSON.stringify(ordinary)]) {
+    f.db.prepare('UPDATE kit_purchase_profiles SET profile = ? WHERE job = ?').run(profile, JOB2);
+    sweep = restart();
+    await sweep();
+    assert.equal(seen.length, 1, 'a damaged or ordinary tuple grants nothing');
+    assert.equal(lines.mock.calls.some(({ arguments: [text] }) => String(text).includes('open payment was not finished')), false);
+  }
+  lines.mock.restore();
   f.db.prepare('DELETE FROM kit_purchase_profiles WHERE job = ?').run(JOB2);
   keep(JOB2);
   await sweep();

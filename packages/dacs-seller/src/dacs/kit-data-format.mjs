@@ -1,3 +1,4 @@
+import { TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
 // The kit's data-directory format marker (SA-6). A directory that holds no kit
 // state gets the marker first, durably; any other directory must already carry
 // the current one, so state from an older kit format is refused and never migrated.
@@ -47,24 +48,26 @@ function isCurrentMarker(text, enabled) {
 /**
  * Checks the format of the kit's data directory, writing the marker first when the directory holds
  * no `seller/`, `transport/` or `wire-journal/`. The marker is published whole (synced file, link,
- * synced directory), through `sync` (DURABLE_SYNC by default). An unset `commitOnSignature` keeps the
+ * synced directory), through `sync` (DURABLE_SYNC by default). In two-sided mode an unset `commitOnSignature` keeps the
  * saved choice on an existing directory and defaults to false on a new one. Switching an existing
  * directory from false to true replaces the marker atomically once, forward only (under the caller's
  * folder lock); switching from true to false is refused with `commit_on_signature_invalid`.
- * Returns the effective boolean `commitOnSignature` setting.
+ * An ordinary build only knows the original marker: it resolves undefined and refuses a saved choice as `unknown-format`.
  * Throws an Error with code `kit_store_format_unsupported` and a `reason`: `missing-marker` (state
  * without a marker), `unknown-format` (another, malformed or non-regular marker) or `unreadable`
  * (an entry that cannot be inspected or read; the error is its `cause`). Nothing else is migrated.
  */
 export async function assertKitDataFormat(dataDirectory, sync = DURABLE_SYNC, commitOnSignature) {
-  if (commitOnSignature !== undefined && typeof commitOnSignature !== 'boolean') {
+  const directed = TP1_PROFILE_REVISION !== 'TP-1';
+  if (directed && commitOnSignature !== undefined && typeof commitOnSignature !== 'boolean') {
     throw Object.assign(new TypeError('commitOnSignature must be boolean'), { code: 'commit_on_signature_invalid' });
   }
   const marker = await readMarker(dataDirectory);
   if (marker !== null) {
     const savedOn = isCurrentMarker(marker, true);
     const savedOff = isCurrentMarker(marker, false);
-    if (!savedOn && !savedOff) throw refuse('unknown-format', `${MARKER_FILE} names another format than ${KIT_DATA_FORMAT}`);
+    if (!savedOff && !(directed && savedOn)) throw refuse('unknown-format', `${MARKER_FILE} names another format than ${KIT_DATA_FORMAT}`);
+    if (!directed) return undefined;
     if (commitOnSignature === undefined || commitOnSignature === savedOn) return savedOn;
     if (!commitOnSignature) throw Object.assign(new Error('commitOnSignature differs from the saved setting'), { code: 'commit_on_signature_invalid' });
     assertRigWrite();
@@ -74,8 +77,8 @@ export async function assertKitDataFormat(dataDirectory, sync = DURABLE_SYNC, co
   for (const entry of STATE_ENTRIES) {
     if (await statOrNull(dataDirectory, entry) !== null) throw refuse('missing-marker', `${entry}/ exists without ${MARKER_FILE}: this directory is from an older kit format`);
   }
-  const enabled = commitOnSignature === true;
+  const enabled = directed && commitOnSignature === true;
   assertRigWrite();
   if (!await publishFileExclusive(join(dataDirectory, MARKER_FILE), markerText(enabled), sync)) throw refuse('unknown-format', `${MARKER_FILE} appeared while it was being written`);
-  return enabled;
+  return directed ? enabled : undefined;
 }

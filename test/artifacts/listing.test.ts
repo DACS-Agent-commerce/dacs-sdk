@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   discoverListings,
@@ -577,6 +577,8 @@ const readersAccept = (listing: unknown) => ({
   isListing: isListing(listing),
   readListingArtifact: readListingArtifact(listing) !== null,
 });
+const revision = vi.hoisted(() => ({ phaseOneWire: false }));
+vi.mock("../../src/wire/revision.js", () => revision);
 const ALL_ACCEPT = { isListingEnvelope: true, isListing: true, readListingArtifact: true };
 const ALL_REFUSE = { isListingEnvelope: false, isListing: false, readListingArtifact: false };
 
@@ -619,11 +621,28 @@ describe("Listing size limit measures the form without the top-level signature",
 });
 
 describe("Listing draft size limit", () => {
+  beforeEach(() => { revision.phaseOneWire = true; });
+  afterEach(() => { revision.phaseOneWire = false; });
+
+  it("leaves the size of an ordinary draft to the reader of the signed Listing, as in Phase 0", () => {
+    revision.phaseOneWire = false;
+    expect(isListingDraft(unsigned(listingWithUnsignedOctets(LISTING_SIZE_LIMIT + 1)))).toBe(true);
+    expect(readersAccept(listingWithUnsignedOctets(LISTING_SIZE_LIMIT + 1))).toEqual(ALL_REFUSE);
+  });
+
   const unsigned = (listing: Listing): Partial<Listing> => {
     const draft: Partial<Listing> = { ...listing };
     delete draft.signature;
     return draft;
   };
+
+  it("limits the combining marks of a description only in Phase 1", () => {
+    const draft = unsigned(fixture());
+    draft.offering!.description = "x" + "\u0300".repeat(31);
+    expect(isListingDraft(draft)).toBe(false);
+    revision.phaseOneWire = false;
+    expect(isListingDraft(draft)).toBe(true);
+  });
 
   it("accepts a draft of 16,384 octets and refuses one of 16,385", () => {
     expect(isListingDraft(unsigned(listingWithUnsignedOctets(LISTING_SIZE_LIMIT)))).toBe(true);
@@ -651,6 +670,10 @@ const listingSignedAs = (algorithm: string, length: number): Listing => {
 };
 
 describe("Listing signature value limits", () => {
+  // TP-1 leaves the length of the value to the signature verifier (listingValidation.test.ts).
+  beforeEach(() => { revision.phaseOneWire = true; });
+  afterEach(() => { revision.phaseOneWire = false; });
+
   // 97 characters are never canonical Base64URL, so 98 is the next length after 96.
   it.each([
     ["ed25519", 86, 87],

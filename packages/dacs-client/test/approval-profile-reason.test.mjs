@@ -1,9 +1,11 @@
+import '../../../test/wire/privateProfile.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { api, world } from './helpers/two-sided-service.mjs';
+await import('../../../test/wire/privateProfile.mjs');
+const { api, world } = await import('./helpers/two-sided-service.mjs');
 
 test('approval names the missing profile on repeat and reopen, without blaming the list', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'approval-profile-'));

@@ -1,11 +1,12 @@
+await import('../../../test/wire/privateProfile.mjs');
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { contentHash } from '@kynesyslabs/dacs';
-import { world } from './helpers/payment-proof-world.mjs';
-import { PAYMENT_NODE_ONLY } from '../src/dacs/payment-inclusion.mjs';
+const { contentHash } = await import('@kynesyslabs/dacs');
+const { world } = await import('./helpers/payment-proof-world.mjs');
+const { PAYMENT_NODE_ONLY } = await import('../src/dacs/payment-inclusion.mjs');
 
 const report = { text: 'saved delivery' }, payloadHash = contentHash(report);
 const txHash = 'a'.repeat(64);

@@ -30,6 +30,7 @@ import {
 } from "../canonical/index.js";
 import { signedBytes, type DomainSeparator } from "../crypto/index.js";
 import { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
+import { phaseOneWire } from "../wire/revision.js";
 import { finalityCommitmentAddress } from "../negotiate/commitment.js";
 import { deliveryBlockIsInOrder, deliveryReadsAgree, paymentTimeIsInOrder } from "./deliveryBlockOrder.js";
 import {
@@ -1909,8 +1910,11 @@ async function validateEntitlement(
       payload.grantor !== agreement.seller.primaryClaim ||
       !isSafeUint(startsAt) || !isSafeUint(endsAt) ||
       endsAt - startsAt !== spec.durationSec * 1_000 ||
-      startsAt < (paymentObservedAt ?? minimumStartsAt) ||
-      (mode === "prepared" && paymentObservedAt === undefined && startsAt > observedAt) ||
+      // TP-1 refuses every term that is not running. Phase 1 names the case below and keeps the order open.
+      (phaseOneWire
+        ? startsAt < (paymentObservedAt ?? minimumStartsAt) ||
+          (mode === "prepared" && paymentObservedAt === undefined && startsAt > observedAt)
+        : startsAt < minimumStartsAt || startsAt > observedAt || endsAt <= observedAt) ||
       payload.renewable !== spec.renewable ||
       payload.renewalSeq !== 0 || !isComponentSignature(payload.signature) ||
       payload.signature.signer !== agreement.seller.primaryClaim ||
@@ -2615,11 +2619,11 @@ async function verifySignedEvidence(
   deps: SellerFulfilmentDeps,
 ): Promise<{ status: "ok" } | { status: "invalid" | "indeterminate"; reason: string }> {
   let input: Parameters<SellerFulfilmentDeps["verifyEvidenceSignature"]>[0];
-  const signing = signingBytesFor(evidence, "SettlementEvidence", isSettlementEvidence);
-  if (!signing.ok) {
+  const signing = phaseOneWire ? signingBytesFor(evidence, "SettlementEvidence", isSettlementEvidence) : undefined;
+  if (signing?.ok === false) {
     return { status: "indeterminate", reason: `SettlementEvidence cannot be checked (${signing.error.code})` };
   }
-  if (signing.value.recordHash !== evidenceHash) {
+  if (signing && signing.value.recordHash !== evidenceHash) {
     return { status: "indeterminate", reason: "SettlementEvidence does not match its signed scope" };
   }
   let evidenceBefore: string;
@@ -2628,7 +2632,7 @@ async function verifySignedEvidence(
   try {
     input = {
       evidence: structuredClone(evidence),
-      signedBytes: signing.value.bytes,
+      signedBytes: signing?.value.bytes ?? signedBytes(ARTIFACT_SEPARATORS.SettlementEvidence, evidenceHash),
       signature: structuredClone(evidence.signature),
       expectedSigner,
     };
@@ -2852,10 +2856,12 @@ async function publishEvidence(
   let signedScopeCanonical: string;
   let evidenceHash: string;
   try {
-    const signature = { algorithm: evidenceSigner.algorithm, signer: evidenceSigner.signer, value: PLACEHOLDER_SIGNATURE_VALUE };
-    const input = signingBytesFor(evidence, "SettlementEvidence", (value) =>
-      isRecord(value) && isSettlementEvidence({ ...value, signature }));
-    if (!input.ok) throw new TypeError(`SettlementEvidence cannot be signed (${input.error.code})`);
+    if (phaseOneWire) {
+      const signature = { algorithm: evidenceSigner.algorithm, signer: evidenceSigner.signer, value: PLACEHOLDER_SIGNATURE_VALUE };
+      const input = signingBytesFor(evidence, "SettlementEvidence", (value) =>
+        isRecord(value) && isSettlementEvidence({ ...value, signature }));
+      if (!input.ok) throw new TypeError(`SettlementEvidence cannot be signed (${input.error.code})`);
+    }
     signed = await signComponentArtifact(
       evidence,
       ARTIFACT_SEPARATORS.SettlementEvidence,
@@ -3640,12 +3646,12 @@ async function runFulfilmentCoreInner(
 
   /**
    * The answer for an entitlement whose term has not begun or is over by now, asked right before a step that can't be undone.
-   * `endsAt` is there only when the clock says that the term is over.
+   * `endsAt` is there only when the clock says that the term is over. TP-1 doesn't ask the clock again here.
    */
   const accessTermStop = (
     safeToRetryDelivery: boolean,
   ): { stop: SellerFulfilmentInternalResult; endsAt?: number } | undefined => {
-    const endsAt = accessTermEnd(preparedArtifact);
+    const endsAt = phaseOneWire ? accessTermEnd(preparedArtifact) : undefined;
     if (preparedArtifact?.kind !== "deliver-entitlement" || endsAt === undefined) return undefined;
     const { startsAt } = preparedArtifact.cleartextPayload as { startsAt: number };
     const facts = { fulfilmentId: id, safeToRetryDelivery };

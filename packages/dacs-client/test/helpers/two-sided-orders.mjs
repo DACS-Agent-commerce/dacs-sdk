@@ -1,7 +1,8 @@
+import { twoSidedProfile } from './two-sided-order.mjs';
 import assert from 'node:assert/strict';
 import { contentHash, DACS_STANDARD_PIN } from '@kynesyslabs/dacs';
 import { PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION } from '@kynesyslabs/dacs/ingress/v1';
-import { TP1_APPROVED_IDENTITY_RECORD, TP1_PROFILE_ID } from '@kynesyslabs/dacs/wire';
+import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { createTwoSidedVet, joinTwoSidedVet } from '../../src/dacs/two-sided-vet.mjs';
 import { createOwnListStore } from '../../src/host/own-list-store.mjs';
 import { createSqlitePurchaseStore } from '../../src/seams/purchase-store-not-wired.mjs';
@@ -11,7 +12,7 @@ const seller = 'did:demos:agent:' + '4'.repeat(64);
 const job = '01M5YKPJG0248H248H248H248H', second = '01M5YKPJG0248H248H248H248J';
 const { chainIdentity, pinVersion } = TP1_APPROVED_IDENTITY_RECORD;
 const pin = { base: DACS_STANDARD_PIN, revision: PHASE1_PROFILE_REVISION, modules: PHASE1_MODULE_VERSIONS };
-const profile = { id: TP1_PROFILE_ID, ...pin, chainIdentity, pinVersion };
+const profile = twoSidedProfile({ chainIdentity, pinVersion });
 const requirement = { required: [], optional: [] };
 const unused = () => assert.fail('preparation and session checks may not sign records, write or send');
 

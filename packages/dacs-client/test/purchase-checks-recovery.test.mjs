@@ -10,7 +10,7 @@ const hash = n => n.toString(16).padStart(64, '0');
 const genesisHash = hash(9), chain = { genesisHash };
 const release = { genesisHash, height: 725, hash: hash(725), refreshBlocks: [{ height: 720, hash: hash(720) }] };
 const signing = { shardSize: 1, widePoolFrom: 720, commitLock: true };
-const header = number => ({ number, hash: hash(number), contentBytes: JSON.stringify({ validator_set_hash: hash(number) }) });
+const header = number => ({ number, transactions: [], hash: hash(number), contentBytes: JSON.stringify({ validator_set_hash: hash(number) }) });
 registerHooks({ resolve(name, ctx, next) {
   if (ctx.parentURL?.endsWith('/evidence/start.js') || ctx.parentURL?.endsWith('/evidence/payment.js')) {
     const source = name === './releaseBlocks.js' ? 'export const RELEASE_BLOCKS = ' + JSON.stringify([release])
@@ -91,6 +91,39 @@ test('without a release or intact progress a damaged index cannot start a walk',
   const state = await run({ chain: { genesisHash: hash(2) } });
   assert.equal(asks.length, 0);
   assert.equal(state.stopped.reason, 'proof-unverified');
+});
+
+test('the hourly reader reports a starting node, ends its wait before the next hour and stops at once', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { db } = fixture(t, JSON.stringify(good));
+  let asks = 0;
+  const log = [], nodeSource = { async fetch() { asks++; return { complete: false, decision: { reason: 'evidence-unavailable' }, replies: [{ httpStatus: 503 }] }; } };
+  const start = () => startBlockCatchUp({ db, chain, signing, nodeSource, log: reason => log.push(reason.reason) });
+  const pass = async minutes => { for (let i = 0; i < minutes; i++) { await setImmediate(); t.mock.timers.tick(60_000); } await setImmediate(); };
+  const reader = start();
+  try {
+    await pass(5);
+    assert.deepEqual(log, ['node-starting']);
+    await pass(55);
+    assert.deepEqual(log, ['node-starting', 'evidence-unavailable']);
+    assert.equal(reader.state().stopped.reason, 'evidence-unavailable');
+    const ended = asks;
+    await pass(10);
+    assert.equal(asks, ended);
+  } finally { reader.stop(); }
+  const again = start();
+  await pass(2);
+  again.stop();
+  const stopped = asks;
+  await pass(5);
+  assert.equal(asks, stopped);
+});
+
+test('a legacy one-node handoff without progress reads the release and its refresh block on the first walk', async t => {
+  const { purchaseChecks, asks } = fixture(t, null);
+  const result = await purchaseChecks.provePayment({ txHash: hash(123), blockNumber: 727, proofStart: 'one-node' });
+  assert.deepEqual(asks.filter(q => q.ask === 'blocks').map(q => [q.from, q.count]), [[725, 3], [720, 1]]);
+  assert.equal(result.state, 'not-listed');
 });
 
 test('payment lookup refuses a damaged hint, then resumes from checked progress with the correct validator heights', async t => {

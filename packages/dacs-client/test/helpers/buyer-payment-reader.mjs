@@ -22,6 +22,8 @@ registerHooks({
     return next(name, context);
   },
 });
+// Two-sided orders open only in the private build.
+await import('../../../../test/wire/privateProfile.mjs');
 const { world, wallet, payee } = await import('./payment-proof-world.mjs');
 const { simulatedBuyerRecipes } = await import('./simulated-buyer-recipes.mjs');
 const { createProvenChain, PROVEN_NETWORK_RELEASE: release } = await import('../../../../test/kit-client/proven-chain.mjs');

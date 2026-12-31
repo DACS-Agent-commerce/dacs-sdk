@@ -4,11 +4,11 @@ import Database from 'better-sqlite3';
 import { durableFixture } from './helpers/durable-state-fixture.mjs';
 import { buyer, JOB } from './helpers/protocol-fixture.mjs';
 
-test('saved counterparty attempt enforces its place with the switch off and refuses a changed or corrupt row', async t => {
+test('a saved two-sided counterparty attempt enforces its place with the switch off and refuses a changed or corrupt row', async t => {
   const f = await durableFixture(t, { twoSided: false });
   const { store } = f;
   t.after(() => store.close());
-  const a = { jobId: JOB, buyerBundle: { presentedBy: buyer.claim },
+  const a = { twoSidedProfile: true, jobId: JOB, buyerBundle: { presentedBy: buyer.claim },
     demDeliveryContext: { vetMode: 'counterparty' }, signatureCommitmentAttempt: true };
   const b = JOB.slice(0, -1) + 'B';
   const save = row => store.withJob(JOB, () => store.saveSession(row));

@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { finalizeFixedPriceAgreementContributions, fixedPriceAgreementLogicalAddress } from '@kynesyslabs/dacs';
-import { createNativePaymentEvidenceConsumer, NATIVE_PAYMENT_EVIDENCE } from '../src/dacs/native-payment-evidence-consumer.mjs';
-import { contributionVerifier } from '../src/dacs/purchase-protocol.mjs';
-import { SELLER_STATE_SIGNING_DOMAIN } from '../src/dacs/seller-durable-state.mjs';
-import { commitmentFixture } from './helpers/commitment-fixture.mjs';
-import { scriptedDemosNode } from './helpers/native-payment-node.mjs';
-import { JOB, NOW, buyer, fixtureRecord } from './helpers/protocol-fixture.mjs';
-import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
+import { loadRecoveryStart } from './helpers/seller-recovery-profile.mjs';
+
+await loadRecoveryStart();
+const { createNativePaymentEvidenceConsumer, NATIVE_PAYMENT_EVIDENCE } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
+const { contributionVerifier } = await import('../src/dacs/purchase-protocol.mjs');
+const { SELLER_STATE_SIGNING_DOMAIN } = await import('../src/dacs/seller-durable-state.mjs');
+const { commitmentFixture } = await import('./helpers/commitment-fixture.mjs');
+const { scriptedDemosNode } = await import('./helpers/native-payment-node.mjs');
+const { JOB, NOW, buyer, fixtureRecord } = await import('./helpers/protocol-fixture.mjs');
+const { FIXTURE_PROFILE } = await import('./helpers/wire-authority-fixture.mjs');
 
 const rejected = { status: 'rejected', reason: 'demos-transfer-failed' };
 const pending = { status: 'indeterminate', reason: 'demos-pending' };

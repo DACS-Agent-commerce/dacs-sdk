@@ -52,7 +52,7 @@ await durable.withJob(jobId, async session => {
     else {
       assert.equal(step, 'anchor');
       const logicalAddress = 'TEST-anchor-' + jobId, artifact = { jobId };
-      await durable.anchor({ jobId, logicalAddress, artifact, anchors: { write: stop },
+      await durable.anchor({ jobId, logicalAddress, artifact, anchors: { write: stop, read: () => assert.fail('unexpected anchor read') },
         authorize: () => signAnchorWrite(seller.signBytes, logicalAddress, contentHash(artifact)) });
       assert.fail('expected a stop at the anchor write');
     }

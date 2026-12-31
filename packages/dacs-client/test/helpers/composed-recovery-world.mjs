@@ -38,6 +38,7 @@ const { kitEndpointProof } = await import('./kit-endpoint-proof.mjs');
 const { COMPOSED_CONTEXT_AUTHORITY } = await import('./composed-recovery-hooks.mjs');
 const client = await import('../../src/index.mjs');
 const { OFFLINE_AGREEMENT_MODE } = await import('../../src/dacs/protocol-purchases.mjs');
+const { keepPolicyRecord } = await import('../../src/dacs/two-sided-vet.mjs');
 /** The SettlementEvidence address of a job's delivery phase. */
 export const { deliveryEvidenceAddress } = await import('../../src/dacs/purchase-protocol.mjs');
 const { createDemosSr2Adapter: clientSr2Adapter, createInMemoryDemosSr2Journal: clientSr2Journal } = await import('../../src/dacs/demos-sr2-adapter.mjs');
@@ -563,7 +564,8 @@ async function bareWorld(t, { commitOnSignature, journalRoom = null, testBalance
  * process restart is in process, over the same files, and every file and server is closed and removed when `t` ends.
  * `journalRoom()`, when given, answers the wallet journals' room the seller's session has from its next start.
  */
-export async function composedWorld(t, { commitOnSignature, journalRoom, testBalance, statusConnector }) {
+// `policy` (two-sided worlds): the policy record of the buyer's check. The product approves none, so the test approves it for its own process.
+export async function composedWorld(t, { twoSided = false, policy, commitOnSignature, journalRoom, testBalance, statusConnector }) {
   const { world, hooks } = await bareWorld(t, { commitOnSignature, journalRoom, testBalance });
   const directory = privateDirectory('TEST-composed-recovery-'), { advance } = world;
   const f = await contextHostFixture(t, { startHost: (options) => kit.host.startSellerHost({ ...options, delegatedSessions: { encryptionKey: new Uint8Array(32).fill(0x5a) } }) });
@@ -609,7 +611,7 @@ export async function composedWorld(t, { commitOnSignature, journalRoom, testBal
   world.cut = (kind) => { hooks.cut = kind; };
   /** What a buyer in a process of its own needs to reach this world's chain and seller, as plain data for `buyerWorld`. */
   world.remote = () => ({ chain: { url: world.chain.url, httpsUrl: world.chain.httpsUrl, cert: world.chain.cert }, sellerUrl: host.url, listing: f.config.listing, listingPin: host.listingPin });
-  await addBuyer(t, world, { hooks, closers, directory, listing: f.config.listing, listingPin: host.listingPin, sellerUrl: () => host.url, statusConnector });
+  await addBuyer(t, world, { hooks, closers, directory, listing: f.config.listing, listingPin: host.listingPin, sellerUrl: () => host.url, statusConnector, twoSided, policy });
   return world;
 }
 
@@ -628,7 +630,7 @@ export async function buyerWorld(t, { remote, directory, commitOnSignature, answ
 }
 
 /** Adds the buyer to `world`, over its files in `directory`, buying `listing` from the host at `sellerUrl()`. */
-async function addBuyer(t, world, { hooks, closers, directory, listing, listingPin, sellerUrl, statusConnector, requestJournal }) {
+async function addBuyer(t, world, { hooks, closers, directory, listing, listingPin, sellerUrl, statusConnector, requestJournal, twoSided = false, policy }) {
   const { commitOnSignature, admission: { binding } } = world;
   // Every seller request the client sends reaches the host; `lose(path, { times })` discards the host's answer, unsigned 503 instead.
   const requests = [], losses = new Map();
@@ -684,12 +686,15 @@ async function addBuyer(t, world, { hooks, closers, directory, listing, listingP
   const listingVerifier = { verify: async () => ({ transactable: true, payee: support.payee, price: { ...support.price }, contentHash: core.contentHash(listing),
     anchor: { kind: 'storage-program', locator: 'TEST-composed-listing' }, listing, checks: [], evidence: {} }) };
   const clientFile = join(directory, 'client.sqlite'), buyerJournalPath = join(directory, 'buyer-wallet.sqlite');
+  const check = twoSided && (await import('./two-sided-buyer.mjs')).twoSidedBuyer({
+    accountId: ACCOUNT_ID, seller: seller.claim, profile: binding.profile, now: world.clock });
   let buyerJournalId = null, current = null;
   const open = (mode) => {
     const journal = openDurableWalletJournal({ path: buyerJournalPath, mode, ...(buyerJournalId === null ? {} : { expectedJournalId: buyerJournalId }) });
     buyerJournalId = journal.journalId;
-    const db = openDatabase(clientFile), store = client.createSqlitePurchaseStore(), now = world.clock;
-    const ops = createOperationStore({ db, handoffSecret: HANDOFF_SECRET, now });
+    const db = openDatabase(clientFile, { twoSided }), store = client.createSqlitePurchaseStore(), now = world.clock;
+    const ops = check ? check.orders({ db, store, handoffSecret: HANDOFF_SECRET, handoffTtlMs: 1_800_000 })
+      : createOperationStore({ db, handoffSecret: HANDOFF_SECRET, now });
     const coordinates = client.createCoordinateStore({ db, now });
     const chain = world.chain.capability.chainReader();
     const shipped = client.createPurchaseChallenges({ db, store, origin: APPROVAL_ORIGIN, purpose: APPROVAL_PURPOSE, ttlMs: CHALLENGE_TTL_MS, now });
@@ -701,16 +706,19 @@ async function addBuyer(t, world, { hooks, closers, directory, listing, listingP
       publish: async () => { throw new Error('TEST the buyer never publishes a Deliverable'); },
       read: ({ logicalAddress, artifactKind, deliveryBinding }) => deliveryReader.read(logicalAddress, { expectedWriter: seller.claim, expectedArtifactKind: artifactKind, expectedDeliveryBinding: deliveryBinding }),
       verifyReceipt: (input) => deliveryReader.verifyReceipt({ ...input, expectedWriter: seller.claim }) };
+    const checked = check && check.join({ db, store, ops, journal, chain,
+      claimsKey: address => transport.transferClaimsKey(world.chain.capability.pins, address) });
+    if (policy) keepPolicyRecord(checked.twoSidedVet, policy);
     const protocol = withSeller(sellerAccess, () => client.createProtocolPurchases({ db, ops, admission: world.admission, now, fetchImpl: world.chain.tlsFetch, store, coordinates,
       buyerAccess: { assertWallet() {} }, listingVerifier, service: { kind: 'fixed-text' }, feeCeilingOs: client.PAID_WRITE_FEE_CEILING_OS, chain,
       receiptFeeCeilings: WORLD_RECEIPT_FEE_CEILINGS, buyerMandateCapOs: BUYER_MANDATE_CAP_OS,
-      dacsProtocol: { sellerTransport, sellerRequestTimeoutMs: SELLER_DEADLINE_MS, commitOnSignature, walletAgreement,
+      dacsProtocol: { ...(checked && { twoSidedVet: checked.twoSidedVet }), sellerTransport, sellerRequestTimeoutMs: SELLER_DEADLINE_MS, commitOnSignature, walletAgreement,
         demDeliveryContext: client.createDemDeliveryContextRouteCaller({ authority: COMPOSED_CONTEXT_AUTHORITY }),
         nativeAgreementPayment: world.chain.capability,
         nativeSellerCommitment: createDevnetNativeCommitmentCapability({ authority: CLIENT_AUTHORITY }),
         nativePaymentEvidence: client.createNativePaymentEvidenceConsumer({ rpcUrl: world.chain.capability.pins.endpoint, sourceCapability: world.chain.capability, fetchImpl: world.chain.tlsFetch, now }),
         nativeDemDelivery: clientDeliveryCapability({ authority: CLIENT_AUTHORITY, anchor: deliveryAnchor, deliveryEvidenceEnabled: true }) } }));
-    const service = client.createPurchaseService({ paymentInclusionMarginMs: 180_000, admission: world.admission, db, ops, coordinates, store, protocol, chain, challenges, now, feeCeilingOs: client.PAID_WRITE_FEE_CEILING_OS,
+    const service = client.createPurchaseService({ ...(checked && { purchaseChecks: checked.purchaseChecks, networkName: 'testnet' }), paymentInclusionMarginMs: 180_000, admission: world.admission, db, ops, coordinates, store, protocol, chain, challenges, now, feeCeilingOs: client.PAID_WRITE_FEE_CEILING_OS,
       accounts: { listWallets: () => [{ address: buyer.address }] }, verifier: listingVerifier, purposes: { APPROVE_PURCHASE: APPROVAL_PURPOSE },
       config: { demAmountEncoding: 'os-string', publicOrigin: APPROVAL_ORIGIN, purchaseLimits: WORLD_PURCHASE_LIMITS } });
     return { db, journal, ops, coordinates, protocol, service, reader: fixtureApproval({ db, binding: world.admission.binding }) };
@@ -718,6 +726,10 @@ async function addBuyer(t, world, { hooks, closers, directory, listing, listingP
   const resumed = existsSync(clientFile);
   current = open(resumed ? 'open' : 'create');
   if (!resumed) current.db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run(ACCOUNT_ID, 'TEST', ACCOUNT_ID, new Date(NOW).toISOString());
+  if (check && !resumed) {
+    const { createOwnListStore } = await import('../../src/host/own-list-store.mjs');
+    createOwnListStore({ db: current.db, accountId: ACCOUNT_ID }).add(seller.claim, world.clock());
+  }
   const closeClient = () => { current.db.close(); current.journal.close(); };
   closers.push(() => closeClient());
   world.service = () => current.service;

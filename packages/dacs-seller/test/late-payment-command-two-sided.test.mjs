@@ -12,21 +12,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { completeWireEffect, DACS_SELLER_HTTP_PATHS, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
-import { reserveEffectRequest } from '../../../dist/wire/envelope.js';
-import { journalStore } from '../../../dist/wire/journal.js';
+import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+
 import { PHASE1_PROFILE_REVISION } from '@kynesyslabs/dacs/ingress/v1';
 import { FIXTURE_PROFILE, PUBLIC_PROFILE } from './helpers/wire-authority-fixture.mjs';
 import { createDelegatedCommand } from '../src/dacs/seller-delegated-command.mjs';
-import { createOpenPaymentPass } from '../src/dacs/seller-open-payments.mjs';
-import { asOneRequest, requestChainCheck } from '../src/dacs/request-chain-check.mjs';
+
 import { SellerTransportError } from '../src/dacs/seller-transport-auth.mjs';
 
 const ENDPOINT = 'https://seller.invalid', BUYER = 'did:demos:agent:TEST-buyer', SELLER = 'did:demos:agent:TEST-seller';
-const { payments: PAYMENTS, commitments: COMMITMENTS } = DACS_SELLER_HTTP_PATHS;
+const { payments: PAYMENTS } = DACS_SELLER_HTTP_PATHS;
 const NOW = 1_800_000_000_000, END = NOW - 60_000, HASH = 'ab'.repeat(32), IN_PROGRESS = { status: 'held', reason: 'payment_in_progress' };
 const DELIVERED = { status: 'payment-evidenced', delivery: { status: 'delivered' } };
-const PAYMENT_LIMITS = { read: 8_000, answer: 10_000 };
+
 const error = (code, status = 503) => new SellerTransportError(code, status);
 const settle = async () => { for (let turn = 0; turn < 40; turn++) await new Promise(setImmediate); };
 
@@ -100,49 +98,13 @@ test('a late payment under a saved buyer profile gets one matching answer after 
 });
 
 // One accepted command. The wire journal owns its attempt and the test supplies the seller's saved payment and clock.
-function openPayment(t) {
-  const dir = fs.mkdtempSync(join(tmpdir(), 'TEST-open-payment-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const jobId = '01J8N4YV7YVYQ4DB7M8T4C7W0A', wireBody = JSON.stringify({ jobId, txHash: HASH });
-  const payload = { version: '1', kind: 'request', method: 'POST', path: PAYMENTS, jobId, bodyHash: sha256Hex(wireBody),
-    seller: 'did:demos:agent:' + '1'.repeat(64), buyer: 'did:demos:agent:' + '2'.repeat(64), profile: FIXTURE_PROFILE,
-    agreementHash: HASH, listingPin: { listingId: 'TEST', version: 1, contentHash: HASH }, nonce: Buffer.alloc(32, 1).toString('base64url'), expiresAt: END };
-  const row = { wireBody, envelope: JSON.stringify({ payload, delegation: { payload: { expiresAt: END } } }), includedBefore: END };
-  const w = { row, at: END - 1000, ended: true, work: { intake: { settlementIdentity: { includedAt: END - 1 } } },
-    reads: 0, checks: 0, finishes: 0, lines: [] };
-  const now = () => w.at, journal = openWireRequestJournal(dir, { clock: now });
-  const attempt = reserveEffectRequest(payload, journalStore(journal));
-  w.at = NOW;
-  const notices = new Set();
-  t.mock.method(fs, 'write', (_fd, line, done) => { w.lines.push(line); done(null); });
-  const agent = {
-    durableSessionOf() { w.reads++; return { nativeEvidenceWork: w.work }; },
-    holdsRecordedPayment: () => Boolean(w.work),
-    openDeliveryProblem() { w.checks++; return null; },
-    firstDiagnostic(id, reason) {
-      const key = JSON.stringify([id, reason]);
-      if (notices.has(key)) return false;
-      notices.add(key);
-      return true;
-    },
-  };
-  const pass = createOpenPaymentPass({ agent, wire: { journal, now, stopped: () => false, signer: { claim: payload.seller } },
-    commands: { jobs: () => [jobId], ofJob: () => [row], sessionEnded: () => w.ended },
-    trackWork: start => start(), finishAccepted() { w.finishes++; } });
-  w.sweep = (ms = 0) => { w.at += ms; return pass(); };
-  w.endAttempt = () => completeWireEffect(journal, attempt, null);
-  w.view = () => inspectWireOperation(journal, payload);
-  return w;
-}
-
-
 
 // A completed delegated row with a live session and an unfinished Base operation.
 const storedCommands = (url) => privateModule(url, ['projectionOf'], (source) =>
   source.replace('inspectWireOperation(wire.journal,', 'wire.journal.inspect('));
 const commands = await storedCommands(new URL('../src/dacs/seller-delegated-command.mjs', import.meta.url));
 
-function savedCommand(api, index, answer, marked = false) {
+function savedCommand(api, index, answer, marked = false, rows = {}) {
   const jobId = `order-${index}`, txHash = sha256Hex(jobId);
   const body = reportOf(jobId, (request) => { request.body.payload.txHash = txHash; });
   const scope = { ...body.scope, endpoint: ENDPOINT }, gate = () => ({ jobId, generation: 1, scope });
@@ -156,7 +118,7 @@ function savedCommand(api, index, answer, marked = false) {
   const { command } = api.createDelegatedCommand({ handle: { registerSchema() {}, transaction: (run) => run(tx) },
     hostLease: { assertCurrent() {} }, sessions: { state: () => ({ status: 'live', generation: 1, expiresAt: END }) },
     sessionStore: { delegatedDigest: () => HASH }, capabilities: { requireDelegatedCapability: gate, requirePaymentReadback: gate },
-    listing: { seller: { publicEndpoint: ENDPOINT } }, now: () => END - 1, endpointProof: { current() {}, signEnvelope() {} }, rows: {} });
+    listing: { seller: { publicEndpoint: ENDPOINT } }, now: () => END - 1, endpointProof: { current() {}, signEnvelope() {} }, rows });
   const work = { txHash, payerPayingKey: BUYER, address: jobId, intake: { evidenceHash: txHash },
     ...(marked ? { deliveryFirst: true, evidenceDiffers: true } : {}) };
   const checks = [];
@@ -171,7 +133,6 @@ function heldAnswer(index) {
   const reasons = ['native-payment-evidence-not-read-back', 'native-evidence-readback-incomplete', 'payment_evidence_pending', 'payment_evidence_differs'];
   return { status: 'held', reason: reasons[index % reasons.length], evidenceAddress: `payment-${index}`, evidenceHash: sha256Hex(String(index)) };
 }
-
 
 test('a late command sees its own saved delivery while payment evidence is still running', async (t) => {
   const { deliverySaved } = await import('../src/dacs/payment-phase.mjs');
@@ -206,6 +167,40 @@ test('completed unmarked payments recheck their sources and keep the signed byte
   const { ask, agent } = savedCommand(commands, 0, heldAnswer(0));
   agent.revalidateCompletedAnswer = () => { throw error('seller_source_unavailable'); };
   await assert.rejects(ask(false), { code: 'seller_source_unavailable' });
+});
+
+test('a payment answered in progress offers the signed CREATE of its saved delivery when it is asked for again', async () => {
+  const create = { hash: HASH, content: { data: [] } }, offered = [];
+  let status = 200;
+  const rows = { payment: { path: PAYMENTS, rebuild() {}, handler() {}, afterEffect: async ({ jobId, payload }, outcome) => {
+    offered.push([jobId, payload.jobId]);
+    return { status, text: JSON.stringify({ ...JSON.parse(outcome.text), publicSignedCreates: { [`delivery-${jobId}`]: create } }) };
+  } } };
+  const saved = (deliveryFirst) => {
+    const command = savedCommand(commands, 4, IN_PROGRESS, false, rows), { nativeEvidenceWork: work } = command.agent.durableSessionOf();
+    command.agent.durableSessionOf = () => ({ nativeEvidenceWork: { ...work, deliveryFirst },
+      deliveryReady: { fulfilmentId: 'one', logicalAddress: 'delivery-order-4', contentHash: 'content', anchorReceipt: {}, evidenceHash: 'evidence',
+        deliveryBinding: {}, substrate: 'native' } });
+    return command;
+  };
+  const answerOf = async (command, replayOnly) => JSON.parse((await command.ask(replayOnly)).text).result.answer;
+  for (const replayOnly of [false, true]) {
+    const answer = await answerOf(saved(true), replayOnly);
+    assert.equal(answer.reason, 'payment_evidence_pending');
+    assert.deepEqual(answer.publicSignedCreates, { 'delivery-order-4': JSON.stringify(create) });
+  }
+  assert.deepEqual(offered, [['order-4', 'order-4'], ['order-4', 'order-4']]);
+  // A hook that offers nothing leaves the answer without the CREATE. It is still the answer of a saved delivery.
+  status = 503;
+  const bare = await answerOf(saved(true), true);
+  assert.equal(bare.reason, 'payment_evidence_pending');
+  assert.ok(!Object.hasOwn(bare, 'publicSignedCreates'));
+  // An ordinary order records its payment first. Its answer in progress keeps its bytes.
+  offered.length = 0;
+  const ordinary = saved(false);
+  assert.deepEqual(await ordinary.ask(false), ordinary.stored);
+  assert.deepEqual(await ordinary.ask(true), ordinary.stored);
+  assert.deepEqual(offered, []);
 });
 
 test('only running payments and marked evidence updates are progress', async () => {

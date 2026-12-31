@@ -1,13 +1,17 @@
+await import('../../../../test/wire/privateProfile.mjs');
+const { partyCheck, twoSidedProfile } = await import('./two-sided-order.mjs');
+const { twoSidedBuyer } = await import('./two-sided-buyer.mjs');
+const { openDatabase } = await import('./purchase-integrity-database.mjs');
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { DACS_SELLER_HTTP_PATHS as paths } from '@kynesyslabs/dacs/wire';
-import { AGREEMENT_CONTEXT_SOURCE } from '../../src/dacs/agreement-context-consumer.mjs';
-import { refusedWithoutResult, savedAnswer } from '../../src/dacs/delegated-commands.mjs';
-import { withheldEntry } from '../../src/dacs/delegated-payment-resume.mjs';
-import { createProtocolPurchases, OFFLINE_AGREEMENT_PROFILE } from '../../src/dacs/protocol-purchases.mjs';
-import { createSourceDemoSellerTransport } from '../../src/dacs/source-demo-seller-transport.mjs';
-import { driveCompletedPublicPurchase } from '../../src/drive-completed-public-purchase.mjs';
-import { createSqlitePurchaseStore } from '../../src/seams/purchase-store-not-wired.mjs';
+const { DACS_SELLER_HTTP_PATHS: paths, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_PROFILE_ID } = await import('@kynesyslabs/dacs/wire');
+const { AGREEMENT_CONTEXT_SOURCE } = await import('../../src/dacs/agreement-context-consumer.mjs');
+const { refusedWithoutResult, savedAnswer } = await import('../../src/dacs/delegated-commands.mjs');
+const { withheldEntry } = await import('../../src/dacs/delegated-payment-resume.mjs');
+const { createProtocolPurchases, OFFLINE_AGREEMENT_PROFILE } = await import('../../src/dacs/protocol-purchases.mjs');
+const { createSourceDemoSellerTransport } = await import('../../src/dacs/source-demo-seller-transport.mjs');
+const { driveCompletedPublicPurchase } = await import('../../src/drive-completed-public-purchase.mjs');
+const { createSqlitePurchaseStore } = await import('../../src/seams/purchase-store-not-wired.mjs');
 
 const file = process.argv[2];
 if (!existsSync(file)) {
@@ -23,13 +27,20 @@ const listing = { listingId: 'TEST', version: 1, contentHash: 'ab'.repeat(32), s
 const accountId = 'TEST', chain = { network: 'testnet', pinnedIdentity: 'TEST' };
 const terms = { listing, seller: { claim: seller }, buyer: { wallet: buyer }, network: chain.network, domain: { chainIdentity: chain.pinnedIdentity },
   protocol: { profile: OFFLINE_AGREEMENT_PROFILE, agreementContext: AGREEMENT_CONTEXT_SOURCE, sellerTransport: sellerTransport.declaration } };
-const purchase = protocol => ({ id: 'TEST', accountId, terms: { ...terms }, status: 'agreement_pending', state: { protocol } });
+// A two-sided order carries the mark in its saved terms; an ordinary one has none.
+const purchase = (protocol, mark = partyCheck) => ({ id: 'TEST', accountId, terms: { ...terms, protocol: { ...terms.protocol, ...mark } },
+  status: 'agreement_pending', state: { protocol } });
 
-async function session(method, protocol) {
-  const operation = purchase({ stage: 'identity', ...protocol });
-  const reader = createProtocolPurchases({ db: {}, coordinates: {}, ops: { get: () => operation }, store: createSqlitePurchaseStore(),
-    dacsProtocol: { sellerTransport }, fetchImpl: unexpected });
-  return reader[method](operation);
+async function session(method, protocol, mark) {
+  const operation = purchase({ stage: 'identity', ...protocol }, mark);
+  const db = openDatabase(':memory:', { twoSided: true }), store = createSqlitePurchaseStore(), ops = { get: () => operation };
+  const { chainIdentity, pinVersion } = TP1_APPROVED_IDENTITY_RECORD;
+  const profile = twoSidedProfile({ id: TP1_PROFILE_ID, revision: 'TP-1', base: TP1_BASE_REVISION, chainIdentity, pinVersion });
+  const { twoSidedVet } = twoSidedBuyer({ accountId, seller, profile, now: Date.now })
+    .join({ db, store, ops, journal: { entriesSync: () => [] }, claimsKey: () => 'TEST-claims' });
+  const reader = createProtocolPurchases({ db, coordinates: {}, ops, store, admission: { binding: { profile } },
+    dacsProtocol: { sellerTransport, twoSidedVet }, fetchImpl: unexpected });
+  try { return await reader[method](operation); } finally { db.close(); }
 }
 
 async function commitment(entry) {
@@ -58,8 +69,10 @@ const replies = [];
 for (const { payment, context } of rows.refused) {
   const { refusal } = payment;
   replies.push({
-    payment: await read(() => savedAnswer(payment)), context: await read(() => savedAnswer(context)),
-    begin: await read(() => session('sessionBeginAccept', { sessionBegin: { refusal } })),
+    ordinaryPayment: await read(() => savedAnswer(payment)),
+    ordinaryBegin: await read(() => session('sessionBeginAccept', { sessionBegin: { refusal } }, {})),
+    payment: await read(() => savedAnswer(payment, { terms: { protocol: partyCheck } })),
+    context: await read(() => savedAnswer(context, { terms: { protocol: partyCheck } })),
     bootstrap: await read(() => session('agreementDelegation', { delegationMessage: 'TEST', sessionDelegation: { bootstrapRefusal: refusal } })),
     identity: await read(() => session('sessionIdentityAccept', { identity: {}, sessionDelegation: { identityRefusal: refusal } })),
     end: await read(() => session('sessionBeginAccept', { bootstrapEnd: { kind: 'failed-bootstrap', code: refusal.error, status: refusal.status } })),

@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { timedHost } from './pay-order.mjs';
 import { savePaymentApproval } from './payment-approval.mjs';
 import { sealedSessionAnswer, sessionRequestKey } from '../../src/dacs/seller-session-records.mjs';
 import { createProvenUnpaid } from '../../src/dacs/unpaid-closing.mjs';
@@ -60,7 +64,7 @@ export function outstanding() {
 }
 
 export function world(path, options = {}) {
-  const db = typeof path === 'string' ? openDatabase(path) : path, now = () => Date.now() + (options.start ?? 0) + (options.elapsed ?? 0);
+  const db = typeof path === 'string' ? openDatabase(path, { twoSided: options.twoSided === true }) : path, now = () => Date.now() + (options.start ?? 0) + (options.elapsed ?? 0);
   const ops = createOperationStore({ db, handoffSecret: 'fixture-'.repeat(6), now });
   const coordinates = createCoordinateStore({ db, now });
   const journal = options.journal ?? restartJournal(path, options.instance);
@@ -104,12 +108,15 @@ export function world(path, options = {}) {
   Object.assign(protocol, { available: true, withNativePaymentLane: (row, run) => run(),
     recheckCommitment(row) { if (row.status === 'approved') requirePaymentTime(row, now()); },
     assertSellerReceiptReservation() {}, async nativePaymentTermsCancelled() { await options.beforePayment?.(); return false; } });
+  const host = options.twoSided && timedHost({ db, transaction, accountId, identity: chainIdentity,
+    provenUnpaid: readers.get(protocol).provenUnpaid });
+  if (host) Object.assign(protocol, host.methods);
   const chain = { network, pinnedIdentity: chainIdentity, networkIdentity: () => ({ identity: chainIdentity }),
     getAddressNonce: () => 10, getTransactionFees: () => 1n };
   const verifier = { verify: () => ({ transactable: true, contentHash: chainIdentity, payee, price, evidence: { chainMode: 'fixture' } }) };
   const service = createPurchaseService({ ...shared, protocol, chain, verifier, paymentInclusionMarginMs: Object.hasOwn(options, 'paymentInclusionMarginMs') ? options.paymentInclusionMarginMs : 180_000, config: { demAmountEncoding: 'os-string' },
-    purchaseChecks: options.purchaseChecksFor?.(protocol),
-    purposes: { APPROVE_PURCHASE: 'approve-purchase' } }, options.diagnostic);
+    purchaseChecks: host ? host.checks : options.purchaseChecksFor?.(protocol),
+    logger: options.logger, purposes: { APPROVE_PURCHASE: 'approve-purchase' } }, options.diagnostic);
   function seed(step = 'sign', format = 'separate-start/v1', idempotencyKey = 'one') {
     db.prepare('INSERT OR IGNORE INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run(accountId, 'local', accountId, new Date().toISOString());
     const end = now() + 3600000, expiresAt = new Date(end).toISOString();
@@ -118,6 +125,12 @@ export function world(path, options = {}) {
       protocol: { jobId, wireProfile, profile: OFFLINE_AGREEMENT_PROFILE, nativePayment: 'native-dem-once-after-public-agreement-and-fixture-commitment',
         sellerAgreementProjection: 'public-signed-create', ...(format && { approvalFormat: format }) },
       listing: { listingId: 'fixture', version: 1, contentHash: chainIdentity }, buyer: { wallet }, seller: { payee, claim: 'seller' }, price };
+    const admission = { protocol: {} };
+    if (host) {
+      terms.buyer.accountId = accountId;
+      terms.seller.claim = 'did:demos:agent:' + payee.slice(2);
+      host.seed(terms, admission, now());
+    }
     const termsHash = contentHash(terms);
     const prepared = step === 'prepared' || step === 'requested';
     const { operation, handoffToken, created } = ops.createIdempotent({ accountId, kind: 'purchase', request: {}, idempotencyKey,
@@ -128,7 +141,7 @@ export function world(path, options = {}) {
     const id = operation.id, snapshot = { purchaseId: id, buyer, bindingDigest: digest(binding), holder,
       valuesDigest: digest({ terms, termsHash, feeLimits }), recoveryDigest: digest({ journalId: journal.journalId, buyer, ...base, ...local }),
       originalDeadline: end, currentDeadline: end, expiresAt: end, approved: null, signedRev: null };
-    const p = { paymentRequest: 'no payment request yet', stage: 'agreement-signing', revision: 1, sessionBegin: { scope: { buyer, expiresAt: end }, approvalSnapshot: snapshot },
+    const p = { ...admission.protocol, paymentRequest: 'no payment request yet', stage: 'agreement-signing', revision: 1, sessionBegin: { scope: { buyer, expiresAt: end }, approvalSnapshot: snapshot },
       planned: { plan: { agreementHash: chainIdentity }, agreementMessage: 'fixture', draft: { terms: { payoutBindings: [{ payeeAddress: payee }], price, deadline: end } } } };
     const save = (event, status = 'agreement_pending') => ops.transition(id, 'agreement_pending', status, { state: { protocol: p }, event });
     save('protocol_agreement_planned');
@@ -166,4 +179,14 @@ export function world(path, options = {}) {
     return Boolean(result.payload);
   };
   return { db, seed, ops, coordinates, service, protocol, counted, pay, status, close() { if (!options.journal) journal.close?.(); db.close(); } };
+}
+
+export function approvedPayment(t, { twoSided = false, paymentInclusionMarginMs, paymentDeadlineMs = 3600_000 } = {}) {
+  const directory = mkdtempSync(join(tmpdir(), 'TEST-payment-window-'));
+  const journal = openDurableWalletJournal({ path: join(directory, 'wallet.sqlite'), mode: 'create' });
+  const clock = { twoSided, paymentInclusionMarginMs, paymentDeadlineMs, journal };
+  const w = world(join(directory, 'buyer.sqlite'), clock);
+  t.after(() => { w.close(); journal.close(); rmSync(directory, { recursive: true, force: true }); });
+  const request = w.seed('payment', null);
+  return { w, request, clock };
 }

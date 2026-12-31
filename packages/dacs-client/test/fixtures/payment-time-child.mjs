@@ -1,5 +1,6 @@
-import { BOUND_PIN_VERSION } from '../helpers/native-payment-relay.mjs';
-import '../helpers/wire-client-fixture.mjs';
+await import('../../../../test/wire/privateProfile.mjs');
+const { BOUND_PIN_VERSION } = await import('../helpers/native-payment-relay.mjs');
+await import('../helpers/wire-client-fixture.mjs');
 import { installRetainedReadbackStandIns } from '../helpers/retained-native-readback-stand-ins.mjs';
 
 const standIns = installRetainedReadbackStandIns();

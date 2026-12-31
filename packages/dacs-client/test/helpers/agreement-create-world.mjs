@@ -1,3 +1,5 @@
+import { twoSidedBuyer } from './two-sided-buyer.mjs';
+import { partyCheck } from './two-sided-order.mjs';
 // One buyer wallet's Agreement CREATEs over real files: the purchase store and the durable wallet journal are SQLite files that
 // `reopen()` closes and opens again, as after a restart. The purchase service, protocol, wallet bridge, adapter and payment lane
 // checks are the real ones; the node, the wallet's signer and the seller exchange are stand-ins. Every key is made at test time.
@@ -40,12 +42,12 @@ const { sessionRequest } = await import('../../src/dacs/seller-session-records.m
 const { NATIVE_AGREEMENT_PAYMENT, nativeAgreementPaymentConfig } = await import('../../src/dacs/native-agreement-payment-consumer.mjs');
 const { createSourceDemoSellerTransport } = await import('../../src/dacs/source-demo-seller-transport.mjs');
 const { createDevnetNativeCommitmentCapability, DEVNET_NATIVE_COMMITMENT_MARKER } = await import('../../src/devnet-demo/commitment-consumer.mjs');
-const { createDevnetAgreementTransport, DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_PROFILE, nativeWalletLaneKey } = await import('../../src/wallet/devnet-native-transport.mjs');
+const { transferClaimsKey, createDevnetAgreementTransport, DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_PROFILE, nativeWalletLaneKey } = await import('../../src/wallet/devnet-native-transport.mjs');
 const { openDurableWalletJournal } = await import('../../src/wallet/durable-journal.mjs');
 const { journalHolders, registerDurableJournal, registeredJournal, registerWalletBinding } = await import('../../src/wallet/journal-identity.mjs');
 const { createPurchaseChallenges } = await import('../../src/host/purchase-challenges.mjs');
 const { walletLane } = await import('../../src/wallet/wallet-lane.mjs');
-const { intentFor, issuedTransfer, laneFor } = await import('./unpaid-world.mjs');
+
 const { createEffectHistory } = await import('../../src/wallet/effect-history.mjs');
 const { formatHolderInstance, OS_IDENTITY } = await import('../../src/wallet/holder-incarnation.mjs');
 
@@ -86,7 +88,7 @@ function signedAgreement(buyer, seller, jobId) {
  * `image()` copies both files as a process killed there leaves them, its locks included, and `reopen(image)` starts from that copy.
  * `purchase()` saves a new purchase whose Agreement the buyer signed; `reachGuard(id)` takes it on to its payment offer and guard.
  */
-export function agreementCreateWorld(t, { serviceBridge = false, readAgreementDelivery, onAgreementCreateClaimed, directJournal = false } = {}) {
+export function agreementCreateWorld(t, { twoSided = false, twoSidedStore = twoSided, serviceBridge = false, readAgreementDelivery, onAgreementCreateClaimed, directJournal = false } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-agreement-create-')));
   const buyer = createEphemeralWallet(), seller = createEphemeralWallet(), node = scriptedNode(buyer), artifacts = new Map(), accountId = `local:${buyer.address}`;
   let directory = join(root, 'live'), images = 0;
@@ -163,7 +165,7 @@ export function agreementCreateWorld(t, { serviceBridge = false, readAgreementDe
   function start(overrides = {}) {
     if (world.pinVersion !== undefined) expected.pinVersion = world.pinVersion;
     const host = { readAgreementDelivery, onAgreementCreateClaimed, ...overrides };
-    const db = openDatabase(join(directory, 'purchases.sqlite')), store = { transaction, isUniqueViolation };
+    const db = openDatabase(join(directory, 'purchases.sqlite'), { twoSided: twoSidedStore || Boolean(host.twoSidedVet) }), store = { transaction, isUniqueViolation };
     if (overrides.sameRevision) sameRevision.add(db);
     const file = openDurableWalletJournal({ path: join(directory, 'journal.sqlite'), ...(journalId ? { mode: 'open', expectedJournalId: journalId } : { mode: 'create' }) });
     journalId = file.journalId;
@@ -182,6 +184,10 @@ export function agreementCreateWorld(t, { serviceBridge = false, readAgreementDe
     const ops = createPurchaseOperations({ db, store, handoffSecret: 'TEST-agreement-create-secret-0000000000', handoffTtlMs: 24 * WINDOW_MS, now }), coordinates = createCoordinateStore({ db, now });
     const accounts = createLocalPurchaseAccount({ db, store, wallet: buyer.address });
     const chain = { network: NETWORK, pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }), getTransactionFees: async () => 1n, getAddressNonce: async () => node.nonce };
+    if (twoSided) {
+      const buyerCheck = twoSidedBuyer({ accountId, seller: seller.claim, profile: wireProfile, now });
+      Object.assign(host, buyerCheck.join({ db, store, ops, journal, chain, claimsKey: () => transferClaimsKey({ network: NETWORK, chainIdentity: IDENTITY }, buyer.address) }));
+    }
     const walletAgreement = { rpcUrl: ENDPOINT, network: NETWORK, journal, sourceCapability: source, readAgreementDelivery: host.readAgreementDelivery, ...(serviceBridge ? { walletFactory: requestWallet } : { bridgeFor: (operation) => (world.bridgeFor ?? packagedBridge)(operation) }) };
     const payment = nativeAgreementPaymentConfig(source, { walletConfig: walletAgreement, sellerSr2Commitment: { publicProjection: true }, ops, coordinates, fetchImpl: node.fetch, now: () => Date.now() });
     globalThis[Symbol.for('TEST-wallet-protocol-flow')] = { payment, evidence: null, exchange, chain: { readCommitment: async () => ({ status: 'indeterminate', reason: 'TEST-commitment-pending' }) }, answer: async () => { world.sellerCalls += 1; throw new Error('TEST-seller-offline'); } };
@@ -205,9 +211,10 @@ export function agreementCreateWorld(t, { serviceBridge = false, readAgreementDe
   // The getters stay getters: after `reopen()` they answer for the files that are open then.
   return Object.defineProperties(world, Object.getOwnPropertyDescriptors({
     accountId, seller, signCreate, reopen: (from = directory, overrides) => { close(); directory = from; open = start(overrides); },
-    checkRestart() {
+    // `kept` names the wire revisions whose open orders the start goes on with, by default the ones the product keeps.
+    checkRestart(kept) {
       const db = new DatabaseSync(join(directory, 'purchases.sqlite'), { readOnly: true });
-      try { checkBuyerStart(db, { journal: open.journal }, now); }
+      try { checkBuyerStart(db, { journal: open.journal }, now, kept); }
       finally { db.close(); }
     },
     image: () => { const copy = join(root, `image-${images += 1}`); cpSync(directory, copy, { recursive: true, filter: (from) => basename(from) !== 'holders' }); leaveLocks(copy); return copy; },
@@ -228,7 +235,7 @@ export function agreementCreateWorld(t, { serviceBridge = false, readAgreementDe
       artifacts.set(agreementHash, artifact);
       const terms = { approvalExpiresAt: expiresAt, buyer: { accountId, wallet: buyer.address }, seller: { claim: seller.claim, payee: seller.address }, price: { amount: '1', amountOs: String(PRICE_OS) }, listing: { ...artifact.listingRef }, network: NETWORK, rail: 'demos-native:DEM',
         domain: { network: NETWORK, rail: 'demos-native:DEM', mode: 'public-chain-read', chainIdentity: IDENTITY },
-        protocol: { transportBinding: open.source.transportBinding, jobId, profile: OFFLINE_AGREEMENT_PROFILE, wireProfile, sellerAgent: SELLER_ENDPOINT, sellerCommitment: DEVNET_NATIVE_COMMITMENT_MARKER,
+        protocol: { ...(twoSided && partyCheck), transportBinding: open.source.transportBinding, jobId, profile: OFFLINE_AGREEMENT_PROFILE, wireProfile, sellerAgent: SELLER_ENDPOINT, sellerCommitment: DEVNET_NATIVE_COMMITMENT_MARKER,
           sellerAgreementProjection: 'public-signed-create', nativePayment: NATIVE_AGREEMENT_PAYMENT, sellerTransport: open.sellerTransport.declaration } };
       // The guard checks the original begin request alongside the saved approval.
       const requestId = randomUUID(), challengeScope = agreementChallengeScope({ operation: { terms }, buyer: buyer.claim, generatedAt: now() });
@@ -247,21 +254,21 @@ export function agreementCreateWorld(t, { serviceBridge = false, readAgreementDe
       seedApproval(open.db, operation, offlineBinding, Date.now());
       return operation.id;
     },
-    handoff(id) {
-      const nonceFence = Number(row(id).state.protocol.agreement.anchorReceipt.nonce), expectedNonce = nonceFence + 1;
+    handoff(id, override) {
+      const nonceFence = override?.nonceFence ?? Number(row(id).state.protocol.agreement.anchorReceipt.nonce), expectedNonce = override?.expectedNonce ?? nonceFence + 1;
       const from = buyer.address, to = seller.address, amount = String(PRICE_OS);
       const content = { type: 'native', from, from_ed25519_address: from, to, amount, nonce: expectedNonce, timestamp: Date.now(),
         data: ['native', { nativeOperation: 'send', args: [to, amount] }] };
       open.coordinates.save({ operationId: id, kind: 'dem-transfer', network: NETWORK, from, nonceFence, expectedNonce,
-        target: to, amountOs: amount, payload: { content } });
+        target: to, amountOs: amount, payload: override?.payload ?? { content } });
       open.ops.transition(id, 'approved', 'payment_handoff', { data: { nonceFence, expectedNonce } });
     },
     // Approves the anchored purchase, then passes the payment offer's lane gate and consumes the wallet guard once.
-    async reachGuard(id) {
+    async reachGuard(id, handoff) {
       const { protocol } = row(id).state, sellerReceipt = { agreementHash: protocol.agreement.hash, reservedMaximumOs: String(PRICE_OS + 3000n) };
       open.ops.transition(id, 'agreement_pending', 'approved', { state: { protocol: { ...protocol, sellerReceipt } }, event: 'TEST-approved' });
       const offered = await open.protocol.withNativePaymentLane(row(id), () => 'offered');
-      world.handoff(id);
+      world.handoff(id, handoff);
       const guard = await open.protocol.readNativePaymentLane(row(id), walletLane({ network: NETWORK, chainIdentity: IDENTITY, address: buyer.address }), () => WINDOW_MS);
       return { offered, guard: guard.stage, issued: row(id).state.protocol.nativePaymentLaneIssued };
     },

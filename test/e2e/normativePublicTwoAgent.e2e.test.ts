@@ -137,6 +137,7 @@ import {
   type X402SellerPaymentPermitAuthorization,
   type X402TransferObservation,
 } from "../../src/index.js";
+import { phaseOneWire } from "../../src/wire/revision.js";
 
 const NOW = 1_790_000_000_000;
 const JOB_ID = "01JZ0000000000000000000114";
@@ -292,6 +293,10 @@ buyerWalletPresentation.signature = await BUYER_EVM.signMessage({
 });
 const SELLER_IDENTITY = identity(SELLER);
 const LISTING_IDENTITY = identity(SELLER, undefined, false);
+const listingCases = [
+  ...(phaseOneWire ? [] : [{ kind: "seller session nonce", bundle: SELLER_IDENTITY }]),
+  { kind: "separate listing identity", bundle: LISTING_IDENTITY },
+];
 const EMPTY_REQUIREMENT = { requirementVersion: "1" as const, required: [] };
 
 async function verifyRoleIdentityPresentation(
@@ -391,13 +396,13 @@ const RAIL = {
   parameters: { network: NETWORK, httpResource: HTTP_RESOURCE },
 } satisfies PaymentRailRef;
 
-function listingDraft(): ListingDraft {
+function listingDraft(listingIdentity: IdentityBundle): ListingDraft {
   return {
     dacsVersion: "1",
     listingVersion: 1,
     listingId: "issue-114-offline-listing",
     seller: {
-      identity: structuredClone(LISTING_IDENTITY),
+      identity: structuredClone(listingIdentity),
       displayName: "Issue 114 seller",
       publicEndpoint: ENGAGEMENT_ENDPOINT,
     },
@@ -422,7 +427,7 @@ function listingDraft(): ListingDraft {
   };
 }
 
-function listingValidationDeps(): ListingValidationDeps {
+function listingValidationDeps(listingIdentity: IdentityBundle): ListingValidationDeps {
   return {
     nowMs: () => NOW,
     verifyListingSignature: ({ signedBytes: bytes, signature }) =>
@@ -454,12 +459,13 @@ function listingValidationDeps(): ListingValidationDeps {
     resolvePayloadVerificationCapability: () => ({ disposition: "supported" }),
     verifySellerControl: ({ bundle, signer }) =>
       signer === SELLER && bundle.presentedBy === SELLER &&
-      identityBundleHash(bundle) === identityBundleHash(LISTING_IDENTITY),
+      identityBundleHash(bundle) === identityBundleHash(listingIdentity),
   };
 }
 
 interface PublishedListing {
   listing: Listing;
+  listingIdentity: IdentityBundle;
   listingRef: string;
   listingPin: { listingId: string; version: number; contentHash: string };
   engagement: {
@@ -468,7 +474,7 @@ interface PublishedListing {
   };
 }
 
-async function publishAndDiscoverListing(): Promise<PublishedListing> {
+async function publishAndDiscoverListing(listingIdentity: IdentityBundle): Promise<PublishedListing> {
   const anchored = new Map<string, Record<string, unknown>>();
   const observedEndpoints: string[] = [];
   const engagement: PublishedListing["engagement"] = {
@@ -481,7 +487,7 @@ async function publishAndDiscoverListing(): Promise<PublishedListing> {
       return operation();
     },
   };
-  const published = await publishListingCore(listingDraft(), {
+  const published = await publishListingCore(listingDraft(listingIdentity), {
     sign: (bytes) => ed25519Sign(bytes, privateKeyFromSeed(SELLER_SEED)),
     scanOwnAnchorsByNamePrefix: async () => ({ status: "ok", anchors: [] }),
     writeArtifact: async (_logicalAddress, value, options) => {
@@ -513,7 +519,7 @@ async function publishAndDiscoverListing(): Promise<PublishedListing> {
       resolvePublicKey: (claim) => claim === SELLER
         ? rawPublicKey(publicKeyFromSeed(SELLER_SEED))
         : null,
-      validateListing: (raw) => validateListingArtifact(raw, listingValidationDeps()),
+      validateListing: (raw) => validateListingArtifact(raw, listingValidationDeps(listingIdentity)),
       nowMs: () => NOW,
     },
   );
@@ -521,6 +527,7 @@ async function publishAndDiscoverListing(): Promise<PublishedListing> {
   const selected = discovered[0]!;
   expect(selected.compatibility).toBe("normative");
   if (selected.compatibility !== "normative") throw new Error("legacy Listing selected");
+  expect(selected.listing.seller.identity).toEqual(listingIdentity);
   expect(selected.listing.seller.publicEndpoint).toBe(
     ENGAGEMENT_ENDPOINT,
   );
@@ -531,6 +538,7 @@ async function publishAndDiscoverListing(): Promise<PublishedListing> {
   });
   return {
     listing: selected.listing,
+    listingIdentity,
     listingRef: published.ref,
     listingPin: published.listingPin,
     engagement,
@@ -1338,7 +1346,7 @@ async function createSellerRuntime(input: {
     rawListing: published.listing as unknown as Record<string, unknown>,
     validation: await validateListingArtifact(
       published.listing as unknown as Record<string, unknown>,
-      listingValidationDeps(),
+      listingValidationDeps(published.listingIdentity),
     ),
   };
   const observation: X402TransferObservation = {
@@ -2709,7 +2717,7 @@ async function closeDetachedRoleBundles(input: {
     if (requirement.contentHash === input.published.listingPin.contentHash) {
       const validation = await validateListingArtifact(
         retained,
-        listingValidationDeps(),
+        listingValidationDeps(input.published.listingIdentity),
       );
       return validation.disposition === "verified" ? "valid" : "invalid";
     }
@@ -3579,7 +3587,7 @@ function fundedPreflight(input: FundedPreflightInput):
   return { disposition: "ready" };
 }
 
-async function commerceFixture() {
+async function commerceFixture(listingIdentity = phaseOneWire ? LISTING_IDENTITY : SELLER_IDENTITY) {
   const [buyerPresentation, sellerPresentation] = await Promise.all([
     verifyRoleIdentityPresentation(BUYER_IDENTITY, BUYER),
     verifyRoleIdentityPresentation(SELLER_IDENTITY, SELLER),
@@ -3588,7 +3596,7 @@ async function commerceFixture() {
     buyerPresentation: true,
     sellerPresentation: true,
   });
-  const published = await publishAndDiscoverListing();
+  const published = await publishAndDiscoverListing(listingIdentity);
   const agreement = await negotiateAgreement(
     published,
     await tempDir("issue114-buyer-agreement"),
@@ -3825,8 +3833,8 @@ async function spawnWholeProcessStage(
 describe.skipIf(PROCESS_STAGE !== undefined)(
   "issue #114 deterministic public two-agent precursor",
   () => {
-  test("runs cold durable buyer/seller closure and rejects a missing buyer counter-signature", async () => {
-    const { published, agreement, commitment } = await commerceFixture();
+  test.each(listingCases)("runs cold durable buyer/seller closure and rejects a missing buyer counter-signature ($kind)", async ({ bundle }) => {
+    const { published, agreement, commitment } = await commerceFixture(bundle);
     expect(commitment.record.agreementHash).toBe(agreement.agreementHash);
     expect(commitment.committedAt).toBeGreaterThan(NOW);
     const settlement = await settleAndRecover({ published, agreement, commitment });
@@ -4020,8 +4028,8 @@ describe.skipIf(PROCESS_STAGE !== undefined)(
     }
   });
 
-  test("rejects a seller identity that does not control the pinned Listing", async () => {
-    const published = await publishAndDiscoverListing();
+  test.each(listingCases)("rejects a seller identity that does not control the pinned Listing ($kind)", async ({ bundle }) => {
+    const published = await publishAndDiscoverListing(bundle);
     expect(() => deriveFixedPriceAgreement({
       jobId: SELLER_MISMATCH_JOB_ID,
       verifiedListing: {

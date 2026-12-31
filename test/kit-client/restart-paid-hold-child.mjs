@@ -5,14 +5,15 @@ import { HOSTS } from './host-session.mjs';
 import { askedOf, requestOf } from './restart-steps.mjs';
 import { sharedPurchaseNode } from './shared-purchase-node.mjs';
 
-const { paths, host, seller, purchase } = JSON.parse(readFileSync(0, 'utf8'));
+const { paths, host, seller, purchase, chain } = JSON.parse(readFileSync(0, 'utf8'));
 Date.now = () => NOW;
 const fixture = completedWorldFixture({ seller }, await completedWorldBuyer());
-const node = { ...sharedPurchaseNode(), sellerEndpointProof: async () => ({ assertCurrent: () => assert.fail('unexpected seller request') }) };
+const node = { ...sharedPurchaseNode({ initialState: chain }), sellerEndpointProof: async () => ({ assertCurrent: () => assert.fail('unexpected seller request') }) };
 const world = await openCompletedBuyerWorld({ ...paths, hostSession: HOSTS[host], fixture, node, now: Date.now, guardedSeller: true });
 const before = savedOperation(world, purchase.operationId).state.protocol.revision;
 const { verification } = await world.service.protocolRecheck(requestOf(purchase));
-assert.deepEqual(verification, { outcome: 'not_matched_yet' });
+// An ordinary order names no verification for a held payment; its hold is in the saved attempt below.
+assert.equal(verification, null);
 const { status, state } = savedOperation(world, purchase.operationId);
 assert.deepEqual([status, state.protocol.stage], ['settled_verified', 'payment-observed']);
 assert.equal(state.protocol.revision, before + 1);

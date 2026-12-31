@@ -175,7 +175,7 @@ function options(overrides = {}, omit = []) {
   const all = { 'state-dir': undefined, 'seller-data-dir': undefined, rpc: 'https://rpc.example.com/', 'transport-authority': 'TEST-authority',
     keystore: undefined, 'buyer-address': BUYER_WALLET, 'directory-origin': 'https://directory.example.com', 'listing-id': LISTING_ID,
     'listing-version': String(LISTING_VERSION), 'seller-claim': SELLER.claim, 'seller-enrollment-file': undefined, 'fee-ceiling-os': '18000000000',
-    'payment-inclusion-margin-ms': '180000', 'purchase-policy': undefined, result: undefined, ...overrides };
+    'purchase-policy': undefined, result: undefined, ...overrides };
   return Object.entries(all).filter(([name, value]) => value !== undefined && !omit.includes(name));
 }
 
@@ -188,7 +188,7 @@ function buyArgv(world, overrides = {}, omit = []) {
 function readbackArgv(world, overrides = {}, omit = []) {
   const values = options({ 'state-dir': world.stateDir, keystore: world.keystore, 'seller-enrollment-file': world.enrollmentPath,
     'purchase-policy': world.policyPath, result: world.resultPath, ...overrides },
-  ['seller-data-dir', 'directory-origin', 'listing-id', 'listing-version', 'seller-claim', 'fee-ceiling-os', 'payment-inclusion-margin-ms', ...omit]);
+  ['seller-data-dir', 'directory-origin', 'listing-id', 'listing-version', 'seller-claim', 'fee-ceiling-os', ...omit]);
   return ['readback', ...values.flatMap(([name, value]) => [`--${name}`, value])];
 }
 
@@ -277,11 +277,15 @@ test('a repeated option, a fee ceiling above `PAID_WRITE_FEE_CEILING_OS = 180000
   assert.equal(await runTestnetBuy({ argv: [...buyArgv(world), '--rpc', 'https://second.example.com/'], io: terminal().io, clock: cliClock() }), 2);
   assert.equal(await runTestnetBuy({ argv: buyArgv(world, { 'fee-ceiling-os': '18000000001' }), io: terminal().io, clock: cliClock() }), 2);
   assert.equal(await runTestnetBuy({ argv: buyArgv(world, { 'fee-ceiling-os': 'not-a-number' }), io: terminal().io, clock: cliClock() }), 2);
-  // An ordinary purchase may leave the margin out. A given one must be valid.
-  for (const [argv, label] of ['0', '420000', '180000.5', 'not-a-number'].map((value) => [buyArgv(world, { 'payment-inclusion-margin-ms': value }), value])) {
+  // The margin belongs to a two-sided purchase. An ordinary one refuses it as any unknown option.
+  const margin = (value) => buyArgv(world, { 'payment-inclusion-margin-ms': value });
+  const ordinary = terminal();
+  assert.equal(await runTestnetBuy({ argv: margin('180000'), io: ordinary.io, clock: cliClock() }), 2);
+  assert.equal(ordinary.errors(), 'cli_usage\n');
+  for (const value of ['0', '420000', '180000.5', 'not-a-number']) {
     const err = terminal();
-    assert.equal(await runTestnetBuy({ argv, io: err.io, clock: cliClock() }), 2, label);
-    assert.match(err.errors(), /measured.*--payment-inclusion-margin-ms/i, label);
+    assert.equal(await runTestnetBuy({ argv: margin(value), io: err.io, clock: cliClock(), privateRun: {} }), 2, value);
+    assert.match(err.errors(), /measured.*--payment-inclusion-margin-ms/i, value);
   }
   await writeFile(world.resultPath, 'existing', { mode: 0o600 });
   assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock() }), 2);
@@ -825,22 +829,29 @@ test('a second `buy` on a state dir with one open purchase resumes it without st
 });
 
 const payer = '0x' + 'ab'.repeat(32);
-async function savedPayment(world, status) {
-  const accountId = 'local:' + payer;
-  const terms = {
-    listing: { listingId: LISTING_ID, version: LISTING_VERSION, contentHash: LISTING_HASH }, seller: { claim: SELLER.claim, payee: 'TEST-payee' },
-    buyer: { accountId, wallet: payer }, price: { amountOs: PRICE_OS }, preparedAt: new Date(EPOCH - 86_400_000).toISOString(),
-  };
-  await mkdir(world.stateDir, { mode: 0o700 });
-  await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
-  const db = new DatabaseSync(join(world.stateDir, 'purchases.sqlite'));
+// Saves an ordinary order in the form the released buyer writes: its five-field profile, its job and terms hash, and the wallet journal beside it.
+function saveOrder(stateDir, status, parts) {
+  const jobId = '01' + 'A'.repeat(24), { accountId, wallet } = parts.buyer;
+  const terms = { ...parts, network: 'testnet', domain: { network: 'testnet', chainIdentity: PROFILE.chainIdentity },
+    protocol: { jobId, wireProfile: { ...PROFILE } } };
+  const state = { protocol: { stage: 'seller-committed' } };
+  openDurableWalletJournal({ path: join(stateDir, 'wallet-journal.sqlite'), mode: 'create' }).close();
+  const db = new DatabaseSync(join(stateDir, 'purchases.sqlite'));
   try {
     db.exec(PURCHASE_STATE_SCHEMA);
-    db.prepare("INSERT INTO accounts (id, auth_issuer, auth_subject, created_at) VALUES (?, 'local', ?, 'now')").run(accountId, payer);
-    db.prepare("INSERT INTO operations (id, account_id, kind, idempotency_key, request_hash, status, terms, terms_hash, handoff_token_hash, expires_at, created_at, updated_at) VALUES (?, ?, 'purchase', 'one', 'request', ?, ?, 'terms', 'token', 'later', 'now', 'now')")
-      .run(RETAINED_ID, accountId, status, JSON.stringify(terms));
+    db.prepare("INSERT INTO accounts (id, auth_issuer, auth_subject, created_at) VALUES (?, 'local', ?, 'now')").run(accountId, wallet);
+    db.prepare("INSERT INTO operations (id, account_id, kind, idempotency_key, request_hash, status, terms, terms_hash, job_id, state, handoff_token_hash, expires_at, created_at, updated_at) VALUES (?, ?, 'purchase', 'one', 'request', ?, ?, ?, ?, ?, 'token', 'later', 'now', 'now')")
+      .run(RETAINED_ID, accountId, status, JSON.stringify(terms), contentHash(terms), jobId, JSON.stringify(state));
   } finally { db.close(); }
-  return { id: RETAINED_ID, accountId, status, terms, state: { protocol: { stage: 'seller-committed' } } };
+  return { id: RETAINED_ID, accountId, status, terms, state };
+}
+async function savedPayment(world, status) {
+  await mkdir(world.stateDir, { mode: 0o700 });
+  await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+  return saveOrder(world.stateDir, status, {
+    listing: { listingId: LISTING_ID, version: LISTING_VERSION, contentHash: LISTING_HASH }, seller: { claim: SELLER.claim, payee: 'TEST-payee' },
+    buyer: { accountId: 'local:' + payer, wallet: payer }, price: { amountOs: PRICE_OS }, preparedAt: new Date(EPOCH - 86_400_000).toISOString(),
+  });
 }
 
 test('a reservation before approval recognizes the same wallet without its prefix in another state parent', async (t) => {
@@ -1121,7 +1132,6 @@ test('a non-host suspension refuses before starting the seller with purchase_sus
 });
 
 test('policy mismatch on a paid purchase reports saved status, listing mismatch after read omits requested, and empty-store resume runs a new purchase or enforces enrollment and journal refusal', async (t) => {
-  const { DatabaseSync } = await import('node:sqlite');
   const savedTerms = {
     listing: { listingId: LISTING_ID, version: LISTING_VERSION, contentHash: LISTING_HASH },
     seller: { claim: SELLER.claim, payee: 'TEST-payee' },
@@ -1140,10 +1150,18 @@ test('policy mismatch on a paid purchase reports saved status, listing mismatch 
   const paidTerms = { ...savedTerms, network: 'testnet', domain: { network: 'testnet', chainIdentity: PROFILE.chainIdentity },
     protocol: { jobId, wireProfile: { ...PROFILE } } };
   openDurableWalletJournal({ path: join(paidPolicyWorld.stateDir, 'wallet-journal.sqlite'), mode: 'create' }).close();
-  const paidDb = new DatabaseSync(join(paidPolicyWorld.stateDir, 'purchases.sqlite'));
-  paidDb.exec('CREATE TABLE operations (id TEXT PRIMARY KEY, kind TEXT, status TEXT, terms TEXT, terms_hash TEXT, job_id TEXT, state TEXT)');
-  paidDb.prepare('INSERT INTO operations VALUES (?, ?, ?, ?, ?, ?, ?)').run(RETAINED_ID, 'purchase', 'payment_handoff',
-    JSON.stringify(paidTerms), contentHash(paidTerms), jobId, JSON.stringify({ protocol: { stage: 'seller-committed' } }));
+  // The start reads the saved transfer and events too, so the store has the tables every purchase store has.
+  const { PURCHASE_STATE_SCHEMA } = await import('../../packages/dacs-client/src/purchase-state-schema.mjs');
+  const { createCoordinateStore } = await import('@kynesyslabs/dacs-client');
+  const paidDb = new DatabaseSync(join(paidPolicyWorld.stateDir, 'purchases.sqlite')), savedAt = new Date(EPOCH).toISOString();
+  paidDb.exec('PRAGMA synchronous = EXTRA');
+  paidDb.exec(PURCHASE_STATE_SCHEMA);
+  paidDb.prepare('INSERT INTO accounts (id, auth_issuer, auth_subject, created_at) VALUES (?, ?, ?, ?)').run(paidTerms.buyer.accountId, 'local-wallet', 'TEST-buyer-address', savedAt);
+  paidDb.prepare(`INSERT INTO operations (id, account_id, kind, idempotency_key, request_hash, status, terms, terms_hash, state, handoff_token_hash,
+    expires_at, created_at, updated_at, job_id) VALUES (?, ?, 'purchase', 'TEST-key', 'TEST-request', 'payment_handoff', ?, ?, ?, 'TEST-token', ?, ?, ?, ?)`)
+    .run(RETAINED_ID, paidTerms.buyer.accountId, JSON.stringify(paidTerms), contentHash(paidTerms), JSON.stringify({ protocol: { stage: 'seller-committed' } }), savedAt, savedAt, savedAt, jobId);
+  createCoordinateStore({ db: paidDb }).save({ operationId: RETAINED_ID, kind: 'dem-transfer', network: 'testnet', from: paidTerms.buyer.wallet, target: paidTerms.seller.payee,
+    amountOs: PRICE_OS, nonceFence: 1, expectedNonce: 2, payload: { kind: 'TEST-transfer' } });
   paidDb.close();
   let started = 0;
   cells.buyer = () => { started += 1; return fakeBuyer(); };

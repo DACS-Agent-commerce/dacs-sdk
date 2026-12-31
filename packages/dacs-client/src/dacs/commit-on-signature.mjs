@@ -1,3 +1,4 @@
+import { TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
 import { canonicalize, contentHash, finalizeFixedPriceAgreementContributions, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { addressForClaim } from '../signatures.mjs';
 import { assertNoCallerSignatureDomain, verifyTransactionSignature } from './transaction-signature-domain.mjs';
@@ -36,16 +37,20 @@ export function verifyAgreementCreateAuthorization(signed, agreement, logicalAdd
     || op.metadata?.envelopeHash !== sha256Hex(canonicalize(agreement))) throw new Error('buyer has not authorized the exact Agreement CREATE');
 }
 
-export function signatureCommitmentAnchor(anchor, seller, enabled) {
+export function signatureCommitmentAnchor(anchor, seller, enabled, twoSided = TP1_PROFILE_REVISION !== 'TP-1') {
   if (!enabled || typeof anchor.onCreateAuthorized !== 'function') return anchor;
   const { onCreateAuthorized, ...sdkAnchor } = anchor;
   return { ...sdkAnchor, async anchorAgreement(input) {
     // The broker invokes this only after retaining the approved signed CREATE.
     // It returns immediately so the buyer remains the sole broadcaster.
-    let cancel;
     const authorized = signedProjection => {
       void Promise.resolve().then(() => seller.commitOnSignature(input.artifact.jobId, plainJson(input.artifact), structuredClone(signedProjection))).catch(error => { try { seller.recordFailure?.(error); } catch { /* the stored request stays unknown */ } });
     };
+    if (!twoSided) {
+      onCreateAuthorized(input, authorized);
+      return anchor.anchorAgreement(input);
+    }
+    let cancel;
     try {
       const result = onCreateAuthorized(input, authorized);
       if (typeof result === 'function') cancel = result;

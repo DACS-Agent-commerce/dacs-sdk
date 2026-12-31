@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { canonicalize, compositeVerificationAddress, deriveFixedPriceAgreement, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { inspectListingTerms } from '@kynesyslabs/dacs/wire';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
-import { buildUnsignedIdentityBundle, DEM_RAIL, identityBundleAtSignedSize, rebuildListingDraft } from '../dacs/listing.mjs';
+import { buildUnsignedIdentityBundle, DEM_RAIL, identityBundleAtSignedSize, LISTING_WITHOUT_NONCE, rebuildListingDraft } from '../dacs/listing.mjs';
 import { agreementInput, listingPin } from '../dacs/purchase-protocol.mjs';
 import { MAX_STORAGE_ARTIFACT_BYTES } from '../dacs/wallet-transactions.mjs';
 import { createDevnetPurchasedReportProducer, purchasedReportSize } from '../devnet-demo/deliverable.mjs';
@@ -77,12 +77,13 @@ function sampleRfqAgreement(listing, sample, buyer, seller) {
 
 // Builds one sample `{ agreement, listing, settlementId }` using the same Listing and Agreement builders as a real purchase,
 // with canonical composite Vet references and placeholder signatures of the real length. The sample Listing's identity has a
-// session nonce only when `identity`, that of the published Listing being sized, has one.
+// session nonce when `identity`, that of the published Listing being sized, has one; without `identity`, as a new Listing has.
 // Derives a fixed Agreement or constructs an RFQ sample at the selected end of the range.
 function samplePurchaseInput(config, sellerClaim, version, sample, expectedSizeBytes, identity) {
   const sellerAddress = addressForClaim(sellerClaim), notBefore = sample.presentedAt - SAMPLE_LEAD_MS;
-  const { bundle: sellerUnsigned } = buildUnsignedIdentityBundle({ address: sellerAddress, presentedAt: sample.presentedAt,
-    ...(identity?.sessionNonce === undefined ? {} : { sessionNonce: sample.sessionNonce }) });
+  const withNonce = identity === undefined ? !LISTING_WITHOUT_NONCE : identity.sessionNonce !== undefined;
+  const { bundle: sellerUnsigned } = buildUnsignedIdentityBundle({ address: sellerAddress, presentedAt: sample.presentedAt, sessionNonce: sample.sessionNonce });
+  if (!withNonce) delete sellerUnsigned.sessionNonce;
   const terms = listingTermsFromConfig(config, sellerClaim, version, expectedSizeBytes);
   const draft = rebuildListingDraft({ ...terms, identityBundle: identityBundleAtSignedSize(sellerUnsigned),
     listingVersion: version, notBefore, notAfter: notBefore + SAMPLE_VALIDITY_MS });

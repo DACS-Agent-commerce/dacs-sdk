@@ -12,6 +12,7 @@ import {
 import { isAgreementArtifact } from "../artifacts/validators.js";
 import { ARTIFACT_SEPARATORS } from "../artifacts/registry.js";
 import { canonicalize, contentHash, sha256Hex } from "../canonical/index.js";
+import { phaseOneWire } from "../wire/revision.js";
 import { isNfc } from "../canonical/combining.js";
 import { signedBytes as domainSignedBytes } from "../crypto/index.js";
 import { DacsError } from "../errors.js";
@@ -272,7 +273,7 @@ function agreementSigningInput(
   requiredSigners: readonly FixedPriceAgreementRequiredSigner[],
 ) {
   const separator = separatorFor(draft);
-  if ("agreementVersion" in draft) {
+  if (!phaseOneWire || "agreementVersion" in draft) {
     const agreementHash = contentHash(draft as unknown as Record<string, unknown>);
     return { agreementHash, separator, signedBytes: domainSignedBytes(separator, agreementHash) };
   }

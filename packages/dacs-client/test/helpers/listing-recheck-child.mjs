@@ -1,22 +1,32 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import './wire-client-fixture.mjs';
-import { installRetainedReadbackStandIns } from './retained-native-readback-stand-ins.mjs';
+
+await import('../../../../test/wire/privateProfile.mjs');
+const { buyer } = await import('../../../dacs-seller/test/helpers/protocol-fixture.mjs');
+await import('./wire-client-fixture.mjs');
+const { installRetainedReadbackStandIns } = await import('./retained-native-readback-stand-ins.mjs');
 
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld, NOW } = await import('./retained-native-lane-world-two-sided.mjs');
 const { listingOnNode, storedListingOnNode } = await import('./listing-on-node.mjs');
-const { NO_PAYMENT_REQUEST } = await import('../../src/dacs/unpaid-closing.mjs');
+const { contentHash: hashOf } = await import('@kynesyslabs/dacs');
+const { timedLane } = await import('./two-sided-order.mjs');
 const { openDurableWalletJournal } = await import('../../src/wallet/durable-journal.mjs');
 
 async function run({ existing, saved, step, value, signer, changed, otherOwner, expectDetail, approval }) {
   if (!saved) openDurableWalletJournal({ path: join(existing.directory, 'journal.sqlite'), mode: 'create' }).close();
-  const w = await retainedLaneWorld({ after() {} }, standIns, { existing, fileBacked: true });
+  if (!saved) {
+    assert.equal(existing.wallet.address, buyer.address);
+    existing.wallet.signHex = message => '0x' + buyer.signBytes(Buffer.from(message)).toString('hex');
+  }
+  // Only a two-sided order waits when the signature of its Listing cannot be read; an ordinary one ends, as in phase 0.
+  const w = await timedLane(await retainedLaneWorld({ after() {} }, standIns, { existing, fileBacked: true }));
   if (!saved) {
     const { listing, changedListing, contentHash } = listingOnNode(w.seller, NOW);
     const { operationId } = await w.seedCommitted(['TEST', 'listing'].join('-'));
-    w.db.prepare("UPDATE operations SET terms = json_set(terms, '$.listing.contentHash', ?), state = json_set(state, '$.protocol.paymentRequest', ?) WHERE id = ?")
-      .run(contentHash, NO_PAYMENT_REQUEST, operationId);
+    const { terms } = w.operation({ operationId });
+    terms.listing.contentHash = contentHash;
+    w.db.prepare('UPDATE operations SET terms = ?, terms_hash = ? WHERE id = ?').run(JSON.stringify(terms), hashOf(terms), operationId);
     return { operationId, listing, changedListing, owner: w.seller.address, agreements: [...standIns.agreements], commitments: [...standIns.commitments] };
   }
 

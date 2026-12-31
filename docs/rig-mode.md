@@ -166,7 +166,6 @@ Plan one invocation in `approved.stepLimitsMs`. Use positive milliseconds for `p
 ## Purchase driver (scripts/testnet-buy/)
 
 The modules in `scripts/testnet-buy/` follow the active profile of the scope they are called in. The command `scripts/testnet-buy.mjs` opens no such scope and always uses the public testnet. To run the same command on a private network, start it with `scripts/rig/testnet-buy.mjs`, described in the steps below.
-The command `scripts/private-buy.mjs` opens the scope of the profile it is given and refuses a network other than the one named by `--network`, `--genesis` and `--chain`. It makes two-sided purchases with the values of a private build and refuses in a build without them.
 
 With a profile, use a seller enrollment file from `make-enrollment.mjs`, a purchase policy whose `origin` is one of the profile's `policyOrigins`, and a `seller.json` whose `networkProfile` names a profile file with the same content.
 

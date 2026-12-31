@@ -116,12 +116,12 @@ test('Represented terms compare both price forms and every band field before rep
 test('Fixed bytes cover the draft, signing message, signature, pin, stage fields and price verdict', () => {
   const stages = stageFields(config({ priceDem: '2.50' }));
   const { draft } = stages[2], { listing } = stages[4];
-  const hash = '788e05a9ecdca6d84d122ba9e12bab95f94941bcf350f713d065a9f9aeb60a28';
-  assert.equal(sha256Hex(JSON.stringify(draft)), '17f70619e1574ee271e71be6847d44650eaa99357ad87437ca874d9ceeacc429');
+  const hash = '518eb8307c0077606e884c64c3a45fe3d1aabc869f2493f0a1c7cb2b4687711c';
+  assert.equal(sha256Hex(JSON.stringify(draft)), '7833bb20a459847e46c5320b76f6590b584b1010db839d71f2967cb0228cc65e');
   assert.equal(listingSigningMessage(draft), 'dacs-listing:v1:' + hash);
   assert.equal(listing.signature.value, Buffer.alloc(64, 2).toString('base64url'));
   assert.deepEqual(listingPin(listing), { listingId: 'text', version: 1, contentHash: hash });
-  assert.equal(sha256Hex(JSON.stringify(stages)), 'aee0104f4b321de5cc4f89f998df510f9e7afb3f14aedaa7a30d145859621906');
+  assert.equal(sha256Hex(JSON.stringify(stages)), 'b2999deb8dc06c70ee64d14b13da8a43d391d836d59934d209b351931d9abb12');
   assert.deepEqual(purchaseSupport(listing), { supported: true, reasons: [], payee: '0x' + '12'.repeat(32),
     price: { amount: '2.5', currency: 'DEM', amountOs: '2500000000' } });
 });

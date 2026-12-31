@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { contentHash } from '@kynesyslabs/dacs';
 import { paymentWorld } from './helpers/reopen-payment.mjs';
 
 const ordinary = { ordinary: true, paired: false };
@@ -42,43 +43,27 @@ async function finish(world, order, next) {
   assert.equal(w.node.nonce, 2);
 }
 
+// A wallet lease has an operation id of its own, so the purchase never carries the id of the saved signature.
 for (const kind of ['ordinary', 'two-sided']) {
-  test('sole signature of a saved ' + kind + ' purchase cannot reopen on an unbound restart', async t => {
+  test('sole signature of a saved ' + kind + ' purchase under its own lease id after a restart', async t => {
     const world = await paymentWorld(t);
-    const { w, seed, extra, restart } = world;
-    const order = await seed(1, { ordinary: kind === 'ordinary', paired: false });
-    assert.equal(await status(world, order), kind === 'ordinary' ? 'never-transmitted' : 'unavailable');
-
-    // Keep the journal and grant issuer. This transport has no purchase reader or store requirement.
-    await w.restart({}, extra);
-    await held(world, order);
+    const { seed, restart } = world;
+    const order = await seed(1, { ordinary: kind === 'ordinary', paired: false, lease: 'TEST-lease-1' });
     await restart();
     if (kind === 'two-sided') {
       await held(world, order);
       await restorePair(world, order);
     }
-    await finish(world, order, await seed(2, ordinary));
+    await finish(world, order, await seed(2, { ...ordinary, lease: 'TEST-lease-2' }));
   });
 }
 
-test('the same transfer saved under a neighbouring ordinary purchase cannot supply a missing kind', async t => {
+test('sole signature of an ordinary purchase reopens once while no purchase store is bound, as in Phase 0', async t => {
   const world = await paymentWorld(t);
-  const { seed, store, restart } = world;
+  const { w, seed, extra } = world;
   const order = await seed(1, ordinary);
-  const next = await seed(2, ordinary);
-  const move = (from, to) => store().prepare('UPDATE write_coordinates SET operation_id = ? WHERE operation_id = ?')
-    .run(to.record.operationId, from.record.operationId);
-  const saved = store().prepare('SELECT * FROM write_coordinates WHERE operation_id = ?').get(next.record.operationId);
-  store().prepare('DELETE FROM write_coordinates WHERE operation_id = ?').run(next.record.operationId);
-  move(order, next);
-  await held(world, order);
-  await restart();
-  await held(world, order);
-  move(next, order);
-  store().prepare('INSERT INTO write_coordinates VALUES (' + Object.keys(saved).map(() => '?').join(',') + ')')
-    .run(...Object.values(saved));
-  await restart();
-  await finish(world, order, next);
+  await w.restart({}, extra);
+  await finish(world, order, await seed(2, ordinary));
 });
 
 test('erasing the two-sided marker cannot make a sole signature ordinary', async t => {
@@ -86,9 +71,13 @@ test('erasing the two-sided marker cannot make a sole signature ordinary', async
   const { seed, store, restart } = world;
   const order = await seed(1, { paired: false });
   const id = order.record.operationId;
-  const original = store().prepare('SELECT terms FROM operations WHERE id = ?').get(id).terms;
   const save = terms => store().prepare('UPDATE operations SET terms = ? WHERE id = ?').run(terms, id);
-  const terms = JSON.parse(original);
+  const terms = JSON.parse(store().prepare('SELECT terms FROM operations WHERE id = ?').get(id).terms);
+  // Every two-sided order also names the requirement it was made under.
+  terms.protocol.requirementHash = 'a'.repeat(64);
+  const original = JSON.stringify(terms);
+  save(original);
+  store().prepare('UPDATE operations SET terms_hash = ? WHERE id = ?').run(contentHash(terms), id);
   delete terms.protocol.partyCheck;
   save(JSON.stringify(terms));
   await held(world, order);

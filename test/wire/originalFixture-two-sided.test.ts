@@ -37,10 +37,10 @@ const ADAPTED_PATH = capturePath;
 const ORIGINAL_SHA256 = "4be1730d77d9cfdc2d840b876dee6adc0d261b70a7a903add2515751c905121b";
 const PRE_REVISION_SHA256 = "89be02a422d5063281cab8e7b9e9f0dd27650a4da06dd66e6d4927161a988a35";
 const ADAPTED_SHA256 = phaseOneWire
-  ? "f256907b3dbc1851fb54188625231d15a92a78a5e0cab7b0f45b0db2b8853b9d"
+  ? "744173e50d76381e8af96ef5b1d5caaebe049f665659b26ecdeee1c2761b09c7"
   : "26d001276f6b293eb80a744571e742413e655d63679d1f14c81ba7316e1773f9";
 const ADAPTER_SHA256 = phaseOneWire
-  ? "cea31b39f2754de71e99abd18b93b3402c0f7af90a536543bfd1e8764c1b7634"
+  ? "abc335f7bab2c2815ccc7ffe38586c540708e0af6feb3adbd04c7f530cbb88fe"
   : "b3ed612130f2f9b836791a697862e7c7accacf330e7cdc7aae31c85ebb83bf7c";
 const original = parseCapture(JSON.parse(readFileSync(ORIGINAL_PATH, "utf8")) as unknown, "original");
 const preRevision = parseCapture(JSON.parse(readFileSync(PRE_REVISION_PATH, "utf8")) as unknown, "pre-revision");
@@ -122,7 +122,7 @@ describe("original plugin wire fixture (frontend 82bf8c4)", () => {
     // The revision adaptation, derived from both by its pinned script.
     expect(sha256File(ADAPTED_PATH)).toBe(ADAPTED_SHA256);
     expect(sha256File(adapterPath)).toBe(ADAPTER_SHA256);
-    expect(adapted.generator).toEqual({ path: "scripts/wire/adapt-tp1-revision-fixture.mjs", sha256: ADAPTER_SHA256 });
+    expect(adapted.generator).toEqual({ path: `scripts/wire/adapt-${phaseOneWire ? "phase1" : "tp1"}-revision-fixture.mjs`, sha256: ADAPTER_SHA256 });
     expect(adapted.derivedFrom).toEqual([
       { fixture: "plugin-wire-82bf8c4.original", sha256: ORIGINAL_SHA256 },
       { fixture: "plugin-wire-82bf8c4.tp1-adapted", sha256: PRE_REVISION_SHA256 },
@@ -200,7 +200,7 @@ describe("original plugin wire fixture (frontend 82bf8c4)", () => {
         const { revision, ...profile } = captureRecord(decoded(c).profile, "profile");
         expect(revision, c.id).toBe(expectedRevision);
         expect(profile, c.id).toEqual(phaseOneWire
-          ? { ...captureRecord(decoded(r).profile), modules: fixtureWire.TESTNET_PROFILE_TP1.tuple }
+          ? { ...captureRecord(decoded(r).profile), modules: fixtureWire.TESTNET_PROFILE_TP1.tuple, recordWrites: fixtureWire.TESTNET_PROFILE_TP1.recordWrites }
           : decoded(r).profile);
         const strip = (p: Record<string, unknown>) => ({ ...omitProfile(p), ...(p.kind === "response" ? { requestHash: null } : {}) });
         expect(canonicalize(unsubstitute(strip(decoded(c)))), c.id).toBe(canonicalize(strip(decoded(r))));

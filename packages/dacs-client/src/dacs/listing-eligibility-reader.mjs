@@ -82,13 +82,14 @@ function eligibilityFrom(result, scope, service) {
  * transactable or its chain bytes do not match the scope, with OutboundError 'timeout' after 10,000 ms
  * (a later verifier answer is discarded), and with the verifier's own error unchanged. `storedListing` is the
  * Listing the purchase stored: it is read again whatever its text, and any other Listing over the
- * combining-mark limit rejects with canonical.combining_mark_limit before it is normalized.
+ * combining-mark limit rejects with canonical.combining_mark_limit before it is normalized. `partyCheck` is the saved
+ * check of the order the reader is for; without it the Listing is read as for an ordinary order.
  */
-export function createListingEligibilityReader({ verifier, service, storedListing = null }) {
+export function createListingEligibilityReader({ verifier, service, storedListing = null, partyCheck }) {
   const selected = tp1Service(service);
   if (typeof verifier?.verify !== 'function') throw new TypeError('verifier must be the host Listing verifier');
   return async (scope) => {
-    const query = { listingId: scope.listingPin.listingId, version: scope.listingPin.version, seller: scope.seller, fresh: true };
+    const query = { listingId: scope.listingPin.listingId, version: scope.listingPin.version, seller: scope.seller, fresh: true, ...(partyCheck === 'two-sided' && { partyCheck }) };
     const result = await observeWithDeadline(({ signal }) => settleOnAbort(verifyNewListing(verifier, query, storedListing), signal),
       { timeoutMs: LISTING_READ_DEADLINE_MS, timeoutMessage: LISTING_READ_TIMEOUT_MESSAGE });
     return eligibilityFrom(result, scope, selected);

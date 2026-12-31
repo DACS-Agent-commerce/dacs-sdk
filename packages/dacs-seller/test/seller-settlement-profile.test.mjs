@@ -38,7 +38,13 @@ const presentWith = (party, presentedAt, sessionNonce) => {
   return seller.attachIdentityPresentation({ bundle, bundleHash }, party.signWallet(unsigned.message.replace(unsigned.bundleHash, bundleHash)));
 };
 // A presentation that carries no session nonce at all, signed by the party.
-const presentWithout = identityFor;
+const presentWithout = (party, presentedAt) => {
+  const unsigned = seller.buildUnsignedIdentityBundle({ address: party.address, presentedAt });
+  const bundle = { ...unsigned.bundle };
+  delete bundle.sessionNonce;
+  const bundleHash = core.sha256Hex(core.canonicalize(bundle));
+  return seller.attachIdentityPresentation({ bundle, bundleHash }, party.signWallet(unsigned.message.replace(unsigned.bundleHash, bundleHash)));
+};
 
 async function world(t, { listingChanges = () => {}, sellerRequirement = null } = {}) {
   const sellerKey = key(), buyerKey = key(), now = 1780000000000, reached = [], steward = railSteward();
@@ -506,15 +512,14 @@ test('a Vet reference is signed only through the passing record of this job, par
     'a seller record the seller signed as its own verifier': ['seller', await w.admission.vetRecord(w.jobId, sellerClaim, sellerBundle, { requirement: w.listing.buyerRequirement, verifier: w.sellerKey }), notCounterparty],
     'a buyer record the buyer signed as its own verifier': ['buyer', await w.admission.vetRecord(w.jobId, buyer, w.buyerBundle, { requirement: w.listing.buyerRequirement, verifier: w.buyerKey }), notCounterparty],
     'a seller record the seller signed, under a reference naming the buyer': ['seller', await w.admission.vetRecord(w.jobId, sellerClaim, sellerBundle, { requirement: w.listing.buyerRequirement, signer: w.sellerKey }),
-      /^VET_RECORD_UNVERIFIED: both Vet checks have not passed$/],
+      /^VET_RECORD_UNVERIFIED: seller: the Vet record is not signed by its counterparty verifier$/],
   };
-  const unknown = new Set(['no record behind the hash', 'another signer', 'another job', 'a seller record the seller signed, under a reference naming the buyer']);
   for (const [label, [role, ref, reason]] of Object.entries({ ...refs, ...counterpartyRefs })) {
     const input = { ...w.vetted, [role]: { ...w.vetted[role], vetRecordRef: ref } }, reads = w.admission.calls.filter(([call]) => call === 'resolveVetRecord').length;
     const agent = await w.agent(complete(w, { durableDirectory: w.dir(), demDeliveryContext: w.chain.demDeliveryContext(input) }));
     const answer = await agent.receiveProposal(await w.proposalFor(input));
     agent.close();
-    assert.equal(answer.disposition,unknown.has(label)?'indeterminate':'rejected',label);
+    assert.equal(answer.disposition,label==='no record behind the hash'?'indeterminate':'rejected',label);
     assert.equal(answer.contribution, undefined, `${label}: no seller contribution is issued`);
     if (reason) assert.match(answer.reason, reason, label);
     if (reason === notCounterparty) assert.equal(w.admission.calls.filter(([call]) => call === 'resolveVetRecord').length, reads, `${label}: no Vet record is read`);
@@ -532,7 +537,7 @@ test('a Demos Vet record is relied on only with an included or finalized SR-2 re
   const requirement = w.listing.buyerRequirement, other = core.sha256Hex('another record');
   const preserved = { preservedReceiptHash: core.sha256Hex('preserved receipt') };
   const spoiled = {
-    'no receipt (the reader has none)': [null, /^VET_RECORD_UNVERIFIED: both Vet checks have not passed$/],
+    'no receipt (the reader has none)': [null, /^VET_RECORD_UNVERIFIED: the (buyer|seller) Vet record read or authentication is unavailable$/],
     'an accepted Demos receipt': [{ state: 'accepted' }, /Demos.*included or finalized/],
     'a submitted receipt': [{ state: 'submitted' }, /not accepted or later/],
     'a rejected receipt': [{ state: 'rejected' }, /not accepted or later/],
@@ -545,7 +550,6 @@ test('a Demos Vet record is relied on only with an included or finalized SR-2 re
     'a receipt for another hash': [{ contentHash: other }, /for another address or hash/],
     'a malformed receipt': [{ writer: '' }, /not a CORE receipt/],
   };
-  const unknownReceipt = new Set(['no receipt (the reader has none)', 'an accepted Demos receipt', 'a submitted receipt', 'a rejected receipt', 'a dropped receipt', 'a replaced receipt', 'an expired receipt', 'a reorged receipt', 'an indeterminate observation', 'a malformed receipt']);
   const sign = async (input, sessionAdmission) => {
     const agent = await w.agent(complete(w, { durableDirectory: w.dir(), demDeliveryContext: w.chain.demDeliveryContext(input), ...(sessionAdmission ? { sessionAdmission } : {}) }));
     try { return await agent.receiveProposal(await w.proposalFor(input)); } finally { agent.close(); }
@@ -556,10 +560,9 @@ test('a Demos Vet record is relied on only with an included or finalized SR-2 re
       const fresh = createSessionAdmissionFixture({ seller: w.sellerKey, buyer: w.buyerKey, now: () => w.now });
       fresh.restore(w.admission.retain());
       const answer = await sign({ ...w.vetted, [role]: { ...w.vetted[role], vetRecordRef: ref } }, fresh.sessionAdmission);
-      const isUnknown = unknownReceipt.has(label);
-      assert.equal(answer.disposition, isUnknown ? 'indeterminate' : 'rejected', `${role}: ${label}`);
+      assert.equal(answer.disposition, receipt === null ? 'indeterminate' : 'rejected', `${role}: ${label}`);
       assert.equal(answer.contribution, undefined, `${role}: ${label}: no seller contribution is issued`);
-      assert.match(answer.reason, isUnknown ? /^VET_RECORD_UNVERIFIED: both Vet checks have not passed$/ : reason, `${role}: ${label}`);
+      assert.match(answer.reason, reason, `${role}: ${label}`);
     }
   }
   // A reader that answers nothing at all.
@@ -569,15 +572,10 @@ test('a Demos Vet record is relied on only with an included or finalized SR-2 re
   assert.equal(none.contribution, undefined);
   assert.match(none.reason, /^VET_RECORD_UNVERIFIED: the buyer Vet record has no SR-2 receipt$/);
   assert.deepEqual(w.reached.filter((name) => name !== 'resolveSeller'), []);
-  // Only a finalized receipt is relied on; an included receipt stays indeterminate with nothing signed.
+  // The receipt states from which a record of an ordinary order is relied on pass.
   for (const state of ['included', 'finalized']) {
     const input = { ...w.vetted, buyer: { ...w.vetted.buyer, vetRecordRef: await w.admission.vetRecord(w.jobId, buyer, w.buyerBundle, { requirement, receipt: { state } }) } };
-    const answer = await sign(input);
-    assert.equal(answer.disposition, state === 'finalized' ? 'complete' : 'indeterminate', state);
-    if (state !== 'finalized') {
-      assert.equal(answer.contribution, undefined, `${state}: no seller contribution is issued`);
-      assert.match(answer.reason, /^VET_RECORD_UNVERIFIED: both Vet checks have not passed$/, state);
-    }
+    assert.equal((await sign(input)).disposition, 'complete', state);
   }
 });
 
@@ -585,7 +583,7 @@ test('a Demos Vet record is relied on only with an included or finalized SR-2 re
 // proof". A shape-valid receipt at `finalized` that the operator's verifier does
 // not authenticate (a fabricated transaction and evidence) is refused before the
 // Agreement is signed; only a 'valid' verdict passes.
-test('a Vet record whose SR-2 receipt is well formed but not authenticated is not signed over; an authenticated one passes only when written by the evaluator', async (t) => {
+test('a Vet record whose SR-2 receipt is well formed but not authenticated is not signed over; an authenticated one of an ordinary order passes whatever its writer', async (t) => {
   const w = await world(t), buyer = w.buyerKey.claim, sign = async (input = w.vetted) => {
     const agent = await w.agent(complete(w, { durableDirectory: w.dir(), demDeliveryContext: w.chain.demDeliveryContext(input) }));
     try { return await agent.receiveProposal(await w.proposalFor(input)); } finally { agent.close(); }
@@ -599,19 +597,14 @@ test('a Vet record whose SR-2 receipt is well formed but not authenticated is no
     assert.equal(answer.contribution,undefined);assert.match(answer.reason,/^VET_RECORD_UNVERIFIED:/);
   }
   assert.deepEqual(w.reached.filter((name) => name !== 'resolveSeller'), []);
-  // The verifier is asked about the exact record and receipt; only a receipt whose writer is the evaluator counts.
+  // The verifier is asked about the exact record and receipt, and an authenticated one passes for an ordinary order,
+  // whoever the receipt names as writer (SR2-5 binds the writer it names; no rule ties it to the record's signer).
   const asked = [];
   w.admission.verifyReceiptWith(({ ref, record, receipt }) => { asked.push({ ref, record, receipt }); return 'valid'; });
   for (const writer of [buyer, w.sellerKey.claim]) {
     asked.length = 0;
     const ref = await w.admission.vetRecord(w.jobId, buyer, w.buyerBundle, { requirement: w.listing.buyerRequirement, receipt: { writer } });
     const answer = await sign({ ...w.vetted, buyer: { ...w.vetted.buyer, vetRecordRef: ref } });
-    if (writer === buyer) {
-      assert.equal(answer.disposition, 'indeterminate', `writer ${writer}`);
-      assert.equal(answer.contribution, undefined, `writer ${writer}: no seller contribution is issued`);
-      assert.match(answer.reason, /^VET_RECORD_UNVERIFIED: both Vet checks have not passed$/, `writer ${writer}`);
-      continue;
-    }
     assert.equal(answer.disposition, 'complete', `writer ${writer}`);
     const mine = asked.find((entry) => entry.ref.contentHash === ref.contentHash);
     assert.equal(core.contentHash(mine.record), ref.contentHash);

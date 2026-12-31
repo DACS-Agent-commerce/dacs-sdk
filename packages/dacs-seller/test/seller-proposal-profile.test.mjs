@@ -1,9 +1,11 @@
 import './helpers/kit-guard-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { commitmentFixture } from './helpers/commitment-fixture.mjs';
-import { JOB } from './helpers/protocol-fixture.mjs';
 import { FIXTURE_PROFILE, PUBLIC_PROFILE } from './helpers/wire-authority-fixture.mjs';
+// Load the restart reader before linking any seller modules.
+await import('./helpers/order-revisions.mjs');
+const { commitmentFixture } = await import('./helpers/commitment-fixture.mjs');
+const { JOB } = await import('./helpers/protocol-fixture.mjs');
 
 test('a counterparty seller marks only the order whose own saved profile has modules', async t => {
   for (const profile of [PUBLIC_PROFILE, FIXTURE_PROFILE]) {

@@ -1,13 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, readFileSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
-import { copyWithAdmission, installPackedPair, lockMissingEntries, sdkDir } from './helpers/packed-install.mjs';
+import { cpSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { installPackedPair } from './helpers/packed-install.mjs';
+import { paymentPairWriter } from './helpers/payment-pair-writer.mjs';
 import { childOwnStderr, runFreshChild } from './helpers/fresh-node-child.mjs';
 import { networkInfo, scriptedNode } from './helpers/tp1-node-fixture.mjs';
 
 let installed;
 const cleanups = [];
+test.after(() => { for (const cleanup of cleanups) cleanup(); });
+test.before(() => { installed = installPackedPair({ after: cleanup => cleanups.push(cleanup) }, { installedDependencyGraph: true }); });
 
 test('in a fresh child in the consumer directory, the packed node-wallet entry constructs a wallet from a generated valid mnemonic, completes an offline native-send control and writes nothing to stdout or stderr', t => {
   const { app } = installed;
@@ -43,7 +46,7 @@ test('in a fresh child in the consumer directory, the packed node-wallet entry c
       }
       rows.set(key, structuredClone(value));
     };
-    const journal={get:async k=>rows.get(k)??null,put,entries:async()=>[...rows],withWalletLock:async(k,work)=>work(),
+    const journal={get:async k=>rows.get(k)??null,put,putPaymentPair:(${paymentPairWriter})(rows,nativeWalletLaneKey,null),entries:async()=>[...rows],withWalletLock:async(k,work)=>work(),
       withOwnedOrAcquiredLane:async(k,work)=>work(),appendUnderLock:async(k,key,v)=>{if(rows.has(key))throw Object.assign(new Error('exists'),{code:'journal-key-exists'});rows.set(key,structuredClone(v));}};
     const key=new TextEncoder().encode(entropyToMnemonic(randomBytes(32),wordlist));
     const options={admission:{binding,currentLocal:owner.currentLocal},owner,journal,approve:async()=>true,clock:{now:()=>T0},stopped:async()=>false,feeCeilingOs:'50000000000'};

@@ -604,7 +604,7 @@ export async function composeTestnetBuyer(options) {
     closers.push(() => state.close());
     const { db, store, ops } = state;
     const twoSidedPart = twoSided && await import('./two-sided.mjs');
-    twoSidedPart?.prepareTwoSidedStore(db);
+    if (mode !== 'readback') twoSidedPart?.prepareTwoSidedStore(db); // a readback opens the database read-only
     const isEmptyResume = isResume && state.emptyPurchase === true;
     const isNewPurchase = mode === 'buy' || isEmptyResume;
     const retained = isResume && !isEmptyResume ? soleRetainedPurchase({ db, ops }) : null;
@@ -758,11 +758,12 @@ export function createInRunPassiveReadback(buyer) {
  * monotonic `clock` (equal to `clock.now()` once the 14-minute window has ended), opens the keystore session and builds the
  * passive-only service over the session's own held transport. Returns `{ service, accountId, operationId, token,
  * tokenWindowEnd, close }`; `service` exposes only `status` and `verifyDeal`, whose post-read epoch recheck rejects an
- * `AbortError` after the window. `close()` is idempotent and closes in reverse opening order.
+ * `AbortError` after the window. With `twoSided` the saved purchase and wallet journal pass the start check before either is opened.
+ * `close()` is idempotent and closes in reverse opening order.
  */
 export async function openBuyerReadback(options) {
   const { stateDir, validatedPolicy, keystorePath, passphrase, buyerAddress, rpcUrl, transportAuthority, sellerEnrollmentFile,
-    fetchImpl = globalThis.fetch, clock, now, fsOps = nodeFs } = options;
+    fetchImpl = globalThis.fetch, clock, now, fsOps = nodeFs, twoSided = null } = options;
   const closers = [];
   let closed = false;
   const close = async () => {
@@ -773,15 +774,16 @@ export async function openBuyerReadback(options) {
     if (first) throw first;
   };
   try {
-    const state = await openBuyerState({ stateDir, mode: 'readback', validatedPolicy, fsOps, now });
+    if (twoSided) await checkBuyerDirectory(stateDir);
+    const state = await openBuyerState({ stateDir, mode: 'readback', validatedPolicy, fsOps, now, twoSided: Boolean(twoSided) });
     closers.push(() => state.close());
     const { accountId, operationId, token } = soleRetainedPurchase({ db: state.db, ops: state.ops });
     const preparedAt = state.ops.get(accountId, operationId)?.terms?.preparedAt;
     const epoch = now();
     if (!isEpoch(epoch) || !isCanonicalIso(preparedAt) || Date.parse(preparedAt) > epoch) throw refusal('buyer_readback_window_invalid', WINDOW_MESSAGE);
-    const sellerEnrollment = sellerEnrollmentFile === undefined ? { entriesFor: () => [] } : await readSellerEnrollment({ file: sellerEnrollmentFile, fsOps });
     const remainingMs = TOKEN_WINDOW_MS - (epoch - Date.parse(preparedAt));
     const tokenWindowEnd = remainingMs <= 0 ? clock.now() : clock.now() + remainingMs;
+    const sellerEnrollment = sellerEnrollmentFile === undefined ? { entriesFor: () => [] } : await readSellerEnrollment({ file: sellerEnrollmentFile, fsOps });
     const owner = createNodeTransportOwner({ endpoint: rpcUrl, transportAuthority, fetchImpl });
     closers.push(() => owner.close());
     const journal = openDurableWalletJournal({ path: join(stateDir, JOURNAL_FILE), mode: 'open' });

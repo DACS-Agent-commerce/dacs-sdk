@@ -5,7 +5,9 @@ import { createHash } from 'node:crypto';
 import { nodeBroadcastAnswer, nodeInclusionAnswer, nodeStorageAnswer, nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { createDevnetAgreementTransport } from '../../src/wallet/devnet-native-transport.mjs';
 import { markNotSent, savingReopen } from '../../src/wallet/not-sent-refusal.mjs';
+import { nativeWalletLaneKey } from '../../src/wallet/effect-history.mjs';
 import { networkInfo } from './network-info.mjs';
+import { paymentPairWriter } from './payment-pair-writer.mjs';
 import { buyer, digest, intentFor, laneFor, now, signText, transfer } from './unpaid-world.mjs';
 
 const expected = { network: 'testnet', chainIdentity: 'c'.repeat(64), pinVersion: BOUND_PIN_VERSION,
@@ -31,11 +33,17 @@ export async function writtenTransfers(t, type, chainId, outcome, options = {}) 
     const lane = laneFor(row);
     return held.getStore()?.has(lane) ? lane : null;
   }
+  const writePair = paymentPairWriter(entries, nativeWalletLaneKey, undefined, { has: key => held.getStore()?.has(key) });
   const view = journal ?? {
     get: async path => structuredClone(entries.get(path)),
     entries: async () => structuredClone([...entries]),
     withWalletLock: withLock,
     withOwnedOrAcquiredLane: withLock,
+    // A payment saves its lane and intent rows in one step, as the durable journal does.
+    async putPaymentPair(lane, key, row, expected) {
+      await writePair(lane, key, row, expected);
+      saved.push([lane, structuredClone(row)], [key, structuredClone(row)]);
+    },
     async appendUnderLock(_, path, row) {
       assert.equal(entries.has(path), false);
       entries.set(path, structuredClone(row));

@@ -5,12 +5,14 @@ import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } fr
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+const { PURCHASE_STATE_SCHEMA } = await import('../src/purchase-state-schema.mjs');
 const path = fileURLToPath(import.meta.url), driver = new URL('../../../scripts/qualification-client-driver.mjs', import.meta.url);
 const calls = [];
-const count = name => (...args) => { calls.push(name); };
+const count = name => () => { calls.push(name); };
 const close = () => {}, authority = {}, binding = { profile: {} };
 const inputs = { authority, sourceCapability: { chainReader: () => ({}), pins: {} }, nativePaymentEvidence: {},
   demDeliveryContext: {}, directory: {}, receiptFeeCeilings: {}, buyerMandateCapOs: '100000', close,
@@ -51,7 +53,9 @@ const doubles = globalThis.switchDoubles = {
     openKeystoreWalletSession: () => ({ binding, wallet: {}, close }) },
   [client + '/substrate/demos']: { createDemosPublicChainReader: () => ({}) },
   [client + '/dacs/sr2-receipts']: { createAuthenticatedReceiptReader: () => ({}) },
-  [client + '/wallet/durable-journal']: { assertBuyerStoreReady() {}, openDurableWalletJournal: () => ({ close }) },
+  [client + '/wallet/durable-journal']: { assertBuyerStoreReady() {
+    if (process.argv[5] === 'ordinary-held') throw new Error('held_by_start_check');
+  }, openDurableWalletJournal: () => ({ close }) },
   composition: { composeBuyerTwoSided({ recipes }) {
     calls.push('registry');
     if (!recipes) throw new Error('two_sided_registry_required');
@@ -109,16 +113,24 @@ if (process.argv[2] === 'probe') {
 } else {
   const file = process.argv[2] ?? fileURLToPath(driver);
   const variant = process.argv[3];
-  function run(t, mode) {
+  function run(t, mode, savedTerms, refusal = 'held_by_start_check') {
     const dir = mkdtempSync(join(tmpdir(), 'switch-'));
     t.after(() => rmSync(dir, { force: true, recursive: true }));
     const store = join(dir, 'store'), config = join(dir, 'config'), pass = join(dir, 'pass');
     mkdirSync(store, { mode: 0o700 });
+    if (savedTerms !== undefined) {
+      const db = new DatabaseSync(join(store, 'purchases.sqlite'));
+      db.exec(PURCHASE_STATE_SCHEMA);
+      db.exec("INSERT INTO accounts (id, auth_issuer, auth_subject, created_at) VALUES ('a', 'i', 's', '0')");
+      db.prepare(`INSERT INTO operations (id, account_id, kind, idempotency_key, request_hash, status, terms, terms_hash, handoff_token_hash, expires_at, created_at, updated_at)
+        VALUES ('o', 'a', 'purchase', 'k', 'r', 'agreement_pending', ?, 'h', 't', '0', '0', '0')`).run(savedTerms);
+      db.close();
+    }
     writeFileSync(pass, 'TEST', { mode: 0o600 });
     writeFileSync(config, JSON.stringify({ buyerKeystorePath: join(dir, 'unused'), buyerAddress: '0x' + 'a'.repeat(64),
       buyerPassphraseFd: '3', durableStoreDir: store, chainRpcOrigin: 'https://node.invalid', directoryOrigin: 'https://dir.invalid',
       publicOrigin: 'https://buyer.invalid', listingId: 'item', trustedNode: {}, buyerMandateCapOs: '100000',
-      ...(variant !== 'phase0' && { paymentInclusionMarginMs: 1000 }) }));
+      ...(mode.startsWith('selected') && { paymentInclusionMarginMs: 1000 }) }));
     const fd = openSync(pass, 'r');
     try {
       const probe = spawnSync(process.execPath, [path, 'probe', file, config, mode],
@@ -127,6 +139,10 @@ if (process.argv[2] === 'probe') {
         assert.notEqual(probe.status, 0);
         return assert.match(probe.stderr, /Error: two_sided_registry_required/);
       }
+      if (mode === 'ordinary-held') {
+        assert.notEqual(probe.status, 0);
+        return assert.ok(probe.stderr.includes('Error: ' + refusal), probe.stderr);
+      }
       assert.equal(probe.status, 0, probe.stderr);
       return JSON.parse(probe.stdout);
     } finally { closeSync(fd); }
@@ -134,7 +150,7 @@ if (process.argv[2] === 'probe') {
   for (const mode of ['ordinary', 'ordinary-settings']) test(mode + ' keeps the phase 0 answer and calls', t => {
     assert.deepEqual(run(t, mode), { result: {}, calls: ['protocol', 'challenges', 'service', 'prepare'],
       factories: {
-        parseTrustedNodePin: 1, ...(variant !== 'phase0' && { assertBuyerStoreReady: 1 }), openDurableWalletJournal: 1, openBuyerEnrollment: 1, createBuyerHostInputs: 1,
+        parseTrustedNodePin: 1, openDurableWalletJournal: 1, openBuyerEnrollment: 1, createBuyerHostInputs: 1,
         createNodeTransportOwner: 1, openKeystoreWalletSession: 1, createBuyerProtocolInputs: 1, createPaidSendAuthorizer: 1,
         createDemosPublicChainReader: 1, createListingVerifier: 1, createSourceDemoSellerTransport: 1,
         createAuthenticatedReceiptReader: 1, createNativeDemDeliveryCapability: 1, createProtocolPurchases: 1,
@@ -144,6 +160,11 @@ if (process.argv[2] === 'probe') {
         'session', 'walletFactoryForBridge', 'walletForCall'] });
   });
   if (variant !== 'phase0') {
+    // Past the store the next phase 0 answer is the missing secret of this folder.
+    test('an ordinary start does not ask the start check about a saved ordinary order', t => run(t, 'ordinary-held', '{"protocol":{}}', 'handoff_secret_missing'));
+    for (const saved of ['{"protocol":{"partyCheck":"two-sided"}}', '{"protocol":{"partyCheck":"other"}}', '{']) {
+      test('an ordinary start still asks the start check about the saved terms ' + saved, t => run(t, 'ordinary-held', saved));
+    }
     test('real two-sided composition passes the identity reader gate before requiring release evidence', t => {
       assert.deepEqual(run(t, 'selected-real-settings').calls, ['ages']);
     });

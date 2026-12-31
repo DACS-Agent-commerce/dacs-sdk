@@ -5,13 +5,14 @@ import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { setImmediate } from 'node:timers/promises';
 import { join } from 'node:path';
-import { canonicalize, compositeVerificationAddress, contentHash, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS as paths, wireOperationId, wireOperationBinding } from '@kynesyslabs/dacs/wire';
-import { AGREEMENT_CONTEXT_SOURCE, RFQ_CHALLENGE_SCOPE_KEYS, RFQ_WIRE_SCOPE_KEYS, WIRE_SCOPE_KEYS, agreementChallengeScope,
-  agreementContextScope, captureAuthenticatedAgreementContextAnswer, contextWireScope, resolveAgreementContext } from '../src/dacs/agreement-context-consumer.mjs';
-import { createAgreementContextResolver } from '../src/dacs/agreement-context-resolver.mjs';
-import { FIXTURE_PROFILE as profile } from '../../dacs-seller/test/helpers/wire-authority-fixture.mjs';
-import '../../dacs-seller/test/helpers/kit-guard-fixture.mjs';
+await import('../../../test/wire/privateProfile.mjs');
+const { canonicalize, compositeVerificationAddress, contentHash, identityBundleHash, sha256Hex } = await import('@kynesyslabs/dacs');
+const { DACS_SELLER_HTTP_PATHS: paths, wireOperationId, wireOperationBinding } = await import('@kynesyslabs/dacs/wire');
+const { AGREEMENT_CONTEXT_SOURCE, RFQ_CHALLENGE_SCOPE_KEYS, RFQ_WIRE_SCOPE_KEYS, WIRE_SCOPE_KEYS, agreementChallengeScope,
+  agreementContextScope, captureAuthenticatedAgreementContextAnswer, contextWireScope, resolveAgreementContext } = await import('../src/dacs/agreement-context-consumer.mjs');
+const { createAgreementContextResolver } = await import('../src/dacs/agreement-context-resolver.mjs');
+const { FIXTURE_PROFILE: profile } = await import('../../dacs-seller/test/helpers/wire-authority-fixture.mjs');
+await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 
 const entry = '/dacs/v1/negotiations/entry';
 // The host supplies authenticated requests, presentation checks and journal views.
@@ -105,7 +106,10 @@ test('Scope preserves the exact saved, sent and restored bytes for each pin', as
     assert.deepEqual(saved, challenge);
     const local = agreementContextScope(options);
     assert.deepEqual(local, { ...scope, account: 'local', operation: 'purchase' });
-    const wire = contextWireScope(JSON.parse(JSON.stringify(local)), kind);
+    // A fixed price is held to its exact fields only for a two-sided order. An ordinary one keeps the Phase 0 form.
+    const twoSided = kind === 'fixed';
+    const wire = contextWireScope(JSON.parse(JSON.stringify(local)), kind, twoSided);
+    if (twoSided) assert.deepEqual(contextWireScope(local), wire);
     assert.equal(canonicalize(wire), canonicalize(scope));
     assert.deepEqual(sellerContextChallengeScope(wire), challenge);
     assert.equal(sellerContextScopeHash(saved), digest(challenge));
@@ -118,11 +122,11 @@ test('Scope preserves the exact saved, sent and restored bytes for each pin', as
     assert.equal(result.disposition, 'present', result.reason);
     assert.deepEqual(result.scope, local);
     assert.deepEqual(captureAuthenticatedAgreementContextAnswer(answer, options).scope, scope);
-    assert.throws(() => contextWireScope(local, kind === 'rfq' ? 'fixed' : 'rfq'));
+    assert.throws(() => contextWireScope(local, kind === 'rfq' ? 'fixed' : 'rfq', !twoSided));
     for (const field of Object.keys(local)) {
       const bad = { ...local };
       delete bad[field];
-      assert.throws(() => contextWireScope(bad, kind), field);
+      assert.throws(() => contextWireScope(bad, kind, twoSided), field);
     }
   }
 });
@@ -136,6 +140,8 @@ test('Scope requires pinned terms, an exact echo and the matching party and paym
     assert.equal(captureAuthenticatedAgreementContextAnswer({ ...answer, value: { ...answer.value, scope: { ...answer.value.scope, ...extra } } }, options).disposition, 'rejected');
   }
   const priced = fixture('fixed').options;
+  priced.operation.terms.protocol.partyCheck = 'two-sided';
+  assert.doesNotThrow(() => agreementChallengeScope({ ...priced, buyer }));
   delete priced.operation.terms.price;
   assert.throws(() => agreementChallengeScope({ ...priced, buyer }));
   for (const mutate of [o => { o.operation.terms.seller.payee = wallet; }, o => { o.listing.pricing.maxPct++; }, o => { o.generatedAt = time; }]) {
@@ -158,14 +164,15 @@ test('Scope requires pinned terms, an exact echo and the matching party and paym
   const route = { kind: 'rfq', sendContext() { route.kind = 'fixed'; return bad; } };
   await assert.rejects(resolver.resolve(request, route), { code: 'agreement_context_request_mismatch' });
   let calls = 0;
-  await assert.rejects(resolver.resolve(request, { sendContext: () => { calls++; } }), { code: 'agreement_context_request_invalid' });
+  await assert.rejects(resolver.resolve(request, { twoSided: true, sendContext: () => { calls++; } }), { code: 'agreement_context_request_invalid' });
   assert.equal(calls, 0);
 });
 
 function request(f, challenge = false, scope = challenge ? f.challenge : f.scope) {
   const path = challenge ? paths.contextChallenge : paths.context;
   const body = challenge ? { scope } : { scope, buyerIdentityBundle: buyerBundle };
-  return { path, header: f.payload(path, scope), body, rawBody: Buffer.from(canonicalize(body)), method: 'POST' };
+  const header = { ...f.payload(path, scope), version: '1', kind: 'request', method: 'POST', bodyHash: digest(body), nonce: 'A'.repeat(22) };
+  return { path, header, body, rawBody: Buffer.from(canonicalize(body)), method: 'POST' };
 }
 
 test('Scope validates each pinned challenge and context before issue', async () => {
@@ -226,7 +233,7 @@ test('A range challenge requires a reservation hook and a current order window a
 test('Scope reconstructs the admitted request and completed context under the same pin', () => {
   for (const kind of ['rfq', 'fixed']) {
     const f = fixture(kind);
-    const row = { jobId, buyer, seller, listingPin: f.pin, state: 'settled', contextScopeHash: digest(f.scope) };
+    const row = { jobId, buyer, seller, listingPin: f.pin, state: 'settled', contextOutcome: 'success', contextScopeHash: digest(f.scope) };
     const firstAdmission = { checkedAt: time, challengeExpiresAt: time + 1, ...(kind === 'fixed' ? { generatedAt: time } : {}) };
     const accepted = { buyerBundleText: canonicalize(buyerBundle), firstAdmission };
     const outcome = { status: 200, text: canonicalize(f.answer) };
@@ -382,7 +389,11 @@ function host(t, kind, { missing = false, expiresAt = time + 1, storeKind = kind
   let row = null, reservation = null;
   const ledger = {
     retained: () => row ? { state: 'accepted', nonce: 'trial', presentationHash: row.presentationHash, accepted: row.accepted } : { nonce: 'trial', expiresAt },
-    attempt: (_input, check) => { if (row) return { kind: 'continuation', accepted: row.accepted }; check?.({ kind: 'validate' }); return { kind: 'owner', owner: 'trial' }; },
+    attempt: (_input, check) => {
+      const answer = row ? { kind: 'continuation', accepted: row.accepted } : { kind: 'validate' };
+      check(answer, undefined, true);
+      return row ? answer : { kind: 'owner', owner: 'trial' };
+    },
     recordFailed() {},
   };
   const admissionTransaction = {

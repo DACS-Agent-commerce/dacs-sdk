@@ -19,6 +19,11 @@ import {
 } from "@kynesyslabs/dacs/commerce";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
+const build = vi.hoisted(() => ({ twoSided: false }));
+vi.mock("../src/twoSidedBuild.js", () => ({
+  get TWO_SIDED_BUILD() { return build.twoSided; },
+}));
+
 import {
   runOfflineVerifierSimulation,
   simulationBundleGraphVerificationPassed,
@@ -27,6 +32,7 @@ import {
 const temporaryDirectories: string[] = [];
 
 afterEach(async () => {
+  build.twoSided = false;
   vi.restoreAllMocks();
   await Promise.all(
     temporaryDirectories.splice(0).map((directory) =>
@@ -282,13 +288,19 @@ describe("offline verifier simulation", () => {
     expect(secondNonce).toMatch(/^[0-9a-f]{32}$/);
     expect(firstNonce).not.toBe(secondNonce);
 
-    const artifacts = join(firstDirectory, "simulation-artifacts");
-    const { value: listing } = JSON.parse(
-      await readFile(join(artifacts, "dacs-1-listing.simulation.json"), "utf8"),
-    ) as { value: { seller: { identity: object } } };
-    expect(Object.keys(listing.seller.identity).sort()).toEqual(
-      ["bundleVersion", "claims", "presentation", "presentedAt", "presentedBy"],
-    );
+    const identityKeys = async (directory: string): Promise<string[]> => {
+      const { value: listing } = JSON.parse(
+        await readFile(join(directory, "simulation-artifacts", "dacs-1-listing.simulation.json"), "utf8"),
+      ) as { value: { seller: { identity: object } } };
+      return Object.keys(listing.seller.identity).sort();
+    };
+    const keys = ["bundleVersion", "claims", "presentation", "presentedAt", "presentedBy"];
+    // As in Phase 0 the Listing shows the seller's own bundle. Only a two-sided Listing leaves the session out.
+    expect(await identityKeys(firstDirectory)).toEqual([...keys, "sessionNonce"]);
+    build.twoSided = true;
+    const thirdDirectory = await outputDirectory();
+    expect((await runOfflineVerifierSimulation({ outputDirectory: thirdDirectory })).simulationPassed).toBe(true);
+    expect(await identityKeys(thirdDirectory)).toEqual(keys);
   });
 
   test("rejects a symlink output target without writing through it", async () => {

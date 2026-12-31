@@ -1,6 +1,7 @@
+await import('../../../test/wire/privateProfile.mjs');
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buyer, hash, proof } from './helpers/buyer-payment-reader.mjs';
+const { buyer, hash, proof } = await import('./helpers/buyer-payment-reader.mjs');
 
 test('restart after wallet release but before the order proof commits only repairs the receipt', async t => {
   const { open, asks, errors, height, block } = await buyer(t);

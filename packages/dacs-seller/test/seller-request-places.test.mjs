@@ -181,6 +181,54 @@ test('general requests keep their window and concurrency settings through a cloc
   assert.ok(askGeneral(null));
 });
 
+test('only the exact running two-sided command shares a place, and the work keeps it until it ends', (t) => {
+  const { db, open } = lookup(t);
+  const { places } = harness({ jobOf: open() });
+  const otherCapability = 'b'.repeat(43);
+  db.prepare('INSERT INTO seller_delegated_capabilities VALUES (?, ?, 1, ?, ?, NULL)').run(sha(otherCapability), jobId, MINUTE, MINUTE);
+  const take = (value, enabled = true) => places.take(raw(value), paths.commands, id => enabled && id === jobId);
+  const running = take(command);
+  const others = [take(command), take(command)];
+  assert.ok(others.every(Boolean));
+  assert.equal(take(command), null, 'no verified run yet');
+  const stopSharing = running.shareCommand?.(jobId);
+  const retry = take(command);
+  assert.ok(retry, 'the restarted buyer joins even when all places are occupied');
+  retry.end();
+  assert.equal(take(command, false), null);
+  assert.equal(take({ ...command, requestId: 'different' }), null);
+  assert.equal(take({ ...command, capability: otherCapability }), null);
+  stopSharing();
+  assert.equal(take(command), null, 'ending a joined request did not free the original place');
+  running.end();
+  assert.ok(take(command));
+  for (const other of others) other.end();
+});
+
+test('a running two-sided command keeps one place for its repeats when the order becomes signed', (t) => {
+  const { db, open } = lookup(t);
+  const { places } = harness({ jobOf: open() });
+  const take = (value, enabled = true) => places.take(raw(value), paths.commands, id => enabled && id === jobId);
+  const running = take(command);
+  const stopSharing = running.shareCommand(jobId);
+  db.prepare('UPDATE seller_delegated_capabilities SET agreementHash = ?').run(sha('agreement'));
+  const others = Array.from({ length: 5 }, (_, n) => take({ ...command, requestId: 'other-' + n }));
+  assert.ok(others.every(Boolean));
+  const repeat = take(command);
+  assert.ok(repeat, 'the repeat joins the run that started before the signature');
+  repeat.end();
+  assert.equal(take(command, false), null, 'an ordinary order gets no shared place');
+  assert.equal(take({ ...command, requestId: 'other-0' }), null, 'a command that is not running takes a place of its own');
+  const stopOther = others[0].shareCommand(jobId);
+  assert.ok(take({ ...command, requestId: 'other-0' }), 'a run that started after the signature is joined too');
+  stopOther();
+  stopSharing();
+  assert.equal(take(command), null);
+  running.end();
+  assert.ok(take(command));
+  for (const other of others) other.end();
+});
+
 test('one open order uses three places and sixty requests without spending another order’s allowance', () => {
   const { ask, places } = harness();
   const order = { jobId, stage: 'open' }, other = { jobId: 'other', stage: 'open' };

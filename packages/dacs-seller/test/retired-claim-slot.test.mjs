@@ -5,16 +5,19 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as paths, wireOperationBinding, wireOperationId, wireRequestHash } from '@kynesyslabs/dacs/wire';
-import { paymentReports, recordPaymentRefusal, requestNonceKey, startLateReport, recordLateRefusal } from '../src/dacs/refused-payment-reports.mjs';
-import { createPurchaseCapacity } from '../src/dacs/seller-purchase-capacity.mjs';
-import { createSellerTransportStore, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
-import { buyer, seller } from './helpers/protocol-fixture.mjs';
-import { FIXTURE_PROFILE as profile } from './helpers/wire-authority-fixture.mjs';
+import { loadRecoveryStart } from './helpers/seller-recovery-profile.mjs';
+
+await loadRecoveryStart();
+const { paymentReports, recordPaymentRefusal, requestNonceKey, startLateReport, recordLateRefusal } = await import('../src/dacs/refused-payment-reports.mjs');
+const { createPurchaseCapacity } = await import('../src/dacs/seller-purchase-capacity.mjs');
+const { createSellerTransportStore, sellerStoreInternals } = await import('../src/dacs/seller-transport-auth.mjs');
+const { buyer, seller } = await import('./helpers/protocol-fixture.mjs');
+const { FIXTURE_PROFILE: profile } = await import('./helpers/wire-authority-fixture.mjs');
 
 for (const twoSided of [false, true]) for (const state of ['new', 'recover']) {
   test(`${twoSided ? 'two-sided' : 'ordinary'} retired slot with an unproven claim and a ${state} reservation`, async t => {
     const dir = mkdtempSync(join(tmpdir(), 'retired-claim-'));
-    mkdirSync(join(dir, 'transport'));
+    mkdirSync(join(dir, 'transport'), { mode: 0o700 });
     const jobId = '01M5YKPJG0248H248H248H248H', path = paths.payments;
     const listingPin = { listingId: 'orders', version: 1, contentHash: sha256Hex('listing') };
     const order = { jobId, seller: seller.claim, buyer: buyer.claim, listingPin, agreementHash: sha256Hex('agreement'), profile };

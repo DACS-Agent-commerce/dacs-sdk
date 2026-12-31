@@ -7,10 +7,10 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { privateModule } from './helpers/private-module.mjs';
 import { address, seller, buyer, pin, agreementHash, sourceBinding, artifactAuthority, JOBS, deliveredHashFor, requestFor } from './helpers/d5-policy-fixtures.mjs';
-import { createSellerCapabilityFactory } from '../src/cli/seller-composition.mjs';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { hourlyShare, sellerStartsPerHour, sellerApprovalSettings, policyRefusal, parsePolicyLedger, withContextHolds, heldPolicyBudget, SELLER_POLICY_WINDOW_MS, SELLER_LEDGER_HEADER_FORMAT, SELLER_ISSUANCE_JOURNALS } from '../src/devnet-demo/operator-approval.mjs';
 import { JOB } from './helpers/protocol-fixture.mjs';
+import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
 import { FIXTURE_RECEIPT_FEE_CEILINGS, TEST_ENROLLMENT_KEY } from './helpers/cli-start-world.mjs';
 const CONTEXT = 'dacs-node2-seller-context-admission/v1', SIGN = 'dacs-node2-seller-policy-sign-authorization/v1', EVIDENCE = 'dacs-node2-operator-approval-evidence/v1', ATTEMPT = 'dacs-node2-seller-policy-attempt/v1';
 const reservationId = '00000000-0000-4000-8000-000000000001', attemptId = '00000000-0000-4000-8000-000000000002';
@@ -87,7 +87,7 @@ function hour(settings) {
   const snapshot = { rows: [], attempts: new Map() };
   return (jobId, artifactKind, amount = 50, at = 100) => {
     const converting = artifactKind ? { jobId, artifactKind } : null, writes = converting ? 1 : 2;
-    const refusal = budgetRefusal({ jobId, totalOs: dem(amount * writes), at, limits, writes, snapshot, converting });
+    const refusal = budgetRefusal({ jobId, totalOs: dem(amount * writes), at, limits, writes, snapshot, converting, profile: FIXTURE_PROFILE });
     if (refusal) return refusal;
     if (converting) snapshot.rows.push({ jobId, artifactKind, decision: 'approved', policy: true, outcome: 'spent', completedAt: at, totalOs: dem(amount) });
     else snapshot.rows.push({ jobId, contextHold: String(jobId), writes, totalOs: dem(amount) });
@@ -120,14 +120,18 @@ test('the smaller of the write and debit allowances determines starts', () => {
   assert.equal(sellerStartsPerHour({ ...limitsOf(72, 1200), maxWriteTotalOs: dem(25) }), 8);
 });
 
-test('the paid share includes the odd write and OS and excludes rows without a kind', () => {
+test('the paid share includes the odd write and OS and a row without a kind counts in both shares', () => {
   const limits = budgetSettings({ mode: 'policy', maxWriteTotalOs: '5', maxWritesPerHour: 3, maxTotalOsPerHour: '9' });
   assert.deepEqual(hourlyShare(limits, false), { writes: 1, totalOs: 4n });
   assert.deepEqual(hourlyShare(limits, true), { writes: 2, totalOs: 5n });
   const row = { jobId: JOB, decision: 'approved', policy: true, outcome: null, totalOs: '4' };
-  const ask = (artifactKind) => budgetRefusal({ jobId: JOB, totalOs: '5', at: 9e12, limits, writes: 1, snapshot: { rows: [row], attempts: new Map() }, converting: { artifactKind } });
-  assert.equal(ask('FinalityCommitmentRecord'), 'hourly-write-limit');
-  assert.equal(ask('Deliverable'), null);
+  const ask = (artifactKind, saved, totalOs) => budgetRefusal({ jobId: JOB, totalOs, at: 9e12, limits, writes: 1, snapshot: { rows: [saved], attempts: new Map() }, converting: { artifactKind }, profile: FIXTURE_PROFILE });
+  assert.equal(ask('FinalityCommitmentRecord', row, '5'), 'hourly-write-limit');
+  // Its 4 OS leave 1 of the 5 OS of the paid share, and its write leaves one of two.
+  assert.equal(ask('Deliverable', row, '5'), 'hourly-dem-limit');
+  assert.equal(ask('Deliverable', row, '1'), null);
+  // A row of the time before the payment takes nothing from the paid share.
+  assert.equal(ask('Deliverable', { ...row, artifactKind: 'FinalityCommitmentRecord' }, '5'), null);
 });
 
 test('the paid debit limit applies while write slots remain', () => {
@@ -148,11 +152,16 @@ test('paid writes require observed payment before any hourly allowance applies',
   }
 });
 
-test('a policy must cover a whole purchase before seller startup', () => {
+test('a policy must cover a whole purchase before seller startup', async () => {
+  const compositionUrl = new URL('../src/cli/seller-composition.mjs', import.meta.url);
+  const { createSellerCapabilityFactory: counterpartyFactory } = await privateModule(
+    compositionUrl, [],
+    source => source.replace('import.meta.url', JSON.stringify(compositionUrl.href))
+      .replace("if (KIT_TP1_VET_MODE === 'counterparty')", 'if (true)'));
   const config = { rpcUrl: 'https://rpc.example.invalid/', enrollmentAttestationKey: TEST_ENROLLMENT_KEY.trustedNode.publicKey,
-    receiptFeeCeilings: FIXTURE_RECEIPT_FEE_CEILINGS };
+    receiptFeeCeilings: FIXTURE_RECEIPT_FEE_CEILINGS, clockUncertaintyMs: 1000, maxFutureSkewMs: 1000 };
   for (const [sellerApproval, field] of [[limitsOf(5, 1200), 'maxWritesPerHour'], [limitsOf(24, 299), 'maxTotalOsPerHour']]) {
-    assert.throws(() => createSellerCapabilityFactory({ ...config, sellerApproval }, { now: Date.now, enrollmentSourceFactory: () => {} }),
+    assert.throws(() => counterpartyFactory({ ...config, sellerApproval }, { now: Date.now, enrollmentSourceFactory: () => {} }),
       { code: 'seller_config_invalid', message: new RegExp('sellerApproval[.]' + field) });
   }
 });

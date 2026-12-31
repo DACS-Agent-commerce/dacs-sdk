@@ -6,7 +6,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { RawJsonAdmissionError, admitRawJson } from '@kynesyslabs/dacs';
 import { activeRig } from '@kynesyslabs/dacs/rig';
-import { rememberNetwork } from '@kynesyslabs/dacs/wire';
+import { TP1_PROFILE_REVISION, rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { KitOperationGuardError, assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { withAdmittedTlsConnection } from './public-tls.mjs';
 import { PUBLIC_TLS_DEPENDENCIES } from './public-tls-dependencies.mjs';
@@ -153,7 +153,7 @@ function exchange(socket, signal, { url, body }, record) {
 }
 
 // The outcome of a whole answer: 200 with `ok: true` is registered and the Directory's exact already-registered 403 is done.
-// Raw JSON admission runs before any member is read. An answer that names a source of trust is neither.
+// Raw JSON admission runs before any member is read. In the two-sided build an answer that names a source of trust is neither.
 function interpret({ status, bytes }) {
   if (status !== 200 && status !== 403) throw new DirectoryHintError('status', { status });
   let value;
@@ -162,7 +162,7 @@ function interpret({ status, bytes }) {
     throw error;
   }
   const record = value !== null && typeof value === 'object' && !Array.isArray(value);
-  if (namesAuthority(value)) throw new DirectoryHintError('response-shape', { status });
+  if (TP1_PROFILE_REVISION !== 'TP-1' && namesAuthority(value)) throw new DirectoryHintError('response-shape', { status });
   if (status === 200) {
     if (record && value.ok === true) return { outcome: 'registered', status };
     throw new DirectoryHintError('response-shape', { status });

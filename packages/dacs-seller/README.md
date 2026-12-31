@@ -882,9 +882,10 @@ not asked.
 build the signed Listing; a wallet signs the returned messages. A buyer
 builds its presentation with `buildUnsignedIdentityBundle({ address,
 presentedAt, sessionNonce })`, where `sessionNonce` is the challenge the
-seller issued. A Listing belongs to no session: its identity is built without
-`sessionNonce`, and the three Listing functions refuse a draft that has one with
-`listing_identity_session_nonce`. `createPaymentEvidenceWalletJournal` composes the payment
+seller issued. For a Listing pass `sessionSeed` instead: the nonce is then
+derived from it. Only under the private two-sided profile has a Listing's identity
+no `sessionNonce`; there the three Listing functions refuse a draft that has one
+with `listing_identity_session_nonce`. `createPaymentEvidenceWalletJournal` composes the payment
 evidence anchor and `reconcilePaymentEvidence` from the operator's wallet
 (below), or, with the production wallet session, from the session.
 `validateListing` reads a Listing through the core SDK and resolves its rail
@@ -1461,9 +1462,12 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   is released. For delivery evidence, any failed read (past a limit or not) holds
   the delivery as `evidencePublication: 'held-readback-only'` with the failure
   in `reason`, and the next claim reads it back again. A replay
-  admitted only by an expired delegation also signs nothing and saves no
-  session or anchor state: it answers for a commitment the seller already retained and holds
-  (`commitment_readback_required`) rather than adopting one.
+  on any route but payments is read-only once its delegation or the request itself has
+  expired, also when that happens while it waits for the job. It signs only its answer, sends no
+  CREATE and saves no session state: it answers for a commitment the seller already retained and holds
+  (`commitment_readback_required`) rather than adopting one. The readback can still save in the
+  seller's wallet journal what the chain shows of a CREATE signed earlier: that it was
+  included, and its verified receipt.
   Agreement state reads use isolated retained snapshots. A signed 200 on these
   routes is sent only after it is signed and the agent's settlement-credit
   check has passed (10 s deadline); otherwise the answer is `503
@@ -2285,9 +2289,11 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   scope against the Listing (`context_scope_invalid`, `context_generated_at`), buyer access
   and the known job (ten seconds each, `session_admission_unavailable` with its cause);
   then the wire's pre-Agreement admission again, so that authority, delegation or readiness
-  that closed during those callbacks refuses before anything is written; then the ledger's
+  that closed during those callbacks refuses before anything is written; then the Listing's
+  validity interval (`context_generated_at` before `notBefore` or after `notAfter`); then the ledger's
   limits and capacity and a last check of the request's and delegation's expiry
-  (`peer_expired`, `peer_delegation_expired`) before the insert. Every refusal after
+  (`peer_expired`, `peer_delegation_expired`) and Listing validity (`context_generated_at`)
+  using the same clock reading inside the transaction, before the insert. Every refusal after
   the envelope is signed. The answer is `{ sessionNonce, expiresAt }`, signed; the same job,
   buyer and scope get the same nonce back, also after a restart. The context step, and the
   challenge of a handler composed without `wire`, stay on the old auth.
@@ -2538,8 +2544,8 @@ would not fit one storage CREATE. Shorten the text in seller.json and retry.
 With the hint `publish-with-new-listing-id`, also set a new `listingId`.
 A saved Listing signature alone cannot establish whether a CREATE was sent.
 This run will not sign the stored Listing or send its CREATE again),
-`listing_identity_session_nonce` (the unfinished attempt's identity carries a
-session nonce. This run keeps the attempt and signs, stores and sends nothing),
+`listing_identity_session_nonce` (only under the private two-sided profile: the
+unfinished attempt's identity carries a session nonce. This run keeps the attempt and signs, stores and sends nothing),
 `listing_publication_held{cause}`, `listing_publication_unresolved` (with no
 detail, `broadcast-not-accepted`, `not-sent`, `history-unavailable`, `confirmation-unknown`
 or `confirmation-not-usable`), `listing_evidence_unavailable`,

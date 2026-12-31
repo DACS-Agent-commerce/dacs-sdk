@@ -11,26 +11,30 @@ import { createSellerTransportStore, sellerStoreInternals } from '../src/dacs/se
 
 const listingPin = { listingId: 'listing', version: 1, contentHash: contentHash({ listingId: 'listing' }) };
 const readPaymentState = () => ({ started: false, paid: false });
-function fixture(t, options) {
+// `kind` marks the order: an ordinary order has no Vet operation, a two-sided one names it.
+function fixture(t, options, kind = 'ordinary') {
   const root = mkdtempSync(join(tmpdir(), 'TEST-order-proof-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, 'transport'), { mode: 0o700 });
   const store = createSellerTransportStore({ path: join(root, 'transport/transport.sqlite'),
     contextSessionState: () => 'finalised', readPaymentState, ...options });
   t.after(() => store.close());
-  const { transaction, sessionState, finishedOrUnpaid } = sellerStoreInternals(store);
+  const { db, transaction, sessionState, finishedOrUnpaid, orderKind } = sellerStoreInternals(store);
   const capacity = createPurchaseCapacity({ store, now: Date.now, sessionState });
   const jobId = generateCanonicalJobId();
   const allocation = transaction(() => capacity.allocateWithin({ jobId, seller: 'seller', buyer: 'buyer', listingPin }));
+  if (kind !== 'ordinary') db.prepare("INSERT INTO kit_context_admissions VALUES (?, 'buyer', 1, 'settled', 1, ?)")
+    .run(jobId, kind === 'two-sided' ? canonicalize({ jobId, vetOperationId: 'a'.repeat(64) }) : 'unreadable');
+  assert.equal(orderKind(jobId), kind === 'unreadable' ? null : kind);
   const release = () => transaction(() => capacity.releaseAllWithin({ allocationId: allocation.allocationId, allocationRev: allocation.rev }));
-  return { store, jobId, release, allocation, current: () => transaction(() => capacity.allocationWithin(jobId)),
+  return { store, db, jobId, release, cleanup: () => capacity.releaseTerminalAllocations(), allocation, current: () => transaction(() => capacity.allocationWithin(jobId)),
     finished: () => transaction(() => finishedOrUnpaid(jobId)) };
 }
 
 test('completed wire payment alone holds the allocation until verified delivery', t => {
   const payment = { state: 'completed' };
   const w = fixture(t, { wireOperationView: ({ path }) => path === paths.payments ? payment : { state: 'none' },
-    readPaymentState: () => ({ started: true, paid: true }) });
+    readPaymentState: () => ({ started: true, paid: true }) }, 'two-sided');
   for (const value of [undefined, false, null, 1, 'true']) {
     if (value !== undefined) payment.delivered = value;
     assert.equal(w.finished(), false);
@@ -62,12 +66,23 @@ for (const [label, frees, change = {}, state = 'refused', claim = false] of [
     .run('report', 'buyer', w.jobId, 'a'.repeat(64), paths.payments, 'general', 'a'.repeat(64), state);
   if (claim) db.prepare('INSERT INTO kit_payment_transactions VALUES (?, ?, ?)').run('c'.repeat(64), w.jobId, 'a'.repeat(64));
   assert.equal(w.finished(), frees);
-  assert.equal(w.release() > 0, frees);
+  w.cleanup();
   assert.equal(w.current().state === 'released', frees);
 });
 
+test('a return after the final payment answer gives the place of an ordinary order back, and of no other order', t => {
+  for (const [kind, freed] of [['ordinary', true], ['two-sided', false], ['unreadable', false]]) {
+    const w = fixture(t, { contextSessionState: () => null, readPaymentState: () => ({ started: true, paid: true }),
+      wireOperationView: ({ path }) => ({ state: path === paths.payments ? 'completed' : 'none' }) }, kind);
+    w.cleanup();
+    assert.deepEqual(w.current(), w.allocation, 'an open session keeps the place until the answer returns it');
+    assert.equal(w.release() > 0, freed);
+    assert.equal(w.current().state, freed ? 'released' : 'live');
+  }
+});
+
 test('missing journal reader and no reservations cannot prove nonpayment', t => {
-  const w = fixture(t, {});
+  const w = fixture(t, {}, 'two-sided');
   assert.equal(w.finished(), false);
   assert.equal(w.release(), 0);
   assert.deepEqual(w.current(), w.allocation);
@@ -96,7 +111,7 @@ test('a pending or unreadable payment blocks even a positive delivery flag', () 
 });
 
 test('an exact allocation id and revision cannot return units while work remains open', t => {
-  const w = fixture(t, { contextSessionState: () => null, wireOperationView: () => ({ state: 'pending' }) });
+  const w = fixture(t, { contextSessionState: () => null, wireOperationView: () => ({ state: 'pending' }) }, 'two-sided');
   assert.equal(w.release(), 0);
   assert.deepEqual(w.current(), w.allocation);
 });
@@ -112,17 +127,14 @@ for (const [label, frees, { operator = true, twoSided = false, paid = false, ans
   let committed = true;
   const w = fixture(t, { operatorEndsSessions: operator, contextSessionState: () => session.state,
     wireOperationView: ({ path }) => ({ state: answered && path === paths.commitments ? 'completed' : 'none' }),
-    retainsCommitmentWork: () => committed, holdsPayment: () => paid, retainsOrder: () => true });
-  const { db, sessionState, orderKind, paymentMayBeOpen } = sellerStoreInternals(w.store);
+    retainsCommitmentWork: () => committed, holdsPayment: () => paid, retainsOrder: () => true }, twoSided ? 'two-sided' : 'ordinary');
+  const { db, sessionState, paymentMayBeOpen } = sellerStoreInternals(w.store);
   db.prepare('INSERT INTO kit_job_owners(job, buyer, seller, pin) VALUES (?, ?, ?, ?)').run(w.jobId, 'buyer', 'seller', canonicalize(listingPin));
-  if (twoSided) db.prepare('INSERT INTO kit_context_admissions VALUES (?, ?, 1, ?, 1, ?)')
-    .run(w.jobId, 'buyer', 'settled', canonicalize({ jobId: w.jobId, vetOperationId: 'a'.repeat(64) }));
-  assert.equal(orderKind(w.jobId), twoSided ? 'two-sided' : 'ordinary');
 
   assert.equal(sessionState({ jobId: w.jobId }), 'aborted-by-self');
   assert.deepEqual(w.current(), w.allocation, 'commitment work keeps the units when the closure is saved');
   committed = false; session.state = null;
   assert.equal(paymentMayBeOpen(w.jobId), !frees);
-  assert.equal(w.release() > 0, frees);
+  w.cleanup();
   assert.equal(w.current().state === 'released', frees);
 });

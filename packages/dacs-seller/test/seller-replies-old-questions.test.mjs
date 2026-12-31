@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sha256Hex } from '@kynesyslabs/dacs';
-import { bytes, conflict, next } from './helpers/seller-replies-store.mjs';
-import { savedReplies } from './helpers/saved-replies.mjs';
+// Load the restart reader before linking any seller modules.
+await import('./helpers/order-revisions.mjs');
+const { bytes, conflict, next } = await import('./helpers/seller-replies-store.mjs');
+const { savedReplies } = await import('./helpers/saved-replies.mjs');
 
 test('legacy replay requires the exact old question or answered wrapper, including every kind-specific field', async t => {
   let w = await savedReplies(t);
@@ -23,8 +25,10 @@ test('legacy replay requires the exact old question or answered wrapper, includi
     }
     const replace = body => w.db.prepare('UPDATE seller_replies SET body = ? WHERE jobId = ?').run(bytes(body).toString(), parties.jobId);
     for (const kind of ['challenge', 'identity', 'record']) {
-      // Each kind has a separate connection budget for its refusal matrix.
-      const send = request => w.send(request, undefined, kind + restart);
+      // A valid capability spends this job's twenty refusals per minute,
+      // including after restart. Each kind has at most twenty refusals.
+      w.clock.time += 60_000;
+      const send = request => w.send(request);
       const base = { kind, ...parties };
       const valid = kind === 'challenge' ? { ...base, idempotencyKey } : { ...base, identityBundle: {}, requirement: {} };
       const bad = kind === 'challenge' ? [base] : [{ ...base, requirement: {} }, { ...base, identityBundle: {} },

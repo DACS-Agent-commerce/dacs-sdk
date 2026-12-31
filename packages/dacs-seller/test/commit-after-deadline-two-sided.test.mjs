@@ -2,11 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { commitmentFixture } from './helpers/commitment-fixture.mjs';
 import { JOB, NOW, seller } from './helpers/protocol-fixture.mjs';
-import { SellerAgentError, transportOutcome } from '../src/dacs/seller-agent.mjs';
+
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
-import { listingPin } from '../src/dacs/purchase-protocol.mjs';
-import { createSellerDurableState, SELLER_STATE_SIGNING_DOMAIN } from '../src/dacs/seller-durable-state.mjs';
+
+import { SELLER_STATE_SIGNING_DOMAIN } from '../src/dacs/seller-durable-state.mjs';
 
 const signatures = (f) => f.signed.filter((text) => !text.startsWith(SELLER_STATE_SIGNING_DOMAIN)).length;
 const untilDeadline = (agreement) => agreement.terms.deadline - NOW;
@@ -69,19 +69,4 @@ test('a marked commitment needs unsigned proof at the margin before publication'
   assert.equal((await f.open()).retainsCommitmentWork(JOB), true);
 });
 
-async function savedEarlyTime(t, marker) {
-  const f = await commitmentFixture(t), { agent, agreement } = await f.prepare({ generatedAt: NOW + 30_000 });
-  await assert.rejects(agent.commit({ jobId: JOB }), { code: 'commitment_failed' });
-  assert.equal(agent.durableSessionOf(JOB).commitCreatedAt, NOW);
-  agent.close();
-  const state = await createSellerDurableState({ dir: f.dir, integritySigner: f.config.signer, listingPin: listingPin(f.listing) });
-  try {
-    await state.withJob(JOB, session => {
-      if (marker === undefined) delete session.commitmentPublishAsked;
-      else session.commitmentPublishAsked = marker;
-      state.saveSession(session);
-    });
-  } finally { state.close(); }
-  f.advance(30_000);
-  return { f, agreement };
-}
+

@@ -6,14 +6,16 @@ import {
   ABSENT_IN_WINDOW, openLateReports, paymentReports, recordLateAbsence, recordLateRefusal, startLateReport,
 } from '../src/dacs/refused-payment-reports.mjs';
 
-function makeDb(t) {
+function makeDb(t, profile = { id: 'tp1', modules: {} }) {
   const db = new Database(':memory:');
   t.after(() => db.close());
-  db.exec(`CREATE TABLE kit_late_payment_reports (jobId TEXT NOT NULL, tx TEXT NOT NULL, binding TEXT NOT NULL, reason TEXT, PRIMARY KEY(jobId, tx));
+  db.exec(`CREATE TABLE kit_purchase_profiles (job TEXT PRIMARY KEY, profile TEXT NOT NULL, kept_at INTEGER NOT NULL);
+    CREATE TABLE kit_late_payment_reports (jobId TEXT NOT NULL, tx TEXT NOT NULL, binding TEXT NOT NULL, reason TEXT, PRIMARY KEY(jobId, tx));
     CREATE TABLE kit_payment_transactions (tx TEXT PRIMARY KEY, jobId TEXT NOT NULL, operationId TEXT NOT NULL);
     CREATE TABLE kit_reservations (key TEXT PRIMARY KEY, jobId TEXT NOT NULL, route TEXT NOT NULL, operationId TEXT NOT NULL, requestHash TEXT NOT NULL, state TEXT NOT NULL);
     CREATE TABLE kit_payment_attempts (key TEXT PRIMARY KEY, binding TEXT NOT NULL, attempt INTEGER NOT NULL);
     CREATE TABLE kit_reservation_results (key TEXT PRIMARY KEY, result TEXT NOT NULL);`);
+  if (profile) db.prepare('INSERT INTO kit_purchase_profiles VALUES (?, ?, 0)').run('TEST-f3-job', JSON.stringify(profile));
   return db;
 }
 
@@ -75,4 +77,19 @@ test('refused and mismatched late reports are still refused without matching bin
   recordLateRefusal(db, { jobId, txHash: txRefused }, { status: 'rejected', reason: 'demos-transfer-payee-mismatch' });
   assert.equal(recordLateAbsence(db, jobId, binding, [txRefused]), 0);
   assert.equal(db.prepare('SELECT reason FROM kit_late_payment_reports WHERE tx = ?').get(txRefused).reason, 'demos-transfer-payee-mismatch');
+});
+
+test('an ordinary order is still held by a late report that never landed', (t) => {
+  for (const profile of [{ id: 'tp1' }, null]) {
+    const db = makeDb(t, profile), txHash = txAt(1), read = (allowOpenLate) => paymentReports(db, { jobId, seller, binding, view: { state: 'none' }, allowOpenLate });
+    assert.equal(startLateReport(db, { jobId, txHash }, binding), true);
+    db.prepare('INSERT INTO kit_payment_transactions VALUES (?, ?, ?)').run(txHash, jobId, opId);
+    assert.equal(read(true), false);
+    assert.equal(recordLateAbsence(db, jobId, binding, [txHash]), 1);
+    assert.equal(read(true), false);
+    assert.equal(read(false), false);
+    // A transfer proven to be another order's still ends the wait, as before.
+    db.prepare('UPDATE kit_late_payment_reports SET reason = ?').run('payment_belongs_to_another_order');
+    assert.equal(read(false).reports.length, 1);
+  }
 });

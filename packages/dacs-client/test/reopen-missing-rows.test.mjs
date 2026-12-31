@@ -12,11 +12,11 @@ import { createReopenGrants } from '../src/wallet/withheld-reopen-grants.mjs';
 import { contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { checkpoint } from './helpers/payment-proof-world.mjs';
 
-async function signedPayment(t, view = journal => journal, agreement = true, { twoSided = false } = {}) {
+async function signedPayment(t, view = journal => journal, agreement = true, { twoSided = true } = {}) {
   const w = nativeWorld(t, { bound: await bindFixture(), agreement });
   const journal = w.journal();
   const lane = nativeWalletLaneKey(PINS, w.address);
-  const db = openDatabase(journal.path + '.purchases');
+  const db = openDatabase(journal.path + '.purchases', { twoSided });
   t.after(() => db.close());
   const now = Date.now();
   const ops = createOperationStore({ db, handoffSecret: 'TEST-marker-'.repeat(4), now: () => now });
@@ -141,9 +141,25 @@ for (const [name, records, status] of [
   ['earlier accepted send', tx => [start, { state: 'dispatch-acknowledged' }, ...onPass('p2', signed(tx), start, withheld)], 'earlier-possible'],
   ['another operation on these bytes', tx => [confirm, ack(tx), { ...start, operationId: 'other', passId: 'p2' }]],
 ]) {
-  test('missing payment rows stay held with ' + name, async t => {
-    // An ordinary order may send its first signature after a restart, as in phase 0. A two-sided order may not.
-    const payment = await signedPayment(t, undefined, true, { twoSided: name === 'signature alone' });
+  test('missing payment rows of a two-sided order stay held with ' + name, async t => {
+    const payment = await signedPayment(t);
+    await payment.append(records(payment.tx));
+    await staysHeld(payment, status);
+  });
+}
+
+// An ordinary order follows its dispatch history alone, as in Phase 0: a possible send is never repeated.
+for (const [name, records, status] of [
+  ['missing dispatch start', () => [withheld]],
+  ['unanswered dispatch', () => [start], 'earlier-possible'],
+  ['reversed dispatch', () => [withheld, start]],
+  ['foreign withheld pass', () => [start, { ...withheld, passId: 'p2' }]],
+  ['foreign pin', () => [start, { ...withheld, pinVersion: 'retired' }], 'pin_version_retired'],
+  ['open dispatch after a confirmation', tx => [confirm, ack(tx), start], 'earlier-possible'],
+  ['earlier accepted send', tx => [start, { state: 'dispatch-acknowledged' }, ...onPass('p2', signed(tx), start, withheld)], 'earlier-possible'],
+]) {
+  test('missing payment rows of an ordinary order stay held with ' + name, async t => {
+    const payment = await signedPayment(t, undefined, true, { twoSided: false });
     await payment.append(records(payment.tx));
     await staysHeld(payment, status);
   });
@@ -160,13 +176,14 @@ test('an unreadable journal cannot prove the pair', async t => {
 });
 
 for (const [name, records, confirms] of [
+  ['signature alone', () => [], 1],
   ['withheld dispatch alone', () => [start, withheld], 1],
   ['retained confirmation alone', tx => [confirm, ack(tx)], 0],
   ['both on one pass', tx => [confirm, ack(tx), start, withheld], 0],
   ['each on its own signed pass', tx => [confirm, ack(tx), ...onPass('p2', signed(tx), start, withheld)], 0],
 ]) {
-  test('missing payment rows reopen exactly once with ' + name, async t => {
-    const { w, tx, transport, scope, append, reopen } = await signedPayment(t);
+  test('missing payment rows of an ordinary order reopen exactly once with ' + name, async t => {
+    const { w, tx, transport, scope, append, reopen } = await signedPayment(t, undefined, true, { twoSided: false });
     await append(records(tx));
     assert.equal((await transport.reopenEligibility(scope)).status, 'never-transmitted');
     assert.equal((await reopen()).result, 200);
@@ -180,11 +197,10 @@ for (const [name, records, confirms] of [
 for (const stage of ['lease', 'broadcast']) {
   test('the locked ' + stage + ' refuses proof lost after the entry check', async t => {
     let locked = false, signatures = 0, hidden = 0;
-    const lock = stage === 'lease' ? 'withWalletLock' : 'withOwnedOrAcquiredLane';
-    const { w, tx, scope, transport, append, reopen } = await signedPayment(t, journal => ({
+    const payment = await signedPayment(t, journal => ({
       ...journal,
-      [lock]: (key, work) => journal[lock](key, async owner => {
-        if (key !== scope.lane) return work(owner);
+      withOwnedOrAcquiredLane: (key, work) => journal.withOwnedOrAcquiredLane(key, async owner => {
+        if (key !== payment.scope.lane) return work(owner);
         locked = true;
         try { return await work(owner); } finally { locked = false; }
       }),
@@ -192,13 +208,15 @@ for (const stage of ['lease', 'broadcast']) {
         const entries = await journal.entries();
         if (!locked || (stage === 'broadcast' && signatures < 2)) return entries;
         hidden++;
-        return entries.filter(([, record]) => record.state !== 'confirm-started');
+        return entries.filter(([, record]) => record.state !== 'dispatch-withheld');
       },
     }));
-    await append([confirm, ack(tx)]);
+    const { w, tx, scope, transport, append, reopen } = payment;
+    await append([confirm, ack(tx), start, withheld]);
+    await retainPair(payment);
     assert.equal((await transport.reopenEligibility(scope)).status, 'never-transmitted');
     await assert.rejects(reopen(message => { signatures++; return w.signRpc(message); }),
-      { code: 'outcome_unknown', eligibility: 'unavailable' });
+      { code: 'outcome_unknown', eligibility: 'earlier-possible' });
     assert.ok(hidden > 0);
     assert.equal(signatures, stage === 'lease' ? 0 : 2);
     assert.equal(w.node.confirms, 0);
@@ -206,16 +224,30 @@ for (const stage of ['lease', 'broadcast']) {
   });
 }
 
-for (const agreement of [true, false]) {
-  for (const stage of ['observed', 'failed']) {
-    test(`reopen proof needs this payment's rows after another ${stage} write (agreement ${agreement})`, async t => {
-      const payment = await signedPayment(t, undefined, agreement, { twoSided: true });
-      const { w, scope } = payment;
-      const earlier = w.signedTransfer(2);
-      await w.plant(scope.lane, { stage, hash: earlier.hash, signedTransaction: earlier });
-      await staysHeld(payment);
-    });
-  }
+for (const twoSided of [false, true]) {
+  test('a dispatch that starts during a reopen stops its send (two-sided ' + twoSided + ')', async t => {
+    const payment = await signedPayment(t, undefined, true, { twoSided });
+    const { w, tx, append, reopen } = payment;
+    await append([confirm, ack(tx)]);
+    if (twoSided) await retainPair(payment);
+    let signatures = 0;
+    await assert.rejects(reopen(async message => {
+      if (++signatures === 2) await append(onPass('p9', start));
+      return w.signRpc(message);
+    }), { code: 'outcome_unknown', eligibility: 'earlier-possible' });
+    assert.equal(signatures, 2);
+    assert.deepEqual(w.node.broadcasts, []);
+  });
+}
+
+for (const stage of ['observed', 'failed']) {
+  test(`reopen proof needs this payment's rows after another ${stage} write`, async t => {
+    const payment = await signedPayment(t);
+    const { w, scope } = payment;
+    const earlier = w.signedTransfer(2);
+    await w.plant(scope.lane, { stage, hash: earlier.hash, signedTransaction: earlier });
+    await staysHeld(payment);
+  });
 }
 
 test('reopen proof treats a null journal miss like absent rows', async t => {
@@ -243,35 +275,32 @@ for (const [name, records] of [
 }
 
 async function retainPair({ w, tx, scope }) {
-  const row = { stage: 'broadcast-started', hash: tx.hash, nonce: tx.content.nonce, signedTransaction: tx };
+  const row = { stage: 'broadcast-started', hash: tx.hash, nonce: tx.content.nonce, signedTransaction: tx, networkBinding: await w.bind() };
   await w.plant(scope.lane, row);
   await w.plant(`devnet/native-transfer/${tx.hash}`, row);
 }
 
-for (const agreement of [true, false]) {
-  test(`reopen proof is checked again when both rows disappear at grant (agreement ${agreement})`, async t => {
-    let hidden = false;
-    const lock = agreement ? 'withWalletLock' : 'withOwnedOrAcquiredLane';
-    const payment = await signedPayment(t, journal => ({
-      ...journal,
-      [lock]: (key, work) => journal[lock](key, owner => {
-        if (key === payment.scope.lane) hidden = true;
-        return work(owner);
-      }),
-      get: key => hidden && [payment.scope.lane, `devnet/native-transfer/${payment.tx.hash}`].includes(key)
-        ? undefined : journal.get(key),
-    }), agreement);
-    await payment.append([confirm, ack(payment.tx)]);
-    await retainPair(payment);
-    assert.equal((await payment.transport.reopenEligibility(payment.scope)).status, 'never-transmitted');
-    let signatures = 0;
-    await assert.rejects(payment.reopen(message => { signatures++; return payment.w.signRpc(message); }), { code: 'outcome_unknown' });
-    assert.ok(hidden);
-    assert.equal(signatures, 0);
-    assert.equal(payment.w.node.confirms, 0);
-    assert.deepEqual(payment.w.node.broadcasts, []);
-  });
-}
+test(`reopen proof is checked again when both rows disappear at grant`, async t => {
+  let hidden = false;
+  const payment = await signedPayment(t, journal => ({
+    ...journal,
+    withOwnedOrAcquiredLane: (key, work) => journal.withOwnedOrAcquiredLane(key, owner => {
+      if (key === payment.scope.lane) hidden = true;
+      return work(owner);
+    }),
+    get: key => hidden && [payment.scope.lane, `devnet/native-transfer/${payment.tx.hash}`].includes(key)
+      ? undefined : journal.get(key),
+  }));
+  await payment.append([confirm, ack(payment.tx)]);
+  await retainPair(payment);
+  assert.equal((await payment.transport.reopenEligibility(payment.scope)).status, 'never-transmitted');
+  let signatures = 0;
+  await assert.rejects(payment.reopen(message => { signatures++; return payment.w.signRpc(message); }), { code: 'outcome_unknown' });
+  assert.ok(hidden);
+  assert.equal(signatures, 0);
+  assert.equal(payment.w.node.confirms, 0);
+  assert.deepEqual(payment.w.node.broadcasts, []);
+});
 
 for (const retained of [false, true]) {
   for (const acknowledged of [false, true]) {
@@ -352,24 +381,22 @@ test('reopen proof refuses non-canonical base64 foreign signed record', async t 
   await staysHeld(payment);
 });
 
-for (const agreement of [true, false]) {
-  for (const state of ['dispatch-started', 'dispatch-acknowledged']) {
-    test(`reopen proof refuses orphan foreign ${state} record without signed record (agreement ${agreement})`, async t => {
-      const payment = await signedPayment(t, undefined, agreement);
-      const { tx } = payment;
-      await payment.append([confirm, ack(tx)]);
-      await retainPair(payment);
-      const artifactHash = sha256Hex(JSON.stringify(payment.w.signedTransfer(2)));
-      await payment.w.history.append({
-        operationId: 'other', lane: payment.scope.lane, kind: 'native', paidWrite: true,
-        debitOs: '1000', pinVersion: PINS.pinVersion, artifactHash, passId: 'p1', state,
-      });
-      await staysHeld(payment);
-      const reopened = await payment.w.restart(undefined, { reopenGrants: { consume: payment.grants.consume } });
-      if (agreement) bindPaymentLane({}, reopened, payment.db);
-      assert.equal((await reopened.reopenEligibility(payment.scope)).status, 'unavailable');
+for (const state of ['dispatch-started', 'dispatch-acknowledged']) {
+  test(`reopen proof refuses orphan foreign ${state} record without signed record`, async t => {
+    const payment = await signedPayment(t);
+    const { tx } = payment;
+    await payment.append([confirm, ack(tx)]);
+    await retainPair(payment);
+    const artifactHash = sha256Hex(JSON.stringify(payment.w.signedTransfer(2)));
+    await payment.w.history.append({
+      operationId: 'other', lane: payment.scope.lane, kind: 'native', paidWrite: true,
+      debitOs: '1000', pinVersion: PINS.pinVersion, artifactHash, passId: 'p1', state,
     });
-  }
+    await staysHeld(payment);
+    const reopened = await payment.w.restart(undefined, { reopenGrants: { consume: payment.grants.consume } });
+    bindPaymentLane({}, reopened, payment.db);
+    assert.equal((await reopened.reopenEligibility(payment.scope)).status, 'unavailable');
+  });
 }
 
 test('reopen proof refuses foreign dispatch record appearing before its signed record', async t => {

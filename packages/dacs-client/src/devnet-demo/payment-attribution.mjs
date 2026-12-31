@@ -105,15 +105,11 @@ function relevantLane({ intents, laneMatches, laneRow }, coords) {
     || (intents.length > 0 && !(laneRow.nonce > coords.expectedNonce)));
 }
 
-// A late inclusion keeps the earlier failure proof on the same signed intent.
-// This only identifies the payment being read. It never closes another transfer.
-function observedAfterFailure(row, pins, coords) {
-  const block = row.closing?.block;
+// A payment that the network confirms after an earlier failure. Recording the inclusion clears the failure details, so only the
+// signed bytes, number and network are compared. This only identifies the payment being read. It never closes another transfer.
+function samePaymentConfirmed(row, pins, coords) {
   return row.nonce === coords.expectedNonce && samePins(row.networkBinding, pins)
-    && nonnegative(block?.number) && hashText(block.hash) && typeof row.failure?.usedByFailure === 'boolean'
-    && isDeepStrictEqual(row.failure, {
-      blockNumber: block.number, blockHash: block.hash, nonceFence: row.nonce - 1, usedByFailure: row.failure.usedByFailure,
-    });
+    && row.signedTransaction.hash === row.hash && sha256Hex(JSON.stringify(row.signedTransaction.content)) === row.hash;
 }
 
 function checkLane(rows, coords, fail, operation, pins, confirmed = false) {
@@ -130,7 +126,7 @@ function checkLane(rows, coords, fail, operation, pins, confirmed = false) {
     if (!intent && !rows.laneMatches && operation?.status === 'cancelled' && rows.intents.length === 1
       && coords.reportedTxHash === own.hash && key === INTENT_PREFIX + own.hash && laneRow.nonce === coords.expectedNonce
       && (provenEnd(own, own.signedTransaction, pins, coords.expectedNonce)
-        || (confirmed && observedAfterFailure(own, pins, coords)))) {
+        || (confirmed && samePaymentConfirmed(own, pins, coords)))) {
       const other = rows.rows.find(([id]) => id === INTENT_PREFIX + laneRow.hash)?.[1];
       if (other && other.hash === laneRow.hash && other.signedTransaction.hash === other.hash && samePins(other.networkBinding, pins)
         && sha256Hex(JSON.stringify(other.signedTransaction.content)) === other.hash && sameBytes(other, laneRow)) return;
@@ -181,12 +177,15 @@ async function select(source, operation, coords, events, candidates, withheld, f
 
 // Check the signed bytes, binding and withheld markers after selection and again at settlement.
 // Recording inclusion can move a broadcast to observed without changing those facts.
-function recordsOf(rows, coords) {
+// It also clears the failure details that an older row of the same payment holds. For the payment `confirmed`, the hash
+// that the network lists as executed, those details are left out: the signed bytes, number and network must still be the same.
+function recordsOf(rows, coords, confirmed = null) {
   const { intents, laneRow } = rows;
   const identity = row => {
-    const { hash, signedTransaction, nonce, networkBinding, closing } = row;
-    return [hash, signedTransaction, nonce, networkBinding?.network, networkBinding?.chainIdentity, networkBinding?.pinVersion,
-      networkBinding?.endpoint, withheldRow(row), { closing, failure: row.failure }];
+    const { hash, signedTransaction, nonce, networkBinding, closing, failure } = row;
+    const signed = [hash, signedTransaction, nonce, networkBinding?.network, networkBinding?.chainIdentity, networkBinding?.pinVersion,
+      networkBinding?.endpoint];
+    return hash === confirmed ? signed : [...signed, withheldRow(row), { closing, failure }];
   };
   return JSON.stringify([intents.map(([key, row]) => [key, identity(row), rows.withheld?.get(row.hash)]).sort(([a], [b]) => a.localeCompare(b)),
     relevantLane(rows, coords) ? identity(laneRow) : null]);
@@ -224,8 +223,8 @@ export async function readIssuedRows(source, operation, coords, events) {
   const rows = await read();
   // Recovery must validate even one intent before attaching its hash. A reported transfer
   // has its own chain read and needs selection only when several intents fit the terms.
-  const snapshotOf = snapshot => {
-    try { return recordsOf(snapshot, coords); }
+  const snapshotOf = (snapshot, confirmed) => {
+    try { return recordsOf(snapshot, coords, confirmed); }
     catch (cause) { throw fail('the retained transactions could not be read', cause); }
   };
   const before = snapshotOf(rows);
@@ -235,21 +234,17 @@ export async function readIssuedRows(source, operation, coords, events) {
     if (current.intents.length) checkLane(current, coords, fail, operation, source.pins, confirmed);
     if (before === snapshotOf(current)) return;
     if (confirmed) {
-      const prior = rows.intents[0]?.[1] ?? (rows.laneMatches ? rows.laneRow : null);
-      if (prior?.hash === coords.reportedTxHash && (!rows.intents.length || withheldRow(prior))) {
-        const observed = { ...prior, stage: 'observed' };
-        const expected = { ...rows, intents: [[INTENT_PREFIX + prior.hash, observed]],
-          laneRow: rows.laneRow?.hash === prior.hash ? observed : rows.laneRow };
-        if (snapshotOf(expected) === snapshotOf(current)) return;
-      }
+      // The same signed payment, now proven by the network. A lane retained on its own supplies the intent.
+      const hash = coords.reportedTxHash, alone = !rows.intents.length && rows.laneMatches && rows.laneRow?.hash === hash;
+      const prior = alone ? { ...rows, intents: [[INTENT_PREFIX + hash, rows.laneRow]] } : rows;
+      if (snapshotOf(prior, hash) === snapshotOf(current, hash)) return;
     }
     // A concurrent cancellation can finish the proof for this same signed payment.
     const prior = rows.intents[0]?.[1], now = current.intents[0]?.[1];
     if (rows.intents.length === 1 && current.intents.length === 1 && coords.reportedTxHash === prior.hash
       && current.intents[0][0] === INTENT_PREFIX + prior.hash && rows.intents[0][0] === current.intents[0][0]
       && !prior.closing && !prior.failure && rows.laneRow?.hash === prior.hash && current.laneRow?.hash === prior.hash
-      && (provenEnd(now, prior.signedTransaction, source.pins, coords.expectedNonce)
-        || (confirmed && observedAfterFailure(now, source.pins, coords)))
+      && provenEnd(now, prior.signedTransaction, source.pins, coords.expectedNonce)
       && sameBytes({ ...prior, closing: now.closing, failure: now.failure }, now)) return;
     throw fail('the retained transactions changed during readback');
   };

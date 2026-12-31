@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { expectedEvaluations, finalizeFixedPriceAgreementContributions, fixedPriceAgreementLogicalAddress } from '@kynesyslabs/dacs';
-import { contributionVerifier } from '../src/dacs/purchase-protocol.mjs';
-import { sellerPairReader } from '../src/dacs/two-sided-host.mjs';
-import { JOB, NOW, fixtureRecord, buyer, protocolFixture } from './helpers/protocol-fixture.mjs';
-import { setup, next } from './helpers/directed-vet-agreement.mjs';
+import { loadRecoveryStart } from './helpers/seller-recovery-profile.mjs';
+
+await loadRecoveryStart();
+const { contributionVerifier } = await import('../src/dacs/purchase-protocol.mjs');
+const { sellerPairReader } = await import('../src/dacs/two-sided-host.mjs');
+const { JOB, NOW, fixtureRecord, buyer, protocolFixture } = await import('./helpers/protocol-fixture.mjs');
+const { setup, next } = await import('./helpers/directed-vet-agreement.mjs');
 
 test('T35 and T18 — replay the signed DID demand at proposal, reopen and commitment', async t => {
   const { f, p, starts, reopen, proposal, hidePeer } = await setup(t);

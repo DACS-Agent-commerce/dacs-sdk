@@ -125,16 +125,11 @@ test('health routes are GET only, under 1 KiB, rate-limited and Host-checked', a
     assert.equal((await counted(path, { method: 'POST', body: '{}', headers: { 'content-type': 'application/json' } })).status, 405, `POST ${path}`);
     assert.equal((await counted(path, { method: 'HEAD' })).status, 405, `HEAD ${path}`);
     assert.equal((await counted(path, { body: '{}', headers: { 'content-length': '2' } })).status, 413, `GET ${path} with a body`);
-    assert.deepEqual([(await request(host, path, {}, 'another.example.invalid')).status], [421], `${path} under another Host`);
+    assert.deepEqual([(await counted(path, {}, 'another.example.invalid')).status], [421], `${path} under another Host`);
   }
-  let answer;
-  do {
-    answer = await counted('/health');
-    if (answer.status === 429) break;
-    assert.equal(answer.status, 200, `request ${sent}`);
-  } while (sent < RATE_LIMIT * 2);
-  assert.ok(sent - 1 >= RATE_LIMIT);
-  assert.deepEqual([answer.status, answer.body.error], [429, 'seller_rate_limited']);
+  while (sent < RATE_LIMIT) assert.equal((await counted('/health')).status, 200, `request ${sent}`);
+  const limited = await counted('/health');
+  assert.deepEqual([sent, limited.status, limited.body.error], [RATE_LIMIT + 1, 429, 'seller_rate_limited']);
 });
 
 test('KILL and each stat-error state show kill_present in /ready and /status', async (t) => {

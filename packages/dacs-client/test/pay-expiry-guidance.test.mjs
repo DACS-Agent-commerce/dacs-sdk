@@ -1,9 +1,10 @@
+await import('../../../test/wire/privateProfile.mjs');
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { api, at, world } from './helpers/two-sided-service.mjs';
+const { api, at, world } = await import('./helpers/two-sided-service.mjs');
 
 const elapsed = 'The time to approve or to pay ran out before a payment was handed to your wallet. Prepare a new purchase if you still want it.';
 const ordinary = 'The approval window expired before approval. Prepare a new purchase.';
@@ -46,7 +47,7 @@ test('expiry after approval gives the buyer accurate guidance before and after r
 test('the earlier purchase end applies, and the same service leaves an ordinary approval alone', async t => {
   t.mock.method(performance, 'now', () => 0);
   for (const single of [true, false]) {
-    const w = world(t, fileFor(t), { single });
+    const w = world(t, fileFor(t), { single, released: single });
     w.seed('approved', { end: at + 500_000 });
     w.time += 499_999;
     assert.equal(w.status().operation.status, 'approved');

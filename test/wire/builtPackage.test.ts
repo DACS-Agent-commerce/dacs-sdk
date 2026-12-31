@@ -49,7 +49,8 @@ const { canonicalize } = await import("@kynesyslabs/dacs/canonical");
 const bindTp1Fixture = async (options) => (await wire.bindTp1Profile({ ...options, readAuthority: (scope) => ({
   local: { ...scope.local }, chainIdentity: options.record.chainIdentity, provenance: "compiled-test-authority/v1",
   sessionId: scope.sessionId, participants: scope.participants.map((claim) => ({ claim,
-    profile: { id: wire.TP1_PROFILE_ID, revision: wire.TP1_PROFILE_REVISION, base: wire.TP1_BASE_REVISION, chainIdentity: options.record.chainIdentity, pinVersion: options.record.pinVersion },
+    profile: { id: wire.TP1_PROFILE_ID, revision: wire.TP1_PROFILE_REVISION, base: wire.TP1_BASE_REVISION, chainIdentity: options.record.chainIdentity, pinVersion: options.record.pinVersion,
+      ...(${phaseOneWire} ? { recordWrites: wire.TESTNET_PROFILE_TP1.recordWrites } : {}) },
     modules: { CORE: "0.3", "DACS-1": "0.7", "DACS-2": "0.6", "DACS-3": "0.5", "DACS-4": "0.8", "DACS-5": "0.5" },
   })),
 }) }));
@@ -83,7 +84,7 @@ const sha = (v) => createHash("sha256").update(v).digest("hex");
 const code = async (fn) => { try { await fn(); return "ok"; } catch (error) { return error instanceof wire.WireError ? error.code : error.name; } };
 const record = file.identity.record;
 const profile = { id: wire.TP1_PROFILE_ID, revision: wire.TP1_PROFILE_REVISION, base: wire.TP1_BASE_REVISION, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion };
-if (${phaseOneWire}) profile.modules = wire.TESTNET_PROFILE_TP1.tuple;
+if (${phaseOneWire}) Object.assign(profile, { modules: wire.TESTNET_PROFILE_TP1.tuple, recordWrites: wire.TESTNET_PROFILE_TP1.recordWrites });
 const sellerLocal = file.localBindings.seller, buyerLocal = file.localBindings.buyer;
 const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 const signer = { claim: "did:demos:agent:" + publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex"), calls: 0,

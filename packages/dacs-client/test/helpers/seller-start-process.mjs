@@ -1,7 +1,9 @@
+await import('../../../../test/wire/privateProfile.mjs');
 import { writeSync } from 'node:fs';
-import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { waitingPurchase, T0, world } from './wire-client-fixture.mjs';
+const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
+const { waitingPurchase, T0, world } = await import('./wire-client-fixture.mjs');
 
+Date.now = () => T0;
 const [file, id, cut] = process.argv.slice(2);
 const stop = () => process.kill(process.pid, 'SIGKILL');
 const t = { after() {} };
@@ -24,18 +26,17 @@ const p = await waitingPurchase(t, w, async (url, { body }) => {
     Object.defineProperty(w.state, 'time', { get: () => time++ });
   } else w.state.time = issuedAt;
   return new Response(text, { headers: { 'x-dacs-session-answer': proof } });
-});
+}, { twoSided: true });
 p.reopen(file);
 const row = p.ops.get(p.op.accountId, id);
 let signature;
 if (cut === 'delegated') {
   signature = w.buyer.sign(Buffer.from(row.state.protocol.delegationMessage)).toString('base64url');
-  const transition = p.ops.transition;
-  p.ops.transition = (...args) => {
-    const saved = transition(...args);
-    if (saved.state.protocol.sessionDelegation.signature) queueMicrotask(stop);
-    return saved;
-  };
+  // Stops at the first clock read after the signature's save is committed, which is before the request to the seller.
+  Object.defineProperty(w.state, 'time', { get() {
+    if (!p.db.isTransaction && p.ops.get(row.accountId, id).state.protocol.sessionDelegation.signature) stop();
+    return T0;
+  } });
 } else if (cut !== 'sent') w.state.time = T0 + 479_990;
 try {
   const { message } = await p.service.agreementDelegation(row, signature);

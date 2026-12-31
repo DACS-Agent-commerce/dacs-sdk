@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import { ascendingParameters, charactersNormalizedUntilSettled } from "../helpers/countReads.js";
 
 import {
@@ -2243,8 +2243,13 @@ describe("partyVetCore durable party-level producer", () => {
   );
 });
 
+const revision = vi.hoisted(() => ({ phaseOneWire: false }));
+vi.mock("../../src/wire/revision.js", () => revision);
+
 describe("partyVetWithNativeCciTlsnCore", () => {
-  test("qualifies native CCI as a mandatory gate and retains exact signed CVR provenance", async () => {
+  beforeEach(() => { revision.phaseOneWire = true; return () => { revision.phaseOneWire = false; }; });
+  test.each([false, true])("write, read and replay signed native evidence with phaseOneWire=%s", async (active) => {
+    revision.phaseOneWire = active;
     const harness = state();
     const request = await nativeCciPartyRequest();
     await activateEffectLease(harness, request.vet.jobId);
@@ -2266,11 +2271,7 @@ describe("partyVetWithNativeCciTlsnCore", () => {
       return nativeCciDisposition(input);
     };
 
-    const production = await partyVetWithNativeCciTlsnCore(
-      request,
-      deps(harness),
-      qualifier,
-    );
+    const production = await partyVetWithNativeCciTlsnCore(request, deps(harness), qualifier);
     expect(production.record.overallDecision).toBe("pass");
     expect(production.record.supplementary).toHaveLength(1);
     expect(production.record.supplementary[0]).toMatchObject({
@@ -2287,6 +2288,7 @@ describe("partyVetWithNativeCciTlsnCore", () => {
       subject: request.vet.evaluatedParty,
       claimRef: `cci-tlsn:${NATIVE_CCI_PROOF_HASH}`,
       jobId: NATIVE_CCI_JOB_ID,
+      ...(active ? {} : { sessionNonce: NATIVE_CCI_SESSION_NONCE }),
       expectedServer: "github.com",
       bundleHash: identityBundleHash(request.vet.identityBundle),
       proofHash: NATIVE_CCI_PROOF_HASH,
@@ -2303,20 +2305,17 @@ describe("partyVetWithNativeCciTlsnCore", () => {
     expect(harness.effects).toEqual({ methods: 1, signs: 2, anchors: 2 });
     expect(qualifierCalls).toBe(1);
 
-    const replay = await partyVetWithNativeCciTlsnCore(
-      request,
-      deps(harness),
-      () => {
-        qualifierCalls += 1;
-        throw new Error("durable replay must not invoke the qualifier");
-      },
-    );
+    const replay = await partyVetWithNativeCciTlsnCore(request, deps(harness), () => {
+      qualifierCalls += 1;
+      throw new Error("durable replay must not invoke the qualifier");
+    });
     expect(canonicalize(replay)).toBe(canonicalize(production));
     expect(harness.effects).toEqual({ methods: 1, signs: 2, anchors: 2 });
     expect(qualifierCalls).toBe(1);
   });
 
-  test("exercises the positive path through the public Agent API", async () => {
+  test.each([false, true])("exercises the positive path through the public Agent API with phaseOneWire=%s", async (active) => {
+    revision.phaseOneWire = active;
     const harness = state();
     const qualifiedSubject = `${DEMOS_CCI_SUBJECT}?network=testnet`;
     const request = await nativeCciPartyRequest(qualifiedSubject);
@@ -2388,10 +2387,11 @@ describe("partyVetWithNativeCciTlsnCore", () => {
     expect(production.nativeCciTlsn[0]).toMatchObject({
       subject: qualifiedSubject,
       jobId: NATIVE_CCI_JOB_ID,
+      ...(active ? {} : { sessionNonce: NATIVE_CCI_SESSION_NONCE }),
       evaluatedAt: NOW,
       authority: "native-tlsn:testnet",
     });
-    expect(Object.hasOwn(production.nativeCciTlsn[0]!, "sessionNonce")).toBe(false);
+    if (active) expect(Object.hasOwn(production.nativeCciTlsn[0]!, "sessionNonce")).toBe(false);
     expect(resolutions).toBe(1);
     expect(nativeVerifications).toBe(1);
 
@@ -2479,7 +2479,8 @@ describe("partyVetWithNativeCciTlsnCore", () => {
     expect(harness.effects).toEqual({ methods: 0, signs: 0, anchors: 0 });
   });
 
-  test("a legacy qualification stops replay before any verifier or Vet effect", async () => {
+  test.each([false, true])("refuse a conflicting saved nonce with phaseOneWire=%s", async (active) => {
+    revision.phaseOneWire = active;
     const request = await nativeCciPartyRequest();
     const first = state();
     await activateEffectLease(first, request.vet.jobId);
@@ -2488,7 +2489,7 @@ describe("partyVetWithNativeCciTlsnCore", () => {
       name.startsWith("dacs2:party-vet-native-cci:"))!;
     const old = {
       ...step,
-      value: { ...step.value as object, sessionNonce: NATIVE_CCI_SESSION_NONCE },
+      value: { ...step.value as object, sessionNonce: active ? NATIVE_CCI_SESSION_NONCE : "different" },
     };
 
     for (const reopened of [state(), state()]) {

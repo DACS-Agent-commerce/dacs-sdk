@@ -4,6 +4,7 @@ import { mkdir, truncate, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createReferenceBlockNode } from '../../../test/helpers/reference-block-node.mjs';
+import { currentPassContext } from '../../dacs-client/src/wallet/pass-context.mjs';
 import { jobId, jobRecords } from './helpers/wallet-journal-room-world.mjs';
 import { lostWorld } from './helpers/lost-write-release-world.mjs';
 import { publishListing } from './helpers/seller-publish-listing.mjs';
@@ -71,6 +72,7 @@ test('a Listing gets up to three approved replacements at its unused number acro
     chain.later(14);
     assert.equal((await w.publish()).status, 'indeterminate');
     assert.deepEqual(w.effects(), [attempt, attempt]);
+    assert.equal(w.approvals(), approvals + attempt - 1);
     chain.later();
     const ended = await w.read();
     assert.equal(isDeadRefusedCreate(ended), attempt <= 3, ended.reason);
@@ -123,6 +125,7 @@ for (const [kind, losses] of [['delivery', 4], ['sellerVet', 1], ['commitment', 
       chain.later(14);
       assert.equal((await publish(record)).status, 'indeterminate');
       assert.deepEqual(w.effects(), [attempt, attempt], 'one block before the end nothing is signed');
+      assert.equal(w.approvals(), approvals + attempt - 1);
       chain.later();
       if (attempt === losses) await restart();
       const result = await publish(record);
@@ -482,11 +485,22 @@ test('another order waits for the whole window of a lost delivery and then takes
   assert.deepEqual([w.effects(), chain.broadcasts.map(tx => tx.content.nonce)], [[2, 2], [1, 1]]);
 });
 
+async function lostDeliveryWithProof(t, options) {
+  const order = await orders(t, options);
+  const { chain, first, publish, read } = order;
+  await publish(first.delivery);
+  chain.later(11);
+  await read(first.delivery);
+  chain.later(16);
+  assert.ok(isDeadRefusedCreate(await read(first.delivery)));
+  return order;
+}
+
 test('a delivery is not replaced once its order ended, also when it ends while the approval is open', async t => {
   let live = true, ends = false;
   const approval = sellerApproval();
   const approve = Object.assign(async request => { if (ends) live = false; return approval(request); }, approval);
-  const { w, chain, first, publish, read } = await orders(t, { approve });
+  const { w, chain, first, publish, read, restart } = await orders(t, { approve });
   await publish(first.delivery, () => live);
   chain.later(11);
   await read(first.delivery);
@@ -498,7 +512,42 @@ test('a delivery is not replaced once its order ended, also when it ends while t
   assert.deepEqual([w.approvals(), w.effects()], [approvals + 1, [1, 1]]);
   // The order stays ended: asking for the kept replacement again signs nothing either.
   await assert.rejects(publish(first.delivery, () => live), { code: 'not-authorized' });
+  await restart();
+  await assert.rejects(publish(first.delivery, () => live), { code: 'not-authorized' });
   assert.deepEqual(w.effects(), [1, 1]);
+});
+
+test('a live Deliverable whose number is spent during approval is not signed then, and after a restart goes out once at the next number', async t => {
+  const approval = sellerApproval();
+  let spend;
+  const approve = Object.assign(async request => { spend?.(); return approval(request); }, approval);
+  const { w, chain, first, publish, restart } = await lostDeliveryWithProof(t, { approve });
+  const approvals = w.approvals();
+  spend = w.spend;
+  await assert.rejects(publish(first.delivery), { code: 'indeterminate' });
+  spend = undefined;
+  assert.deepEqual([w.approvals(), w.effects()], [approvals + 1, [1, 1]]);
+  await restart();
+  await publish(first.delivery);
+  assert.deepEqual([w.approvals(), w.effects()], [approvals + 2, [2, 2]]);
+  assert.deepEqual(chain.broadcasts.map(tx => tx.content.nonce), [1, 2]);
+});
+
+// This seller composes the ordinary mode. refused-deliverable-republish.test.mjs has the rechecks of a two-sided order.
+test('a live Deliverable proves the loss before the signing pass and sends at the same number', async t => {
+  const { w, chain, first, publish } = await lostDeliveryWithProof(t);
+  const reply = w.node.reply, closing = chain.head - 16;
+  const operationId = `demo/replacement/${chain.broadcasts[0].hash}`;
+  let provedInPass = false;
+  w.node.reply = row => {
+    const call = row.body.params[0];
+    if (currentPassContext().operationId === operationId && call.message === 'getBlockByNumber' && call.data.blockNumber === closing) provedInPass = true;
+    return reply(row);
+  };
+  await publish(first.delivery);
+  assert.deepEqual(w.effects(), [2, 2]);
+  assert.equal(chain.broadcasts[1].content.nonce, 1);
+  assert.equal(provedInPass, false);
 });
 
 test('a Listing needs its released number and a current authorization at replacement', async t => {
@@ -541,18 +590,22 @@ test('each replacement needs operator approval and holds the number while it can
   assert.equal(await w.signedAs(`demo/replacement/${chain.broadcasts[1].hash}`), 0);
 });
 
-test('an approved replacement takes the next number after another confirmed transaction uses the released one', async t => {
+test('a saved Listing replacement stays held across restart while the spend of its number is hidden, and takes the next number once it is visible', async t => {
   const { w, chain } = await listing(t);
   const first = await w.lose();
+  assert.equal(first.content.nonce, 1);
   chain.later(11);
   await w.read();
   chain.later(16);
   assert.ok(isDeadRefusedCreate(await w.read()));
   let checks = 0;
   await assert.rejects(w.publish({ authorize: () => checks++ === 0 }), { code: 'not-authorized' });
-  assert.equal((await w.intent()).supersedes.hash, first.hash);
+  const intent = await w.intent(), approvals = w.approvals();
+  assert.equal(intent.supersedes.hash, first.hash);
+  assert.equal(intent.transaction.content.nonce, 1);
   assert.deepEqual(w.effects(), [1, 1]);
   const spent = w.spend();
+  assert.equal(w.node.nonce, 1);
   const reply = w.node.reply;
   w.node.reply = row => {
     const call = row.body.params[0];
@@ -561,16 +614,19 @@ test('an approved replacement takes the next number after another confirmed tran
   };
   await w.world.restart();
   w.clock.time++;
-  const approvals = w.approvals();
+  const held = async () => {
+    await assert.rejects(w.publish(), { code: 'indeterminate' });
+    assert.deepEqual(await w.intent(), intent);
+    assert.deepEqual([w.approvals(), w.effects()], [approvals, [1, 1]]);
+  };
   w.control.hidden.add(spent);
-  await assert.rejects(w.publish(), { code: 'indeterminate' });
-  assert.deepEqual([w.approvals(), w.effects()], [approvals, [1, 1]]);
+  await held();
   w.control.hidden.delete(spent);
   await w.publish();
-  assert.equal(w.approvals(), approvals + 1);
-  assert.deepEqual(w.effects(), [2, 2]);
-  assert.equal(chain.broadcasts.at(-1).content.nonce, 2);
-  assert.deepEqual((await w.rows(first.hash)).map(({ failure }) => [failure.nonceFence, failure.supersededByHash]), [[0, undefined]], 'the first record stays ended by the proof for its own hash');
+  assert.deepEqual([w.approvals(), w.effects()], [approvals + 1, [2, 2]]);
+  assert.deepEqual(chain.broadcasts.map(tx => tx.content.nonce), [1, 2]);
+  assert.deepEqual((await w.rows(first.hash)).map(({ failure }) => [failure.nonceFence, failure.supersededByHash]),
+    [[0, undefined]], 'the first record stays ended by the proof for its own hash');
 });
 
 test('wallet confirmation and order review share one approval read while the journals are open', async t => {

@@ -4,8 +4,8 @@
 // entry (`issued`) is set up while the fixture setter admits, and the guard is set off before the target call; the other
 // entries are set up and called off. Every module is imported inside a run, so the module itself links no hook-installing
 // fixture. `signs` and `sends` count the world's own signer and its broadcast, publish or write doubles across the target call.
-// The groups of kit-guard-admitted-worlds-capabilities.mjs, then those of kit-guard-admitted-worlds-payments.mjs, then those of
-// kit-guard-admitted-worlds-start-resume.mjs, then those of kit-guard-admitted-worlds-withheld-recorded.mjs, follow these ten in
+// The group of kit-guard-admitted-worlds-vet-pair.mjs, the groups of kit-guard-admitted-worlds-capabilities.mjs, then those of kit-guard-admitted-worlds-payments.mjs, then those of
+// kit-guard-admitted-worlds-start-resume.mjs, then those of kit-guard-admitted-worlds-withheld-recorded.mjs, follow this file's own in
 // ADMITTED_GROUPS.
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -13,6 +13,7 @@ import { CAPABILITY_AND_COMMAND_GROUPS } from './kit-guard-admitted-worlds-capab
 import { PAYMENT_EVIDENCE_GROUPS } from './kit-guard-admitted-worlds-payments.mjs';
 import { START_AND_RESUME_GROUPS } from './kit-guard-admitted-worlds-start-resume.mjs';
 import { WITHHELD_AND_RECORDED_GROUPS } from './kit-guard-admitted-worlds-withheld-recorded.mjs';
+import { VET_PAIR_GROUPS } from './kit-guard-admitted-worlds-vet-pair.mjs';
 import { privateDirectory, target } from './kit-guard-world-target.mjs';
 
 const ARTIFACT_JOB = '01ARZ3NDEKTSV4RRFFQ69G5FAW';
@@ -73,7 +74,7 @@ async function hostGroup(context) {
 // journal (helpers/reservation-accounting-fixture.mjs), with the policy and wire-completion doubles of
 // context-admission-transaction.test.mjs. Each issued target prepares its own job, the same way admitted and held.
 async function admissionGroup(context) {
-  const { canonicalize, generateCanonicalJobId, identityBundleHash, sha256Hex } = await import('@kynesyslabs/dacs');
+  const { BASE_REQUIREMENT, canonicalize, generateCanonicalJobId, identityBundleHash, sha256Hex } = await import('@kynesyslabs/dacs');
   const { inspectWireOperation } = await import('@kynesyslabs/dacs/wire');
   const fixture = await import('./reservation-accounting-fixture.mjs');
   const { FIXTURE_PROFILE } = await import('./wire-authority-fixture.mjs');
@@ -127,14 +128,18 @@ async function admissionGroup(context) {
   const { createOwnRecord } = await import('../../../../dist/agent/directedVet/ownRecord.js');
   const { expectedEvaluations } = await import('../../../../dist/identity/presentationContract.js');
   const { createInMemoryPartyVetStore } = await import('../../src/devnet-demo/party-vet-store.mjs');
-  entries.sellerDirectedVet = await target(context, counts, { issued: true, prepare: () => running(0x66), call: async ({ input }) => {
+  const { inCodeSessionRegistry } = await import('./session-registry-fixture.mjs');
+  // The check needs the job's own recipe snapshot, which the host reads before it decides.
+  const vetReady = async () => { const { input } = await running(0x66); return { input, registry: await inCodeSessionRegistry(input.jobId) }; };
+  entries.sellerDirectedVet = await target(context, counts, { issued: true, prepare: vetReady, call: async ({ input, registry }) => {
     const session = { job: input.jobId, parties: { buyer, seller }, profile: sha256Hex('profile'), chain: sha256Hex('chain') };
-    const empty = { requirementVersion: '1', required: [] }, requirements = { sellerAboutBuyer: empty, buyerAboutSeller: empty };
+    // As a real two-sided Listing asks: a DID does not meet an empty requirement.
+    const requirements = { sellerAboutBuyer: BASE_REQUIREMENT, buyerAboutSeller: BASE_REQUIREMENT };
     const evaluation = expectedEvaluations(session, requirements).evaluations.sellerAboutBuyer;
     const vet = createSellerDirectedVet({ createOwnRecord, store: createInMemoryPartyVetStore(), admission, purchaseOpen() {}, buyerListed() {}, now: f.now });
     const bundle = { bundleVersion: '1', presentedBy: buyer, presentedAt: f.now(), sessionNonce: input.nonce, claims: [{ ref: buyer }],
       presentation: { kind: 'per-claim', signatures: [{ ref: buyer, signature: 'A'.repeat(86) }] } };
-    const result = await vet.decide({ session, requirements, presented: { for: evaluation, challenge: sha256Hex('challenge'), bundle } });
+    const result = await vet.decide({ session, requirements, registry, presented: { for: evaluation, challenge: sha256Hex('challenge'), bundle } });
     return { decision: result.row.body.overallDecision };
   } });
   entries.reserveAccounted = await target(context, counts, { call: async () => ({ state: (await f.reserve(f.args())).state }) });
@@ -462,6 +467,7 @@ export const ADMITTED_GROUPS = Object.freeze({
   wallet: { entries: ['createSellerNodeWallet', 'createSellerWalletSession', 'sellerWalletSession.finalize'], run: walletGroup },
   key: { entries: ['sellerKey.sign', 'sellerKey.readOnlyAnswerSigner'], run: keyGroup },
   'delegated-key': { entries: ['sellerDelegatedKey.sign'], run: delegatedKeyGroup },
+  ...VET_PAIR_GROUPS,
   ...CAPABILITY_AND_COMMAND_GROUPS,
   ...PAYMENT_EVIDENCE_GROUPS,
   ...START_AND_RESUME_GROUPS,

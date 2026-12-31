@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkpoint, payee, wallet, world } from './helpers/payment-proof-world.mjs';
+await import('../../../test/wire/privateProfile.mjs');
+const { checkpoint, payee, wallet, world } = await import('./helpers/payment-proof-world.mjs');
+const { HANDED_TO_WALLET } = await import('../src/dacs/unpaid-closing.mjs');
 
 const { createPurchaseService: create } = await import('../src/purchases.mjs');
 const accountId = 'account', consumedBy = 'd'.repeat(64);
@@ -16,6 +18,7 @@ function handoff(w, key, two = true) {
       nonceFence, expectedNonce, payload: { content: { nonce: expectedNonce }, key } });
     const { payloadHash } = w.coordinates.get(operationId);
     w.ops.transition(operationId, 'approved', 'payment_handoff', {
+      state: { protocol: { ...w.ops.get(accountId, operationId).state.protocol, paymentRequest: HANDED_TO_WALLET } },
       data: { payloadHash, nonceFence, expectedNonce, ...(two && { proofStart: checkpoint(100) }) },
     });
   });

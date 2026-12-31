@@ -4,17 +4,13 @@ import { wireOperationId } from '@kynesyslabs/dacs/wire';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { REASK_GAP_MS, delegatedCommandBody } from '../src/dacs/delegated-commands.mjs';
-import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
-import { JOB2, PATHS, TEST_CONNECTION, allotmentUnits, composedWorld, deliveryEvidenceAddress, walletSign } from './helpers/composed-recovery-world.mjs';
-import { load } from './helpers/composed-recovery-hooks.mjs';
-import { canonicalize, createFixedPriceAgreementSignatureContribution, fixedPriceAgreementLogicalAddress, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_SESSION_PATHS, signSellerSessionDelegation } from '@kynesyslabs/dacs/wire';
 
-const { createWalletJournalRoom } = await import('../../dacs-seller/src/devnet-demo/wallet-journal-room.mjs');
+import { delegatedCommandBody } from '../src/dacs/delegated-commands.mjs';
+
+import { JOB2, PATHS, TEST_CONNECTION, allotmentUnits, composedWorld, deliveryEvidenceAddress, walletSign } from './helpers/composed-recovery-world.mjs';
+
+import { canonicalize, createFixedPriceAgreementSignatureContribution, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_SESSION_PATHS, signSellerSessionDelegation } from '@kynesyslabs/dacs/wire';
 
 const MODES = [false, true];
 const modeName = (commitOnSignature) => (commitOnSignature ? 'commitment on signature' : 'payment-commit mode');
@@ -27,11 +23,8 @@ const DRAINING = { ready: false, causes: ['kit_capacity_drain'] };
 // A first context request is charged as one general unit after its purchase's allocation, so the exact limit holds one more.
 const CONTEXT_REQUEST_UNIT = 1;
 const CUTS = 17;
-const APPROVAL_MS = 30 * 60_000;
-const HOUR_MS = 60 * 60_000;
+
 // The dispatch history rows a seller keeps for one order: five writes of eighteen.
-const ORDER_HISTORY_ROWS = 90;
-const SELLER_ARTIFACT_KINDS = ['Listing', 'CompositeVerificationRecord', 'FinalityCommitmentRecord', 'Deliverable', 'SettlementEvidence'];
 
 /** Prepares a purchase and completes its signed begin exchange. */
 async function begin(world, key) {
@@ -174,102 +167,7 @@ async function purchaseAtTheLimit(world, { beforePlan = () => {} } = {}) {
   return a;
 }
 
-const purchaseStatus = (world, purchase) => world.service().status(purchase.get().accountId, purchase.id);
-const proposalEntries = ({ purchase }) => Object.values(purchase.get().state.protocol.delegatedCommandHandoffs)
-  .filter((entry) => entry.route === PATHS.proposals);
-
-function assertPendingProposals(a, count) {
-  const entries = proposalEntries(a);
-  assert.equal(entries.length, count);
-  for (const entry of entries) assert.deepEqual([entry.stage, entry.answer, entry.refusal], ['pending', undefined, undefined]);
-  assert.equal(a.purchase.get().status, 'agreement_pending');
-  assert.equal(stage(a), 'agreement-signing');
-}
-
-function assertUndecided(request) {
-  assert.deepEqual([request.status, answerOf(request).error, request.envelope], [503, 'operation_uncertain', undefined]);
-}
-
-function assertWaiting({ operation, protocol, next }, { closed = false } = {}) {
-  assert.equal(operation.status, 'agreement_pending');
-  const { sessionBegin, planned, sessionCommandCapability } = operation.state.protocol;
-  const { originalDeadline, currentDeadline } = sessionBegin.approvalSnapshot;
-  const end = Math.min(Date.parse(operation.expiresAt), originalDeadline, currentDeadline,
-    sessionBegin.scope.expiresAt, planned.draft.terms.deadline, sessionCommandCapability.expiresAt);
-  const until = new Date(end).toISOString();
-  for (const text of [next, protocol.next]) {
-    assert.match(text, /\bwait(?:ing)?\b/i);
-    assert.ok(text.includes(until), 'the wait names the earliest proposal deadline');
-    if (closed) {
-      assert.match(text, /can no longer ask the seller for this order/i);
-      assert.match(text, /cancel the order.*end automatically/i);
-      assert.ok(text.includes(`when approval expires at ${operation.expiresAt}`), 'the order ends at the approval deadline');
-      assert.doesNotMatch(text, /ask again|ended unpaid/i);
-    } else {
-      assert.ok(text.includes(`ask again until ${until}`));
-    }
-    assert.match(text, /no payment was signed or sent/i);
-    assert.match(text, /\b(?:nothing|no|not|neither)\b.*\bsigned\b/i);
-    assert.match(text, /\b(?:nothing|no|not|nor)\b.*\bpaid\b/i);
-    assert.doesNotMatch(text, /refus/i);
-  }
-}
-
-const agreementSignatures = (world, purchase) => world.ops().history(purchase.id).filter(({ type }) => type === 'protocol_agreement_signed').length;
-
-function assertUnpaid(world, a, writes) {
-  assert.equal(agreementSignatures(world, a.purchase), 1);
-  assert.equal(world.counts.sellerContributionSignatures.size, 0);
-  assert.equal(world.counts.challengesIssued, 0);
-  assert.equal(world.counts.sellerEvidenceSignatures, 0);
-  assert.equal(world.chain.creates().length, writes);
-  assert.equal(world.chain.creates({ writer: world.buyer, artifactKind: 'Agreement' }).length, 0);
-  assert.equal(world.chain.creates({ writer: world.seller, artifactKind: 'FinalityCommitmentRecord' }).length, 0);
-  assert.equal(world.chain.transfers(world.buyer.address, world.payee).length, 0);
-  assert.equal(world.counts.buyerTransferSignatures, 0);
-  assert.equal(a.purchase.get().state.protocol.proposalResult, undefined);
-  assert.equal(a.purchase.get().state.protocol.agreementBinding, undefined);
-}
-
 // Read the seller after startup cleanup at each boundary, without sending another buyer request.
-async function sellerAtHour(world, { purchase }, held) {
-  const { jobId } = purchase, sent = world.requests.length;
-  const { admittedAt } = held.admissions.find((row) => row.jobId === jobId);
-  assert.equal(Date.parse(purchase.get().expiresAt), admittedAt + APPROVAL_MS);
-  assert.equal(allocationOf(held, jobId).state, 'live');
-  assert.ok(held.report.allotted > 0);
-  assert.equal(held.retirements.find((row) => row.job === jobId), undefined);
-  for (const time of [admittedAt + APPROVAL_MS, admittedAt + HOUR_MS - 1]) {
-    world.advance(time - world.clock());
-    await world.restartSeller();
-    const ended = purchaseStatus(world, purchase);
-    assert.equal(ended.operation.status, 'expired');
-    assert.equal(ended.approvalUrl, null);
-    assert.equal(purchase.get().status, 'agreement_pending', 'a status read leaves the stored row alone');
-    assert.deepEqual(await world.sellerCapacity(), held, 'the seller keeps the allocation and the place');
-    assert.deepEqual(await world.ready(), DRAINING);
-    assert.equal(world.requests.length, sent, 'expiry needs no buyer request');
-  }
-  world.advance(1);
-  await world.restartSeller();
-  const end = await world.sellerCapacity();
-  assert.equal(world.requests.length, sent);
-  return end;
-}
-
-function assertReleased({ report, reservations, results, retirements }, jobId, allocationId, cutLabel) {
-  const allocation = report.allocations.find((row) => row.jobId === jobId);
-  assert.equal(allocation.allocationId, allocationId);
-  const retired = retirements.find((row) => row.job === jobId);
-  assert.deepEqual(results, cutLabel === undefined ? [] : [{ jobId, route: PATHS.proposals, label: cutLabel }]);
-  assert.deepEqual({
-    allocation: allocation.state,
-    open: Object.values(allocation.slots).filter((slot) => slot.state === 'open').length,
-    reserving: reservations.filter((row) => row.jobId === jobId && row.state === 'reserving').length,
-    job: retired?.job_retired, context: retired?.context_retired,
-  }, { allocation: 'released', open: 0, reserving: cutLabel === undefined ? 0 : 1, job: 1, context: 1 });
-}
-
 
 function assertSettlementEvidence(world, purchase) {
   const { jobId } = purchase, binding = purchase.get().state.protocol.agreement.artifact.terms.payoutBindings[0];
@@ -278,7 +176,6 @@ function assertSettlementEvidence(world, purchase) {
   assert.equal(evidence(paymentEvidenceAddress(jobId, binding.railId, binding.phaseIndex)).length, 1, 'one payment evidence CREATE');
   assert.equal(evidence(deliveryEvidenceAddress(jobId)).length, 1, 'one delivery evidence CREATE');
 }
-
 
 test('a start within the wait limit still requires a ready seller before delegation', { timeout: TEST_TIMEOUT_MS }, async (t) => {
   const world = await composedWorld(t, { commitOnSignature: false });
@@ -335,7 +232,7 @@ for (const commitOnSignature of MODES) {
     useWallet(limitless);
     await recheck(world, a);
     assert.equal(stage(a), 'seller-committed', JSON.stringify(a.purchase.get().state.protocol.attempts?.slice(-3)));
-    await pay(t, world, a);
+    await pay(world, a);
     await deliver(t, world, a);
     assert.deepEqual([asked, creates(), world.chain.transfers(world.buyer.address, world.payee).length], [0, 1, 1]);
   });
@@ -347,7 +244,7 @@ for (const commitOnSignature of MODES) {
     assert.equal(stage(a), 'agreement-signing');
     await submit(world, a);
     assert.equal(stage(a), 'seller-committed', JSON.stringify(a.purchase.get().state.protocol.attempts?.slice(-3)));
-    await pay(t, world, a);
+    await pay(world, a);
     await deliver(t, world, a);
     assert.equal(world.chain.creates({ writer: world.buyer, artifactKind: 'Agreement' }).length, 1, 'one Agreement CREATE by the buyer');
     assert.equal(world.chain.creates({ writer: world.seller, artifactKind: 'FinalityCommitmentRecord' }).length, 1, 'one commitment CREATE by the seller');
@@ -429,7 +326,7 @@ for (const commitOnSignature of MODES) {
 
     // Payment and delivery, with both processes restarted between the steps.
     await restartBoth(world);
-    await pay(t, world, a);
+    await pay(world, a);
     // The seller saves its final payment outcome after reading back the evidence.
     const paymentId = wireOperationId({ seller: world.seller.claim, jobId: a.purchase.jobId, path: PATHS.payments });
     await t.waitFor(() => assert.ok(world.journalFiles().includes(`o-${paymentId}.done`), 'the seller saved the payment outcome'), { timeout: 60_000 });

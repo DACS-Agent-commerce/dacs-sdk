@@ -7,11 +7,13 @@ import { fork } from 'node:child_process';
 import { once as event } from 'node:events';
 import test from 'node:test';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { DELEGATED_COMMAND_ROUTES, delegatedCommandRoutes, sellerCapabilityStore } from '../src/dacs/seller-delegated-capabilities.mjs';
-import { openDelegatedCustody, sellerSessionStore } from '../src/dacs/seller-delegated-keys.mjs';
+import { sellerCapabilityStore } from '../src/dacs/seller-delegated-capabilities.mjs';
+import { sellerSessionStore } from '../src/dacs/seller-delegated-keys.mjs';
 import { sellerContextScopeHash } from '../src/dacs/seller-transport-auth.mjs';
-import { CHALLENGE_PATH, JOB as ROUTE_JOB, challengeWorld } from './helpers/challenge-route-fixture.mjs';
-import { KEY, LIFETIME_MS, NOW, PIN, buyer, custodyWorld, jobOf, seller, withDatabase } from './helpers/delegated-custody-fixture.mjs';
+import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
+
+import { LIFETIME_MS, NOW, PIN, buyer, custodyWorld, jobOf, seller, withDatabase } from './helpers/delegated-custody-fixture.mjs';
+import { saveTwoSidedOrder } from './helpers/saved-two-sided-order.mjs';
 
 const BEGIN = '/dacs/v1/sessions/begin', BOOTSTRAP = '/dacs/v1/sessions/bootstrap', IDENTITY = '/dacs/v1/sessions/identity';
 const MEMBERS = ['REFUSAL_MESSAGES', 'bootstrapAnswerOnIssue', 'completeAnswerRow', 'consumeChallengeUse', 'consumeUseOnAttempt', 'delegatedDigest', 'delegationDigest', 'readAnswerRow',
@@ -24,7 +26,7 @@ const DELEGATION_EXPIRES = NOW + 60_000;
 const CONFLICT = { code: 'seller_session_request_conflict' }, INVALID = { code: 'seller_session_request_invalid' }, STOPPED = { code: 'seller_stopped' };
 
 const hashOf = (text) => sha256Hex(`TEST ${text}`);
-const changedValue = (value) => (value === null ? 'TEST-changed' : typeof value === 'number' ? value + 1 : typeof value === 'object' ? { ...value, version: 2 } : `${value}x`);
+
 const without = (input, key) => Object.fromEntries(Object.entries(input).filter(([name]) => name !== key));
 
 /**
@@ -93,8 +95,8 @@ function unchanged(w, work, expected) {
   assert.deepEqual(tables(w), before);
 }
 
-const REFUSED = 'context_scope_invalid', RETENTION_MS = 600_000;
-const ROW_INVALID = { code: 'seller_session_row_invalid' }, CAPACITY = { code: 'seller_session_refusal_capacity' }, MESSAGE = { code: 'seller_session_refusal_message' };
+const REFUSED = 'context_scope_invalid';
+const ROW_INVALID = { code: 'seller_session_row_invalid' };
 const MESSAGES = { unsupported: 'This kind of identity presentation is not supported. The supported kind is per-claim.',
   context_scope_invalid: 'The context scope is not acceptable.', context_generated_at: 'The context scope time is outside the allowed window.',
   peer_context_mismatch: 'The identity was not presented by the session buyer.', seller_session_request_conflict: 'The request conflicts with an earlier request.' };
@@ -109,7 +111,6 @@ const refusalInput = (w, job, input, change = {}) => ({ seller: seller.claim, re
   buyer: job.buyer, request: refusalRequest(input), status: 422, code: REFUSED, message: MESSAGES[REFUSED], expectedRevision: null, lease: w.lease, ...change });
 const refuse = (w, job, input, change) => w.answers.stageRefusalAnswer(refusalInput(w, job, input, change));
 const refusalBody = (code = REFUSED) => Buffer.from(canonicalize({ error: code, message: MESSAGES[code] }), 'utf8');
-const sixteen = [...Array(16).keys()];
 
 test('the session store has exactly twelve members and hashes a delegation through its one digest helper', async (t) => {
   const { answers } = await storeWorld(t);
@@ -187,8 +188,9 @@ test('the answer reader checks the stored scope hash and expiry on a reservation
   assert.throws(read, ROW_INVALID);
 });
 
-test('a challenge use stays issued until the clock gives a valid time', async (t) => {
+test('a two-sided challenge use stays issued until the clock gives a valid time', async (t) => {
   const w = await storeWorld(t), job = jobFor();
+  saveTwoSidedOrder(w.custody.internals.db, job.jobId, NOW);
   begin(w, job);
   const { answer } = bootstrap(w, job);
   const input = consumeInput(job, answer.sessionNonce);
@@ -217,7 +219,11 @@ test('each release pass removes at most 20 expired begins with matching live gen
   const w = await storeWorld(t);
   const changes = ["status = 'retired'", 'generation = 1', 'expiresAt = expiresAt - 1', 'seller = buyer', 'buyer = seller', 'claim = buyer'];
   const kept = changes.map((_, i) => jobOf(i + 1));
-  for (let n = 1; n <= kept.length + 21; n++) begin(w, jobFor(n), `TEST-begin-${n}`);
+  for (let n = 1; n <= kept.length + 21; n++) {
+    const job = jobFor(n);
+    begin(w, job, `TEST-begin-${n}`);
+    saveTwoSidedOrder(w.custody.internals.db, job.jobId, w.clock.time);
+  }
   w.custody.sessions.sweep();
   changes.forEach((change, i) => writeSql(w, `UPDATE seller_delegated_keys SET ${change} WHERE jobId = ?`, kept[i]));
 
@@ -237,7 +243,7 @@ test('each release pass removes at most 20 expired begins with matching live gen
 });
 
 const ENDPOINT = 'https://seller.example.invalid/TEST', LONG_DELEGATION = NOW + 86_400_000;
-const EXPIRED = { code: 'seller_session_capability_expired' }, PRESENTATION = { code: 'seller_session_presentation_invalid' };
+
 const CAPABILITY_MEMBERS = ['bindDelegatedAgreement', 'mintCapability', 'readBootstrapDelegation', 'readCapabilityJob', 'readIdentityPresentation', 'requireDelegatedCapability', 'requirePaymentReadback'];
 const PAYMENTS = '/dacs/v1/payments';
 const NINE_ROUTES = ['/dacs/v1/agreements/proposals', '/dacs/v1/agreements/state', '/dacs/v1/commitments', PAYMENTS, '/dacs/v1/bundles/request',
@@ -279,13 +285,8 @@ const gateInput = (w, minted, boot, change = {}) => ({ capability: minted.capabi
   bodyHash: hashOf('TEST-command-1'), now: w.clock.time, lease: w.lease, ...change });
 const bindInput = (w, job, minted, change = {}) => ({ jobId: job.jobId, capabilityDigest: digestOf(w, minted), agreementHash: hashOf('agreement'),
   expectedGeneration: minted.generation, lease: w.lease, ...change });
-const completeIdentity = (w, expectedRevision = 2) => w.custody.internals.transaction((tx) => w.answers.completeAnswerRow({ tx, seller: seller.claim,
-  requestId: 'TEST-identity-1', expectedRevision, proofHeader: 'TEST-proof-2', lease: w.lease }));
+
 /** Makes every `event` on `table` throw `TEST cut`; the returned function removes the cut. */
-const cutOn = (w, table, event) => {
-  writeSql(w, `CREATE TRIGGER test_cut BEFORE ${event} ON ${table} BEGIN SELECT RAISE(ABORT, 'TEST cut'); END`);
-  return () => writeSql(w, 'DROP TRIGGER test_cut');
-};
 
 test('the capability store has exactly seven members, sees no rows of another handle, and its leased operations refuse a stale lease', async (t) => {
   const first = await storeWorld(t), { job, boot, minted } = mintedJob(first);
@@ -303,8 +304,15 @@ test('the capability store has exactly seven members, sees no rows of another ha
   assert.equal(w.capabilities.requireDelegatedCapability(gateInput(w, minted, boot)).jobId, job.jobId, 'the current lease is accepted');
 });
 
-test('minting requires the issued ledger row for this job, buyer and scope', async (t) => {
+test('an ordinary mint is decided by the session use alone, whatever the ledger row says', async (t) => {
   const w = await storeWorld(t), { input } = identityJob(w);
+  writeSql(w, "UPDATE kit_challenges SET state = 'attempted' WHERE nonce = ?", input.nonce);
+  assert.equal(typeof mint(w, input).capability, 'string');
+});
+
+test('a two-sided mint requires the issued ledger row for this job, buyer and scope', async (t) => {
+  const w = await storeWorld(t), { input } = identityJob(w);
+  saveTwoSidedOrder(w.custody.internals.db, input.jobId, w.clock.time);
   const [issued] = tables(w).challenges;
   for (const [column, value] of [['jobId', jobOf(2)], ['buyer', seller.claim], ['challengeScopeHash', hashOf('other scope')], ['state', 'attempted']]) {
     const update = (next) => writeSql(w, `UPDATE kit_challenges SET ${column} = ? WHERE nonce = ?`, next, input.nonce);
@@ -331,6 +339,9 @@ async function waitingWriter(t, script, path, action, input) {
 for (const first of ['failure', 'mint']) test(`two processes commit ${first} first and recover one identity decision`, async (t) => {
   const w = await storeWorld(t), { job, boot, input } = identityJob(w);
   const second = identityFor(w, job, boot, 'TEST-second');
+  // The issued challenge tells that the start is two-sided.
+  writeSql(w, 'UPDATE kit_challenges SET evaluationInputs = ? WHERE nonce = ?', canonicalize({ jobId: job.jobId, buyer: job.buyer,
+    challengeScopeHash: job.challengeHash, profile: FIXTURE_PROFILE }), input.nonce);
   w.close();
   const request = { nonce: input.nonce, jobId: job.jobId, buyer: seller.claim, path: 'context', challengeScopeHash: job.challengeHash, presentationHash: hashOf('other') };
   const fail = (point) => waitingWriter(t, './helpers/challenge-ledger-worker.mjs', w.path, 'attempt-then-die',

@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, test } from "vitest";
+import { afterAll, describe, expect, test, vi } from "vitest";
 import { createFsFencedSessionStore } from "../../src/agent/fencedSessionStoreFs.js";
 import {
   getSellerFulfilmentStatus,
@@ -20,6 +20,10 @@ import { createFsSellerReceiptStore } from "../../src/seller/receiptStoreFs.js";
 import { NOW, anchorReceipt, defaultArtifact, durableHarness, fixture } from "../helpers/durableFulfilmentHarness.js";
 import { crashFulfilmentWorker } from "../helpers/fulfilmentCrash.js";
 import { buildTestChild } from "../support/negotiationChild.js";
+
+// The access term rules belong to the two-sided build. The ordinary cases at the end switch it off.
+const wire = vi.hoisted(() => ({ on: true }));
+vi.mock("../../src/wire/revision.js", () => ({ get phaseOneWire() { return wire.on; } }));
 
 const PHASE = 2;
 const WAIT = 60_000;
@@ -556,6 +560,7 @@ describe.concurrent("an order whose process is killed after each saved step", ()
     const dir = mkdtempSync(join(tmpdir(), "dacs-access-term-kill-"));
     directories.push(dir);
     buildTestChild(join(dir, "built"), child);
+    writeFileSync(join(dir, "built/src/wire/revision.js"), "export const phaseOneWire = true;\n");
     const run = () => new Promise<{ killed: boolean; stdout: string; stderr: string }>((resolve) => {
       execFile(process.execPath, [join(dir, "built", `${child}.js`), dir, ends], (error, stdout, stderr) =>
         resolve({ killed: error?.signal === "SIGKILL", stdout, stderr }));
@@ -593,6 +598,32 @@ describe.concurrent("an order whose process is killed after each saved step", ()
       ...Array.from({ length: delivery }, () => "delivery"), "evidence", "evidenceSigner", "final",
     ]);
   }, WAIT);
+});
+
+describe("a paid order whose access term is over", () => {
+  test.each([
+    ["an ordinary one with an unused permit ends as failed", false, false, 0],
+    ["a two-sided one with an unused permit stays open", true, false, 0],
+    ["an ordinary one with a used permit still sends once", false, true, 1],
+    ["a two-sided one with a used permit ends unsent", true, true, 0],
+  ] as const)("%s", async (_name, twoSided, used, sends) => {
+    wire.on = twoSided;
+    try {
+      const f = fixture(SPEC, used);
+      let sent = 0;
+      const { submitDelivery } = f.deps;
+      f.deps.nowMs = () => END;
+      f.deps.submitDelivery = (input) => { sent += 1; return submitDelivery(input); };
+      f.deps.reconcileDelivery = async () => sent
+        ? { status: "complete", reconciliationId: DELIVERY_ID, observedAt: END }
+        : { status: "absent", reason: "nothing was sent" };
+      expect(await runFulfilmentCore(f.request, f.deps)).toMatchObject(twoSided && !used
+        ? { decision: "indeterminate", code: "access-term-passed-while-waiting", safeToRetryDelivery: true }
+        : { decision: "failed", evidence: { outcome: "failure", reason: twoSided
+          ? UNSENT : "entitlement is not bound to its parties and DeliverableSpec" } });
+      expect(sent).toBe(sends);
+    } finally { wire.on = true; }
+  });
 });
 
 describe("runFulfilmentCore with a used permit and nothing sent", () => {

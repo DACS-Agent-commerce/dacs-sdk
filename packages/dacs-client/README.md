@@ -36,7 +36,7 @@ A mismatch stops loading with `node_wallet_sdk_unreviewed`. Nothing assigns `con
 **Chain trust.** The transform also removes the SDK console warning about signing without an expected chain ID.
 The node supplies the chain ID used for signing. Verify the configured node and network binding before signing.
 
-`createProtocolPurchases`, `createPurchaseService` and `createListingVerifier` require `admission: { binding, currentLocal }`: `binding` is the result of `bindTp1Profile` from `@kynesyslabs/dacs/wire` in the host composition, and `currentLocal` is a synchronous function returning the actor's current `{ endpoint, transportAuthority, connectionId }`. Construction throws `TypeError('admission_required')` without exactly those two members, `TypeError('admission_input_untrusted')` for a `profile`, `record`, `identityRecord` or `actionsAdmitted` option, and `OperationError('runtime_unsupported')` outside Node ^22.22.2 || ^24.15.0, all before any component is built. Every method except the passive readers returns a Promise. While the one hold constant is `held` it rejects `OperationError('profile_not_admitted')` before any binding read or effect; once admitted it rejects the same way, with the original error as `cause` (`tp1_authority_timeout` after 10,000 ms), unless the binding check passes and the hold and `currentLocal()` are unchanged, and only then runs the original once. The passive readers are the protocol's `assertBuyerAccess`, `supportsMode`, `readIssued`, `readIssuedPayment`, `observeReportedPayment`, `assertSellerReceiptReservation` (synchronous), `readRetainedNativePaymentLane` and `readClaimedCreate`, and the service's `status`, `portalOperation`, `portalEvidence`, `verifyDeal`, `planRunning` (synchronous) and `nativePaymentLaneRead`. While held, the service's `status`, `portalOperation`, `portalEvidence` and `verifyDeal` return the diagnostic projection, chosen on each call; `nativePaymentLaneRead` returns its retained lane readback record, `{ record: { readback: true, retained } }`, and `verifyDealPassive` answers `unavailable`. `actionsAdmitted` is a construction-time snapshot and never authorizes.
+`createProtocolPurchases`, `createPurchaseService` and `createListingVerifier` require `admission: { binding, currentLocal }`: `binding` is the result of `bindTp1Profile` from `@kynesyslabs/dacs/wire` in the host composition, and `currentLocal` is a synchronous function returning the actor's current `{ endpoint, transportAuthority, connectionId }`. Construction throws `TypeError('admission_required')` without exactly those two members, `TypeError('admission_input_untrusted')` for a `profile`, `record`, `identityRecord` or `actionsAdmitted` option, and `OperationError('runtime_unsupported')` outside Node ^22.22.2 || ^24.15.0, all before any component is built. Every method except the passive readers returns a Promise. While the one hold constant is `held` it rejects `OperationError('profile_not_admitted')` before any binding read or effect; once admitted it rejects the same way, with the original error as `cause` (`tp1_authority_timeout` after 10,000 ms, `tp1_local_binding_changed` when the actor's connection changed during the check), unless the binding check passes and the hold and `currentLocal()` are unchanged, and only then runs the original once. The passive readers are the protocol's `assertBuyerAccess`, `supportsMode`, `readIssued`, `readIssuedPayment`, `observeReportedPayment`, `assertSellerReceiptReservation` (synchronous), `readRetainedNativePaymentLane` and `readClaimedCreate`, and the service's `status`, `portalOperation`, `portalEvidence`, `verifyDeal`, `planRunning` (synchronous) and `nativePaymentLaneRead`. While held, the service's `status`, `portalOperation`, `portalEvidence` and `verifyDeal` return the diagnostic projection, chosen on each call; `nativePaymentLaneRead` returns its retained lane readback record, `{ record: { readback: true, retained } }`, and `verifyDealPassive` answers `unavailable`. `actionsAdmitted` is a construction-time snapshot and never authorizes.
 
 Portal entries require a nonempty primitive operation id (at most 256 characters) and handoff token (at most 1024). They authenticate the stored purchase capability before the host lookup or private reads: exact token bytes hashed as SHA-256 of `dacs-handoff-hash:` followed by the token, constant-time comparison with its lowercase hex hash, matching id/kind/owner, and canonical `Date.toISOString()` dates with creation strictly before expiry. Live access requires expiry later than both the business clock and internal wall clock. Both clocks must be valid nonnegative integer epoch milliseconds; the host may further refuse access.
 
@@ -79,7 +79,7 @@ A plugin composes a purchase from the root names and the purchase subpaths below
 
 `createProtocolPurchases`, `createPurchaseService`, `createListingVerifier`, `createPublicSellerClient` and `createPurchaseEvidenceRecorder` require `admission: { binding, currentLocal }` at construction. The checks below apply to those factories. The agreement context resolver takes only `authority`, and the purchase wallet bridge takes `walletFactory`.
 - Construction throws `TypeError('admission_required')` without exactly those two members, `TypeError('admission_input_untrusted')` for a `profile`, `record`, `identityRecord` or `actionsAdmitted` option, and `OperationError('runtime_unsupported')` below the Node floor.
-- An active method returns a Promise. It rejects `OperationError('profile_not_admitted')` while the hold constant is `held`, or when the binding check fails, with the original error as `cause` (`tp1_authority_timeout` after 10,000 ms). Otherwise it resolves to, or rejects with, the original action's own result or error.
+- An active method returns a Promise. It rejects `OperationError('profile_not_admitted')` while the hold constant is `held`, or when the binding check fails, with the original error as `cause` (`tp1_authority_timeout` after 10,000 ms, `tp1_local_binding_changed` when the actor's connection changed during the check). Otherwise it resolves to, or rejects with, the original action's own result or error.
 - A passive method keeps its original signature and is never wrapped. `actionsAdmitted` is a construction-time snapshot and never authorizes.
 
 The stop option: `createProtocolPurchases` and `createPurchaseService` take an optional `stopped: () => boolean`, the host's synchronous stop check. A host fills it with a synchronous read, such as an `lstatSync` of its stop file. Without it, nothing changes.
@@ -209,7 +209,11 @@ A new two-sided purchase starts only when this SDK release approves the policy r
 
 A two-sided handoff saves the checked block from which to look for the payment. `PROOF_START_UNKNOWN` explains a held handoff when that block is unavailable. A matching node observation opens delivery. The wallet and completion signature wait for the payment in a signed block. `EARLIER_PAYMENT_OPEN` explains a wallet held by an earlier payment. Check again without paying again. A signed block proves inclusion. The node reports whether execution succeeded.
 
-Active: `sendApprovedStep`, `prepare`, `acknowledgePaidOrders`, `issueApprovalChallenge`, `approve`, `issueContinueChallenge` and `continuePurchase` (two-sided service only), `prepareHandoff`, `closeBeforePayment`, `nativePaymentLane`, `reportWalletResult`, `cancel`, `retireUnsentAgreementPlan`, `agreementBeginRequest`, `agreementBeginAccept`, `agreementIdentity`, `agreementDelegation`, `agreementIdentityAccept`, `agreementContextAccept`, `vetStep`, `agreementPlan`, `agreementSubmit`, `completionRequest`, `completionCountersign`, `protocolRecheck`, `settleRetainedPayment`, `settleRetainedAgreement`
+Two more active methods exist only on a service built with the two-sided check.
+`issueContinueChallenge` gives the buyer the text to sign to go on with a two-sided purchase after a restart.
+`continuePurchase` takes that signature once, lets the restarted program go on with the purchase and pays nothing.
+
+Active: `sendApprovedStep`, `prepare`, `acknowledgePaidOrders`, `issueApprovalChallenge`, `approve`, `prepareHandoff`, `closeBeforePayment`, `nativePaymentLane`, `reportWalletResult`, `cancel`, `retireUnsentAgreementPlan`, `agreementBeginRequest`, `agreementBeginAccept`, `agreementIdentity`, `agreementDelegation`, `agreementIdentityAccept`, `agreementContextAccept`, `vetStep`, `agreementPlan`, `agreementSubmit`, `completionRequest`, `completionCountersign`, `protocolRecheck`, `settleRetainedPayment`, `settleRetainedAgreement`
 
 
 Give `protocol` the very object that `createProtocolPurchases` returned, not a copy, a spread or a wrapper of it. With any other object,
@@ -334,7 +338,7 @@ A buyer process that stops during a send leaves the payment unresolved. `no_tran
 
 Use exactly four arguments to get a synchronous `purchase-display/v1` result. Calls with up to three arguments keep the operation and history response.
 
-```js
+```javascript
 const display = purchases.status(host.accountId, host.operation.id, host.token, 'display');
 ```
 
@@ -456,7 +460,7 @@ Construction throws a `DemosSr2BridgeError` with code `wallet-required` before a
 
 ### Other exports
 
-- The capability constructors `createDemDeliveryContext`, `createNativeDemDeliveryCapability`, `createNativePaymentEvidenceConsumer`, `createSourceDemoSellerTransport` and `createDevnetNativeCommitmentCapability` return a frozen opaque capability and throw `TypeError` for a missing or malformed input. All but `createNativePaymentEvidenceConsumer` take an `authority` that is a `TEST-` label (a `TEST-RUN-` label for the commitment capability) or an authority token, and, with a token, the `binding` it was admitted for (see "Authority tokens and labels" below). The commitment capability takes only `authority` and `binding`: the buyer reads the seller commitment from the chain, so the capability reads no seller artifact and refuses a supplied seller artifact anchor with `TypeError`. `createProtocolPurchases` throws `TypeError('demDeliveryContext requires readBack')` for a DEM delivery context built without a `readBack` function.
+- The capability constructors `createDemDeliveryContext`, `createNativeDemDeliveryCapability`, `createNativePaymentEvidenceConsumer`, `createSourceDemoSellerTransport` and `createDevnetNativeCommitmentCapability` return a frozen capability and throw `TypeError` for a missing or malformed input. Pass on the object itself: a copy of it is refused. Two of them have members a host can use: `source`, `rpcOrigin`, `observeDemosTransfer`, `anchorEvidence` and `readEvidence` on the result of `createNativePaymentEvidenceConsumer`, and `declaration`, `delegatedCommandsFor`, `sessionPolicyFor`, `endpointProofFor` and `effectBoundary` on the result of `createSourceDemoSellerTransport`. All but `createNativePaymentEvidenceConsumer` take an `authority` that is a `TEST-` label (a `TEST-RUN-` label for the commitment capability) or an authority token, and, with a token, the `binding` it was admitted for (see "Authority tokens and labels" below). The commitment capability takes only `authority` and `binding`: the buyer reads the seller commitment from the chain, so the capability reads no seller artifact and refuses a supplied seller artifact anchor with `TypeError`. `createProtocolPurchases` throws `TypeError('demDeliveryContext requires readBack')` for a DEM delivery context built without a `readBack` function.
 - `createDemDeliveryContextRouteCaller({ authority, binding })` returns the same opaque capability as `createDemDeliveryContext`, for the buyer only. It takes no URL, fetch, signer or verifier, and reads, sends and signs nothing when it is built. Pass it as the buyer's DEM delivery context:
 
   ```javascript
@@ -509,7 +513,7 @@ You approve a two-sided purchase in two steps. Start sends no payment. It signs 
 
 Your list decides which sellers can take part in a two-sided purchase with you. An empty list allows nobody. The list belongs to one account. This package has no command for it, so the host provides the page or the command. The host gets the list from `composePurchaseChecks`:
 
-```js
+```javascript
 const { twoSidedPorts } = composePurchaseChecks(options);
 twoSidedPorts.ownList.add(sellerClaim, Date.now());
 const entries = twoSidedPorts.ownList.read(accountId);
@@ -526,7 +530,7 @@ After an update to another version, an old entry no longer counts. Check the sel
 
 You choose how old a credential check may be: 1, 7, 30, 90, 180 or 365 days. Without a choice it is 90 days, about three months. `all` counts for every check. `domain` and `lei` can have their own age.
 
-```js
+```javascript
 const ages = createAgeSettingStore({ db, accountId });
 const saved = ages.save({ all: 30, domain: 7 }, Date.now());
 ```
@@ -1093,7 +1097,7 @@ The `job_id` column of `operations` and its unique index `operations_job_id_uniq
 
 The nullable `withdrawn_at` column of `operations` is NULL on every new purchase, and nothing in this package sets it. The delegated approval reader answers `approval_withdrawn` for any other value. Applying the schema again does not add the column to an existing table. Without it `createPurchaseService` refuses with code `schema_migration_required`, and `createPurchaseOperations` and `createDelegatedPurchaseApprovalReader` throw SQLite's own error. Start from a new database.
 
-The nullable `vet_operation_id` column of `operations` is used when a two-sided purchase is composed. Applying `PURCHASE_STATE_SCHEMA` again does not add it to an existing table; migrate kept databases with `ALTER TABLE operations ADD COLUMN vet_operation_id TEXT` before enabling two-sided orders. Without it, constructing a two-sided `createPurchaseService` refuses with code `schema_migration_required`.
+The nullable `vet_operation_id` column of `operations` is used when a two-sided purchase is composed. `PURCHASE_STATE_SCHEMA` leaves it out. A new two-sided database is created with `TWO_SIDED_PURCHASE_SCHEMA`, which adds this column, the tables `own_list`, `credential_ages`, `credential_passes`, `credential_reads`, `directed_vet_rows`, `identity_challenges`, `identity_refusals`, `checked_blocks` and the indexes `identity_challenges_one_answer`, `identity_refusals_source`. Applying it to an existing database adds the tables but not the column; migrate kept databases with `ALTER TABLE operations ADD COLUMN vet_operation_id TEXT` before enabling two-sided orders. Without it, constructing a two-sided `createPurchaseService` refuses with code `schema_migration_required`.
 
 A host that lets a buyer take an approval back sets this column itself:
 
@@ -1113,16 +1117,6 @@ From then on the delegated approval reader answers `approval_withdrawn`, also af
 | table | `approvals` |
 | table | `write_coordinates` |
 | table | `wallet_nonce_consumptions` |
-| table | `own_list` |
-| table | `credential_ages` |
-| table | `credential_passes` |
-| table | `credential_reads` |
-| table | `directed_vet_rows` |
-| table | `identity_challenges` |
-| table | `identity_refusals` |
-| table | `checked_blocks` |
-| index | `identity_challenges_one_answer` |
-| index | `identity_refusals_source` |
 | index | `operations_job_id_unique` |
 | index | `operations_by_subject` |
 | index | `operations_by_account` |
@@ -1131,12 +1125,12 @@ From then on the delegated approval reader answers `approval_withdrawn`, also af
 
 ### Chain reader
 
-For legacy and native purchases alike, provide `network`, `pinnedIdentity`, `networkIdentity` and `observePassiveTransfer`. Network identity resolves the configured identity and mode. The passive reader observes the saved hash without journal reconciliation. Missing or noncallable passive readers produce unavailable readback. It returns one object with these primitive fields:
+For legacy and native purchases alike, provide `network`, `pinnedIdentity`, `networkIdentity` and `observePassiveTransfer`. Network identity resolves the configured identity and mode. The passive reader observes the saved hash without journal reconciliation. Missing or noncallable passive readers produce unavailable readback before the network identity is read. It returns one object with these primitive fields:
 
 | Field | Presence | Contract |
 | --- | --- | --- |
 | `status` | always | `included`, `pending`, `not-found`, `failed`, `invalid` or `unavailable` |
-| `reason` | optional | text of at most 240 characters |
+| `reason` | optional | text, cut to its first 240 characters |
 | `txHash` | included | the requested hash: 64 hex characters, with an optional `0x` prefix |
 | `payer` | included | readable Demos address of at most 66 characters |
 | `payee` | included | readable Demos address of at most 66 characters |

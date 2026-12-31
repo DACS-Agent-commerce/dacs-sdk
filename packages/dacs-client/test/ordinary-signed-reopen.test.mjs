@@ -31,7 +31,8 @@ test('restart sends the ordinary signature once and keeps the neighbouring two-s
   assert.equal(await status(second), 'unavailable');
 
   // Recover the second payment's own matching records before retrying it.
-  const row = { stage: 'broadcast-started', hash: second.tx.hash, nonce: 2, signedTransaction: second.tx };
+  const row = { stage: 'broadcast-started', hash: second.tx.hash, nonce: 2, signedTransaction: second.tx,
+    networkBinding: second.row.networkBinding };
   await w.plant(second.intent, row);
   await w.plant(lane, row);
   await restart();

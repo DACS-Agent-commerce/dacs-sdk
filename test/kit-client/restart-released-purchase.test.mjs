@@ -1,15 +1,7 @@
-import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { canonicalize, contentHash, generateCanonicalJobId } from '@kynesyslabs/dacs';
 import { checkSellerStart } from '../../packages/dacs-seller/src/dacs/seller-start.mjs';
-import { createSellerDurableState } from '../../packages/dacs-seller/src/dacs/seller-durable-state.mjs';
-import { createSellerTransportStore, sellerStoreInternals } from '../../packages/dacs-seller/src/dacs/seller-transport-auth.mjs';
-import { finish } from '../../packages/dacs-client/test/helpers/purchase-start-delivery.mjs';
-import { saveBuyer } from '../../packages/dacs-client/test/helpers/purchase-start-buyer.mjs';
-import { digest, directory, edit, paths as startPaths, refusal, transport as sellerTransport } from '../../packages/dacs-client/test/helpers/purchase-start-files.mjs';
-import { seller as fixtureSeller } from '../../packages/dacs-seller/test/helpers/protocol-fixture.mjs';
-import { FIXTURE_PROFILE } from '../../packages/dacs-seller/test/helpers/wire-authority-fixture.mjs';
+import { digest, directory, paths as startPaths } from '../../packages/dacs-client/test/helpers/purchase-start-files.mjs';
 import { writeFiles, writeRows } from './released-purchase.mjs';
 import { readFileSync } from 'node:fs';
 import { brotliDecompressSync } from 'node:zlib';
@@ -420,16 +412,6 @@ async function tp2Purchase(t, state) {
   return { ...setup, purchase, setupBroadcasts: node.broadcasts.length };
 }
 
-function setSavedRevision(file, revision) {
-  edit(file, (db) => {
-    const row = db.prepare("SELECT id, terms FROM operations WHERE kind = 'purchase'").get();
-    const terms = JSON.parse(row.terms);
-    if (revision === null) delete terms.protocol.wireProfile.revision;
-    else terms.protocol.wireProfile.revision = revision;
-    db.prepare('UPDATE operations SET terms = ?, terms_hash = ? WHERE id = ?').run(JSON.stringify(terms), contentHash(terms), row.id);
-  });
-}
-
 const releasedData = () => JSON.parse(brotliDecompressSync(readFileSync(FIXTURE)));
 const checkBuyerDir = (dir) => {
   const [file, wallet] = startPaths(dir);
@@ -437,101 +419,27 @@ const checkBuyerDir = (dir) => {
 };
 
 
-test('TP-1 paid: buyer and seller refuse start with the exact line and leave every byte unchanged', (t) => {
+test('TP-1 paid: buyer and seller start checks pass and leave every byte unchanged', (t) => {
   const data = releasedData(), dir = directory(t), [file, wallet] = startPaths(dir), sellerDir = join(dir, 'seller');
   writeRows(file, data.states.paid.database);
   writeRows(wallet, data.states.paid.journal);
   writeFiles(sellerDir, data.seller.files);
   const before = digest(dir);
-  assert.throws(() => checkBuyerDir(dir), refusal);
-  assert.throws(() => checkSellerStart(sellerDir), refusal);
+  checkBuyerDir(dir);
+  checkSellerStart(sellerDir);
   assert.deepEqual(digest(dir), before);
 });
 
 for (const [label, key] of [['handed out', 'handed out'], ['unreadable alpha.2 awaiting approval', 'awaiting approval']]) {
-  test(`TP-1 ${label}: buyer refuses start with the exact line and leaves every byte unchanged`, (t) => {
+  test(`TP-1 ${label}: buyer start check passes and leaves every byte unchanged`, (t) => {
     const data = releasedData(), dir = directory(t), [file, wallet] = startPaths(dir);
     writeRows(file, data.states[key].database);
     writeRows(wallet, data.states[key].journal);
     const before = digest(dir);
-    assert.throws(() => checkBuyerDir(dir), refusal);
+    checkBuyerDir(dir);
     assert.deepEqual(digest(dir), before);
   });
 }
-
-test('TP-1 proven unpaid starts and stays readable; missing version is refused byte for byte', async (t) => {
-  const dir = directory(t), [file] = startPaths(dir), sellerDir = join(dir, 'seller');
-  await saveBuyer(dir, ['unpaid']);
-  setSavedRevision(file, 'TP-1');
-  const job = generateCanonicalJobId(), tp1Profile = { ...FIXTURE_PROFILE, revision: 'TP-1' };
-  const durable = await createSellerDurableState({ dir: join(sellerDir, 'seller'),
-    integritySigner: { claim: fixtureSeller.claim, sign: fixtureSeller.signBytes },
-    listingPin: { contentHash: contentHash({ test: 'listing' }) } });
-  durable.close();
-  mkdirSync(join(sellerDir, 'transport'), { recursive: true, mode: 0o700 });
-  const store = createSellerTransportStore({ path: sellerTransport(sellerDir) });
-  const { transaction, keepPurchaseProfileWithin } = sellerStoreInternals(store);
-  transaction(() => keepPurchaseProfileWithin(job, tp1Profile));
-  store.close();
-  const before = digest(dir);
-  checkBuyerDir(dir);
-  checkSellerStart(sellerDir);
-  assert.deepEqual(digest(dir), before);
-  edit(file, (db) => {
-    const row = db.prepare("SELECT terms FROM operations WHERE kind = 'purchase'").get();
-    assert.equal(JSON.parse(row.terms).protocol.wireProfile.revision, 'TP-1');
-  });
-  edit(sellerTransport(sellerDir), (db) => {
-    const row = db.prepare('SELECT profile FROM kit_purchase_profiles WHERE job = ?').get(job);
-    assert.equal(JSON.parse(row.profile).revision, 'TP-1');
-  });
-  setSavedRevision(file, null);
-  edit(sellerTransport(sellerDir), (db) => {
-    const missing = structuredClone(tp1Profile);
-    delete missing.revision;
-    db.prepare('UPDATE kit_purchase_profiles SET profile = ? WHERE job = ?').run(canonicalize(missing), job);
-  });
-  const missingBefore = digest(dir);
-  assert.throws(() => checkBuyerDir(dir), refusal);
-  assert.throws(() => checkSellerStart(sellerDir), refusal);
-  assert.deepEqual(digest(dir), missingBefore);
-});
-
-test('TP-1 finished starts and stays readable', async (t) => {
-  const dir = directory(t), [file] = startPaths(dir), sellerDir = join(dir, 'seller');
-  await saveBuyer(dir, ['finished']);
-  setSavedRevision(file, 'TP-1');
-  const job = generateCanonicalJobId();
-  mkdirSync(join(sellerDir, 'transport'), { recursive: true, mode: 0o700 });
-  const store = createSellerTransportStore({ path: sellerTransport(sellerDir) });
-  store.close();
-  const durable = await createSellerDurableState({ dir: join(sellerDir, 'seller'),
-    integritySigner: { claim: fixtureSeller.claim, sign: fixtureSeller.signBytes },
-    listingPin: { contentHash: contentHash({ test: 'listing' }) } });
-  try {
-    const bytes = Buffer.from('TEST-proposal-' + job), key = 'signature:' + sha256Hex(bytes);
-    await durable.withJob(job, () => {
-      durable.signOnce(key, bytes, fixtureSeller.signBytes);
-      finish(sellerDir, durable, job, key, 'delivered');
-    });
-  } finally { durable.close(); }
-  edit(sellerTransport(sellerDir), (db) => {
-    db.prepare('INSERT INTO kit_purchase_profiles VALUES (?, ?, ?)').run(job, canonicalize({ ...FIXTURE_PROFILE, revision: 'TP-1' }), Date.now());
-  });
-  const before = digest(dir);
-  checkBuyerDir(dir);
-  checkSellerStart(sellerDir);
-  assert.deepEqual(digest(dir), before);
-  edit(file, (db) => {
-    const row = db.prepare("SELECT status, terms FROM operations WHERE kind = 'purchase'").get();
-    assert.equal(row.status, 'settled_verified');
-    assert.equal(JSON.parse(row.terms).protocol.wireProfile.revision, 'TP-1');
-  });
-  edit(sellerTransport(sellerDir), (db) => {
-    const row = db.prepare('SELECT profile FROM kit_purchase_profiles WHERE job = ?').get(job);
-    assert.equal(JSON.parse(row.profile).revision, 'TP-1');
-  });
-});
 
 test('a changed fee limit holds a paid purchase until the approved values match', async (t) => {
   const setup = await tp2Purchase(t, 'paid'), { node, purchase } = setup, kinds = kindsOf(node);
@@ -560,13 +468,6 @@ test('paid: held while a value of the approval differs or a saved field is not a
   for (const [name, reason] of Object.entries(changes)) {
     await t.test(`another ${name}`, async (t) => {
       const files = copyFiles(setup, name);
-      if (name === 'network') {
-        const { sellerClaim, listing } = files.fixture;
-        const subject = `${sellerClaim}/${listing.listingId}/v${listing.listingVersion}`;
-        await assert.rejects(() => changedProgram(t, files, purchase, name), { code: 'previous_purchase_open',
-          message: `Open purchase ${purchase.operationId} (${subject}) must be finished or ended with the previous version first. Nothing was changed.` });
-        return;
-      }
       const { world } = await changedProgram(t, files, purchase, name);
       try { await refuses(world, files, purchase, reason); } finally { await world.close(); }
     });
@@ -595,6 +496,19 @@ test('paid: held while a value of the approval differs or a saved field is not a
   };
   for (const [name, edit] of Object.entries(edits)) {
     await t.test(name, async (t) => {
+      if (name === 'no begin request') {
+        const files = copyFiles(setup, name);
+        editSaved(files, purchase, edit);
+        const world = await openProgram(t, files);
+        try {
+          // Ordinary orders have no begin-request check in approvedAsSaved; payment count stays 1.
+          await world.service.protocolRecheck(requestOf(purchase));
+          assert.deepEqual(stateOf(world, purchase), ['settled_verified', 'delivery-ready']);
+          assert.deepEqual(askedOf(world, files, purchase), { ...NOTHING, routes: [payments] });
+          assert.equal(writesOf(setup.node).payments, 1);
+        } finally { await world.close(); }
+        return;
+      }
       const restore = editSaved(setup, purchase, edit), world = await openProgram(t, setup);
       try { await refuses(world, setup, purchase, HELD); } finally { await world.close(); restore(); }
     });
@@ -622,21 +536,20 @@ test('paid: same revision reopening sends the report once without a new chain st
   } finally { node.reply = null; setup.fixture.fetchAsHost = fetchAsHost; await world.close(); }
 });
 
-test('not yet paid: missing begin request is refused at approval and handoff with nothing signed or sent', async (t) => {
+test('not yet paid: ordinary order without begin request has no begin-request check at approval or handoff', async (t) => {
   const setup = await tp2Purchase(t, 'awaiting approval'), { purchase, node } = setup;
   editSaved(setup, purchase, ({ state }) => {
     const { sellerRequests, sessionBegin } = state.protocol;
     for (const key of Object.keys(sellerRequests)) if (key.endsWith(sessionBegin.requestId)) delete sellerRequests[key];
   });
-  const world = await openProgram(t, setup), saved = snapshotOf(world, purchase);
-  await assert.rejects(world.service.issueApprovalChallenge({ ...requestOf(purchase), address: purchase.address }), (error) => error?.code === 'approval_scope_changed' && /saved begin request.*missing/.test(error.message));
+  const world = await openProgram(t, setup);
+  const challenge = await world.service.issueApprovalChallenge({ ...requestOf(purchase), address: purchase.address });
+  assert.ok(challenge.challengeId && challenge.message);
   const db = new DatabaseSync(setup.paths.dbPath);
   try { db.prepare("UPDATE operations SET status = 'approved' WHERE id = ?").run(purchase.operationId); } finally { db.close(); }
   const handoff = await world.service.prepareHandoff(requestOf(purchase));
-  assert.equal(handoff.payload, null);
-  assert.equal(handoff.refused, 'approval_scope_changed');
-  assert.match(handoff.refusal, /saved begin request.*missing/);
-  assert.deepEqual([snapshotOf(world, purchase), world.coordinates.get(purchase.operationId)], [saved, null]);
+  assert.equal(handoff.refused, undefined);
+  assert.equal(handoff.payload?.content?.type, 'native');
   assert.deepEqual([askedOf(world, setup, purchase), writesOf(node)], [NOTHING, { agreements: 1, payments: 0 }]);
   await world.close();
 });

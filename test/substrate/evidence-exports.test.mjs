@@ -8,7 +8,8 @@ test('the evidence entry exposes the node source alongside the proof readers', (
     'STATE_COMMIT_OFFSET_BLOCKS', 'catchUp', 'checkedBlocks', 'createDemosSource', 'evaluateWriteCapacity',
     'expectedOwnWrite', 'expectedPeerWrite', 'isValidStorageAddress', 'measureAndCheckWriteCapacity',
     'nodeCanonicalJson', 'nodeJcs', 'paymentInCheckedBlock', 'paymentProgressStatus', 'provePayment',
-    'provenOtherRecord', 'startFor', 'stateFactsFromRaw', 'trustFrom', 'verifyStateEvidence',
+    'provenOtherRecord', 'readRecordReceipt', 'readStoredWrite', 'startFor', 'stateFactsFromRaw', 'storageLimits', 'stored',
+    'trustFrom', 'verifyStateEvidence',
     'verifyStorageEntry', 'whatWriteDid',
   ].sort());
   assert.equal(typeof evidence.createDemosSource, 'function');

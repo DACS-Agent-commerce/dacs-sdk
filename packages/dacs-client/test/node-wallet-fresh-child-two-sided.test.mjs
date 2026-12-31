@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { paymentPairWriter } from './helpers/payment-pair-writer.mjs';
 import { childOwnStderr, runFreshChild } from './helpers/fresh-node-child.mjs';
 import { mnemonicBytes, networkInfo, scriptedNode } from './helpers/tp1-node-fixture.mjs';
 const names = ["a fresh child with no NODE_OPTIONS, loaders or helper imports constructs the source node-wallet entry, imports a generated valid mnemonic, completes an offline native-send and storage-CREATE control, and writes nothing to stdout or stderr, also when preparation fails or answers malformed", "a fresh child speaking a JSON-RPC line protocol on stdout answers a request, makes an offline native send, then answers a second request; every stdout line parses as a frame"];
@@ -36,7 +37,7 @@ const put = async (key, value) => {
   }
   records.set(key, structuredClone(value));
 };
-const journal={get:async k=>records.get(k)??null,put,entries:async()=>[...records],withWalletLock:async(k,work)=>work(),
+const journal={get:async k=>records.get(k)??null,put,putPaymentPair:(${paymentPairWriter})(records,nativeWalletLaneKey,null),entries:async()=>[...records],withWalletLock:async(k,work)=>work(),
   withOwnedOrAcquiredLane:async(lane,work)=>work(),appendUnderLock:async(lane,k,v)=>records.set(k,structuredClone(v)),close(){}};
 const session=await api.createNodeWalletSession({admission:{binding,currentLocal:owner.currentLocal},owner,journal,key:new Uint8Array(JSON.parse(process.argv[2])),approve:async()=>true,clock:{now:()=>T0},stopped:async()=>false,feeCeilingOs:'50000000000'});
 const address=session.wallet.getPublicAccount().address;

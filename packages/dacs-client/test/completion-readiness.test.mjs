@@ -297,9 +297,10 @@ test('a different SDK Standard pin refuses profile admission', async () => {
   const source = readFileSync(sourceUrl, 'utf8');
   const changed = source.replace(`COMPLETION_READINESS_STANDARD_PIN = '${COMPLETION_READINESS_STANDARD_PIN}'`, "COMPLETION_READINESS_STANDARD_PIN = 'unsupported-sdk-pin'");
   assert.notEqual(changed, source);
-  // The copy lives outside the package, so its two imports are pointed at the real modules.
+  // The copy lives outside the package, so its imports are pointed at the real modules.
   const relocated = changed
     .replace("from '@kynesyslabs/dacs'", `from '${import.meta.resolve('@kynesyslabs/dacs')}'`)
+    .replace("from '@kynesyslabs/dacs/ingress/v1'", `from '${import.meta.resolve('@kynesyslabs/dacs/ingress/v1')}'`)
     .replace("from '../signatures.mjs'", `from '${new URL('../src/signatures.mjs', import.meta.url).href}'`);
   assert.notEqual(relocated, changed);
   const folder = mkdtempSync(join(tmpdir(), 'completion-readiness-pin-'));

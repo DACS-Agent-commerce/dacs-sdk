@@ -759,10 +759,9 @@ for (const read of ['matching', 'different', 'unreadable']) {
     const before = spent(w), fence = w.node.nonce;
     const older = pendingPayment(w, fence);
     w.ops.transition(older, 'payment_handoff', 'cancelled', { data: { nonceFence: fence } });
-    paymentNumber(w, id, fence);
     if (read === 'different') w.options.chain.getAddressNonce = () => fence + 1;
     if (read === 'unreadable') w.options.chain.getAddressNonce = () => { throw new Error('TEST-unreadable'); };
-    await refusesOrders(w.reachGuard(id), older);
+    await refusesOrders(w.reachGuard(id, { nonceFence: fence }), older);
     assert.equal(w.row(id).state.protocol.nativePaymentLaneIssued, undefined);
     assert.equal(w.row(older).status, 'cancelled');
     assert.deepEqual(spent(w), before);
@@ -797,7 +796,7 @@ test('the native offer and guard name the unresolved order before issuing a guar
   const pending = pendingPayment(w), before = spent(w);
   await refusesOrders(w.reachGuard(id), pending, 'unresolved_payment');
   assert.equal(w.row(id).status, 'approved');
-  w.ops.transition(id, 'approved', 'payment_handoff');
+  w.handoff(id);
   const key = walletLane({ network: w.row(id).terms.network, chainIdentity: w.row(id).terms.domain.chainIdentity, address: w.buyer.address });
   await refusesOrders(w.protocol.readNativePaymentLane(w.row(id), key), pending, 'unresolved_payment');
   assert.equal(w.row(id).state.protocol.nativePaymentLaneIssued, undefined);

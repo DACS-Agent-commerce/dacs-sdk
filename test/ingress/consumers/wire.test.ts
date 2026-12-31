@@ -5,6 +5,9 @@ import * as jcs from "../../../src/canonical/jcs.js";
 import { peerCode, peerRefusalText } from "../../../src/ingress/v1/index.js";
 import { WireError, admitWireJson, isAdmittedValue } from "../../../src/wire/validate.js";
 
+// The shared refusal and the byte bound belong to the Phase 1 revision. test/wire/ordinaryAdmission.test.ts covers an ordinary order.
+vi.mock("../../../src/wire/revision.js", () => ({ phaseOneWire: true }));
+
 const NONCE = "ab".repeat(32);
 const LONGEST_CODE = "seller_native_evidence_projection_readback_mismatch";
 const HASH_ONE = "cd".repeat(32);

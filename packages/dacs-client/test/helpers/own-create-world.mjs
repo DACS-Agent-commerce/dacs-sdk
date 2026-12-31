@@ -44,7 +44,7 @@ function agreement(w, jobId, listingRef) {
 
 export async function ownCreateWorld(t, standIns) {
   const wallet = createEphemeralWallet(), { address } = wallet, messages = [], relays = [], hooks = {};
-  const w = await retainedLaneWorld(t, standIns, { fileBacked: true, pinVersion: BOUND_PIN_VERSION,
+  const w = await retainedLaneWorld(t, standIns, { fileBacked: true, useProfileIdentity: true, pinVersion: BOUND_PIN_VERSION,
     buyerWallet: { ...wallet, signHex(m) { messages.push(m); return wallet.signHex(m); } } });
   const pins = w.native.source.pins, key = walletLane({ ...pins, address }), lane = nativeWalletLaneKey(pins, address);
   const chain = createReferenceBlockNode({ address, signHex: wallet.signHex, head: 100, notFoundMode: '404' });
@@ -76,11 +76,12 @@ export async function ownCreateWorld(t, standIns) {
     assert.equal(w.sends(), 0);
   }
   function open(options, journal = w.durable) {
-    const relay = openPaymentRelay(journal, { nonce: () => w.chainNonce, ...options });
+    const relay = openPaymentRelay(journal, { nonce: () => w.chainNonce, chainIdentity: pins.chainIdentity, ...options });
     relays.push(relay);
     return relay;
   }
   const node = scriptedNode(w.wallet);
+  node.chainIdentity = pins.chainIdentity;
   node.nonce = 0;
   const context = { network: pins.network, endpoint: pins.endpoint, transportAuthority: pins.transportAuthority, connectionId };
   const transportOwner = { getContext: () => context, acquireConnectionFence: async () => ({ context, release() {} }) };

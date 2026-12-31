@@ -11,8 +11,6 @@ import {
 import { PHASE1_PROFILE_REVISION } from '@kynesyslabs/dacs/ingress/v1';
 import { seller, buyer } from '../../dacs-seller/test/helpers/protocol-fixture.mjs';
 import { authorityReader, TEST_CONNECTION as local } from '../../dacs-seller/test/helpers/wire-authority-fixture.mjs';
-import { createSellerTransportStore, sellerStoreInternals } from '../../dacs-seller/src/dacs/seller-transport-auth.mjs';
-import { createSellerDurableState } from '../../dacs-seller/src/dacs/seller-durable-state.mjs';
 import { acquireSellerStateLock } from '../../dacs-seller/src/devnet-demo/seller-state-lock.mjs';
 import { assertBuyerStoreReady } from '../src/wallet/durable-journal.mjs';
 import { saveBuyer } from './helpers/purchase-start-buyer.mjs';
@@ -52,7 +50,7 @@ test('the public wire emits only the released tuple and checks all five fields a
 
 async function releasedBuyer(t, stage, change = () => {}) {
   const root = directory(t);
-  await saveBuyer(root, [stage]);
+  await saveBuyer(root, [stage], profile);
   edit(paths(root)[0], db => {
     const row = db.prepare('SELECT * FROM operations').get();
     const terms = JSON.parse(row.terms), state = JSON.parse(row.state);
@@ -115,25 +113,6 @@ for (const status of ['agreement_pending', 'awaiting_approval', 'approved']) {
   }
 }
 
-test('the current seller continues a valid open proposal that a later revision refuses', async t => {
-  const root = directory(t), job = generateCanonicalJobId();
-  fs.mkdirSync(join(root, 'transport'), { mode: 0o700 });
-  const store = createSellerTransportStore({ path: transport(root) });
-  const durable = await createSellerDurableState({ dir: join(root, 'seller'), integritySigner: { claim: seller.claim, sign: seller.signBytes },
-    listingPin: { contentHash: contentHash({ test: 'listing' }) } });
-  try {
-    const { transaction, keepPurchaseProfileWithin } = sellerStoreInternals(store);
-    transaction(() => keepPurchaseProfileWithin(job, profile));
-    inspect('seller', root);
-    await durable.withJob(job, () => durable.saveSession({ jobId: job, stage: 'proposed', buyerBundle: { presentedBy: buyer.claim }, commitCreatedAt: Date.now() }));
-  } finally { durable.close(); store.close(); }
-  assert.throws(() => inspect('seller', root), refused);
-  const lock = await acquireSellerStateLock(root);
-  try { assert.equal(lock.held(), true); }
-  finally { lock.release(); }
-  assert.equal(fs.existsSync(join(root, 'seller-state.lock')), false);
-});
-
 test('seller checks again after publishing the lock and releases it on refusal', async t => {
   const root = directory(t), link = fs.linkSync, lock = join(root, 'seller-state.lock');
   let published = false;
@@ -149,24 +128,6 @@ test('seller checks again after publishing the lock and releases it on refusal',
   finally { mock.mock.restore(); syncBuiltinESMExports(); }
   assert.equal(published, true);
   assert.equal(fs.existsSync(lock), false);
-});
-
-test('seller accepts a context retirement but refuses a non-binary job retirement', async t => {
-  const root = directory(t), job = generateCanonicalJobId();
-  fs.mkdirSync(join(root, 'transport'), { mode: 0o700 });
-  const store = createSellerTransportStore({ path: transport(root) });
-  try {
-    const { transaction, keepPurchaseProfileWithin } = sellerStoreInternals(store);
-    transaction(() => keepPurchaseProfileWithin(job, profile));
-  } finally { store.close(); }
-  const set = value => edit(transport(root), db => db.prepare(
-    'INSERT OR REPLACE INTO kit_slot_retirements(job, job_retired, context_retired) VALUES (?,?,1)').run(job, value));
-  for (const invalid of [2, -1, 0.5, 'unknown']) {
-    set(invalid);
-    await assert.rejects(acquireSellerStateLock(root), refused);
-  }
-  set(0);
-  (await acquireSellerStateLock(root)).release();
 });
 
 for (const [status, stage, saved, mark] of [

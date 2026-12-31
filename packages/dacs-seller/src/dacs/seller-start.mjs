@@ -1,15 +1,14 @@
 import { randomBytes } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import Database from 'better-sqlite3';
 import { canonicalize, contentHash, isCanonicalJobId, isSellerFulfilmentHandoff, isValidSellerReceiptClaim, sha256Hex } from '@kynesyslabs/dacs';
 import { PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION } from '@kynesyslabs/dacs/ingress/v1';
-import { readEvidence } from '@kynesyslabs/dacs/rig';
+import { networkIdentityRecord, readEvidence } from '@kynesyslabs/dacs/rig';
 import { DACS_SELLER_HTTP_PATHS, isTp1WireProfile, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION, TP1_PROFILE_REVISIONS, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { isSellerLockText, sellerStateHolderState } from '../devnet-demo/seller-state-lock.mjs';
 import { leaseHolderState, PROCESS_NAMESPACE } from './process-lease.mjs';
-import { requestsOf, UNPAID_LINE_TABLES, UNPAID_ROUTES } from './unpaid-order-line.mjs';
+import { requestsOf, retiredReports, UNPAID_LINE_TABLES, UNPAID_ROUTES } from './unpaid-order-line.mjs';
 import { hasEveryPaymentRecord } from './payment-phase.mjs';
 import { releasedDelivery } from './released-payment.mjs';
 import { deliveryEvidenceAddress } from './purchase-protocol.mjs';
@@ -26,7 +25,8 @@ const transportTables = `peer_meta peer_jobs peer_effects peer_effect_jobs peer_
   kit_unpaid_order_lines kit_unpaid_keys kit_unpaid_totals kit_unpaid_reports kit_late_payment_reports kit_refused_messages sqlite_sequence own_list credential_passes checked_blocks checked_record_starts checked_record_proofs
   seller_delegated_keys seller_delegated_retirement_reports seller_delegated_answers seller_delegated_challenge_use seller_replies seller_delegated_capabilities delegated_command_requests`;
 export const PREVIOUS_PURCHASE = 'An open purchase has to be finished with the previous version first. Nothing was changed.';
-const refuse = (job) => { throw Object.assign(new Error(PREVIOUS_PURCHASE + (isCanonicalJobId(job) ? ` Purchase: ${job.slice(0, 10)}...` : '')), { code: 'previous_purchase_open' }); };
+// `cause` keeps what stopped the check when it was not an open purchase, such as a file that cannot be read.
+const refuse = (job, cause) => { throw Object.assign(new Error(PREVIOUS_PURCHASE + (isCanonicalJobId(job) ? ` Purchase: ${job.slice(0, 10)}...` : ''), cause && { cause }), { code: 'previous_purchase_open' }); };
 const checkTables = (db, list) => { if (db?.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().some(row => !list.split(/\s+/).includes(row.name))) refuse(); };
 
 const hash = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
@@ -163,32 +163,34 @@ function checkSide(file, mode, pageSize) {
     if (m !== 0x377f0682 && m !== 0x377f0683 || h.readUInt32BE(4) !== 3007000 || h.readUInt32BE(8) !== pageSize || s1 !== h.readUInt32BE(24) || s2 !== h.readUInt32BE(28)) refuse();
   } finally { closeSync(fd); }
 }
-function restoredCopy(path, dirs) {
+function restoredCopy(path, dirs, primary = false, always = false) {
   cleanCopies(dirname(path), dirs);
   const snap = snapshot(path); if (!snap) return { file: null, copied: false };
-  if (!SIDE.some(s => stat(path + s))) return { file: path, copied: false };
-  const self = PROCESS_NAMESPACE, tag = self ? `${process.pid}-${self.start}-${self.ns}-${self.boot}` : `${process.pid}-0-0-bt0`;
-  const dir = join(dirname(path), `${PREFIX}${tag}-${randomBytes(8).toString('hex')}`), target = join(dir, basename(path)), hdr = Buffer.alloc(20);
-  mkdirSync(dir, { mode: 0o700 }); dirs.push(dir); const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const sideFiles = SIDE.some(s => stat(path + s));
+  if (!sideFiles && !primary && !always) return { file: path, copied: false };
+  const hdr = Buffer.alloc(20);
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try { if (readSync(fd, hdr, 0, 20, 0) !== 20) refuse(); } finally { closeSync(fd); }
   const raw = hdr.readUInt16BE(16), pageSize = raw === 1 ? 65536 : raw, mode = hdr[18], hasJnl = Boolean(stat(path + '-journal')), hasWal = Boolean(stat(path + '-wal')), hasShm = Boolean(stat(path + '-shm'));
   if (hdr.subarray(0, 16).toString() !== 'SQLite format 3\0' || !pow2(pageSize) || hdr[19] !== mode || mode !== 1 && mode !== 2 || mode === 1 && (hasWal || hasShm) || mode === 2 && hasJnl) refuse();
+  // Opening even a checkpointed WAL database can create side files. Only open a private copy.
+  if (!sideFiles && mode === 1 && !always) return { file: path, copied: false };
+  const self = PROCESS_NAMESPACE, tag = self ? `${process.pid}-${self.start}-${self.ns}-${self.boot}` : `${process.pid}-0-0-bt0`;
+  const dir = join(dirname(path), `${PREFIX}${tag}-${randomBytes(8).toString('hex')}`), target = join(dir, basename(path));
+  mkdirSync(dir, { mode: 0o700 }); dirs.push(dir);
   copyPrivate(path, target); const side = mode === 1 ? hasJnl && '-journal' : hasWal && '-wal';
   if (side) { copyPrivate(path + side, target + side); checkSide(target + side, mode, pageSize); }
   if (snapshot(path) !== snap) refuse();
-  return { file: target, copied: true };
+  return { file: target, copied: true, wal: mode === 2 };
 }
 function open({ file, copied }) {
   if (!file) return null;
-  const version = Buffer.alloc(2), fd = openSync(file, 'r');
-  try { readSync(fd, version, 0, 2, 18); } finally { closeSync(fd); }
-  if (version[0] !== 1 || version[1] !== 1) refuse();
   const db = new Database(file, copied ? { fileMustExist: true, timeout: 0 } : { readonly: true, fileMustExist: true, timeout: 0 });
   try {
     db.exec(copied ? 'BEGIN IMMEDIATE' : 'PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE');
     if (db.pragma('quick_check', { simple: true }) !== 'ok') refuse();
     return db;
-  } catch { db.close(); refuse(); }
+  } catch (error) { db.close(); if (error?.code === 'previous_purchase_open') throw error; refuse(undefined, error); }
 }
 export const hasCommitmentWork = session => Boolean(session && (session.commitCreatedAt !== undefined || session.commitment ||
   session.signatureCommitmentAttempt || session.commitmentPublishAsked));
@@ -326,16 +328,41 @@ function ordersWithoutProfile(db) {
     ${has('kit_slot_retirements') ? 'job NOT IN (SELECT job FROM kit_slot_retirements WHERE job_retired = 1)' : '1'}`).pluck().all();
 }
 
-export function checkSellerStart(root, kept = TP1_PROFILE_REVISIONS, { now = Date.now, path, statePath, readPaymentState } = {}) {
+// The parts of a session that carry a signature of the seller, each saved as an effect too.
+const signedParts = session => [session?.sellerContribution, session?.commitment?.record, session?.nativeEvidenceWork?.evidence, session?.deliveryReady?.evidence];
+
+const OTHER_VERSION = 'it was saved under another base or pin version', UNREADABLE = 'one of its saved records cannot be read';
+// The live two-sided orders whose profile names another base or pin version than this seller works with.
+function otherVersionOrders(db, profiles) {
+  const { pinVersion } = networkIdentityRecord();
+  const other = [...profiles].filter(([, profile]) => profile.base !== TP1_BASE_REVISION || profile.pinVersion !== pinVersion);
+  if (!other.length || !db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'kit_slot_retirements'").get()) return other.map(([job]) => job);
+  const retired = db.prepare('SELECT 1 FROM kit_slot_retirements WHERE job = ? AND job_retired = 1');
+  return other.map(([job]) => job).filter(job => !retired.get(job));
+}
+
+/** Returns the orders to hold. `onHeld(job, reason)` hears of each order set aside for its version or an unreadable record,
+ * and `onHeld(null, id)` of an unreadable record that belongs to no known order. Throws when the seller itself cannot start. */
+export function checkSellerStart(root, kept = TP1_PROFILE_REVISIONS, { now = Date.now, path, statePath, readPaymentState, onHeld } = {}) {
   // While TP-1 is the revision new orders get, its open orders continue here. Once a later one is, TP-1 orders end first.
   if (TP1_PROFILE_REVISION !== 'TP-1') kept = kept.filter(rev => rev !== 'TP-1');
   let transport, state; const dirs = [];
   try {
-    transport = open(restoredCopy(path ?? join(root, 'transport/transport.sqlite'), dirs));
-    state = open(restoredCopy(statePath ?? join(root, 'seller/seller-state.sqlite'), dirs));
+    const transportCopy = restoredCopy(path ?? join(root, 'transport/transport.sqlite'), dirs, true);
+    transport = open(transportCopy);
+    const stateCopy = restoredCopy(statePath ?? join(root, 'seller/seller-state.sqlite'), dirs, true);
+    state = open(stateCopy);
     const marks = sessionMarks(state), profiles = twoSidedProfiles(transport, marks);
-    const held = new Set();
+    // Phase 0 reopens ordinary stores in DELETE mode. Keep the existing journal
+    // restriction for stores that carry two-sided orders.
+    if ((transportCopy.wal || stateCopy.wal) && (marks.size || profiles.size)) refuse();
+    const held = new Set(), retired = new Set();
+    // One order that this version cannot use is held alone. The checks below go on with the others.
+    let aside = false;
+    const setAside = (job, reason) => { aside = true; held.add(job); profiles.delete(job); retired.delete(job); onHeld?.(job, reason); };
+    for (const job of otherVersionOrders(transport, profiles)) setAside(job, OTHER_VERSION);
     for (const [job, mark] of marks) {
+      if (held.has(job)) continue;
       const profile = profiles.get(job);
       if (matchesProfileMark(profile, mark)) {
         // A live peer needs its own opening. Direct sessions and retired peers can have neither row.
@@ -349,15 +376,17 @@ export function checkSellerStart(root, kept = TP1_PROFILE_REVISIONS, { now = Dat
       profiles.delete(job);
     }
     for (const job of ordersWithoutProfile(transport)) held.add(job);
-    if (!profiles.size) return held;
+    // An order set aside leaves the stores to be checked like any other.
+    if (!profiles.size && !aside) return held;
     const lock = join(root, 'seller-state.lock');
     if (stat(lock)) { const s = sellerStateHolderState(root, text(lock)); if (s.liveness !== 'this-process' && s.state !== 'exited') refuse(); }
     if (!stat(lock) || !path && !statePath) for (const [name, tables] of [['seller-party-vet', 'meta jobs'], ['seller-payment-evidence', 'journal_meta evidence_creates'],
       ['node2-transport', 'meta records locks'], ['seller-artifacts', 'meta records locks']]) {
-      const copy = restoredCopy(join(root, name + '.sqlite'), dirs); if (!copy.file) continue;
-      const db = new (process.getBuiltinModule('node:sqlite').DatabaseSync)(copy.copied ? copy.file : pathToFileURL(copy.file).href + '?immutable=1', { readOnly: !copy.copied });
+      // Read a private copy, so opening a journal never adds a file beside the original.
+      const copy = restoredCopy(join(root, name + '.sqlite'), dirs, false, true); if (!copy.file) continue;
+      const db = new Database(copy.file, { fileMustExist: true, timeout: 0 });
       try {
-        if (copy.copied) db.exec('BEGIN IMMEDIATE');
+        db.exec('BEGIN IMMEDIATE');
         checkTables(db, tables);
         if (db.prepare('PRAGMA quick_check').get().quick_check !== 'ok') refuse();
         if (tables.includes('locks')) for (const row of db.prepare('SELECT instance, pid, acquired_at FROM locks').iterate()) {
@@ -373,7 +402,7 @@ export function checkSellerStart(root, kept = TP1_PROFILE_REVISIONS, { now = Dat
       if (canonicalize(binding) !== config.value || readEvidence(binding).storeVersion !== '1') refuse();
     }
     // A remaining profile cannot by itself account for unfinished retired work.
-    const retired = new Set(), locked = new Set();
+    const locked = new Set();
     const invalid = transport?.prepare(`SELECT job FROM kit_slot_retirements
       WHERE typeof(job_retired) <> 'integer' OR job_retired NOT IN (0, 1)`).all().find(({ job }) => profiles.has(job));
     if (invalid) refuse(invalid.job);
@@ -398,6 +427,18 @@ export function checkSellerStart(root, kept = TP1_PROFILE_REVISIONS, { now = Dat
     }
     checkPaymentAttempts(transport, known, profiles);
     const unpaidLines = checkUnpaidLines(transport, retired, profiles);
+    // An order proven unpaid has ended and does not stop the seller. A payment report without its own refusal holds that order alone.
+    const endedUnpaid = job => {
+      if (!unpaidLines.has(job)) return false;
+      let refused = false;
+      try {
+        const { seller } = transport.prepare('SELECT seller FROM kit_job_owners WHERE job = ?').get(job);
+        refused = retiredReports(transport, job, seller) !== false
+          && !transport.prepare('SELECT 1 FROM kit_reservations WHERE jobId = ? AND route = ?').get(job, DACS_SELLER_HTTP_PATHS.payments);
+      } catch { /* a report that can't be read proves nothing */ }
+      if (!refused) held.add(job);
+      return true;
+    };
     const sessions = new Map(), settlements = new Map(), effects = new Set(), signatures = new Set();
     const owners = new Map();
     const explain = (signature, job) => {
@@ -411,14 +452,21 @@ export function checkSellerStart(root, kept = TP1_PROFILE_REVISIONS, { now = Dat
       const { seller, listingPin } = JSON.parse(context).payload;
       const reader = sellerRecordReader(seller, listingPin); reader(context, 'context', 'context');
       const verified = (value, kind, id, job) => { try { return reader(value, kind, id); } catch { hold(job); } };
-      const releasedSignatures = new Map();
+      const releasedSignatures = new Map(), lost = [], present = new Set();
+      const jobs = new Set([...profiles.keys(), ...held, ...state.prepare('SELECT job FROM seller_jobs').pluck().all()]);
       for (const { id, value } of state.prepare('SELECT * FROM seller_effects').all()) {
         // Unlike the other tables, effects have no separate job column.
         // Use the hint only for selection. Authenticate before using any fact.
-        let job;
-        try { job = JSON.parse(value)?.payload?.body?.jobId; } catch { continue; }
+        let job, effect;
+        try { job = JSON.parse(value).payload.body.jobId; }
+        // Cut text can still name its order. Without a name the sessions below show which order misses it.
+        catch { job = [...jobs].find(known => String(value).includes(JSON.stringify(known))); }
+        if (!profiles.has(job) && jobs.has(job)) continue;
+        try { effect = reader(value, 'effect', id); }
+        catch { if (jobs.has(job)) setAside(job, UNREADABLE); else lost.push(id); continue; }
+        // Only a record that was read counts as present.
+        present.add(effect.signature);
         if (!profiles.has(job)) continue;
-        const effect = verified(value, 'effect', id);
         const { kind, jobId, pending, state, bytesHash, signature } = effect;
         if (kind === 'signature') {
           if (jobId !== undefined && !known(jobId) || id !== 'signature:' + bytesHash || !/^[a-f0-9]{64}$/.test(bytesHash)) refuse();
@@ -439,11 +487,19 @@ export function checkSellerStart(root, kept = TP1_PROFILE_REVISIONS, { now = Dat
         if (currentProfile(job) && profiles.get(job).revision === 'TP-1' && !sessionStages.has(saved.session.stage)) hold(job);
         sessions.set(job, saved.session);
       }
+      if (lost.length) {
+        let missing = 0;
+        for (const [job, session] of sessions) {
+          const count = signedParts(session).filter(part => part?.signature?.value !== undefined && !present.has(part.signature.value)).length;
+          if (count) { missing += count; setAside(job, UNREADABLE); }
+        }
+        if (lost.length > missing) for (const id of lost) onHeld?.(null, id);
+      }
       for (const { address, job, value } of state.prepare('SELECT * FROM seller_anchors').all()) {
         if (!profiles.has(job)) continue;
         const anchor = verified(value, 'anchor', address, job);
         explain(anchor.writerSignature, job);
-        if (anchor.logicalAddress !== address || anchor.jobId !== job || (anchor.state !== 'complete' || !sessions.get(job)?.nativeEvidenceWork) && !currentProfile(job)) hold(job);
+        if (anchor.logicalAddress !== address || anchor.jobId !== job || (anchor.state !== 'complete' || !sessions.get(job)?.nativeEvidenceWork && !unpaidLines.has(job)) && !currentProfile(job)) hold(job);
       }
       for (const { job, id, value } of state.prepare('SELECT * FROM seller_settlements').all()) {
         if (!profiles.has(job)) continue;
@@ -469,8 +525,13 @@ export function checkSellerStart(root, kept = TP1_PROFILE_REVISIONS, { now = Dat
         if (isRetired && path && readPaymentState === null && work && !recorded) refuse(job);
         if (released || currentProfile(job) || (closure === 'finalised' && work &&
             (!isRetired || (settlements.has(job) && recorded)) && delivered(root, seller, session, settlements.get(job), explain))) {
-          for (const part of [session?.sellerContribution, session?.commitment?.record, session?.nativeEvidenceWork?.evidence, session?.deliveryReady?.evidence])
+          for (const part of signedParts(session))
             explain(part?.signature?.value, job);
+          return;
+        }
+        if (isRetired && closure !== undefined && !locked.has(job) && !effects.has(job)
+            && !(session?.payment || session?.paymentWork || work || session?.deliveryReady) && endedUnpaid(job)) {
+          for (const part of signedParts(session)) explain(part?.signature?.value, job);
           return;
         }
         if (locked.has(job) || effects.has(job) || hasCommitmentWork(session) || session && (!session.buyerBundle || session.stage !== 'proposed' || session.payment || session.paymentWork ||
@@ -482,17 +543,35 @@ export function checkSellerStart(root, kept = TP1_PROFILE_REVISIONS, { now = Dat
       };
       for (const [job, profile] of profiles) if (!retired.has(job)) checkJob(job, profile);
       // A record of a retired job that is missing or can't be read refuses with the job's name.
-      for (const job of retired) try { checkJob(job); } catch { refuse(job); }
-      for (const signature of signatures) hold(owners.get(signature));
+      for (const job of retired) try { checkJob(job); } catch (error) { refuse(job, error?.code === 'previous_purchase_open' ? error.cause : error); }
+      for (const signature of signatures) if (profiles.has(owners.get(signature))) hold(owners.get(signature));
     } else {
       for (const job of retired) {
-        if (!unpaidLines.has(job) && !closedTransportJob(transport, job, profiles.get(job))) refuse(job);
+        if (endedUnpaid(job)) continue;
+        if (!closedTransportJob(transport, job, profiles.get(job))) refuse(job);
         if (transport.prepare(`SELECT 1 FROM kit_payment_transactions WHERE jobId=?
           UNION ALL SELECT 1 FROM kit_reservations WHERE jobId=? AND route=?`).get(job, job, DACS_SELLER_HTTP_PATHS.payments)) refuse(job);
       }
       for (const [job, profile] of profiles) if (!isCanonicalJobId(job) || !storedProfile(profile) || !kept.includes(profile.revision)) refuse();
     }
     return held;
-  } catch (error) { if (error?.code === 'previous_purchase_open') throw error; refuse(); }
+  } catch (error) { if (error?.code === 'previous_purchase_open') throw error; refuse(undefined, error); }
   finally { state?.close(); transport?.close(); for (const d of dirs) try { rmSync(d, { recursive: true, force: true }); } catch { /* keep check answer */ } }
+}
+
+// What only two-sided orders leave in the stored bytes: the profile's own members and the marks of the seller's session.
+const TWO_SIDED_MARKS = ['"modules":', '"recordWrites":', '"twoSidedProfile":', '"proofStart":'];
+
+/** `checkSellerStart` for the lock and the seller's commands. An ordinary seller goes on as before this check was made: a store that
+ * can't be checked stops it only if two-sided orders are in it. */
+export function checkStoredOrders(root, kept, options) {
+  try { return checkSellerStart(root, kept, options); } catch (error) {
+    if (error?.code !== 'previous_purchase_open' || TP1_PROFILE_REVISION === PHASE1_PROFILE_REVISION) throw error;
+    for (const name of ['transport/transport.sqlite', 'transport/transport.sqlite-wal', 'seller/seller-state.sqlite', 'seller/seller-state.sqlite-wal']) {
+      let bytes = null;
+      try { bytes = readFileSync(join(root, name)); } catch (readError) { if (readError?.code !== 'ENOENT') throw error; }
+      if (TWO_SIDED_MARKS.some(mark => bytes?.includes(mark))) throw error;
+    }
+    return new Set();
+  }
 }

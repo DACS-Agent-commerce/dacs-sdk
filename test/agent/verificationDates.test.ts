@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import {
   canonicalize,
   contentHash,
@@ -32,6 +32,10 @@ import {
 import { createInMemoryFencedSessionStore } from "../../src/agent/fencedSessionStore.js";
 import { RECIPE_REGISTRY_INDEX_ADDRESS } from "../../src/registry/recipeSelection.js";
 import { createPartyVetPinRegistryProvider } from "./partyVetPins.js";
+
+const revision = vi.hoisted(() => ({ phaseOneWire: true }));
+vi.mock("../../src/wire/revision.js", () => revision);
+afterEach(() => { revision.phaseOneWire = true; });
 
 const DAY = 86_400_000;
 const LIMIT = 7_776_000;
@@ -269,6 +273,24 @@ test("a later read cannot supply a reason for failure at issue time", async () =
   });
 });
 
+test("TP-1 plans use query order for domain results", async () => {
+  revision.phaseOneWire = false;
+  const { plan, outcome } = await fixture(DOMAIN);
+  const earlier = await outcome(NOW - 1, NOW);
+  const later = await outcome(NOW, NOW - 1);
+  expect(() => advancePartyVetPlan(plan, [earlier], NOW)).toThrow(/bindings/);
+  expect(advancePartyVetPlan(plan, [later], NOW)).toMatchObject({ overallDecision: "pass" });
+});
+
+test.each([false, true])("failed record freshness at acceptance with phaseOneWire=%s", async (active) => {
+  revision.phaseOneWire = active;
+  const { outcome, read } = await fixture("self-signed", 0);
+  const failure = await outcome(NOW, NOW, "fail");
+  expect(await read([failure.result], "fail", NOW, NOW + 1)).toMatchObject(
+    active ? { status: "valid" } : { status: "invalid", code: "verify-result-stale" },
+  );
+});
+
 test("zero age requires an evaluation instant and excludes earlier evidence", async () => {
   const { plan, outcome, read } = await fixture("self-signed", 0);
   const observed = await outcome(NOW, NOW);
@@ -276,6 +298,9 @@ test("zero age requires an evaluation instant and excludes earlier evidence", as
   expect(advancePartyVetPlan(plan, [observed], NOW)).toMatchObject({ overallDecision: "pass" });
   expect(advancePartyVetPlan(plan, [observed], NOW + 1)).toMatchObject({ overallDecision: "fail" });
   expect(await read([observed.result], "fail", NOW + 1)).toMatchObject({ status: "valid" });
+  revision.phaseOneWire = false;
+  expect(advancePartyVetPlan(plan, [observed])).toMatchObject({ overallDecision: "pass" });
+  expect(advancePartyVetPlan(plan, [observed], NOW + 1)).toMatchObject({ overallDecision: "pass" });
 });
 
 test("a closed alternative stays closed and a stale reference cannot support a pass", async () => {

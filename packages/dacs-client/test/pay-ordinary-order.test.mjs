@@ -9,9 +9,9 @@ function open(t) {
   const dir = mkdtempSync(join(tmpdir(), 'ordinary-payment-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'orders.sqlite');
-  const w = world(t, file, { single: true });
+  const w = world(t, file, { single: true, released: true });
   const reopen = () => {
-    const next = world(t, file, { single: true, reopen: true });
+    const next = world(t, file, { single: true, released: true, reopen: true });
     next.request = next.requestFor(w.request.operationId);
     return next;
   };

@@ -6,7 +6,7 @@ import { buildNativeTransferPayload, createCoordinateStore } from '../../src/dac
 import { bindingId, DEMOS_NETWORK_BINDING_VERSION } from '../../src/dacs/network-binding.mjs';
 import { nativeWalletLaneKey } from '../../src/wallet/effect-history.mjs';
 import { createPurchaseOperations } from '../../src/host/purchase-ops.mjs';
-import { PURCHASE_STATE_SCHEMA } from '../../src/purchase-state-schema.mjs';
+import { TWO_SIDED_PURCHASE_SCHEMA } from '../../src/purchase-state-schema.mjs';
 import { createSqlitePurchaseStore } from '../../src/seams/purchase-store-not-wired.mjs';
 import { transferClaimsKey } from '../../src/wallet/devnet-native-transport.mjs';
 import { openDurableWalletJournal } from '../../src/wallet/durable-journal.mjs';
@@ -127,7 +127,7 @@ export function reopen(dir) {
 }
 
 export function world(t) {
-  const w = connect(purchaseDatabase(t, DEFAULT_PROFILE, { schema: PURCHASE_STATE_SCHEMA }), 'create');
+  const w = connect(purchaseDatabase(t, DEFAULT_PROFILE, { schema: TWO_SIDED_PURCHASE_SCHEMA }), 'create');
   t.after(() => w.journal.close());
   w.db.exec("INSERT INTO accounts (id, auth_issuer, auth_subject, created_at) VALUES ('account','issuer','subject','today')");
   return w;

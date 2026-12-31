@@ -15,7 +15,7 @@ import { createPaymentEvidenceWalletJournal } from '../../dacs-seller/src/dacs/p
 import { openPartyVetStore } from '../../dacs-seller/src/devnet-demo/party-vet-store.mjs';
 import { seller, buyer } from '../../dacs-seller/test/helpers/protocol-fixture.mjs';
 import { PUBLIC_PROFILE } from '../../dacs-seller/test/helpers/wire-authority-fixture.mjs';
-import { saveBuyer as writeBuyer } from './helpers/purchase-start-buyer.mjs';
+import { handoffSecret, saveBuyer as writeBuyer } from './helpers/purchase-start-buyer.mjs';
 import { inspectLaterBuyer } from './helpers/later-buyer-start.mjs';
 import { finish } from './helpers/purchase-start-delivery.mjs';
 import { paths, directory, edit, state, transport, inspect, concurrent, restart, refusal } from './helpers/purchase-start-files.mjs';
@@ -23,6 +23,9 @@ import { paths, directory, edit, state, transport, inspect, concurrent, restart,
 const retainedProfile = { ...PUBLIC_PROFILE, revision: PHASE1_PROFILE_REVISION, modules: PHASE1_MODULE_VERSIONS, recordWrites: 'before-agreement/v1' };
 const kept = [PHASE1_PROFILE_REVISION];
 const saveBuyer = (root, stages) => writeBuyer(root, stages, PUBLIC_PROFILE);
+// The seller start checks two-sided orders only and leaves an ordinary one to its own reader (81a87773cc; join 9, decision 3).
+// The seller cases below therefore save a two-sided order. It goes on while its revision is kept and is held otherwise, paid or not.
+const goesOn = (dir, now) => inspect('seller', dir, now, kept);
 
 // Each mixed store writes its sole unresolved purchase last. A damaged terms hash removes the seller reference.
 function openRefusal(side, dir, fault) {
@@ -39,7 +42,7 @@ function openSeller(root) {
 }
 
 /** @param {import('@kynesyslabs/dacs/wire').Tp1WireProfile} [profile] */
-async function saveSeller(root, stages, profile = PUBLIC_PROFILE) {
+async function saveSeller(root, stages, profile = retainedProfile) {
   mkdirSync(join(root, 'transport'), { mode: 0o700 });
   const store = createSellerTransportStore({ path: transport(root) });
   const durable = await openSeller(root);
@@ -62,6 +65,16 @@ async function saveSeller(root, stages, profile = PUBLIC_PROFILE) {
   } finally { durable.close(); store.close(); }
 }
 
+// An unpaid order whose place was given back has no open work, whatever its revision.
+function retire(dir) {
+  return edit(transport(dir), db => {
+    const { job } = db.prepare('SELECT job FROM kit_purchase_profiles').get();
+    db.prepare('INSERT INTO kit_slot_retirements (job, job_retired) VALUES (?, 1)').run(job);
+    db.prepare('INSERT INTO kit_terminal_closures VALUES (?, ?, ?, ?)').run(job, 'aborted-by-self', 0, 'cleanup');
+    return { job, refusal: { ...refusal, message: refusal.message + ' Purchase: ' + job.slice(0, 10) + '...' } };
+  });
+}
+
 async function stopAfter(dir, job, step) {
   const worker = fileURLToPath(new URL('./helpers/purchase-start-write.mjs', import.meta.url));
   // Both writers need the same continuation list. An inspection without that revision must still refuse.
@@ -74,9 +87,9 @@ async function stopAfter(dir, job, step) {
 
 for (const step of ['intent', 'complete']) test('seller holds a signature across restart after ' + step, async t => {
   const dir = directory(t);
-  await saveSeller(dir, ['unpaid'], retainedProfile);
+  await saveSeller(dir, ['unpaid']);
   const job = edit(transport(dir), db => db.prepare('SELECT job FROM kit_purchase_profiles').get().job);
-  inspect('seller', dir);
+  goesOn(dir);
   await stopAfter(dir, job, step);
   const effect = edit(state(dir), db => db.prepare('SELECT value FROM seller_effects').get());
   assert.equal(JSON.parse(effect.value).payload.body.state, step);
@@ -98,10 +111,10 @@ for (const step of ['intent', 'complete']) test('seller holds a signature across
 
 for (const step of ['reserve', 'anchor']) test('seller holds a proposal across restart after ' + step, async t => {
   const dir = directory(t);
-  await saveSeller(dir, ['unpaid'], retainedProfile);
+  await saveSeller(dir, ['unpaid']);
   const job = edit(transport(dir), db => db.prepare('SELECT job FROM kit_purchase_profiles').get().job);
   await stopAfter(dir, job, 'proposal');
-  inspect('seller', dir);
+  goesOn(dir);
   await stopAfter(dir, job, step);
   checkSellerStart(dir, kept);
   assert.throws(() => checkSellerStart(dir), refusal);
@@ -109,7 +122,7 @@ for (const step of ['reserve', 'anchor']) test('seller holds a proposal across r
   assert.throws(() => inspect('seller', dir), refusal);
   if (step === 'reserve') {
     await stopAfter(dir, job, 'release');
-    inspect('seller', dir);
+    goesOn(dir);
     edit(state(dir), db => db.exec("UPDATE seller_effects SET value='?'"));
     assert.throws(() => inspect('seller', dir), refusal);
   }
@@ -123,16 +136,17 @@ const sellerJournals = {
   'seller-payment-evidence': ({ path }) => createPaymentEvidenceWalletJournal({ path, signCreate: offline,
     broadcast: offline, readAccountNonce: offline, readTransactionState: offline }),
 };
-for (const [name, open] of Object.entries(sellerJournals)) test('seller checks tables before opening ' + name, t => {
+for (const [name, open] of Object.entries(sellerJournals)) test('seller checks tables before opening ' + name, async t => {
   const dir = directory(t), path = join(dir, name + '.sqlite');
+  await saveSeller(dir, ['unpaid']);
   open({ path, mode: 'create' }).close();
-  inspect('seller', dir);
+  goesOn(dir);
   edit(path, db => db.exec('CREATE TABLE other_work (job TEXT)'));
-  assert.throws(() => inspect('seller', dir), refusal);
+  assert.throws(() => goesOn(dir), refusal);
 });
 
 for (const side of ['buyer', 'seller']) {
-  const stores = new Map(), cleanups = [];
+  const stores = new Map(), cleanups = [], intact = side === 'seller' ? kept : [];
   after(() => { for (const close of cleanups) close(); });
   const save = async (...stages) => {
     const name = stages.join('/');
@@ -149,18 +163,24 @@ for (const side of ['buyer', 'seller']) {
     inspect(side, dir, Date.now, kept);
     assert.throws(() => inspect(side, dir), openRefusal(side, dir));
   });
-  test(side + ' holds an open TP-1 purchase on the public build', async () => {
-    const dir = await save('unpaid', 'uncertain');
+  // While TP-1 is the revision new orders get, its open orders go on (d5d1d69943).
+  test(side + ' continues an open TP-1 purchase on the public build', async t => {
+    const dir = directory(t);
+    await (side === 'buyer' ? writeBuyer : saveSeller)(dir, ['unpaid', 'uncertain'], PUBLIC_PROFILE);
     assert.equal(TP1_PROFILE_REVISION, 'TP-1');
     assert.deepEqual(TP1_PROFILE_REVISIONS, ['TP-1']);
-    const expected = openRefusal(side, dir);
-    assert.throws(() => inspect(side, dir, Date.now, [...TP1_PROFILE_REVISIONS]), expected);
-    if (side === 'buyer') await assert.rejects(assertBuyerStoreReady(...paths(dir)), expected);
-    else assert.throws(() => checkSellerStart(dir), refusal);
+    inspect(side, dir, Date.now, [...TP1_PROFILE_REVISIONS]);
+    if (side === 'buyer') assert.equal(typeof await assertBuyerStoreReady(...paths(dir)), 'function');
+    else assert.deepEqual([...checkSellerStart(dir)], []);
   });
   test(side + ' admits an absent store and a proven unpaid purchase', async t => {
     inspect(side, directory(t));
-    inspect(side, await save('unpaid'));
+    if (side === 'buyer') return inspect(side, await save('unpaid'));
+    const dir = directory(t);
+    await saveSeller(dir, ['unpaid']);
+    assert.throws(() => inspect(side, dir), refusal);
+    retire(dir);
+    inspect(side, dir);
   });
   for (const stage of ['paid', 'uncertain']) test(side + ' holds an open purchase next to an unpaid one when payment is ' + stage, async () => {
     const dir = await save('unpaid', stage);
@@ -168,13 +188,14 @@ for (const side of ['buyer', 'seller']) {
   });
   test(side + ' holds on an unknown clock', async () => {
     const dir = await save('unpaid');
-    assert.throws(() => inspect(side, dir, () => NaN), refusal);
+    inspect(side, dir, Date.now, intact);
+    assert.throws(() => inspect(side, dir, () => NaN, intact), refusal);
   });
   const databases = side === 'buyer' ? { purchases: dir => paths(dir)[0], journal: dir => paths(dir)[1] } : { state, transport };
   for (const [name, file] of Object.entries(databases)) test(side + ' holds an unknown table in ' + name, async t => {
     const dir = directory(t);
     cpSync(await save('unpaid'), dir, { recursive: true });
-    const check = side === 'buyer' && name === 'purchases' ? () => inspectLaterBuyer(dir) : () => inspect(side, dir);
+    const check = side === 'buyer' && name === 'purchases' ? () => inspectLaterBuyer(dir) : () => inspect(side, dir, Date.now, intact);
     check();
     edit(file(dir), db => db.exec('CREATE TABLE other_work (job TEXT)'));
     const expected = name === 'purchases' ? { ...refusal, message: 'Unknown or changed purchase table "other_work". Nothing was changed.' } : refusal;
@@ -185,13 +206,23 @@ for (const side of ['buyer', 'seller']) {
       const dir = directory(t);
       cpSync(await save('unpaid'), dir, { recursive: true });
       const isBuyer = side === 'buyer', file = isBuyer ? paths(dir)[0] : transport(dir);
-      if (fault === 'missing') rmSync(isBuyer ? paths(dir)[1] : state(dir));
+      // Without its session file the seller cannot show that a place was given back unpaid. A kept order goes on (672b509f30).
+      if (fault === 'missing' && !isBuyer) {
+        const { refusal: named } = retire(dir);
+        inspect(side, dir);
+        rmSync(state(dir));
+        assert.throws(() => inspect(side, dir), named, fault);
+        continue;
+      }
+      if (fault === 'missing') rmSync(paths(dir)[1]);
       if (fault === 'wal') copyFileSync(file, file + '-wal');
       if (fault === 'version') edit(file, db => db.exec(isBuyer ? "UPDATE operations SET terms=json_remove(terms,'$.protocol.wireProfile.revision')"
         : "UPDATE kit_purchase_profiles SET profile=json_remove(profile,'$.revision')"));
-      if (fault === 'record') edit(file, db => db.exec(isBuyer ? "UPDATE operations SET state='?'" : "UPDATE kit_purchase_profiles SET profile='?'"));
-      const expected = ['record', 'version'].includes(fault) ? openRefusal(side, dir, fault) : refusal;
-      assert.throws(() => inspect(side, dir), expected, fault);
+      if (fault === 'record') edit(file, db => db.exec(isBuyer ? "UPDATE operations SET state='?'" : 'UPDATE kit_purchase_profiles SET profile=substr(profile,1,length(profile)-1)'));
+      // The seller names the order whose own profile cannot be read.
+      const expected = !['record', 'version'].includes(fault) ? refusal : isBuyer ? openRefusal(side, dir, fault)
+        : { ...refusal, message: refusal.message + ' Purchase: ' + edit(file, db => db.prepare('SELECT job FROM kit_purchase_profiles').get().job).slice(0, 10) + '...' };
+      assert.throws(() => inspect(side, dir, Date.now, intact), expected, fault);
     }
   });
   test(side + ' preserves all files across a concurrent start, kill and restart', async () => {
@@ -199,6 +230,16 @@ for (const side of ['buyer', 'seller']) {
     await concurrent(side, dir, openRefusal(side, dir));
   });
 }
+
+// The ordinary readback has no start check. It opens the unfinished purchase and stops at its missing preparation time.
+test('an ordinary buyer readback opens an unfinished purchase as in Phase 0', async t => {
+  const dir = directory(t);
+  await saveBuyer(dir, ['uncertain']);
+  writeFileSync(join(dir, 'handoff-secret'), handoffSecret, { mode: 0o600 });
+  assert.throws(() => inspect('buyer', dir), openRefusal('buyer', dir));
+  restart('buyer', dir, openRefusal('buyer', dir).message);
+  restart('buyer-ordinary', dir, 'buyer_readback_window_invalid');
+});
 
 test('buyer holds a live wallet claim before a payment request', async t => {
   const dir = directory(t);
@@ -214,10 +255,9 @@ test('buyer joins verified payment and delivery before accepting completion', as
   assert.throws(() => inspect('buyer', dir), openRefusal('buyer', dir));
 });
 
-function race(side, dir, stop = false) {
+function race(side, dir, stop = false, expected = side === 'buyer' ? openRefusal(side, dir) : refusal) {
   const worker = fileURLToPath(new URL('./helpers/purchase-start-race.mjs', import.meta.url));
   // Only the passphrase race precedes a fresh scan. Later writes invalidate the rollback-journal snapshot.
-  const expected = side === 'buyer' ? openRefusal(side, dir) : refusal;
   const input = join(dir, 'input');
   writeFileSync(input, 'TEST');
   const fd = openSync(input, 'r');
@@ -267,8 +307,10 @@ for (const point of ['create', 'resume']) test('buyer commits the checked schema
 test('seller checks a competing payment under its directory lock', async t => {
   const dir = directory(t);
   await saveSeller(dir, ['unpaid']);
-  race('seller', dir);
-  restart('seller', dir);
+  const { refusal: named } = retire(dir);
+  inspect('seller', dir);
+  race('seller', dir, false, named);
+  restart('seller', dir, named.message);
 });
 
 test('seller refuses a payment reservation with no profile or on a non-kept job', async t => {
@@ -281,15 +323,18 @@ test('seller refuses a payment reservation with no profile or on a non-kept job'
 
   const nonPayment = directory(t);
   await saveSeller(nonPayment, ['unpaid']);
-  const unpaidJob = edit(transport(nonPayment), db => db.prepare('SELECT job FROM kit_purchase_profiles').get().job);
+  const { job: unpaidJob, refusal: named } = retire(nonPayment);
   insertReservation(nonPayment, unpaidJob, '/dacs/v1/agreements/proposals');
   inspect('seller', nonPayment);
 
   insertReservation(nonPayment, unpaidJob, '/dacs/v1/payments');
-  assert.throws(() => inspect('seller', nonPayment), refusal);
+  assert.throws(() => inspect('seller', nonPayment), named);
 
   const missingProfile = directory(t);
   await saveSeller(missingProfile, ['unpaid']);
-  insertReservation(missingProfile, generateCanonicalJobId(), '/dacs/v1/payments');
-  assert.throws(() => inspect('seller', missingProfile), refusal);
+  const withoutProfile = generateCanonicalJobId();
+  insertReservation(missingProfile, withoutProfile, '/dacs/v1/payments');
+  edit(transport(missingProfile), db => db.prepare("INSERT INTO peer_jobs VALUES (?, '{}')").run(withoutProfile));
+  // An order without its profile is held by name and does not stop the others (join 9, decision 3).
+  assert.deepEqual([...goesOn(missingProfile)], [withoutProfile]);
 });

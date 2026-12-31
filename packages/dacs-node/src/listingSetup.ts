@@ -27,6 +27,7 @@ import {
   inspectDacsPayDemListingDraftV1,
   inspectDacsX402ListingDraftV1,
 } from "./listingDoctor.js";
+import { TWO_SIDED_BUILD } from "./twoSidedBuild.js";
 
 export interface DacsPreparedListingSetupV1 {
   draft: Readonly<ListingDraft>;
@@ -113,7 +114,7 @@ function deepFreeze<T>(value: T): Readonly<T> {
   return value;
 }
 
-/** Asks the signer only for a Listing that isListing accepts with a signature of the same length. */
+/** In the two-sided build, asks the signer only for a Listing that isListing accepts with a signature of the same length. */
 async function signListing(
   draft: ListingDraft,
   seller: Readonly<DacsDemosActorRuntimeV1>,
@@ -123,7 +124,7 @@ async function signListing(
     signer: seller.authority,
     value: Buffer.alloc(64).toString("base64url"),
   };
-  if (!isListing({ ...draft, signature })) {
+  if (TWO_SIDED_BUILD && !isListing({ ...draft, signature })) {
     throw new DacsListingSetupError("listing-signature-invalid");
   }
   const listing = await signComponentArtifact(
@@ -348,7 +349,7 @@ export function createDacsListingSetupExecutorV1(
       return Object.freeze({ status: "operator-action" as const,
         reasonCode: "listing-setup-plan-mismatch" });
     }
-    if (prepared.draft.seller.identity.sessionNonce !== undefined) {
+    if (TWO_SIDED_BUILD && prepared.draft.seller.identity.sessionNonce !== undefined) {
       return Object.freeze({ status: "operator-action" as const,
         reasonCode: "listing-candidate-session-nonce" });
     }

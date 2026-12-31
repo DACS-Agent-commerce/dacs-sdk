@@ -110,8 +110,8 @@ const headerOf = (header) => {
 };
 /** One case: the same members, re-made, without the original module's verdict. */
 function caseOf(c) {
-  const { originalVerdict: _verdict, ...rest } = c;
-  const out = { ...rest };
+  const out = { ...c };
+  delete out.originalVerdict;
   if (c.header) {
     const { payload, header } = headerOf(c.header);
     out.header = header;
@@ -126,7 +126,8 @@ const valid = {
   request: caseOf(adapted.valid.request),
   response: caseOf(adapted.valid.response),
   delegation: (() => {
-    const { originalVerdict: _verdict, ...rest } = adapted.valid.delegation;
+    const rest = { ...adapted.valid.delegation };
+    delete rest.originalVerdict;
     const d = delegationOf(rest);
     return { ...d, signingBytes: signingText(D.delegation, d.payload) };
   })(),

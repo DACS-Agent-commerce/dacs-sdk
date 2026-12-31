@@ -107,9 +107,9 @@ else test('purchase state on disk', async t => {
     const admission = createSessionAdmissionFixture({ seller: { claim: '' }, buyer: { claim: '' }, now: () => NOW });
     admission.restore(saved.records);
     host.sessionAdmission = admission.sessionAdmission;
-    // The next purchase gets records of its own from the seller's producer.
+    // The next purchase, and one saved before its Vet, get records of their own from the seller's producer.
     const kept = new Set(saved.records?.records.map(([hash]) => hash));
-    if (unpaid) host.sessionAdmission = Object.fromEntries(Object.entries(admission.sessionAdmission).map(([name, call]) =>
+    if (unpaid || stage === 'prepared') host.sessionAdmission = Object.fromEntries(Object.entries(admission.sessionAdmission).map(([name, call]) =>
       [name, query => (!query?.ref || kept.has(query.ref.contentHash) ? call : node.sellerProducer.sessionAdmission[name])(query)]));
   }
   const started = await node.startSellerHost(t, host);
@@ -156,15 +156,9 @@ else test('purchase state on disk', async t => {
       }
     } else {
       if (way === 'claim') {
-        // Another payment of this wallet may be in progress. The place stays taken until its claim has ended.
-        const { transferClaimsKey } = await load('packages/dacs-client/src/wallet/devnet-native-transport');
-        await world.journal.put(transferClaimsKey(terms.domain, terms.buyer.wallet), { claims: [{ expiresAt: new Date(time + 60_000).toISOString() }] });
-        for (let i = 0; i < 2; i++) {
-          await assert.rejects(cancel(), { code: 'unresolved_payment' });
-          await assert.rejects(next(), full);
-          assert.deepEqual(state(), saved.state);
-        }
-        time += 60_000;
+        // Another payment of this wallet may be in progress. This order was handed no payment, so its buyer can still end it.
+        const { network, chainIdentity } = terms.domain, key = JSON.stringify([network, chainIdentity, terms.buyer.wallet]);
+        await world.journal.put('devnet/transfer-claims/' + key, { claims: [{ expiresAt: new Date(time + 60_000).toISOString() }] });
       }
       for (let i = 0; i < 2; i++) {
         if (way === 'close') assert.deepEqual(await world.service.closeBeforePayment(requestOf(purchase)), { closed: true });
@@ -265,7 +259,8 @@ else test('purchase state on disk', async t => {
       await world.service.protocolRecheck(requestOf(purchase));
       const kept = world.coordinates.get(purchase.operationId);
       assert.deepEqual([kept.nonce, kept.amountOs], [nonce, amountOs]);
-      assert.ok(['payment_handoff', 'payment_uncertain'].includes(state()[0]));
+      // The wallet's journal holds the sent payment. The recheck attaches it and waits for its block.
+      assert.equal(state()[0], 'broadcast_reported');
       assert.deepEqual(askedOf(world, { node }, purchase), { signatures: 0, routes: [], sends: 0, seller: [] });
     }
     if (stage === 'paid' || stage === 'finished') {

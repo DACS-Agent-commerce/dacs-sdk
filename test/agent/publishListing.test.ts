@@ -972,6 +972,22 @@ describe("publishListingCore (§6.3.4 versioned + write-once — #29/#46)", () =
     expect(deps.stats.creates).toBe(0);
   });
 
+  // publishListing-two-sided.test.ts shows the earlier refusal and the accepted oversized version of a two-sided build.
+  test("refuses a draft over 16,384 bytes after the signer and an oversized earlier version, as in Phase 0", async () => {
+    const large = { futureOptionalMetadata: "x".repeat(17_000) };
+    const deps = fakeDeps();
+    const signOnce = vi.fn(deps.sign);
+    deps.sign = signOnce;
+    await expect(publishListingCore(listing(large), deps)).rejects.toThrow(/structural\/signature-envelope validation/);
+    expect(signOnce).toHaveBeenCalledTimes(1);
+    expect(deps.stats.creates).toBe(0);
+
+    await publishListingCore(listing(), deps);
+    deps.store.set("stor-1", { ...deps.store.get("stor-1")!, ...large });
+    await expect(publishListingCore(listing({ listingVersion: 2 }), deps)).rejects.toThrow(/stor-1 is not a readable signed Listing/);
+    expect(deps.stats.creates).toBe(1);
+  });
+
   test("fails closed when the visible owner-bound history already has a gap", async () => {
     const deps = fakeDeps();
     const prefix = "dacs1%3Adid%3Ademos%3Aseller%3Amarket-data%3Av";

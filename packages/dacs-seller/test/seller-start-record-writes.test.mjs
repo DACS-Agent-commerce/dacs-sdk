@@ -33,7 +33,8 @@ const PHASE1_PROFILE = Object.freeze({
   recordWrites: 'before-agreement/v1',
 });
 
-const { recordWrites: _omitRecordWrites, ...SIX_FIELD_PROFILE } = PHASE1_PROFILE;
+const SIX_FIELD_PROFILE = { ...PHASE1_PROFILE };
+delete SIX_FIELD_PROFILE.recordWrites;
 
 function sql(path, work) {
   const db = new Database(path, { fileMustExist: true });

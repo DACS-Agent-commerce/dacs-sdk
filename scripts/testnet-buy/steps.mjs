@@ -729,7 +729,7 @@ async function drivePurchase({ buyer, paymentGuard, passiveReadback, latch, reco
           stepOf('agreement-delegation'); completed = 'agreementDelegation';
         } else if (next === 'agreementIdentityAccept') {
           currentStep = 'agreement-identity-accept';
-          if (presentationSignature == null && !identityMessage) throw refusalError('identity_signature_unknown', 'The identity signature is not available. Check the purchase before continuing.');
+          if (operation.terms.protocol?.partyCheck === 'two-sided' && presentationSignature == null && !identityMessage) throw refusalError('identity_signature_unknown', 'The identity signature is not available. Check the purchase before continuing.');
           presentationSignature = presentationSignature ?? await sign(identityMessage);
           const answer = await activeCall(() => buyer.service.agreementIdentityAccept({ operationId, token, presentationSignature }));
           operation = answer.operation;

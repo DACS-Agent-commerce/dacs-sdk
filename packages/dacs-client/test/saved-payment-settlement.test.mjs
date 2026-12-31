@@ -1,15 +1,18 @@
+await import('../../../test/wire/privateProfile.mjs');
 // Which transaction hash may settle a purchase: own native payments require matching signed bytes in the wallet's intent row or
 // dispatch history, competing hashes at the same nonce stay independent, contradicting entries for the same hash stay unknown,
 // externally signed payments follow the base rule, and an unreadable/empty journal holds the payment open without clearing it.
-import { BOUND_PIN_VERSION, NOW, signPayment } from './helpers/native-payment-relay.mjs';
+const { walletPaymentContent } = await import('./helpers/signed-transfer.mjs');
+const { BOUND_PIN_VERSION, NOW, signPayment } = await import('./helpers/native-payment-relay.mjs');
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
+const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
+const { installRetainedReadbackStandIns } = await import('./helpers/retained-native-readback-stand-ins.mjs');
 
 const standIns = installRetainedReadbackStandIns();
+const { timedLane } = await import('./helpers/two-sided-order.mjs');
 const { retainedLaneWorld, IDENTITY, transferContent } = await import('./helpers/retained-native-lane-world-two-sided.mjs');
 const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
 const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transactions.mjs');
@@ -19,6 +22,8 @@ const { createPurchaseService } = await import('../src/purchases.mjs');
 const CHILD = fileURLToPath(new URL('./fixtures/saved-payment-child.mjs', import.meta.url));
 const RELAY_CHILD = fileURLToPath(new URL('./fixtures/payment-relay-child.mjs', import.meta.url));
 const OTHER_HASH = '8'.repeat(64);
+// The source refuses to read a payment whose saved rows contradict it. The order then stays open with this outcome.
+const UNREAD = 'chain_unavailable';
 const CONFIRMING = [['p1', 'signed'], ['p1', 'confirm-started']];
 const verify = (w, p, txHash) => w.service.verifyDeal({ accountId: w.accountId, operationId: p.operationId, ...(txHash ? { txHash } : {}) });
 const laneOf = (w) => nativeWalletLaneKey(w.native.source.pins, w.wallet.address);
@@ -26,7 +31,7 @@ const intentOf = (hash) => `devnet/native-transfer/${hash}`;
 const usedByWallet = (w) => [...new Set(JSON.parse(w.table('wallet_nonce_consumptions')).map((row) => row.tx_hash))];
 
 async function issued(t, name = 'TEST-payment') {
-  const w = await retainedLaneWorld(t, standIns, { fileBacked: true, pinVersion: BOUND_PIN_VERSION });
+  const w = await timedLane(await retainedLaneWorld(t, standIns, { fileBacked: true, pinVersion: BOUND_PIN_VERSION }));
   return { w, p: await w.issue(name) };
 }
 function includes(w, p, request) {
@@ -63,7 +68,8 @@ for (const killAt of ['confirm-started', 'dispatch-started', 'intent']) {
     assert.equal(hasIntent, killAt === 'intent');
     includes(w, p, request);
     const { operation, verification } = await verify(w, p, request.hash);
-    assert.deepEqual([operation.status, verification.outcome, usedByWallet(w), w.sends()], ['settled_verified', 'verified', [request.hash], 0]);
+    // The wallet saves its intent before it sends. Without that row the order is paid once, and its proof stays open for the delivery.
+    assert.deepEqual([operation.status, verification.outcome, usedByWallet(w), w.sends()], ['settled_verified', hasIntent ? 'verified' : 'not-proven', [request.hash], 0]);
   });
 }
 
@@ -93,7 +99,7 @@ test('contradicting records for the same hash stay unknown without clearing the 
   includes(w, p, request);
   const { operation, verification } = await verify(w, p, request.hash);
   assert.deepEqual([operation.status, verification.outcome, w.coordinates.get(p.operationId).reportedTxHash, w.sends()],
-    ['broadcast_reported', 'transaction_unconfirmed', request.hash, 0]);
+    ['broadcast_reported', UNREAD, request.hash, 0]);
 });
 
 test('a row whose wrapper hash disagrees with its signed transaction stays unknown', async (t) => {
@@ -124,7 +130,7 @@ test('a row whose wrapper hash disagrees with its signed transaction stays unkno
     } else includes(w, p, request);
     const { operation, verification } = await verify(w, p, request.hash);
     assert.deepEqual([operation.status, verification.outcome, w.coordinates.get(p.operationId).reportedTxHash, w.sends()],
-      ['broadcast_reported', 'transaction_unconfirmed', request.hash, 0], target);
+      ['broadcast_reported', target === 'intent-tx' ? UNREAD : 'transaction_unconfirmed', request.hash, 0], target);
   }
 });
 
@@ -164,7 +170,7 @@ test('externally signed non-native payment settles and replaces a hash under the
   w.node.answer(OTHER_HASH, { observation: { status: 'not-found' } });
   const first = await service.verifyDeal({ accountId: w.accountId, operationId: operation.id, txHash: OTHER_HASH });
   assert.equal(first.verification.outcome, 'awaiting_inclusion');
-  const content = { ...payload.content, from_ed25519_address: from };
+  const content = walletPaymentContent(payload.content);
   const realHash = sha256Hex(JSON.stringify(content));
   w.node.set({ operationId: operation.id }, { hash: realHash, mode: 'executed', content });
   w.chainNonce = 7;
@@ -191,7 +197,7 @@ test('controls: bytes of another purchase, another timestamp, another signer, an
     await putIntent(w, alt);
     includes(w, p, alt);
     const res = await verify(w, p, alt.hash);
-    assert.deepEqual([res.operation.status, res.verification.outcome], ['broadcast_reported', 'transaction_unconfirmed']);
+    assert.deepEqual([res.operation.status, res.verification.outcome], ['broadcast_reported', UNREAD]);
   }
   // 3. Another signer (payer's address, another key's signature)
   {
@@ -200,7 +206,7 @@ test('controls: bytes of another purchase, another timestamp, another signer, an
     await putIntent(w, alt);
     includes(w, p, alt);
     const res = await verify(w, p, alt.hash);
-    assert.deepEqual([res.operation.status, res.verification.outcome], ['broadcast_reported', 'transaction_unconfirmed']);
+    assert.deepEqual([res.operation.status, res.verification.outcome], ['broadcast_reported', UNREAD]);
   }
   // 4. Changed saved payload
   {
@@ -213,4 +219,141 @@ test('controls: bytes of another purchase, another timestamp, another signer, an
     const res = await verify(w, p, request.hash);
     assert.deepEqual([res.operation.status, res.verification.outcome], ['broadcast_reported', 'transaction_unconfirmed']);
   }
+});
+
+// Signing and restarting a saved two-sided payment requires the same private
+// wire profile and retained chain readers as its later settlement.
+import { StatementSync } from 'node:sqlite';
+const { openPaymentRelay, releasePayment } = await import('./helpers/native-payment-relay.mjs');
+const { paymentTimeLeft } = await import('../src/wallet/payment-time.mjs');
+const { nativePayloadDigest } = await import('../src/wallet/payload-helpers.mjs');
+const over = { code: 'pay_time_over' };
+const repeated = { code: 'native_payment_already_issued' };
+const purchase = t => retainedLaneWorld(t, standIns, { fileBacked: true, pinVersion: BOUND_PIN_VERSION });
+const timedPurchase = async t => timedLane(await purchase(t));
+const auth = ({ operationId, token, key }) => ({ operationId, token, key });
+const issue = (w, p, left) => w.protocol.readNativePaymentLane(w.operation(p), p.key, left);
+const msLeft = (w, request) => paymentTimeLeft(w.native.source.journal, request.address, request.transfer.payloadDigest, 30_000);
+const requestLease = async (t, w, { address, transfer }) => {
+  const relay = openPaymentRelay(w.native.source.journal, { nonce: () => w.chainNonce, onWrite: null });
+  t.after(() => relay.transport.close());
+  const { binding } = await relay.transport.binding({ phase: 'bind', address });
+  const lease = await relay.transport.binding({ phase: 'signature', address, binding, transfer });
+  return { relay, lease };
+};
+
+test('the public purchase service gives the wallet only the signing time left at its source', async t => {
+  t.mock.method(performance, 'now', () => 0);
+  for (const limit of ['approval', 'agreement', 'expired', 'unknown', 'error']) {
+    const w = await timedPurchase(t), start = w.clock;
+    const deadline = start + 600_000;
+    const p = await w.handOff('TEST-service-time', limit === 'agreement' ? { deadline } : {});
+    const { from: address, target, amountOs, expectedNonce, payload } = w.coordinates.get(p.operationId);
+    const transfer = { nonce: expectedNonce, to: target, amountOs, payloadDigest: await nativePayloadDigest(payload.content) };
+    const wallet = t.mock.fn(() => signPayment(w, p));
+    const end = limit === 'agreement' ? deadline - 180_000 : start + 900_000;
+    w.clock = end - 20_000;
+    const { record } = await w.service.nativePaymentLane(auth(p));
+    assert.equal(record.hash, p.txHash);
+    w.clock = end - 10_000;
+    if (limit === 'expired') w.clock = end;
+    if (limit === 'unknown') w.clock = NaN;
+    if (limit === 'error') Object.defineProperty(w, 'clock', { get() { throw new Error('TEST clock unavailable'); } });
+    const sign = async () => {
+      const { relay, lease } = await requestLease(t, w, { address, transfer });
+      try {
+        assert.equal(lease.signWithinMs, 10_000);
+        return await wallet();
+      } finally { await releasePayment(relay, { address }, lease.leaseId); }
+    };
+    if (limit === 'approval' || limit === 'agreement') {
+      assert.deepEqual((await sign()).transfer, transfer);
+      assert.equal(wallet.mock.callCount(), 1);
+    } else {
+      await assert.rejects(sign(), over);
+      assert.equal(wallet.mock.callCount(), 0);
+    }
+    assert.equal(w.operation(p).status, 'payment_handoff');
+    assert.equal(w.sends(), 0);
+  }
+});
+
+test('the public purchase service refuses an elapsed payment before asking the wallet', async t => {
+  t.mock.method(performance, 'now', () => 0);
+  const w = await timedPurchase(t), p = await w.handOff('TEST-service-end');
+  w.clock += 900_000;
+  const wallet = t.mock.fn();
+  await assert.rejects(w.service.nativePaymentLane(auth(p)).then(wallet), over);
+  assert.equal(wallet.mock.callCount(), 0);
+  assert.equal(w.operation(p).state.protocol.nativePaymentLaneIssued, undefined);
+  assert.equal(w.operation(p).status, 'payment_handoff');
+  assert.equal(w.sends(), 0);
+});
+
+test('the go-ahead sets the time of exactly this payment, and one refused for its time issues nothing', async t => {
+  t.mock.method(performance, 'now', () => 0);
+  const w = await timedPurchase(t), p = await w.handOff('TEST-time'), request = await signPayment(w, p);
+  // The transport reads the durable approval window. The independent
+  // source callback below can refuse an issue without rewinding that clock.
+  w.clock += 890_000;
+  let sourceTime = w.clock;
+  const end = sourceTime + 10_000, margin = 180_000;
+  const requireInclusionMargin = () => assert.ok(margin > 0 && margin < 420_000);
+  const payLeft = () => end - sourceTime, signLeft = () => Math.max(0, Math.min(payLeft(), end + margin - sourceTime - margin));
+  const ask = () => {
+    requireInclusionMargin();
+    return issue(w, p, signLeft);
+  };
+  // Stand in for the service clock and the lane's synchronous time check at the issue transaction.
+  const run = StatementSync.prototype.run;
+  t.mock.method(StatementSync.prototype, 'run', function (...args) {
+    if (args.includes('protocol_native_wallet_guard_issued')) {
+      assert.equal(msLeft(w, request), 0);
+      if (!signLeft()) throw Object.assign(new Error('TEST'), over);
+    }
+    return Reflect.apply(run, this, args);
+  });
+  const hold = w.holdJournalGet(), pending = ask();
+  await hold.reached;
+  sourceTime = end;
+  hold.release();
+  await assert.rejects(pending, over);
+  assert.equal(w.operation(p).state.protocol.nativePaymentLaneIssued, undefined);
+  sourceTime = w.clock;
+  assert.equal(msLeft(w, request), 0);
+  assert.equal((await ask()).hash, p.txHash);
+  assert.equal(msLeft(w, request), 10_000);
+  await assert.rejects(requestLease(t, w, { ...request, transfer: { ...request.transfer, payloadDigest: 'a'.repeat(64) } }), over);
+  const { relay, lease } = await requestLease(t, w, request);
+  assert.equal(lease.signWithinMs, 10_000);
+  await releasePayment(relay, request, lease.leaseId);
+});
+
+test('a repeated go-ahead is refused and gives no new time', async t => {
+  const w = await timedPurchase(t), p = await w.handOff('TEST-repeat'), request = await signPayment(w, p);
+  const end = w.clock + 310_000, ask = () => issue(w, p, () => end - w.clock);
+  const both = await Promise.allSettled([ask(), ask()]);
+  assert.equal(both.filter(row => row.status === 'fulfilled').length, 1);
+  assert.equal(both.find(row => row.status === 'rejected').reason.code, repeated.code);
+  await assert.rejects(issue(w, p, () => 1), repeated);
+  w.clock += 300_000;
+  await assert.rejects(issue(w, p, () => 1), repeated);
+  assert.equal(msLeft(w, request), 10_000);
+  await w.restart();
+  await assert.rejects(ask(), repeated);
+  await assert.rejects(requestLease(t, w, request), over);
+  assert.equal(w.sends(), 0);
+});
+
+test('a process stopped after saving the guard leaves one issue and no signing time on restart', async t => {
+  const w = await timedPurchase(t), p = await w.handOff('TEST-restart'), request = await signPayment(w, p);
+  const path = fileURLToPath(new URL('./fixtures/payment-time-child.mjs', import.meta.url));
+  const child = spawnSync(process.execPath, [path, JSON.stringify({ directory: w.directory, address: w.wallet.address, operationId: p.operationId, key: p.key })], { encoding: 'utf8' });
+  assert.equal(child.signal, 'SIGKILL', child.stderr);
+  await w.restart();
+  assert.equal(w.operation(p).status, 'payment_handoff');
+  assert.equal(w.history(p).filter(row => row.type === 'protocol_native_wallet_guard_issued').length, 1);
+  await assert.rejects(w.service.nativePaymentLane(auth(p)), repeated);
+  await assert.rejects(requestLease(t, w, request), over);
+  assert.equal(w.sends(), 0);
 });

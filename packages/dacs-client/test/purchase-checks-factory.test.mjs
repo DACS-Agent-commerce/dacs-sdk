@@ -557,7 +557,8 @@ if (['walk', 'prepare', 'read', 'accept', 'answer', 'domain'].includes(worker)) 
       assert.equal(ms, 3600000);
       return { unref() {} };
     });
-    const nodeSource = { async fetch({ from }) {
+    const nodeSource = { async fetch({ ask, from }) {
+      if (ask === 'validators') return complete({ validators: [] });
       starts.push(from);
       return complete({ headers: [header(from)] }, true);
     } };

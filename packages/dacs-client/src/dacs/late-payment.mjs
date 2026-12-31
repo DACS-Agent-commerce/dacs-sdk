@@ -92,7 +92,7 @@ export async function reportLate(pipe, payload, timeoutMs, selected, options, re
       if (error?.details?.undecided || error?.details?.unsignedStatus === 429) pause(lookup);
       throw error;
     }
-    const answer = answeredHandoffEntry({ ...entry, refusal: undefined }, sent.request, sent.bodyBytes, sent.status);
+    const answer = answeredHandoffEntry({ ...entry, refusal: undefined }, sent.request, sent.bodyBytes, sent.status, operation);
     // A late answer may be the first evidence hold. Its command keeps the original handoff.
     if (answer.refusal?.status === 429 || (!lookup && heldEvidence(answer) && !heldEvidence(entry))) pause(lookup);
     return answer;

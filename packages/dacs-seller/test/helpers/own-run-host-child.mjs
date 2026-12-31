@@ -1,5 +1,5 @@
 // Child of seller-own-delivery.test.mjs: one real seller host whose paid order is stopped right after one saved step, or which finishes the
-// order after a restart with nobody asking. The steps are the saves themselves: each commit of the seller's state and of the wallet journal,
+// order after a restart with nobody asking, or once its buyer asks again (`spec.buyerAsks`). The steps are the saves themselves: each commit of the seller's state and of the wallet journal,
 // each row the artifact anchor's journals keep, and each save of the core's delivery record and receipts. `spec.kill` names the step (`name number`) at which the process ends itself with SIGKILL.
 import { appendFileSync, promises, readFileSync, readdirSync, utimesSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -33,7 +33,7 @@ function step(name) {
   record({ step: `${name} ${number}` });
   if (spec.kill !== `${name} ${number}`) return;
   if (name === 'own answer' || name === 'retirement') record({ stored: order.storedPaymentAnswer() });
-  record({ killed: spec.kill, place: place(), counts: counts(), own: process_(), retained: serialize(world.retain()).toString('base64') });
+  record({ killed: spec.kill, twoSided: twoSided(), place: place(), counts: counts(), own: process_(), retained: serialize(world.retain()).toString('base64') });
   process.kill(process.pid, 'SIGKILL');
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
 }
@@ -54,10 +54,15 @@ function place() {
   const db = new Database(join(spec.directories.data, 'transport', 'transport.sqlite'), { readonly: true });
   try { return placeOf(db); } finally { db.close(); }
 }
+// Whether the profile saved with the order is the two-sided one.
+function twoSided() {
+  const db = new Database(join(spec.directories.data, 'transport', 'transport.sqlite'), { readonly: true });
+  try { return Object.hasOwn(JSON.parse(db.prepare('SELECT profile FROM kit_purchase_profiles WHERE job = ?').get(order.jobId)?.profile ?? '{}'), 'modules'); } finally { db.close(); }
+}
 const stage = () => inState((db) => JSON.parse(db.prepare('SELECT value FROM seller_jobs WHERE job = ?').get(order.jobId).value).payload.body.session.stage);
 // Resolves when the seller has left the order alone for a moment: the clock must not run on, and end the leases, while it works.
 async function rest() {
-  for (let quiet = 0, turn = 0; quiet < 6 && turn < 600; turn++) {
+  for (let quiet = 0, turn = 0; quiet < 14 && turn < 600; turn++) {
     await new Promise((resolve) => { setTimeout(resolve, 50); });
     quiet = inState((db) => db.prepare('SELECT 1 FROM seller_locks WHERE job = ?').get(order.jobId)) ? 0 : quiet + 1;
   }
@@ -91,6 +96,8 @@ syncBuiltinESMExports();
 try {
   world = await nativePaymentWorld({ after: (fn) => cleanups.push(fn) }, {
     directories: spec.directories, retained: spec.retained ? deserialize(Buffer.from(spec.retained, 'base64')) : null,
+    // In a two-sided order the buyer signs the Vet record about the seller, and the seller keeps the opening request.
+    ...(spec.twoSided ? { vetMode: 'counterparty', policyDigest: sha256Hex('TEST policy') } : {}),
     onPaymentRequest: spec.captureRequest ? (payload, wireBody) => record({ original: { payload, wireBody } }) : undefined,
   });
   for (const [name, journal] of Object.entries({ anchor: world.anchors.journal, source: world.anchors.sourceJournal })) {
@@ -116,6 +123,11 @@ try {
       sweeps.at(-1)();
       await rest();
     }
+    // The buyer of an ordinary directly paid order asks again, as in Phase 0: the seller's own looks finish only a two-sided one.
+    if (spec.buyerAsks) {
+      record({ beforeAsk: { stored: order.storedPaymentAnswer(), place: place(), counts: counts(), own: process_() } });
+      await order.claim(spec.job.txHash);
+    }
     if (order.storedPaymentAnswer() !== null) step('own answer');
     if (spec.retire) {
       world.advance(120 * SWEEP_MS);
@@ -138,7 +150,11 @@ try {
       const stored = order.storedPaymentAnswer();
       const request = await order.sign(spec.job.txHash, { lapse: false });
       const first = await order.post(request), again = await order.post(request);
-      answer = [first, again].every(reply => reply.status === 200 && reply.text === stored);
+      // The stored answer leaves the seller's public delivery records out, and each reply adds them.
+      answer = [first, again].every(({ status, text }) => {
+        const { publicSignedCreates, ...kept } = JSON.parse(text);
+        return status === 200 && JSON.stringify(kept) === stored && Object.hasOwn(publicSignedCreates ?? {}, JSON.parse(stored).delivery.logicalAddress);
+      });
     }
     if (spec.ask) for (let ask = 0; ask < 4 && stage() !== 'delivered'; ask++) answer = await order.claim(spec.job.txHash);
   }

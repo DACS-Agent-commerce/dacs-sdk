@@ -9,7 +9,7 @@ const { readReport, approvalDigest } = await privateModule(new URL('../src/dacs/
   export function readReport(operation, admission, coordinates, observeTransferReadOnly) {
     const sourceCapability = {}, walletConfig = null;
     const buyerClaim = row => claimForAddress(row.terms.buyer.wallet);
-    ${source.match(/  async function readPaidAgain\(operation\) \{[\s\S]*?\n  \}/)[0]}
+    ${source.match(/ {2}async function readPaidAgain\(operation\) \{[\s\S]*?\n {2}\}/)[0]}
     return readPaidAgain(operation);
   }
 `);

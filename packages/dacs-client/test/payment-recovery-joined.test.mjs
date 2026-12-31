@@ -1,7 +1,9 @@
+await import('../../../test/wire/privateProfile.mjs');
+const { handoff } = await import('./helpers/two-sided-order.mjs');
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { world } from './helpers/payment-proof-world.mjs';
-import { paymentDirectory } from './helpers/settlement-readback.mjs';
+const { world } = await import('./helpers/payment-proof-world.mjs');
+const { paymentDirectory } = await import('./helpers/settlement-readback.mjs');
 
 test('a saved two-sided handoff refuses unreadable recovery answers across restart and holds the next purchase', async t => {
   const path = paymentDirectory(t);
@@ -14,7 +16,7 @@ test('a saved two-sided handoff refuses unreadable recovery answers across resta
         const { buyer, seller, price, network } = w.get(id).terms;
         w.coordinates.save({ operationId: id, kind: 'dem-transfer', network, from: buyer.wallet, target: seller.payee,
           amountOs: price.amountOs, nonceFence: 5, expectedNonce: 6, payload: { content: { timestamp: Date.now() } } });
-        w.ops.transition(id, 'approved', 'payment_handoff', { data: { proofStart: w.checks.proofStart() } });
+        w.ops.transition(id, 'approved', 'payment_handoff', handoff(w.get(id), { proofStart: w.checks.proofStart() }));
       }
       const service = w.service(), history = w.ops.history(id);
       const request = { accountId: 'account', operationId: id };

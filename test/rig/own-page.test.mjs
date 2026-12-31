@@ -42,7 +42,7 @@ function linkModules(dir) {
   symlinkSync(join(REPO_ROOT, 'node_modules'), join(dir, 'node_modules'));
 }
 
-function makePurchase(chainIdentity) {
+function makePurchase(chainIdentity, twoSided = false) {
   const claim = LISTING.seller.identity.presentedBy;
   const { amount } = LISTING.pricing.price;
   const terms = {
@@ -53,7 +53,7 @@ function makePurchase(chainIdentity) {
     listing: { listingId: LISTING.listingId, version: LISTING.listingVersion, contentHash: contentHash(LISTING), anchor: { locator: 'one' } },
     price: { amount, amountOs: baseUnits(amount, 9) },
     protocol: { profile: publicIntent.OFFLINE_PROFILE, jobId: '01ARZ3NDEKTSV4RRFFQ69G5FAV',
-      transportBinding: { source: publicIntent.DEVNET_SOURCE, chainIdentity, network: NETWORK } },
+      transportBinding: { source: publicIntent.DEVNET_SOURCE, chainIdentity, network: NETWORK }, ...(twoSided && { partyCheck: 'two-sided' }) },
   };
   const termsHash = sha256Hex(canonicalize(terms));
   const binding = approvalBinding({
@@ -297,6 +297,8 @@ test('same purchase passes only on its own page, notice appears on own page only
   const ownPage = await importPage(pageDir, 'pair');
   const pubPurchase = makePurchase(TP1_APPROVED_CHAIN_IDENTITY);
   const ownPurchase = makePurchase(node.chain.genesisHash);
+  // The public page holds a two-sided purchase to its own network. An ordinary one names its own chain there, as in Phase 0.
+  const ownStart = makePurchase(node.chain.genesisHash, true).startInput;
 
   const pubOk = await publicCheck.checkPrompt(pubPurchase.prompt, pubPurchase.own);
   assert.equal(pubOk.ok, true);
@@ -318,7 +320,8 @@ test('same purchase passes only on its own page, notice appears on own page only
   const pubIntent = await publicIntent.buildIntent(pubPurchase.startInput);
   const pubDialog = publicIntent.describeIntent(pubIntent);
   assert.equal(pubDialog.includes(OWN_NETWORK_NOTICE), false);
-  await assert.rejects(publicIntent.buildIntent(ownPurchase.startInput), { name: 'IntentMismatch', field: 'network' });
+  await assert.rejects(publicIntent.buildIntent(ownStart), { name: 'IntentMismatch', field: 'network' });
+  assert.equal((await publicIntent.buildIntent(ownPurchase.startInput)).network.chainIdentity, node.chain.genesisHash);
   const ownIntent = await ownPage.intent.buildIntent(ownPurchase.startInput);
   const ownDialog = ownPage.intent.describeIntent(ownIntent);
   assert.equal(ownDialog.split('\n')[0], OWN_NETWORK_NOTICE);
@@ -336,7 +339,7 @@ test('same purchase passes only on its own page, notice appears on own page only
   Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL(`https://portal.example/?network=own&chainIdentity=${node.chain.genesisHash}`) });
   try {
     assert.equal((await publicCheck.checkPrompt(ownPurchase.prompt, ownPurchase.own)).ok, false);
-    await assert.rejects(publicIntent.buildIntent(ownPurchase.startInput), { field: 'network' });
+    await assert.rejects(publicIntent.buildIntent(ownStart), { field: 'network' });
   } finally {
     if (prevLoc) Object.defineProperty(globalThis, 'location', prevLoc);
     else delete globalThis.location;
@@ -345,13 +348,13 @@ test('same purchase passes only on its own page, notice appears on own page only
   assert.equal((await publicCheck.checkPrompt({ ...pubPurchase.prompt, message: ownPurchase.prompt.message }, pubPurchase.own)).ok, false);
   // Purchase term does not choose the network.
   assert.equal((await publicCheck.checkPrompt({ ...pubPurchase.prompt, terms: ownPurchase.prompt.terms }, pubPurchase.own)).ok, false);
-  await assert.rejects(publicIntent.buildIntent({ ...pubPurchase.startInput, view: ownPurchase.startInput.view }), { field: 'network' });
+  await assert.rejects(publicIntent.buildIntent({ ...pubPurchase.startInput, view: ownStart.view }), { field: 'network' });
   // Saved value does not choose the network.
   const prevStore = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => node.chain.genesisHash } });
   try {
     assert.equal((await publicCheck.checkPrompt(ownPurchase.prompt, ownPurchase.own)).ok, false);
-    await assert.rejects(publicIntent.buildIntent(ownPurchase.startInput), { field: 'network' });
+    await assert.rejects(publicIntent.buildIntent(ownStart), { field: 'network' });
   } finally {
     if (prevStore) Object.defineProperty(globalThis, 'localStorage', prevStore);
     else delete globalThis.localStorage;
@@ -359,5 +362,5 @@ test('same purchase passes only on its own page, notice appears on own page only
   // Server answer does not choose the network.
   const serverPick = { ...pubPurchase.startInput, start: { ...pubPurchase.startInput.start, network: NETWORK, chainIdentity: node.chain.genesisHash, pageNetwork: ownPage.net.PAGE_NETWORK } };
   assert.equal((await publicIntent.buildIntent(serverPick)).network.chainIdentity, TP1_APPROVED_CHAIN_IDENTITY);
-  await assert.rejects(publicIntent.buildIntent({ ...ownPurchase.startInput, start: serverPick.start }), { field: 'network' });
+  await assert.rejects(publicIntent.buildIntent({ ...ownStart, start: serverPick.start }), { field: 'network' });
 });

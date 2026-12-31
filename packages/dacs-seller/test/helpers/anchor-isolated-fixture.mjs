@@ -25,12 +25,16 @@ export function memoryJournal(){const rows=new Map(),tails=new Map();return {row
 // makes its passive receipt checks over, at the endpoint `pins` names. journal and sourceJournal (optional, in memory by default).
 export async function anchorFixture({journal=memoryJournal(),sourceJournal=memoryJournal(),writer,signRpc=null,artifactKinds=['FinalityCommitmentRecord','CompositeVerificationRecord'],now=()=>1800000000000,vetMode,sleep,pins={network:'local-only',chainIdentity:'local-only'},transportBinding={},passiveSource=null}={}){
  writer??={claim:fixtureSeller.claim,sign:fixtureSeller.signBytes};
- const owner='0x'+writer.claim.slice(16),seller=writer.claim,captured=[],heldChecks=new WeakMap();
+ const owner='0x'+writer.claim.slice(16),seller=writer.claim,captured=[],heldChecks=new WeakMap(),refusedHolds=new WeakSet();
  // The write's own check, when it has one, must answer exactly true; a throw is a refusal.
- const heldApproval=request=>{const requestText=JSON.stringify(request),approvalHash=core.sha256Hex(requestText);return Object.freeze({requestText,approvalHash,revision:()=>approvalHash,release:async()=>{},finish:async()=>{}});};
+ const heldApproval=request=>{const requestText=JSON.stringify(request),approvalHash=core.sha256Hex(requestText);const hold=Object.freeze({requestText,approvalHash,revision:()=>approvalHash,keyReached:()=>controls.keyReached?controls.keyReached():refusedHolds.has(hold)?false:undefined,release:async()=>{},finish:async()=>{}});return hold;};
+ // This wallet answers a request without success only before its key, or after it kept the signed CREATE. A test of another wallet sets controls.keyReached.
+ const answerOf=async(approval,answer)=>{const told=await answer;if(approval&&told?.success===false)refusedHolds.add(approval);return told;};
  const checked=authorize=>{if(!authorize)return true;try{return authorize()===true;}catch{return false;}};
  // controls.qualify: the composition's qualification step the anchor preflights; by default it answers one fixed generation.
  // This local-only source has no TP-1 binding, so node qualification itself is tested in node-qualification.test.mjs.
+ // controls.keyReached, controls.reconcileApprovals and controls.proveUnanswered (optional): the hold's answer whether the key was
+ // reached, the policy ledger's reconciler and the proof for a wallet request that never answered.
  // controls.usedBy: the transactions the wallet's history names, by the account number each used; none by default.
  const controls={nonce:0,usedBy:new Map(),request:null,qualify:async()=>'TEST-connection-generation',reader:{read:async()=>({status:'absent'}),verifyReceipt:async()=>'indeterminate'}};
  const source={pins:{endpoint:'https://unused.invalid',...pins},demoArtifactPublication:{authority:'local',artifactKinds},transportBinding,journal:sourceJournal,withWalletNonceLock:({owner,network,chainIdentity},work)=>sourceJournal.withWalletLock(`nonce/${network}/${chainIdentity}/${owner}`,work),readRpc:async()=>({result:200,response:controls.nonce,require_reply:false,extra:null}),
@@ -41,7 +45,7 @@ export async function anchorFixture({journal=memoryJournal(),sourceJournal=memor
  // anchor's reader of recorded approvals; controls.approveRecorded (optional) the wallet's new approval of one of them, which
  // by default gives a hold. controls.evidenceResend (optional) answers whether kept payment evidence may go out again.
  const open=()=>withPassDefaults(assembleArtifactAnchor({runCreate:controls.runCreate??passThroughRunCreate,stopped:controls.stopped??(()=>false),qualify:input=>controls.qualify(input),
-  withheldReopen:Object.hasOwn(controls,'withheldReopen')?controls.withheldReopen:unreachableReopen(),sourceCapability:source,journal,buyerAccess,readNetworkInfo:controls.readNetworkInfo,approvedCreateRequests:controls.approvedCreateRequests??null,evidenceResend:controls.evidenceResend,walletFactory:()=>({getPublicAccount:()=>({address:owner}),getWriteProfile:()=>({demoArtifactPublication:{policy:DEVNET_DEMO_ARTIFACT_POLICY}}),guardsSigning:controls.guardsSigning!==false,
+  withheldReopen:Object.hasOwn(controls,'withheldReopen')?controls.withheldReopen:unreachableReopen(),sourceCapability:source,journal,buyerAccess,readNetworkInfo:controls.readNetworkInfo,approvedCreateRequests:controls.approvedCreateRequests??null,evidenceResend:controls.evidenceResend,...(controls.reconcileApprovals?{reconcileApprovals:controls.reconcileApprovals}:{}),...(controls.proveUnanswered?{proveUnanswered:controls.proveUnanswered}:{}),walletFactory:()=>({getPublicAccount:()=>({address:owner}),getWriteProfile:()=>({demoArtifactPublication:{policy:DEVNET_DEMO_ARTIFACT_POLICY}}),guardsSigning:controls.guardsSigning!==false,
   // As the operator custody wallet: approveAhead captures the request and awaits the operator's approval (controls.approval),
   // then the write's own check runs; a refusal is its answer, an acceptance a hold. The request run on that hold asks the
   // write's check again before anything is signed; a request without a hold is approved and checked in the request.
@@ -53,8 +57,8 @@ export async function anchorFixture({journal=memoryJournal(),sourceJournal=memor
    heldChecks.set(approval,authorize);return {approval};},
   request:async(request,{authorize,approval}={})=>{
    if(approval===undefined){captured.push(structuredClone(request.params[0]));await controls.approval?.(request.params[0]);}
-   if(!checked(approval===undefined?authorize:heldChecks.get(approval)))return WITHDRAWN;
-   if(controls.request)return controls.request(request.params[0]);return {success:false,error:{code:'capture-without-signing'}};}}),network:pins.network,signer:writer,now,vetMode,passiveSource},{reader:controls.reader,signRpc,...(sleep?{sleep}:{})}));
+   if(!checked(approval===undefined?authorize:heldChecks.get(approval)))return answerOf(approval,WITHDRAWN);
+   return answerOf(approval,controls.request?controls.request(request.params[0]):{success:false,error:{code:'capture-without-signing'}});}}),network:pins.network,signer:writer,now,vetMode,passiveSource},{reader:controls.reader,signRpc,...(sleep?{sleep}:{})}));
  const deadline=now()+86_400_000;
  bindCommitmentWindow(journal,()=>({agreementHash:'a'.repeat(64),agreement:{terms:{deadline}}}),now);
  const artifact=jobId=>core.signComponentArtifact({finalityCommitmentVersion:'1',jobId,agreementHash:'a'.repeat(64),listingRef:{listingId:'TEST-publication',version:1,contentHash:'b'.repeat(64)},parties:[fixtureBuyer.claim,seller],pattern:'fixed-price',createdAt:now()},core.FINALITY_COMMITMENT_SEPARATOR,{signer:seller,algorithm:'ed25519',sign:writer.sign});

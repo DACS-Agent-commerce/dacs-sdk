@@ -5,74 +5,39 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { request as httpRequest } from 'node:http';
+
 import { tmpdir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { join } from 'node:path';
 import DatabaseSync from 'better-sqlite3';
-import { canonicalize, finalizeFixedPriceAgreementContributions, fixedPriceAgreementLogicalAddress, generateCanonicalJobId, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { canonicalize, generateCanonicalJobId, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
+
 // First of the local modules: it installs the purchase-admission double, so every source module below is imported after it.
-import { agreementRequest } from '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
 
 const { commitmentFixture, paymentEvidenceFor, withoutPaymentEvidence } = await import('./helpers/commitment-fixture.mjs');
 const { KIT_TP1_VET_MODE } = await import('./helpers/seller-vet-mode.mjs');
-const { proposalForInput } = await import('./helpers/proposal-admission-fixture.mjs');
-const { NOW, buyer, fixtureRecord, seller } = await import('./helpers/protocol-fixture.mjs');
-const { agreementInput, contributionVerifier } = await import('../src/dacs/purchase-protocol.mjs');
-const { fixtureIdentityBundle } = await import('./fixtures/listings.mjs');
+
+const { NOW, seller } = await import('./helpers/protocol-fixture.mjs');
+
 const { enrollment, scriptedNode, testWalletSession } = await import('./helpers/kit-wallet-session.mjs');
-const { FIXTURE_ENDPOINT, wireBuyer } = await import('./helpers/wire-buyer.mjs');
-const { LISTING_AUTHORITY, proxyListener } = await import('./helpers/listener-host.mjs');
+const { FIXTURE_ENDPOINT } = await import('./helpers/wire-buyer.mjs');
+const { proxyListener } = await import('./helpers/listener-host.mjs');
 const { integrityRoleOf, readOnlyRoleOf } = await import('./helpers/agent-signing.mjs');
 const { hostBuyer } = await import('./helpers/host-context-client.mjs');
-const { SIGNED_BYTES, ebWorld, flush, gate, resumeSuspended } = await import('./helpers/effect-boundary-fixture.mjs');
-const { signSdkCreate } = await import('./helpers/anchor-isolated-fixture.mjs');
-const { privateDataDirectory, spyTransactionSignatures } = await import('./helpers/seller-node-wallet-world.mjs');
-const { anchorOptions, anchorSubstitute, importSpiedWalletSession } = await import('./helpers/artifact-anchor-spy.mjs');
-const { challengeWorld, watchSql } = await import('./helpers/challenge-route-fixture.mjs');
-const { JOB: CONTEXT_JOB, JOB2: CONTEXT_JOB2, contextWireWorld } = await import('./helpers/context-wire-world.mjs');
-const { SellerAgentError } = await import('../src/dacs/seller-agent.mjs');
-const { walletSessionWorld } = await import('./helpers/seller-wallet-session-world.mjs');
-const { countedKeyRoles } = await import('./helpers/counted-key-roles.mjs');
-const { inventory, killedDirectory, passOver, paymentEvidenceUnderKill, finalPauseSubcases } = await import('./helpers/effect-path-controls.mjs');
-const { LOCAL: KEY_LOCAL, discoveryPayload, testBinding: keyTestBinding, wire: wireApi } = await import('./helpers/seller-key-fixture.mjs');
-const guard = await import('../src/kit-operation-guard.mjs');
-const { SELLER_STATE_SIGNING_DOMAIN } = await import('../src/dacs/seller-durable-state.mjs');
-const { createStopCheck, killState } = await import('../src/kill-switch.mjs');
+
+const { createStopCheck } = await import('../src/kill-switch.mjs');
 const { startSellerHost } = await import('../src/host.mjs');
 const { createSellerChallengeLedger } = await import('../src/dacs/seller-challenge-ledger.mjs');
-const { WRITE_FEE_CEILING_OS } = await import('../src/dacs/effect-boundary.mjs');
+
 const { SELLER_PROFILE } = await import('../src/dacs/session-admission.mjs');
-const { createSellerCreatePass } = await import('../src/devnet-demo/create-pass.mjs');
-const { requestStop } = await import('../src/devnet-demo/stop-request.mjs');
-const { NEVER } = await import('./helpers/effect-boundary-fixture.mjs');
-const { DEFAULT_HISTORY_IO, MAX_RECORD_BYTES, createAppendOnlyLanes } = await import('../src/dacs/effect-history.mjs');
-const { WireError } = await import('@kynesyslabs/dacs/wire');
-const { MAX_SUSPENSION_RECORDS, suspensionState } = await import('../src/dacs/operation-suspension.mjs');
-const { killableListingWorld, storeOver, suspensionLines } = await import('./helpers/suspension-world.mjs');
-const { authorizedControl } = await import('./helpers/seller-publish-listing.mjs');
-const { DRIVERS, PATH_OWNERS, SUSPENDED_OPERATION, SUSPENSION_LANE, applyPowerLoss, tracedIo, uncovered } = await import('./helpers/effect-path-owners.mjs');
-const { MONOTONIC_CLOCK, TEST_PASS_SESSION, testEffectBoundary, testRunCreate } = await import('./helpers/agent-signing.mjs');
-const { signInPass } = await import('../src/devnet-demo/wallet-signature-pass.mjs');
-const { journalOverPass } = await import('./helpers/payment-evidence-test-journals.mjs');
-const { evidenceInput, sellerWalletWorld } = await import('./helpers/seller-node-wallet-world.mjs');
-const { evidenceAt, executeCounts } = await import('./helpers/effect-path-controls.mjs');
-const { PAST_LEASE_MS, resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
-const { manualApprovalFor } = await import('./helpers/seller-wallet-session-world.mjs');
+
 // A retained CREATE the source reports pending, so a read-time resend is open (as devnet-storage-write-recovery.test.mjs builds it).
-const { RETAINED_JOB, countedRunCreate, pendingCreate: retainedCreate, recoveryHost } = await import('./helpers/retained-create-recovery.mjs');
 
 const PROPOSALS = '/dacs/v1/agreements/proposals';
-const STATE = '/dacs/v1/agreements/state';
-const COMMITMENTS = DACS_SELLER_HTTP_PATHS.commitments;
-const BUYER = { claim: buyer.claim, sign: buyer.signBytes };
-const SELLER = { claim: seller.claim, sign: seller.signBytes };
-const RUNNING_AS_ROOT = process.getuid?.() === 0;
+
 const digest = (label) => createHash('sha256').update(String(label)).digest('hex');
 const jobFor = (label) => generateCanonicalJobId({ timestamp: NOW, entropy: createHash('sha256').update(String(label)).digest().subarray(0, 10) });
-const settled = (promise) => promise.then((value) => ({ value }), (error) => ({ error }));
 
 // A private data directory with the KILL controls over it.
 function killDirectory(t) {
@@ -134,47 +99,11 @@ async function killHost(t) {
     effects: () => counts.effect };
 }
 
-const post = (host, path, { method = 'POST', headers = {}, text } = {}) => new Promise((resolve, reject) => {
-  const sent = httpRequest(`${host.url}${path}`, { method, headers: { host: LISTING_AUTHORITY, ...headers } }, (res) => {
-    const chunks = [];
-    res.on('data', (chunk) => chunks.push(chunk));
-    res.on('end', () => resolve({ status: res.statusCode, header: res.headers[DACS_SELLER_HTTP_HEADER], bytes: Buffer.concat(chunks) }));
-  });
-  sent.on('error', reject);
-  sent.end(text);
-});
-const postSigned = async (host, signed) => ({ ...await post(host, signed.payload.path, { headers: { 'content-type': 'application/json', [DACS_SELLER_HTTP_HEADER]: signed.header }, text: signed.text }), payload: signed.payload });
-
 // A job whose context is admitted over the host's wire; `propose()` signs a fresh proposal request, `state()` a state read.
-async function admittedJob(w, host, label) {
-  const jobId = jobFor(label);
-  const body = await w.f.proposal(host, jobId);
-  const { agreementHash } = body.transportIdentity;
-  const buyerWire = await wireBuyer({ buyer: BUYER, seller: SELLER, listingPin: host.listingPin, clock: () => NOW });
-  const verify = (answer) => buyerWire.authentication(() => null).verifyResponse(answer.payload, { header: answer.header, status: answer.status, responseBytes: answer.bytes });
-  return { jobId, verify,
-    propose: () => buyerWire.signRequest(PROPOSALS, body, { jobId, agreementHash }),
-    state: (stateJob = jobId) => buyerWire.signRequest(STATE, { transportIdentity: { jobId: stateJob, buyer: buyer.claim, seller: seller.claim, agreementHash } }, { jobId: stateJob, agreementHash }),
-    // The read of the job's whole Agreement identity: once the proposal is answered, it carries the seller's co-signature.
-    cosignedState: () => buyerWire.signRequest(STATE, { transportIdentity: body.transportIdentity }, { jobId, agreementHash }),
-    // The signed request that asks the seller to commit the job: an effect route, whose commitment CREATE the anchor retains.
-    commit: () => buyerWire.signRequest(COMMITMENTS, { jobId }, { jobId, agreementHash }),
-    // The buyer's anchoring of the Agreement both parties signed, which the commit route needs; `answer` is the seller's proposal answer.
-    anchorAgreement: async (answer) => {
-      const agreement = await finalizeFixedPriceAgreementContributions(body.proposal.plan, [body.proposal.buyerContribution, JSON.parse(answer.bytes).contribution], contributionVerifier);
-      w.f.controls.agreement = fixtureRecord(fixedPriceAgreementLogicalAddress(agreement.jobId), agreement, buyer);
-    } };
-}
-const refusalOf = (answer) => JSON.parse(answer.bytes).error;
+
 // A signed proposal for a job whose context the host never admitted: a new purchase.
-async function newProposal(host, listing, jobId) {
-  const body = await proposalForInput(agreementInput({ jobId, listing, buyerBundle: fixtureIdentityBundle(buyer, NOW), generatedAt: NOW }), seller.claim);
-  const buyerWire = await wireBuyer({ buyer: BUYER, seller: SELLER, listingPin: host.listingPin, clock: () => NOW });
-  return buyerWire.signRequest(PROPOSALS, body, { jobId, agreementHash: body.transportIdentity.agreementHash });
-}
 
 // Each stop cut needs a CREATE with its approval recorded and the confirmation wait elapsed.
-const pendingCreate = (t, stopped, options) => retainedCreate(t, stopped, { ...options, resendDue: true });
 
 // ---------------------------------------------------------------- the challenge ledger
 
@@ -282,109 +211,33 @@ test('KILL created after the early stop check and before the ledger transaction:
 });
 
 // The stop check that answers open the first time it is read and creates KILL right after: the route's own early check, then the ledger's.
-function openOnceThenKill(stop) {
-  const hook = { reads: 0, check: null };
-  hook.check = () => { const answer = stop.isStopped(); hook.reads++; if (hook.reads === 1) stop.createKill(); return answer; };
-  return hook;
-}
-
 
 // The wallet session's own runCreate, finalized over `stopped`: the effect boundary and pass a composed anchor runs its resend in.
-async function composedRunCreate(t, stopped) {
-  const world = await walletSessionWorld(t);
-  await world.finalize(stopped);
-  return world.port.runCreate;
-}
 
-const ANCHOR_METHODS = ['publish', 'read', 'readRetained', 'retainedSignedCreate', 'hasIntent', 'verifyReceipt', 'reconcileApprovals'];
 // The port's own `artifactAnchor`, the handle the host is given, after the host's stages finalized the port over the host's stop
 // check for `directory`. The anchor the port composes there keeps the composition's runCreate and stop check; its source, journal and
 // wallet are a `pendingCreate` fixture's, so a retained CREATE eligible for a resend is read through the port. `anchorStop`
 // wraps the stop check the anchor itself reads; the port's pass keeps the composition's own.
-async function portAnchorOverPendingCreate(t, { anchorStop = (stopped) => stopped } = {}) {
-  const { createSellerWalletSession: spiedPort } = await importSpiedWalletSession();
-  const directory = privateDataDirectory(t), kill = join(directory, 'KILL');
-  const p = await pendingCreate(t, () => false);
-  const composed = [];
-  anchorSubstitute.build = (options) => {
-    composed.push(options);
-    p.w.controls.stopped = anchorStop(options.stopped);
-    p.w.controls.runCreate = countedRunCreate(options.runCreate, p.counts);
-    // Finalize before exposing the retained fixture to read-time recovery.
-    return { ...Object.fromEntries(ANCHOR_METHODS.map((name) => [name, (...args) => p.w.open()[name](...args)])), reconcileApprovals: async () => {} };
-  };
-  try {
-    const world = await walletSessionWorld(t, { directory, createPort: spiedPort });
-    await world.finalize(createStopCheck(directory));
-    assert.equal(composed.length, 1, 'the port composed its anchor once, at finalize');
-    return { p, read: (authorizeResend = async () => true) => world.port.artifactAnchor.readRetained(p.input, { resend: true, authorizeResend }),
-      createKill: () => writeFileSync(kill, ''), removeKill: () => rmSync(kill, { force: true }) };
-  } finally {
-    anchorSubstitute.build = null;
-  }
-}
 
 // ---------------------------------------------------------------- operation suspensions
 
-const SUSPENDED = { code: 'seller_stopped', cause: 'operation_suspended' };
 // The suspension items of `dataDirectory` as [operationId, state, cause, boundary, acknowledged], in operation id order.
-const suspensionRows = async (dataDirectory, options) => (await suspensionState(dataDirectory, options))
-  .map(({ operationId, state, cause, boundary, acknowledged }) => [operationId, state, cause, boundary, acknowledged]).sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+
 // A host step's refusal as the client's effect gate passes it on: the same code, with the original as its cause.
-const gateWrapped = (error) => Object.assign(new Error('TEST the effect gate refused; nothing was signed or sent'), { code: error.code, cause: error });
-const statesOf = async (history, lane) => (await history.read(lane)).map((record) => record.state);
+
 // Lets queued work and file I/O run until `done()` holds, at most `turns` event-loop turns; not a sleep.
-const until = async (done, turns = 200) => { for (let turn = 0; turn < turns && !done(); turn += 1) await flush(); };
+
 // Suspension filesystem steps whose record publication fails while `failing` is set.
-function failingPublish() {
-  const control = { failing: true, attempts: 0 };
-  control.io = { ...DEFAULT_HISTORY_IO, publish: async (...args) => {
-    control.attempts += 1;
-    if (control.failing) throw Object.assign(new Error('TEST EIO'), { code: 'EIO' });
-    return DEFAULT_HISTORY_IO.publish(...args);
-  } };
-  return control;
-}
+
 // Every file under `<dataDirectory>/effects` outside the suspensions, by path relative to `dataDirectory`, with its bytes.
-function effectFiles(dataDirectory) {
-  const files = new Map();
-  const walk = (directory) => {
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      const path = join(directory, entry.name);
-      if (!entry.isDirectory()) files.set(relative(dataDirectory, path), readFileSync(path));
-      else if (entry.name !== 'suspensions') walk(path);
-    }
-  };
-  walk(join(dataDirectory, 'effects'));
-  return files;
-}
 
 // A suspension record as a lane file holds it, without `seq`, `lane` and `operationId`, which writeLane adds.
-const SUSPENSION_RECORD = Object.freeze({ state: 'suspended', cause: 'seller_stopped', boundary: 'EB2', observedAt: 1_780_000_000_000 });
-const resumedRecord = (of) => ({ state: 'resumed', of, requestHash: 'e'.repeat(64) });
-// Writes `records` (record objects, or raw text) as the lane of `operationId` (or the given `lane`) under `dataDirectory`; returns its path.
-function writeLane(dataDirectory, operationId, records, lane = sha256Hex(operationId)) {
-  const path = join(dataDirectory, 'effects', 'suspensions', lane);
-  mkdirSync(path, { recursive: true });
-  records.forEach((record, index) => writeFileSync(join(path, `${String(index + 1).padStart(8, '0')}.json`),
-    typeof record === 'string' ? record : `${canonicalize({ seq: index + 1, lane, operationId, ...record })}\n`));
-  return path;
-}
-const testEio = () => Object.assign(new Error('TEST EIO'), { code: 'EIO' });
 
-const OTHER_JOB = '01ARZ3NDEKTSV4RRFFQ69G5FAV';
+// Writes `records` (record objects, or raw text) as the lane of `operationId` (or the given `lane`) under `dataDirectory`; returns its path.
+
 // `p`'s retained CREATE replaced by its intent's own CREATE with `edit(op)` applied to the CREATE's operation, signed again with the
 // same key and kept as the issued intent's CREATE.
-async function retainEdited(p, edit) {
-  const row = await p.w.journal.get(p.publicationKey);
-  const transaction = structuredClone(row.transaction);
-  edit(transaction.content.data[1]);
-  const signedTransaction = await signSdkCreate(transaction);
-  await p.w.sourceJournal.put(`source/${RETAINED_JOB}`, { stage: 'signed', hash: signedTransaction.hash, signedTransaction });
-  await p.w.journal.put(p.publicationKey, { ...row, hash: signedTransaction.hash });
-}
-const recoveryRows = (p) => [...p.w.journal.rows.keys()].filter((key) => key.startsWith('demo/recovery/'));
 
 // In a phase of the shipped wallet path, the index of the wallet's own stop check before the gate's: the phase's last four stop reads
 // are the kit's refresh and approval hold, then its final stop check and approval hold again.
-const walletStopIndex = (trace, phase) => trace.finalStopIndex(phase) - 4;
+

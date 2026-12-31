@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { savedEvaluationFor } from '../src/dacs/seller-context-route.mjs';
-import { JOB, JOB2, contextWireWorld } from './helpers/context-wire-world.mjs';
+import { JOB2, contextWireWorld } from './helpers/context-wire-world.mjs';
 
 /** The world with the reader the host uses, in place of the helper's made-up evaluation. */
 function withSavedEvaluation(w) {

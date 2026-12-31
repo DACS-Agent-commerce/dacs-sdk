@@ -50,7 +50,13 @@ test('saved seller answers are stable across process restarts', async t => {
       assert.equal(result.replies[index].vet.code, error === 'party_vet_non_pass' ? error : invalid);
     }
   });
-  for (const reader of ['payment', 'context', 'begin', 'bootstrap', 'identity', 'end', 'commitment']) {
+  // An ordinary order shows what phase 0 shows: the saved code and message themselves.
+  await t.test('an ordinary order reads the saved code and message unchanged', () => {
+    for (const [index, [{ status, error, message = '' }]] of cases.entries()) {
+      for (const reader of ['ordinaryPayment', 'ordinaryBegin']) assert.deepEqual(result.replies[index][reader], { ...(error !== undefined && { code: error }), message, details: { status } });
+    }
+  });
+  for (const reader of ['payment', 'context', 'bootstrap', 'identity', 'end', 'commitment']) {
     await t.test(reader + ' reads the saved refusal as a plain code and a fixed sentence', () => {
       for (const [index, [{ status }, code]] of cases.entries()) {
         const reply = result.replies[index][reader], message = 'the seller refused this request: ' + code;

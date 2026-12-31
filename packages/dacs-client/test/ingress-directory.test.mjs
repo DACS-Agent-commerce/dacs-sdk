@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { canonicalize, contentHash, encodeAddressSegment, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
-import { example as sharedExample, examples as sharedExamples, rules as sharedRules } from '../../../test/ingress/cases/v1/stand-in.mjs';
+import { example as sharedExample, examples as sharedExamples, rules as sharedRules } from '../../../test/ingress/cases/v2/stand-in.mjs';
 import {
   ALL_PRODUCERS,
   NO_CANONICAL_OUTPUT_CASES,
@@ -106,7 +106,7 @@ function createWorld({
     if (blockNumber === 0) return jsonResponse(genesisBlock(PIN));
     return jsonResponse({ result: 500, response: 'no block' });
   };
-  const directory = createDirectoryClient({ origin: DIRECTORY, fetchImpl: directoryFetchImpl });
+  const directory = createDirectoryClient({ origin: DIRECTORY, fetchImpl: directoryFetchImpl, twoSided: true });
   const chain = {
     rpcOrigin: RPC,
     network: 'testnet',
@@ -118,7 +118,9 @@ function createWorld({
       return storage;
     },
   };
-  const verifier = createListingVerifier({ directory, chain, now });
+  // These answers are the two-sided ones; the caller names the kind of its order in each check.
+  const listings = createListingVerifier({ directory, chain, now });
+  const verifier = { verify: (query) => listings.verify({ partyCheck: 'two-sided', ...query }) };
   const readOnly = createReadOnlyListingVerifier({
     directoryOrigin: DIRECTORY,
     rpcUrl: RPC,
@@ -127,6 +129,7 @@ function createWorld({
     directoryFetchImpl,
     chainFetchImpl,
     now,
+    twoSided: true,
   });
   return { directory, verifier, readOnly };
 }
@@ -146,6 +149,13 @@ function assertErrorHidesName(error, forbidden, label) {
 
 function refusedError(promise) {
   return promise.then(() => assert.fail('expected a refusal'), (error) => error);
+}
+
+async function assertReadOnlyRefusal(readOnly, item) {
+  const error = await refusedError(readOnly.verify(coordinates));
+  assert.ok(error instanceof ReadOnlyListingError, item.title);
+  assert.equal(error.reason, 'listing_directory_unavailable', item.title);
+  assertErrorHidesName(error, item.found, `readOnly/${item.title}`);
 }
 
 const ONE_MIB = 1_048_576;
@@ -277,11 +287,7 @@ test('a row that names a source of trust is refused and the name is not repeated
     assert.equal(verified.payee, undefined, item.title);
     assert.equal(verified.validity, undefined, item.title);
     assertNameAbsent(verified, item.found, `verifier/${item.title}`);
-
-    const roErr = await refusedError(w.readOnly.verify(coordinates));
-    assert.ok(roErr instanceof ReadOnlyListingError, item.title);
-    assert.equal(roErr.reason, 'listing_directory_unavailable', item.title);
-    assertErrorHidesName(roErr, item.found, `readOnly/${item.title}`);
+    await assertReadOnlyRefusal(w.readOnly, item);
   }
 
   const activeExample = sharedExample('directory.row/active-valid');
@@ -360,11 +366,7 @@ test('a page that names a source of trust beside its rows is refused whole', asy
     assert.equal(verifyErr.message, 'directory listings response is malformed', item.title);
     assert.equal(verifyErr.member, 'authority-member', item.title);
     assertErrorHidesName(verifyErr, item.found, `verifier/${item.title}`);
-
-    const roErr = await refusedError(w.readOnly.verify(coordinates));
-    assert.ok(roErr instanceof ReadOnlyListingError, item.title);
-    assert.equal(roErr.reason, 'listing_directory_unavailable', item.title);
-    assertErrorHidesName(roErr, item.found, `readOnly/${item.title}`);
+    await assertReadOnlyRefusal(w.readOnly, item);
   }
 });
 
@@ -457,6 +459,10 @@ test('a detail with an added member fails against the row and the chain copy', a
   assert.equal(trueFailed.includes('directory-detail-hash-matches-summary'), true);
   assert.equal(trueFailed.includes('chain-readback-equals-directory-detail'), true);
   assert.deepEqual({ price: withTrueRow.price, payee: withTrueRow.payee, validity: withTrueRow.validity }, { price: null, payee: null, validity: null });
+  // An ordinary check of the same answers keeps the fields Phase 0 reported beside the failed checks.
+  const ordinary = await createWorld({ detail: tamperedDetail }).verifier.verify({ ...coordinates, partyCheck: undefined });
+  assert.equal(ordinary.transactable, false);
+  assert.deepEqual([ordinary.price?.amount, typeof ordinary.payee, ordinary.validity], ['2.5', 'string', listing.validity]);
 
   const withChangedHashRow = await createWorld({
     pageBody: { listings: [goodRow({ contentHash: contentHash(tamperedDetail) })] },

@@ -29,7 +29,7 @@ import { KIT_OPERATION_GUARD } from '../../dacs-seller/src/kit-operation-guard.m
 import { OperationError } from '../src/client-errors.mjs';
 import { createBuyerDirectedVet, directedVetMark, directedVetRows } from '../src/dacs/buyer-directed-vet.mjs';
 import { PURCHASE_ADMISSION } from '../src/dacs/purchase-admission-state.mjs';
-import { PURCHASE_STATE_SCHEMA } from '../src/purchase-state-schema.mjs';
+import { TWO_SIDED_PURCHASE_SCHEMA as PURCHASE_STATE_SCHEMA } from '../src/purchase-state-schema.mjs';
 import { createSqlitePurchaseStore } from '../src/seams/purchase-store-not-wired.mjs';
 import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
 

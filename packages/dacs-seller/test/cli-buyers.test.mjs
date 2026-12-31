@@ -20,13 +20,28 @@ redirectImport({ from: publication, target: '/src/cli/listing-publish-effects.mj
   replacement: asModule(`export * from '${new URL('../src/cli/listing-publish-effects.mjs', import.meta.url)}';
     export function openListingPublication() { throw new Error('before signing'); }`) });
 
-// Start reads the links of the published Listing once its host runs; a test may change the stored Listing right before.
-const linksRead = globalThis[Symbol.for('TEST links read')] = { before() {} };
+// A two-sided start reads the links of the published Listing once its host runs; a test may change the stored Listing right before.
+const linksRead = globalThis[Symbol.for('TEST links read')] = { count: 0, before() {} };
 redirectImport({ from: '/src/cli/start.mjs', target: '/src/cli/status.mjs',
   replacement: asModule(`import { domainLinks as read } from '${new URL('../src/cli/status.mjs', import.meta.url)}';
-    export const domainLinks = (...given) => { globalThis[Symbol.for('TEST links read')].before(); return read(...given); };`) });
+    export const domainLinks = (...given) => { const links = globalThis[Symbol.for('TEST links read')]; links.count++; links.before(); return read(...given); };`) });
+// The same start command as the two-sided build has it, over the ordinary host: only what the command itself prints and checks differs.
+// The release values that build asks for at its start are not in this world.
+const twoSidedStart = '?two-sided=/src/cli/start.mjs';
+redirectImport({ from: twoSidedStart, target: '/src/host.mjs',
+  replacement: asModule(`export * from '${new URL('../src/host.mjs', import.meta.url)}';
+    export const KIT_TP1_VET_MODE = 'counterparty';
+    export const startSellerHost = (...given) => globalThis[Symbol.for('TEST start host')](...given);`) });
+redirectImport({ from: twoSidedStart, target: '/src/dacs/two-sided-release.mjs', replacement: asModule('export const assertTwoSidedStart = async () => {};') });
 
-const { runStartOver } = await import('./helpers/cli-start-run.mjs');
+const { hostStarts, runStartOver } = await import('./helpers/cli-start-run.mjs');
+const { startSellerHost } = await import('../src/host.mjs');
+globalThis[Symbol.for('TEST start host')] = (...args) => {
+  const call = { args };
+  hostStarts.push(call);
+  return call.result = startSellerHost(...args);
+};
+const { runStart: runTwoSidedStart } = await import('../src/cli/start.mjs' + twoSidedStart);
 const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
 const { T0 } = await import('./helpers/seller-node-wallet-world.mjs');
 const { adoptedStageFields, completeConfig, publishedCreate, scriptedNode, signedListing, sink, writeConfig } = await import('./helpers/listing-publish-world.mjs');
@@ -274,17 +289,31 @@ const undated = [
   { host: 'later.example.com', recordedAt: Number.MAX_SAFE_INTEGER },
 ];
 
-test('start warns about old domain links and the running seller sees each list change', async t => {
+// Only a two-sided start asks for these.
+const clock = { clockUncertaintyMs: 0, maxFutureSkewMs: 1 };
+async function worldWithOldLinks(t, added = {}) {
   const claims = links.map(claimOf);
-  const world = await purchaseWorld(t, { claims, config: config => ({ ...config, credentialAges: { all: 7 }, ownCredentials: claims.map(({ ref }) => ref) }) });
-  const dir = world.dataDirectory;
-  writeFileSync(join(dir, 'domain-links.json'), JSON.stringify([...links, ...undated]));
-  const { host, stdout, outcome } = await runStartOver(t, world);
+  const world = await purchaseWorld(t, { claims, config: config => ({ ...config, ...added, credentialAges: { all: 7 }, ownCredentials: claims.map(({ ref }) => ref) }) });
+  writeFileSync(join(world.dataDirectory, 'domain-links.json'), JSON.stringify([...links, ...undated]));
+  return world;
+}
+
+test('a two-sided start warns about old domain links', async t => {
+  const { host, stdout, outcome } = await runStartOver(t, await worldWithOldLinks(t, clock), { run: runTwoSidedStart });
   if (!host) throw (await outcome).error;
   assert.match(stdout.text, /public origin: .+\nwarning: Your domain link for d76/);
   assert.match(stdout.text, /Accept credential checks up to 7 days old/);
   checkNotices(stdout.text);
   for (const { host: name } of undated) assert.ok(stdout.text.includes(`couldn't read when ${name} was linked`));
+});
+
+test('an ordinary start prints only its two addresses, as in Phase 0, and the running seller sees each list change', async t => {
+  const world = await worldWithOldLinks(t), dir = world.dataDirectory;
+  linksRead.count = 0;
+  const { host, stdout, outcome } = await runStartOver(t, world);
+  if (!host) throw (await outcome).error;
+  assert.equal(stdout.text, `listening: ${host.url}\npublic origin: ${host.publicOrigin}\n`);
+  assert.equal(linksRead.count, 0);
   await checkAccess(t, dir);
   for (const path of [...Object.values(DACS_SELLER_HTTP_PATHS), ...Object.values(DACS_SELLER_SESSION_PATHS)]) {
     const reply = await fetch(new URL(path, host.url), { method: 'POST', headers: { 'content-type': 'application/json' },
@@ -294,11 +323,11 @@ test('start warns about old domain links and the running seller sees each list c
   assert.equal((await list(dir)).out, empty);
 });
 
-test('start says that the links of its published Listing cannot be read', async t => {
-  const world = await purchaseWorld(t, { claims: links.map(claimOf) });
+test('a two-sided start says that the links of its published Listing cannot be read', async t => {
+  const world = await purchaseWorld(t, { claims: links.map(claimOf), config: config => ({ ...config, ...clock }) });
   linksRead.before = () => writeFileSync(publishedFile(world.dataDirectory), '{');
   t.after(() => { linksRead.before = () => {}; });
-  const { host, stdout, outcome } = await runStartOver(t, world);
+  const { host, stdout, outcome } = await runStartOver(t, world, { run: runTwoSidedStart });
   if (!host) throw (await outcome).error;
   assert.match(stdout.text, /public origin: .+\nwarning: The domain links in your published Listing could not be read, so their age is not known\.\n/);
   assert.doesNotMatch(stdout.text, /Your domain link/);
@@ -322,9 +351,10 @@ test('status warns about old domain links from the published Listing', async t =
   assert.match(await status(fresh), /domain-links: ok\n {2}d91\.example\.com/);
   assert.doesNotMatch(await status(fresh), /Your domain link/);
   for (const host of ['d1', 'd2']) assert.match(await status(noDate), new RegExp(`${host}\\.example\\.com unknown This program couldn't read when`));
-  for (const dir of [without, directory(t)]) assert.match(await status(dir), /domain-links: none/);
+  for (const dir of [without, directory(t)]) assert.doesNotMatch(await status(dir), /domain-links/);
   writeFileSync(publishedFile(old), '{');
-  assert.match(await status(old), /domain-links: unreadable\{listing_records_disagree\}/);
+  // Without readable rows an ordinary seller's report has no such section.
+  assert.doesNotMatch(await status(old), /domain-links/);
   assert.equal(calls, 0);
 });
 
@@ -347,9 +377,9 @@ test('status warns about old domain links from the daily check', async t => {
   writeFileSync(file, JSON.stringify([{ ...link(91), recordedAt: T0 }]));
   assert.doesNotMatch(await status(), /Your domain link/);
   rmSync(file);
-  assert.match(await status(), /domain-links: none/);
+  assert.doesNotMatch(await status(), /domain-links/);
   writeFileSync(file, '{');
-  assert.match(await status(), /domain-links: unreadable\{/);
+  assert.doesNotMatch(await status(), /domain-links/);
   assert.equal(calls, 0);
 });
 

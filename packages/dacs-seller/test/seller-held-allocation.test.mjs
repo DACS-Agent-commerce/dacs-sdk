@@ -41,8 +41,9 @@ test('a held allocation keeps its session while startup and both cleanup passes 
   ends.set(local, 1);
   ends.set(afterCheck, 2);
   await timers.at(-1)();
-  // Each terminal observation is read again inside the release transaction.
-  assert.deepEqual(observed, [local, local, afterCheck, afterCheck, afterCheck]);
+  // A terminal observation is reused in its release transaction. The
+  // nonterminal first observation of afterCheck still needs a second pass.
+  assert.deepEqual(observed, [local, afterCheck, afterCheck]);
   for (const id of [local, afterCheck]) assert.equal(allocation(id).state, 'released');
   await timers.at(-1)();
   assert.deepEqual(snapshot(), original);

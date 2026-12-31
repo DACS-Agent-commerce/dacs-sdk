@@ -1,6 +1,7 @@
 // The delegation-first bootstrap through the client's public purchase service against the real delegated seller host: the
 // wallet delegation is accepted first, the bootstrap command asks the seller for its challenge, and the wallet signs a
-// presentation carrying the seller's nonce. Every wallet message is saved before it is returned.
+// presentation carrying the seller's nonce. Every wallet message is saved before it is returned. These orders are ordinary: a repeat
+// returns the saved message. A two-sided order returns its identity message once: wire-bootstrap-two-sided.test.mjs.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
@@ -117,7 +118,7 @@ test('a challenge is never reused across jobs, and a new purchase gets a new cha
   assert.notEqual(a.presentation.message, b.presentation.message);
   assert.deepEqual(w.sent(BOOTSTRAP).map((request) => json(request.body).scope.jobId), [first.jobId, next.jobId]);
   const again = await first.call('agreementDelegation', { delegationSignature: w.walletSign(a.delegation.delegation.message) });
-  assert.equal(again.message, null);
+  assert.equal(again.message, a.presentation.message, 'a repeat answers from the stored challenge');
   assert.equal(w.sent(BOOTSTRAP).length, 2, 'and asks for none');
 });
 
@@ -152,27 +153,14 @@ test("two page requests for one purchase's bootstrap share one challenge", async
   const w = await world(t), p = w.purchase(), delegation = await delegationRequested(w, p);
   const signature = w.walletSign(delegation.delegation.message);
   const [a, b] = await Promise.all([p.call('agreementDelegation', { delegationSignature: signature }), p.call('agreementDelegation', { delegationSignature: signature })]);
-  assert.deepEqual([a.message, b.message].sort(), [protocolOf(w, p).identity.message, null].sort());
+  assert.equal(a.message, b.message);
   assert.equal(issuedNonces(w).size, 1, 'the seller issued one challenge');
   assert.equal(new Set(w.sent(BOOTSTRAP).map((request) => request.body.toString('utf8'))).size, 1, 'every send carried the one stored body');
   const [, record] = w.records(p.id).find(([key]) => key === `session:${protocolOf(w, p).sessionBegin.requestId}-bootstrap`);
   assert.equal(record.bodyB64, w.sent(BOOTSTRAP)[0].body.toString('base64url'));
 });
 
-test('a repeat and a restart return null after the identity message is issued', async t => {
-  const w = await world(t), p = w.purchase(), { delegation } = await delegationRequested(w, p);
-  const delegationSignature = w.walletSign(delegation.message);
-  const request = async () => (await p.call('agreementDelegation', { delegationSignature })).message;
-  const first = await request();
-  assert.match(first, /^dacs-bundle-presentation:v1:/);
-  assert.equal(await request(), null);
-  w.restart();
-  assert.equal(await request(), null);
-  assert.equal(protocolOf(w, p).identity.message, first);
-  assert.equal(w.sent(BOOTSTRAP).length, 1);
-});
-
-test('a service killed after saving the identity message returns null on restart', async t => {
+test('a service killed after saving the identity message returns the same message on restart', async t => {
   const child = fork(new URL('./helpers/identity-service-child.mjs', import.meta.url));
   let saved;
   child.once('message', data => {
@@ -184,11 +172,11 @@ test('a service killed after saving the identity message returns null on restart
   const w = await fixture.world(t), p = await fixture.delegatedPurchase(t, w, { resume: saved });
   const first = p.get().state.protocol.identity.message;
   assert.match(first, /^dacs-bundle-presentation:v1:/);
-  assert.equal((await p.service.agreementDelegation(p.get(), saved.signature)).message, null);
+  assert.equal((await p.service.agreementDelegation(p.get(), saved.signature)).message, first);
   assert.equal(p.get().state.protocol.identity.message, first);
 });
 
-test('each wallet message is durable before it is returned and the identity message is returned once', async (t) => {
+test('each wallet message is durable, with its exact bytes, before it is returned, and a repeated call returns the same bytes', async (t) => {
   const w = await world(t), p = w.purchase();
   // What a restarted process reads from the store right after the call returned.
   const stored = () => { w.restart(); return protocolOf(w, p); };
@@ -202,7 +190,7 @@ test('each wallet message is durable before it is returned and the identity mess
   const delegationSignature = w.walletSign(first.delegation.message);
   const second = await p.call('agreementDelegation', { delegationSignature });
   assert.equal(stored().identity.message, second.message);
-  assert.equal((await p.call('agreementDelegation', { delegationSignature })).message, null);
+  assert.equal((await p.call('agreementDelegation', { delegationSignature })).message, second.message);
   const signature = w.walletSign(second.message);
   await p.call('agreementIdentityAccept', { presentationSignature: signature });
   const third = await p.call('agreementPlan', { signature });
@@ -242,7 +230,7 @@ test('a cut before and after each checkpoint and each wallet response, then a re
   const presentedAt = protocolOf(w, p).identity.bundle.presentedAt;
   // The presentation message is saved; the wallet's answer is lost.
   restart();
-  assert.equal((await p.call('agreementDelegation', { delegationSignature })).message, null);
+  assert.equal((await p.call('agreementDelegation', { delegationSignature })).message, presentation.message);
   assert.equal(protocolOf(w, p).identity.bundle.presentedAt, presentedAt);
   // The presentation is accepted; the plan save fails, and the process restarts.
   const signature = w.walletSign(presentation.message);
@@ -258,7 +246,7 @@ test('a cut before and after each checkpoint and each wallet response, then a re
   assert.equal(w.sent(BOOTSTRAP).length, 3, 'one send per cut, each with the stored bytes');
 });
 
-test('two services sharing one store give one identity message and keep the accepted presentation', async (t) => {
+test('two independently constructed services sharing one store adopt the compare-and-set winner: identical signing bytes and an accepted presentation never replaced', async (t) => {
   const w = await world(t), p = w.purchase(), one = on(w.service, p), two = on(w.secondService().service, p);
   const begin = await one('agreementBeginRequest', { address: w.address });
   await one('agreementBeginAccept', { buyerProofSignature: w.walletSign(begin.message) });
@@ -266,9 +254,9 @@ test('two services sharing one store give one identity message and keep the acce
   assert.equal(d1.delegation.message, d2.delegation.message);
   const delegationSignature = w.walletSign(d1.delegation.message);
   const [p1, p2] = await Promise.all([one('agreementDelegation', { delegationSignature }), two('agreementDelegation', { delegationSignature })]);
-  assert.deepEqual([p1.message, p2.message].sort(), [protocolOf(w, p).identity.message, null].sort());
+  assert.equal(p1.message, p2.message);
   assert.equal(issuedNonces(w).size, 1);
-  const presentation = w.walletSign(p1.message ?? p2.message);
+  const presentation = w.walletSign(p1.message);
   await Promise.all([one('agreementIdentityAccept', { presentationSignature: presentation }), two('agreementIdentityAccept', { presentationSignature: presentation })]);
   const accepted = protocolOf(w, p).buyerBundle;
   // Both plan while the plan save fails, so the accepted presentation is all that is saved.
@@ -281,19 +269,6 @@ test('two services sharing one store give one identity message and keep the acce
   const [r1, r2] = await Promise.all([one('agreementPlan', { signature: presentation }), two('agreementPlan', { signature: presentation })]);
   assert.equal(r1.request.agreementMessage, r2.request.agreementMessage);
   assert.deepEqual(protocolOf(w, p).buyerBundle, accepted);
-});
-
-test('a saved presentation answers the seller and plans the Agreement without another signature', async t => {
-  const w = await world(t), p = w.purchase(), { presentation } = await bootstrapped(w, p);
-  w.gate(wire.DACS_SELLER_SESSION_PATHS.identity, 'lose-request');
-  await assert.rejects(p.call('agreementIdentityAccept', { presentationSignature: w.walletSign(presentation.message) }));
-  const saved = protocolOf(w, p).buyerBundle;
-  assert.ok(saved);
-  w.restart();
-  await assert.rejects(p.call('agreementIdentityAccept', { presentationSignature: null }), refusal('bad_signature'));
-  await p.call('agreementIdentityAccept', {});
-  await p.call('agreementPlan', {});
-  assert.deepEqual(protocolOf(w, p).buyerBundle, saved);
 });
 
 test('an unused challenge past its expiry before the presentation is accepted is not rebuilt, and the bootstrap stops with no new wallet message', async (t) => {

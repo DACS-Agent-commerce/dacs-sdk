@@ -7,7 +7,7 @@ const selection = { accountId: 'local:TEST-wallet', walletAddress: 'TEST-wallet'
   seller: 'TEST-seller', protocol: 'dacs-sr2-wallet-agreement', publicEndpoint: 'https://seller.example.com', idempotencyKey: 'TEST-key' };
 const retained = { accountId: selection.accountId, operationId: 'pur_0123456789ABCDEF', token: 'TEST-token',
   operation: { status: 'approved', state: { protocol: { stage: 'seller-committed' } }, terms: {
-    buyer: { wallet: selection.walletAddress }, network: 'testnet', domain: { chainIdentity: 'TEST-chain' }, price: { amountOs: '1' } } } };
+    protocol: { partyCheck: 'two-sided' }, buyer: { wallet: selection.walletAddress }, network: 'testnet', domain: { chainIdentity: 'TEST-chain' }, price: { amountOs: '1' } } } };
 
 for (const [label, guard, count] of [
   ['absent', undefined, 0],

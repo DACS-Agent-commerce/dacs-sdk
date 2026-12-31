@@ -20,10 +20,8 @@ export default class SellerDatabase extends DatabaseSync {
 
   prepare(sql) {
     const statement = super.prepare(sql);
-    statement.pluck = () => ({ get: (...args) => {
-      const row = statement.get(...args);
-      return row && Object.values(row)[0];
-    } });
+    const first = row => row && Object.values(row)[0];
+    statement.pluck = () => ({ get: (...args) => first(statement.get(...args)), all: (...args) => statement.all(...args).map(first) });
     return statement;
   }
 

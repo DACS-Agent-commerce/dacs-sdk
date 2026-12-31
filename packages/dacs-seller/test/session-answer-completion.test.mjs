@@ -1,4 +1,3 @@
-import { saveTwoSidedOrder } from './helpers/saved-two-sided-order.mjs';
 // The seller's read-only role signs the committed status and body on each call. The session store keeps the first proof.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -7,9 +6,13 @@ import { fileURLToPath } from 'node:url';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_FORMAT } from '@kynesyslabs/dacs/wire';
 import { verifySessionAnswer } from '../../dacs-client/src/dacs/session-answer-proof.mjs';
-import { jobOf, privateDirectory, withDatabase } from './helpers/delegated-custody-fixture.mjs';
+import { loadRecoveryStart } from './helpers/seller-recovery-profile.mjs';
+import { saveTwoSidedOrder } from './helpers/saved-two-sided-order.mjs';
 import { walletFor, verifiesUnder } from './helpers/seller-key-fixture.mjs';
-import { ENDPOINT, NOW, PATHS, buyer, pendingIdentity, requestBytesOf, reservedBegin, seller, sessionAnswerWorld, signSessionAnswer } from './helpers/session-answer-world.mjs';
+
+await loadRecoveryStart();
+const { jobOf, privateDirectory, withDatabase } = await import('./helpers/delegated-custody-fixture.mjs');
+const { ENDPOINT, NOW, PATHS, buyer, pendingIdentity, requestBytesOf, reservedBegin, seller, sessionAnswerWorld, signSessionAnswer } = await import('./helpers/session-answer-world.mjs');
 
 const { SESSION_ANSWER_DOMAIN } = await import('../src/seller-key.mjs');
 const { setKitOperationGuardForTest } = await import('../src/kit-operation-guard.mjs');
@@ -105,14 +108,15 @@ function stageBeginRefusal(w, { requestId, requestBytes }, jobId) {
     status: 422, code: 'context_scope_invalid', message: w.answers.REFUSAL_MESSAGES.context_scope_invalid, expectedRevision: jobId === null ? null : 1, lease: w.lease });
 }
 
-test('a refusal with no saved scope stays pending without a signature', async (t) => {
+test('a refusal with no saved scope is signed by an ordinary host and stays pending at a two-sided one', async (t) => {
   const w = await sessionAnswerWorld(t);
   const requestId = 'TEST-refusal-1', requestBytes = requestBytesOf(requestId, null);
   stageBeginRefusal(w, { requestId, requestBytes }, null);
   const before = stored(w, requestId);
-  await assert.rejects(w.complete(PATHS.begin, requestId, requestBytes), UNAVAILABLE);
+  await assert.rejects(w.complete(PATHS.begin, requestId, requestBytes, true), UNAVAILABLE);
   assert.equal(w.roles.counts.readOnly, 0);
   assert.deepEqual(stored(w, requestId), before);
+  verify(await w.complete(PATHS.begin, requestId, requestBytes), { requestId, requestBytes }, NOW, PATHS.begin);
 });
 
 test('an admitted begin refusal is signed under the binding alone and completed like a success', async (t) => {
@@ -366,8 +370,24 @@ function sessionCounts(w) {
     .map((table) => db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n));
 }
 
-test('missing and nonnumeric delegation ends withhold all associated answers', async (t) => {
+test('an ordinary answer is signed and replayed as saved, without a check of its saved ends', async (t) => {
+  const w = await sessionAnswerWorld(t), id = await pendingIdentity(w), end = NOW + 2 * 86_400_000;
+  for (const [value, time] of [['unreadable', NOW], [null, end]]) {
+    withDatabase(w.path, (db) => db.prepare('UPDATE seller_delegated_answers SET delegation_expires_at = ? WHERE requestId = ?').run(value, id.requestId));
+    w.clock.time = time;
+    const answer = await completeIdentity(w, id), signs = w.roles.counts.readOnly, before = stored(w, id.requestId);
+    verify(answer, id, NOW);
+    assert.deepEqual(await completeIdentity(w, id), answer);
+    assert.equal(w.roles.counts.readOnly, signs, 'a completed answer is returned without a new signature');
+    assert.deepEqual(stored(w, id.requestId), before);
+  }
+  saveTwoSidedOrder(w.custody.internals.db, id.jobId, w.clock.time);
+  await assert.rejects(completeIdentity(w, id), UNAVAILABLE);
+});
+
+test('missing and nonnumeric delegation ends withhold all associated answers of a two-sided order', async (t) => {
   const w = await sessionAnswerWorld(t), { jobId } = await pendingIdentity(w);
+  saveTwoSidedOrder(w.custody.internals.db, jobId, w.clock.time);
   const signs = w.roles.counts.readOnly;
   for (const value of [null, 'unreadable']) {
     withDatabase(w.path, (db) => db.prepare('UPDATE seller_delegated_answers SET delegation_expires_at = ? WHERE route IN (?, ?)')

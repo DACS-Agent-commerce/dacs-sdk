@@ -1,3 +1,4 @@
+import { ordersForReview } from './helpers/order-review.mjs';
 // A wallet transaction number (nonce) that a confirmed transaction of this wallet used is not handed to its next payment. Two native
 // Agreement purchases of one wallet meet at nonce 2: an earlier one whose payment holds it, and the next one, approved,
 // whose handoff works from a node answer given before that payment landed. The purchase service, protocol, stores, wallet
@@ -16,8 +17,8 @@ const { createPurchaseService, PURCHASE_TERMINAL_STATUSES } = await import('../s
 const { createSqlitePurchaseStore, PAID_WRITE_FEE_CEILING_OS } = await import('../src/index.mjs');
 const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transactions.mjs');
 
-const [H1, H2, H3] = ['a1', 'b2', 'c3'].map((byte) => byte.repeat(32));
-const ALTERNATE_KEY = `0x${'d4'.repeat(32)}`, OTHER_CHAIN = 'e5'.repeat(32);
+const [H1, H2] = ['a1', 'b2', 'c3'].map((byte) => byte.repeat(32));
+const  OTHER_CHAIN = 'e5'.repeat(32);
 const STALE_NONCE = 1, USED_NONCE = 2;
 const refused = (code) => (error) => error?.code === code;
 
@@ -46,7 +47,13 @@ async function openWorld(t, { cancelled = true, slotProof = false } = {}) {
   const earlier = reserve(w, next, 'TEST-earlier');
   if (cancelled) {
     assert.equal((await w.service.cancel({ accountId: w.accountId, operationId: earlier.operationId })).cancelled, true);
-    await w.service.acknowledgePaidOrders({ operationId: next.operationId, token: next.token, operationIds: [earlier.operationId] });
+    // A checked cancellation with no payment evidence is absent from the review.
+    // The buyer cannot acknowledge the old ID against that empty list.
+    const reviewed = ordersForReview(w, next.operationId);
+    assert.deepEqual(reviewed, []);
+    await assert.rejects(w.service.acknowledgePaidOrders({
+      operationId: next.operationId, token: next.token, operationIds: [earlier.operationId],
+    }, reviewed), { code: 'open_paid_order', details: { openPaidOrders: [] } });
   }
   return { w, next, earlier };
 }
@@ -98,38 +105,19 @@ async function assertHandoffIssued(w, next, during) {
 }
 
 // The cancelled purchase's hash used the number, and a later read of it found nothing.
-async function usedThenUnread(t) {
-  const world = await openWorld(t), { w, earlier } = world;
-  lands(w, earlier, H1, NOT_A_PAYMENT);
-  await read(w, earlier, H1);
-  lands(w, earlier, H1, TRANSIENT['the chain is unavailable']);
-  await read(w, earlier);
-  lands(w, earlier, H2);
-  return world;
-}
-const assertCorrectionRefused = async (w, earlier) => {
-  await assert.rejects(read(w, earlier, H2), refused('hash_conflict'));
-  assert.equal(saved(w, earlier).reportedTxHash, H1);
-  assert.equal(saved(w, earlier).verifiedAt, null);
-};
-
-const BRANCHES = { 'a settlement': [{ cancelled: false }, {}, 'verified'], 'a mismatch': [{ cancelled: false }, MISMATCH, 'mismatch_unproven'],
-  'a mismatch on a cancelled purchase': [{}, MISMATCH, 'mismatch_unproven'], 'a transfer that already settled another purchase': [{ owned: true }, {}, 'mismatch_unproven'] };
 
 // The shipped store creates purchases only; the older service kept its listing publications in the same tables.
-const publicationHandoff = (w, next) => {
+const publicationHandoff = (w, next, status = 'publication_handoff') => {
   const older = createOperationStore({ db: w.db, handoffSecret: 'TEST-'.repeat(8) }), { terms, expiresAt } = w.operation(next);
-  const { operation } = older.createIdempotent({ accountId: w.accountId, kind: 'listing_publication', idempotencyKey: 'TEST-publication', request: {}, status: 'publication_handoff', terms, termsHash: 'f'.repeat(64), expiresAt });
+  const { operation } = older.createIdempotent({ accountId: w.accountId, kind: 'listing_publication', idempotencyKey: 'TEST-publication', request: {}, status, terms, termsHash: 'f'.repeat(64), expiresAt });
   w.coordinates.save({ operationId: operation.id, kind: 'storage-create', network: 'testnet', from: w.wallet.address, nonceFence: STALE_NONCE, expectedNonce: USED_NONCE, target: `stor-${'0'.repeat(40)}`, payload: {} });
+  return operation;
 };
 
 // The purchase service whose source proves that `purchase`'s own signed payment, or every purchase's when none is named, can never run.
-const provenService = (w, purchase) => w.serviceWith({ ...w.compose({ withStop: false }).protocol, nativeIntentsSupersededBy: async (operation) => (!purchase || operation.id === purchase.operationId ? [H2] : null) }, { withStop: false });
-const failTransition = (w, status) => w.db.exec(`CREATE TEMP TRIGGER test_failure BEFORE UPDATE OF status ON operations WHEN NEW.status = '${status}' BEGIN SELECT RAISE(ABORT, 'TEST-storage-failure'); END`);
 
 const DIFFERENCES = { 'at another number': [{ nonce: USED_NONCE + 1 }], 'on another network': [{ network: 'TEST-network' }], 'on another chain': [{ chainIdentity: OTHER_CHAIN }],
   'that already ended': [...PURCHASE_TERMINAL_STATUSES].map((status) => ({ status })) };
-
 
 const { NO_PAYMENT_REQUEST } = await import('../src/dacs/unpaid-closing.mjs');
 
@@ -142,7 +130,6 @@ async function assertNothingSignedOrHandedOut(w, purchase) {
   const journal = await w.durable.entries();
   assert.deepEqual(journal.filter(([, row]) => row?.nonce === USED_NONCE || row?.state === 'signed'), []);
 }
-
 
 for (const [label, answer] of Object.entries(TRANSIENT)) {
   for (const slotProof of [true, false]) {
@@ -174,7 +161,7 @@ for (const [label, answer] of Object.entries(TRANSIENT)) {
   });
 }
 
-test('another hash reported after a used number is not recorded as having used it, refuses an unsigned replacement, and still accepts the saved signed payment', async (t) => {
+test('another hash reported after a used number is not recorded as having used it, and the saved signed payment can still take its place', async (t) => {
   const { w, next, earlier } = await openWorld(t), owner = reserve(w, next, 'TEST-owner');
   await assertNothingSignedOrHandedOut(w, earlier);
   const { hash } = await w.sendRecorded(owner);
@@ -185,11 +172,11 @@ test('another hash reported after a used number is not recorded as having used i
   assert.equal(otherRead.verification.outcome, 'mismatch_unproven');
   assert.deepEqual([statusOf(w, earlier), saved(w, earlier).reportedTxHash, saved(w, earlier).verifiedAt, w.sends()], ['cancelled', null, null, 0]);
   assert.equal(saved(w, earlier).observation.slotConsumed, true);
-  // Only the purchase's own saved signed payment can be attached to it.
-  const before = snapshot(w, earlier), usesBefore = usesOf(w, earlier), sendsBefore = w.sends();
+  // A pending hash used no number, so it can still be corrected.
   lands(w, earlier, H2, { observation: { status: 'pending' } });
-  await assert.rejects(read(w, earlier, H2), refused('hash_conflict'));
-  assert.deepEqual([snapshot(w, earlier), usesOf(w, earlier), w.sends()], [before, usesBefore, sendsBefore]);
+  await read(w, earlier, H2);
+  assert.deepEqual([statusOf(w, earlier), saved(w, earlier).observation.txHash, saved(w, earlier).observation.slotConsumed, saved(w, earlier).verifiedAt, w.sends()],
+    ['cancelled', H2, false, null, 0]);
   const own = (await w.sendRecorded(earlier)).hash;
   lands(w, earlier, own, { observation: { status: 'pending' } });
   const ownRead = await read(w, earlier, own);
@@ -205,6 +192,7 @@ test('a listing publication in publication_uncertain at the same number stays as
   lands(w, earlier, hash, { observation: { sourceDisposition: 'included' } });
   assert.equal((await read(w, earlier, hash)).operation.status, 'settled_verified');
   assert.deepEqual(snapshot(w, { operationId: pub.id }), pubBefore);
+  await w.service.acknowledgePaidOrders({ operationId: next.operationId, token: next.token, operationIds: [earlier.operationId] }, ordersForReview(w, next.operationId));
   w.chain.getAddressNonce = async () => USED_NONCE;
   const retried = await w.service.prepareHandoff({ operationId: next.operationId, token: next.token });
   assert.equal(retried.payload.content.nonce, USED_NONCE + 1);

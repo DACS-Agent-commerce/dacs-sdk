@@ -11,6 +11,8 @@ const wallet = { address, signHex(value) {
   return row.signedTransaction.signature.data;
 } };
 const w = await retainedLaneWorld({ after() {} }, standIns, { existing: { directory, wallet }, fileBacked: true });
+const { readbackService } = await import('../helpers/saved-two-sided-handoff.mjs');
+w.service = readbackService(w);
 const intent = intentFor({ hash }), row = await w.durable.get(intent), lane = laneFor(row);
 w.chainNonce = row.nonce;
 w.node.set({ operationId }, { hash, content: row.signedTransaction.content });

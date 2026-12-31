@@ -31,7 +31,7 @@ test('a failed last payment read keeps the exact delivery until a successful rea
   const kept = await journal.readSignedProjection(first);
   journal.close();
   journal = open();
-  for (let n = 0; n < 2; n++) assert.equal((await ask('resume', first, lost)).status, 'pending');
+  for (let n = 0; n < 2; n++) await assert.rejects(ask('resume', first, lost), { name: 'Error', message: 'transfer changed' });
   assert.deepEqual(sends, []);
   assert.equal(reads, 3);
   assert.equal((await ask('resume', first, async () => { reads++; })).txHash, kept.hash);

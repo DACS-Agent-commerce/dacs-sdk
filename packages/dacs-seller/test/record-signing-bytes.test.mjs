@@ -97,7 +97,8 @@ test('only a Listing draft can be offered for a Listing signature', t => {
 });
 
 test('repeated wrong records leave the next valid Listing draft signable', () => {
-  const { signature, ...draft } = records.Listing;
+  const draft = { ...records.Listing };
+  delete draft.signature;
   const incomplete = structuredClone(draft);
   delete incomplete.offering;
   for (let attempt = 0; attempt < 2; attempt++) {

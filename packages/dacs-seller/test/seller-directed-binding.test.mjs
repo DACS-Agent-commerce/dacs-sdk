@@ -14,14 +14,17 @@ test('a retained buyer answer reaches the SDK copy check after restart, without 
   const dir = mkdtempSync(join(tmpdir(), 'seller-bind-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const stop = new Error('stop after the seller signature');
-  const first = await openJoin(dir, 'create', { saved(row) { if (row?.signature) throw stop; } });
+  let finishing = false;
+  const first = await openJoin(dir, 'create', { saved(row) { if (finishing && row?.signature) throw stop; } });
   const scope = { jobId, seller: seller.claim, buyer: buyer.claim, payee: seller.address,
     price: purchaseSupport(LISTING).price, listingPin: PIN };
   let input, peer, own;
   try {
     const { bundle } = await first.decide();
     input = { scope: { ...scope, generatedAt: NOW }, buyerIdentityBundle: bundle };
+    finishing = true;
     await assert.rejects(first.finish(), error => error === stop);
+    finishing = false;
     own = signedRecord(await first.saved());
     assert.equal(own.evaluatedParty, buyer.claim);
     assert.equal(own.signature.signer, seller.claim);

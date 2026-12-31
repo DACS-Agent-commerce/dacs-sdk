@@ -20,7 +20,7 @@ const REAL_NOW = Date.now;
  * the origin to give the client, a real connector that reaches it, that connector's `resolveHost` and
  * `request` dependencies, and `seen` (`requests`, `connections`). Everything closes when the test ends.
  */
-export async function startHttpsSeller(t, respond, { host = SELLER_HOST } = {}) {
+export async function startHttpsSeller(t, respond, { host = SELLER_HOST, startHint = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'seller-https-rig-'));
   const pki = createLoopbackTestCa(root);
   const seen = { requests: [], connections: 0, sockets: new Set() };
@@ -40,7 +40,7 @@ export async function startHttpsSeller(t, respond, { host = SELLER_HOST } = {}) 
   const request = (options, callback) => https.request({ ...options, ca: pki.ca,
     lookup: (_host, lookupOptions, done) => (lookupOptions.all ? done(null, [{ address: '127.0.0.1', family: 4 }]) : done(null, '127.0.0.1', 4)) }, callback);
   const resolveHost = async () => [PUBLIC_ADDRESS];
-  const connector = createSellerHttpsConnector({ resolveHost, request });
+  const connector = createSellerHttpsConnector({ resolveHost, request }, { startHint });
   return { origin: `https://${host}:${server.address().port}`, connector, resolveHost, request, seen };
 }
 

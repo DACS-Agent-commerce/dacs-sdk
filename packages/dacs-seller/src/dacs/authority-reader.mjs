@@ -1,7 +1,7 @@
 // The seller kit's production TP-1 authority reader, the wire's `readAuthority`. It reads its sources on every call, takes no
 // fence, lock or signer, and keeps no state between calls.
 import { canonicalize, isCanonicalJobId } from '@kynesyslabs/dacs';
-import { DACS_SELLER_DISCOVERY_FORMAT, TESTNET_PROFILE_TP1, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_DISCOVERY_FORMAT, TESTNET_PROFILE_TP1, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION, savedOrderKind } from '@kynesyslabs/dacs/wire';
 
 // A retained context admission row in one of these states relates its buyer to its job on its own.
 const GRANTING_STATES = Object.freeze(['intent', 'admitted', 'running']);
@@ -21,7 +21,8 @@ export async function currentEnrollment(participantImplementations, peer, { sess
   return { claim: peer, profile: entry.profile, modules: entry.modules };
 }
 
-function requireInputs({ connectionAuthority, identityRecord, claim, listingPin, bootstrap, retainedJob, participantImplementations }) {
+function requireInputs({ connectionAuthority, identityRecord, claim, listingPin, bootstrap, retainedJob, savedProfile, participantImplementations }) {
+  if (savedProfile !== undefined && typeof savedProfile !== 'function') throw new TypeError('savedProfile must be a function');
   if (typeof connectionAuthority !== 'function') throw new TypeError('connectionAuthority is required as a function');
   if (['chainIdentity', 'pinVersion'].some((member) => typeof identityRecord?.[member] !== 'string')) throw new TypeError('identityRecord is required');
   if (typeof claim !== 'string') throw new TypeError('claim is required as a string');
@@ -32,7 +33,9 @@ function requireInputs({ connectionAuthority, identityRecord, claim, listingPin,
 }
 
 /**
- * Returns the seller's `Tp1AuthorityReader` for `bindTp1Profile` and every later wire check. Inputs, all required:
+ * Returns the seller's `Tp1AuthorityReader` for `bindTp1Profile` and every later wire check. The optional input
+ * `savedProfile(jobId)` answers the profile saved for a job, or null: a saved ordinary order names the seller under that
+ * profile, every other job and discovery under this build's. The other inputs, all required:
  * `connectionAuthority(scope)` (the session's connection reader, asked only the connection scope), the SDK-approved
  * `identityRecord`, the seller's `claim` and current `listingPin`, `bootstrap.current(jobId)` (the calling request's scope or
  * null), `retainedJob(jobId)` (the job's context admission row or null) and `participantImplementations.entriesFor(claim,
@@ -45,12 +48,18 @@ function requireInputs({ connectionAuthority, identityRecord, claim, listingPin,
  */
 export function createSellerAuthorityReader(inputs = {}) {
   requireInputs(inputs);
-  const { connectionAuthority, identityRecord, claim, listingPin, bootstrap, retainedJob, participantImplementations } = inputs;
+  const { connectionAuthority, identityRecord, claim, listingPin, bootstrap, retainedJob, savedProfile = () => null, participantImplementations } = inputs;
   const pinText = canonicalize(listingPin);
   // The seller's own entry, built from the record and the wire's constants as `bindTp1Profile` builds `binding.profile`.
   const ownEntry = () => ({ claim, profile: { id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION,
     chainIdentity: identityRecord.chainIdentity, pinVersion: identityRecord.pinVersion,
     ...(TP1_PROFILE_REVISION === 'TP-1' ? {} : { recordWrites: TESTNET_PROFILE_TP1.recordWrites }) }, modules: { ...TESTNET_PROFILE_TP1.tuple } });
+  // The same for one job: the profile saved for an ordinary order decides, never the build.
+  const jobEntry = (jobId) => {
+    const own = ownEntry(), saved = savedProfile(jobId);
+    const build = TP1_PROFILE_REVISION === 'TP-1' ? own.profile : { ...own.profile, modules: own.modules };
+    return savedOrderKind(saved, build) === 'ordinary' ? { ...own, profile: { ...saved } } : own;
+  };
 
   // The job's scope on this call: the request's own bootstrap scope, else a retained row that still grants; null when nothing
   // relates a buyer to the job.
@@ -76,7 +85,7 @@ export function createSellerAuthorityReader(inputs = {}) {
     if (participants.length !== 2 || !participants.includes(claim) || peer === undefined) return [];
     const buyer = await readParticipantEvidence({ claim: peer, sessionId, signal });
     if (buyer === null) return [];
-    return participants.map((asked) => (asked === claim ? ownEntry() : buyer));
+    return participants.map((asked) => (asked === claim ? jobEntry(sessionId) : buyer));
   }
 
   // The participants are read first and the connection last, so a connection closed or replaced during the participant read

@@ -21,7 +21,7 @@ const { fixtureListing } = await import('../../packages/dacs-seller/test/fixture
 const { LOCAL, bindFixture } = await import('../../packages/dacs-client/test/fixtures/tp1-authority-reader.mjs');
 const { readOnlyBoundary } = await import('../../packages/dacs-client/test/helpers/read-only-boundary.mjs');
 const client = path => import('../../packages/dacs-client/src/' + path);
-const { PURCHASE_STATE_SCHEMA } = await client('purchase-state-schema.mjs');
+const { TWO_SIDED_PURCHASE_SCHEMA: PURCHASE_STATE_SCHEMA } = await client('purchase-state-schema.mjs');
 const { createSqlitePurchaseStore } = await client('seams/purchase-store-not-wired.mjs');
 const { createPurchaseOperations } = await client('host/purchase-ops.mjs');
 const { composePurchaseChecks } = await client('host/purchase-checks.mjs');
@@ -186,7 +186,8 @@ export async function world(t, { jobId = defaultJob, lostRecord = false, sellerF
         verifier: { verify: assert.fail }, challenges: {}, config: { demAmountEncoding: 'os-string', publicOrigin: 'https://portal.invalid' },
         purposes: { APPROVE_PURCHASE: 'test' }, paymentInclusionMarginMs: 180000 });
       const portal = { operationId: w.id, token: ops.handoffTokenFor(w.id) };
-      w.plan = () => w.service.agreementPlan(portal);
+      // An ordinary buyer hands in the identity signature with the plan request, as in Phase 0. A two-sided order uses the saved one.
+      w.plan = () => w.service.agreementPlan({ ...portal, ...(ordinary && { signature: buyer.signHex(identity.message) }) });
       w.submit = agreementSignature => w.service.agreementSubmit({ ...portal, agreementSignature });
       w.text = () => w.protocol.signRequest(w.get());
       w.step = (save, options) => w.protocol.twoSidedStep(w.get(), save, options);

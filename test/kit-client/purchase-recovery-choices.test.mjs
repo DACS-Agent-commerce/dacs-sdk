@@ -5,50 +5,65 @@ import { readFileSync, rmSync, writeSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import test, { mock } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { TESTNET_PROFILE_TP1 } from '@kynesyslabs/dacs/wire';
 import '../../packages/dacs-client/test/helpers/wire-client-fixture.mjs';
+import { ordersForReview } from '../../packages/dacs-client/test/helpers/order-review.mjs';
 import { installRetainedReadbackStandIns } from '../../packages/dacs-client/test/helpers/retained-native-readback-stand-ins.mjs';
 
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld } = await import('../../packages/dacs-client/test/helpers/retained-native-lane-world-two-sided.mjs');
+const { buildNativeTransferPayload } = await import('../../packages/dacs-client/src/dacs/wallet-transactions.mjs');
+const { nativeWalletLaneKey } = await import('../../packages/dacs-client/src/wallet/devnet-native-transport.mjs');
+const { HANDED_TO_WALLET } = await import('../../packages/dacs-client/src/dacs/unpaid-closing.mjs');
 const { withTransaction } = await import('../../packages/dacs-client/src/dacs/transfer-record.mjs');
 const { OperationError } = await import('../../packages/dacs-client/src/index.mjs');
 const { bindHostStop, hostStopSourceOf } = await import('../../packages/dacs-client/src/host-stop.mjs');
 
-const A = 'a1'.repeat(32), B = 'b2'.repeat(32);
+// The purchase's own signed transfer and another one of the same wallet, as the journal keeps them. A is the hash of the first.
+const OWN = 'own', OTHER = 'other';
+let A;
 const warning = '; this step wrote and sent nothing, and the payment may have been sent: do not pay again';
-const mismatch = "the wallet's payment cannot be recovered: the journal holds no issued transfer for the saved pointer" + warning;
+const held = 'The payment may have been sent and remains on hold because ';
+const mismatch = held + 'the complete saved payload needs confirmation. Please do not pay again. Check the wallet history for ';
+const onePayload = "the wallet's payment cannot be recovered from the journal: the claim read failed" + warning;
 const evidence = "the wallet's payment cannot be recovered from the journal: the purchase's own records show a sign of a payment" + warning;
-const unreadable = "the wallet's payment cannot be recovered from the journal: the journal could not be read" + warning;
+const unreadable = held + 'the journal could not be read. Please do not pay again.';
 const rejected = "the wallet's payment cannot be recovered: the readback already rejected the transfer the journal holds" + warning;
 const shared = "the wallet's payment cannot be recovered: another purchase of this wallet may own the same transfer, so the journal does not show whose payment it holds" + warning;
 const invalid = "the wallet's payment cannot be recovered: the journal returned an unreadable recovery answer" + warning;
-const recovered = { txHash: A, source: 'retained-native-journal' };
+const RECOVERED = 'retained-native-journal';
+const VERIFIED_AT_HELP = 'Your wallet reported a transaction. Waiting for the configured Demos RPC node to report it included (call verify_deal).';
 const guidance = {
-  payment_handoff: 'The exact transfer was handed to your wallet once. Confirm it there; the portal reports the result. It is only read back from now on and never handed out again.',
-  broadcast_reported: 'Your wallet reported a transaction. Waiting for the configured Demos RPC node to report it included (call verify_deal).',
-  payment_uncertain: 'The payment is unresolved. Retry is blocked; provide the transaction hash from your wallet history to verify_deal.',
+  payment_handoff: 'The payment was handed to your wallet once. If the page got no answer, open it again to look for this payment. Do not pay again.',
+  // The guard went out for these payments, so the status names the possible send until the chain shows the transfer.
+  broadcast_reported: 'The payment is unresolved. Retry is blocked because it may have been sent. Use verify_deal to check the original payment.',
+  payment_uncertain: 'The payment outcome is uncertain. This wallet stays locked for new purchases here until the payment is resolved. Check this purchase and your wallet. Do not pay again.',
   settled_verified: 'paid, delivery not confirmed yet; do not pay again (the seller has not confirmed the delivery; ask again later)',
 };
 
+// The blocks of these tests come before the network's rule for signed results, so a payment needs no proof of its result.
+const purchaseChecks = { finalResultFrom: 'not-active' };
+
 const choices = [
-  { name: 'saved hash with portal source', pointer: 'portal', journal: A, reads: 0, pending: true },
-  { name: 'saved hash matches the journal', pointer: 'saved', journal: A, reads: 1, pending: true, attach: true },
-  { name: 'saved hash differs from the journal', pointer: 'saved', journal: B, reads: 1, refusal: mismatch },
+  { name: 'saved hash with portal source', pointer: 'portal', journal: OWN, reads: 0, pending: true },
+  { name: 'saved hash matches the journal', pointer: 'saved', journal: OWN, reads: 1, pending: true, attach: true },
+  { name: 'saved hash differs from the journal', pointer: 'saved', journal: OTHER, reads: 1, refusal: mismatch },
   { name: 'saved hash with no journal transfer', pointer: 'saved', reads: 1, refusal: evidence },
   { name: 'saved hash with unreadable journal', pointer: 'saved', journal: 'unreadable', reads: 1, refusal: unreadable },
-  { name: 'no hash and no journal transfer', reads: 3 },
-  { name: 'journal transfer without a saved hash', journal: A, reads: 1, pending: true, attach: true },
-  { name: 'journal transfer with a rejected pointer', pointer: 'rejected', journal: A, reads: 1, refusal: rejected },
+  { name: 'no hash and no journal transfer', reads: 4 },
+  { name: 'journal transfer without a saved hash', journal: OWN, reads: 1, pending: true, attach: true },
+  { name: 'journal transfer with a rejected pointer', pointer: 'rejected', journal: OWN, reads: 1, refusal: rejected },
   { name: 'no hash with unreadable journal', journal: 'unreadable', reads: 1, refusal: unreadable },
-  { name: 'already verified payment', pointer: 'verified', journal: A, reads: 0 },
-  { name: 'two purchases and a saved hash without a source', other: true, pointer: 'saved', journal: A, reads: 1, refusal: shared },
-  { name: 'two purchases and no saved hash', other: true, journal: A, reads: 1, refusal: shared },
-  { name: 'two purchases and a saved portal source', other: true, pointer: 'portal', journal: A, reads: 0, pending: true },
-  { name: 'two purchases and no journal transfer', other: true, reads: 3 },
+  { name: 'already verified payment', pointer: 'verified', journal: OWN, reads: 0 },
+  { name: 'two purchases and a saved hash without a source', other: true, pointer: 'saved', journal: OWN, reads: 1, refusal: shared },
+  { name: 'two purchases and no saved hash', other: true, journal: OWN, reads: 1, refusal: shared },
+  { name: 'two purchases and a saved portal source', other: true, pointer: 'portal', journal: OWN, reads: 0, pending: true },
+  { name: 'two purchases and no journal transfer', other: 'another time', reads: 4 },
   { name: 'no journal answer', invalidAnswer: true, reads: 0, refusal: invalid },
   { name: 'an unknown journal status', invalidAnswer: true, answer: { status: 'unknown' }, reads: 0, refusal: invalid },
   { name: 'an invalid issued hash', invalidAnswer: true, answer: { status: 'issued', hash: 'bad' }, reads: 0, refusal: invalid },
-  { name: 'a verification time on a reported transfer', pointer: 'portal', verifiedAt: true, journal: A, reads: 0 },
+  { name: 'a verification time on a reported transfer', pointer: 'portal', verifiedAt: true, journal: OWN, reads: 0 },
+  { name: 'two purchases with one payload and no journal transfer', other: true, reads: 1, refusal: onePayload },
 ];
 
 // Compare all purchase tables and journal rows across process boundaries without passing their contents to the runner.
@@ -60,16 +75,50 @@ function pending(w) {
   w.node.answer(A, { observation: { status: 'pending', txHash: A }, body: { hash: A, status: 'pending' } });
 }
 
+// These recovery answers belong to a two-sided order; an ordinary order keeps its Phase 0 recovery. New two-sided
+// purchases are switched off here, so the approved handoff is saved as an earlier process left it.
+async function handedOff(w, key, timestamp = w.clock) {
+  const p = await w.seedCommitted(key, { twoSided: true, status: 'approved', seedOrder({ protocol }) {
+    protocol.wireProfile = { ...protocol.wireProfile, revision: w.binding.profile.revision, modules: TESTNET_PROFILE_TP1.tuple };
+  } });
+  const { terms: { buyer, seller, price, network }, state: { protocol } } = w.operation(p);
+  const nonceFence = p.createNonce, expectedNonce = nonceFence + 1;
+  const payload = buildNativeTransferPayload({ from: buyer.wallet, to: seller.payee, amountOs: price.amountOs,
+    timestamp, nonce: expectedNonce, encoding: 'os-string' });
+  const { payloadHash } = w.coordinates.save({ operationId: p.operationId, kind: 'dem-transfer', network, from: buyer.wallet,
+    target: seller.payee, amountOs: price.amountOs, nonceFence, expectedNonce, payload });
+  w.ops.transition(p.operationId, 'approved', 'payment_handoff', {
+    state: { protocol: { ...protocol, paymentRequest: HANDED_TO_WALLET } }, data: { nonceFence, expectedNonce, payloadHash },
+  });
+  return { ...p, expectedNonce };
+}
+
+// The lane row, then the intent row, in the exact shape the native transport saves for a sent payment.
+async function keepSent(w, { hash, content, signature }) {
+  const { source } = w.native;
+  const row = { stage: 'broadcast-accepted', hash, nonce: content.nonce, networkBinding: await source.observeBinding(),
+    signedTransaction: { hash, content, signature, status: '', blockNumber: null } };
+  await w.durable.put(nativeWalletLaneKey(source.pins, content.from), row);
+  await w.durable.put(`devnet/native-transfer/${hash}`, row);
+}
+
 async function seed(w, choice) {
-  const other = choice.other && await w.handOff('TEST-earlier');
+  const other = choice.other && await handedOff(w, 'TEST-earlier', choice.other === 'another time' ? w.clock - 1 : w.clock);
   if (other) w.ops.transition(other.operationId, 'payment_handoff', 'cancelled');
-  const p = await w.issue('TEST-recovery-choice');
+  const p = await handedOff(w, 'TEST-recovery-choice');
+  if (other) await w.service.acknowledgePaidOrders({ operationId: p.operationId, token: p.token, operationIds: [other.operationId] },
+    ordersForReview(w, p.operationId));
+  await w.service.nativePaymentLane(p);
   if (other) {
     const transfer = ({ network, from, expectedNonce, target, amountOs }) => ({ network, from, expectedNonce, target, amountOs });
     assert.notEqual(other.operationId, p.operationId);
     assert.deepEqual(transfer(w.coordinates.get(other.operationId)), transfer(w.coordinates.get(p.operationId)));
   }
-  if (choice.journal === A || choice.journal === B) await w.sendRecorded(p, { hash: choice.journal });
+  const own = w.signedTransfer(p);
+  A = own.hash;
+  if (choice.journal === OWN) await keepSent(w, own);
+  const another = w.signedTransfer(p, { timestamp: w.clock + 1 });
+  if (choice.journal === OTHER) await keepSent(w, another);
   if (choice.pointer === 'saved') {
     assert.equal(w.coordinates.reportHash(p.operationId, A), true);
   } else if (choice.pointer === 'portal') {
@@ -86,14 +135,15 @@ async function seed(w, choice) {
     w.node.answer(A, { observation, body });
     assert.equal((await w.reportPortal(p, A)).verification.outcome, 'pointer_rejected');
   } else if (choice.pointer === 'verified') {
-    w.node.set(p, { hash: A, mode: 'executed' });
-    assert.equal((await w.reportPortal(p, A)).verification.outcome, 'verified');
+    w.node.set(p, { ...own, mode: 'executed' });
+    const { verification } = await w.reportPortal(p, A);
+    assert.equal(verification.outcome, 'verified', JSON.stringify(verification));
   }
-  if (choice.cuts) w.node.set(p, { hash: A, mode: 'executed' });
+  if (choice.cuts) w.node.set(p, { ...own, mode: 'executed' });
   return {
     ...(choice.cuts ? { transaction: w.native.transaction, journal: await w.durable.entries() } : {}),
     existing: { directory: w.directory, wallet: { address: w.wallet.address } },
-    operationId: p.operationId, key: p.key, chainNonce: w.chainNonce,
+    hash: A, another: another.hash, operationId: p.operationId, key: p.key, chainNonce: w.chainNonce,
     agreements: [...standIns.agreements], commitments: [...standIns.commitments],
   };
 }
@@ -112,10 +162,10 @@ function assertState(w, p, choice, attached) {
   assert.equal(events('protocol_native_wallet_guard_issued').length, 1);
   assert.deepEqual(events('pointer_rejected').map(({ txHash }) => txHash), choice.pointer === 'rejected' ? [A] : []);
   const portal = verified || choice.pointer === 'portal' || choice.pointer === 'rejected';
-  assert.deepEqual(events('broadcast_reported'), attached ? [recovered] : portal ? [{ txHash: A, source: 'portal' }] : []);
+  assert.deepEqual(events('broadcast_reported'), attached ? [{ txHash: A, source: RECOVERED }] : portal ? [{ txHash: A, source: 'portal' }] : []);
   const { next, protocol: { payment, paymentRecovery } } = w.service.status(w.accountId, p.operationId, p.token);
-  assert.equal(next, guidance[status]);
-  if (verified && !choice.awaitingTransfer) assert.deepEqual({ payment, paymentRecovery }, w.receiptsFor(p, A, attached ? recovered.source : 'portal'));
+  assert.equal(next, choice.verifiedAt ? VERIFIED_AT_HELP : guidance[status]);
+  if (verified) assert.deepEqual({ payment, paymentRecovery }, w.receiptsFor(p, A, attached ? RECOVERED : 'portal'));
   else assert.deepEqual([payment, paymentRecovery], [undefined, undefined]);
 }
 
@@ -151,15 +201,16 @@ async function recheck(w, choice, saved) {
       calls++;
       return choice.answer;
     },
-  }, hostStopSourceOf(w.protocol)));
+  }, hostStopSourceOf(w.protocol)), { purchaseChecks });
   const answer = service.protocolRecheck({ operationId, token: p.token });
   if (choice.refusal) {
     await assert.rejects(answer, (error) => {
       assert.ok(error instanceof OperationError);
       assert.equal(error.code, 'payment_recovery_uncertain');
-      assert.equal(error.message, choice.refusal);
-      assert.deepEqual(error.details, [evidence, unreadable].includes(choice.refusal) ? { operationId } : undefined);
-      assert.deepEqual(error.cause, choice.refusal === unreadable ? new Error('TEST-entries-failed') : undefined);
+      assert.equal(error.message, choice.refusal === mismatch ? `${mismatch}${saved.another}.` : choice.refusal);
+      assert.deepEqual(error.details, [mismatch, evidence, unreadable, onePayload].includes(choice.refusal) ? { operationId } : undefined);
+      if (choice.refusal === onePayload) assert.equal(error.cause.code, 'outcome_unknown');
+      else assert.deepEqual(error.cause, choice.refusal === unreadable ? new Error('TEST-entries-failed') : undefined);
       return true;
     });
   } else {
@@ -169,17 +220,20 @@ async function recheck(w, choice, saved) {
       assert.equal(verification.outcome, 'awaiting_inclusion');
       assert.equal(verification.txHash, A);
       assert.equal(w.coordinates.get(operationId).observation.observation.status, 'pending');
+    } else if (choice.pointer === 'verified') {
+      // A settled two-sided payment is read back again and stays the same.
+      assert.deepEqual([verification.outcome, verification.txHash], ['verified', A]);
     } else {
-      assert.deepEqual(verification, choice.pointer === 'verified' || choice.verifiedAt ? null : { outcome: 'no_transaction_reported' });
+      assert.deepEqual(verification, choice.verifiedAt ? null : { outcome: 'no_transaction_reported' });
     }
   }
-  assert.equal(w.counters.entries - reads, choice.attach && saved.replayed ? 0 : choice.reads, 'journal entries reads');
+  assert.equal(w.counters.entries - reads, choice.attach && saved.replayed ? 0 : choice.reads, `journal entries reads: ${w.counters.entries - reads}`);
   assert.equal(guard.mock.callCount(), 0, 'wallet guard requests during recovery');
   if (choice.invalidAnswer) assert.equal(calls, 1);
   const history = w.history(p);
   assert.deepEqual(history.slice(0, before.length), before);
   assert.deepEqual(history.slice(before.length).map(({ type, data }) => ({ type, data })),
-    attach ? [{ type: 'broadcast_reported', data: recovered }] : []);
+    attach ? [{ type: 'broadcast_reported', data: { txHash: A, source: RECOVERED } }] : []);
   assertState(w, p, choice.race ? { pointer: 'saved' } : choice, choice.attach);
   await assertLaneHeld(w, p);
   assert.deepEqual(await w.durable.entries(), journal);
@@ -196,7 +250,7 @@ async function recoverThrough(w, saved, cut, stop) {
   const paid = ['settlement', 'transfer', 'resolution'].includes(after);
   const attached = after && after !== 'pointer';
   assert.deepEqual(await w.durable.entries(), saved.journal);
-  assertState(w, p, { pointer: paid ? 'verified' : after ? 'saved' : undefined, awaitingTransfer: after === 'settlement' }, attached);
+  assertState(w, p, { pointer: paid ? 'verified' : after ? 'saved' : undefined }, attached);
   await assertLaneHeld(w, p);
   const count = (type) => w.history(p).filter((event) => event.type === type).length;
   assert.equal(count('settled_verified'), Number(paid));
@@ -236,7 +290,7 @@ async function recoverThrough(w, saved, cut, stop) {
     return result;
   });
   if (paid) {
-    assert.equal((await w.service.protocolRecheck(p)).verification, null);
+    assert.equal((await w.service.protocolRecheck(p)).verification.outcome, 'verified');
     assert.equal(coords().observation.nativeNonceResolved === true, after === 'resolution');
     const result = await w.service.verifyDeal({ accountId: w.accountId, operationId, token: p.token });
     assert.equal(result.verification.outcome, 'verified');
@@ -252,11 +306,13 @@ async function recoverThrough(w, saved, cut, stop) {
 async function worker({ choice, saved }) {
   let signatures = 0;
   if (saved) {
+    A = saved.hash;
     saved.existing.wallet.signHex = () => { signatures++; throw new Error('unexpected signature'); };
     for (const [key, value] of saved.agreements) standIns.agreements.set(key, value);
     for (const [key, value] of saved.commitments) standIns.commitments.set(key, value);
   }
   const w = await retainedLaneWorld({ after() {} }, standIns, { fileBacked: true, existing: saved?.existing });
+  w.service = w.serviceWith(w.protocol, { purchaseChecks });
   try {
     if (saved) {
       w.chainNonce = saved.chainNonce;
@@ -294,11 +350,11 @@ if (process.argv[2] === 'recovery-worker') {
   test('a pointer saved during a journal read stays held through restart', (t) => {
     const saved = run({});
     t.after(() => rmSync(saved.existing.directory, { recursive: true, force: true }));
-    const concurrent = run({ race: true, reads: 3 }, saved);
+    const concurrent = run({ race: true, reads: 4 }, saved);
     run({ pointer: 'saved', reads: 1, refusal: evidence }, concurrent);
   });
   test('recovery resumes after each save and resolves the verified transfer once', (t) => {
-    let saved = run({ cuts: true, journal: A });
+    let saved = run({ cuts: true, journal: OWN });
     t.after(() => rmSync(saved.existing.directory, { recursive: true, force: true }));
     for (const cut of ['pointer', 'source', 'pending', 'intent', 'lane', 'settlement', 'transfer', 'resolution', 'finished']) {
       saved = run({ cut }, saved);

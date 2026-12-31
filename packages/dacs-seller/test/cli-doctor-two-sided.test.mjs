@@ -3,113 +3,72 @@
 // the no-network trap; certificates and keys are made at test time.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import crypto from 'node:crypto';
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+
+import 'node:crypto';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import Database from 'better-sqlite3';
+import 'better-sqlite3';
 import { DACS_SELLER_HTTP_PATHS as PATHS, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { identityDouble, mnemonicFor } from './helpers/init-identity-fixture.mjs';
-import { CEILING_OS, RECORD_ENDPOINT, RECORD_NOW_MS, countingSignatures, doctorNode, doctorWorld, makeCertificate, makePrivateKey, nodeAnswer, runDoctorWith } from './helpers/doctor-world.mjs';
+import { RECORD_ENDPOINT, RECORD_NOW_MS, doctorNode, doctorWorld, runDoctorWith } from './helpers/doctor-world.mjs';
 import { openLiveStore, storeJob } from './helpers/doctor-store-world.mjs';
-import { LISTING_ID, RPC_URL, SELLER_SEED, scriptedNode, signedListing, writeConfig } from './helpers/listing-publish-world.mjs';
-import { privateModule } from './helpers/private-module.mjs';
-import { DEPLOYMENT_OBSERVED_AT } from './helpers/recorded-testnet-node.mjs';
-import { buyer, seller } from './helpers/protocol-fixture.mjs';
+import { SELLER_SEED, signedListing, writeConfig } from './helpers/listing-publish-world.mjs';
 
-const { CERT_RENEWAL_MARGIN_DAYS, doctorExitCode, keyFailure, renderDoctorReport, runDoctor } = await import('../src/cli/doctor.mjs');
+import { DEPLOYMENT_OBSERVED_AT } from './helpers/recorded-testnet-node.mjs';
+import { seller } from './helpers/protocol-fixture.mjs';
+import { privateModule } from './helpers/private-module.mjs';
+
+const { doctorExitCode, runDoctor } = await import('../src/cli/doctor.mjs');
+// The same command with two-sided orders switched on. It then also needs the two clock bounds.
+const { runDoctor: twoSidedDoctor } = await privateModule(new URL('../src/cli/doctor.mjs', import.meta.url), ['checkConfig'],
+  (text) => text.replace("KIT_TP1_VET_MODE === 'counterparty'", 'true'));
+const CLOCK_BOUNDS = { clockUncertaintyMs: 0, maxFutureSkewMs: 1 };
 const { readAdmissionCleanupReport, readSellerCapacityReport } = await import('../src/cli/doctor-reports.mjs');
-const { createOperationSuspensions } = await import('../src/dacs/operation-suspension.mjs');
-const { SellerKeyError } = await import('../src/seller-key.mjs');
+
 const { runtimeSupported } = await import('../src/seller-runtime.mjs');
-const { contentHash } = await import('@kynesyslabs/dacs');
-const { publishListingStage } = await import('../src/cli/listing-publication-record.mjs');
+
 const { resolveServiceReportSize } = await import('../src/cli/service-producer.mjs');
-const { signedListingValid } = await import('../src/devnet-demo/listing.mjs');
-const { logicalListingAddress } = await import('../src/dacs/listing.mjs');
-const { createPassiveListingReader } = await import('../src/devnet-demo/passive-listing-reader.mjs');
+
 const { runRunner, runnerWorld } = await import('./helpers/doctor-runner-world.mjs');
-const DOCTOR_SOURCE = new URL('../src/cli/doctor.mjs', import.meta.url);
-const SUSPENSION_IMPORT = "import { suspensionState } from '../dacs/operation-suspension.mjs';";
+
 // runDoctor from a copy of doctor.mjs whose suspension read answers globalThis.TEST_SUSPENSION_ITEMS, the producer's items as given.
-const { runDoctor: runDoctorOverItems } = await privateModule(DOCTOR_SOURCE, [], (source) => {
-  assert.ok(source.includes(SUSPENSION_IMPORT), 'doctor reads suspensions through the one producer');
-  return source.replace(SUSPENSION_IMPORT, 'const suspensionState = async () => globalThis.TEST_SUSPENSION_ITEMS;');
-});
 
 const PACKAGE_DIRECTORY = fileURLToPath(new URL('../', import.meta.url));
-const BIN = join(PACKAGE_DIRECTORY, 'bin', 'dacs-seller.mjs');
-const NODE_PRELOAD = new URL('./helpers/doctor-node-preload.mjs', import.meta.url).href;
-const GUARD_FIXTURE = new URL('./helpers/kit-guard-fixture.mjs', import.meta.url).href;
-const GUARD_HELD_FIXTURE = new URL('./helpers/kit-guard-fixture-held.mjs', import.meta.url).href;
-const REFUSED_LOADER = new URL('./helpers/doctor-refused-approval-loader.mjs', import.meta.url).href;
+
 const CHAIN = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
-const DAY_MS = 86_400_000;
+
 const AUTHORITY_REPLY_MAX_BYTES = 4 * 1024 * 1024;
-const BALANCE_REPLY_MAX_BYTES = 65_536;
-const TLS_FILE_MAX_BYTES = 65_536;
+
 const PREFLIGHT = ['config', 'profile', 'data-directory', 'seller-key', 'operation-guard', 'kill', 'runtime', 'node-pin', 'node-qualification', 'balance', 'tls',
   'listing', 'readiness', 'wallet-journals', 'served-certificate', 'signed-discovery'];
-const NODE_CHECKS = ['node-pin', 'node-qualification', 'balance'];
+
 const IDENTITY = identityDouble(SELLER_SEED);
-const SECRET_TEXT = /PRIVATE KEY|BEGIN CERTIFICATE|mnemonic|TEST mnemonic seed/;
 
 // A check as one comparable string: `STATUS`, `STATUS code` or `STATUS code{detail}`.
 const shown = (check) => [check.status, check.code].filter(Boolean).join(' ') + (check.detail === undefined ? '' : `{${check.detail}}`);
 const doctor = (world, options = {}) => runDoctorWith({ dataDirectory: world.dataDirectory, identity: IDENTITY, runDoctor, ...options });
-const reply = (text) => new Response(text, { headers: { 'content-type': 'application/json' } });
+
 // A wrong chain: block zero and block one name another genesis.
-const otherChain = ({ call }) => nodeAnswer(call.data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: 'e'.repeat(64), content: {} }
-  : { number: call.data.blockNumber, status: 'confirmed', hash: 'b'.repeat(64), content: { previousHash: 'e'.repeat(64) } });
+
 // The genuine identity block with an extra list of `entries` items in its content.
-const longList = (entries) => ({ call }) => nodeAnswer(call.data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: CHAIN, content: { list: Array.from({ length: entries }, (_, i) => i) } }
-  : { number: call.data.blockNumber, status: 'confirmed', hash: 'b'.repeat(64), content: { previousHash: CHAIN, list: Array.from({ length: entries }, (_, i) => i) } });
+
 const timedOut = () => { throw new DOMException('TEST read timed out', 'TimeoutError'); };
 // Answers `fault` for getBlockByNumber reads after the first `after` ones, which the pin's observation makes.
-const afterReads = (after, fault) => {
-  let seen = 0;
-  return (input) => (seen++ < after ? undefined : fault(input));
-};
+
 // The identity reads the pin's first observation makes before the binding reads.
-const OBSERVATION_READS = 1;
 
 // The sorted entries under `root` with type, mode, size, mtime and content digest of each; used to prove nothing changed.
-function treeState(root) {
-  const entries = [];
-  const visit = (path) => {
-    let stats;
-    try { stats = lstatSync(path); } catch { entries.push(`${path} absent`); return; }
-    const content = stats.isFile() ? crypto.createHash('sha256').update(readFileSync(path)).digest('hex') : '';
-    entries.push(`${path} ${stats.mode} ${stats.size} ${stats.mtimeMs} ${content}`);
-    if (stats.isDirectory()) for (const name of readdirSync(path).sort()) visit(join(path, name));
-  };
-  visit(root);
-  return entries;
-}
 
 // Runs the packed-layout bin in a child: `doctor --data-dir <dataDirectory>`, with the scripted node preloaded and, when
 // `guard` is true, the guard fixture too.
-function runCli(dataDirectory, { guard = false, held = false } = {}) {
-  const imports = [...(guard ? [GUARD_FIXTURE] : []), ...(held ? [GUARD_HELD_FIXTURE] : []), NODE_PRELOAD].map((url) => `--import=${url}`).join(' ');
-  return spawnSync(process.execPath, [BIN, 'doctor', '--data-dir', dataDirectory], { encoding: 'utf8', env: { PATH: process.env.PATH, NODE_OPTIONS: imports } });
-}
 
 // A tls-mode world: a certificate for the public origin's host and its key, in a private directory beside the data directory.
-async function tlsWorld(t, certificate = {}) {
-  const world = await doctorWorld(t);
-  const tlsDirectory = join(world.parent, 'tls');
-  mkdirSync(tlsDirectory, { mode: 0o700 });
-  const files = makeCertificate(tlsDirectory, certificate);
-  const config = { ...world.config, listener: { mode: 'tls', host: '0.0.0.0', port: 8443, ...files } };
-  writeFileSync(join(world.dataDirectory, 'seller.json'), JSON.stringify(config));
-  return { ...world, config, tlsDirectory, ...files, validTo: Date.parse(new crypto.X509Certificate(readFileSync(files.certificatePath)).validTo) };
-}
 
 test('doctor refuses the r2 fixture endpoint against reviewed signed evidence as node_build_unverified and exits 1', async (t) => {
-  const world = await doctorWorld(t);
-  const run = await doctor(world, { nowMs: RECORD_NOW_MS });
+  const world = await doctorWorld(t, CLOCK_BOUNDS);
+  const run = await doctor(world, { nowMs: RECORD_NOW_MS, runDoctor: twoSidedDoctor });
   assert.deepEqual(run.context.checks.map((check) => check.name), PREFLIGHT);
   const runtime = runtimeSupported(process.version) ? 'PASS' : 'FAIL runtime_unsupported';
   assert.deepEqual(run.context.checks.map(shown), ['PASS', 'PASS profile_candidate', 'PASS', 'PASS', 'PASS', 'PASS', runtime, 'PASS tp1_pin_ok', 'FAIL node_build_unverified', 'PASS',
@@ -188,47 +147,28 @@ test('doctor projects unverified, drift and timeout qualification failures disti
 });
 
 test('doctor shows a refused seller.json key only as visible text, so the key cannot add a line to the report', async (t) => {
-  const world = await doctorWorld(t);
+  const world = await doctorWorld(t, CLOCK_BOUNDS);
   writeFileSync(join(world.dataDirectory, 'seller.json'), JSON.stringify({ ...world.config, 'extra\nseller-key: PASS': 1 }));
-  const run = await doctor(world, { identity: undefined });
+  const run = await doctor(world, { identity: undefined, runDoctor: twoSidedDoctor });
   assert.equal(shown(run.check('config')), 'FAIL seller_config_invalid{$}');
   assert.doesNotMatch(run.output, /extra/);
   assert.equal(run.output.split('\n').filter((line) => line.startsWith('seller-key: ')).length, 1);
   assert.match(run.output, /\nseller-key: FAIL seller_identity_unavailable\n/);
 });
 
-const withoutKeys = (config, keys) => Object.fromEntries(Object.entries(config).filter(([key]) => !keys.includes(key)));
-
 // The store tests run at RECORD_NOW_MS; rows are admitted ADMISSION_AGE_MS before it.
-const ADMISSION_AGE_MS = 5_000;
+
 const DEFAULT_MAX_RECORDS = 10_000;
-const MAX_REPORT_BYTES = 65_536;
+
 const REAL_NOW = Date.now;
-const storeClock = () => ({ now: RECORD_NOW_MS - ADMISSION_AGE_MS });
-const STORED_TEXT = /TEST stored|seller_stopped/;
 
 // A doctor world whose transport store a first start made; `build(live)` writes its rows before the store closes.
-async function storeWorld(t, build = () => {}, { patch = {}, reconciled = true } = {}) {
-  const world = await doctorWorld(t, patch);
-  const live = openLiveStore(world.dataDirectory, { clock: storeClock(), maxRecords: patch.maxRecords ?? DEFAULT_MAX_RECORDS, reconciled });
-  try { build(live); } finally { live.close(); }
-  return { ...world, store: join(world.dataDirectory, 'transport', 'transport.sqlite') };
-}
 
 // A live allocation of job `index`, admitted ADMISSION_AGE_MS before the doctor's clock; returns its snapshot.
-const admittedAllocation = (live, index) => { live.admit(storeJob(index)); return live.allocate(storeJob(index)); };
-const readinessAt = (world, options = {}) => doctor(world, { nowMs: RECORD_NOW_MS, ...options });
-const itemLines = (output, kind) => output.split('\n').filter((line) => line.startsWith(`  item: kind=${kind}`));
+
 // A suspension item as the producer gives it; `patch` replaces members.
-const suspensionItem = (patch = {}) => ({ operationId: 'TEST-operation', state: 'suspended', cause: 'seller_stopped', boundary: 'EB1', observedAt: 1, acknowledged: true, problem: null, ...patch });
 
 // Runs the copied doctor with the suspension producer answering `items`.
-async function doctorOverItems(world, items) {
-  globalThis.TEST_SUSPENSION_ITEMS = items;
-  try { return await runDoctorWith({ dataDirectory: world.dataDirectory, identity: IDENTITY, runDoctor: runDoctorOverItems, nowMs: RECORD_NOW_MS }); } finally {
-    delete globalThis.TEST_SUSPENSION_ITEMS;
-  }
-}
 
 test('doctor and live capacityReport agree on used and allotted at one clock across retention and open-slot changes, and source assertions pin shared retention, cleanup and slot wiring', async (t) => {
   const world = await doctorWorld(t);
@@ -303,15 +243,6 @@ test('doctor and live capacityReport agree on used and allotted at one clock acr
 const listingRun = (world) => runRunner(world, { running: false, dependencies: { listingFetchImpl: world.listingNode.fetch } });
 const listingShown = async (world) => shown((await listingRun(world)).check('listing'));
 // A Listing whose component signature is missing, malformed, by another signer or invalid, each a change of a signed copy.
-const UNSIGNED_VARIANTS = {
-  missing: (listing) => { delete listing.signature; },
-  malformed: (listing) => { listing.signature = { algorithm: 'ed25519', signer: seller.claim, value: 'TEST-not-a-signature' }; },
-  'another signer': (listing) => {
-    const { signature, ...draft } = listing;
-    listing.signature = { ...signature, signer: buyer.claim, value: buyer.signBytes(Buffer.from(`dacs-listing:v1:${contentHash(draft)}`)).toString('base64url') };
-  },
-  invalid: (listing) => { listing.signature = { ...listing.signature, value: seller.signBytes(Buffer.from('TEST other bytes')).toString('base64url') }; },
-};
 
 test('doctor sizes a text module that writes the seller\'s identity into its report by the identity of the published Listing, with and without a session nonce', async (t) => {
   const { parent, config } = await runnerWorld(t), modulePath = join(parent, 'doctor-identity.mjs'), service = { kind: 'text-module', modulePath };

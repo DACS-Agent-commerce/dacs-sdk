@@ -1,44 +1,14 @@
 // DACS_DEM_AMOUNT_ENCODING=dem-number stays available for reading, while signing paths refuse it with os_denomination_required.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+
 import test, { beforeEach } from 'node:test';
-import { pathToFileURL } from 'node:url';
+
 import { setPurchaseAdmission, T0 } from './helpers/wire-client-fixture.mjs';
 
 beforeEach((t) => t.mock.method(Date, 'now', () => T0));
 
 const { compositionWorld, ACCOUNT_ID, NOW } = await import('./helpers/public-composition-world.mjs');
 const { createPurchaseService: createInternalPurchaseService } = await import('../src/purchases.mjs');
-
-const SCRATCH_SWITCH = {
-  env: 'DACS_SCRATCH_SWITCH',
-  configKey: 'scratchSwitch',
-  kind: 'enum',
-  values: ['off', 'on'],
-  default: 'off',
-  deployValue: 'off',
-  operatorNote: 'An unrelated switch that lets config.mjs load.',
-};
-const sourceText = (file) => readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8');
-
-async function loadConfigModule(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'dem-amount-encoding-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  mkdirSync(join(dir, 'switches'));
-  writeFileSync(join(dir, 'switches', `${SCRATCH_SWITCH.env}.switch`), JSON.stringify(SCRATCH_SWITCH));
-  for (const file of ['purchase-limits.mjs', 'switch-files.mjs']) writeFileSync(join(dir, file), sourceText(file));
-  writeFileSync(join(dir, 'config.mjs'), sourceText('config.mjs'));
-  return import(pathToFileURL(join(dir, 'config.mjs')).href);
-}
-
-const BASE_ENV = {
-  DACS_PUBLIC_ORIGIN: 'http://127.0.0.1:8787',
-  DACS_ALLOW_INSECURE_LOCALHOST: '1',
-  DACS_OAUTH_COOKIE_KEYS: 'a'.repeat(64),
-  DACS_DATA_DIR: '.data',
-};
 
 test('purchase signing paths refuse dem-number with os_denomination_required while readback stays available', async (t) => {
   setPurchaseAdmission('testnet-tp1');
@@ -69,7 +39,7 @@ test('purchase signing paths refuse dem-number with os_denomination_required whi
   assert.equal(world.rows(), beforeHandoff);
 
   // Cancellation keeps the issued payment for readback without offering a signing payload.
-  const handedOff = world.seed({ status: 'payment_handoff', key: 'TEST-dem-number-cancel', handoff: true });
+  const handedOff = world.seed({ status: 'payment_handoff', key: 'TEST-dem-number-cancel', handoff: true, protocolTerms: world.nativeTerms });
   const saved = world.coordinates.get(handedOff.operation.id);
   const result = await service.cancel({ accountId: ACCOUNT_ID, operationId: handedOff.operation.id });
   assert.deepEqual([result.cancelled, result.release, result.operation.status], [false, undefined, 'payment_uncertain']);

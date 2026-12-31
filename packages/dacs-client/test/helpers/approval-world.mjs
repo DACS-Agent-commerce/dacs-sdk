@@ -62,7 +62,7 @@ export function testBuyer(seed) {
 }
 
 export async function connect(path, { address, sign, terms, committed }, effects = {}) {
-  const db = openDatabase(path), store = client.createSqlitePurchaseStore();
+  const db = openDatabase(path, { twoSided: true }), store = client.createSqlitePurchaseStore();
   const savedOps = createOperationStore({ db, handoffSecret: ['TEST', 'approval', 'steps', 'only', ''].join('-').repeat(2) });
   const ops = { ...savedOps, appendEvent(...args) {
     savedOps.appendEvent(...args);

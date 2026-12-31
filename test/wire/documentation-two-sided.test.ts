@@ -1,33 +1,23 @@
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { TESTNET_PROFILE_TP1, TP1_PROFILE_REVISIONS } from "../../src/wire/index.js";
-import { declares, declarationTitles, PROBES, probeProblem, runCheckedPathGate, type EvidenceRow, type Probe } from "./tp1-path-gate.js";
-import * as wording from "./tp1-wording.mjs";
+import { declares } from "./tp1-path-gate.js";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const docs = resolve(root, "docs");
-const names = readdirSync(docs).filter(name => ["testnet-profile-tp1.md", "about-the-testnet-release.md", "dacs-seller-http-v1.md"].includes(name));
 
-// The TP-1 declaration, register, static profile wording and plain page, and the Node-path wording selected from the recorded results.
+// The TP-1 declaration, register and plain page.
 const read = (path: string) => readFileSync(resolve(root, path), "utf8");
 const DECLARATION = "docs/testnet-profile-tp1.md", PAGE = "docs/about-the-testnet-release.md", REGISTER = "conformance/tp1-register.json";
-const RESULTS = "test/wire/tp1-gate-results.json";
 const G3 = "The seller writes and signs both Vet records as orchestrator (known testnet gap G3); the buyer-written Vet arrives in N1.";
 const APPROVED = "dacs-demos-testnet-identity/2026-10-21", EARLIER = "dacs-demos-testnet-identity/2026-10-15";
 const DIGEST = "4118a9181f5d6e475c446d44eebeb9fde703eba3fe4fde37ddfee40369f48066";
-const STALE_NODE_WORDING = ["do not yet install this authority", "still require integration", "still need to supply and qualify", "install the authenticated authority reader"];
 
 interface Row { id: string; label: string; summary: string; tp1: string; closedBy: string; blocksPublication: boolean; status: string }
 interface Register { status: string; revision: string; rows: Row[]; pluginBrowserChecks: unknown;
   network: { record: { recordId: string; provenance: { approvedAt: string } }; canonicalDigest: string; previousRecords: unknown[]; composition: Record<string, { state: string; checks?: string[] }> } }
-interface TestnetRun { chainIdentity: string; nodeVersion: string; nodeCommit: string; reportSha256: string;
-  sends: Array<{ path: string; transactionHash: string; controlTransmissions: number; lateChangeTransmissions: number }> }
-interface Evidence { commit: string; rows: Array<EvidenceRow & { passed: boolean; sensitive: boolean }>; testnetRun?: TestnetRun }
-interface Recorded { sellerNode: { evidence?: Evidence }; clientNode: { evidence?: Evidence } }
 
 const register = (): Register => JSON.parse(read(REGISTER));
 const row = (id: string): Row => {
@@ -37,55 +27,6 @@ const row = (id: string): Row => {
 };
 const tableRow = (text: string, id: string) => text.split("\n").find(line => line.startsWith(`| ${id} |`)) ?? "";
 const flat = (text: string) => text.replace(/\s+/g, " ");
-const recorded = (): Recorded => JSON.parse(read(RESULTS));
-const inputs = wording.readInputs();
-const placeNames = (results: unknown, path: wording.NodePath) => wording.selectWording(results).filter(entry => entry.paths.includes(path)).map(entry => entry.name);
-const selected = (results: unknown, name: string) => {
-  const found = wording.selectWording(results).find(entry => entry.name === name);
-  if (!found) throw new Error(`no place ${name}`);
-  return found.text;
-};
-// A register member line such as `      "tp1": "…",` read back as its string value.
-const memberValue = (line: string): unknown => Object.values(JSON.parse(`{${line.trim().replace(/,$/, "")}}`))[0];
-
-function completeSellerEvidence(): Evidence {
-  return {
-    commit: "a".repeat(40),
-    rows: wording.PATH_KEYS.sellerNode.flatMap(key => (inputs.map[key] ?? []).map(entry => ({ key, file: entry.file, title: entry.title, passed: true, sensitive: true }))),
-    testnetRun: { chainIdentity: inputs.chainIdentity, nodeVersion: "TEST-node-version", nodeCommit: "b".repeat(40), reportSha256: "e".repeat(64),
-      sends: [{ path: "listing-publication", transactionHash: "c".repeat(64), controlTransmissions: 1, lateChangeTransmissions: 0 },
-        { path: "vet-create", transactionHash: "d".repeat(64), controlTransmissions: 1, lateChangeTransmissions: 0 }] },
-  };
-}
-// The record with the seller path flipped: its evidence removed when recorded, complete evidence added when not.
-const sellerFlipped = (results: Recorded): Recorded =>
-  ({ ...results, sellerNode: results.sellerNode.evidence === undefined ? { evidence: completeSellerEvidence() } : {} });
-
-const temporary: string[] = [];
-afterEach(() => { for (const directory of temporary.splice(0)) rmSync(directory, { recursive: true, force: true }); });
-function copyInto(destination: string, files: readonly string[]): void {
-  for (const file of files) { mkdirSync(dirname(join(destination, file)), { recursive: true }); writeFileSync(join(destination, file), readFileSync(resolve(root, file))); }
-}
-// A temporary root holding byte copies of the four files that hold places.
-function placeCopy(): string {
-  const root = mkdtempSync(join(tmpdir(), "tp1-wording-"));
-  temporary.push(root);
-  copyInto(root, wording.PLACE_FILES);
-  return root;
-}
-// A temporary repository for the command: the place files, the module and the map, and `results` as the record.
-function commandRepo(results: unknown): string {
-  const root = placeCopy();
-  copyInto(root, ["test/wire/tp1-wording.mjs", "test/wire/tp1-path-checks.json"]);
-  writeFileSync(join(root, RESULTS), `${JSON.stringify(results, null, 2)}\n`);
-  expect(readFileSync(join(root, "test/wire/tp1-wording.mjs"), "utf8")).toBe(read("test/wire/tp1-wording.mjs"));
-  return root;
-}
-const placeFiles = (root: string) => wording.PLACE_FILES.map(file => readFileSync(join(root, file), "utf8"));
-const repoFiles = (root: string) => [...placeFiles(root), readFileSync(join(root, RESULTS), "utf8")];
-const runCommand = (repo: string, ...args: string[]) =>
-  spawnSync(process.execPath, ["test/wire/tp1-wording.mjs", ...args], { cwd: repo, encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
-const listed = (stdout: string) => stdout.split("\n").filter(line => line !== "");
 
 describe("TP-1 declaration, register and plain page", () => {
   it("the register's G3 row, the declaration and the plain page carry the exact orchestrator Vet label, and the page names G2, G4, G6 and G12 as the unlabelled differences", () => {

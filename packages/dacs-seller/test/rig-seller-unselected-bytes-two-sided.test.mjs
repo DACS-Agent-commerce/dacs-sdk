@@ -6,16 +6,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import Database from 'better-sqlite3';
-import { sha256Hex } from '@kynesyslabs/dacs';
-import { signatureDomainFromNetworkInfo, transactionSignatureMessage } from '../src/dacs/signature-domain.mjs';
-import { assertKitDataFormat } from '../src/dacs/kit-data-format.mjs';
-import { createEffectHistory } from '../src/dacs/effect-history.mjs';
-import { createOperationSuspensions } from '../src/dacs/operation-suspension.mjs';
-import { appendApprovalLedgerLine } from '../src/devnet-demo/approval-ledger-append.mjs';
-import { createPaymentEvidenceWalletJournal } from '../src/dacs/payment-evidence-wallet-journal.mjs';
-import { createSellerTransportStore } from '../src/dacs/seller-transport-auth.mjs';
-import { publishListingStage } from '../src/cli/listing-publication-record.mjs';
-import { buildUnsignedIdentityBundle } from '../src/dacs/listing.mjs';
+
+// The two-sided build must be in place before any part of the SDK is loaded. Its public bytes are those of the ordinary build.
+await import(new URL('../../../test/wire/privateProfile.mjs', import.meta.url).href);
+const { sha256Hex } = await import('@kynesyslabs/dacs');
+const { signatureDomainFromNetworkInfo, transactionSignatureMessage } = await import('../src/dacs/signature-domain.mjs');
+const { assertKitDataFormat } = await import('../src/dacs/kit-data-format.mjs');
+const { createEffectHistory } = await import('../src/dacs/effect-history.mjs');
+const { createOperationSuspensions } = await import('../src/dacs/operation-suspension.mjs');
+const { appendApprovalLedgerLine } = await import('../src/devnet-demo/approval-ledger-append.mjs');
+const { createPaymentEvidenceWalletJournal } = await import('../src/dacs/payment-evidence-wallet-journal.mjs');
+const { createSellerTransportStore } = await import('../src/dacs/seller-transport-auth.mjs');
+const { publishListingStage } = await import('../src/cli/listing-publication-record.mjs');
+const { buildUnsignedIdentityBundle } = await import('../src/dacs/listing.mjs');
 
 // Canonical public TP-1 signed message and saved record byte vectors.
 const PUBLIC_TP1_VECTORS = Object.freeze({

@@ -71,8 +71,12 @@ export async function peer(t, chain, { subject = buyer, evaluator = seller } = {
       w.reads.push(result);
       return result;
     } };
-    const recordProof = sellerRecordProof({ wallet: { sourceCapability },
+    const proof = sellerRecordProof({ wallet: { sourceCapability },
       release: { finalResultFrom: PROVEN_NETWORK_RELEASE.finalResultFrom } });
+    const recordProof = { ...proof, readTransaction(...args) {
+      if (w.offline) throw new Error('offline');
+      return proof.readTransaction(...args);
+    } };
     async function check(input) {
       w.checked.push(input);
       if (!chain) return false;

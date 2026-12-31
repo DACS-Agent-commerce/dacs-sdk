@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { contentHash, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS as paths } from '@kynesyslabs/dacs/wire';
+import { canonicalize, contentHash, DACS_STANDARD_PIN, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS as paths, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { withSeller } from './seller-stand-in.mjs';
 import { connect, START } from './payment-time-world.mjs';
 import { fixtureApproval, offlineBinding as binding, seedApproval } from './approval-reader.mjs';
 import { savePaymentApproval } from './payment-approval.mjs';
 import { readOnlyBoundary } from './read-only-boundary.mjs';
 import { transaction, isUniqueViolation } from './purchase-integrity-database.mjs';
+import { twoSidedBuyer } from './two-sided-buyer.mjs';
+import { twoSidedProfile } from './two-sided-order.mjs';
 
 const { claimForAddress } = await import('../../src/signatures.mjs');
 const { createSourceDemoSellerTransport } = await import('../../src/dacs/source-demo-seller-transport.mjs');
@@ -22,7 +24,10 @@ const stop = () => process.kill(process.pid, 'SIGKILL');
 const minute = 60_000, end = START + (scenario === 'margin' ? 8 : 20) * minute;
 const paid = !['agreement', 'margin'].includes(scenario);
 const restart = !paid && ['restart', 'inspect', 'claim'].includes(step);
-const w = connect(file, restart ? START - 10 * minute : START), { db, ops } = w;
+// The saved clock belongs to a two-sided order. A paid ordinary order keeps the ordinary rules.
+// A restart goes on only with an order under the released profile.
+const released = { id: 'dacs-testnet-tp1', revision: 'TP-1', base: DACS_STANDARD_PIN, ...binding.profile };
+const w = connect(file, restart ? START - 10 * minute : START, !paid, paid ? undefined : released), { db, ops } = w;
 const endpoint = 'https://seller.example.test', approval = fixtureApproval({ db, binding });
 const sellerTransport = createSourceDemoSellerTransport({ authority: 'TEST-clock', effectBoundary: readOnlyBoundary,
   delegatedCommandsFor: () => ({ endpoint, approval }), sessionPolicyFor: () => ({}), endpointProofFor: () => ({}) });
@@ -34,17 +39,21 @@ function seed() {
     .run(w.accountId, 'TEST', w.accountId, new Date(START).toISOString());
   w.request = w.open(status, end);
   const row = w.row(), buyer = claimForAddress(w.wallet), seller = row.terms.seller.claim, { jobId } = row.terms.protocol;
-  Object.assign(row.terms.protocol, { sellerAgent: endpoint, sellerTransport: sellerTransport.declaration });
-  db.prepare('UPDATE operations SET terms=?, terms_hash=? WHERE id=?').run(JSON.stringify(row.terms), contentHash(row.terms), row.id);
+  Object.assign(row.terms.protocol, { sellerAgent: endpoint, sellerTransport: sellerTransport.declaration }, !paid && { wireProfile: released });
+  row.termsHash = contentHash(row.terms);
+  db.prepare('UPDATE operations SET terms=?, terms_hash=? WHERE id=?').run(JSON.stringify(row.terms), row.termsHash, row.id);
   const agreementHash = row.state.protocol.agreement.hash, planHash = sha256Hex('plan');
   const scope = { buyer, seller, jobId, expiresAt: end, contextScopeHash: sha256Hex('scope'), listingPin: row.terms.listing };
-  const begin = randomUUID();
+  const begin = randomUUID(), sentBegin = Buffer.from(canonicalize({ requestId: begin }));
   const p = {
-    sellerRequests: { [sessionRequestKey(begin)]: {} },
+    sellerRequests: { [sessionRequestKey(begin)]: { path: DACS_SELLER_SESSION_PATHS.begin, bodyHash: sha256Hex(sentBegin),
+      bodyB64: sentBegin.toString('base64url'), attemptId: 'TEST-begin', attempts: 1, clearAttempts: 1, lastClass: 'result' } },
     sessionBegin: { requestId: begin, scope }, sessionDelegation: { payload: { expiresAt: end }, signature: ['TEST', 'delegation'].join('-') },
     sessionCommandCapability: { token: ['TEST', 'capability'].join('-'), expiresAt: paid ? end : START + 90_000, generation: 1 } };
+  const { versionAdmission, attempts, session, recipeSnapshotHash, paymentRequest } = row.state.protocol;
   row.state.protocol = p;
   if (!paid) {
+    Object.assign(p, { versionAdmission, attempts, session, recipeSnapshotHash, paymentRequest });
     p.stage = 'agreement-signing';
     p.planned = { agreementMessage: 'TEST-agreement' };
     seedApproval(db, row, binding);
@@ -97,11 +106,17 @@ function agreementOptions() {
     expected: { network: 'testnet', ...binding.profile, ...binding.local, endpoint: new URL(binding.local.endpoint).href } });
   return { journal, sourceCapability, bridgeFor: unused };
 }
+function checkedAgreement() {
+  const walletAgreement = agreementOptions(), { seller } = w.row().terms;
+  const { twoSidedVet } = twoSidedBuyer({ accountId: w.accountId, seller: seller.claim, profile: twoSidedProfile(released), now: () => w.time })
+    .join({ db, store, ops, journal: walletAgreement.journal, claimsKey: () => 'TEST-claims' });
+  return { walletAgreement, twoSidedVet };
+}
 const protocol = withSeller(connector, () => createProtocolPurchases({ db, ops, store, now: () => w.time,
   chain: { getTransactionFees: async () => 1n }, feeCeilingOs: '50000000000',
   listingVerifier: { verify: () => assert.fail('unexpected listing read') }, service: { kind: 'fixed-text' },
   admission: { binding, currentLocal: () => binding.local },
-  dacsProtocol: { sellerTransport, walletAgreement: paid ? undefined : agreementOptions() } }));
+  dacsProtocol: { sellerTransport, ...(paid ? {} : checkedAgreement()) } }));
 
 if (!paid) {
   const before = w.row(), history = w.events();

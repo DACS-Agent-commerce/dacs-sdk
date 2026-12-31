@@ -96,15 +96,16 @@ if (process.send && process.argv[3]) {
       const dir = mkdtempSync(join(tmpdir(), 'seller-recovery-'));
       t.after(() => rmSync(dir, { recursive: true, force: true }));
       const savedSignature = new Error('signature saved');
-      let signatures = 0;
+      let signatures = 0, stopAtSignature = true;
       const first = await openJoin(dir, 'create', {
         sign() { signatures++; },
-        saved(row) { if (row?.signature) throw savedSignature; },
+        saved(row) { if (stopAtSignature && row?.signature) throw savedSignature; },
       });
       let signed;
       try {
         await first.decide();
         await assert.rejects(first.finish(), error => error === savedSignature);
+        stopAtSignature = false;
         signed = await first.saved();
         assert.equal(signatures, 1);
         assert.equal(signed.writing, false);

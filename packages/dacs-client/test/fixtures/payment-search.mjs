@@ -26,7 +26,7 @@ const protocolTerms = { profile: OFFLINE_AGREEMENT_PROFILE, nativePayment: NATIV
 
 export async function searchWorld({ file = ':memory:', status = 'payment_handoff', native = true, paired = true, cut } = {}) {
   setPurchaseAdmission('testnet-tp1');
-  const db = openDatabase(file), store = client.createSqlitePurchaseStore(), { binding, currentLocal } = await bindFixture();
+  const db = openDatabase(file, { twoSided: paired }), store = client.createSqlitePurchaseStore(), { binding, currentLocal } = await bindFixture();
   const w = { db, now: at, reads: 0, requests: 0, journal: 0, stopped: false, timestamp: at, includedAt: at };
   const now = () => w.now, stopped = () => w.stopped;
   const ops = createOperationStore({ db, handoffSecret: 'TEST-search-'.repeat(3), now });

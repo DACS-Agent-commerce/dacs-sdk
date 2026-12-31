@@ -142,7 +142,7 @@ for (const [over, readable] of [[1, true], [225, true], [226, false]]) {
     assert.throws(() => attachListingSignature(draft, signed.signature.value), { code: 'listing_too_large', message: error.message });
     assert.deepEqual([error.code, error.details], ['listing_too_large', { unsignedBytes: signedBytes - 225, signedBytes, limitBytes: MAX_STORAGE_ARTIFACT_BYTES }]);
     assert.equal(error.message, `the signed Listing would be ${signedBytes} bytes (${signedBytes - 225} without its signature), over the 16384 bytes one storage CREATE carries; shorten its text, or publish the `
-      + 'long text elsewhere and name it in offering.extendedDescriptionUrl with offering.extendedDescriptionHash; a Listing of this size is not signed, stored or sent');
+      + 'long text elsewhere and name it in offering.extendedDescriptionUrl with offering.extendedDescriptionHash; the Listing was not signed, stored or sent');
   });
 }
 

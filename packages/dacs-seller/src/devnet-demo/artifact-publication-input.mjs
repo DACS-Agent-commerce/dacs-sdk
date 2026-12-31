@@ -3,7 +3,8 @@ import { isDevnetPurchasedReport } from './deliverable.mjs';
 import { signedListingValid } from './listing.mjs';
 import { isNativeDeliveryEvidence } from '../dacs/delivery-evidence.mjs';
 import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
-import { canonicalize, sameCanonicalClaimIdentity,
+import { TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
+import { ARTIFACT_SEPARATORS, FINALITY_COMMITMENT_SEPARATOR, contentHash, signedBytes, canonicalize, sameCanonicalClaimIdentity,
   isCompositeVerificationRecord, isFinalityCommitmentRecord, isCanonicalJobId, SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 
 // A retained intent names one publication target. A retry that provably signed
@@ -25,8 +26,15 @@ export const restampedOnly=(retainedInput,input)=>{
 // counterparty Vet mode the seller's own record is signed by the buyer; in the
 // orchestrator mode the writer signs both records, so only the writer is
 // accepted as signer. The anchor's own mode is passed, never a caller's.
-export function artifactValid(kind,value,writer,expectedSigner=writer,vetMode=SELLER_FULFILMENT_VET_MODES.counterparty) {
+export function artifactValid(kind,value,writer,expectedSigner=writer,vetMode) {
+  const directed=vetMode===undefined?TP1_PROFILE_REVISION!=='TP-1':vetMode===SELLER_FULFILMENT_VET_MODES.counterparty;
+  if(!directed && kind!=='Listing' && !isCanonicalJobId(value?.jobId))return false;
   const signed=(passes,signer,check)=>{
+    if(!directed){
+      const separator=kind==='FinalityCommitmentRecord'?FINALITY_COMMITMENT_SEPARATOR:ARTIFACT_SEPARATORS.CompositeVerificationRecord;
+      return passes(value) && (!check||check(value)) && sameCanonicalClaimIdentity(value?.signature?.signer,signer)
+        && verifyComponent({signedBytes:signedBytes(separator,contentHash(value)),signature:value.signature});
+    }
     const input=signingBytesFor(value,kind,passes);
     if(!input.ok) return false;
     const record=input.value.record;
@@ -39,9 +47,11 @@ export function artifactValid(kind,value,writer,expectedSigner=writer,vetMode=SE
       ? sameCanonicalClaimIdentity(expectedSigner,writer) : !sameCanonicalClaimIdentity(expectedSigner,writer));
   if(kind==='FinalityCommitmentRecord') return signed(isFinalityCommitmentRecord,expectedSigner);
   if(kind!=='SettlementEvidence' && kind!=='Deliverable') return false;
-  try { canonicalize(value); value=structuredClone(value); } catch { return false; }
-  if(!isCanonicalJobId(value?.jobId)) return false;
-  if(kind==='SettlementEvidence')return isNativeDeliveryEvidence(value,writer,`dacs4:evidence:${value.jobId}`);
+  if(directed){
+    try { canonicalize(value); value=structuredClone(value); } catch { return false; }
+    if(!isCanonicalJobId(value?.jobId)) return false;
+  }
+  if(kind==='SettlementEvidence')return isNativeDeliveryEvidence(value,writer,`dacs4:evidence:${value.jobId}`,directed);
   return kind==='Deliverable' && isDevnetPurchasedReport(value,{producer:writer});
 }
 

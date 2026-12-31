@@ -30,15 +30,16 @@ export async function paymentWorld(t, read = (key, value) => value) {
     db.close();
     bind(await w.restart({}, extra));
   }
-  async function seed(nonce, { paired = true, ordinary = false } = {}) {
+  async function seed(nonce, { paired = true, ordinary = false, lease } = {}) {
     const tx = w.signedTransfer(nonce);
     const { from, to, amount } = tx.content;
     const terms = { network: 'testnet', buyer: { wallet: from }, seller: { payee: to }, price: { amountOs: amount },
       ...(!ordinary && { protocol: { partyCheck: 'two-sided' } }) };
     const { operation } = ops.createIdempotent({ accountId: 'local', kind: 'purchase', request: {}, idempotencyKey: 'order-' + nonce,
       status: 'payment_handoff', terms, termsHash: contentHash(terms), expiresAt: new Date(Date.now() + 600000).toISOString() });
-    const operationId = operation.id;
-    coordinates.save({ operationId, kind: 'dem-transfer', network: 'testnet', from, nonceFence: nonce - 1,
+    // A wallet lease of an ordinary purchase has its own random operation id.
+    const operationId = lease ?? operation.id;
+    coordinates.save({ operationId: operation.id, kind: 'dem-transfer', network: 'testnet', from, nonceFence: nonce - 1,
       expectedNonce: nonce, target: to, amountOs: amount, payload: { content: tx.content } });
     const debitOs = String(signedGasAndFeesOs(tx.content.transaction_fee));
     const pass = { operationId, lane, kind: 'native', paidWrite: true, debitOs, pinVersion: w.bound.binding.profile.pinVersion };

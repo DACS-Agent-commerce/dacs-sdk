@@ -59,13 +59,11 @@ import { existsSync, mkdirSync, opendirSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { isIP } from 'node:net';
 import { join } from 'node:path';
-import { createSecureContext } from 'node:tls';
 import { SELLER_FULFILMENT_VET_MODES, isCanonicalJobId } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS, admitWireArtifact, isPublicEndpoint, completeWireEffect, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS, admitWireArtifact, completeWireEffect, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
 import { createAbandonedPurchaseState, operationStateForAbandonment } from './dacs/abandoned-purchase.mjs';
-import { twoSidedProfile } from './dacs/session-admission.mjs';
+import { ordinaryOrder, twoSidedProfile } from './dacs/session-admission.mjs';
 import { hasEveryPaymentRecord } from './dacs/payment-phase.mjs';
 import { createAccountingReconciler } from './dacs/accounting-reconciliation.mjs';
 import { admissionBuyerReader } from './dacs/admission-buyer-reader.mjs';
@@ -84,7 +82,6 @@ import { JOURNAL_ACCOUNTING_FILE } from './dacs/journal-accounting-file.mjs';
 import { admitCapabilityNames, admitFinalizedCapabilities, admitStartOptions, connectionIdentityObserver, newOrdersUntilOption, productionPaymentPairOptionError } from './dacs/host-start-options.mjs';
 import { assertKitDataFormat } from './dacs/kit-data-format.mjs';
 import { activeRig } from '@kynesyslabs/dacs/rig';
-import { PASSIVE_RETAINED_READ, isDeadRefusedCreate, isProvenUnsignedAbsence } from './dacs/native-dem-delivery-consumer.mjs';
 import { isPaymentEvidenceWalletJournalPair } from './dacs/payment-evidence-wallet-journal.mjs';
 import { publicSignedCreatesFor } from './dacs/public-signed-creates.mjs';
 import { listingPin } from './dacs/purchase-protocol.mjs';
@@ -118,7 +115,6 @@ import { expiredAgreement, sweepCommitments } from './devnet-demo/commitment-clo
 import { bindCommitmentExpiry } from './dacs/seller-durable-state.mjs';
 import { bindCommitmentWindow } from './devnet-demo/commitment-window.mjs';
 import { isSellerWalletSession } from './devnet-demo/seller-wallet-session.mjs';
-import { NEVER_DISPATCHED } from './devnet-demo/withheld-vet.mjs';
 import { vetCleanupReader } from './devnet-demo/vet-cleanup-read.mjs';
 import { createStopCheck, killState, readStopPredicate } from './kill-switch.mjs';
 import { acquireSellerStateLock } from './devnet-demo/seller-state-lock.mjs';
@@ -134,6 +130,7 @@ import { codedError } from './dacs/coded-error.mjs';
 import { createPublicRoutes } from './public-routes.mjs';
 import { createHostReadiness } from './readiness.mjs';
 import { boundedArtifactReads } from './bounded-artifact-reads.mjs';
+import { vetAddressEvidence, admitListener } from './host-listener.mjs';
 
 /** The one Vet mode the kit host runs its agent in: the TP-1 G3 orchestrator mode,
  * in which the seller verifies and signs both Vet records. No option, environment
@@ -145,7 +142,6 @@ const KIT_JOURNAL_LEASE_MS = 300000;
 const DEFAULT_MAX_RECORDS = 10000;
 const JOURNAL_DIRECTORY = 'wire-journal';
 const TRANSPORT_STORE_FILE = join('transport', 'transport.sqlite');
-const LOOPBACK = new Set(['127.0.0.1', '::1']);
 // Deadlines for reading a request; the handler bounds the body itself.
 const TIMEOUTS = Object.freeze({ headersTimeout: 10000, requestTimeout: 15000, keepAliveTimeout: 5000 });
 const MAX_HEADER_SIZE = 16384;
@@ -154,36 +150,11 @@ const MAX_HEADERS_COUNT = 64;
 const CONNECTIONS_CHECKING_INTERVAL_MS = 1000;
 // Node waits 120 s for a TLS handshake unless told otherwise; a client gets the header deadline to finish it.
 const TLS_HANDSHAKE_TIMEOUT_MS = TIMEOUTS.headersTimeout;
-const MAX_PORT = 65535;
-const LISTENER_KEYS = Object.freeze({ proxy: Object.freeze(['mode', 'host', 'port', 'publicOrigin']), tls: Object.freeze(['mode', 'host', 'port', 'publicOrigin', 'tls']) });
-const TLS_KEYS = Object.freeze(['cert', 'key']);
 // The admission transaction bounds its policy call; the host takes no policy hold, so the call answers at once.
 const CONTEXT_POLICY_DEADLINE_MS = 10000;
 const NO_HOLD_POLICY = Object.freeze({ reserve: async () => null, release: async () => {} });
 // How often a running host re-runs the admission sweep over unfinished context rows.
 const SWEEP_INTERVAL_MS = 60000;
-
-// Compensation's evidence for the two Vet sink addresses of a context row. The seller's own journals are asked first (`unsignedProof`, when the
-// anchor has it): their proof that nothing was signed or saved for the address needs no buyer access, as a compensating row names no buyer. Without
-// that proof the anchor's own fresh, passive readback answers: its proof that the node refused the CREATE and it can no longer be included, or a
-// present Vet whose receipt for this address is finalized and verifies. Its proof that no CREATE intent was kept reads no approval ledger, so it
-// counts only from an anchor without `unsignedProof`, which the reader of the kit's own anchor (vetCleanupReader) always has. Any other answer
-// proves nothing, so the row keeps its hold and its slot.
-const vetAddressEvidence = (anchor, kitCleanup, store) => (row) => Promise.all([row.vetAddresses.buyer, row.vetAddresses.seller].map(async (address) => {
-  const artifactKind = 'CompositeVerificationRecord';
-  if (isProvenUnsignedAbsence(await anchor.unsignedProof?.({ logicalAddress: address, artifactKind }))) return { address, kind: 'proven-unsigned' };
-  const read = await anchor.readRetained({ logicalAddress: address, artifactKind, fresh: true, proofOfNoIntent: true }, PASSIVE_RETAINED_READ);
-  // An ordinary seller can save an opening too. The admission transaction checks the job's profile and peer before release.
-  if (kitCleanup && read === NEVER_DISPATCHED) {
-    const { saved, admission } = store.readSavedRequest(row.jobId);
-    if (saved !== undefined && admission === null) return { address, kind: 'never-dispatched' };
-  }
-  if (!anchor.unsignedProof && isProvenUnsignedAbsence(read)) return { address, kind: 'proven-unsigned' };
-  if (isDeadRefusedCreate(read)) return { address, kind: 'retired' };
-  const landed = read?.status === 'present' && read.receipt?.logicalAddress === address && read.receipt.state === 'finalized'
-    && await anchor.verifyReceipt({ logicalAddress: address, artifact: read.artifact, artifactKind, receipt: read.receipt, fresh: true }) === 'valid';
-  return { address, kind: landed ? 'executed' : 'undetermined' };
-}));
 // Verify the record at observation so the host can reopen existing orders on any clock.
 // The order clock and the buyer's generatedAt must both respect the earlier cutoff.
 async function lastOrderFor(listing, value) {
@@ -198,7 +169,6 @@ async function lastOrderFor(listing, value) {
   } });
   return newOrdersUntilOption(value, limit);
 }
-
 
 // The session and capability stores register their tables under the host lease, which a host started under KILL or a stop request
 // does not hold, so each store over the custody's handle is made by `make()` for the first request that reaches it (a stopped host
@@ -242,30 +212,6 @@ function assertJournalHoldsNoAccounting(journalDirectory) {
     } finally { directory.closeSync(); }
   } catch (cause) { throw journalAccountingMismatch('the wire journal cannot be listed', cause); }
   if (held !== null) throw journalAccountingMismatch(`${JOURNAL_DIRECTORY}/${held} exists but the kit store is new`);
-}
-
-const listenerInvalid = (detail, cause) => Object.assign(new TypeError(`listener_invalid: ${detail}`, cause === undefined ? undefined : { cause }), { code: 'listener_invalid' });
-const listenerOriginMismatch = (detail) => Object.assign(new TypeError(`listener_origin_mismatch: ${detail}`), { code: 'listener_origin_mismatch' });
-const hasExactKeys = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
-
-// The listener capability, checked after the state lock and the capability factory, before a socket or any state of the host's own: a closed set of members for the mode, a bind host the mode allows, a port,
-// a `publicOrigin` that the wire accepts as an endpoint and that is the Listing's own endpoint byte for byte, and for `tls` a certificate and
-// key that make a usable pair. Returns the mode's bind address, the `Host` the Listing's endpoint names, and the TLS options.
-function admitListener(listener, listing) {
-  const keys = typeof listener?.mode === 'string' && Object.hasOwn(LISTENER_KEYS, listener.mode) ? LISTENER_KEYS[listener.mode] : undefined;
-  if (keys === undefined || !hasExactKeys(listener, keys)) throw listenerInvalid('the listener is { mode: "proxy", host, port, publicOrigin } or { mode: "tls", host, port, publicOrigin, tls: { cert, key } }');
-  const { mode, host, port, publicOrigin } = listener;
-  if (mode === 'proxy' && !LOOPBACK.has(host)) throw listenerInvalid('a proxy listener binds only literal loopback (127.0.0.1 or ::1)');
-  if (mode === 'tls' && (typeof host !== 'string' || isIP(host) === 0)) throw listenerInvalid('a tls listener binds an IP address literal');
-  if (!Number.isSafeInteger(port) || port < 0 || port > MAX_PORT) throw listenerInvalid('port must be an integer from 0 to 65535');
-  if (!isPublicEndpoint(publicOrigin)) throw listenerOriginMismatch('publicOrigin is not a public endpoint: https, an authority and nothing after it');
-  if (publicOrigin !== listing.seller.publicEndpoint) throw listenerOriginMismatch('publicOrigin differs from the Listing\'s seller.publicEndpoint');
-  const admitted = { mode, host, port, publicOrigin, expectedHost: new URL(publicOrigin).host, tls: undefined };
-  if (mode === 'proxy') return admitted;
-  const pem = (value) => (typeof value === 'string' || Buffer.isBuffer(value)) && value.length > 0;
-  if (!hasExactKeys(listener.tls, TLS_KEYS) || !TLS_KEYS.every((key) => pem(listener.tls[key]))) throw listenerInvalid('a tls listener needs tls: { cert, key }');
-  try { createSecureContext(listener.tls); } catch (cause) { throw listenerInvalid('the certificate and key are not a usable pair', cause); }
-  return { ...admitted, tls: { cert: listener.tls.cert, key: listener.tls.key } };
 }
 
 // Resolves once the host listens: { url, publicOrigin, listingPin, seller, timeouts, drain(), close(options), idle({ deadlineMs }), phase() } (host-phases.mjs),
@@ -449,16 +395,19 @@ export async function startSellerHost(options) {
     // The production reader reads a job's context admission row; the transaction that keeps those rows exists only under
     // the lock, and no request is served before it does.
     let admissionRecord = () => null;
+    let savedProfile = () => null; // The profile saved for a job, from the transport store once it is open; no job is asked about before.
     // Stages one to three refuse an unbindable connection after the lock and the factory, before any state of the host's own;
     // the signed routes keep the binding.
     stagesOpening = openSellerStages({ walletSession, participantImplementations, sellerClaim, listingPin: sellerListingPin,
-      retainedJob: (jobId) => admissionRecord(jobId),
+      retainedJob: (jobId) => admissionRecord(jobId), savedProfile: (jobId) => savedProfile(jobId),
       maxConcurrent: Math.min(Number.MAX_SAFE_INTEGER, SELLER_HTTP_MAX_SCOPES * Math.ceil(maxJobs / DEFAULT_SELLER_MAX_JOBS)) });
     const stages = await startup.step('stages', stagesOpening);
     const { binding } = stages;
     const generation = randomBytes(16).toString('hex');
     if (!lock.held()) throw Object.assign(new Error('seller state lock was lost before checking the kit format'), { code: 'seller_state_locked', reason: 'held' });
-    const commitOnSignature = await startup.step('format', assertKitDataFormat(dataDirectory, DURABLE_SYNC, commitOnSignatureSetting));
+    // An ordinary directory saves no choice, so the operator's setting holds for this run alone.
+    const savedCommitOnSignature = await startup.step('format', assertKitDataFormat(dataDirectory, DURABLE_SYNC, commitOnSignatureSetting));
+    const commitOnSignature = savedCommitOnSignature ?? commitOnSignatureSetting;
     // Stages four and five: the effect history, the host's one effect boundary and the finalized wallet session, under the lock.
     // The stages close the finalized session; the host reads its payment-evidence members for the production port and hands it to
     // the afterFinalize hook, when there is one.
@@ -494,8 +443,7 @@ export async function startSellerHost(options) {
       const work = session.nativeEvidenceWork;
       // Phase 0 recorded payment first and saved neither flow flag. Never infer a delivery from that.
       const olderOrdinary = work && !Object.hasOwn(work, 'deliveryFirst') && !Object.hasOwn(work, 'deliveryEvidenceRequired') &&
-        !Object.hasOwn(session, 'twoSidedProfile') && !Object.hasOwn(session, 'proofStart') &&
-        !twoSidedProfile(store.challenges.purchaseProfile(jobId));
+        ordinaryOrder(session, () => store.challenges.purchaseProfile(jobId));
       return hasEveryPaymentRecord(session, false, olderOrdinary) &&
         (!(deliveryEvidenceEnabled || session.deliveryEvidenceWork) || Boolean(session.deliveryEvidenceWork?.receipt));
     };
@@ -527,8 +475,9 @@ export async function startSellerHost(options) {
         && [DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.commitmentSignature].includes(target.path)
         && unpaid?.ended(target.jobId) === true) return { ...view, closed: true };
       if (target.path !== DACS_SELLER_HTTP_PATHS.payments || !['none', 'ended', 'completed'].includes(view.state)) return view;
-      if (!finishedOrder(target.jobId)) return view;
       const session = agent.durableSessionOf(target.jobId);
+      // An ordinary order without a completed payment step is judged by its delivery alone, as in Phase 0.
+      if ((view.state === 'completed' || !ordinaryOrder(session, () => store.challenges.purchaseProfile(target.jobId))) && !finishedOrder(target.jobId)) return view;
       if (!session?.nativeEvidenceWork || !session.deliveryReady || session.settlementCredit === 'indeterminate') return view;
       if ((deliveryEvidenceEnabled || session.deliveryEvidenceWork) && !session.deliveryEvidenceWork?.receipt) return view;
       return { ...view, delivered: true };
@@ -540,12 +489,13 @@ export async function startSellerHost(options) {
       wireOperationView, retainsUnfinishedWork, ...orderReaders,
       // A proven unpaid order keeps its details: a payment included before the deadline can still be reported late.
       keepsPurchase: (jobId) => !commitmentEnded(jobId) && agent.retainsCommitmentWork(jobId), delegatedKeys: delegatedKey !== null, ...(maxStartsPerHour === undefined ? {} : { contextStartLimits: { maxStartsPerHour, maxStartsPerBuyerPerHour: 5 } }) });
-    ownership.adopt('store', () => store.close());
+    ownership.adopt('store', () => store.close()); savedProfile = (jobId) => store.purchaseProfile(jobId);
     // The lease's admission buyer reader reads the store's committed admission rows, so it is bound before the agent restores its
     // retained sessions: restoring a session past Vet reads its buyer's Vet record through buyer access over this reader.
     ownership.bindAdmissionBuyerLookup(admissionBuyerReader({ admissionRecord: admissionRecordReader(store), sellerClaim, sellerListingPin }));
     // The store reads the raw port only through its one observation adapter, which the capacity binds its cleanup to and then shares.
-    // Without an operator reader its cleanup also closes a paid order that has its delivery and every record it asks for.
+    // Only two-sided orders can supply a finalisation from delivery proof. Ordinary
+    // orders still need their session reader to observe a terminal state.
     const capacity = createPurchaseCapacity({ store, now, maxRecords: maxReservationUnits, commitOnSignature, sessionState: sellerStoreInternals(store).sessionState, journalRoom: session.journalRoom,
       finishedOrder: contextSessionState === null ? finishedOrder : null });
     // This host holds the state lock, so a validator left by an earlier process has no run left: it closes as lost.
@@ -574,7 +524,7 @@ export async function startSellerHost(options) {
     const agent = await startup.step('agent', createSellerAgent({ twoSided: counterparty ? () => checks.agent : null, effectSigner: signer, integritySigner: signer.integritySigner, readOnlyAnswerSigner: signer.readOnlyAnswerSigner, effectBoundary, listing, observeDemosTransfer,
       afterPaymentObservation, now, durableDirectory, jobSlotReleased: store.jobSlotReleased, closedBootstrapGate, agreementAnchor, nativeArtifactAnchor: artifact.anchor, deliverableProducer, buyerAccess,
       ...evidencePair, demDeliveryContext, nativeDemDelivery, railAuthority, sessionAdmission, challengeLedger: store.challenges, resumeDeliverableCreate, deliveryEvidenceEnabled, deliverySchemaVerifier, maxJobs, vetMode: KIT_TP1_VET_MODE,
-      contextRequest: records.exactRequest, receiptFeeCeilings, commitOnSignature, purchaseProfile: store.challenges.purchaseProfile }), (made) => {
+      contextRequest: records.exactRequest, receiptFeeCeilings, commitOnSignature, purchaseProfile: store.challenges.purchaseProfile, recordWait: counterparty ? { signal: lease.closeSignal } : null }), (made) => {
       ownership.adopt('agent', () => made.close());
       // The lease's seller sessions read the agent's own read-only copies from here until release begins.
       ownership.bindSellerSessions(made.durableSessionOf);
@@ -640,7 +590,7 @@ export async function startSellerHost(options) {
       ? watchUnpaidCommitments({ agent, admissionRecord, db: sellerStoreInternals(store).db, journal, seller: sellerClaim,
         profile: binding.profile, now, held: lock.held, deliveryEvidenceEnabled }) : null;
     if (unpaid) sellerStoreInternals(store).closeUnpaidOrder(unpaid.lineFor);
-    if (productionPort && reconciliation.ready) session.journalRoom?.bindFiling?.({ db: sellerStoreInternals(store).db, seller: sellerClaim, held: lock.held, agent, wireOperationView });
+    if (productionPort && reconciliation.ready) session.journalRoom?.bindFiling?.({ db: sellerStoreInternals(store).db, seller: sellerClaim, held: lock.held, agent, wireOperationView, commitmentEnded });
     abandonedPurchaseState = createAbandonedPurchaseState({ admissionRecord: admission.admissionRecord, now, agreementDeadline: agent.retainedAgreementDeadline,
       operationState: ({ jobId, path }) => {
         const operation = wireOperationView({ jobId, seller: sellerClaim, path });
@@ -685,6 +635,7 @@ export async function startSellerHost(options) {
         throw error;
       }
       const payment = wireOperationView({ jobId, seller, path: DACS_SELLER_HTTP_PATHS.payments });
+      if (payment.state === 'completed' && !twoSidedProfile(store.challenges.purchaseProfile(jobId))) return false;
       return payment.delivered !== true;
     };
     const checkCommitments = async (startupPass = false) => {
@@ -736,7 +687,8 @@ export async function startSellerHost(options) {
     let delegatedCommands = null, releaseOpenUnits;
     if (custody !== null) {
       const rows = mergedCommandRows(createContextCommandRows({ context, wire, agent, listing, sessionStore, capabilityStore, lease: custody.hostLease,
-        admissionRecord: (jobId) => admissionRecord(jobId), endpointProof }), createEffectCommandRows({ agent, publicSignedCreates, commitOnSignature }));
+        admissionRecord: (jobId) => admissionRecord(jobId), endpointProof }), createEffectCommandRows({ agent, publicSignedCreates, commitOnSignature,
+        twoSidedOrder: (jobId) => twoSidedProfile(store.challenges.purchaseProfile(jobId)) }));
       // An order that a late payment report finished gives its unspent units back, once.
       const releaseUnits = (jobId) => sellerStoreInternals(store).transaction(() => {
         const held = capacity.allocationWithin(jobId);

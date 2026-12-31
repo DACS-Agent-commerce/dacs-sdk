@@ -9,7 +9,7 @@ import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { canonicalize, generateCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD, assertTp1Authority, TESTNET_PROFILE_TP1 } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD, assertTp1Authority } from '@kynesyslabs/dacs/wire';
 import { createAuthorityReader } from '../../dacs-client/src/wallet/authority-reader.mjs';
 import { createNodeAuthorityCapability, createNodeTransportOwner } from '../../dacs-client/src/wallet/node-wallet-session.mjs';
 import { createBootstrapScopes } from '../src/dacs/bootstrap-scope.mjs';
@@ -30,8 +30,8 @@ const job = (tag) => generateCanonicalJobId({ timestamp: NOW, entropy: Buffer.al
 const RECORD_DIGEST = sha256Hex(canonicalize(TP1_APPROVED_IDENTITY_RECORD));
 const LOCK_FILE = 'seller-state.lock';
 // The wire's delegation signing bytes for the client's delegation vector: their length and SHA-256.
-const PINNED_DELEGATION_LENGTH = 944;
-const PINNED_DELEGATION_SHA256 = '6059f1ca53e3e0b9d80923ebbaeb24d7d04b32e90c7d2690e9883b13bd5da9e3';
+const PINNED_DELEGATION_LENGTH = 821;
+const PINNED_DELEGATION_SHA256 = '5d43ce506fd18689880b65a345eadd9b1f0767d0103460e54e358e464bccf922';
 const VECTOR_TIME = 1793102400000;
 
 // An Ed25519 party from a one-byte seed, as the client's delegation vector makes its buyer, seller and session key.
@@ -418,7 +418,7 @@ test("from empty job and admission stores, with the buyer enrolled in the kit co
   const [vectorBuyer, vectorSeller, vectorSession] = [party(1), party(2), party(3)];
   const vectorPin = { listingId: 'tp1-vector-listing', version: 1, contentHash: sha256Hex('contracts-vector-listing') };
   const payload = { version: '1', kind: 'seller-session-delegation', buyer: vectorBuyer.claim, sessionPublicKey: vectorSession.raw, seller: vectorSeller.claim, listingPin: vectorPin,
-    jobId: generateCanonicalJobId({ timestamp: VECTOR_TIME, entropy: Buffer.alloc(10, 0x11) }), notBefore: VECTOR_TIME - 30000, expiresAt: VECTOR_TIME + 3600000, profile: { ...TP1_PROFILE, modules: TESTNET_PROFILE_TP1.tuple, recordWrites: 'before-agreement/v1' } };
+    jobId: generateCanonicalJobId({ timestamp: VECTOR_TIME, entropy: Buffer.alloc(10, 0x11) }), notBefore: VECTOR_TIME - 30000, expiresAt: VECTOR_TIME + 3600000, profile: TP1_PROFILE };
   const bytes = Buffer.from(DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(payload));
   assert.deepEqual([bytes.length, sha256Hex(bytes)], [PINNED_DELEGATION_LENGTH, PINNED_DELEGATION_SHA256]);
   const vectorScopes = createBootstrapScopes({ sellerClaim: vectorSeller.claim, listingPin: vectorPin, retainedJob: () => null, maxConcurrent: 1 });

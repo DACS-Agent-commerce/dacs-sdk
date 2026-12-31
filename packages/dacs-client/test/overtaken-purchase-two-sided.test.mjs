@@ -12,13 +12,13 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 const standIns = installRetainedReadbackStandIns();
-const { overtakenWorld, intentKey, LAST_RUN, NUMBER, PROVEN } = await import('./helpers/overtaken-purchase-world-two-sided.mjs');
+const { overtakenWorld, intentKey, NUMBER } = await import('./helpers/overtaken-purchase-world-two-sided.mjs');
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
-const { delegatedBuyerWorld, plannedPurchase } = await import('./helpers/delegated-buyer-world.mjs');
+
 const { retainedLaneWorld, NOW } = await import('./helpers/retained-native-lane-world-two-sided.mjs');
 const { BLOCKS_PURCHASE } = await import('../src/purchases.mjs');
-const { PAYMENT_START_MIN_LEFT_MS, requirePaymentTime } = await import('../src/dacs/protocol-purchases.mjs');
-const [OWN, OTHER] = ['b2', 'c3'].map((byte) => byte.repeat(32)), OTHER_CHAIN = 'e5'.repeat(32);
+
+const [, OTHER] = ['b2', 'c3'].map((byte) => byte.repeat(32)), OTHER_CHAIN = 'e5'.repeat(32);
 const FENCED = { blockNumber: 5, nonceFence: NUMBER - 1 };
 const code = (expected) => (error) => error?.code === expected;
 const blocking = (s, one) => one.coordinates.unresolvedForSender(s.w.wallet.address, '', BLOCKS_PURCHASE).map(({ operationId }) => operationId);
@@ -40,19 +40,9 @@ async function overtaken(t) {
   return s;
 }
 // The blocks pass the last one that can run the purchase's payment, and then the margin after it; the purchase is read at both.
-async function pastItsTime(s, one) {
-  for (const head of [LAST_RUN, PROVEN]) {
-    s.node.head = head;
-    await one.verify(s.earlier);
-  }
-}
+
 // The purchase ended once and unpaid. Its own transfer, if one was sent, is closed with its signed bytes kept; nothing goes out.
-async function assertEndedOnce(s, one, failure = { blockNumber: LAST_RUN, nonceFence: NUMBER - 1 }) {
-  const { observation, verifiedAt } = one.coordinates.get(s.p.operationId), { hash, content, signature } = s.p, row = await one.journal.get(intentKey(hash));
-  assert.deepEqual([one.operation(s.p).status, observation?.supersededBy, observation?.nativeLaneResolved, verifiedAt], ['superseded', s.earlier.operationId, true, null]);
-  assert.deepEqual([one.events(s.p, 'superseded').length, one.events(s.p, 'native_supersession_resolved').length, s.node.broadcasts], [1, 1, []]);
-  if (row) assert.deepEqual([row.stage, row.failure, row.signedTransaction], ['failed', failure, { hash, content, signature }]);
-}
+
 // The other transaction at its number ends nothing: the purchase is open and blocks the wallet, and the wallet's lane is as it was.
 async function assertOpen(s, one, lane, status = 'payment_handoff') {
   assert.deepEqual([one.operation(s.p).status, one.coordinates.get(s.p.operationId).observation, blocking(s, one).includes(s.p.operationId)], [status, null, true]);
@@ -75,17 +65,15 @@ async function refused(t) {
 }
 // The other write that used the refused payment's number, really signed: the node confirms only a hash that is its content's own.
 const signedOther = ({ w, other }) => signedTransaction(other, w.wallet.signHex);
-const MARGIN_MS = 540_000, expiring = code('seller_delegation_expiring');
+
 // Gives a seeded purchase the saved times of a seller session: its permission, its capability, and the approval it began under, on this program's connection or another.
 const seedSession = (w, p, { permission = NOW + 1_800_000, session = NOW + 1_800_000, bindingDigest = sha256Hex(canonicalize(w.binding)) }) => {
   const approvalSnapshot = { purchaseId: p.operationId, buyer: w.wallet.address, bindingDigest, originalDeadline: NOW + 1_800_000, currentDeadline: NOW + 1_800_000, expiresAt: NOW + 1_800_000, signedRev: null, approved: null };
   w.db.prepare(`UPDATE operations SET terms = json_set(terms, '$.protocol.sellerTransport', json('{"delegation":{}}')), state = json_set(state, '$.protocol.sessionDelegation', json(?), '$.protocol.sessionCommandCapability', json(?), '$.protocol.sessionBegin', json(?)) WHERE id = ?`)
     .run(...[{ payload: { expiresAt: permission } }, { expiresAt: session }, { scope: { expiresAt: session }, approvalSnapshot }].map((value) => JSON.stringify(value)), p.operationId);
 };
-const PAYMENT_MIN_LEFT_MS = 7 * 60_000, tooShort = code('payment_time_too_short'), lessThanSeven = 'less than 7 minutes of this approval are left, so no payment was started';
-// The read below moves the clock from eight minutes before the end to one millisecond too late, so only the check after it can refuse.
-const EIGHT_MINUTES = 8 * 60_000, runsOut = (w) => { w.clock = NOW + EIGHT_MINUTES - PAYMENT_MIN_LEFT_MS + 1; };
 
+// The read below moves the clock from eight minutes before the end to one millisecond too late, so only the check after it can refuse.
 
 const { bindHostStop, hostStopSourceOf } = await import('../src/host-stop.mjs');
 const { OperationError } = await import('../src/client-errors.mjs');

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { register } from 'node:module';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,23 +16,25 @@ import {
   TP1_PROFILE_REVISION,
   TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES,
 } from '@kynesyslabs/dacs/wire';
-import { SELLER_PROFILE } from '../src/dacs/session-admission.mjs';
-import {
+// The profile doctor assertions run under the two-sided seller mode; the ordinary TP-1 check runs in a clean child process.
+register('../../../test/kit-client/whole-purchase-mode.mjs', import.meta.url);
+const { SELLER_PROFILE } = await import('../src/dacs/session-admission.mjs');
+const {
   SELLER_CONFIG_FILE,
   SELLER_KEY_FILE,
   SellerConfigError,
   parseSellerConfig,
   readBoundSellerConfig,
   verifyPackagedProfile,
-} from '../src/cli/config.mjs';
-import { doctorExitCode, runDoctor } from '../src/cli/doctor.mjs';
-import { runInit } from '../src/cli/init.mjs';
-import { main } from '../src/cli/main.mjs';
-import { doctorNode, doctorWorld, runDoctorWith } from './helpers/doctor-world.mjs';
-import { identityDouble } from './helpers/init-identity-fixture.mjs';
-import { SELLER_SEED } from './helpers/listing-publish-world.mjs';
-import { PACKAGE_PARTS } from './helpers/package-under-test.mjs';
-import { examples } from '../../../test/ingress/cases/v2/stand-in.mjs';
+} = await import('../src/cli/config.mjs');
+const { doctorExitCode, runDoctor } = await import('../src/cli/doctor.mjs');
+const { runInit } = await import('../src/cli/init.mjs');
+const { main } = await import('../src/cli/main.mjs');
+const { doctorNode, doctorWorld, runDoctorWith } = await import('./helpers/doctor-world.mjs');
+const { identityDouble } = await import('./helpers/init-identity-fixture.mjs');
+const { SELLER_SEED } = await import('./helpers/listing-publish-world.mjs');
+const { PACKAGE_PARTS } = await import('./helpers/package-under-test.mjs');
+const { examples } = await import('../../../test/ingress/cases/v2/stand-in.mjs');
 
 const BIN = fileURLToPath(new URL('../bin/dacs-seller.mjs', import.meta.url));
 const GUARD_FIXTURE = new URL('./helpers/kit-guard-fixture.mjs', import.meta.url).href;
@@ -100,14 +103,16 @@ const makeTrapIdentity = () => {
     },
   };
 };
-const runCliChild = (args, { guard = false, env = {} } = {}) => spawnSync(
+const runCliChild = (args, { guard = false, twoSidedImport = null, env = {} } = {}) => spawnSync(
   process.execPath,
   [BIN, ...args],
   {
     encoding: 'utf8',
     env: {
       PATH: process.env.PATH,
-      ...(guard ? { NODE_OPTIONS: `--import=${GUARD_FIXTURE}` } : {}),
+      // `start` loads Node's own SQLite, whose notice is not part of the command's answer.
+      NODE_NO_WARNINGS: '1',
+      ...((guard || twoSidedImport) ? { NODE_OPTIONS: [guard && `--import=${GUARD_FIXTURE}`, twoSidedImport && `--import=${twoSidedImport}`].filter(Boolean).join(' ') } : {}),
       ...env,
     },
   },
@@ -147,7 +152,7 @@ test('seller config accepts an exact optional profile block and refuses every mi
     );
   }
 
-  const world = await doctorWorld(t);
+  const world = await doctorWorld(t, { clockUncertaintyMs: 0, maxFutureSkewMs: 1 });
   writeFileSync(join(world.dataDirectory, SELLER_CONFIG_FILE), JSON.stringify({
     ...world.config,
     profile: { ...matchingProfile(), policyDigest: '2'.repeat(64) },
@@ -170,15 +175,15 @@ test('seller config accepts an exact optional profile block and refuses every mi
   assert.deepEqual(run.context.checks.slice(2).map((c) => `${c.status} ${c.code}`), PREFLIGHT.slice(2).map(() => 'NOT-RUN profile_refused'));
 });
 
-test('seller config refuses unknown keys at every level and malformed profile shapes without echoing rejected key names', async (t) => {
+test('seller config refuses unknown keys at every level and malformed profile shapes; only the profile block hides the key', async (t) => {
   const marker = 'f00dfeed';
   const unknownKeyCases = [
-    ['$', (cfg) => { cfg[`extra_${marker}`] = 1; }],
-    ['listener', (cfg) => { cfg.listener[`extra_${marker}`] = 1; }],
-    ['listing', (cfg) => { cfg.listing[`extra_${marker}`] = 1; }],
-    ['service', (cfg) => { cfg.service[`extra_${marker}`] = 1; }],
-    ['sellerApproval', (cfg) => { cfg.sellerApproval[`extra_${marker}`] = 1; }],
-    ['delegatedSessions', (cfg) => { cfg.delegatedSessions = { encryptionKeyPath: '/TEST-seller/seller-session-key.json', [`extra_${marker}`]: 1 }; }],
+    [`extra_${marker}`, (cfg) => { cfg[`extra_${marker}`] = 1; }],
+    [`listener.extra_${marker}`, (cfg) => { cfg.listener[`extra_${marker}`] = 1; }],
+    [`listing.extra_${marker}`, (cfg) => { cfg.listing[`extra_${marker}`] = 1; }],
+    [`service.extra_${marker}`, (cfg) => { cfg.service[`extra_${marker}`] = 1; }],
+    [`sellerApproval.extra_${marker}`, (cfg) => { cfg.sellerApproval[`extra_${marker}`] = 1; }],
+    [`delegatedSessions.extra_${marker}`, (cfg) => { cfg.delegatedSessions = { encryptionKeyPath: '/TEST-seller/seller-session-key.json', [`extra_${marker}`]: 1 }; }],
     ['profile', (cfg) => { cfg.profile = { ...matchingProfile(), [`extra_${marker}`]: 1 }; }],
     ['profile.documentVersions', (cfg) => { cfg.profile = { ...matchingProfile(), documentVersions: { ...PHASE1_MODULE_VERSIONS, [`extra_${marker}`]: '0.1' } }; }],
   ];
@@ -190,7 +195,7 @@ test('seller config refuses unknown keys at every level and malformed profile sh
       (error) => {
         assert.equal(error.code, 'seller_config_invalid');
         assert.equal(error.field, expectedField);
-        assert.ok(!error.message.includes(marker), `${expectedField} message must not echo key`);
+        assert.equal(error.message.includes(marker), !expectedField.startsWith('profile'), expectedField);
         return true;
       },
       expectedField,
@@ -201,8 +206,7 @@ test('seller config refuses unknown keys at every level and malformed profile sh
     () => parseSellerConfig(Buffer.from(`{"secret_num_${marker}":1e999}`)),
     (error) => {
       assert.equal(error.code, 'seller_config_invalid');
-      assert.equal(error.field, '$');
-      assert.ok(!error.message.includes(marker));
+      assert.equal(error.field, `secret_num_${marker}`);
       return true;
     },
   );
@@ -237,13 +241,21 @@ test('seller config refuses unknown keys at every level and malformed profile sh
 
   const world = await doctorWorld(t);
   writeFileSync(join(world.dataDirectory, SELLER_CONFIG_FILE), JSON.stringify({ ...world.config, [`extra_${marker}`]: 1 }));
-  const doctorRun = await runCapturedDoctor({ dataDirectory: world.dataDirectory, identity: IDENTITY });
-  assert.ok(!doctorRun.output.includes(marker));
+  // An ordinary doctor names the refused key, as Phase 0 does; its value stays out.
+  const ordinaryConfigChild = spawnSync(process.execPath, [...process.execArgv, '--input-type=module', '-e', `
+    import { runDoctor } from ${JSON.stringify(new URL('../src/cli/doctor.mjs', import.meta.url).href)};
+    import { identityDouble } from ${JSON.stringify(new URL('./helpers/init-identity-fixture.mjs', import.meta.url).href)};
+    import { SELLER_SEED } from ${JSON.stringify(new URL('./helpers/listing-publish-world.mjs', import.meta.url).href)};
+    let output = '';
+    await runDoctor({ dataDirectory: ${JSON.stringify(world.dataDirectory)}, stdout: { write: (c) => { output += c; } }, identity: identityDouble(SELLER_SEED) });
+    process.stdout.write(output);
+  `], { encoding: 'utf8' });
+  assert.equal(ordinaryConfigChild.status, 0, ordinaryConfigChild.stderr);
+  assert.ok(ordinaryConfigChild.stdout.includes(`config: FAIL seller_config_invalid{extra_${marker}}`));
   const { output, io } = captureIo();
   const status = await main(['status', '--data-dir', world.dataDirectory], io);
   assert.equal(status, 1);
-  assert.ok(!output.stderr.includes(marker));
-  assert.deepEqual(JSON.parse(output.stderr), { code: 'seller_config_invalid', field: '$' });
+  assert.deepEqual(JSON.parse(output.stderr), { code: 'seller_config_invalid', field: `extra_${marker}` });
 });
 
 test('packaged PROFILE.json check refuses missing, symlink, oversized, BOM, malformed and drifted copies', async (t) => {
@@ -306,7 +318,19 @@ test('packaged PROFILE.json check refuses missing, symlink, oversized, BOM, malf
 
 test('seller doctor checks the profile at index 1 before seller-key and opens no key, store, lock or network on profile refusal', async (t) => {
   const healthyWorld = await doctorWorld(t);
-  const healthyRun = await runDoctorWith({ dataDirectory: healthyWorld.dataDirectory, identity: IDENTITY, runDoctor });
+  // An ordinary TP-1 doctor (without the two-sided mode hook) has no profile row; two-sided doctor includes it at index 1.
+  const packaged = { profilePath: fileURLToPath(new URL('../PROFILE.json', import.meta.url)) };
+  const withProfile = (input) => runDoctor(input, packaged);
+  const ordinaryChild = spawnSync(process.execPath, [...process.execArgv, '--input-type=module', '-e', `
+    import { runDoctor } from ${JSON.stringify(new URL('../src/cli/doctor.mjs', import.meta.url).href)};
+    import { identityDouble } from ${JSON.stringify(new URL('./helpers/init-identity-fixture.mjs', import.meta.url).href)};
+    import { SELLER_SEED } from ${JSON.stringify(new URL('./helpers/listing-publish-world.mjs', import.meta.url).href)};
+    const res = await runDoctor({ dataDirectory: ${JSON.stringify(healthyWorld.dataDirectory)}, stdout: { write() {} }, identity: identityDouble(SELLER_SEED) });
+    process.stdout.write(JSON.stringify(res.context.checks.map((c) => c.name)));
+  `], { encoding: 'utf8' });
+  assert.equal(ordinaryChild.status, 0, ordinaryChild.stderr);
+  assert.deepEqual(JSON.parse(ordinaryChild.stdout), PREFLIGHT.filter((name) => name !== 'profile'));
+  const healthyRun = await runDoctorWith({ dataDirectory: healthyWorld.dataDirectory, identity: IDENTITY, runDoctor: withProfile });
   assert.deepEqual(healthyRun.context.checks.map((c) => c.name), PREFLIGHT);
   assert.equal(healthyRun.context.checks[1].name, 'profile');
   assert.equal(healthyRun.context.checks[1].status, 'PASS');
@@ -324,7 +348,7 @@ test('seller doctor checks the profile at index 1 before seller-key and opens no
     dataDirectory: otherDir,
     keyPath: join(otherDir, SELLER_KEY_FILE),
   }));
-  const mismatchRun = await runDoctorWith({ dataDirectory: mismatchWorld.dataDirectory, identity: makeTrapIdentity().identity, runDoctor });
+  const mismatchRun = await runDoctorWith({ dataDirectory: mismatchWorld.dataDirectory, identity: makeTrapIdentity().identity, runDoctor: withProfile });
   assert.deepEqual(mismatchRun.context.checks.map((c) => c.name), PREFLIGHT);
   assert.deepEqual(mismatchRun.context.checks.slice(1).map((c) => `${c.status} ${c.code}`), PREFLIGHT.slice(1).map(() => 'NOT-RUN config_directory_mismatch'));
 
@@ -458,8 +482,8 @@ test('every seller command including init refuses a mismatched local profile or 
   };
 
   assert.deepEqual(
-    await runSynthetic(new SellerConfigError('seller_config_invalid', 'secret-field-f00dfeed')),
-    { code: 'seller_config_invalid', field: '$' },
+    await runSynthetic(new SellerConfigError('seller_config_invalid', 'unknown-field-f00dfeed')),
+    { code: 'seller_config_invalid', field: 'unknown-field-f00dfeed' },
   );
   assert.deepEqual(
     await runSynthetic(new SellerConfigError('PROFILE-PEER-REVISION-OLD', '$')),
@@ -489,12 +513,12 @@ test('every seller command including init refuses a mismatched local profile or 
     )),
     {
       code: 'seller_config_incomplete',
-      field: 'rpcUrl,publicOrigin,listener,listing,service,enrollmentAttestationKey,receiptFeeCeilings.payFeeCeilingOs',
+      field: 'rpcUrl,publicOrigin,listener,listing,service,enrollmentAttestationKey,receiptFeeCeilings.payFeeCeilingOs,receiptFeeCeilings.anchorFeeCeilingOs'.slice(0, 128),
     },
   );
   assert.deepEqual(
     await runSynthetic(new SellerConfigError('seller_config_incomplete', 'listing,secret_f00dfeed')),
-    { code: 'seller_config_incomplete', field: '$' },
+    { code: 'seller_config_incomplete', field: 'listing,secret_f00dfeed' },
   );
   assert.deepEqual(
     await runSynthetic(new SellerConfigError('seller_config_listing_mismatch', 'listing.title,listing.priceDem')),
@@ -502,11 +526,11 @@ test('every seller command including init refuses a mismatched local profile or 
   );
   assert.deepEqual(
     await runSynthetic(new SellerConfigError('seller_config_listing_mismatch', 'listing.title,secret_f00dfeed')),
-    { code: 'seller_config_listing_mismatch', field: '$' },
+    { code: 'seller_config_listing_mismatch', field: 'listing.title,secret_f00dfeed' },
   );
   assert.deepEqual(
     await runSynthetic(new SellerConfigError('seller_config_invalid', 'listing,service')),
-    { code: 'seller_config_invalid', field: '$' },
+    { code: 'seller_config_invalid', field: 'listing,service' },
   );
 });
 
@@ -522,22 +546,25 @@ test('no seller CLI flag or environment variable overrides a profile refusal', a
     assert.equal(await main(['doctor', '--data-dir', world.dataDirectory, flag], io), 2, flag);
   }
 
+  const modeLoader = join(makeTempDir(t), 'two-sided-mode.mjs');
+  writeFileSync(modeLoader, `import { register } from 'node:module';\nregister(${JSON.stringify(new URL('../../../test/kit-client/whole-purchase-mode.mjs', import.meta.url).href)});\n`);
   const child = runCliChild(['doctor', '--data-dir', world.dataDirectory], {
     guard: true,
+    twoSidedImport: new URL(`file://${modeLoader}`).href,
     env: { DACS_SKIP_PROFILE: '1', DACS_ALLOW_CANDIDATE: '1', DACS_PROFILE_OVERRIDE: '1' },
   });
   assert.equal(child.status, 1, child.stderr);
   assert.match(child.stdout, /\nprofile: FAIL profile_candidate_not_enabled\{profile\.enabled\}/);
 });
 
-test('seller doctor and stderr refusals never print refused inputs, unknown key names, private keys or session codes', async (t) => {
+test('seller doctor and stderr refusals never print refused values, private keys or session codes', async (t) => {
   const marker = 'f00dfeed';
   const fakeKeyHex = 'ab'.repeat(32);
   const fakeSession = `session-secret-${marker}`;
   const world = await doctorWorld(t);
   writeFileSync(join(world.dataDirectory, SELLER_CONFIG_FILE), JSON.stringify({
     ...world.config,
-    [`unknown_${marker}`]: fakeKeyHex,
+    unknown_member: fakeKeyHex,
     profile: { ...matchingProfile(), id: `${fakeSession}-${fakeKeyHex}` },
   }));
 

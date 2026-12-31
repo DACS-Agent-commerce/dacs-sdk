@@ -130,6 +130,7 @@ describe("profile policy", () => {
       revision: PHASE1_PROFILE_REVISION,
       base: DACS_STANDARD_PIN,
       modules: PHASE1_MODULE_VERSIONS,
+      recordWrites: "before-agreement/v1",
     });
     expect(PHASE1_POLICY.declared).toStrictEqual([]);
     expect(PHASE1_POLICY.kept).toStrictEqual([]);

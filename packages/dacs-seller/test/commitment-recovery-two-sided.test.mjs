@@ -11,20 +11,20 @@ import {provableEnds}from'./helpers/transport-tries.mjs';
 import {INACTIVE_FORK_NETWORK_INFO}from'./helpers/network-info.mjs';
 import {readbackFixture}from'./helpers/sr2-readback-fixture.mjs';
 import {seller,buyer,JOB,NOW}from'./helpers/protocol-fixture.mjs';
-import {localAnchor,signAnchorWrite}from'./helpers/local-anchor-fixture.mjs';
-import {contributionVerifier,agreementInput}from'../src/dacs/purchase-protocol.mjs';
+
+import {contributionVerifier}from'../src/dacs/purchase-protocol.mjs';
 import {agreementCreateProjection as projection}from'./helpers/agreement-create-projection.mjs';
-import {fixtureListing,fixtureIdentityBundle}from'./fixtures/listings.mjs';
+
 import { loadRecoveryStart, RECOVERY_PROFILE } from './helpers/seller-recovery-profile.mjs';
 import { PUBLIC_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
 await loadRecoveryStart();
 const { scriptedChain } = await import('./helpers/asked-line-world.mjs');
 const { commitmentFixture: createCommitmentFixture } = await import('./helpers/commitment-fixture.mjs');
-const { agentSigning } = await import('./helpers/agent-signing.mjs');
+
 const { anchorFixture } = await import('./helpers/anchor-isolated-fixture.mjs');
-const { createSellerAgent } = await import('../src/dacs/seller-agent.mjs');
-const { isDeadRefusedCreate, isProvenUnsignedAbsence, provenUnsignedAbsence } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
+
+const { isDeadRefusedCreate, provenUnsignedAbsence } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
 const commitmentFixture = (t, options) => createCommitmentFixture(t, { recoveryProfile: RECOVERY_PROFILE, ...options });
 
 const JOB2='01J8N4YV7YVYQ4DB7M8T4C7W0B';
@@ -84,11 +84,6 @@ const refusedCommitment=async (t,early=false,order={})=>{
 };
 // The seller reuses the signed commitment. Only its own proof and a due confirmation allow replacement.
 const CLOCK_ADVANCES_MS=[0,1000];
-async function fixtureProfile(t,inspect=false){
- const create=inspect?(await (await import('./helpers/private-module.mjs')).privateModule(new URL('../src/dacs/seller-agent.mjs',import.meta.url),[],source=>source.replace('  return api;','  return {...api,TESTsessions:sessions};'))).createSellerAgent:createSellerAgent;
- const listing=fixtureListing(seller,{now:NOW}),bundle=fixtureIdentityBundle(buyer,NOW),input=agreementInput({jobId:JOB,listing,buyerBundle:bundle,generatedAt:NOW}),plan=core.createFixedPriceAgreementSigningPlan(core.deriveFixedPriceAgreement(input)),contribution=await core.createFixedPriceAgreementSignatureContribution(plan,'buyer',{party:buyer.claim,algorithm:'ed25519',sign:buyer.signBytes});const material={proposalVersion:'1',plan,buyerContribution:contribution},proposal={...material,proposalHash:core.sha256Hex(core.canonicalize(material))},transportIdentity={jobId:JOB,planHash:plan.planHash,agreementHash:plan.agreementHash,buyer:buyer.claim,seller:seller.claim,proposalHash:proposal.proposalHash};
- const anchors=localAnchor({now:()=>NOW}),agent=await create({...agentSigning({claim:seller.claim,sign:seller.signBytes}),listing,anchors,simulatedFixture:true,now:()=>NOW});t.after(()=>agent.close());const response=await agent.receiveProposal({proposal,transportIdentity,buyerIdentityBundle:bundle});assert.equal(response.disposition,'complete');const agreement=await core.finalizeFixedPriceAgreementContributions(plan,[contribution,response.contribution],contributionVerifier),address=core.fixedPriceAgreementLogicalAddress(JOB);await anchors.write({logicalAddress:address,artifact:agreement,writer:buyer.claim,writerSignature:signAnchorWrite(buyer.signBytes,address,core.contentHash(agreement))});return{agent,anchors};
-}
 
 function commitmentRequest(agent,agreementHash,jobId=JOB){return{method:'POST',path:'/dacs/v1/commitments',jobId,seller:seller.claim,buyer:buyer.claim,listingPin:agent.listingPin,agreementHash,bodyHash:core.sha256Hex(JSON.stringify({jobId}))};}
 
@@ -167,8 +162,6 @@ for (const early of [false, true]) for (const proof of ['proven over', 'used by 
     }
   });
 }
-
-
 
 function signedAgreement(agreement, changes = {}) {
   const tx = projection(agreement);

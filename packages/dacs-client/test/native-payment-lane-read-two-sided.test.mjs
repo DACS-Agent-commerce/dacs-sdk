@@ -3,16 +3,14 @@
 // issued guard through the real approval, handoff and active lane read (helpers/retained-native-lane-world-two-sided.mjs).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { setPurchaseAdmission } from './helpers/wire-client-fixture.mjs';
+
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld, NOW, IDENTITY } = await import('./helpers/retained-native-lane-world-two-sided.mjs');
-const { openDurableWalletJournal } = await import('../src/wallet/durable-journal.mjs');
-const { readRetainedNativeLaneProof, sellerCommitmentWitness } = await import('../src/dacs/retained-native-lane-proof.mjs');
+
 const { PAYMENT_SIGN_MIN_LEFT_MS } = await import('../src/wallet/approval-hold.mjs');
 const { checkBuyerSignature } = await import('../src/wallet/buyer-signature.mjs');
-const { walletLane } = await import('../src/wallet/wallet-lane.mjs');
 
 const OTHER = 'a'.repeat(64);
 const code = (expected) => (error) => error?.code === expected;
@@ -20,17 +18,8 @@ const iso = (ms) => new Date(ms).toISOString();
 // Direct protocol reads use the same live fixture clock as the purchase service.
 const payLeft = (w, row) => () => Math.min(Date.parse(row.expiresAt), row.state.protocol.agreement.artifact.terms.deadline) - w.clock;
 const envelopeOf = (p) => ({ readback: true, retained: { stage: 'broadcast-accepted', hash: p.txHash, nonce: p.createNonce } });
-const PASSIVE_SERVICE = ['nativePaymentLaneRead', 'planRunning', 'portalEvidence', 'portalOperation', 'readApprovalPrompt', 'readSavedDelivery', 'status', 'verifyDeal', 'verifyDealPassive'];
-const PASSIVE_PROTOCOL = ['assertBuyerAccess', 'assertSellerReceiptReservation', 'observeReportedPayment', 'readClaimedCreate', 'readIssued', 'readIssuedPayment', 'readRetainedNativePaymentLane', 'supportsMode'];
-const functionNames = (object) => Object.keys(object).filter((name) => typeof object[name] === 'function').sort();
 
-async function issuedWorld(t, options) {
-  const w = await retainedLaneWorld(t, standIns, options);
-  return { w, p: await w.issue('TEST-issued') };
-}
 const serviceRecord = (w, p, service = w.service) => async (key = p.key) => (await service.nativePaymentLaneRead({ operationId: p.operationId, token: p.token, key })).record;
-const protocolRecord = (w, p, protocol = w.protocol) => (key = p.key) => protocol.readRetainedNativePaymentLane(w.ops.get(w.accountId, p.operationId), key);
-const bothEntries = (w, p) => [['service', serviceRecord(w, p)], ['protocol', protocolRecord(w, p)]];
 
 // Each change edits one stored row through the world's database and returns its undo.
 function changeColumn(w, table, column, where, args, next) {
@@ -39,11 +28,7 @@ function changeColumn(w, table, column, where, args, next) {
   update.run(typeof next === 'function' ? next(value) : next, ...args);
   return () => update.run(value, ...args);
 }
-function removeRows(w, table, where, args) {
-  const rows = w.db.prepare(`SELECT * FROM ${table} WHERE ${where}`).all(...args);
-  w.db.prepare(`DELETE FROM ${table} WHERE ${where}`).run(...args);
-  return () => { for (const row of rows) w.db.prepare(`INSERT INTO ${table} (${Object.keys(row)}) VALUES (${Object.keys(row).map(() => '?')})`).run(...Object.values(row)); };
-}
+
 const json = (edit) => (text) => { const value = JSON.parse(text); edit(value); return JSON.stringify(value); };
 const state = (edit) => (w, p) => changeColumn(w, 'operations', 'state', 'id = ?', [p.operationId], json(edit));
 const terms = (edit) => (w, p) => changeColumn(w, 'operations', 'terms', 'id = ?', [p.operationId], json(edit));
@@ -51,26 +36,10 @@ const approval = (column, value) => (w, p) => changeColumn(w, 'approvals', colum
 const coordinate = (column, value) => (w, p) => changeColumn(w, 'write_coordinates', column, 'operation_id = ?', [p.operationId], value);
 const event = (type, column, next) => (w, p) => changeColumn(w, 'operation_events', column, 'operation_id = ? AND type = ?', [p.operationId, type], next);
 const eventData = (type, edit) => event(type, 'data', json(edit));
-const removeEvent = (type) => (w, p) => removeRows(w, 'operation_events', 'operation_id = ? AND type = ?', [p.operationId, type]);
+
 const receipt = (edit) => state((s) => edit(s.protocol.agreement.anchorReceipt));
-const lane = (edit) => async (w, p) => {
-  const key = `sr2/wallet/${p.key}`, before = await w.durable.get(key);
-  await w.durable.put(key, edit(structuredClone(before)));
-  return () => w.durable.put(key, before);
-};
 
 // Applies each change alone; `read` must refuse with the leg's code (before any journal read unless `journal`), then the change is undone.
-async function refusesEach(w, legs, read, { journal = false } = {}) {
-  for (const [label, change, expected] of legs) {
-    const undo = await change(w, w.purchase), gets = w.counters.journalGets;
-    await assert.rejects(read(), code(expected), label);
-    if (!journal) assert.equal(w.counters.journalGets, gets, `${label}: refused before the journal read`);
-    await undo();
-  }
-  assert.deepEqual(await read(), envelopeOf(w.purchase), 'the restored rows read back');
-}
-const noRefresh = (w, before) => assert.deepEqual([standIns.reads.agreement, standIns.reads.commitment, w.counters.sellerLookups, w.counters.broadcasts, w.native.writes.length],
-  [before.agreementReads, before.commitmentReads, before.sellerLookups, before.broadcasts, before.journalWrites], 'no recheck, seller call, broadcast or journal write');
 
 for (const boundary of ['host stop', 'approval expiry', 'Agreement deadline']) {
   test(`${boundary} during the final journal read keeps the wallet guard unissued`, async (t) => {

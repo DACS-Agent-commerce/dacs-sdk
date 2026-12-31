@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
-import { bytes, conflict } from './helpers/seller-replies-store.mjs';
-import { savedReplies, unavailable } from './helpers/saved-replies.mjs';
+// Load the restart reader before linking any seller modules.
+await import('./helpers/order-revisions.mjs');
+const { bytes, conflict } = await import('./helpers/seller-replies-store.mjs');
+const { savedReplies, unavailable } = await import('./helpers/saved-replies.mjs');
 
 test('a roll-back cannot publish rules and an unusable question cannot strand its waiters', async t => {
   const w = await savedReplies(t);

@@ -100,6 +100,8 @@ function restart(t, state) {
 }
 
 test('every session key checks the open unpaid order, release and account list after the SDK wait', async t => {
+  assert.equal(profile.recordWrites, 'before-agreement/v1');
+  assert.equal(Object.hasOwn(pin, 'recordWrites'), false);
   let w = await wallet(t);
   let state = world(t);
   state.db.exec("INSERT INTO accounts (id, auth_issuer, auth_subject, created_at) VALUES ('second','issuer','second','today')");
@@ -305,8 +307,10 @@ test('ambiguous and truncated proofs cannot hide a retained job, unrelated bytes
     row.list.remove(seller);
     for (const repeat of [false, true]) {
       if (repeat && id === job) {
+        // The check ends an open order at its start when the seller is off the list, so the seller leaves it afterwards.
+        row.list.add(seller, now() + 1);
         state = restart(t, state);
-        await join({ ...state, journal: w.journal }, w);
+        (await join({ ...state, journal: w.journal }, w)).list.remove(seller);
       }
       for (const prefix of [beginDomain, delegateDomain]) {
         await w.check('duplicate job', prefix + `{"jobId":"${id}","jobId":"other"}`, 0);

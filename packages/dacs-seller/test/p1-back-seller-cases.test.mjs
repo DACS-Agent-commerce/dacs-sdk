@@ -60,7 +60,7 @@ function abandonmentReader(agent, deadline, nowMs) {
 // Its ONLY way out is the full window proof for exactly this transaction hash.
 for (const vetMode of ['counterparty', 'tp1-g3-orchestrator']) {
   test(`(a) refused signed CREATE at margin ends only on exact-hash full window proof (vetMode=${vetMode})`, async t => {
-    const { publisher, f, resends, agreement, use, over, refusedHash, refusedNonce } = await refusedEarlyCommitment(t, vetMode, RECOVERY_PROFILE);
+    const { publisher, f, resends, agreement, use, over, refusedHash, refusedNonce } = await refusedEarlyCommitment(t, vetMode, vetMode === 'counterparty' ? RECOVERY_PROFILE : undefined);
     const { deadline } = agreement.terms;
     const baseBinding = publisher.source.binding;
     // Prepare the next purchase once so repeated blocked attempts do not hit the
@@ -203,7 +203,7 @@ async function openCompletedPaymentFixture(t, { deliveryEvidenceEnabled = false,
       anchorEvidence: evidenceJournal.anchorEvidence,
     }),
     reconcilePaymentEvidence: evidenceJournal.reconcilePaymentEvidence,
-    twoSided: () => ({ beforeSigning() {}, commitmentStart: () => ({ height: 0 }), listed: async () => true }),
+    twoSided: () => ({ beforeSigning() {}, commitmentStart: () => ({ height: 0 }), finalResultFrom: 'not-active', listed: async () => true }),
   });
 
   const { agent, agreement } = await f.prepare();

@@ -26,10 +26,11 @@ import {createNativePaymentEvidenceConsumer} from '../../src/dacs/native-payment
 // `vetMode` selects the records and capability the fixture builds: the TP-1 G3
 // orchestrator mode has the seller verify its own record (default: counterparty).
 // `seller` is the seller's `{ claim, signBytes }` (the protocol fixture's by default): it signs the Listing and the agent's records.
+// `profiles` names the profile of a single order in a real store layout, where it differs from `profile`.
 // `notAfter`, when given, is the end of the Listing's window (by default a week after NOW).
 export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expectedSizeBytes=1024,buyerRequirement=null,ledger=null,publicEndpoint=null,vetMode,seller:sellerWallet=seller,notAfter,schemaUrl,profile=FIXTURE_PROFILE,realStoreLayout=false}={}){
  const root=realStoreLayout?await mkdtemp(join(tmpdir(),'TEST-proposal-admission-')):null;
- const dir=root?join(root,'seller'):await mkdtemp(join(tmpdir(),'TEST-proposal-admission-'));let time=NOW;const signed=[];const contexts=new Map();
+ const dir=root?join(root,'seller'):await mkdtemp(join(tmpdir(),'TEST-proposal-admission-'));let time=NOW;const signed=[];const contexts=new Map(),profiles=new Map();
  let store=null,generations=0;const storeDirectory=root?join(root,'transport'):await mkdtemp(join(tmpdir(),'TEST-proposal-admission-ledger-'));
  if(root){await mkdir(dir,{mode:0o700});await mkdir(storeDirectory,{mode:0o700});t.after(()=>rm(root,{recursive:true,force:true}));}
  else{t.after(()=>rm(dir,{recursive:true,force:true}));t.after(()=>rm(storeDirectory,{recursive:true,force:true}));}
@@ -74,7 +75,7 @@ export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expect
    if(!signing)throw new Error('TEST signing stage missing');
    source=source.slice(0,signing.getStart(file))+"\nthrow new SellerAgentError('proposal_not_assembled','TEST isolated admission boundary',503);\n"+source.slice(method.body.end-1);
   }
-  if(!source.includes('  return api;'))throw new Error('TEST internal factory missing');return source.replace('  return api;','  return {...api,stagedProposal:receiveProposal,retainedVetEvidenceProblem,checkPair};');
+  if(!source.includes('  return api;'))throw new Error('TEST internal factory missing');return source.replace('  return api;','  return {...api,stagedProposal:receiveProposal,retainedVetEvidenceProblem,...(typeof checkPair==="function"?{checkPair}:{})};');
  });
  // The agent's closed-bootstrap gate lets every job on: no K1 admission row exists in this fixture, and the gate's own answers have their tests.
  const open=async(overrides={})=>{const agent=await api.createSellerAgent({...config,...signingNow(),closedBootstrapGate:()=>null,...overrides});t.after(()=>agent.close());return agent;};
@@ -90,7 +91,7 @@ export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expect
   const answer=await agent.admitSessionPresentation({jobId,bundle,nonce:sessionNonce});
   const record={buyerBundleText:canonicalize(bundle),buyerBundleHash:identityBundleHash(bundle),admission:structuredClone(answer),admittedAt:time,firstAdmission:{challengeExpiresAt:activeLedger.retained(sessionNonce).expiresAt,generatedAt:time,checkedAt:time}};
   if(!activeLedger.accept(attempt.owner,sessionNonce,record))throw new Error('TEST the acceptance was refused');
-  if(realStoreLayout&&ledger===null){const{transaction,keepPurchaseProfileWithin}=sellerStoreInternals(store);transaction(()=>keepPurchaseProfileWithin(jobId,profile,time));}
+  if(realStoreLayout&&ledger===null){const{transaction,keepPurchaseProfileWithin}=sellerStoreInternals(store);transaction(()=>keepPurchaseProfileWithin(jobId,profiles.get(jobId)??profile,time));}
   return bundle;
  };
  // A started host admits the presentation over its wire: the signed challenge route, then the context route; an agent is admitted through its ledger.
@@ -108,7 +109,7 @@ export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expect
   contexts.set(jobId,{input:structuredClone(actual),vetRequirements:structuredClone(vetRequirements)});
   return proposalForInput(synthetic?base:actual,sellerWallet.claim);
  };
- return{config,get signing(){return signingNow();},effectBoundary,effectsDirectory,stop,listing,dir,admission,signed,open,reopenAs,capability,input,unadmitted,proposal,contexts,advance:ms=>{time+=ms;},get store(){return store;},storePath:join(storeDirectory,'transport.sqlite'),reopenStore(){store.close();openStore();}};
+ return{config,get signing(){return signingNow();},effectBoundary,effectsDirectory,stop,listing,dir,admission,signed,open,reopenAs,capability,input,unadmitted,proposal,contexts,profiles,advance:ms=>{time+=ms;},get store(){return store;},storePath:join(storeDirectory,'transport.sqlite'),reopenStore(){store.close();openStore();}};
 }
 
 export async function proposalForInput(input,sellerClaim=seller.claim){

@@ -3,7 +3,7 @@ import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { answeredHandoffEntry, delegatedCommandBody, pendingHandoffEntry, savedAnswer } from '../../src/dacs/delegated-commands.mjs';
 
 const row = process.argv[2];
-const { protocol, request, answer, txHash } = JSON.parse(readFileSync(0));
+const { protocol, request, answer, txHash, operation } = JSON.parse(readFileSync(0));
 function save(entry) {
   writeFileSync(row, JSON.stringify(entry), { flush: true });
   process.kill(process.pid, 'SIGKILL');
@@ -16,6 +16,6 @@ if (!existsSync(row)) {
 const saved = JSON.parse(readFileSync(row));
 if (saved.stage === 'pending') {
   writeFileSync(row + '.sent', saved.bodyB64, { flag: 'wx' });
-  save(answeredHandoffEntry(saved, request, Buffer.from(JSON.stringify({ request, result: { answer } })), 409));
+  save(answeredHandoffEntry(saved, request, Buffer.from(JSON.stringify({ request, result: { answer } })), 409, operation));
 }
-try { savedAnswer(saved); } catch ({ code, message, details }) { process.stdout.write(JSON.stringify({ code, message, details })); }
+try { savedAnswer(saved, operation); } catch ({ code, message, details }) { process.stdout.write(JSON.stringify({ code, message, details })); }

@@ -185,6 +185,25 @@ test('a retained write or an unreadable journal keeps the intent open', async t 
   reopened.close();
 });
 
+test('a damaged saved record or a missing plan holds the order, and the refusal names the record', async t => {
+  const dir = directory(t), first = openIntent(dir, 'create'), request = first.save();
+  first.close();
+  const warnings = [], w = openIntent(dir, 'open', { logger: { warn: (code, info) => warnings.push([code, info]) } });
+  t.after(() => w.close());
+  view(w, request, 'cancel');
+  const name = 'eb/TEST-damaged';
+  for (const bytes of ['{"content":', 'null']) {
+    await w.journal.put(name, { state: 'signed', kind: 'storage', bytes: Buffer.from(bytes).toString('base64') });
+    await held(w, request);
+    assert.deepEqual(warnings.splice(0), [['restart_review_held', { operationId: request.operationId, errorCode: 'wallet_store_unreadable', record: name }]]);
+  }
+  await w.journal.put(name, { state: 'signed', kind: 'native' });
+  view(w, request, 'cancel');
+  w.db.exec("UPDATE operations SET state = json_remove(state, '$.protocol.planned')");
+  await held(w, request);
+  assert.deepEqual(warnings, []);
+});
+
 test('the journal is checked inside the closing transaction and a refused close rolls back', async t => {
   const dir = directory(t), first = openIntent(dir, 'create'), request = first.save();
   first.close();

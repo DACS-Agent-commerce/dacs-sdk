@@ -15,11 +15,11 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { networkInfo } from './helpers/network-info.mjs';
 import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
-import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+
 import { createDevnetAgreementTransport, createDevnetNativeTransport, DEVNET_NATIVE_BINDING_PATH } from '../src/wallet/devnet-native-transport.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { isDacsProof } from '../src/wallet/node-signing-inputs.mjs';
-import { buildNativeTransferPayload, deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
+import { buildNativeTransferPayload } from '../src/dacs/wallet-transactions.mjs';
 import { createDevnetAgreementWalletTransport, createSdkWalletSession } from '../src/public/portal/embedded-wallet/sdk-provider.mjs';
 
 const OWNER='TEST-native-owner', ORIGIN='https://wallet.test', PAYEE='0x'+'7'.repeat(64);
@@ -190,32 +190,8 @@ test('readback reports included only for a confirmed transaction in its confirme
 // block 563635): nonce and timestamp as decimal text, root amount and fees as
 // OS numbers, and every GCR edit carrying the transaction hash. That is the
 // same executed content; any other change to it is not.
-const os=v=>typeof v==='string'&&/^(0|[1-9][0-9]*)$/.test(v)?Number(v):v;
-const node2Projection=(tx,nonce=String(tx.content.nonce))=>({...tx,ed25519_signature:null,attrs:{reference_block:0},content:{...tx.content,nonce,
- timestamp:String(tx.content.timestamp),amount:os(tx.content.amount),
- transaction_fee:Object.fromEntries(Object.entries(tx.content.transaction_fee).map(([key,value])=>[key,os(value)])),
- gcr_edits:tx.content.gcr_edits.map(edit=>({...edit,txhash:edit.txhash===''?tx.hash:edit.txhash}))}});
 
 // A hostile node may attach an inclusion proof to any answer; only the transport's own verified read may produce one.
-const forgedProof=hash=>({disposition:'included',receipt:{hash},noResend:true});
-const withForgedProof=(answer,hash)=>({...answer,writeProof:forgedProof(hash)});
 
 // A signed Agreement CREATE for this wallet, built as the seller-facing flow does (TP-1 fixture shape).
-async function agreementAnchor(w) {
- const {createPrivateKey,createPublicKey}=await import('node:crypto');
- const sellerKey=createPrivateKey({key:Buffer.concat([Buffer.from('302e020100300506032b657004220420','hex'),Buffer.alloc(32,2)]),format:'der',type:'pkcs8'});
- const seller='did:demos:agent:'+Buffer.from(createPublicKey(sellerKey).export({format:'jwk'}).x,'base64url').toString('hex');
- const owner='did:demos:agent:'+w.address.slice(2),jobId='01M5YKPJG0248H248H248H248H',logicalAddress='dacs3:agreement:'+jobId;
- const scope={payeeBoundAgreementVersion:'1',derivedFromPattern:'fixed-price',jobId,
-  parties:[{role:'buyer',primaryClaim:owner},{role:'seller',primaryClaim:seller}],
-  terms:{price:{currency:'DEM',amount:'1'},rail:{railId:'demos-native:DEM',railVersion:1},payoutBindings:[{payeeAddress:'0x'+seller.slice('did:demos:agent:'.length),phaseIndex:2,railId:'demos-native:DEM'}]}};
- const contentHash=sha256Hex(canonicalize(scope)),message='dacs-payee-bound-agreement:v1:'+contentHash;
- const signed=await w.wallet.request({method:'sign',params:[message]});
- assert.equal(signed.success,true,JSON.stringify(signed));
- const artifact={...scope,signatures:[{party:owner,algorithm:'ed25519',value:Buffer.from(signed.data.signature,'hex').toString('base64url')},{party:seller,algorithm:'ed25519',value:sign(null,Buffer.from(message),sellerKey).toString('base64url')}]};
- const envelopeHash=sha256Hex(canonicalize(artifact)),networkBinding=w.profile.transportBinding;
- const nonce=1,programName=logicalAddress.replace(/:/g,'%3A'),storageAddress=deriveStorageAddress(w.address,programName,nonce,'');
- const op={operation:'CREATE_STORAGE_PROGRAM',programName,storageAddress,salt:'',encoding:'json',storageLocation:'onchain',acl:{mode:'public'},data:artifact,metadata:{logicalAddress,contentHash,envelopeHash,artifactKind:'Agreement',networkBinding}};
- const transaction={content:{type:'storageProgram',from:w.address,to:storageAddress,amount:0,data:['storageProgram',op],nonce,timestamp:Date.now(),transaction_fee:{network_fee:0,rpc_fee:0,additional_fee:0,rpc_address:null},network:networkBinding.network,chainIdentity:networkBinding.chainIdentity},signature:null,hash:'',status:'',blockNumber:null};
- return {kind:'devnet-agreement-storage-create',profile:'devnet-agreement',network:networkBinding.network,owner,artifactKind:'Agreement',jobId,logicalAddress,contentHash,envelopeHash,transaction};
-}
+

@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   assessListingReachability,
@@ -15,6 +15,7 @@ import {
   type RevocationSurface,
 } from "../../src/agent/listingValidation.js";
 import { discoverListings } from "../../src/agent/discover.js";
+import { isListing, isListingEnvelope } from "../../src/artifacts/validators.js";
 import type {
   IdentityBundle,
   Listing,
@@ -298,7 +299,10 @@ describe("DACS-1 §6.3.4 RB-1..RB-6", () => {
   });
 });
 
+const revision = vi.hoisted(() => ({ phaseOneWire: false }));
+vi.mock("../../src/wire/revision.js", () => revision);
 describe("ordered ListingValidationDisposition", () => {
+  afterEach(() => { revision.phaseOneWire = false; });
   const source = read("listing-preserve-unknown-v0.1.json") as {
     publicKeys: Record<string, string>;
     fixtures: { "listing-with-inert-extension": { listing: Listing } };
@@ -1065,7 +1069,13 @@ describe("ordered ListingValidationDisposition", () => {
     expect(accepted.result).toMatchObject({ disposition: "verified", step: 9 });
     expect(accepted.signatureChecks).toBe(1);
 
-    expect(await readWith(withSignature(fixture(), algorithm, over))).toEqual({
+    const longer = withSignature(fixture(), algorithm, over);
+    expect(await readWith(longer)).toMatchObject({ result: { disposition: "verified" }, signatureChecks: 1 });
+    expect((await readWith(longer, false)).result).toMatchObject({ step: 4, reason: "listing-signature-invalid" });
+    expect([isListingEnvelope(longer), isListing(longer), isListing(oversized(structuredClone(longer)))]).toEqual([true, true, false]);
+    revision.phaseOneWire = true;
+    expect([isListingEnvelope(longer), isListing(longer)]).toEqual([false, false]);
+    expect(await readWith(longer)).toEqual({
       result: { disposition: "rejected", step: 1, reason: "listing-signature-too-large" },
       signatureChecks: 0,
     });
@@ -1127,10 +1137,10 @@ describe("ordered ListingValidationDisposition", () => {
       return listing;
     }, "schema-invalid"],
   ])("rejects %s at step 1 before the signature check", async (_name, listing, reason) => {
-    expect(await readWith(listing())).toEqual({
-      result: { disposition: "rejected", step: 1, reason },
-      signatureChecks: 0,
-    });
+    const schema = { disposition: "rejected", step: 1, reason: "schema-invalid" };
+    expect(await readWith(listing())).toEqual({ result: schema, signatureChecks: 0 });
+    revision.phaseOneWire = true;
+    expect(await readWith(listing())).toEqual({ result: { ...schema, reason }, signatureChecks: 0 });
   });
 
   it("rejects a signature within its limit that does not verify at step 4", async () => {
@@ -1168,20 +1178,12 @@ describe("ordered ListingValidationDisposition", () => {
     ["an unknown algorithm", "future-algorithm", 86],
   ])("keeps revocation and reachability indeterminate for %s", async (_name, algorithm, length) => {
     const listing = withSignature(fixture(), algorithm, length);
-    await expect(
-      checkListingRevocation(listing, "a".repeat(64), {
-        ...baseDeps().revocation,
-        nowMs: () => 1_790_000_000_000,
-      }),
-    ).resolves.toEqual({
-      disposition: "indeterminate",
-      reason: "malformed-revocation-listing",
-    });
-    await expect(assessListingReachability(listing, reachable)).resolves.toEqual({
-      status: "indeterminate",
-      checkedAt: 0,
-      reason: "listing-malformed",
-    });
+    revision.phaseOneWire = true;
+    const deps = { ...baseDeps().revocation, nowMs: () => 1_790_000_000_000 };
+    await expect(checkListingRevocation(listing, "a".repeat(64), deps))
+      .resolves.toEqual({ disposition: "indeterminate", reason: "malformed-revocation-listing" });
+    await expect(assessListingReachability(listing, reachable))
+      .resolves.toEqual({ status: "indeterminate", checkedAt: 0, reason: "listing-malformed" });
   });
 
   it("rejects a pay phase not bound to an accepted rail at reader step 8", async () => {

@@ -16,18 +16,19 @@ export const config = (pricing = { band: band() }) => ({
 });
 
 const presentedAt = 1700000000000;
-const unsigned = claims => buildUnsignedIdentityBundle({
-  address: seller.split(':').at(-1), presentedAt, sessionNonce: 'ab'.repeat(32), claims,
+const unsigned = ({ claims, sessionNonce } = {}) => buildUnsignedIdentityBundle({
+  address: seller.split(':').at(-1), presentedAt, sessionNonce, claims,
 });
 const presentationSignature = Buffer.alloc(64, 1).toString('base64url');
 const inputFor = bundle => ({
   identityBundle: { ...bundle, presentation: { kind: 'per-claim', signatures: [{ ref: seller, signature: presentationSignature }] } },
   listingVersion: 1, notBefore: presentedAt - 60000, notAfter: presentedAt + 86400000,
 });
-export const draftInput = inputFor(unsigned().bundle);
+// The identity of a Listing published before a Listing's identity could hold no session nonce. Such a draft is read and sized, never signed.
+export const draftInput = inputFor(unsigned({ sessionNonce: 'ab'.repeat(32) }).bundle);
 
 export function stageFields(settings = config(), claims = []) {
-  const { bundle, bundleHash, message } = unsigned(claims);
+  const { bundle, bundleHash, message } = unsigned({ claims });
   const input = inputFor(bundle);
   const { listingVersion, notBefore, notAfter } = input;
   const terms = listingTermsFromConfig(settings, seller);

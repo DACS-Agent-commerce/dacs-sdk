@@ -61,8 +61,11 @@ test('authenticated context and sessions survive close/reopen with independent c
   const copy = reopened.loadSession(JOB); copy.TEST = 'changed'; assert.equal(reopened.loadSession(JOB).TEST, 'saved'); reopened.close();
 });
 for (const damage of ['dropped jobs', 'truncated file', 'missing context', 'extra trigger']) test(`reopening refuses ${damage} without repairing it`, async t => {
-  const f = await durableFixture(t); await f.store.withJob(JOB, () => f.store.saveSession({ jobId: JOB })); f.store.close();
-  if (damage === 'truncated file') await writeFile(f.path, '');
+  const f = await durableFixture(t, { twoSided: false }); await f.store.withJob(JOB, () => f.store.saveSession({ jobId: JOB })); f.store.close();
+  if (damage === 'truncated file') {
+    await writeFile(f.path, '');
+    await assert.rejects(createSellerDurableState({ ...f.config, twoSided: true }), { code: 'seller_state_corrupt' });
+  }
   else { const db = connect(f.path); db.exec(damage === 'dropped jobs' ? 'DROP TABLE seller_jobs' : damage === 'missing context' ? "DELETE FROM seller_meta WHERE key='context'" : "CREATE TRIGGER TEST_discard BEFORE INSERT ON seller_jobs BEGIN SELECT RAISE(IGNORE); END"); db.close(); }
   await assert.rejects(f.reopen(), error => error.code === 'seller_state_corrupt');
 });

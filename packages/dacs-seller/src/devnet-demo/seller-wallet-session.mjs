@@ -125,7 +125,7 @@ function composeSellerArtifactAnchor({ session, evidenceResend, signer, buyerAcc
   const reconcileApprovals = typeof approve?.reconcile === 'function' ? (included, operationId) => approve.reconcile(included, neverSigned, operationId) : null;
   const anchor = createDevnetDemoArtifactAnchor({ sourceCapability: session.transport, journal: session.artifactJournal, walletFactory: session.walletFactory,
     network: session.transport.pins.network, signer, buyerAccess, now: () => clock.now(), vetMode: KIT_TP1_VET_MODE, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen,
-    approvedCreateRequests, reconcileApprovals, evidenceResend, journalRoom: session.journalRoom, passiveSource,
+    approvedCreateRequests, reconcileApprovals, proveUnanswered: (line) => approve?.proveUnanswered?.(line, neverSigned), evidenceResend, journalRoom: session.journalRoom, passiveSource,
     readNetworkInfo: ({ signal } = {}) => session.observer.readNodeInfo('getNetworkInfo', { signal }), domainLatch });
   return anchor;
 }
@@ -299,6 +299,98 @@ function withPaymentEvidence(finalized, { journal, nativePaymentEvidence, endApp
  * Uint8Array, the key loader's own error, the seller Node wallet's refusal (authority_unbound, or profile_not_admitted while purchase actions are held),
  * or the payment-evidence journal's refusal (a TypeError for its file, wallet_journal_busy).
  */
+const EVIDENCE_NODE_CALL_MESSAGES = Object.freeze(new Set([
+  'getFinalizedHead',
+  'getBlockSegment',
+  'getValidatorSet',
+  'getTransactionProof',
+  'getStorageProof',
+]));
+const EVIDENCE_READ_HTTP_METHODS = Object.freeze(new Set(['GET', 'POST']));
+const refuseEvidenceFetch = (reason) => {
+  throw new OperationError('evidence_fetch_refused', reason);
+};
+
+function isAllowedEvidenceGetPath(targetUrl, rootUrl) {
+  const prefix = `${rootUrl.pathname.replace(/\/+$/, '')}/storage-program/`;
+  if (!targetUrl.pathname.startsWith(prefix)) return false;
+  const rest = targetUrl.pathname.slice(prefix.length);
+  return rest.length > 0 && !rest.includes('/') && !targetUrl.search && !targetUrl.hash;
+}
+
+function assertAllowedEvidencePostBody(body) {
+  if (typeof body !== 'string') refuseEvidenceFetch('evidence fetch requires a JSON string body for POST reads');
+  let parsed;
+  try { parsed = JSON.parse(body); } catch { refuseEvidenceFetch('evidence fetch refused invalid JSON body'); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    refuseEvidenceFetch('evidence fetch refused non-object JSON body');
+  }
+  const keys = Object.keys(parsed);
+  if (keys.length !== 2 || !Object.hasOwn(parsed, 'method') || !Object.hasOwn(parsed, 'params') ||
+      !Array.isArray(parsed.params) || parsed.params.length !== 1) {
+    refuseEvidenceFetch('evidence fetch refused unexpected RPC shape');
+  }
+  const param = parsed.params[0];
+  if (!param || typeof param !== 'object' || Array.isArray(param)) {
+    refuseEvidenceFetch('evidence fetch refused invalid RPC parameters');
+  }
+  if (parsed.method === 'nodeCall') {
+    if (!Object.hasOwn(param, 'message') || typeof param.message !== 'string' || !EVIDENCE_NODE_CALL_MESSAGES.has(param.message)) {
+      refuseEvidenceFetch('evidence fetch refused disallowed nodeCall message');
+    }
+    return;
+  }
+  if (parsed.method === 'gcr_routine') {
+    if (!Object.hasOwn(param, 'method') || param.method !== 'getIdentities' || !Object.hasOwn(param, 'params') || !Array.isArray(param.params)) {
+      refuseEvidenceFetch('evidence fetch refused disallowed gcr_routine method');
+    }
+    return;
+  }
+  refuseEvidenceFetch('evidence fetch refused disallowed RPC method');
+}
+
+/**
+ * Wraps the transport owner's fetch implementation so evidence callers can issue only
+ * the read-only HTTP and RPC requests they require (`GET /storage-program/<address>`
+ * and allowlisted `POST` read calls to the pinned node root).
+ */
+export function createReadOnlyEvidenceFetch(owner) {
+  return async function evidenceFetch(input, init = {}) {
+    if (typeof input !== 'string' && !(input instanceof URL)) {
+      refuseEvidenceFetch('evidence fetch accepts only a URL string or URL object');
+    }
+    const local = owner.currentLocal();
+    const rootUrl = new URL(local.endpoint);
+    const targetUrl = new URL(input);
+    if (targetUrl.origin !== rootUrl.origin) {
+      refuseEvidenceFetch('evidence fetch refused a different origin');
+    }
+    if (!init || typeof init !== 'object') {
+      refuseEvidenceFetch('evidence fetch init must be an object');
+    }
+    const rawMethod = init.method === undefined ? 'GET' : init.method;
+    if (typeof rawMethod !== 'string') refuseEvidenceFetch('evidence fetch method must be a string');
+    const method = rawMethod.toUpperCase();
+    if (!EVIDENCE_READ_HTTP_METHODS.has(method)) {
+      refuseEvidenceFetch(`evidence fetch refused HTTP method ${method}`);
+    }
+    if (method === 'GET') {
+      if (init.body !== undefined && init.body !== null) {
+        refuseEvidenceFetch('evidence fetch refused body on GET request');
+      }
+      if (!isAllowedEvidenceGetPath(targetUrl, rootUrl)) {
+        refuseEvidenceFetch('evidence fetch refused disallowed GET path');
+      }
+      return owner.fetchImpl(targetUrl.href, { ...init, method: 'GET', redirect: 'error' });
+    }
+    if (targetUrl.pathname !== rootUrl.pathname || targetUrl.search || targetUrl.hash) {
+      refuseEvidenceFetch('evidence fetch refused disallowed POST path');
+    }
+    assertAllowedEvidencePostBody(init.body);
+    return owner.fetchImpl(targetUrl.href, { ...init, method: 'POST', redirect: 'error', body: init.body });
+  };
+}
+
 export function createSellerWalletSession(options) {
   assertKitOperationAdmitted('createSellerWalletSession');
   checkOptions(options);
@@ -375,7 +467,7 @@ export function createSellerWalletSession(options) {
     let sessionClosing = null;
     return Object.freeze({
       effectPass: wallet.effectPass, runInEffectPass: wallet.runInEffectPass, walletFactory: wallet.walletFactory, transport: wallet.sourceCapability,
-      ...(KIT_TP1_VET_MODE === 'counterparty' && { evidenceFetch: owner.fetchImpl,
+      ...(KIT_TP1_VET_MODE === 'counterparty' && { evidenceFetch: createReadOnlyEvidenceFetch(owner),
         recordProof: sellerRecordProof({ wallet, seller: signer.claim, clock: options.clock,
           release: approvedSellerRelease(wallet.sourceCapability.pins.chainIdentity) }) }),
       async acquireConnectionFence() {

@@ -23,7 +23,7 @@ import { fetchAsHost } from './helpers/listener-host.mjs';
 import { testWallet } from './helpers/protocol-fixture.mjs';
 import { assertClientAsksAgain, assertUnsigned, orderState } from './helpers/undecided-answer.mjs';
 import { wireBuyer } from './helpers/wire-buyer.mjs';
-import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
+import { PUBLIC_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
 const COMMANDS_PATH = '/dacs/v1/sessions/commands';
 // The endpoint the host verifies and stores for a capability, not one a buyer names.
@@ -105,7 +105,7 @@ function envelope(w, s, path) {
   const body = path === CHALLENGE_PATH ? { scope: s.begin.challengeScope } : { jobId: s.jobId };
   const payload = { version: '1', kind: 'request', method: 'POST', path, bodyHash: sha256Hex(canonicalize(body)), jobId: s.jobId, buyer: buyer.claim, seller: w.seller,
     listingPin: listingPin(w.listing), agreementHash: path === CHALLENGE_PATH ? sellerContextScopeHash(s.begin.challengeScope) : sha256Hex('TEST agreement'),
-    nonce: randomBytes(16).toString('base64url'), expiresAt: w.clock.time + REQUEST_LIFETIME_MS, profile: { ...FIXTURE_PROFILE } };
+    nonce: randomBytes(16).toString('base64url'), expiresAt: w.clock.time + REQUEST_LIFETIME_MS, profile: { ...PUBLIC_PROFILE } };
   const { internals, hostLease } = w.captured.at(-1);
   const { signature } = internals.signDelegatedRequest({ jobId: s.jobId, request: payload, generation: w.running().sessions.state(s.jobId).generation, lease: hostLease });
   return { body, request: { payload, signature, delegation: s.delegation } };

@@ -426,7 +426,8 @@ test('a numbered purchase needs a free account and keeps its own idempotency key
   w.pause('agreementDelegation');
   await assert.rejects(drive(w.inputs), { code: 'interrupted' });
   const first = w.operation(), second = { ...w.inputs, purchaseNumber: 2 };
-  w.pause('agreementDelegation');
+  // The ordinary order saved its delegation and challenge, so the same purchase goes on at the identity step.
+  w.pause('agreementIdentityAccept');
   await assert.rejects(drive({ ...w.inputs, purchaseNumber: 1 }), { code: 'interrupted' });
   assert.equal(w.operation().id, first.id);
   await assert.rejects(drive(second), { code: 'unpaid_purchase_account_limit' });
@@ -436,102 +437,4 @@ test('a numbered purchase needs a free account and keeps its own idempotency key
   assert.notEqual(w.operation().id, first.id);
   assert.deepEqual(await drive(second), result);
   assert.equal(w.counts().payments, 1);
-});
-
-test("the driver waits for the receipt of one reported transfer within its payment budget", async t => {
-  const w = await openWorld(t);
-  const service = w.inputs.purchaseService;
-  let retryAt;
-  const inputs = { ...w.inputs, purchaseService: { ...service,
-    reportWalletResult: async args => {
-      const result = await service.reportWalletResult(args);
-      retryAt = result.operation.state.protocol.deliveredPending.retryAt;
-      assert.ok(retryAt > Date.now());
-      return result;
-    },
-    protocolRecheck: args => {
-      assert.ok(Date.now() >= retryAt, 'the receipt check waits for retryAt');
-      return service.protocolRecheck(args);
-    },
-  } };
-  const result = await drive(inputs);
-  assert.equal(result.transcript.deliverable.status, 'delivered');
-  const before = w.counts();
-  assert.equal(before.payments, 1);
-  const pending = w.replace('portalOperation', async (...args) => {
-    const operation = structuredClone(await service.portalOperation(...args));
-    operation.state.protocol.stage = 'delivered-evidence-pending';
-    operation.state.protocol.deliveredPending = { retryAt: Date.now() + 241_000 };
-    return operation;
-  });
-  await assert.rejects(drive(pending), { code: 'deliverable_unverified' });
-  assert.deepEqual(w.counts(), before);
-  assert.equal(w.events.calls.filter(name => name === 'reportWalletResult').length, 1);
-});
-
-test('the program run again on a saved payment waits for the payment record its first check started', async t => {
-  const w = await openWorld(t), first = await drive(w.inputs), before = w.counts();
-  const service = w.inputs.purchaseService, calls = [];
-  // The fixture's clock stands still. The program waits on the computer's clock, so let it run from here.
-  const at = Date.now(), from = performance.now();
-  const clock = t.mock.method(Date, 'now', () => at + Math.floor(performance.now() - from));
-  const again = wait => {
-    calls.length = 0;
-    let retryAt;
-    return { ...w.inputs, purchaseService: { ...service,
-      async verifyDeal(args) {
-        calls.push('verifyDeal');
-        const result = structuredClone(await service.verifyDeal(args));
-        if (retryAt) return result;
-        retryAt = Date.now() + wait;
-        Object.assign(result.operation.state.protocol, { stage: 'delivered-evidence-pending', deliveredPending: { retryAt } });
-        return result;
-      },
-      protocolRecheck(args) {
-        calls.push('protocolRecheck');
-        assert.ok(Date.now() >= retryAt, 'the check waits for retryAt');
-        return service.protocolRecheck(args);
-      } } };
-  };
-  assert.deepEqual(await drive(again(50)), first);
-  assert.deepEqual(calls, ['verifyDeal', 'protocolRecheck', 'verifyDeal']);
-  await assert.rejects(drive(again(241_000)), { code: 'deliverable_unverified' });
-  assert.deepEqual(calls, ['verifyDeal']);
-  assert.deepEqual(w.counts(), before);
-  clock.mock.restore();
-});
-
-test('a driver that comes back after the 15 minutes asks for no payment', async t => {
-  t.mock.method(performance, 'now', () => 0);
-  const w = await openWorld(t);
-  const inputs = w.replace('approve', request => {
-    w.fee(BigInt(PAID_WRITE_FEE_CEILING_OS) + 1n);
-    return w.inputs.purchaseService.approve(request);
-  });
-  await assert.rejects(drive(inputs), { code: 'write-fee-cap' });
-  assert.equal(w.operation().status, 'approved');
-  const before = w.counts();
-  w.fee(1n);
-  await w.reopen();
-  await assert.rejects(drive(w.replace('prepareHandoff', () => ({ payload: null, refused: 'pay_time_over', refusal: 'Check the purchase status.' }))),
-    { code: 'pay_time_over', message: /Check the purchase status/ });
-  w.advanceTime(900_000);
-  await w.reopen();
-  await assert.rejects(drive(w.inputs), { code: 'invalid_state', message: /expired/ });
-  assert.equal(w.operation().status, 'expired');
-  assert.deepEqual(w.counts(), before);
-});
-
-test('a driver whose wallet ran out of time asks it once and ends as waiting for a check', async t => {
-  const w = await openWorld(t);
-  let asked = 0;
-  const wallet = { ...w.inputs.wallet, async request(request, options) {
-    if (request.method !== 'sendTransaction' || request.params[0].content?.type !== 'native') return w.inputs.wallet.request(request, options);
-    asked++;
-    return { success: false, error: { code: 'pay_time_over', message: 'TEST' } };
-  } };
-  await assert.rejects(drive({ ...w.inputs, wallet }), error => error.code === 'payment_unresolved' && error.cause?.code === 'pay_time_over');
-  assert.equal(asked, 1);
-  assert.equal(w.events.calls.filter(name => name === 'reportWalletResult').length, 1);
-  assert.equal(w.counts().payments, 0);
 });

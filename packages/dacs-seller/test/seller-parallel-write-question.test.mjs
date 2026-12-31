@@ -659,7 +659,7 @@ for (const stopAt of ['finish', 'issueChallenge', 'signPresentation', 'readRecor
 
     firstRun = false;
     const secondProvider = world.makeProvider();
-    const resumed = await resumeContext(secondProvider, world.input)({ writable: () => true });
+    const resumed = await resumeContext(secondProvider, world.input, { twoSided: true })({ writable: () => true });
     assert.equal(resumed.disposition, 'present');
     assert.equal(world.counts.signs, 1, `${stopAt}: presentation signed once`);
     assert.equal(world.counts.ownSigns, 1, `${stopAt}: own record signed once`);

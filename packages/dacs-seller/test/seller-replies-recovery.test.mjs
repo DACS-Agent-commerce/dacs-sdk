@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { canonicalize } from '@kynesyslabs/dacs';
+import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
 import { bytes, conflict, next, openReplies, restartQuestion } from './helpers/seller-replies-store.mjs';
 
 const late = { status: 408, code: 'seller_session_answer_expired' };
@@ -61,5 +63,34 @@ for (const separate of [false, true]) {
     await assert.rejects(w.send(next(w.request)), late);
     assert.deepEqual(w.rows(), saved);
     assert.equal(w.roles.counts.readOnly, signatures);
+  });
+}
+
+for (const twoSided of [true, false]) {
+  test('19. A late answer is never used; ' + (twoSided ? 'a two-sided purchase fetches the question that is open now' : 'an ordinary purchase stays refused'), async t => {
+    const w = await openReplies(t), first = new AbortController(), reply = next(w.request, { issued: 'late' });
+    const fresh = { ...w.challenge, idempotencyKey: 'fresh' };
+    if (twoSided) w.db.prepare('INSERT INTO kit_purchase_profiles VALUES (?, ?, ?)').run(w.request.jobId, canonicalize(FIXTURE_PROFILE), w.clock.time);
+    const unanswered = w.ask(first.signal);
+    assert.deepEqual((await w.send()).bodyBytes, bytes({ kind: 'challenge', ...w.challenge }));
+    first.abort();
+    await assert.rejects(unanswered, /buyer answer unavailable/);
+    w.clock.time += 10_001;
+    const saved = w.rows();
+    await assert.rejects(w.send(reply), late); // No question is open.
+    const asked = w.ask(undefined, fresh);
+    if (!twoSided) {
+      await assert.rejects(w.send(reply), late);
+      assert.deepEqual(w.rows(), saved);
+      w.control.abort();
+      return assert.rejects(asked, /buyer answer unavailable/);
+    }
+    assert.deepEqual((await w.send(reply)).bodyBytes, bytes({ kind: 'challenge', ...fresh }));
+    assert.equal(w.rows()[0].requestId, reply.requestId);
+    assert.equal(JSON.stringify(w.rows()).includes('late'), false);
+    const following = next(reply, { issued: 'fresh' }), control = new AbortController(), polling = w.send(following, control.signal);
+    assert.deepEqual(await asked, following.answer.body);
+    control.abort();
+    await assert.rejects(polling, { code: 'seller_session_answer_unavailable' });
   });
 }

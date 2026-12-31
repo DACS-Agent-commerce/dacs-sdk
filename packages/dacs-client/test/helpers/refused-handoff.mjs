@@ -13,7 +13,7 @@ const { requestHashOf } = await import('../../src/client-errors.mjs');
 export async function refused(t, twoSided = true) {
   const s = await overtakenWorld(t, standIns), { w, node } = s;
   const twin = await s.reserve('TEST-cancelled', { status: 'cancelled' });
-  const { purchase: p } = await w.seedApproval('TEST-refused', { status: 'approved', twoSided });
+  const { purchase: p } = await w.seedApproval('TEST-refused', { status: 'approved', createNonce: NUMBER - 1, amountOs: twin.content.amount, twoSided });
   const { operationId, txHash: createHash } = p, { payload } = twin;
   const { payloadHash, expectedNonce, nonceFence } = w.coordinates.get(twin.operationId);
   const { protocol } = w.ops.get(w.accountId, operationId).state, requestHash = requestHashOf(payload);

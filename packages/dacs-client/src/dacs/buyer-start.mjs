@@ -13,7 +13,7 @@ import { approvalDate, journalOf, protocolView } from './protocol-purchases.mjs'
 import { readDisplayFacts } from './purchase-display-facts.mjs';
 import { createCoordinateStore, payloadHash } from './wallet-transactions.mjs';
 import { knownPurchaseState, knownPurchaseWords, PAYMENT_HANDOFF_STATUSES } from './purchase-display.mjs';
-import { HANDED_TO_WALLET, NO_PAYMENT_REQUEST, ordinaryOrder, PAYMENT_EVENTS, releasedProfile, releasedUnmarked, unpaidAtStart } from './unpaid-closing.mjs';
+import { HANDED_TO_WALLET, NO_PAYMENT_REQUEST, ordinaryOrder, PAYMENT_EVENTS, releasedProfile, releasedUnmarked, unmarkedWithModules, unpaidAtStart } from './unpaid-closing.mjs';
 const purchaseTables = `accounts challenges operations operation_events approvals approval_withdrawals write_coordinates wallet_nonce_consumptions dacs_purchase_network
   directed_vet_rows credential_ages own_list identity_challenges identity_refusals credential_reads credential_passes checked_blocks
   block_catch_up checked_block_refresh checked_record_starts checked_record_proofs`.split(/\s+/);
@@ -126,7 +126,7 @@ function readableOrder(stores, row, terms, protocol) {
   const coords = stores.coordinates.get(row.id);
   // The released buyer saved coordinates and left these states in the same transaction.
   if (['agreement_pending', 'awaiting_approval', 'approved'].includes(row.status) &&
-      (coords || (!Object.hasOwn(protocol, 'paymentRequest') && !releasedUnmarked(terms, protocol)))) return false;
+      (coords || (!Object.hasOwn(protocol, 'paymentRequest') && !releasedUnmarked(terms, protocol) && !unmarkedWithModules(terms, protocol)))) return false;
   if (!coords && (PAYMENT_HANDOFF_STATUSES.has(row.status) || row.status === 'superseded' ||
       protocol.nativePaymentLaneIssued || protocol.paymentRequest === HANDED_TO_WALLET)) return false;
   if (coords && protocol.paymentRequest === NO_PAYMENT_REQUEST) return false;

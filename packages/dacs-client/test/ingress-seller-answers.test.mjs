@@ -24,6 +24,8 @@ const { answeredHandoffEntry, delegatedCommandBody, pendingHandoffEntry, savedAn
 const { heldContextMembers, refusalAnswer } = await import('../src/dacs/bootstrap-outcome.mjs');
 
 const seller = party(18);
+// The kind of the saved order decides which form an answer gets.
+const paired = { terms: { protocol: { partyCheck: 'two-sided' } } }, ordinary = { terms: { protocol: {} } };
 const exact = '{ "generation": 1,\n "capability": "TEST" }';
 const invalid = { code: 'seller_session_answer_invalid', message: 'the seller session answer is not valid' };
 
@@ -32,7 +34,7 @@ function signedAnswer(bodyBytes) {
   const scope = { seller: seller.claim, endpoint: PUBLIC_ENDPOINT, path: DACS_SELLER_SESSION_PATHS.identity, requestId: 'TEST', status: 200 };
   const signed = { ...scope, version: '1', issuedAt: T0, expiresAt: T0 + 1000, requestHash: sha256Hex(requestBytes), bodyHash: sha256Hex(bodyBytes) };
   const signature = seller.signBytes(Buffer.from('dacs-session-answer:v1:' + canonicalize(signed))).toString('base64url');
-  return { ...scope, header: canonicalize({ ...signed, signature }), requestBytes, bodyBytes, now: () => T0 };
+  return { ...scope, header: canonicalize({ ...signed, signature }), requestBytes, bodyBytes, now: () => T0, twoSided: true };
 }
 
 test('a signed session answer that is not exact JSON is refused although its signature is valid', () => {
@@ -41,6 +43,9 @@ test('a signed session answer that is not exact JSON is refused although its sig
     assert.throws(() => verifySessionAnswer(input), invalid);
   }
   assert.equal(Buffer.from(verifySessionAnswer(signedAnswer(Buffer.from('{}'))).bodyBytes).toString(), '{}');
+  // An ordinary order keeps the check of Phase 0: the signature over the sent bytes.
+  const repeated = Buffer.from('{"a":1,"a":2}');
+  assert.deepEqual(Buffer.from(verifySessionAnswer({ ...signedAnswer(repeated), twoSided: false }).bodyBytes), repeated);
 });
 
 test('a signed session answer needs no canonical form and is returned as sent', () => {
@@ -72,7 +77,7 @@ function pending(route) {
 
 function savedEntry(route, answer, status) {
   const body = Buffer.from(JSON.stringify({ request, result: { answer } }));
-  const entry = answeredHandoffEntry(pending(route), request, body, status);
+  const entry = answeredHandoffEntry(pending(route), request, body, status, paired);
   const saved = JSON.parse(JSON.stringify(entry));
   assert.deepEqual(saved.answer, { request, result: { answer } });
   return saved;
@@ -82,7 +87,7 @@ function checkRefusal(route, answer, code, details) {
   const entry = savedEntry(route, answer, 409);
   const message = 'the seller refused this request: ' + code;
   assert.deepEqual(entry.refusal, { status: 409, error: code, message });
-  assert.throws(() => savedAnswer(entry), (error) => {
+  assert.throws(() => savedAnswer(entry, paired), (error) => {
     assert.equal(error.message, message);
     assert.deepEqual({ ...error }, { name: 'OperationError', code, details });
     assert.equal('cause' in error, false);
@@ -90,8 +95,25 @@ function checkRefusal(route, answer, code, details) {
   });
 }
 
+test('an ordinary command keeps status alone even when its payment names a hash', () => {
+  const entry = savedEntry(PATHS.payments, { error: 'job_closed', message: OTHER }, 409);
+  assert.throws(() => savedAnswer(entry, ordinary), error => {
+    assert.equal(error.code, 'job_closed');
+    assert.deepEqual(error.details, { status: 409 });
+    return true;
+  });
+});
+
 test('a saved refusal is shown as a plain code and a fixed sentence, and the answer is kept as sent', () => {
   for (const text of spellings) checkRefusal(PATHS.context, { error: 'job_closed', message: text.repeat(10) }, 'job_closed', { status: 409 });
+});
+
+test('a saved refusal of an ordinary order keeps the message of the seller, as in Phase 0', () => {
+  const answer = { error: 'job_closed', message: 'TEST the job is closed' };
+  const body = Buffer.from(JSON.stringify({ request, result: { answer } }));
+  const { refusal } = answeredHandoffEntry(pending(PATHS.context), request, body, 409, ordinary);
+  assert.equal(refusal.error, 'job_closed');
+  assert.equal(refusal.message, answer.message);
 });
 
 test("a refused payment shows the buyer's own transaction hash from the saved command, and no hash or session code the seller wrote", () => {
@@ -110,7 +132,7 @@ test("the buyer's own transaction hash stands only in its own field when the sel
   checkRefusal(PATHS.payments, { error: OWN, message: OWN }, fallback, { status: 409, txHash: OWN });
 });
 
-test('a verified refusal over HTTPS is shown as a plain code and a fixed sentence', async (t) => {
+test("a verified refusal of an ordinary order over HTTPS keeps the seller's bounded message and cause, as in Phase 0", async (t) => {
   let reply;
   const server = await startHttpsSeller(t, async (_req, res, record) => {
     const { payload } = JSON.parse(Buffer.from(record.headers[DACS_SELLER_HTTP_HEADER], 'base64url'));
@@ -120,28 +142,46 @@ test('a verified refusal over HTTPS is shown as a plain code and a fixed sentenc
     res.end(body);
   });
   const w = await world(t, { publicEndpoint: server.origin });
-  const client = createSellerHttpsClient({ publicEndpoint: server.origin, authentication: w.auth, connector: server.connector });
+  const connection = { publicEndpoint: server.origin, authentication: w.auth, connector: server.connector };
+  const client = createSellerHttpsClient(connection);
+  // A two-sided order names its kind on the attempt and gets the plain code and the fixed sentence.
+  const checked = createSellerHttpsClient({ ...connection, requestRecords: { start(path, body) {
+    assert.equal(path, PATHS.state);
+    return { text: JSON.stringify(body), partyCheck: 'two-sided', check() {}, finish() {} };
+  } } });
   for (const text of spellings) {
     for (const [error, code] of [['job_closed', 'job_closed'], [text, fallback]]) {
       reply = { status: 409, body: JSON.stringify({ error, cause: text, message: text }) };
-      await assert.rejects(client.agreementState({ jobId: JOB }), (err) => {
+      await assert.rejects(checked.agreementState({ jobId: JOB }), (err) => {
         assert.ok(err instanceof SellerRefusedError);
         assert.deepEqual([err.code, err.message, err.status, 'cause' in err], [code, 'the seller refused this request: ' + code, 409, false]);
         return true;
       });
     }
     reply = { status: 503, body: JSON.stringify({ error: text }) };
-    await assert.rejects(client.agreementState({ jobId: JOB }), (err) => err instanceof SellerUnavailableError && err.answerCode === fallback);
+    await assert.rejects(checked.agreementState({ jobId: JOB }), (err) => err instanceof SellerUnavailableError && err.answerCode === fallback);
+
+    const long = text.repeat(10);
+    for (const [body, message] of [[{ cause: long, message: long }, long.slice(0, 200)], [{ cause: long }, 'job_closed']]) {
+      reply = { status: 409, body: JSON.stringify({ error: 'job_closed', ...body }) };
+      await assert.rejects(client.agreementState({ jobId: JOB }), (err) => {
+        assert.ok(err instanceof SellerRefusedError);
+        assert.deepEqual([err.code, err.message, err.status, err.cause], ['job_closed', message, 409, long.slice(0, 240)]);
+        return true;
+      });
+    }
   }
+  reply = { status: 503, body: JSON.stringify({ error: NONCE }) };
+  await assert.rejects(client.agreementState({ jobId: JOB }), (err) => err instanceof SellerUnavailableError);
 });
 
 test('the code and the cause a signed context answer ends a purchase with are plain words', () => {
   for (const text of spellings) {
-    assert.deepEqual(heldContextMembers({ status: 409, code: text, cause: text }), { status: 409, code: fallback, cause: fallback });
+    assert.deepEqual(heldContextMembers({ status: 409, code: text, cause: text }, true), { status: 409, code: fallback, cause: fallback });
   }
   const known = { code: 'context_challenge_failed', cause: 'vet_source_unavailable', status: 409 };
-  assert.deepEqual(heldContextMembers(known), known);
-  assert.equal('cause' in refusalAnswer({ ...known, answerClass: 'failed-bootstrap', message: 'refused' }), false);
+  assert.deepEqual(heldContextMembers(known, true), known);
+  assert.equal('cause' in refusalAnswer({ ...known, answerClass: 'failed-bootstrap', message: 'refused' }, true), false);
 });
 
 test('a signed CREATE inside an answer is refused when its own text is not exact JSON, and keeps its order of names otherwise', () => {
@@ -151,7 +191,7 @@ test('a signed CREATE inside an answer is refused when its own text is not exact
       assert.throws(() => keep(text), { code: 'seller_command_answer_invalid' });
     }
     const text = '{"z":2,"a":1}';
-    assert.equal(JSON.stringify(savedAnswer(keep(text))), JSON.stringify(wrap(JSON.parse(text))));
+    assert.equal(JSON.stringify(savedAnswer(keep(text), paired)), JSON.stringify(wrap(JSON.parse(text))));
   }
 });
 
@@ -160,7 +200,7 @@ test('a saved payment command and its refusal survive process exits at both save
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const row = join(dir, 'row'), answer = { error: 'job_closed', message: OTHER };
   const run = () => spawnSync(process.execPath, ['helpers/ingress-handoff-child.mjs', row], {
-    cwd: new URL('.', import.meta.url), input: JSON.stringify({ protocol, request, answer, txHash: OWN }), encoding: 'utf8',
+    cwd: new URL('.', import.meta.url), input: JSON.stringify({ protocol, request, answer, txHash: OWN, operation: paired }), encoding: 'utf8',
   });
   const expected = savedEntry(PATHS.payments, answer, 409);
   for (const entry of [pending(PATHS.payments), expected]) {

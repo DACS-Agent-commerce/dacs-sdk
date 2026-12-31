@@ -125,24 +125,27 @@ for (const [name, answer] of Object.entries(answers)) {
 }
 });
 
-const wholeDemSend = async w => {
-  const payload = buildNativeTransferPayload({ from: w.session.wallet.getPublicAccount().address, to: '0x' + '2'.repeat(64), amountOs: '3000000000', nonce: 1, timestamp: T0, encoding: 'os-string' });
-  await timeForPayment(w.journal(), payload);
-  return w.session.wallet.request({ method: 'sendTransaction', params: [payload] });
-};
 const forkReadFlipsAfter = (w, approvedReads) => { let reads = 0; sdkMessage(w, 'getNetworkInfo', () => (++reads > approvedReads ? answerWith({ forks: { osDenomination: { activated: false } } }) : undefined)); };
 
-test("a whole-DEM native send is refused before the inner signature when the denomination read after approval fails or flips", async t => {
-for (const [name, change] of [['fails', forkReadFailsAfter], ['flips to pre-fork', forkReadFlipsAfter]]) {
-  const w = await spiedWorld(t); change(w, 1);
-  const result = await wholeDemSend(w);
-  assert.equal(result.error?.code, 'os_denomination_required', name + JSON.stringify(result)); assert.equal(w.signsInsideSign, 0, name + ': no inner signature'); assert.equal(w.node.confirms.length, 0);
-}
-});
+for (const timing of ['untimed', 'timed']) {
+  const wholeDemSend = async w => {
+    const payload = buildNativeTransferPayload({ from: w.session.wallet.getPublicAccount().address, to: '0x' + '2'.repeat(64), amountOs: '3000000000', nonce: 1, timestamp: T0, encoding: 'os-string' });
+    if (timing === 'timed') await timeForPayment(w.journal(), payload);
+    return w.session.wallet.request({ method: 'sendTransaction', params: [payload] });
+  };
 
-test("a native signature made without the pre-signature check, as the browser SDK does, is refused after signing when its denomination is not the approved one", async t => {
-const Demos = await loadDemos(), w = await spiedWorld(t); forkReadFailsAfter(w, 2);
-t.mock.method(w.nodeDemosPrototype, 'sign', function unguardedSign(rawTx, options) { return Reflect.apply(Demos.prototype.sign, this, [rawTx, { nonce: options.nonce }]); });
-const result = await wholeDemSend(w);
-assert.equal(result.error?.code, 'os_denomination_required', JSON.stringify(result)); assert.equal(w.node.confirms.length, 0, 'nothing is confirmed or broadcast');
-});
+  test(timing + " whole-DEM native send is refused before the inner signature when the denomination read after approval fails or flips", async t => {
+    for (const [name, change] of [['fails', forkReadFailsAfter], ['flips to pre-fork', forkReadFlipsAfter]]) {
+      const w = await spiedWorld(t); change(w, 1);
+      const result = await wholeDemSend(w);
+      assert.equal(result.error?.code, 'os_denomination_required', name + JSON.stringify(result)); assert.equal(w.signsInsideSign, 0, name + ': no inner signature'); assert.equal(w.node.confirms.length, 0);
+  }
+  });
+
+  test(timing + " native signature made without the pre-signature check, as the browser SDK does, is refused after signing when its denomination is not the approved one", async t => {
+    const Demos = await loadDemos(), w = await spiedWorld(t); forkReadFailsAfter(w, 2);
+    t.mock.method(w.nodeDemosPrototype, 'sign', function unguardedSign(rawTx, options) { return Reflect.apply(Demos.prototype.sign, this, [rawTx, { nonce: options.nonce }]); });
+    const result = await wholeDemSend(w);
+    assert.equal(result.error?.code, 'os_denomination_required', JSON.stringify(result)); assert.equal(w.node.confirms.length, 0, 'nothing is confirmed or broadcast');
+  });
+}

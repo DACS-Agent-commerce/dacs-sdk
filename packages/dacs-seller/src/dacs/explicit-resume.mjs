@@ -5,10 +5,10 @@
 import { capture } from '@kynesyslabs/dacs/ingress/v1';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { assertNewText } from '../util/combining.mjs';
-import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_RESUME_HEADER, verifyExplicitCreateResume, WireError } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_RESUME_HEADER, TP1_PROFILE_REVISION, verifyExplicitCreateResume, WireError } from '@kynesyslabs/dacs/wire';
 import { refusedBeforeRegister } from '../devnet-demo/retained-resume.mjs';
 import { PAYMENT_SUSPENSION } from './payment-suspension.mjs';
-import { SellerTransportError } from './seller-transport-auth.mjs';
+import { SellerTransportError } from './seller-transport-body.mjs';
 
 const HEADER_TEXT = /^[A-Za-z0-9_-]+$/;
 const REFUSAL_DETAIL_MAX = 240;
@@ -35,11 +35,14 @@ const HASH_TEXT = /^[0-9a-f]{64}$/;
 const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 // The scope `{ operationId, lane, hash }` a pointer's bytes name, or null when they are not exactly that object as canonical JSON.
 function scopeOf(bytes) {
-  // Check the combining-mark limit before capture normalizes untrusted header text.
-  try { assertNewText(JSON.parse(STRICT_UTF8.decode(bytes))); } catch { return null; }
-  const taken = capture(bytes);
-  if (!taken.ok || taken.value.originalHash !== taken.value.canonicalHash) return null;
-  const scope = taken.value.value;
+  let scope;
+  // Check the combining-mark limit before anything normalizes untrusted header text.
+  try { scope = JSON.parse(STRICT_UTF8.decode(bytes)); assertNewText(scope); } catch { return null; }
+  if (TP1_PROFILE_REVISION !== 'TP-1') {
+    const taken = capture(bytes);
+    if (!taken.ok || taken.value.originalHash !== taken.value.canonicalHash) return null;
+    scope = taken.value.value;
+  }
   if (scope === null || typeof scope !== 'object' || Array.isArray(scope) || JSON.stringify(Object.keys(scope).sort()) !== JSON.stringify(SCOPE_KEYS)) return null;
   const { operationId, lane, hash } = scope;
   if (typeof operationId !== 'string' || operationId === '' || typeof lane !== 'string' || lane === '' || typeof hash !== 'string' || !HASH_TEXT.test(hash)) return null;

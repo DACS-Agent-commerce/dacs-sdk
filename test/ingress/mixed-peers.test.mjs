@@ -29,7 +29,7 @@ const buyer = "did:demos:agent:" + "1".repeat(64);
 const seller = "did:demos:agent:" + "2".repeat(64);
 const modules = { CORE: "0.3", "DACS-1": "0.7", "DACS-2": "0.6", "DACS-3": "0.5", "DACS-4": "0.8", "DACS-5": "0.5" };
 const pin = { base: "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20", revision: ingress.PHASE1_PROFILE_REVISION, modules };
-const versions = { id: wire.TP1_PROFILE_ID, ...pin };
+const versions = { id: wire.TP1_PROFILE_ID, ...pin, recordWrites: "before-agreement/v1" };
 const profile = { ...versions, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion };
 const policy = {
   versions, jobIds: "JID-1", maxClockError: null, maxFutureSkewMs: null, signing: null,

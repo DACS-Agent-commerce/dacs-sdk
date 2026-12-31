@@ -36,7 +36,7 @@ async function doctor(
   return runDacsLiveDoctorV1({
     phase,
     scope,
-    sdkVersion: "0.1.0-alpha.4",
+    sdkVersion: "0.1.0-alpha.5",
     standardRevision: FIXED_PRICE_X402_STANDARD_REVISION,
     profile: DACS_NODE_LIVE_PROFILE,
     now: () => NOW,

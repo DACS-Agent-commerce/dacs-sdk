@@ -12,6 +12,8 @@ const { retainedLaneWorld } = await import('./helpers/retained-native-lane-world
 const { checkpoint } = await import('./helpers/payment-proof-world.mjs');
 const { CANCELLED_FAILED, paymentLaneHeld } = await import('../src/wallet/payment-proof-lane.mjs');
 const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
+const { unpaidProofOf } = await import('../src/dacs/protocol-purchases.mjs');
+const { walletFactsSync } = await import('../src/dacs/unpaid-closing.mjs');
 
 // The order was handed to the wallet at number 2, its transfer was sent and the node calls it failed.
 async function failed(t, { twoSided }) {
@@ -34,6 +36,62 @@ async function failed(t, { twoSided }) {
     laneStage: async () => (await w.durable.get(nativeWalletLaneKey(source.pins, from))).stage,
     events: type => w.history(p).filter(event => event.type === type).map(event => event.data) };
 }
+
+// Another approved two-sided order of the same wallet, and whether the service's own proof lets it go on.
+async function nextOrder({ w }) {
+  const next = await w.seedCommitted('TEST-next', { status: 'approved', twoSided: true, createNonce: 1 });
+  w.chainNonce = 2; // seeding the order moved it back
+  return { next, mayGoOn: () => unpaidProofOf(w.protocol)(w.operation(next)) };
+}
+
+test('two-sided: a payment proven failed lets the wallet start its next two-sided purchase, also when read again', async t => {
+  const f = await failed(t, { twoSided: true }), { w, txHash } = f, { next, mayGoOn } = await nextOrder(f);
+  assert.equal(mayGoOn(), false, 'a sent payment holds the wallet');
+  const full = w.networkInfo;
+  w.networkInfo = networkInfoWithoutHashRule();
+  assert.deepEqual([(await f.cancel()).cancelled, mayGoOn()], [false, false], 'a node without the rule proves nothing');
+  w.networkInfo = full;
+  assert.equal((await f.cancel()).cancelled, true);
+  const saved = await w.durable.get(`devnet/native-transfer/${txHash}`);
+  assert.deepEqual(await w.durable.get(nativeWalletLaneKey(w.native.source.pins, saved.signedTransaction.content.from)), saved);
+  assert.deepEqual(saved.closing.block, { number: saved.failure.blockNumber, hash: saved.failure.blockHash });
+  assert.deepEqual([mayGoOn(), mayGoOn()], [true, true]);
+  assert.equal(w.operation(next).status, 'approved');
+});
+
+test('two-sided: any other saved form of the failed payment keeps the wallet held', async t => {
+  const f = await failed(t, { twoSided: true }), { w, txHash } = f, { next } = await nextOrder(f);
+  assert.equal((await f.cancel()).cancelled, true);
+  const wallet = w.wallet.address, key = `devnet/native-transfer/${txHash}`, row = await w.durable.get(key);
+  const { closing, failure } = row, { block, build } = closing, other = 'a'.repeat(64);
+  const signed = (rows) => walletFactsSync({ entriesSync: () => rows }, { wallet, claimsKey: 'no-claims', now: w.clock }).signed;
+  const read = (change) => signed([[key, { ...structuredClone(row), ...change }]]);
+  const without = (value, name) => { const copy = { ...value }; delete copy[name]; return copy; };
+  assert.equal(read({}), 'none', 'the exact form');
+  assert.equal(read({ closing: { ...closing, stage: 'broadcast-accepted' } }), 'none', 'found while a window proof was open');
+  for (const [why, change] of [
+    ['sent but not found: the end of a window', { failure: { blockNumber: block.number, nonceFence: failure.nonceFence } }],
+    ['only a used number', { failure: { blockNumber: block.number, supersededByHash: other }, closing: { ...closing, failure } }],
+    ['a used number beside the failure', { closing: { ...closing, failure } }],
+    ['never sent', { failure: { unsent: true } }],
+    ['no build', { closing: { block } }],
+    ['an unknown build', { closing: { block, build: 'unknown' } }],
+    ['no closing block', { closing: { block: null } }],
+    ['no closing', { closing: undefined }],
+    ['another closing block number', { closing: { build, block: { ...block, number: block.number + 1 } } }],
+    ['another closing block hash', { closing: { build, block: { ...block, hash: other } } }],
+    ['a closing with another member', { closing: { ...closing, extra: true } }],
+    ...Object.keys(failure).map(name => [`no ${name}`, { failure: without(failure, name) }]),
+    ['another number', { failure: { ...failure, nonceFence: failure.nonceFence + 1 } }],
+    ['another hash', { hash: other }],
+    ['another transaction', { signedTransaction: { ...row.signedTransaction, hash: other } }],
+    ['not failed', { stage: 'broadcast-accepted' }],
+  ]) assert.notEqual(read(change), 'none', why);
+  // The lane still names the payment as sent: the end was not saved on both rows.
+  const sent = without(without({ ...row, stage: 'broadcast-accepted' }, 'failure'), 'closing');
+  assert.equal(signed([[key, row], [nativeWalletLaneKey(w.native.source.pins, wallet), sent]]), 'present');
+  assert.equal(w.operation(next).status, 'approved');
+});
 
 for (const twoSided of [true, false]) {
   const kind = twoSided ? 'two-sided' : 'one-sided';

@@ -52,12 +52,12 @@ for (const shared of [false, true]) {
       rpc: seller.config.rpcUrl, 'transport-authority': 'TEST-command-buyer', keystore: keystoreDir(t).file(),
       'buyer-address': await addressOfFixture(t), 'directory-origin': DIRECTORY, 'listing-id': listing.listingId,
       'listing-version': String(listing.listingVersion), 'seller-claim': claim, 'seller-enrollment-file': enrollment,
-      'fee-ceiling-os': '18000000000', 'payment-inclusion-margin-ms': '180000', 'purchase-policy': policy, result };
+      'fee-ceiling-os': '18000000000', 'purchase-policy': policy, result };
     const exitCode = await runTestnetBuy({ argv: ['buy', ...Object.entries(args).flatMap(([key, value]) => [`--${key}`, value])],
       io: { stdin: input, stdout: output, stderr: errorOutput, now: Date.now }, clock, fetchImpl, spawnImpl: prepared.spawnImpl });
     assert.equal(exitCode, 1, errors.join(''));
     const record = JSON.parse(await readFile(result, 'utf8'));
-    assert.ok(prepared.spawnImpl.lastChild, `buyer with a measured margin stopped before seller start: ${JSON.stringify(record.steps)}`);
+    assert.ok(prepared.spawnImpl.lastChild, `buyer stopped before seller start: ${JSON.stringify(record.steps)}`);
     assert.ok(prepared.spawnImpl.lastChild.pid > 0);
     assert.ok(record.steps.some((step) => step.step === 'seller-ready' && step.outcome === 'ok'), `${JSON.stringify(record)} ${await readFile(join(root, 'buyer', 'seller-stderr.log'), 'utf8')}`);
     // With its own chain state the buyer finds no such Listing. Over the seller's chain state it verifies, and the purchase stops at

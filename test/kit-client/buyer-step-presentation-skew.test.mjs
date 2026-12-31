@@ -26,7 +26,8 @@ function keep(w, resolved) {
 }
 
 function signed(wallet, source, changes) {
-  const { presentation, ...bundle } = { ...source, ...changes };
+  const bundle = { ...source, ...changes };
+  delete bundle.presentation;
   const signature = wallet.signBytes(dacs.presentationSignedBytes(bundle)).toString('base64url');
   return { ...bundle, presentation: { kind: 'per-claim', signatures: [{ ref: wallet.claim, signature }] } };
 }
@@ -92,11 +93,13 @@ test('more than five minutes skew either way, foreign nonce, and changed terms a
   const issuedAt = issued.until - BUYER_CHALLENGE_LIFETIME_MS;
   const admittedAt = state(w).versionAdmission.admittedAt;
   const original = structuredClone(bundle);
+  const fractional = { presentedAt: issuedAt + 0.5 };
+  assert.throws(() => signed(w.seller, bundle, fractional), /SIGNING-RECORD-INVALID/);
   for (const [why, other] of [
     ['more than 5 min behind at issue', signed(w.seller, bundle, { presentedAt: issuedAt - CLOCK_SKEW_MS - 1 })],
     ['more than 5 min ahead at admission', signed(w.seller, bundle, { presentedAt: admittedAt + CLOCK_SKEW_MS + 1 })],
     ['foreign nonce', signed(w.seller, bundle, { sessionNonce: 'f'.repeat(64) })],
-    ['non-integer presentedAt', signed(w.seller, bundle, { presentedAt: issuedAt + 0.5 })],
+    ['non-integer presentedAt', { ...bundle, ...fractional }],
   ]) {
     replaceAnswer(w, other);
     assert.equal((await resolve(w, other)).disposition, 'rejected', why);
@@ -118,5 +121,9 @@ test('ordinary neighbour still requires exact identity equality without sellerId
   assert.equal((await resolve(w, listingBundle)).disposition, 'present');
   const shifted = signed(w.seller, listingBundle, { presentedAt: w.at - 1 });
   assert.equal((await resolve(w, shifted)).disposition, 'rejected');
-  await w.plan();
+  // As in Phase 0, an ordinary order is planned with the wallet's own signature over the saved identity message.
+  await assert.rejects(w.plan(), { code: 'bad_signature' });
+  assert.equal(state(w).planned, undefined);
+  await w.protocol.planRequest(w.get(), w.buyer.signHex(state(w).identity.message));
+  assert.ok(state(w).planned);
 });

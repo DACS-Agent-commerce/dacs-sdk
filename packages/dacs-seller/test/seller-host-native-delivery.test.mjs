@@ -812,7 +812,7 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
 const paymentAddress = (p) => core.paymentEvidenceAddress(p.jobId, p.payout.railId, p.payout.phaseIndex);
 const shown = (answer) => JSON.stringify(answer);
 
-hostJobCapacityTests(world);
+hostJobCapacityTests(world, { twoSided: false });
 
 // A host must refuse presence before any Agreement signature or payment effect.
 for (const placement of ['required', 'oneOf']) {
@@ -876,6 +876,7 @@ test('the host takes a native payment to anchored, read-back payment evidence an
   const answer = await p.claim(tx);
   assert.equal(answer.status, 'payment-evidenced', shown(answer));
   assert.equal(answer.evidenceAddress, address);
+  assert.deepEqual([answer.finality, Object.hasOwn(answer, 'anchorAttempt')], ['one-node-included-view-not-independent', false]);
   assertDeliveryStage(answer,w);
   // The evidence CREATE reads back as this payment's seller-signed SettlementEvidence.
   const read = await w.node.reader.read(address, { expectedWriter: w.sellerKey.claim, expectedArtifactKind: 'SettlementEvidence', signedProjection: answer.signedProjection });
@@ -1765,7 +1766,7 @@ for (const throws of [false, true]) test(`a claim on another job made after the 
     const waiting = new Promise((resolve) => {
       Map.prototype.get = function get(key) {
         const value = read.call(this, key);
-        if (value instanceof Promise && typeof key === 'string' && key.includes(tx)) {
+        if (value instanceof Promise && key === `demos:${tx}`) {
           return { then(onFulfilled, onRejected) {
             resolve('waiting');
             return value.then(onFulfilled, onRejected);
@@ -4377,7 +4378,8 @@ test('a default host frees the units of a purchase that stopped after its propos
   assert.equal(allocationOf(w, p.jobId), 'released');
 });
 
-test('a final payment answer alone cannot end an older proposal as abandoned', async t => {
+// The two-sided rule, where a final payment answer alone ends nothing, is covered in abandoned-purchase.test.mjs.
+test('an older ordinary proposal with a stored final payment answer ends as it always did', async t => {
   const w = await world(t, { contextSessionState: null }), p = await w.purchase({ commit: false });
   // An older local snapshot only remembers the proposal. The wire journal still has the final payment.
   const { journal, store } = w.wire();
@@ -4387,8 +4389,10 @@ test('a final payment answer alone cannot end an older proposal as abandoned', a
   completeWireEffect(journal, effect, { status: 200, text: JSON.stringify({ status: 'delivered' }) });
   assert.equal(w.wireState(p).state, 'completed');
   w.advance(p.agreement.terms.deadline - NOW + ABANDONED_PURCHASE_MS);
-  assert.deepEqual(sellerStoreInternals(store).terminalSession(p.jobId, DACS_SELLER_HTTP_PATHS.payments), { terminal: false, state: null });
-  assert.equal(allocationOf(w, p.jobId), 'live');
+  const port = sellerStoreInternals(store);
+  assert.equal(port.orderKind(p.jobId), 'ordinary');
+  assert.deepEqual(port.terminalSession(p.jobId, DACS_SELLER_HTTP_PATHS.payments), { terminal: true, state: 'aborted-by-self' });
+  assert.equal(allocationOf(w, p.jobId), 'released');
 });
 
 test('a default host keeps the units of a committed, unpaid purchase long past its Agreement deadline, and a payment made before the deadline is still accepted when claimed late', async (t) => {

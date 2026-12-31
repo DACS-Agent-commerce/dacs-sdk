@@ -201,7 +201,8 @@ const HELD = /^Not cancelled: nothing shows that this payment was never sent\./,
 const APPROVED = /^Approved; the portal is preparing the wallet transaction/;
 // What going on answers for an order the wallet's own store names: no payload, no new number, no new guard and no signature.
 const READ_BACK = { handoff: 'no payload', lane: 'native_payment_already_issued', wallet: 'paid_approval_used' };
-const NAMED = /^Not cancelled: this payment was already handed to your wallet/;
+// The Phase 0 answer of an ordinary order whose payment may have been handed out.
+const NAMED = /^This payment is still unresolved\. The wallet remains held\.$/;
 
 // An approved order whose files are copied with the client closed. It is then handed off and paid as far as `mode` says: `signed` (the wallet
 // stops before it sends), `pending`, `included`, or `settled` (included, reported and read back); after `guarded` the wallet is never asked. Last
@@ -433,8 +434,10 @@ test('handed out and never signed, older database: a cancel that stopped after t
   assert.deepEqual([await keyRows(p), p.status(), p.counts()], [closed, 'cancelled', [0, 0]]);
 });
 
+const without = (row, ...names) => Object.fromEntries(Object.entries(row).filter(([name]) => !names.includes(name)));
+
 for (const [name, change] of [['key-called', (row) => ({ ...row, stage: 'key-called' })], ['unnamed', () => ({ stage: 'key-called' })], ['damaged', () => ({ stage: 'TEST' })],
-  ['another CREATE', (row) => ({ ...row, createHash: 'a'.repeat(64) })], ['no request hash', ({ requestHash, ...row }) => row], ['another number', (row) => ({ ...row, nonce: row.nonce + 1 })],
+  ['another CREATE', (row) => ({ ...row, createHash: 'a'.repeat(64) })], ['no request hash', (row) => without(row, 'requestHash')], ['another number', (row) => ({ ...row, nonce: row.nonce + 1 })],
   ['one more member', (row) => ({ ...row, TEST: 1 })], ['another request taken', (row) => ({ operationId: row.operationId, createHash: row.createHash, requestHash: row.requestHash, nonce: row.nonce,
     call: { stage: 'request-taken', requestId: 'TEST', requestHash: 'b'.repeat(64), nonce: row.nonce } })]]) {
   test(`handed out, no coordinates, wallet row ${name}: cancel changes nothing`, async (t) => {
@@ -538,7 +541,7 @@ test('a wallet with many finished earlier payments, two of them without a named 
   assert.equal(w.stored(left).status, 'approved');
   // The ended forms that this run did not write itself, beside every row it wrote, on a host with key rows and on one with two journals.
   const entries = await w.open.journal.entries(), order = w.stored(left), [, intent] = entries.findLast(([name, row]) => name.startsWith('devnet/native-transfer/') && row.signedTransaction.content.type === 'native');
-  const [, named] = rows.find(([, row]) => row.contentJson), { stage, requestId, hash, referenceBlock, contentJson, ...own } = named, closing = { build: '1.0.0-rc.33', block: { number: 9, hash } };
+  const [, named] = rows.find(([, row]) => row.contentJson), { hash } = named, own = without(named, 'stage', 'requestId', 'hash', 'referenceBlock', 'contentJson'), closing = { build: '1.0.0-rc.33', block: { number: 9, hash } };
   const forms = [...[{ failure: { withheld: true } }, { failure: { unsent: true }, closing }, { failure: { blockNumber: 9, nonceFence: 1 }, closing }, { failure: { blockNumber: 9, supersededByHash: hash } }]
     .map((form, at) => [`devnet/native-transfer/TEST-${at}`, { ...intent, receipt: undefined, stage: 'failed', ...form }]),
   ['devnet/payment-key/TEST-closed', { ...own, ...CLOSED }], ['devnet/payment-key/TEST-ended', { ...named, closing: { ...closing, proof: { numberUsedBy: null, sameLogicalAddress: false } } }],

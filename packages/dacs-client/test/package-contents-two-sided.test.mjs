@@ -1,14 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { DatabaseSync } from 'node:sqlite';
-import { createDelegatedPurchaseApprovalReader, PURCHASE_STATE_SCHEMA } from '../src/index.mjs';
-import { copyWithAdmission, installPackedPair } from './helpers/packed-install.mjs';
-import { LOADING_MODULES, closureOf, entryPointClosure, packageDir } from './helpers/entry-point-closure.mjs';
-import { validateFiles } from '../../../scripts/release-checks.mjs';
+
+import { LOADING_MODULES, entryPointClosure, packageDir } from './helpers/entry-point-closure.mjs';
 
 test('npm pack ships every package entry point, their reviewed import closure and the quiet loading hook', t => {
   const directory = mkdtempSync(join(tmpdir(), 'dacs-client-pack-'));
@@ -32,6 +29,7 @@ test('npm pack ships every package entry point, their reviewed import closure an
   assert.ok(files.includes('src/drive-completed-public-purchase.mjs'));
   for (const path of files) {
     if (path === 'src/public/portal/embedded-wallet/sdk-provider.mjs') continue; // the session's one reviewed portal module
+    if (['src/public/ingress/check.mjs', 'src/public/ingress/network.mjs'].includes(path)) continue; // the reviewed checks of a peer's answers
     assert.doesNotMatch(path, /(?:^|\/)(?:public|portal|portal-intent|config|seller-agent|seller-durable-state|switch-files|FIX-REPORT|\.fix-tmp|\.rr-tmp|\.stack)(?:[/.]|$)/, path);
   }
   assert.deepEqual(files, [...entryPointClosure(), ...LOADING_MODULES, 'package.json', 'README.md', 'LICENSE'].sort());

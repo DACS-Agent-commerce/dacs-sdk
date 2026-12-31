@@ -7,7 +7,7 @@ import { assertBuyerStoreReady, openDurableWalletJournal } from '../src/wallet/d
 import { openWorld } from './helpers/completed-purchase-world.mjs';
 import { saveBuyer } from './helpers/purchase-start-buyer.mjs';
 import { inspectLaterBuyer } from './helpers/later-buyer-start.mjs';
-import { digest, directory, edit, inspect, paths, refusal, transport } from './helpers/purchase-start-files.mjs';
+import { digest, directory, edit, inspect, paths, refusal, openBuyerRefusal, transport } from './helpers/purchase-start-files.mjs';
 
 test('joined buyer and seller admit empty stores created by the real programs and restart cleanly', async t => {
   const buyerDir = directory(t);
@@ -26,7 +26,9 @@ test('joined buyer and seller admit empty stores created by the real programs an
   try { recheck?.()?.(reopenedDb); } finally { reopenedJournal.close(); reopenedDb.close(); }
   inspectLaterBuyer(buyerDir);
   edit(paths(buyerDir)[0], db => db.exec('CREATE TABLE other_work (job TEXT)'));
-  assert.throws(() => inspectLaterBuyer(buyerDir), refusal);
+  assert.throws(() => inspectLaterBuyer(buyerDir), {
+    code: 'previous_purchase_open', message: 'Unknown or changed purchase table "other_work". Nothing was changed.',
+  });
 
   const w = await openWorld(t);
   const sellerDir = w.seller.dataDirectory;
@@ -65,13 +67,14 @@ test('buyer start admits approval_withdrawals when empty or pointing at checked 
   const openDir = directory(t);
   await saveBuyer(openDir, ['uncertain']);
   const [openDb] = paths(openDir);
-  edit(openDb, db => {
+  const expected = edit(openDb, db => {
     db.exec('CREATE TABLE approval_withdrawals(operation_id TEXT PRIMARY KEY REFERENCES operations(id), withdrawn_at TEXT NOT NULL)');
-    const openId = db.prepare("SELECT id FROM operations WHERE kind='purchase'").get().id;
+    const { id: openId, terms } = db.prepare("SELECT id, terms FROM operations WHERE kind='purchase'").get();
     db.prepare('INSERT INTO approval_withdrawals (operation_id, withdrawn_at) VALUES (?, ?)').run(openId, new Date().toISOString());
+    return openBuyerRefusal(openId, JSON.parse(terms).seller.claim);
   });
   let before = digest(openDir);
-  assert.throws(() => inspect('buyer', openDir), refusal);
+  assert.throws(() => inspect('buyer', openDir), expected);
   assert.deepEqual(digest(openDir), before);
 
   for (const badDate of ['not-a-date', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00.000+00:00', '2026-01-01', ' 2026-01-01T00:00:00.000Z ', '2026-02-30T00:00:00.000Z']) {

@@ -50,7 +50,7 @@ function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function directedSetup(t, { withCommit = false, onOwnRead, onPeerRead, onOtherSide, onOwnSide, onDecidePair } = {}) {
+async function directedSetup(t, { withCommit = false, pairSignal, onOwnRead, onPeerRead, onOtherSide, onOwnSide, onDecidePair } = {}) {
   const f = await proposalAdmissionFixture(t, { assembled: true, realStoreLayout: true, vetMode: 'counterparty', profile: RECOVERY_PROFILE,
     buyerRequirement: BASE_REQUIREMENT }); // As a real two-sided Listing: an empty requirement is not met by a DID.
   const original = f.config.sessionAdmission;
@@ -90,9 +90,9 @@ async function directedSetup(t, { withCommit = false, onOwnRead, onPeerRead, onO
         verifyReceipt: () => fault === 'unproven' ? 'indeterminate' : 'valid',
       },
       anchor: {
-        async readRetained(query) {
+        async readRetained(query, options) {
           counts.ownRead++;
-          if (onOwnRead) await onOwnRead(query);
+          if (onOwnRead) await onOwnRead(query, options);
           if (fault === 'own-error') throw new Error('own chain read failed');
           if (fault === 'own-null') return null;
           return read(query.logicalAddress);
@@ -118,7 +118,7 @@ async function directedSetup(t, { withCommit = false, onOwnRead, onPeerRead, onO
     readSavedRequest: job => readSavedRequest(job),
     readVetPair(arg, limits) {
       counts.readVetPair++;
-      return baseReadVetPair(arg, limits);
+      return baseReadVetPair(arg, pairSignal ? { ...limits, signal: pairSignal } : limits);
     },
     otherSide(...args) {
       counts.otherSide++;
@@ -296,6 +296,19 @@ test('S1-3: receiveProposal retry reads records once per step; changed record in
   s.resetCounts();
   await assert.rejects(afterRestart.receiveProposal(s.request), { code: 'VET_RECORD_UNVERIFIED', status: 503 });
   assert.equal(s.counts.readVetPair, 1);
+});
+
+test('the own record read ends with the signal of its admission', { timeout: 20_000 }, async t => {
+  const stop = new AbortController();
+  let ended = false;
+  const s = await directedSetup(t, { pairSignal: stop.signal, onOwnRead: (_query, { signal } = {}) => new Promise((resolve, reject) => {
+    // Without the signal this read goes on for ten seconds after the admission ended.
+    const late = setTimeout(resolve, 10_000);
+    signal?.addEventListener('abort', () => { clearTimeout(late); ended = true; reject(signal.reason); }, { once: true });
+    setImmediate(() => stop.abort());
+  }) });
+  assert.equal((await s.agent.receiveProposal(s.request)).disposition, 'indeterminate');
+  assert.equal(ended, true);
 });
 
 test('S1-3: commit() always reads again even after restore ran in the same step', async t => {

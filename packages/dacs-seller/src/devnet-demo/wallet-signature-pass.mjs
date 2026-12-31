@@ -17,12 +17,15 @@ const PLACE_WAIT_LIMIT_MS = 130_000;
 const LONGEST_TIMER_MS = 2 ** 31 - 1;
 
 // Runs `work(pass, markCalled)` in a pass of `op.runCreate`. While the seller's own record write holds the wallet's one place, the
-// pass refuses tp1_fence_timeout after 10 s; it is asked again until the limit, only while `currentAuthorization()` answers true (its
+// pass refuses tp1_fence_timeout after 10 s. That is the answer for every ordinary signature. With `op.twoSided === true`, a signature
+// for a two-sided order, it is asked again until the limit, only while `currentAuthorization()` answers true (its
 // own error is thrown) and never once `markCalled` ran, which `work` calls right before the signer.
-// `op.waitEnd` (`{ inMs, error() }`, optional) ends the wait after `inMs` with `error()`, also in the middle of an ask. An ask left
-// behind can sign nothing: its authorization throws that error. A signer already called is always waited for.
+// `op.waitEnd` (`{ inMs, error() }`, optional, two-sided only) ends the wait after `inMs` with `error()`, also in the middle of an ask. An
+// ask left behind can sign nothing: its authorization throws that error. A signer already called is always waited for.
 async function inPass(op, work) {
-  const { runCreate, input } = passOf(op), started = performance.now(), { waitEnd } = op;
+  const { runCreate, input } = passOf(op);
+  if (op.twoSided !== true) return runCreate(input, (pass) => work(pass, () => {}));
+  const started = performance.now(), { waitEnd } = op;
   let called = false, ended = null, timer;
   const authorized = waitEnd ? () => { if (ended) throw ended; return input.currentAuthorization(); } : input.currentAuthorization;
   const ask = async () => {
@@ -46,11 +49,11 @@ function encodeSignature(value) {
 
 /**
  * Makes one signature through the boundary's signPass in a pass of `op.runCreate` (`{ runCreate, operationId, lane,
- * operationClass, currentAuthorization, waitEnd? }`), so its bytes are retained under `operationId` on `lane`. `signValue()` calls the
+ * operationClass, currentAuthorization, twoSided?, waitEnd? }`), so its bytes are retained under `operationId` on `lane`. `signValue()` calls the
  * wallet once and resolves the signature's string form. Resolves the retained string when the lane already holds one for
  * `operationId` (the wallet is not called), else the new one. Rejects with a TypeError for a runCreate the kit did not issue
  * (before anything is called) or for a signature that is not a non-empty printable ASCII string (nothing is retained), with
- * the boundary's refusal (tp1_fence_timeout only after the asks of inPass, `waitEnd.error()` when that wait ended first), or with `signValue`'s own error.
+ * the boundary's refusal (for a two-sided order tp1_fence_timeout only after the asks of inPass, `waitEnd.error()` when that wait ended first), or with `signValue`'s own error.
  */
 export async function signRetainedInPass(op, signValue) {
   const bytes = await inPass(op, ({ signPass }, markCalled) => signPass(async () => { markCalled(); return encodeSignature(await signValue()); }));
@@ -60,7 +63,7 @@ export async function signRetainedInPass(op, signValue) {
 /**
  * Signs `bytes` with `sign` through the boundary's guarded signer in a pass of `op.runCreate` (same `op` as
  * signRetainedInPass); nothing is retained. Resolves `sign`'s answer. Rejects with a TypeError for a runCreate the kit did not
- * issue (before anything is called), with the boundary's refusal (before `sign` is called, asked again as above), or with `sign`'s own error.
+ * issue (before anything is called), with the boundary's refusal (before `sign` is called, for a two-sided order asked again as above), or with `sign`'s own error.
  */
 export async function signInPass(op, sign, bytes) {
   return inPass(op, ({ guardedSigner }, markCalled) => guardedSigner((message) => { markCalled(); return sign(message); })(bytes));

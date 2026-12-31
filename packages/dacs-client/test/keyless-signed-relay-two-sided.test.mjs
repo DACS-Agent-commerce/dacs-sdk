@@ -1,3 +1,4 @@
+import { nativeSendEdits } from '../../../test/helpers/node-transaction-answer.mjs';
 import { setPaymentTime } from '../src/wallet/payment-time.mjs';
 // The keyless signed relay: a held SDK transport that confirms and broadcasts a buyer wallet's own signed TP-1 payment
 // or claimed Agreement CREATE with no buyer key on the server. The real relay, transport, effect boundary and durable
@@ -5,15 +6,13 @@ import { setPaymentTime } from '../src/wallet/payment-time.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
-import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
-import { api, ok, world, setPurchaseAdmission, T0 } from './helpers/tp1-node-fixture.mjs';
-import { createAuthorityFixture } from './fixtures/tp1-authority-reader.mjs';
-const { JOURNAL_METHODS } = await import('../src/wallet/keystore-wallet-opener.mjs');
+import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { api, ok, world, T0 } from './helpers/tp1-node-fixture.mjs';
+
 const { nativePayloadDigest } = await import('../src/wallet/payload-helpers.mjs');
 const { buildNativeTransferPayload, deriveStorageAddress } = await import('../src/dacs/wallet-transactions.mjs');
 const { createEffectHistory } = await import('../src/wallet/effect-history.mjs');
 const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
-const { passContext, runInPassContext } = await import('../src/wallet/pass-context.mjs');
 
 const CEILING = '50000000000';
 const AMOUNT_OS = '2500000000';
@@ -21,23 +20,18 @@ const AMOUNT_OS = '2500000000';
 const SIGNED_FEE = Object.freeze({ network_fee: '1000000000', rpc_fee: '1000000000', additional_fee: '300000000', rpc_address: null });
 const FEE_SUM_OS = '2300000000';
 const PAYEE = '0x' + '7'.repeat(64);
-const REFUSED = 'keyless_relay_write_refused';
-const OWNER_MEMBERS = ['currentLocal', 'getContext', 'acquireConnectionFence', 'fetchImpl'];
-const RELAY_MEMBERS = ['binding', 'close', 'rpc', 'walletBinding'];
+
 const JSON_TYPE = { 'content-type': 'application/json' };
 
 const sha = value => createHash('sha256').update(value).digest('hex');
 const isCode = code => error => error.code === code;
-const isTypeError = code => error => error instanceof TypeError && error.message === code;
+
 const allow = () => ({ currentAuthorization: () => true });
 const execute = (extra, data) => ({ method: 'execute', params: [{ extra, data }] });
-const nodeCall = (message, data = {}) => ({ method: 'nodeCall', params: [{ message, data }] });
-const settles = promise => Promise.race([promise.then(() => true, () => true), new Promise(resolve => setImmediate(() => resolve(false)))]);
-const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
+
 // The confirm and broadcast requests the node received.
 const posted = (w, extra) => w.node.calls.filter(row => row.body?.params?.[0]?.extra === extra).length;
 const posts = w => [posted(w, 'confirmTx'), posted(w, 'broadcastTx')];
-const journalRows = async w => JSON.stringify(await w.journal().entries());
 
 // A buyer wallet outside the server: its own ed25519 key signs its transactions and its RPC authentication.
 function buyerWallet() {
@@ -55,7 +49,8 @@ function buyerWallet() {
     },
     transferContent(nonce, { amountOs = AMOUNT_OS, fee = SIGNED_FEE, from = address } = {}) {
       const { content } = buildNativeTransferPayload({ from, to: PAYEE, amountOs, nonce, timestamp: T0, encoding: 'os-string' });
-      return { ...content, from_ed25519_address: from, transaction_fee: structuredClone(fee) };
+      return { ...content, from_ed25519_address: from, transaction_fee: structuredClone(fee),
+        gcr_edits: nativeSendEdits({ payer: from, payee: PAYEE, amount: content.amount }) };
     },
   };
 }
@@ -74,25 +69,10 @@ function agreementCreate(w, wallet, nonce, { artifactKind = 'Agreement', network
 }
 
 // A journal that forwards each of its six methods, with `hooks[name]` (when set) run first.
-function hookedJournal(w, hooks = {}) {
-  return Object.fromEntries(JOURNAL_METHODS.map(name => [name, async (...args) => { await hooks[name]?.(...args); return w.journal()[name](...args); }]));
-}
 
 // The owner's and journal's members, each logging its name before it runs, so a test can assert none was called.
-function watched(w) {
-  const calls = { owner: [], journal: [] };
-  const spy = (target, names, log) => Object.fromEntries(names.map(name => [name, (...args) => { log.push(name); return target()[name](...args); }]));
-  return { calls, owner: spy(() => w.owner, OWNER_MEMBERS, calls.owner), journal: spy(() => w.journal(), JOURNAL_METHODS, calls.journal) };
-}
 
 // A gate a hook awaits once armed: `reached` resolves when the hook runs, `release()` lets it go on.
-function oneShotGate() {
-  let release, reached;
-  const gate = { armed: false, reached: new Promise(resolve => { reached = resolve; }), held: new Promise(resolve => { release = resolve; }) };
-  gate.release = () => release();
-  gate.pass = async () => { if (!gate.armed) return; gate.armed = false; reached(); await gate.held; };
-  return gate;
-}
 
 async function relayWorld(t) {
   const w = await world(t);

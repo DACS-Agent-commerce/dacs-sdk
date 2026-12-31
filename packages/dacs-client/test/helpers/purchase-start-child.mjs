@@ -14,7 +14,7 @@ registerHooks({ resolve(name, context, next) {
 } });
 
 if (side === 'lock') {
-  const { acquireSellerStateLock } = await import('../../../dacs-seller/src/devnet-demo/seller-state-lock.mjs');
+  const { acquireSellerStateLock, SELLER_STATE_LOCK_REFUSALS } = await import('../../../dacs-seller/src/devnet-demo/seller-state-lock.mjs');
   const { createSellerDurableState } = await import('../../../dacs-seller/src/dacs/seller-durable-state.mjs');
   const { contentHash, sha256Hex } = await import('@kynesyslabs/dacs');
   const { seller } = await import('../../../dacs-seller/test/helpers/protocol-fixture.mjs');
@@ -24,6 +24,7 @@ if (side === 'lock') {
     const { generateCanonicalJobId } = await import('@kynesyslabs/dacs');
     const { createSellerTransportStore, sellerStoreInternals } = await import('../../../dacs-seller/src/dacs/seller-transport-auth.mjs');
     const { FIXTURE_PROFILE } = await import('../../../dacs-seller/test/helpers/wire-authority-fixture.mjs');
+    const { twoSidedProfile } = await import('./two-sided-order.mjs');
     await acquireSellerStateLock(root);
     const job = generateCanonicalJobId();
     const durable = await createSellerDurableState({ dir: join(root, 'seller'), integritySigner: { claim: seller.claim, sign: seller.signBytes },
@@ -31,7 +32,7 @@ if (side === 'lock') {
     mkdirSync(join(root, 'transport'), { recursive: true, mode: 0o700 });
     const store = createSellerTransportStore({ path: join(root, 'transport/transport.sqlite') });
     const { transaction, keepPurchaseProfileWithin } = sellerStoreInternals(store);
-    try { transaction(() => keepPurchaseProfileWithin(job, { ...FIXTURE_PROFILE, revision })); } finally { store.close(); }
+    try { transaction(() => keepPurchaseProfileWithin(job, { ...twoSidedProfile(FIXTURE_PROFILE), revision })); } finally { store.close(); }
     await durable.withJob(job, () => {
       const bytes = Buffer.from('TEST-proposal-' + job);
       durable.signOnce('signature:' + sha256Hex(bytes), bytes, () => {
@@ -47,7 +48,10 @@ if (side === 'lock') {
       try { if (mode === 'take') durable.releaseStaleLocks(); }
       finally { durable.close(); lock.release(); }
     } catch (error) {
-      if (error.code !== 'previous_purchase_open') throw error;
+      if (mode === 'check') {
+        if (error.code !== 'seller_state_locked' || error.reason !== 'held' ||
+            error.message !== SELLER_STATE_LOCK_REFUSALS.held + '; lock file: ' + join(root, 'seller-state.lock')) throw error;
+      } else if (error.code !== 'previous_purchase_open') throw error;
       writeSync(2, error.message + '\n');
       process.exitCode = 1;
     }
@@ -76,9 +80,15 @@ if (side === 'lock') {
 if (side === 'seller') {
   const { main } = await import('../../../dacs-seller/src/cli/main.mjs');
   process.exitCode = await main(['start', '--data-dir', root]);
-} else if (side === 'buyer') {
-  const { runTestnetBuy } = await import('../../../../scripts/testnet-buy.mjs');
-  process.exitCode = await runTestnetBuy({ argv: ['readback', '--state-dir', root, '--rpc', 'TEST', '--transport-authority', 'TEST',
-    '--seller-enrollment-file', join(root, 'enrollment'), '--keystore', join(root, 'unused'), '--buyer-address', 'TEST', '--purchase-policy', join(root, 'unused'), '--result', root + '.result'],
-  io: { stdin: { isTTY: true }, stdout: { isTTY: true, write: text => process.stdout.write(text) } } });
+} else if (side === 'buyer' || side === 'buyer-ordinary') {
+  const { composeTestnetBuyer, openBuyerReadback } = await import('../../../../scripts/testnet-buy/buyer.mjs');
+  const options = { stateDir: root, now: Date.now, clock: performance };
+  try {
+    // Only a two-sided readback asks the start check. An ordinary one opens the purchase at once, as in Phase 0.
+    if (side === 'buyer') await composeTestnetBuyer({ ...options, mode: 'readback', twoSided: {}, paymentInclusionMarginMs: 180_000 });
+    else await openBuyerReadback({ ...options, validatedPolicy: { handoffTtlMs: 86_400_000 } });
+  } catch (error) {
+    writeSync(2, (error.code === 'previous_purchase_open' ? error.message : error.code ?? String(error)) + '\n');
+    process.exitCode = 1;
+  }
 }

@@ -1,4 +1,5 @@
 import { normalizeNfc } from "@kynesyslabs/dacs/canonical";
+import { TP1_PROFILE_REVISION } from "@kynesyslabs/dacs/wire";
 import {
   EIP3009_AUTHORIZATION_CANCELED_TOPIC,
   ERC20_TRANSFER_TOPIC,
@@ -97,8 +98,9 @@ const topicOf = (address: string): string => `0x${address.slice(2).padStart(64, 
 
 /** The SDK's EIP-3009 nonce for one job phase. */
 function nonceFor(jobId: string, phaseIndex: number): Hex {
-  if (/\p{Cs}/u.test(jobId)) throw new RangeError("jobId contains a lone surrogate");
-  return `0x${sha256Hex(`dacs-sb3:v1:${normalizeNfc(jobId)}:${phaseIndex}`)}`;
+  const ordinary = TP1_PROFILE_REVISION === "TP-1";
+  if (!ordinary && /\p{Cs}/u.test(jobId)) throw new RangeError("jobId contains a lone surrogate");
+  return `0x${sha256Hex(`dacs-sb3:v1:${ordinary ? jobId.normalize("NFC") : normalizeNfc(jobId)}:${phaseIndex}`)}`;
 }
 
 /**

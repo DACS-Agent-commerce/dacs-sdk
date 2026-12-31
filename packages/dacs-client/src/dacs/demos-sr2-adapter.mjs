@@ -23,7 +23,7 @@ import {
 } from '@kynesyslabs/dacs';
 import { addressForClaim, canonicalSignature, verifyDemosSignature } from '../signatures.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from './wallet-transactions.mjs';
-import { assertNoCallerSignatureDomain, inSignatureDomainPoolGrace, signatureDomainFromNetworkInfo, transactionSignatureMessage, verifyTransactionSignature } from './transaction-signature-domain.mjs';
+import { assertNoCallerSignatureDomain, inSignatureDomainPoolGrace, transactionSignatureMessage, verifyTransactionSignature } from './transaction-signature-domain.mjs';
 // Supported public core helpers for the node's inclusion answer and the signed-to-executed content comparison.
 import { decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { DemosSr2Error, createSr2ProgramLookup, demosSr2LookupCause, isLookupFailure, lookupFailure, reject } from './sr2-program-lookup.mjs';
@@ -34,79 +34,19 @@ import { OutboundError, RESPONSE_BYTE_LIMIT } from '../util/http.mjs';
 import { hold as awaitDeliveryProof } from './prepared-create-end.mjs';
 import { unsignedRequest } from './agreement-delivery-mark.mjs';
 
-import { DEMOS_SR2_EVIDENCE_MODE, descriptor, planReaders } from './sr2-plan.mjs';
-export { DemosSr2Error, demosSr2LookupCause, DEMOS_SR2_EVIDENCE_MODE };
+import { DEMOS_SR2_EVIDENCE_MODE, descriptor, planReaders, PURCHASE_ENDED, PURCHASE_ENDED_UNFETCHED, PURCHASE_ENDED_KEY_NEVER_CALLED,
+  REFUSED_BEFORE_SIGNATURE, DENIED_UNSIGNED, NEVER_INCLUDED } from './sr2-plan.mjs';
+import { namedSignatureDomain, inputs, clone, exactHash, HASH } from './demos-sr2-journal.mjs';
+export { demosSr2TxRef, createInMemoryDemosSr2Journal } from './demos-sr2-journal.mjs';
+export { DemosSr2Error, demosSr2LookupCause, DEMOS_SR2_EVIDENCE_MODE, DENIED_UNSIGNED };
 // The reply limit of each source read made under a caller's `signal`, enforced before the reply is decoded.
 const SIGNALLED_REPLY_MAX_BYTES = 1048576;
 // Plans with this version save and read back the issued stage before either handoff returns.
 const HANDOFF_MARK = 1;
-const PURCHASE_ENDED = 'purchase-ended-before-handoff';
-// The handoff was issued to the host, whose own record proves the request never left it.
-const PURCHASE_ENDED_UNFETCHED = 'purchase-ended-before-fetch';
-// Its purchase ended after the handoff, and the wallet's own row proved that its key was never called for it.
-const PURCHASE_ENDED_KEY_NEVER_CALLED = 'purchase-ended-key-never-called';
-// The wallet refused the write in the call that handed it over, before its key was called.
-const REFUSED_BEFORE_SIGNATURE = 'refused-before-signature';
-// Terminal stage for an unsigned plan retired after wallet denial or before handoff.
-export const DENIED_UNSIGNED = 'denied-unsigned';
-// Terminal stage of an issued CREATE that can never be included any more. Its key may have been called, so it is not called unsigned.
-const NEVER_INCLUDED = 'never-included';
+const UNPROVEN_CHECK = 'the wallet journal does not prove that this check record was never handed out';
 const NATIVE_ADDRESS = /^stor-[0-9a-f]{40}$/;
 const EXACT_OWNER = /^0x[0-9a-f]{64}$/;
-const HASH = /^[0-9a-f]{64}$/;
 const LITERAL_LOOPBACK = new Set(['127.0.0.1', '[::1]']);
-const clone = (v) => structuredClone(v);
-const exactHash = (v) => sha256Hex(canonicalize(v));
-// The signature domain a getNetworkInfo answer names, or null when it does not say.
-function namedSignatureDomain(info) {
-  try { return signatureDomainFromNetworkInfo(info); } catch { return null; }
-}
-
-// Offline journal only. Retaining the same journal across adapter instances,
-// or restoring its serializable snapshot, preserves issued handoffs. A real
-// deployment requires an atomic durable wallet journal, including ALL other
-// wallet operations. This helper deliberately makes no durability claim.
-export function createInMemoryDemosSr2Journal(initial = []) {
-  const records = new Map(initial.map((r) => [r.planId, clone(r)]));
-  const tails = new Map();
-  return {
-    get: (id) => records.has(id) ? clone(records.get(id)) : null,
-    put: (r) => records.set(r.planId, clone(r)),
-    records: () => [...records.values()].map(clone),
-    async withWalletLock(key, work) {
-      const previous = tails.get(key) ?? Promise.resolve();
-      let unlock;
-      const next = new Promise((resolve) => { unlock = resolve; });
-      tails.set(key, next);
-      await previous;
-      try { return await work(); } finally {
-        unlock();
-        if (tails.get(key) === next) tails.delete(key);
-      }
-    },
-  };
-}
-
-function inputs({ logicalAddress, artifact, writer, artifactKind, deliveryBinding, receiptContentHash = contentHash(artifact) }) {
-  if (typeof logicalAddress !== 'string' || !logicalAddress || logicalAddress.trim() !== logicalAddress) reject('invalid', 'logical address is required');
-  const programName = logicalToStorageProgramName(logicalAddress);
-  if (programName.length > 256) reject('invalid', 'program name exceeds the offline fixture limit');
-  const value = JSON.parse(canonicalize(artifact));
-  if (!object(value) || Buffer.byteLength(canonicalize(value)) > 64 * 1024) reject('invalid', 'artifact must be a bounded JSON object');
-  if (!HASH.test(receiptContentHash)) reject('invalid', 'receipt content hash must be SHA-256 hex');
-  const owner = addressForClaim(writer);
-  const envelopeHash = exactHash(value);
-  if (artifactKind !== undefined && (typeof artifactKind !== 'string' || !/^[A-Za-z][A-Za-z0-9-]{0,79}$/.test(artifactKind))) reject('invalid', 'explicit artifact kind is malformed');
-  if (deliveryBinding !== undefined && (artifactKind !== 'Deliverable' || !object(deliveryBinding))) reject('invalid', 'delivery binding is admitted only for an explicit Deliverable');
-  return { logicalAddress, artifact: value, writer, owner, programName, hash: receiptContentHash, envelopeHash,
-    ...(artifactKind !== undefined ? { artifactKind } : {}), ...(deliveryBinding !== undefined ? { deliveryBinding:clone(deliveryBinding) } : {}),
-    metadata: { logicalAddress, contentHash: receiptContentHash, envelopeHash, ...(artifactKind !== undefined ? { artifactKind } : {}),
-      ...(deliveryBinding !== undefined ? { deliveryBinding:clone(deliveryBinding) } : {}) } };
-}
-
-export function demosSr2TxRef(receipt) {
-  return { kind: 'storage-program', address: receipt.nativeAddress, writeTxHash: receipt.transactionRef.value };
-}
 
 /**
  * The SR-2 adapter over a registered source capability. Two optional inputs bound its reads. With `signal`, each source read
@@ -459,7 +399,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     return { status: 'present', evidenceMode: mode };
   }
 
-  async function planWrite(input) {
+  // `unused(plan)`, given only when a stopped buyer check goes on, proves that nothing was handed out before a missing plan is made.
+  async function planWrite(input, unused) {
     const requested = sourceInputs(input);
     return journal.withWalletLock(walletKey(requested.writer), async () => {
       const saved = await retained(requested.logicalAddress, requested.writer);
@@ -467,6 +408,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         if (saved.envelopeHash !== requested.envelopeHash || saved.hash !== requested.hash || saved.artifactKind !== requested.artifactKind) reject('conflict', 'immutable logical address already has different content or kind');
         return descriptor(saved);
       }
+      if (unused && !await unused(requested)) reject('agreement_handoff_unproven', UNPROVEN_CHECK);
       const existing = await read(requested.logicalAddress, { expectedWriter: requested.writer, savedAgreement: requested.artifact });
       if (existing.status === 'present') {
         if (exactHash(existing.artifact) !== requested.envelopeHash || existing.receipt.contentHash !== requested.hash) reject('conflict', 'immutable native record already has different content');
@@ -618,6 +560,19 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     return retire(pending);
   }
 
+  // Frees the check plan of an ended order. Only a plan that is still prepared and left no trace of a request is unused.
+  // `stillEnded()` reads the order again under every lock. The freed stage refuses each later handoff.
+  async function retireUnusedCheck({ planId, neverHandedOut, keyCallRow, stillEnded }) {
+    const saved = await journal.get(planId);
+    if (!saved || saved.scope !== scope || saved.artifactKind !== 'CompositeVerificationRecord') reject('agreement_plan_missing', 'no matching check plan for this wallet');
+    return journal.withWalletLock(walletKey(saved.writer), async () => {
+      const current = await journal.get(planId), ended = { ...current, stage: DENIED_UNSIGNED, retirement: { reason: PURCHASE_ENDED } };
+      if (current?.stage !== 'prepared' || await keyCallRow.read(current) !== 'none' || !await neverHandedOut(current)
+        || await held(ended, current.writer) || await keyCallRow.beforeHandoff(current, stillEnded) !== true) reject('agreement_handoff_unproven', UNPROVEN_CHECK);
+      await persist(ended);
+    });
+  }
+
   async function takeWalletHandoff({ planId, walletAddress }) {
     const saved = await journal.get(planId);
     if (!saved || saved.scope !== scope) reject('invalid', 'unknown wallet plan');
@@ -734,8 +689,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   // nothing persisted, and the plan stays prepared.
   // `claim(handoff)`, when given, is the caller's synchronous last decision on
   // the exact handoff, under the lane lock and after every other check: a throw
-  // there issues nothing.
-  async function storageAnchorHandoff({ planId, walletAddress, network }, issue, claim) {
+  // there issues nothing. `unused(plan)` is the proof that a stopped buyer check needs under the same lock.
+  async function storageAnchorHandoff({ planId, walletAddress, network }, issue, claim, unused) {
     if (typeof network !== 'string' || !/^[a-z0-9._-]{1,64}$/.test(network)) reject('invalid', 'an explicit fixture network label is required');
     const saved = await journal.get(planId);
     if (!saved || saved.scope !== scope) reject('invalid', 'unknown wallet plan');
@@ -743,6 +698,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       const current = clone(await journal.get(planId));
       if (walletAddress !== current.owner) reject('wrong-writer', 'handoff belongs to another wallet');
       if (current.stage !== 'prepared') reject('handoff-already-issued', 'this plan cannot issue another wallet handoff');
+      if (unused && !await unused(current)) reject('agreement_handoff_unproven', UNPROVEN_CHECK);
       await chainIdentity();
       const nonce = await nodeCall('getAddressNonce', { address: current.owner });
       if (!integer(nonce) || nonce + 1 !== current.nonce) reject('stale-plan', 'wallet nonce differs from the retained plan');
@@ -761,8 +717,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       return handoff();
     });
   }
-  const takeStorageAnchorHandoff = (request, claim) => storageAnchorHandoff(request, true, claim);
-  const previewStorageAnchorHandoff = (request) => storageAnchorHandoff(request, false);
+  const takeStorageAnchorHandoff = (request, claim, unused) => storageAnchorHandoff(request, true, claim, unused);
+  const previewStorageAnchorHandoff = (request, unused) => storageAnchorHandoff(request, false, undefined, unused);
 
   // The caller must supply the exact signed/approved envelope retained by the
   // injected wallet journal, not an RPC body or an untrusted hash pointer, and
@@ -838,6 +794,6 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   }
 
   const { retainedPlan, preparedPlans, holders, held, retirementPlan } = planReaders({ journal, sourceInputs, scope, walletKey, ownRecords, clone, sourceCapability });
-  return { rpcOrigin: base, evidenceMode: DEMOS_SR2_EVIDENCE_MODE, planWrite, takeWalletHandoff, authorizeWrite, previewStorageAnchorHandoff, takeStorageAnchorHandoff, adoptWalletAuthorization, retireDeniedHandoff, retireUnsentPlan, preparedPlans, retainedPlan, read, recheck, write, verifyReceipt,
+  return { rpcOrigin: base, evidenceMode: DEMOS_SR2_EVIDENCE_MODE, planWrite, takeWalletHandoff, authorizeWrite, previewStorageAnchorHandoff, takeStorageAnchorHandoff, adoptWalletAuthorization, retireDeniedHandoff, retireUnsentPlan, retireUnusedCheck, preparedPlans, retainedPlan, read, recheck, write, verifyReceipt,
     verifyReceiptDiagnostic, verifyOfferedCommitment };
 }

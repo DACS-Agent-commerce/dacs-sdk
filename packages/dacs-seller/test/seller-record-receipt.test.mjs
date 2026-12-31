@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { READ_PEER_CREATE } from '../src/dacs/demos-sr2-adapter.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -37,7 +38,12 @@ test('the buyer verifier receives the lifetime signal and a late valid answer is
     evidence: { kind: 'demos-bft-write-proof-v1', value: Buffer.from(canonicalize(proof)).toString('base64url') } };
   let received;
   const { receiptOf, stop } = open(t, {
-    read: () => ({ status: 'present', receipt, artifact }),
+    async read(address, options) {
+      assert.equal(address, logicalAddress);
+      const projection = await options[READ_PEER_CREATE](txHash, receipt.nativeAddress, options.signal);
+      assert.equal(projection.hash, txHash);
+      return { status: 'present', receipt, artifact };
+    },
     verifyReceipt({ signal }) { received = signal; stop.abort(); return 'valid'; },
   });
   assert.equal(await receiptOf(artifact), null);

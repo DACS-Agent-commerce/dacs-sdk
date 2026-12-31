@@ -85,12 +85,14 @@ test('a Listing approval waits for the current intent across overlapping publica
     w.controls.approval = undefined;
     await assert.rejects(w.publish(), /TEST request interrupted/);
     w.controls.approval = () => { throw new Error('TEST approval interrupted'); };
-    await assert.rejects(w.publish(), /TEST approval interrupted/);
+    const { status, reason } = await w.publish();
+    assert.equal(status, 'indeterminate');
+    assert.match(reason, /^the wallet did not answer for Listing /);
     w.controls.approvalAnswer = refusal('user_rejected');
   };
   await assert.rejects(w.publish(), { code: 'approval_request_changed' });
   const retained = await w.row();
-  assert.deepEqual([calls, retained.stage, retained.asked, askedOf(retained)], [1, 'intent', true, NOT_SAID]);
+  assert.deepEqual([calls, retained.stage, retained.asked, askedOf(retained)], [1, 'intent', true, 'unanswered']);
 });
 
 test('a Listing waits for the request mark to be saved before calling the wallet', async () => {

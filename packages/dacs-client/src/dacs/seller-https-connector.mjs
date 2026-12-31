@@ -102,10 +102,14 @@ function requestHeaders(headers, path) {
   return checked;
 }
 
-function checkCall(options) {
+// Only a two-sided purchase asks this route. The public lookup knows it in the Phase 1 revision alone.
+const REPLIES_ROUTE = Object.freeze({ method: 'POST', maxRequestBodyBytes: DACS_SELLER_HTTP_LIMITS.maxRequestBodyBytes });
+
+function checkCall(options, startHint) {
   const { origin, path, method, headers, body, deadlineMs, maxResponseBytes, maxResponseHeaderBytes, prepareTransmit, beforeTransmit } = options ?? {};
   if (!isPublicEndpoint(origin)) throw new SellerHttpsConnectorError('admit', 'address', activeRig() ? 'origin is not a seller origin of the selected profile' : 'origin is not a public https endpoint');
-  const route = method === 'GET' && path === '/status' ? { method } : findDacsSellerHttpRoute(method, path);
+  const route = startHint && method === 'GET' && path === '/status' ? { method } : findDacsSellerHttpRoute(method, path)
+    ?? (method === 'POST' && path === DACS_SELLER_SESSION_PATHS.replies ? REPLIES_ROUTE : null);
   if (route === null) throw invalidRequest('method and path are not a seller route');
   if (route.method === 'GET' ? body !== undefined : !(body instanceof Uint8Array)) throw invalidRequest('request body does not fit the route');
   // Only the session routes carry their own body cap; the signed routes are bounded by their callers.
@@ -242,8 +246,8 @@ function openRequest(call, address, request, attempt) {
   attempt.listen(req, 'socket', (socket) => watchHandshake(socket, req, call, attempt));
 }
 
-async function begin(options, { resolveHost, request }, attempt) {
-  const call = checkCall(options);
+async function begin(options, { resolveHost, request }, attempt, startHint) {
+  const call = checkCall(options, startHint);
   if (call.path === DACS_SELLER_SESSION_PATHS.replies && options.signal) {
     const cancel = () => attempt.fail(new SellerHttpsConnectorError(attempt.phase, 'other', 'seller request cancelled'));
     if (options.signal.aborted) return cancel();
@@ -274,12 +278,12 @@ async function begin(options, { resolveHost, request }, attempt) {
  * awaited after TLS; `beforeTransmit` must be synchronous and runs in the same turn as the
  * first write. A rejection or throw from either, or the deadline, sends nothing.
  */
-export function createSellerHttpsConnector(dependencies = DEFAULT_DEPENDENCIES) {
+export function createSellerHttpsConnector(dependencies = DEFAULT_DEPENDENCIES, { startHint = false } = {}) {
   const { resolveHost, request } = dependencies;
   return Object.freeze({
     send(options) {
       const attempt = new Attempt();
-      begin(options, { resolveHost, request }, attempt).catch((error) => attempt.fail(error instanceof SellerHttpsConnectorError ? error : new SellerHttpsConnectorError(attempt.phase, 'other', 'seller https call failed', error)));
+      begin(options, { resolveHost, request }, attempt, startHint).catch((error) => attempt.fail(error instanceof SellerHttpsConnectorError ? error : new SellerHttpsConnectorError(attempt.phase, 'other', 'seller https call failed', error)));
       return attempt.settled;
     },
   });

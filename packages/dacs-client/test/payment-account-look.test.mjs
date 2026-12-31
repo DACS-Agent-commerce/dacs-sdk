@@ -132,9 +132,21 @@ for (const [name, { paid = true, save, unreadable = false, settles = false }] of
   });
 }
 
-test('a payment the ended link settled gets its transfer from the owner\'s look, once', async t => {
+test('the ended link saves the transfer in the settlement commit, and the owner\'s look adds nothing', async t => {
   const { w, purchase, hash, service, owner, link, settled } = await afterRestart(t);
   assert.equal((await service.protocolRecheck(link)).operation.status, 'settled_verified');
+  const saved = w.rows();
+  assert.deepEqual(transferOf(w, purchase), ['payment-observed', { txHash: hash, blockNumber: BLOCK, includedAt: NOW }, 0]);
+  await service.protocolRecheck(owner);
+  assert.equal(w.rows(), saved);
+  assert.equal(settled(), 1);
+  assert.equal(w.sends(), 0);
+});
+
+test('a payment that a report settled gets its transfer from the owner\'s look, once', async t => {
+  const { w, purchase, hash, service, owner, settled } = await afterRestart(t);
+  // A report saves the transfer in the step after the settlement; the program can stop between the two.
+  assert.equal((await service.verifyDeal({ ...owner, token: purchase.token, txHash: hash, attachOnly: true })).operation.status, 'settled_verified');
   assert.deepEqual(transferOf(w, purchase), ['seller-committed', undefined, 0]);
   await service.protocolRecheck(owner);
   const saved = w.rows();

@@ -35,7 +35,7 @@ async function payment(t) {
 }
 
 function bindSavedPayment(t, w, tx) {
-  const db = openDatabase(join(w.journal().path, '..', 'purchases.sqlite'));
+  const db = openDatabase(join(w.journal().path, '..', 'purchases.sqlite'), { twoSided: true });
   t.after(() => db.close());
   const now = () => tx.content.timestamp, { from, to, amount } = tx.content;
   const ops = createOperationStore({ db, handoffSecret: 'TEST-marker-'.repeat(4), now });

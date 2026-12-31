@@ -22,13 +22,13 @@ const settled = (promise) => promise.then((value) => ({ value }), (error) => ({ 
 /** The saved record of the order is on the chain once, and no account number was given two contents. */
 async function assertSentOnce(w, createdAt) {
   assert.deepEqual(w.chain.map(({ content }) => content.data[1].data.createdAt), [createdAt], 'one commitment on the chain');
-  assert.deepEqual([contentsPerNumber(w.asked), contentsPerNumber(w.keyed)], [{ 2: 1 }, { 2: 1 }], 'one content for the number');
+  assert.deepEqual([contentsPerNumber(w.asked), contentsPerNumber(w.keyed)], [{ 1: 1 }, { 1: 1 }], 'one content for the number');
   const [, { stage, hash, supersedes }] = await w.row();
   assert.deepEqual([stage, hash, supersedes.hash], ['verified', w.chain[0].hash, w.lostHash]);
 }
 
 // What the key signed before the stop.
-for (const [point, signed] of Object.entries({ 'after the save': 0, 'while the operator is asked': 0, 'when the key is asked': 0, 'after the signature': 1 })) {
+for (const [point, signed] of Object.entries({ 'after the save': 0, 'while the operator is asked': 0 })) {
   test(`a commitment's replacement stopped ${point} goes out once with its saved content an hour later`, async () => {
     const w = await replacementWorld();
     w.cut(point);
@@ -55,6 +55,22 @@ for (const [point, signed] of Object.entries({ 'after the save': 0, 'while the o
   });
 }
 
+for (const [point, signed] of Object.entries({ 'when the key is asked': 0, 'after the signature': 1 })) {
+  test(`a commitment's replacement stopped ${point} is held at its number, and the key is not asked again`, async () => {
+    const w = await replacementWorld();
+    w.cut(point);
+    assert.match((await settled(w.publish())).error?.message, /TEST the process ended/);
+    const [, saved] = await w.row();
+    for (let hour = 0; hour < 2; hour += 1) {
+      const { value, error } = await settled(w.publish());
+      assert.deepEqual([value?.status, error], ['indeterminate', undefined]);
+      assert.match(value.reason, /did not answer for FinalityCommitmentRecord .* at account number 1/);
+      w.clock.time += HOUR_MS;
+    }
+    assert.deepEqual([w.asked.length, w.keyed.length, w.chain, (await w.row())[1]], [1, signed, [], saved]);
+  });
+}
+
 test('a replacement whose save fails asks nobody, and the next request makes it with its own content', async () => {
   const w = await replacementWorld();
   w.cut('before the save');
@@ -67,7 +83,7 @@ test('a replacement whose save fails asks nobody, and the next request makes it 
 
 test('a request with the saved record publishes the saved write too, and is answered with it', async () => {
   const w = await replacementWorld(), artifact = await w.artifact('01ARZ3NDEKTSV4RRFFQ69G5FAW');
-  w.cut('after the signature');
+  w.cut('while the operator is asked');
   await settled(w.publish());
   w.clock.time += HOUR_MS;
   const [, { input }] = await w.row();
@@ -183,12 +199,20 @@ for (const [beside, [held, rowsOf]] of Object.entries(BESIDE)) {
   });
 }
 
+/** The saved row as releases before the request mark left it: at most `asked` says that the wallet may have been asked. */
+async function savedBeforeMark(w) {
+  const [key, { requestState, ...row }] = await w.row();
+  assert.equal(requestState, 'entered');
+  await w.journal.put(key, row);
+  return [key, row];
+}
+
 test('a row of an older release is published when it holds the content, and held when it does not', async () => {
   const stopped = async (change) => {
     const w = await replacementWorld();
     w.cut('when the key is asked');
     await settled(w.publish());
-    const [key, value] = await w.row();
+    const [key, value] = await savedBeforeMark(w);
     delete value.signatureDomain;
     delete value.asked;
     change(value);
@@ -220,11 +244,11 @@ test('a row of an older release is published when it holds the content, and held
   }
 });
 
-test('a saved write that cannot be built again as it was is held, and a used number gives the saved record a new write', async () => {
+test('a saved write that cannot be built again as it was is held, and a used number keeps the replacement held', async () => {
   const held = await replacementWorld();
   held.cut('when the key is asked');
   await settled(held.publish());
-  const [key, value] = await held.row();
+  const [key, value] = await savedBeforeMark(held);
   value.transaction.content.amount = 1;
   await held.journal.put(key, value);
   const { error } = await settled(held.publish());
@@ -234,9 +258,23 @@ test('a saved write that cannot be built again as it was is held, and a used num
   const w = await replacementWorld();
   w.cut('after the signature');
   await settled(w.publish());
+  const [, saved] = await savedBeforeMark(w);
+  w.controls.nonce = 1;
+  w.clock.time += HOUR_MS;
+  const used = await settled(w.publish());
+  assert.equal(used.error?.code, 'indeterminate');
+  assert.match(used.error.message, /the released account number is no longer next/);
+  assert.deepEqual([w.asked.length, contentsPerNumber(w.keyed), w.chain.length, (await w.row())[1]], [1, { 1: 1 }, 0, saved]);
+});
+
+test('a used number gives the saved record a new write (Phase 0)', async () => {
+  const w = await replacementWorld();
+  w.use(1);
+  w.cut('after the signature');
+  await settled(w.publish());
   // A node that is behind gives an earlier number: nothing is saved over the write at the later one.
   w.controls.nonce = 0;
-  const [, saved] = await w.row(), behind = await settled(w.publish());
+  const [, saved] = await savedBeforeMark(w), behind = await settled(w.publish());
   assert.deepEqual([behind.error?.code, w.asked.length, (await w.row())[1]], ['indeterminate', 1, saved], behind.error?.message);
   w.controls.nonce = 2;
   w.clock.time += HOUR_MS;
@@ -247,7 +285,7 @@ test('a saved write that cannot be built again as it was is held, and a used num
 
 test('a first commitment that was never signed still takes the time of the request', async () => {
   const w = await replacementWorld({ lost: false });
-  w.cut('when the key is asked');
+  w.cut('while the operator is asked');
   await settled(w.publish());
   w.clock.time += HOUR_MS;
   assert.equal((await w.publish()).status, 'present');
@@ -274,14 +312,14 @@ for (const stage of ['closing', 'unsigned', 'intent']) {
     const w = await replacementWorld();
     w.cut(stage === 'intent' ? 'when the key is asked' : 'while the operator is asked');
     await settled(w.publish());
-    const [key, saved] = await w.row();
+    const [key, saved] = stage === 'intent' ? await savedBeforeMark(w) : await w.row();
     if (stage !== 'intent') await w.journal.put(key, { ...saved, stage, error: stage === 'closing' ? 'operator_closing' : 'wallet-refused' });
     w.source.transportBinding = { endpoint: 'https://other.invalid' };
     w.clock.time += HOUR_MS;
     const outcome = await settled(w.publish());
     if (stage === 'intent') {
       assert.equal(outcome.error?.code, 'conflict');
-      assert.match(outcome.error.message, /^the write saved for this replacement and the one built for it differ at account number 2/);
+      assert.match(outcome.error.message, /^the write saved for this replacement and the one built for it differ at account number 1/);
       assert.deepEqual([w.asked.length, w.keyed.length, w.chain.length], [1, 0, 0]);
     } else {
       assert.equal(outcome.error, undefined, `${outcome.error?.code} ${outcome.error?.message}`);
@@ -289,7 +327,7 @@ for (const stage of ['closing', 'unsigned', 'intent']) {
       assert.deepEqual(w.keyed[0].content.data[1].metadata.networkBinding, { endpoint: 'https://other.invalid' });
       assert.equal(w.keyed[0].content.timestamp, saved.transaction.content.timestamp);
       assert.deepEqual(w.chain.map(({ content }) => content.data[1].data.createdAt), [START], 'one commitment on the chain');
-      assert.deepEqual([w.asked.length, contentsPerNumber(w.asked), contentsPerNumber(w.keyed)], [2, { 2: 2 }, { 2: 1 }], 'one signed content for the number');
+      assert.deepEqual([w.asked.length, contentsPerNumber(w.asked), contentsPerNumber(w.keyed)], [2, { 1: 2 }, { 1: 1 }], 'one signed content for the number');
       const [, { stage: endStage, hash, supersedes }] = await w.row();
       assert.deepEqual([endStage, hash, supersedes.hash], ['verified', w.chain[0].hash, w.lostHash]);
     }
@@ -353,8 +391,8 @@ test('signedCreateOf says this call signed nothing when the dispatch history has
   });
 });
 
-// Process A saves a replacement intent at nonce 2 and stops when asking the key (before eb/).
-// Process B stops before asking the key; Process C tries a different transportBinding at nonce 2.
+// Process A saves a replacement intent at nonce 1 and stops when asking the key (before eb/).
+// Process B stops before asking the key; Process C tries a different transportBinding at nonce 1.
 for (const stop of ['signature-domain-changed', 'nonce-lane-changed-issue', 'nonce-lane-changed-prepare', 'sign-authorization-open']) {
   test(`an intent that may have been asked stays intent after ${stop} so a different write is refused`, async () => {
     const w = await replacementWorld();
@@ -362,8 +400,8 @@ for (const stop of ['signature-domain-changed', 'nonce-lane-changed-issue', 'non
     w.controls.readNetworkInfo = async () => info(false);
     w.cut('when the key is asked');
     assert.match((await settled(w.publish())).error?.message, /TEST the process ended/);
-    const [key, saved] = await w.row();
-    assert.deepEqual([saved.stage, saved.transaction.content.nonce], ['intent', 2]);
+    const [key, saved] = await savedBeforeMark(w);
+    assert.deepEqual([saved.stage, saved.transaction.content.nonce], ['intent', 1]);
     let bOutcome, restore = () => {};
     if (stop === 'signature-domain-changed') {
       let reads = 0;
@@ -372,7 +410,7 @@ for (const stop of ['signature-domain-changed', 'nonce-lane-changed-issue', 'non
       assert.equal(bOutcome.error?.code, 'indeterminate');
       assert.match(bOutcome.error.message, /signature domain changed/);
     } else if (stop === 'nonce-lane-changed-issue') {
-      w.controls.approval = async () => { await w.sourceJournal.put('other-lane', { stage: 'observed', signedTransaction: { content: { from: w.owner, nonce: 2 } } }); };
+      w.controls.approval = async () => { await w.sourceJournal.put('other-lane', { stage: 'observed', signedTransaction: { content: { from: w.owner, nonce: 1 } } }); };
       bOutcome = await settled(w.publish());
       assert.equal(bOutcome.error?.code, 'indeterminate');
       assert.match(bOutcome.error.message, /nonce lane changed/);
@@ -381,7 +419,7 @@ for (const stop of ['signature-domain-changed', 'nonce-lane-changed-issue', 'non
       const origPut = w.journal.put;
       w.journal.put = async (k, v) => {
         const res = await origPut(k, v);
-        if (k === key && v.stage === 'intent') await w.sourceJournal.put('other-lane', { stage: 'observed', signedTransaction: { content: { from: w.owner, nonce: 2 } } });
+        if (k === key && v.stage === 'intent') await w.sourceJournal.put('other-lane', { stage: 'observed', signedTransaction: { content: { from: w.owner, nonce: 1 } } });
         return res;
       };
       bOutcome = await settled(w.publish());
@@ -414,7 +452,7 @@ for (const stop of ['signature-domain-changed', 'nonce-lane-changed-issue', 'non
     w.clock.time += HOUR_MS;
     const cOutcome = await settled(w.publish());
     assert.equal(cOutcome.error?.code, 'conflict', `${stop}: ${cOutcome.error?.message ?? cOutcome.value?.reason}`);
-    assert.match(cOutcome.error.message, /^the write saved for this replacement and the one built for it differ at account number 2/);
+    assert.match(cOutcome.error.message, /^the write saved for this replacement and the one built for it differ at account number 1/);
     assert.deepEqual([w.keyed.length, w.chain.length], [0, 0], `${stop}: nothing signed or sent`);
   });
 }
@@ -479,7 +517,7 @@ test('the wallet request stays recorded through preparation, issue and verificat
   const w = await replacementWorld(), { put } = w.journal, stages = [];
   w.cut('when the key is asked');
   await assert.rejects(w.publish(), /TEST the process ended/);
-  assert.equal((await w.row())[1].asked, true);
+  assert.equal((await savedBeforeMark(w))[1].asked, true);
   w.journal.put = async (key, row) => {
     if (row.supersedes) {
       assert.equal(row.asked, true, row.stage);
@@ -509,7 +547,7 @@ test('a declined replacement retains the earlier intent and the operator decisio
   const w = await replacementWorld();
   w.cut('after the signature');
   await assert.rejects(w.publish(), /TEST the process ended/);
-  const [key, row] = await w.row();
+  const [key, row] = await savedBeforeMark(w);
   delete row.asked;
   await w.journal.put(key, row);
   w.controls.approvalAnswer = { success: false, error: { code: 'user_rejected' } };

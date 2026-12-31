@@ -64,19 +64,23 @@ describe("dacs-seller-http/v1 routes and limits", () => {
     expect(findDacsSellerHttpRoute("POST", DACS_SELLER_DISCOVERY_PATH)).toBeNull();
   });
 
-  it("only the five POST session targets are admitted as session transport routes", () => {
+  it("only the four POST session targets are admitted as session transport routes", () => {
     const sessionPaths = ["/dacs/v1/sessions/begin", "/dacs/v1/sessions/bootstrap", "/dacs/v1/sessions/identity", "/dacs/v1/sessions/commands", "/dacs/v1/sessions/replies"];
     expect(DACS_SELLER_SESSION_PATHS).toEqual({ begin: sessionPaths[0], bootstrap: sessionPaths[1], identity: sessionPaths[2], commands: sessionPaths[3], replies: sessionPaths[4] });
     expect(Object.isFrozen(DACS_SELLER_SESSION_PATHS)).toBe(true);
-    expect(DACS_SELLER_HTTP_ROUTES.filter((r) => r.auth === "session")).toEqual(sessionPaths.map((path) =>
+    // The released table and lookup leave out the replies route of two-sided purchases.
+    expect(findDacsSellerHttpRoute("POST", sessionPaths[4]!)).toBeNull();
+    expect(DACS_SELLER_HTTP_ROUTES.filter((r) => r.auth === "session")).toEqual(sessionPaths.slice(0, 4).map((path) =>
       ({ path, method: "POST", auth: "session", effect: "read", option: null, maxRequestBodyBytes: 65536 })));
-    for (const path of sessionPaths) {
+    for (const path of sessionPaths.slice(0, 4)) {
       const row = findDacsSellerHttpRoute("POST", path);
       expect(row?.auth, path).toBe("session");
       expect(Object.isFrozen(row)).toBe(true);
       expect(findDacsSellerHttpRoute("GET", path)).toBeNull();
       expect([isReadRoute(path), isPreAgreementRoute(path)]).toEqual([false, false]);
     }
+    expect(findDacsSellerHttpRoute("GET", sessionPaths[4]!)).toBeNull();
+    expect([isReadRoute(sessionPaths[4]!), isPreAgreementRoute(sessionPaths[4]!)]).toEqual([false, false]);
     for (const target of ["/dacs/v1/sessions/other", "/dacs/v1/sessions", "/dacs/v1/sessions/begin/", "/dacs/v1/sessions/begin?x=1", "/DACS/v1/sessions/commands"]) {
       expect(findDacsSellerHttpRoute("POST", target), target).toBeNull();
     }
@@ -163,6 +167,7 @@ describe("TESTNET_PROFILE_TP1", () => {
     expect(TESTNET_PROFILE_TP1.identityBinding.tuple).toEqual(["id", "revision", "base"]);
     expect(TESTNET_PROFILE_TP1.identityBinding.status).toBe("approved on 2026-10-15 at 21:23Z, as proposed");
     expect(TESTNET_PROFILE_TP1.identityBinding.rule).toMatch(/no fallback to identifier and base alone\.$/);
+    expect(TESTNET_PROFILE_TP1.identityBinding.rule).toContain("Each party requires an exact match with the tuple it selected locally");
     const text = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
     const declaration = text("docs/testnet-profile-tp1.md"), wireDoc = text("docs/dacs-seller-http-v1.md"), page = text("docs/about-the-testnet-release.md");
     expect(declaration).toContain("| Revision | `" + TESTNET_PROFILE_TP1.revision + "`");
@@ -339,11 +344,11 @@ describe("import closure", () => {
     // The boundary, not an exact file list: a pure module main adds under these directories (as #357's
     // canonical/jid1Addressing.ts) stays inside it; a rail, substrate, storage or negotiation module does not.
     // The one exception is the SDK's own DACS-3 §8.5.2 verifier (validateFixedPriceAgreementBinding) a continuation
-    // runs, and the pure modules it loads: its pricing, RFQ and pay-alternative (APR-3) checks. None does I/O; the
+    // runs, and the pure modules it loads: its pricing, RFQ, negotiation message and pay-alternative (APR-3) checks. None does I/O; the
     // built-in list above is unchanged.
     const modules = [...seen].map((href) => href.replace(/^.*\/src\//, ""));
     // internal/rig-evidence.ts stamps and verifies the outer networkProfile field on wire journal records.
-    const allowed = /^(?:artifacts|canonical|crypto|identity|wire)\/[A-Za-z0-9]+\.ts$|^wire\/node-endpoint\.ts$|^ingress\/v1\/(?:bytes|contract|profile)\/[A-Za-z0-9]+\.ts$|^internal\/(?:deepFreeze|arrayBufferView|hexBytes|isRecord|rig-context|rig-evidence|schema)\.ts$|^negotiate\/(?:jobId|commitment|fixedPrice|rfq|channel)\.ts$|^rails\/payAlternative\.ts$|^(?:errors|version)\.ts$/;
+    const allowed = /^(?:artifacts|canonical|crypto|identity|wire)\/[A-Za-z0-9]+\.ts$|^wire\/node-endpoint\.ts$|^ingress\/v1\/(?:bytes|contract|profile)\/[A-Za-z0-9]+\.ts$|^internal\/(?:deepFreeze|arrayBufferView|hexBytes|isRecord|rig-context|rig-evidence|schema)\.ts$|^negotiate\/(?:jobId|commitment|fixedPrice|fixedPriceExchange|rfq|rfqAgreement|rfqAmount|rfqPacketSize|rfqSession|durableRfqLifecycle|channel|negotiationId|negotiationMessage|negotiationRefusals)\.ts$|^rails\/payAlternative\.ts$|^(?:errors|version)\.ts$/;
     expect(modules.filter((module) => !allowed.test(module)).sort()).toEqual([
       "ingress/v1/signing/record-signing-bytes.ts",
       "ingress/v1/signing/signing-bytes.ts",

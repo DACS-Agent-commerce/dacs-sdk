@@ -3,7 +3,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { canonicalize } from "@kynesyslabs/dacs/canonical";
 import {
   ed25519Sign,
   privateKeyFromSeed,
@@ -11,48 +10,58 @@ import {
   rawPublicKey,
 } from "@kynesyslabs/dacs/crypto";
 import BetterSqlite3 from "better-sqlite3";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { sdkTest } from "../../../test/ingress/consumers/vitest.js";
 import { prepareSdk } from "../../../test/ingress/consumers/sdk.mjs";
 
-const ingressSpy = vi.hoisted(() => ({ captureCount: 0, canonicalized: [] as unknown[] }));
-vi.mock("@kynesyslabs/dacs/canonical", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@kynesyslabs/dacs/canonical")>();
-  return {
-    ...actual,
-    canonicalize(value: unknown): string {
-      ingressSpy.canonicalized.push(value);
-      return actual.canonicalize(value);
-    },
-  };
-});
-vi.mock("@kynesyslabs/dacs/ingress/v1", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@kynesyslabs/dacs/ingress/v1")>();
-  return {
-    ...actual,
-    capture(...args: Parameters<typeof actual.capture>) {
-      ingressSpy.captureCount += 1;
-      return actual.capture(...args);
-    },
-  };
-});
+import type { DacsNodeSqliteDatabase } from "../src/sqlite.js";
+import type { DacsHttpEnvelopeV1, DacsHttpIdentityResolverV1 } from "../src/transport/envelope.js";
+import type { DacsHttpMessageEndpointOptionsV1, DacsHttpMessageServerV1 } from "../src/transport/http.js";
 
-import { DACS_NODE_LIVE_PROFILE } from "../src/config.js";
-import {
-  openDacsNodeSqliteDatabase,
-  type DacsNodeSqliteDatabase,
-} from "../src/sqlite.js";
-import {
-  createDacsHttpEnvelopeV1,
-  type DacsHttpEnvelopeV1,
-  type DacsHttpIdentityResolverV1,
-} from "../src/transport/envelope.js";
-import {
-  createDacsHttpMessageClientV1,
-  startDacsHttpMessageServerV1,
-  type DacsHttpMessageEndpointOptionsV1,
-  type DacsHttpMessageServerV1,
-} from "../src/transport/http.js";
+// prepareSdk imports the built transport during collection, before either suite runs.
+// Vitest aliases the wire entry point to source. The built SDK also imports its own revision.
+vi.mock("../../../src/wire/revision.js", () => ({ phaseOneWire: true }));
+vi.mock("../../../dist/wire/revision.js", () => ({ phaseOneWire: true }));
+
+const ingressSpy = { captureCount: 0, canonicalized: [] as unknown[] };
+
+async function loadTransport(phaseOneWire: boolean) {
+  // The profile revision is computed when the wire module loads.
+  vi.resetModules();
+  vi.doMock("../../../src/wire/revision.js", () => ({ phaseOneWire }));
+  vi.doMock("@kynesyslabs/dacs/canonical", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("@kynesyslabs/dacs/canonical")>();
+    return {
+      ...actual,
+      canonicalize(value: unknown): string {
+        ingressSpy.canonicalized.push(value);
+        return actual.canonicalize(value);
+      },
+    };
+  });
+  vi.doMock("@kynesyslabs/dacs/ingress/v1", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("@kynesyslabs/dacs/ingress/v1")>();
+    return {
+      ...actual,
+      capture(...args: Parameters<typeof actual.capture>) {
+        ingressSpy.captureCount += 1;
+        return actual.capture(...args);
+      },
+    };
+  });
+
+  const { TWO_SIDED_BUILD } = await import("../src/twoSidedBuild.js");
+  expect(TWO_SIDED_BUILD).toBe(phaseOneWire);
+  const { canonicalize } = await import("@kynesyslabs/dacs/canonical");
+  const { DACS_NODE_LIVE_PROFILE } = await import("../src/config.js");
+  const { openDacsNodeSqliteDatabase } = await import("../src/sqlite.js");
+  const { createDacsHttpEnvelopeV1 } = await import("../src/transport/envelope.js");
+  const { createDacsHttpMessageClientV1, startDacsHttpMessageServerV1 } = await import("../src/transport/http.js");
+  return {
+    canonicalize, DACS_NODE_LIVE_PROFILE, openDacsNodeSqliteDatabase, createDacsHttpEnvelopeV1,
+    createDacsHttpMessageClientV1, startDacsHttpMessageServerV1,
+  };
+}
 
 const JOB_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const HTTP_TABLES = [
@@ -111,26 +120,6 @@ function identityResolver(buyer: Actor, seller: Actor): DacsHttpIdentityResolver
   };
 }
 
-async function proposal(
-  now: number,
-  buyer: Actor,
-  seller: Actor,
-): Promise<Readonly<DacsHttpEnvelopeV1>> {
-  return createDacsHttpEnvelopeV1({
-    type: "agreement-proposal",
-    jobId: JOB_ID,
-    sender: buyer.claim,
-    audience: seller.claim,
-    issuedAt: now - 1_000,
-    expiresAt: now + 299_000,
-    nonce: randomBytes(32).toString("base64url"),
-    payload: {
-      proposal: { jobId: JOB_ID, label: "node-ingress-test" },
-      transportIdentity: { sender: buyer.claim, audience: seller.claim },
-    } as never,
-  }, (bytes) => ed25519Sign(bytes, buyer.privateKey));
-}
-
 function insertDuplicateType(jsonText: string, key = "type"): string {
   if (!jsonText.startsWith("{") || !jsonText.includes('"type":')) {
     throw new Error("expected a JSON object containing a type member");
@@ -151,7 +140,30 @@ function snapshotHttpTables(databasePath: string): Record<string, unknown[]> {
   }
 }
 
-describe("Node HTTP transport byte admission", () => {
+describe.each([false, true])("Node HTTP transport byte admission (phaseOneWire=%s)", (phaseOneWire) => {
+  let transport: Awaited<ReturnType<typeof loadTransport>>;
+  beforeAll(async () => { transport = await loadTransport(phaseOneWire); }, 60_000);
+
+  async function proposal(
+    now: number,
+    buyer: Actor,
+    seller: Actor,
+  ): Promise<Readonly<DacsHttpEnvelopeV1>> {
+    return transport.createDacsHttpEnvelopeV1({
+      type: "agreement-proposal",
+      jobId: JOB_ID,
+      sender: buyer.claim,
+      audience: seller.claim,
+      issuedAt: now - 1_000,
+      expiresAt: now + 299_000,
+      nonce: randomBytes(32).toString("base64url"),
+      payload: {
+        proposal: { jobId: JOB_ID, label: "node-ingress-test" },
+        transportIdentity: { sender: buyer.claim, audience: seller.claim },
+      } as never,
+    }, (bytes) => ed25519Sign(bytes, buyer.privateKey));
+  }
+
   const roots: string[] = [];
   const databases: DacsNodeSqliteDatabase[] = [];
   const servers: DacsHttpMessageServerV1[] = [];
@@ -167,10 +179,10 @@ describe("Node HTTP transport byte admission", () => {
     authority: string,
     role: "buyer" | "seller",
   ): Promise<DacsNodeSqliteDatabase> {
-    const database = await openDacsNodeSqliteDatabase({
+    const database = await transport.openDacsNodeSqliteDatabase({
       databasePath,
       mode: "live-demos",
-      profile: DACS_NODE_LIVE_PROFILE,
+      profile: transport.DACS_NODE_LIVE_PROFILE,
       authority,
       role,
     });
@@ -211,7 +223,7 @@ describe("Node HTTP transport byte admission", () => {
   async function start(
     options: DacsHttpMessageEndpointOptionsV1,
   ): Promise<DacsHttpMessageServerV1> {
-    const server = await startDacsHttpMessageServerV1({
+    const server = await transport.startDacsHttpMessageServerV1({
       ...options,
       hostname: "127.0.0.1",
       port: 0,
@@ -226,7 +238,9 @@ describe("Node HTTP transport byte admission", () => {
     for (const value of roots.splice(0)) rmSync(value, { recursive: true, force: true });
   });
 
-  it("a signed message with a repeated member is refused before anything is kept, and the exact message still passes", async () => {
+  it(phaseOneWire
+    ? "a signed message with a repeated member is refused before anything is kept, and the exact message still passes"
+    : "TP-1 uses the last member and recognises the same signed message on replay", async () => {
     const directory = root();
     const sellerPath = join(directory, "seller.sqlite");
     const buyer = makeActor();
@@ -237,7 +251,7 @@ describe("Node HTTP transport byte admission", () => {
     const server = await start(endpointOptions(sellerDatabase, buyer, seller, handled, signAck));
     const inbox = sellerDatabase.createHttpInboxStore();
     const signed = await proposal(await inbox.readTime(), buyer, seller);
-    const exactBody = canonicalize(signed);
+    const exactBody = transport.canonicalize(signed);
     const before = snapshotHttpTables(sellerPath);
 
     for (const key of ["type", "\\u0074ype"]) {
@@ -246,10 +260,17 @@ describe("Node HTTP transport byte admission", () => {
         headers: { "content-type": "application/json" },
         body: insertDuplicateType(exactBody, key),
       });
+      if (!phaseOneWire) {
+        expect(response.status).toBe(key === "type" ? 202 : 200);
+        expect(handled).toHaveBeenCalledTimes(1);
+        expect(signAck).toHaveBeenCalledTimes(key === "type" ? 1 : 2);
+        continue;
+      }
       expect(response.status).toBe(400);
       expect(await response.text()).toBe('{"error":"request-json-invalid"}');
     }
 
+    if (!phaseOneWire) return;
     expect(handled).not.toHaveBeenCalled();
     expect(signAck).not.toHaveBeenCalled();
     await expect(inbox.list({ limit: 10 })).resolves.toMatchObject({ items: [] });
@@ -285,7 +306,9 @@ describe("Node HTTP transport byte admission", () => {
     expect(handled).toHaveBeenCalledTimes(1);
   });
 
-  it("an acknowledgement with a repeated member stays unanswered, and the same message sent again is not handled twice", async () => {
+  it(phaseOneWire
+    ? "an acknowledgement with a repeated member stays unanswered, and the same message sent again is not handled twice"
+    : "TP-1 accepts the last member of the acknowledgement without a retry", async () => {
     const directory = root();
     const buyerPath = join(directory, "buyer.sqlite");
     const buyer = makeActor();
@@ -309,7 +332,7 @@ describe("Node HTTP transport byte admission", () => {
     });
 
     let outbox = buyerDatabase.createHttpOutboxStore({ retryJitter: () => 0 });
-    let client = createDacsHttpMessageClientV1({
+    let client = transport.createDacsHttpMessageClientV1({
       endpoint: server.endpoint,
       authority: buyer.claim,
       outbox,
@@ -324,6 +347,16 @@ describe("Node HTTP transport byte admission", () => {
       envelopeId: signed.envelopeId,
     });
 
+    if (!phaseOneWire) {
+      await expect(client.dispatch(signed.envelopeId)).resolves.toMatchObject({
+        status: "acknowledged",
+        acknowledgement: { envelope: { payload: { disposition: "accepted" } } },
+      });
+      await expect(outbox.load(signed.envelopeId)).resolves.toMatchObject({ state: "acknowledged", attempts: 1 });
+      expect(handled).toHaveBeenCalledTimes(1);
+      expect(controlledFetch).toHaveBeenCalledTimes(1);
+      return;
+    }
     await expect(client.dispatch(signed.envelopeId)).resolves.toEqual({
       status: "retry-scheduled",
       reasonCode: "response-ambiguous",
@@ -339,7 +372,7 @@ describe("Node HTTP transport byte admission", () => {
     advanceStoreClock(buyerPath, now + 2_000);
     buyerDatabase = await open(buyerPath, buyer.claim, "buyer");
     outbox = buyerDatabase.createHttpOutboxStore({ retryJitter: () => 0 });
-    client = createDacsHttpMessageClientV1({
+    client = transport.createDacsHttpMessageClientV1({
       endpoint: server.endpoint,
       authority: buyer.claim,
       outbox,
@@ -383,7 +416,7 @@ describe("Node HTTP transport byte admission", () => {
     expect(snapshotHttpTables(sellerPath)).toEqual(before);
 
     const outbox = buyerDatabase.createHttpOutboxStore({ retryJitter: () => 0 });
-    const client = createDacsHttpMessageClientV1({
+    const client = transport.createDacsHttpMessageClientV1({
       endpoint: server.endpoint,
       authority: buyer.claim,
       outbox,
@@ -428,7 +461,7 @@ describe("Node HTTP transport byte admission", () => {
     expect(handled).not.toHaveBeenCalled();
 
     const outbox = buyerDatabase.createHttpOutboxStore({ retryJitter: () => 0 });
-    const client = createDacsHttpMessageClientV1({
+    const client = transport.createDacsHttpMessageClientV1({
       endpoint: server.endpoint,
       authority: buyer.claim,
       outbox,

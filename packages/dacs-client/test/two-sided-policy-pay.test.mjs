@@ -17,7 +17,7 @@ const MISSING = 'POLICY-MISSING', NOT_APPROVED = 'POLICY-NOT-APPROVED';
 // A purchase saved by a program whose policy was approved, opened by one with this record.
 async function saved(t, record, { partyCheck = 'two-sided' } = {}) {
   t.after(async () => { approved.length = 0; await settled(); });
-  const w = agreementCreateWorld(t);
+  const w = agreementCreateWorld(t, { twoSidedStore: true });
   await settled();
   const twoSidedVet = createTwoSidedVet({ accountId: w.accountId, ownList: { read: unused }, registry: unused, credentials: { read: unused },
     requirementFor: unused, write: unused, signatures: { verify: unused, resolvePublicKey: unused }, replies: unused, records: { fetch: unused },

@@ -83,7 +83,7 @@ export const inputOf = (claim, message, connection = 'https://seller.example') =
 export function openWorld({ path, time = { now: Date.now(), uncertainty: 0 }, busyTimeout = 25, limits = { maxUnpaidPerAccount: 1000, maxUnpaidPerWallet: 1000, maxStartsPerHour: 1000 },
   parties = { buyer: makeParty(), seller: makeParty(), stranger: makeParty() }, hooks = {} }) {
   const { buyer, seller, stranger } = parties;
-  const db = openDatabase(path);
+  const db = openDatabase(path, { twoSided: true });
   db.exec(`PRAGMA busy_timeout = ${busyTimeout}`);
   db.exec(IDENTITY_TABLES);
   for (const id of ['TEST-one', 'TEST-two']) db.prepare('INSERT OR IGNORE INTO accounts (id, auth_issuer, auth_subject, created_at) VALUES (?, ?, ?, ?)').run(id, 'TEST', id, 'TEST-time');

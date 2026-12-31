@@ -27,6 +27,7 @@ import ts from 'typescript';
 import { PUBLIC_PROFILE } from './helpers/wire-authority-fixture.mjs';
 import { twoSidedProfile } from '../src/dacs/session-admission.mjs';
 import { heldNativeEvidence } from '../src/dacs/payment-evidence-refusal.mjs';
+import { deliveryCheck, deliveryCheckRefused } from '../src/dacs/seller-payment-resume.mjs';
 import { isEvidenceMissing } from '../src/dacs/seller-unsigned-step.mjs';
 import { missingDeliveryRecords, retainedPaymentStore } from '../src/dacs/payment-phase.mjs';
 
@@ -215,7 +216,7 @@ function deliveryWorld({ paid = true, twoSided = true, checks, refuseClaim = fal
     signedFixtureRef: () => ({}), recordPhase() {}, fulfilmentAgreement: () => ({ commitment: {} }),
     fulfilmentListing: () => ({}), fulfilmentAuditSource: () => ({}), listing: {}, protocolSupport: () => ({ phases: {} }),
     vetMode: twoSided ? 'counterparty' : 'tp1-g3-orchestrator', receiptStore: {}, claim: seller.claim,
-    finishingEvidenceOnly: () => false, now: () => NOW, deliverableJournal: null,
+    finishingEvidenceOnly: () => false, acceptsPresenceOnlyForSession: () => false, now: () => NOW, deliverableJournal: null,
     canonicalize: JSON.stringify, sha256Hex: () => 'hash', heldFor: () => null,
     validCurrentFulfilmentFence: async () => true, candidateMatches: () => true,
     deliverableAddress: () => 'delivery', nativeDeliveryBinding: () => ({}), nativeDelivery: {},
@@ -227,6 +228,7 @@ function deliveryWorld({ paid = true, twoSided = true, checks, refuseClaim = fal
       return { status: 'accepted', reconciliationId: 'published' };
     },
     unusedResumeFor: () => false, PAYMENT_PATHS: [], deliverableResendFor: () => ({}),
+    deliveryCheck, deliveryCheckRefused,
     ownFinish: { getStore: () => null }, canContinueCreate: () => false, mayPublishAgain: () => false,
     readNativeDemDelivery: async () => {
       events.push('read delivery');
@@ -310,7 +312,8 @@ function intakeObserver(checks, twoSided) {
   const statement = find(agentBody);
   const session = { proofStart: { height: 5 } };
   const ports = {
-    sessionFor: () => session, twoSidedOrder: () => twoSided, hostChecks: () => checks,
+    sessionFor: () => session, twoSidedOrder: () => twoSided, hostChecks: () => checks, savedScopes: new WeakMap(),
+    recordedPayment: () => false, persist: state => assert.ok(state.proofReached.height >= session.proofStart.height),
     afterPaymentObservation: null, nativeEvidence: { observeDemosTransfer: async txHash => ({ status: 'included', txHash, blockNumber: 7 }) },
   };
   return compileFunction(statement.getText(source) + '\nreturn observeForClaim;', Object.keys(ports))(...Object.values(ports))(JOB);

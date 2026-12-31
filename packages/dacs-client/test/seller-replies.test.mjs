@@ -311,6 +311,19 @@ test('a concurrent answer at reservation wins the next request', async t => {
   assert.deepEqual(w.requests()[1].answer, other);
 });
 
+test('a refused reservation with no saved request ends the run instead of asking again', async t => {
+  const w = world(t);
+  const { OperationError } = await import('../src/client-errors.mjs');
+  let asked = 0;
+  w.compete = () => {
+    // Without an end the loop never yields, so the test closes the purchase after 50 turns.
+    if (++asked === 50) w.open = false;
+    throw new OperationError('stored_request_mismatch', 'the saved request cannot be used');
+  };
+  await assert.rejects(w.start(), { code: 'stored_request_mismatch' });
+  assert.deepEqual([asked, w.sent.length], [1, 0]);
+});
+
 test('a concurrent advance discards a late question', async t => {
   const w = world(t);
   let release;

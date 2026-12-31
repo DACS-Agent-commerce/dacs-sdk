@@ -5,11 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   BASE_REQUIREMENT, canonicalize, contentHash, evaluationDigest, expectedEvaluations,
-  finalizeFixedPriceAgreementContributions, logicalToStorageProgramName, sha256Hex, signedBytes, vetKey,
+  finalizeFixedPriceAgreementContributions, sha256Hex, signedBytes, vetKey,
 } from '@kynesyslabs/dacs';
 import { fixtureIdentityBundle } from './fixtures/listings.mjs';
 import { privateModule } from './helpers/private-module.mjs';
 import { buyer, seller, JOB, NOW } from './helpers/protocol-fixture.mjs';
+import { receiptFor } from './helpers/vet-receipt.mjs';
 import { loadRecoveryStart } from './helpers/seller-recovery-profile.mjs';
 import { FIXTURE_PROFILE, PUBLIC_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
@@ -22,7 +23,7 @@ const { sellerStoreInternals } = await import('../src/dacs/seller-transport-auth
 const { PROFILE_JOB_HELD_MESSAGE } = await import('../src/dacs/seller-saved-request.mjs');
 const { SELLER_REQUIREMENT } = await import('../src/devnet-demo/agreement-context.mjs');
 const { createAbandonedPurchaseState, ABANDONED_PURCHASE_MS } = await import('../src/dacs/abandoned-purchase.mjs');
-const { agreementCreateProjection } = await import('./helpers/agreement-create-projection.mjs');
+
 const { proposalAdmissionFixture } = await import('./helpers/proposal-admission-fixture.mjs');
 const { world } = await import('./helpers/seller-checks-world.mjs');
 
@@ -30,21 +31,8 @@ const parties = { buyer: buyer.claim, seller: seller.claim };
 const NEXT_JOB = JOB.slice(0, -1) + 'B';
 const REGISTRY_HASH = sha256Hex('fixture registry stop-agent2');
 
-function proof(receipt, writer) {
-  const { logicalAddress, observedAt, contentHash: valueHash } = receipt;
-  const value = {
-    proofVersion: '1', chainIdentity: 'a'.repeat(64), writer: writer.address, operation: 'create',
-    signedTransactionHash: 'b'.repeat(64), finalityProofHash: 'c'.repeat(64),
-    nativeRead: { observedAt, programName: logicalToStorageProgramName(logicalAddress), valueHash },
-  };
-  return {
-    ...receipt, nonce: '2', finalityProfile: 'demos-bft-confirmed-native-read',
-    transactionRef: { ...receipt.transactionRef, kind: 'demos-storage-program' },
-    evidence: { kind: 'demos-bft-write-proof-v1', value: Buffer.from(canonicalize(value)).toString('base64url') },
-  };
-}
-
-async function directedSetup(t, { buyerRecord = {}, sellerRecord = {}, withCommit = false, buyerRequirement = null, amendSeller = null } = {}) {
+// As a real two-sided Listing: an empty requirement is not met by a DID.
+async function directedSetup(t, { buyerRecord = {}, sellerRecord = {}, withCommit = false, buyerRequirement = BASE_REQUIREMENT, amendSeller = null } = {}) {
   const f = await proposalAdmissionFixture(t, { assembled: true, realStoreLayout: true, vetMode: 'counterparty', buyerRequirement });
   const original = f.config.sessionAdmission;
   const { readSavedRequest, local, ownList } = original;
@@ -73,16 +61,21 @@ async function directedSetup(t, { buyerRecord = {}, sellerRecord = {}, withCommi
     provider: {
       vetStore, policyDigest: local.policyDigest,
       // Like the real node, name the CREATE of the record and serve the executed transaction.
-      recordProof: { finalResultFrom: 'not-active', readTransaction: async hash => ({ row: { hash, status: 'confirmed', content: { to: 'stor-peer' }, signature: {} } }) },
+      recordProof: { finalResultFrom: 'not-active', async readTransaction(hash) {
+        const { receipt } = [...writes.values()].find(entry => entry.receipt.transactionRef.value === hash);
+        return { row: { hash, status: 'confirmed', content: { to: receipt.nativeAddress }, signature: {} } };
+      } },
       reader: { async read(address, options) {
-        await options[READ_PEER_CREATE]('b'.repeat(64), 'stor-peer', options.signal);
-        return read(address);
+        const result = read(address);
+        const { transactionRef, nativeAddress } = result.receipt;
+        await options[READ_PEER_CREATE](transactionRef.value, nativeAddress, options.signal);
+        return result;
       }, verifyReceipt: () => fault === 'unproven' ? 'indeterminate' : 'valid' },
       anchor: { readRetained: ({ logicalAddress }) => read(logicalAddress), verifyReceipt: () => 'valid' },
     },
     parts: {
       stored: () => fault !== 'storage',
-      createSellerDirectedVet: () => ({ saved(evaluator, job) {
+      createSellerDirectedVet: () => ({ saved() {
         if (fault === 'own-read-error') throw new Error('temporary own read');
         return structuredClone(own);
       } }),
@@ -144,10 +137,10 @@ async function directedSetup(t, { buyerRecord = {}, sellerRecord = {}, withCommi
   const [ours, theirs] = records.map(([, record]) => record);
   for (const [hash, receipt] of receipts) {
     const artifact = new Map(records).get(hash);
-    writes.set(receipt.logicalAddress, {
-      status: 'present', artifact,
-      receipt: proof(receipt, artifact === ours ? seller : buyer),
-    });
+    const proof = receiptFor(artifact, receipt.observedAt);
+    assert.equal(proof.logicalAddress, receipt.logicalAddress);
+    assert.equal(proof.writer, receipt.writer);
+    writes.set(receipt.logicalAddress, { status: 'present', artifact, receipt: proof });
   }
   // The seller saves its check under the question of its challenge (savedEvaluationFor), which names the profile and chain too.
   const askedUnder = profile => evaluationDigest(expectedEvaluations(
@@ -233,11 +226,13 @@ test('directed invariants keep the seller refusal even when a reader can throw t
   s.setReadVetPairOverride(null);
   assert.equal((await attempt()).disposition, 'complete');
 
-  const next = await s.f.proposal(agent, NEXT_JOB);
-  const { db } = sellerStoreInternals(s.f.store);
+  // An ordinary order of a Listing that asks nothing of its buyer reads no two-sided check.
+  const o = await directedSetup(t, { buyerRequirement: null });
+  const next = await o.f.proposal(o.agent, NEXT_JOB);
+  const { db } = sellerStoreInternals(o.f.store);
   db.prepare('UPDATE kit_purchase_profiles SET profile = ? WHERE job = ?').run(canonicalize(PUBLIC_PROFILE), NEXT_JOB);
-  s.setFault('unreadable');
-  assert.equal((await agent.receiveProposal(next)).disposition, 'complete');
+  o.setFault('unreadable');
+  assert.equal((await o.agent.receiveProposal(next)).disposition, 'complete');
 });
 
 test('the pair takes only the check that answers the question saved with this job', async t => {

@@ -570,6 +570,6 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
   const peers = OPEN_FILES.get(file) ?? new Set();
   peers.add(holder);
   OPEN_FILES.set(file, peers);
-  journalHolders.set(journal, { holder, holderState, peers });
+  journalHolders.set(journal, { holder, holderState, peers, usage });
   return journal;
 }

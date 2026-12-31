@@ -6,7 +6,7 @@ const { authenticateInCodeRecipeSnapshot, createInMemoryFencedSessionStore,
 const { PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION } = await import('@kynesyslabs/dacs/ingress/v1');
 const { createPurchaseOperations } = await import('../../packages/dacs-client/src/host/purchase-ops.mjs');
 const { createSqlitePurchaseStore } = await import('../../packages/dacs-client/src/seams/purchase-store-not-wired.mjs');
-const { PURCHASE_STATE_SCHEMA } = await import('../../packages/dacs-client/src/purchase-state-schema.mjs');
+const { TWO_SIDED_PURCHASE_SCHEMA: PURCHASE_STATE_SCHEMA } = await import('../../packages/dacs-client/src/purchase-state-schema.mjs');
 
 async function sessionRegistry(state, jobId) {
   const signature = { algorithm: 'ed25519', signer: party, value: 'A'.repeat(86) };
@@ -80,6 +80,7 @@ export function ports(state) {
       if (state.stop === 'write') stop();
       return null;
     },
+    ...(state.resume && { resume(request) { request.lastCheck(); return state.resume(request); } }),
     records: { async fetch() { state.lookups++; return { copies: [], receiptOf: state.receiptOf ?? (async () => null) }; } },
     credentials: { async read({ jobId, bundle, checkedBy, evaluatedAt }, { savedPass }) {
       const previous = savedPass({ checkedBy, claim: 'domain:example.org', method: 'demos-gcr-domain' });
@@ -140,6 +141,9 @@ export async function world(path, stopAt, journal = { clear: true }, controls = 
     if (buyerStart) {
       terms.network = buyerStart.network;
       terms.domain = { network: terms.network, chainIdentity: wireProfile.chainIdentity };
+      // The start check asks for the account and the payee that every prepared purchase saves.
+      terms.buyer.accountId = accountId;
+      terms.seller.payee = '0x' + 'b'.repeat(64);
     }
     return store.transaction(db, () => ops.createIdempotent({
       accountId, kind: 'purchase', idempotencyKey: job, request: {}, status: 'agreement_pending', jobId: job,

@@ -22,10 +22,12 @@ const mode = 'counterparty';
 async function restarted(t) {
   const f = await proposalAdmissionFixture(t, { assembled: true, vetMode: mode, realStoreLayout: true });
   // Supply the existing test policy and Vet capabilities, without either in-memory reader.
-  const { readSavedRequest, ownList, local, ...ports } = f.config.sessionAdmission;
+  const { local, ...ports } = f.config.sessionAdmission;
+  for (const name of ['readSavedRequest', 'ownList']) delete ports[name];
   const profile = { ...local.profile, revision: PHASE1_PROFILE_REVISION };
-  const { id, base, revision, modules } = profile;
-  const profileGate = createProfileGate({ active: { id, base, revision, modules }, declared: [profile],
+  const { id, base, revision, modules, recordWrites } = profile;
+  assert.equal(recordWrites, RECOVERY_PROFILE.recordWrites);
+  const profileGate = createProfileGate({ active: { id, base, revision, modules, recordWrites }, declared: [profile],
     kept: [], earlierRevisions: [], refusedChainIdentities: [] });
   // The agent reads the host's two real stores through its admission. A host that also reads the Vet pair itself holds an
   // order without its opening instead (seller-start-opening.test.mjs).
@@ -43,7 +45,8 @@ async function restarted(t) {
       nodeSource: { fetch: assert.fail }, recordProof: { finalResultFrom: 'not-active' } });
     // Match host startup order. The checks do not exist until the agent has opened.
     const agent = await f.open({ demDeliveryContext: context, sessionAdmission, twoSided: () => {
-      const { readSavedRequest: _, ownList: __, readVetPair: ___, ...host } = wired.agent;
+      const host = { ...wired.agent };
+      for (const name of ['readSavedRequest', 'ownList', 'readVetPair']) delete host[name];
       return host;
     } });
     const checks = wired = wireTwoSidedHost({

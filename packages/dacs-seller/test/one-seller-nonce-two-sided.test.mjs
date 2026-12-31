@@ -1,38 +1,31 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { Server } from 'node:net';
+
 import Database from 'better-sqlite3';
 import { canonicalize, generateCanonicalJobId, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { createSellerTransportStore } from './helpers/bound-transport-store.mjs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
-import { sellerContextScopeHash, sellerContextChallengeScope, SellerTransportError, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
-import { createSellerChallengeLedger } from '../src/dacs/seller-challenge-ledger.mjs';
-import { KIT_TP1_VET_MODE } from './helpers/seller-vet-mode.mjs';
+import { sellerContextScopeHash, sellerContextChallengeScope, SellerTransportError } from '../src/dacs/seller-transport-auth.mjs';
+
 import { fixtureListing } from './fixtures/listings.mjs';
 import { NOW, testWallet, buyer as agentBuyer, seller as agentSeller } from './helpers/protocol-fixture.mjs';
 import { proposalAdmissionFixture } from './helpers/proposal-admission-fixture.mjs';
 import { createSellerDurableState } from '../src/dacs/seller-durable-state.mjs';
-import { createSellerAgent } from '../src/dacs/seller-agent.mjs';
+
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
 import { purchaseSupport } from '../src/dacs/listing.mjs';
 import { AGREEMENT_CONTEXT_SOURCE } from '../src/dacs/agreement-context-consumer.mjs';
-import { commitmentFixture, paymentEvidenceFor, withoutPaymentEvidence } from './helpers/commitment-fixture.mjs';
-import { privateModule } from './helpers/private-module.mjs';
-import { hostAuthority } from './helpers/kit-wallet-session.mjs';
-import { proxyListener } from './helpers/listener-host.mjs';
-import { FIXTURE_ENDPOINT } from './helpers/wire-buyer.mjs';
 
-const T0 = Date.UTC(2026, 9, 27, 12), HOUR = 3600000;
+const T0 = Date.UTC(2026, 9, 27, 12);
 const buyer = testWallet(1), seller = testWallet(2);
 const JOB = generateCanonicalJobId({ timestamp: T0, entropy: new Uint8Array(10).fill(0x11) });
 const JOB2 = generateCanonicalJobId({ timestamp: T0, entropy: new Uint8Array(10).fill(0x22) });
 const defaultParties = { buyer, seller };
 const signer = wallet => ({ claim: wallet.claim, sign: wallet.signBytes });
-const flush = async () => { for (let i = 0; i < 24; i++) await Promise.resolve(); };
+
 const errorOf = async promise => { try { await promise; } catch (error) { return error; } assert.fail('expected refusal'); };
 const titles = {
   "T06": "a body-check refusal after the attempt records `failed`; no current-generation row is left `attempted`",
@@ -93,32 +86,10 @@ async function fixture(t, options = {}) {
     reopen() { store.close(); open(); }, closeLost() { store.challenges.closeLostValidations(); } };
 }
 
-
 // The host's journal open, and the stand-in these tests put in its place: an unused handle that carries the host's clock, as the
 // real one does, and whose directory read answers usable.
-const JOURNAL_OPEN = 'const journalState = wireJournalState(journalDirectory, () => openWireRequestJournal(journalDirectory, { leaseMs: KIT_JOURNAL_LEASE_MS, clock: now }));';
-const FAKE_JOURNAL_STATE = 'const journalState = Object.freeze({ journal: Object.freeze({ now }), current: () => Object.freeze({ usable: true, cause: null }) });';
-/** `source`, after checking that it holds `text` exactly once. */
-function foundOnce(source, text) {
-  assert.equal(source.split(text).length, 2, `the host source holds ${text} once`);
-  return source;
-}
 
-async function hostFixture(t, edit = source => source) {
-  const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT }), dataDirectory = await mkdtemp(join(tmpdir(), 'TEST-one-nonce-host-'));
-  const { nativeArtifactAnchor, ...config } = f.config;
-  // The host builds its own durable directory, ledger and signing mode, and fixes the Vet mode (`vetMode` is an agent option, not a host option).
-  for (const name of ['durableDirectory', 'commitOnSignature', 'challengeLedger', 'vetMode']) delete config[name];
-  let current;
-  // These nonce tests leave the wire journal unused, but its handle must still satisfy the context's construction check, and its
-  // directory read must keep the host ready.
-  const api = await privateModule(new URL('../src/host.mjs', import.meta.url), ['testStore', 'setStartupFailure'], source => edit(
-    foundOnce(source, JOURNAL_OPEN).replace("const generation = randomBytes(16).toString('hex');", "if (failStartup) throw new Error('TEST generation source failed'); const generation = randomBytes(16).toString('hex');").replace(JOURNAL_OPEN, FAKE_JOURNAL_STATE).replace('const KIT_JOURNAL_LEASE_MS =', 'let testStore; let failStartup = false; function setStartupFailure(value) { failStartup = value; }\nconst KIT_JOURNAL_LEASE_MS =').replace("ownership.adopt('store', () => store.close());", "testStore = store; ownership.adopt('store', () => store.close());")));
-  const start = async changes => current = await api.startSellerHost({ dataDirectory, buildCapabilities: async (lease) => ({ ...withoutPaymentEvidence(config),
-    ...paymentEvidenceFor(lease), artifactAnchor: nativeArtifactAnchor, ...hostAuthority(), listener: proxyListener(), now: () => NOW, ...changes }) });
-  t.after(async () => { await current?.close(); await rm(dataDirectory, { recursive: true, force: true }); });
-  return { start, api, close: () => current.close(), path: join(dataDirectory, 'transport', 'transport.sqlite') };
-}
+/** `source`, after checking that it holds `text` exactly once. */
 
 // ---- the agent on the one ledger (P09a2b) ----
 const watchWrites = t => {
@@ -179,15 +150,7 @@ async function composed(t, storeOptions = {}) {
     proposal: (bundle, { jobId = JOB, buyerArgument = agentBuyer.claim } = {}) => agent.stagedProposal({ proposal: {},
       transportIdentity: { jobId, buyer: buyerArgument, seller: agentSeller.claim }, buyerIdentityBundle: structuredClone(bundle) }) };
 }
-const challengeRowsAt = path => {
-  const db = new Database(path, { readonly: true });
-  try { return db.prepare('SELECT * FROM kit_challenges').all(); } finally { db.close(); }
-};
-const sellerChallengeRows = c => {
-  const db = new Database(join(c.pa.dir, 'seller-state.sqlite'), { readonly: true });
-  try { return db.prepare("SELECT id FROM seller_effects WHERE id LIKE 'session-challenge:%' OR id LIKE 'session-job:%'").all(); } finally { db.close(); }
-};
-const LIFETIME = 600000, OTHER_BUYER = testWallet(5);
+
 // The rest of the context step's first admission after its attempt `owned`, over the composed ledger: the agent's session admission
 // read, then the acceptance that binds the job. Resolves with the ledger's answer, true once the presentation is accepted.
 async function finishContextAcceptance(c, input, owned) {
@@ -230,14 +193,5 @@ test(card('T09'), async t => {
 });
 
 // Each source retains the exact offending value so error causes are checked by identity.
-function unreadableSource(name) {
-  const thrown = new Error('TEST session source failed');
-  const answer = name === 'thenable' ? { then(_resolve, reject) { reject(thrown); } } : 7;
-  return { name, thrown, answer, read() { if (name === 'throws') throw thrown; return answer; } };
-}
-function unavailable(error, source) {
-  assert.ok(error instanceof SellerTransportError, error.stack); assert.equal(error.code, 'session_admission_unavailable'); assert.equal(error.status, 503);
-  if (source.name === 'throws') assert.equal(error.cause, source.thrown);
-  else { assert.ok(error.cause instanceof TypeError); assert.equal(error.cause.cause, source.answer); }
-  return true;
-}
+
+

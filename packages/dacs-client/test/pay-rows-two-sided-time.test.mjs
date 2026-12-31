@@ -1,18 +1,20 @@
+await import('../../../test/wire/privateProfile.mjs');
 // The payment time of a two-sided order at the purchase service. An ordinary order has no such time and keeps its texts.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { api, at, world } from './helpers/two-sided-service.mjs';
+const { api, at, world } = await import('./helpers/two-sided-service.mjs');
 
 const { AGREEMENT_CONTEXT_SOURCE } = await import('../src/dacs/agreement-context-consumer.mjs');
 const { withTransaction } = await import('../src/dacs/transfer-record.mjs');
 
 const WINDOW = 900_000, MARGIN = 180_000, SHORTEST = 420_000;
-const ENDED = "The time for this purchase is over. First check its payment status and your wallet's history. Prepare a new purchase only if neither shows a payment for this one.";
-const HANDED = 'The exact transfer was handed to your wallet once. Confirm it there; the portal reports the result. It is only read back from now on and never handed out again. If the page got no answer, open it again: it shows how to look for the payment. Do not pay again.';
-const UNCERTAIN = "This payment's outcome is uncertain, so this wallet stays locked for new purchases here until the payment is found on the network. If it is never found, the wallet stays locked here. Do not pay again. Check the payment hash with verify_deal.";
+const ENDED = 'The time to approve or to pay ran out before a payment was handed to your wallet. Prepare a new purchase if you still want it.';
+const DISPLAY_ENDED = "The time for this purchase is over. First check its payment status and your wallet's history. Prepare a new purchase only if neither shows a payment for this one.";
+const HANDED = 'The payment was handed to your wallet once. If the page got no answer, open it again to look for this payment. Do not pay again.';
+const UNCERTAIN = 'The payment outcome is uncertain. This wallet stays locked for new purchases here until the payment is resolved. Check this purchase and your wallet. Do not pay again.';
 const expired = { code: 'invalid_state', message: 'purchase is expired' };
 const count = (w, table = 'write_coordinates') => w.db.prepare('SELECT count(*) AS n FROM ' + table).get().n;
 const events = w => w.ops.history(w.request.operationId);
@@ -47,7 +49,8 @@ test('an unpaid two-sided order says its time is over before and after the appro
     w.time = end;
     const saved = events(w);
     const display = w.service.status('owner', row.id, w.request.token, 'display');
-    for (const view of [w.status(), w.portal(), display]) assert.equal(view.next, ENDED, status);
+    for (const view of [w.status(), w.portal()]) assert.equal(view.next, ENDED, status);
+    assert.equal(display.next, DISPLAY_ENDED, status);
     assert.equal(w.status().operation.status, 'expired');
     assert.equal(w.get().status, status);
     assert.deepEqual(events(w), saved);
@@ -74,7 +77,7 @@ test('a handed-out two-sided payment is only looked up, also when the wallet err
 });
 
 test('an ordinary order keeps its texts and its handout without a payment time', async t => {
-  const w = world(t, ':memory:', { single: true });
+  const w = world(t, ':memory:', { single: true, released: true });
   w.seed();
   w.time = at + WINDOW;
   assert.equal(w.status().operation.status, 'approved');

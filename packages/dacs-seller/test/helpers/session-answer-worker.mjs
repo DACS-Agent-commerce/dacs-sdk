@@ -1,6 +1,9 @@
 // The parent owns the directory and reopens it after each committed answer step.
-import { jobOf } from './delegated-custody-fixture.mjs';
-import { NOW, PATHS, pendingIdentity, requestBytesOf, seller, sessionAnswerWorld } from './session-answer-world.mjs';
+import { loadRecoveryStart } from './seller-recovery-profile.mjs';
+
+await loadRecoveryStart();
+const { jobOf } = await import('./delegated-custody-fixture.mjs');
+const { NOW, PATHS, pendingIdentity, requestBytesOf, seller, sessionAnswerWorld } = await import('./session-answer-world.mjs');
 
 const [dataDirectory, route, step] = process.argv.slice(2);
 const wire = { signer: seller, readSigner: () => ({ sign: seller.signBytes }) };

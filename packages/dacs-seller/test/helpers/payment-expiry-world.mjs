@@ -34,14 +34,14 @@ export const effectsOf = (w, s) => {
 };
 // A paid host world whose payment observation, the wait before the payment evidence is signed, a test may hold. `beforeTransfer(world)`
 // runs after the commitment and before the buyer's transfer; `capabilities(built)` returns the capabilities each host start takes.
-export async function expiryWorld(t, { onAgent, beforePurchase, beforeTransfer, nativeOptions, capabilities = (built) => built } = {}) {
+export async function expiryWorld(t, { onAgent, hostSource, beforePurchase, beforeTransfer, nativeOptions, capabilities = (built) => built } = {}) {
   const sweeps = [], { setInterval } = globalThis;
   t.mock.method(globalThis, 'setInterval', (callback, ms, ...rest) => { if (ms === SWEEP_INTERVAL_MS) sweeps.push(callback); return setInterval(callback, ms, ...rest); });
   let observing = null;
   // Registered before the world, so a failed test lets the held payment finish before the world closes its host.
   const holds = [];
   t.after(() => { for (const held of holds) held.release(); });
-  const w = await paidDelegatedHostWorld(t, { onAgent, nativeOptions: { walletTimeoutMs: HELD.timeout, ...nativeOptions }, capabilities: (built) => ({ ...capabilities(built), afterPaymentObservation: async () => {
+  const w = await paidDelegatedHostWorld(t, { onAgent, hostSource, nativeOptions: { walletTimeoutMs: HELD.timeout, ...nativeOptions }, capabilities: (built) => ({ ...capabilities(built), afterPaymentObservation: async () => {
     const held = observing;
     observing = null;
     held?.reach();
@@ -94,15 +94,26 @@ export function atRead(w, when, act) {
   const { script } = w.native.node, prior = script.onRead;
   script.onRead = (read) => { prior?.(read); if (when(read)) { script.onRead = prior; act(); } };
 }
-// The points of the payment work a test cuts at.
+// The points of an ordinary order's payment work a test cuts at: the payment evidence is recorded first, then the delivery is made.
 export const POINTS = Object.freeze({
   'before the evidence is signed': (w) => ({ hash }) => hash === w.s.txHash && w.counts.evidenceSignatures === 0,
+  'between the evidence and the delivery': (w) => () => w.effects().evidence === 1 && w.effects().deliverable === 0,
+  'after the delivery and before the answer': (w) => () => w.effects().deliveryEvidence === 1,
+});
+// The same for a two-sided order, which delivers before it records the payment evidence.
+export const TWO_SIDED_POINTS = Object.freeze({
+  'before the evidence is signed': POINTS['before the evidence is signed'],
   'before the delivery is submitted': (w) => () => w.counts.evidenceSignatures === 1 && w.effects().deliverable === 0,
   'after the delivery and before the answer': (w) => () => w.effects().deliverable === 1,
 });
-// The two asynchronous holds of the unfinished work: each returns `{ reached, release }`.
+// The two asynchronous holds of the unfinished work of an ordinary order: each returns `{ reached, release }`.
 export const HOLDS = Object.freeze({
   'before the evidence is signed': (w) => w.holdObservation(),
+  'between the evidence and the delivery': (w) => w.holdSend(),
+});
+// The same for a two-sided order.
+export const TWO_SIDED_HOLDS = Object.freeze({
+  'before the evidence is signed': HOLDS['before the evidence is signed'],
   'before the delivery is submitted': (w) => w.native.hold('deliverableApproval'),
 });
 // The limit of each test that holds a payment: a command that waits for the held payment fails the test instead of hanging it.

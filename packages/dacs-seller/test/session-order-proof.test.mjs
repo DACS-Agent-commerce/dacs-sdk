@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { verifySessionAnswer } from '../../dacs-client/src/dacs/session-answer-proof.mjs';
 import { FIXTURE_PROFILE, PUBLIC_PROFILE } from './helpers/wire-authority-fixture.mjs';
-import { ENDPOINT, PATHS, pendingIdentity, requestBytesOf, seller, sessionAnswerWorld } from './helpers/session-answer-world.mjs';
+// Load the restart reader before linking any seller modules.
+await import('./helpers/order-revisions.mjs');
+const { verifySessionAnswer } = await import('../../dacs-client/src/dacs/session-answer-proof.mjs');
+const { ENDPOINT, PATHS, pendingIdentity, requestBytesOf, seller, sessionAnswerWorld } = await import('./helpers/session-answer-world.mjs');
 
 const unavailable = { code: 'seller_session_answer_unavailable', status: 503 };
 function profile(w, job, value) {

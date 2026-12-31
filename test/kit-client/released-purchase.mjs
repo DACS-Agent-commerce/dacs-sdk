@@ -69,7 +69,7 @@ export async function releasedPurchase(t, state) {
   t.mock.method(Date, 'now', () => NOW);
   const applied = chain.slice(0, transactions), node = sharedPurchaseNode({ initialState: { nonces, applied, hashes: applied.map(({ hash }) => hash) } });
   t.after(() => node.close());
-  const paths = worldPaths(t), host = {};
+  const paths = worldPaths(t), host = { listing: JSON.parse(database.rows.operations[0][9]).protocol.listing };
   writeRows(paths.dbPath, database);
   writeRows(paths.journalPath, journal);
   if (state === 'paid') {

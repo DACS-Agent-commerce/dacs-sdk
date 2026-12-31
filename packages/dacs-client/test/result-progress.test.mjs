@@ -1,10 +1,11 @@
+await import('../../../test/wire/privateProfile.mjs');
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { checkpoint, world } from './helpers/payment-proof-world.mjs';
-import { paymentProofChecks } from '../src/host/payment-proof-checks.mjs';
+const { checkpoint, world } = await import('./helpers/payment-proof-world.mjs');
+const { paymentProofChecks } = await import('../src/host/payment-proof-checks.mjs');
 
 for (const legacy of [false, true]) {
   test('saved result walk resumes after restart from ' + (legacy ? 'the release' : 'the handoff'), async t => {

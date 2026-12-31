@@ -1,5 +1,5 @@
 import { signedBuyerCreate } from '../wallet/buyer-record-create.mjs';
-import { validClosing } from '../wallet/native-dispatch-history.mjs';
+import { provenEnd, validClosing } from '../wallet/native-dispatch-history.mjs';
 import { endedCall } from '../wallet/create-end.mjs';
 import { isDacs5SessionTransitionAllowed } from '@kynesyslabs/dacs';
 import { isTp1WireProfile, TP1_BASE_REVISION, TP1_PROFILE_ID } from '@kynesyslabs/dacs/wire';
@@ -109,6 +109,15 @@ function consistentNativeClosing(closing, nonce) {
   if (Object.hasOwn(closing, 'stage') && !activeStages.has(closing.stage)) return false;
   if (Object.hasOwn(closing, 'failure') && !consistentNativeReleaseFailure(closing.failure, nonce)) return false;
   return true;
+}
+
+// The form the transport saves once a payment's own exact transaction is proven failed in a final block: the failure and the closing name
+// that one block, read on a known node build. The end of a window, a used number or any other closing is not this proof.
+function failedInFinalBlock(record) {
+  const { closing, failure, networkBinding, nonce, signedTransaction } = record;
+  return signedTransaction.content.type === 'native' && isRecord(networkBinding) && isRecord(closing)
+    && (hasKeys(closing, ['block', 'build']) || hasKeys(closing, ['block', 'build', 'stage']))
+    && consistentNativeReleaseFailure(failure, nonce) && provenEnd(record, signedTransaction, networkBinding, nonce);
 }
 
 function consistentFailure({ stage, failure, hash }, type, lateInclusion = false) {
@@ -268,7 +277,7 @@ function signedFact(key, record, wallet, rig, domains, lateInclusion = false, al
   if (!isRecord(record) || !isRecord(record.signedTransaction) || !isRecord(content)
     || !text(content.from) || content.from.trim() !== content.from || !['native', 'storageProgram'].includes(content.type)
     || !rule || !rule.fields.every(field => Object.hasOwn(record, field))
-    || !consistentTransfer(key, record, content, lateInclusion, allowRotatedEndpoint)) return 'unknown';
+    || !consistentTransfer(key, record, content, lateInclusion || failedInFinalBlock(record), allowRotatedEndpoint)) return 'unknown';
   if (!signedBySender(record, content.from, record.signedTransaction.signature.data, rig, domains)) return 'unknown';
   if (Object.hasOwn(record, 'signatureChainId')) noteDomain(domains, record.networkBinding.chainIdentity, record.signatureChainId);
   return content.type === 'storageProgram' || content.from !== wallet ? 'none' : rule.signed(record.failure);
@@ -384,17 +393,38 @@ export const heldTp1Row = (identity = networkIdentityRecord()) => `CASE WHEN jso
 // Phase 0 saved the coordinates and the handoff event together. It never wrote a request mark.
 export function releasedUnmarked(terms, protocol) {
   return terms?.protocol?.partyCheck !== 'two-sided' && releasedProfile(terms?.protocol?.wireProfile) &&
-    terms.domain?.chainIdentity === terms.protocol.wireProfile.chainIdentity && isRecord(protocol) &&
-    !Object.hasOwn(protocol, 'paymentRequest') && !protocol.transfer && !protocol.claim &&
-    !protocol.paymentEvidence && !protocol.nativeEvidence && (!Object.hasOwn(protocol, 'nativePaymentLaneIssued') || protocol.nativePaymentLaneIssued === false);
+    terms.domain?.chainIdentity === terms.protocol.wireProfile.chainIdentity && unmarkedUnpaid(protocol);
+}
+const unmarkedUnpaid = protocol => isRecord(protocol) &&
+  !Object.hasOwn(protocol, 'paymentRequest') && !protocol.transfer && !protocol.claim &&
+  !protocol.paymentEvidence && !protocol.nativeEvidence && (!Object.hasOwn(protocol, 'nativePaymentLaneIssued') || protocol.nativePaymentLaneIssued === false);
+
+/**
+ * Whether an unpaid order was prepared without the two-sided check while the wire profile already names its modules. It has the
+ * form of an ordinary order, so it carries no request mark either. Only the start check asks: the order may go on, nothing is freed.
+ */
+export function unmarkedWithModules(terms, protocol) {
+  const profile = terms?.protocol?.wireProfile;
+  return isTp1WireProfile(profile) && profile.revision !== 'TP-1' && Object.hasOwn(profile, 'modules') &&
+    terms.domain?.chainIdentity === profile.chainIdentity && unmarkedUnpaid(protocol) &&
+    !hasAny(terms.protocol, LATER_TERMS) && !hasAny(protocol, [...LATER_ROWS, 'session']);
 }
 
-export function unmarkedApprovalHeld(operation, provenUnpaid) {
+export function unmarkedApprovalHeld(operation, provenUnpaid, actionDb) {
   const protocol = operation?.state?.protocol;
   if (operation?.terms?.protocol?.wireProfile?.revision !== 'TP-1' ||
       !['awaiting_approval', 'approved'].includes(operation.status) || Object.hasOwn(protocol ?? {}, 'paymentRequest')) return false;
-  try { return !releasedUnmarked(operation.terms, protocol) || (!ordinaryOrder(operation.terms, protocol) && provenUnpaid?.(operation) !== true); }
-  catch { return true; }
+  try {
+    const { terms } = operation, chain = terms.domain?.chainIdentity;
+    // Let the action reach the Phase 0 network or approval refusal. A
+    // different saved chain is never proof for expiry or wallet release.
+    if (actionDb && typeof chain === 'string' && /^[0-9a-f]{64}$/.test(chain)
+      && chain !== terms.protocol.wireProfile.chainIdentity && ordinaryOrder(terms, protocol) && unmarkedUnpaid(protocol)) {
+      const row = readPurchase(actionDb, operation.id);
+      return !row || row.status !== operation.status || Boolean(row.coordinates || row.paymentEvent);
+    }
+    return !releasedUnmarked(terms, protocol) || (!ordinaryOrder(terms, protocol) && provenUnpaid?.(operation) !== true);
+  } catch { return true; }
 }
 
 function handoffOf(row, retiring = false) {

@@ -8,6 +8,7 @@ import { installRetainedReadbackStandIns } from './helpers/retained-native-readb
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld, NOW } = await import('./helpers/retained-native-lane-world-two-sided.mjs');
 const { bindPaymentStore, timedPayment } = await import('../src/wallet/payment-time.mjs');
+const { nativePayloadDigest } = await import('../src/wallet/payload-helpers.mjs');
 const { purchaseCommitment } = await import('../src/dacs/retained-native-lane-proof.mjs');
 const { checkpoint } = await import('./helpers/payment-proof-world.mjs');
 const WINDOW = 900_000, MARGIN = 180_000;
@@ -64,6 +65,17 @@ test('an earlier Agreement deadline ends the go-ahead with the time to a block l
   end.held();
 });
 
+test('the guard is not issued once the saved handout is missing or its payment was cancelled', async t => {
+  for (const mode of ['ended', 'missing', 'cancelled']) {
+    const { w, p, guards } = await handedOut(t), current = w.operation(p), coords = w.coordinates.get(p.operationId);
+    if (mode === 'ended') w.ops.transition(p.operationId, current.status, 'cancelled', { event: 'cancelled' });
+    if (mode === 'missing') w.db.prepare('DELETE FROM write_coordinates WHERE operation_id = ?').run(p.operationId);
+    if (mode === 'cancelled') assert.equal((await w.protocol.cancelNativePayment(current, coords, coords.nonceFence)).cancelled, true);
+    await assert.rejects(w.protocol.readNativePaymentLane(current, p.key, () => 10_000), { code: 'native_payment_lane_held' }, mode);
+    assert.deepEqual([guards(), w.operation(p).state.protocol.nativePaymentLaneIssued, w.sends()], [0, undefined, 0], mode);
+  }
+});
+
 test('an order whose saved party check cannot be read gets no go-ahead', async t => {
   const { read, held } = await handedOut(t, { partyCheck: 'damaged' });
   await assert.rejects(read(), { code: 'unresolved_payment' });
@@ -72,24 +84,26 @@ test('an order whose saved party check cannot be read gets no go-ahead', async t
 
 test('the wallet gets the time that is left for exactly this payment, only after the go-ahead, also after a restart', async t => {
   const { w, p, read } = await handedOut(t);
-  const { from, target: to, amountOs, expectedNonce: nonce } = w.coordinates.get(p.operationId);
-  const left = (transfer = {}) => {
-    const journal = {}, named = { nonce, to, amountOs, ...transfer };
+  const { from, target: to, amountOs, expectedNonce: nonce, payload } = w.coordinates.get(p.operationId);
+  const payloadDigest = await nativePayloadDigest((typeof payload === 'string' ? JSON.parse(payload) : payload).content);
+  const left = async (transfer = {}) => {
+    const journal = {}, named = { nonce, to, amountOs, payloadDigest, ...transfer };
     bindPaymentStore(journal, w.db);
-    const timed = timedPayment(journal, from, named);
+    const timed = await timedPayment(journal, from, named);
     return timed && timed.read(timed.row, named);
   };
-  assert.throws(() => left(), { code: 'native_payment_lane_held' }); // the wallet source gives no lease for an error
+  await assert.rejects(left(), { code: 'native_payment_lane_held' }); // the wallet source gives no lease for an error
   await read();
-  const whole = left();
+  const whole = await left();
   assert.ok(whole > 0 && whole <= WINDOW);
-  for (const other of [{ amountOs: '1' }, { to: from }]) assert.equal(left(other), 0);
-  assert.equal(left({ nonce: nonce + 1 }), false);
+  for (const other of [{ amountOs: '1' }, { to: from }]) assert.equal(await left(other), 0);
+  assert.equal(await left({ payloadDigest: 'f'.repeat(64) }), false);
+  assert.equal(await left({ nonce: nonce + 1 }), null); // no handoff waits at this number
   w.clock += 1000;
   await w.restart();
-  assert.equal(left(), whole - 1000);
+  assert.equal(await left(), whole - 1000);
   w.clock = NOW + WINDOW;
-  assert.equal(left(), 0);
+  assert.equal(await left(), 0);
 });
 
 test('a settled payment without its transfer, as a stop between the two saves leaves it, gets it at the next check', async t => {

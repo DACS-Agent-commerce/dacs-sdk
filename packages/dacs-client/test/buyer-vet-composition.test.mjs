@@ -8,7 +8,7 @@ import { PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION } from '@kynesyslabs/da
 import { createTwoSidedVet, isTwoSidedVet } from '../src/dacs/two-sided-vet.mjs';
 import { composePurchaseChecks, composeTwoSidedVet } from '../src/host/purchase-checks.mjs';
 import { createSqlitePurchaseStore } from '../src/seams/purchase-store-not-wired.mjs';
-import { PURCHASE_STATE_SCHEMA } from '../src/purchase-state-schema.mjs';
+import { TWO_SIDED_PURCHASE_SCHEMA as PURCHASE_STATE_SCHEMA } from '../src/purchase-state-schema.mjs';
 import { createAgeSettingStore } from '../src/host/age-setting-store.mjs';
 
 const unexpected = () => assert.fail('startup must not ask, sign, write or send');

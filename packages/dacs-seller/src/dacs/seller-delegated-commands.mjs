@@ -222,12 +222,12 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
   };
 
   // Answers one admitted command. An answer that fails the mount's checks is withheld: the connection closes with nothing written.
-  const serve = async (res, rawBody, body, { explicitResumeScope, replayOnly }) => {
+  const serve = async (res, rawBody, body, { explicitResumeScope, replayOnly, shareCommand }) => {
     const state = { dispatched: false, openedRequest: null, freshPass: null };
     let result;
     try {
       if (command === null) identityRequired();
-      result = await command(Object.freeze({ rawBody, body, wire, agent,
+      result = await command(Object.freeze({ rawBody, body, wire, agent, ...(shareCommand && { shareCommand }),
         dispatchSellerCommand: (input) => dispatchSellerCommand(state, body.requestId, input),
         signCommandAnswer: (input) => signCommandAnswer(state, body, input), explicitResumeScope, ...(replayOnly ? { replayOnly } : {}) }));
       const stored = result;

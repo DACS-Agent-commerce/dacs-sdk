@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { world } from './buyer-step-world.mjs';
 
-const { CONTROL_PROVED, contentHash, sha256Hex, vetKey } = await import('@kynesyslabs/dacs');
+const { CONTROL_PROVED, contentHash, identityBundleHash, sha256Hex, vetKey } = await import('@kynesyslabs/dacs');
 
 const { protocolView } = await import('../../packages/dacs-client/src/dacs/protocol-purchases.mjs?wallet-flow');
 const nextJob = '01J8N4YV7YVYQ4DB7M8T4C7W0B';
@@ -46,7 +46,8 @@ test('the saved pair passes on the first write, repeat and restart without new a
 test('the next ordinary purchase in the same store supplies no verdict or nonce to its neighbour', async t => {
   const w = await purchase(t);
   const { accountId, terms, expiresAt } = w.get();
-  const { partyCheck, requirement, requirementHash, credentialLimits, ...ordinary } = terms.protocol;
+  const ordinary = { ...terms.protocol };
+  for (const field of ['partyCheck', 'policyDigest', 'requirement', 'requirementHash', 'credentialLimits']) delete ordinary[field];
   const nextTerms = { ...terms, protocol: { ...ordinary, jobId: nextJob } };
   const challenge = { ...state(w).challenge, sessionNonce: sha256Hex(nextJob) };
   const { operation: next } = w.ops.createIdempotent({
@@ -59,8 +60,8 @@ test('the next ordinary purchase in the same store supplies no verdict or nonce 
   assert.equal(Object.hasOwn(protocolView(next), 'vet'), false);
   const own = state(w).challenge;
   w.patch({ vet: null, challenge: next.state.protocol.challenge });
-  await read(w);
-  assert.notEqual(state(w).vet.sellerAboutBuyer.result, 'pass');
+  await assert.rejects(read(w), { code: 'vet_not_passed' });
+  assert.equal(state(w).vet, null);
   w.patch({ challenge: own });
   await read(w);
   passed(w);
@@ -71,9 +72,10 @@ test('a replaced presentation signature fails even though the identity bundle ha
   const w = await purchase(t);
   const original = state(w).buyerBundle, changed = structuredClone(original);
   changed.presentation.signatures[0].signature = 'A'.repeat(86);
+  assert.equal(identityBundleHash(changed), identityBundleHash(original));
   w.patch({ vet: null, buyerBundle: changed });
-  await read(w);
-  assert.notEqual(state(w).vet.sellerAboutBuyer.result, 'pass');
+  await assert.rejects(read(w), { code: 'vet_not_passed' });
+  assert.equal(state(w).vet, null);
   w.patch({ buyerBundle: original });
   await read(w);
   passed(w);

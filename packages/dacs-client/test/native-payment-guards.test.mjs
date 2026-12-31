@@ -7,6 +7,8 @@ import './helpers/effect-boundary-fixture.mjs';
 const { nativeWorld, PINS } = await import('./helpers/native-effect-world.mjs');
 const { nativeWalletLaneKey } = await import('../src/wallet/effect-history.mjs');
 const { nativePayloadDigest } = await import('../src/wallet/payload-helpers.mjs');
+const { timeForPayment } = await import('./helpers/payment-time.mjs');
+const { clearPaymentTime } = await import('../src/wallet/payment-time.mjs');
 
 async function payment(t, extra = {}) {
   const w = nativeWorld(t, { bound: await bindFixture(), agreement: true });
@@ -22,7 +24,8 @@ async function payment(t, extra = {}) {
 }
 
 test('an answer for a different pass cannot clear an unanswered dispatch of this transfer', async t => {
-  const { w, tx, transfer, lane, binding } = await payment(t);
+  const state = await payment(t), { w, tx, transfer, lane, binding } = state;
+  await bindHandoff(t, state, true);
   const bytes = Buffer.from(JSON.stringify(tx)), artifactHash = createHash('sha256').update(bytes).digest('hex');
   const record = { operationId: 'TEST-payment', kind: 'native', lane, artifactHash, passId: 'first' };
   await w.history.append({ ...record, state: 'signed', bytes: bytes.toString('base64') });
@@ -33,6 +36,8 @@ test('an answer for a different pass cannot clear an unanswered dispatch of this
     unissued: () => assert.fail('an open dispatch prevents cancellation before any proof request') });
   assert.deepEqual(held, { cancelled: false, claimed: 'dispatch-started' });
   await assert.rejects(w.signature(binding, w.address, transfer), { code: 'outcome_unknown' });
+  // The refused named lease set the payment clock, which refuses an unnamed lease earlier. Without it the confirmation's own check is reached.
+  clearPaymentTime(w.journal(), w.address, transfer.payloadDigest);
   const { leaseId } = await w.lease();
   await assert.rejects(w.confirm(tx), { code: 'outcome_unknown' });
   await w.release(leaseId);
@@ -41,7 +46,9 @@ test('an answer for a different pass cannot clear an unanswered dispatch of this
 });
 
 test('a malformed declared transfer cannot turn into an unnamed lease or reach the clock check', async t => {
-  const { w, transfer, binding } = await payment(t), before = w.fence.acquired;
+  const { w, tx, transfer, binding } = await payment(t), before = w.fence.acquired;
+  // Only a wallet with a two-sided payment clock refuses an unnamed lease. An ordinary one keeps the Phase 0 answer.
+  await timeForPayment(w.journal(), tx);
   for (const bad of [null, {}, { ...transfer, extra: true }, { ...transfer, nonce: 0 },
     { ...transfer, amountOs: '0' }, { ...transfer, payloadDigest: [transfer.payloadDigest] }]) {
     await assert.rejects(w.transport().binding({ phase: 'signature', address: w.address, binding, transfer: bad }),
@@ -66,7 +73,7 @@ async function bindHandoff(t, { w, tx }, twoSided) {
   const { tmpdir } = await import('node:os');
   const dir = mkdtempSync(join(tmpdir(), 'payment-guard-store-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const db = openDatabase(join(dir, 'store.sqlite'));
+  const db = openDatabase(join(dir, 'store.sqlite'), { twoSided });
   t.after(() => db.close());
   const ops = createOperationStore({ db, handoffSecret: 'TEST-marker-'.repeat(4), now: () => nowMs });
   const coordinates = createCoordinateStore({ db, now: () => nowMs });
@@ -79,9 +86,10 @@ async function bindHandoff(t, { w, tx }, twoSided) {
   const { operation } = ops.createIdempotent({ accountId: 'local', kind: 'purchase', request: {}, idempotencyKey: 'payment-guard-1', status: 'approved',
     terms, termsHash: contentHash(terms), state: { protocol: { stage: 'seller-committed' } }, jobId, expiresAt: new Date(nowMs + 3600_000).toISOString() });
   savePaymentApproval(db, operation, nowMs);
-  coordinates.save({ operationId: operation.id, kind: 'dem-transfer', network: 'testnet', from: tx.content.from, nonceFence: tx.content.nonce - 1,
+  const { payloadHash } = coordinates.save({ operationId: operation.id, kind: 'dem-transfer', network: 'testnet', from: tx.content.from, nonceFence: tx.content.nonce - 1,
     expectedNonce: tx.content.nonce, target: tx.content.to, amountOs: String(tx.content.amount), payload: { content: tx.content } });
-  ops.transition(operation.id, 'approved', 'payment_handoff', { data: twoSided ? { proofStart: checkpoint(0) } : {} });
+  ops.transition(operation.id, 'approved', 'payment_handoff', { data: twoSided
+    ? { expectedNonce: tx.content.nonce, nonceFence: tx.content.nonce - 1, payloadHash, proofStart: checkpoint(0) } : {} });
   bindPaymentLane({}, w.transport(), db);
 }
 

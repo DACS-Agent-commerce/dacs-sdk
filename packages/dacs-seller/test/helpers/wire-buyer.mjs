@@ -16,9 +16,10 @@ const eligibilityFor = (listing, now) => () => ({
 
 /**
  * One binding over the fixture authority, the seller's signed discovery document (`document`), and the buyer's endpoint proof of it.
- * `buyer` and `seller` are `{ claim, sign }` signers; `clock()` is the buyer's and seller's shared test time.
+ * `buyer` and `seller` are `{ claim, sign }` signers; `clock()` is the buyer's and seller's shared test time. `orderProfile` is the
+ * profile the buyer saved for its order when that is not the build's.
  */
-export async function wireBuyer({ buyer, seller, listingPin, clock, connection = () => ({ ...TEST_CONNECTION }), readAuthority = authorityReader(), evidenceFor = async () => ({}), readCommitmentReceipt, publicEndpoint = FIXTURE_ENDPOINT, discoveryLifetimeMs = DISCOVERY_LIFETIME_MS }) {
+export async function wireBuyer({ buyer, seller, listingPin, clock, connection = () => ({ ...TEST_CONNECTION }), readAuthority = authorityReader(), evidenceFor = async () => ({}), readCommitmentReceipt, publicEndpoint = FIXTURE_ENDPOINT, discoveryLifetimeMs = DISCOVERY_LIFETIME_MS, orderProfile = null }) {
   const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: connection(), readAuthority });
   const now = clock();
   const payload = { format: DACS_SELLER_DISCOVERY_FORMAT, profile: binding.profile, seller: seller.claim, publicEndpoint, transport: [DACS_SELLER_HTTP_V1],
@@ -30,7 +31,7 @@ export async function wireBuyer({ buyer, seller, listingPin, clock, connection =
   /** A signed request for `path`: `{ payload, header, text }`. `agreementHash` is the buyer's own view of the Agreement. */
   const signRequest = async (path, body, { jobId, agreementHash, nonce, lifetimeMs = REQUEST_LIFETIME_MS, delegation = null, signer = buyer, text = JSON.stringify(body) } = {}) => {
     const { payload, header } = await signWireRequest({ signer, binding, local: connection(), endpointProof, publicEndpoint, path, jobId, text, seller: seller.claim,
-      job: { listingPin, agreementHash, profile: binding.profile }, ...await evidenceFor(path, jobId), delegation, now: clock(), lifetimeMs, ...(nonce === undefined ? {} : { nonce }) });
+      job: { listingPin, agreementHash, profile: orderProfile ?? binding.profile }, ...await evidenceFor(path, jobId), delegation, now: clock(), lifetimeMs, ...(nonce === undefined ? {} : { nonce }) });
     return { payload, header, text };
   };
   /** The `authentication` adapter of `signedBuyerClient`: `jobFor(jobId)` supplies the buyer's Agreement hash. */

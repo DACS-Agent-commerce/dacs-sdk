@@ -10,7 +10,7 @@ export const vectorPath = fileURLToPath(new URL(phaseOneWire
 export const capturePath = new URL(phaseOneWire
   ? "./private/plugin-wire-82bf8c4.tp1-revision-adapted.json"
   : "./fixtures/plugin-wire-82bf8c4.tp1-revision-adapted.json", import.meta.url);
-// The two signed captures pin different bytes at the same historical generator path.
+// Each signed capture pins the generator for its revision.
 export const adapterPath = new URL(phaseOneWire
   ? "../../scripts/wire/adapt-phase1-revision-fixture.mjs"
-  : "./phase0/adapt-tp1-revision-fixture.mjs", import.meta.url);
+  : "../../scripts/wire/adapt-tp1-revision-fixture.mjs", import.meta.url);

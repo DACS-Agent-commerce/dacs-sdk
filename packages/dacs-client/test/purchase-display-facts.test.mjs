@@ -14,7 +14,7 @@ const { vetKey } = await import('@kynesyslabs/dacs');
 const admission = await loadAdmissionDouble();
 admission.setPurchaseAdmission('testnet-tp1');
 const { OperationError, NotWiredError } = await import('../src/client-errors.mjs');
-const { PURCHASE_STATE_SCHEMA } = await import('../src/purchase-state-schema.mjs');
+const { TWO_SIDED_PURCHASE_SCHEMA: PURCHASE_STATE_SCHEMA } = await import('../src/purchase-state-schema.mjs');
 const { DIRECTED_VET_MARK, DIRECTED_VET_TABLE } = await import('../src/dacs/buyer-directed-vet.mjs');
 const { createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
 const { createPurchaseOperations } = await import('../src/host/purchase-ops.mjs');

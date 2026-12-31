@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import './helpers/wire-client-fixture.mjs';
 import { networkInfo, releaseNetworkInfo } from './helpers/network-info.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
-import { failureUsesNumber, neverAppliesAgain } from '../src/wallet/reference-block-window.mjs';
+import { failureUsesNumber } from '../src/wallet/reference-block-window.mjs';
 import { nativePaymentContent, nodeTransactionAnswer, signedTransaction as signDemosTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { nativeWalletLaneKey } from '../src/wallet/effect-history.mjs';
 import { checkEndedPayment, checkEndedPaymentCopyTable } from './helpers/ended-payment-cancel.mjs';
@@ -13,13 +13,13 @@ import { checkEndedPayment, checkEndedPaymentCopyTable } from './helpers/ended-p
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld } = await import('./helpers/retained-native-lane-world-two-sided.mjs');
 
-const HASH = 'b2'.repeat(32), OTHER = 'c3'.repeat(32), PAID_BLOCK = 7;
+const  OTHER = 'c3'.repeat(32), PAID_BLOCK = 7;
 const FORK = { activationHeight: 0, activated: true, currentHeight: 100 };
 // A listed transaction never runs again under this fork, which version 1.0.0-rc.33 reports beside the other two.
 const listed = (info) => ({ ...info, forks: { ...info.forks, nonceEnforcement: FORK } });
 const node = (version, forks) => ({ ...networkInfo(), nodeVersion: { version }, forks: { ...networkInfo().forks, ...forks } });
 const fork = (change) => node('1.0.0-rc.33', { referenceBlockRoom10: FORK, nonceEnforcement: FORK, nonceIntegrity: { ...FORK, ...change } });
-const rule = (change) => node('1.0.0-rc.33', { referenceBlockRoom10: FORK, nonceIntegrity: FORK, nonceEnforcement: { ...FORK, ...change } });
+
 const cancel = (w, p) => w.service.cancel({ accountId: w.accountId, operationId: p.operationId });
 
 // Record and report the same payment under the hash of its signed content.
@@ -33,11 +33,7 @@ async function failedPayment(t, key = 'TEST-failed', options = {}) {
   assert.equal((await w.reportPortal(p, signed.hash)).verification.outcome, 'execution_failed');
   return { w, p, number: w.coordinates.get(p.operationId).expectedNonce };
 }
-async function ends(w, p, why) {
-  assert.equal((await cancel(w, p)).cancelled, true, why);
-  assert.deepEqual([w.operation(p).status, w.history(p).filter(({ type }) => type === 'cancelled').length, (await w.durable.get(`devnet/native-transfer/${w.failedHash}`)).stage], ['cancelled', 1, 'failed'], why);
-  await assert.rejects(cancel(w, p), { code: 'invalid_state' }, why);
-}
+
 async function held(w, p, why) {
   const { cancelled, message } = await cancel(w, p);
   assert.equal(cancelled, false, why);
@@ -46,16 +42,8 @@ async function held(w, p, why) {
   await assert.rejects(w.handOff(`TEST-blocked-${why}`, { createNonce: w.chainNonce }), { code: 'unresolved_payment' }, why);
 }
 // Calls `then` once after the first network rule read.
-function afterTheForks(w, then) {
-  const value = w.networkInfo;
-  Object.defineProperty(w, 'networkInfo', { configurable: true, get() { Object.defineProperty(w, 'networkInfo', { configurable: true, writable: true, value }); then(); return value; } });
-}
 
 // The payer lane's dispatch history after the wallet signed another transfer of `content`, which has no row of its own.
-const alsoSigned = async (w, change, hash = OTHER) => {
-  const { content } = (await w.durable.get(`devnet/native-transfer/${w.failedHash}`)).signedTransaction;
-  await w.recordPasses({ hash, content: { ...content, ...change } }, [['TEST-pass', 'signed'], ['TEST-pass', 'confirm-started']]);
-};
 
 function serveConfirmed(w, tx, { status = 'confirmed', blockNumber = PAID_BLOCK, state = 'included', ordered = [tx.hash] } = {}) {
   w.readNode = (message, data) => {
@@ -96,31 +84,11 @@ const prepareFailedNonPaying = async (t) => {
 checkEndedPayment('Failed payment', prepareFailed, 'a second copy needs its own proof after a confirmed failure');
 checkEndedPaymentCopyTable('Failed payment', prepareFailed, 'number used by failure', { usedWithoutEndFrees: false, prepareNonPaying: prepareFailedNonPaying });
 
-async function earlierCancellation(t) {
-  const w = await retainedLaneWorld(t, standIns, { fileBacked: true });
-  const earlier = await w.handOff('TEST-earlier', { createNonce: 1 });
-  const kept = w.signedTransfer(earlier);
-  await w.recordPasses(kept, [['one', 'signed'], ['one', 'signed-held']], { operationId: earlier.operationId });
-  w.native.statusAnswer = { state: 'unknown' };
-  assert.equal((await cancel(w, earlier)).cancelled, true);
-  w.price = { amount: '3.5', amountOs: '3500000000' };
-  const p = await w.handOff('TEST-later', { createNonce: 1 }, earlier);
-  const signed = w.signedTransfer(p);
-  assert.equal(signed.content.nonce, kept.content.nonce);
-  w.failedHash = signed.hash;
-  await w.sendRecorded(p, signed);
-  w.node.set(p, { ...signed, mode: 'failed' });
-  assert.equal((await w.reportPortal(p, signed.hash)).verification.outcome, 'execution_failed');
-  return { w, earlier, kept, p, signed };
-}
-
-
 // Calls `then` once, right after the source's node answered the payer number.
 function afterTheNumber(w, then) {
   const value = w.sourceNonce ?? w.chainNonce;
   Object.defineProperty(w, 'sourceNonce', { configurable: true, get() { Object.defineProperty(w, 'sourceNonce', { configurable: true, writable: true, value }); then(); return value; } });
 }
-
 
 test('a failed payment holds the wallet at its number through a restart', async (t) => {
   for (const when of ['at once', 'after a restart', 'after a check without proof and a restart']) {

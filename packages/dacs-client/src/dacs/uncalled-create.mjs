@@ -28,7 +28,18 @@ async function finishedPayment(store, saved, pins, plan, verifies) {
     || (networkBinding.pinVersion !== pins.pinVersion && !hasBoundPinVersion(networkBinding))
     || !(provenEnd(saved, signed, networkBinding, nonce) || withheldBroadcast(saved))) return false;
   const intent = await store.get('devnet/native-transfer/' + hash);
-  return intent !== undefined && canonicalize(intent) === canonicalize(saved) && verifies(signed, plan.owner);
+  return Boolean(intent) && canonicalize(intent) === canonicalize(saved) && verifies(signed, plan.owner);
+}
+
+// The Phase 0 rule of an ordinary order: a signed write that names this CREATE or uses its number holds it.
+async function hasNamedCopy({ journal, sourceCapability }, plan) {
+  const { pins } = sourceCapability, address = plan.owner, lane = walletLane({ ...pins, address });
+  for (const name of [lane, walletLaneKey(lane), nativeWalletLaneKey(pins, address)]) {
+    const saved = await journal.get(name);
+    if (saved && (!saved.signedTransaction || saved.approved?.logicalAddress === plan.logicalAddress
+      || conflictsWithPlan(saved.signedTransaction, plan))) return true;
+  }
+  return hasSignedCopy({ journal, sourceCapability }, plan, conflictsWithPlan);
 }
 
 // Only for a request whose own durable row proves the key was never called.
@@ -45,7 +56,8 @@ export async function hasUncalledCopy({ journal, sourceCapability, sending = fal
   for (const store of new Set([journal, sourceCapability.journal])) {
     for (const name of [lane, scoped, native]) {
       const saved = await store.get(name);
-      if (saved === undefined) continue;
+      // A durable journal answers null for an absent row.
+      if (saved === undefined || saved === null) continue;
       const signed = saved?.signedTransaction, content = signed?.content;
       if (!content || saved.approved?.logicalAddress === plan.logicalAddress || content.to === plan.nativeAddress) return true;
       if (content.type === 'native' && !conflictsWithPlan(signed, plan)) continue;
@@ -86,7 +98,7 @@ export async function closeCreateRow({ plan, journal, sourceCapability, expected
 }
 
 /** The caller holds the wallet lane. Keep the number locked from the first check through the purchase save. */
-export async function closeUncalledCreate({ plan, journal, sourceCapability, requestHash, expected, record, write, ownClosed, retirement, persist }) {
+export async function closeUncalledCreate({ plan, journal, sourceCapability, requestHash, expected, record, write, ownClosed, retirement, persist, twoSided = false }) {
   const { pins, journal: source } = sourceCapability, { owner: address, nativeAddress, nonce } = plan;
   const store = registeredJournal(journal);
   if (!store || !registeredJournal(source) || createJournals(journal, source).stores.length !== 1) hold();
@@ -104,7 +116,7 @@ export async function closeUncalledCreate({ plan, journal, sourceCapability, req
       return !rows.has(direct) && canonicalize(rows.get(key) ?? null) === canonicalize(expected);
     };
     const checkCopies = async () => {
-      if (await hasUncalledCopy({ journal, sourceCapability }, plan)) hold();
+      if (await (twoSided ? hasUncalledCopy : hasNamedCopy)({ journal, sourceCapability }, plan)) hold();
     };
     await checkCopies();
     if (record(plan, true, false, matches(taken)) !== true) hold();

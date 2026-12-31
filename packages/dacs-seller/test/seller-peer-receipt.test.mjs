@@ -1,36 +1,19 @@
+import { receiptFor } from './helpers/vet-receipt.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  canonicalize, compositeVerificationAddress, contentHash, identityBundleHash,
-  logicalToStorageProgramName, sha256Hex,
+  canonicalize, compositeVerificationAddress, identityBundleHash,
+  sha256Hex,
 } from '@kynesyslabs/dacs';
 import { createDevnetDemoAgreementContextProvider } from '../src/devnet-demo/agreement-context.mjs';
 import { verifyComponent } from '../src/dacs/listing.mjs';
 import { buyer, seller, JOB, NOW } from './helpers/protocol-fixture.mjs';
+import { inCodeSessionRegistry } from './helpers/session-registry-fixture.mjs';
 import { productionFixture, recordFor } from './helpers/vet-production-fixture.mjs';
 
 const hash = value => sha256Hex(canonicalize(value));
 const nextJob = JOB.slice(0, -1) + 'B';
 const held = { code: 'seller_vet_reconciliation_required' };
-
-function receiptFor(record, observedAt) {
-  const logicalAddress = compositeVerificationAddress(record.jobId, record.evaluatedParty);
-  const writer = record.signature.signer;
-  const proof = {
-    proofVersion: '1', chainIdentity: hash('chain'), operation: 'create',
-    writer: writer === seller.claim ? seller.address : buyer.address,
-    signedTransactionHash: hash(['signed', record]), finalityProofHash: hash('finality'),
-    nativeRead: { observedAt, programName: logicalToStorageProgramName(logicalAddress), valueHash: hash(record) },
-  };
-  return {
-    receiptVersion: '1', substrate: 'demos', finalityProfile: 'demos-bft-confirmed-native-read',
-    writer, state: 'finalized', observationDisposition: 'established', observedAt, logicalAddress,
-    nativeAddress: 'stor-' + hash(logicalAddress).slice(0, 40), nonce: '3', contentHash: contentHash(record),
-    transactionRef: { kind: 'demos-storage-program', value: hash(['transaction', record]) },
-    blockRef: { id: hash('block'), height: '3', timestamp: NOW - 1 },
-    evidence: { kind: 'demos-bft-write-proof-v1', value: Buffer.from(canonicalize(proof)).toString('base64url') },
-  };
-}
 
 async function setup() {
   const w = productionFixture(), base = w.listing.buyerRequirement;
@@ -39,7 +22,9 @@ async function setup() {
     const { buyerIdentityBundle: identityBundle } = w.input(jobId);
     const record = await recordFor({ jobId, identityBundle, requirement: base }, seller);
     const { signature, ...body } = record;
-    own.set(jobId, { operationId: hash(body), body, signature, receipt: receiptFor(record, NOW) });
+    const { snapshotHash: registryHash } = await inCodeSessionRegistry(jobId);
+    own.set(jobId, { evaluator: seller.claim, operationId: hash(body), body, signature, receipt: receiptFor(record, NOW),
+      registryHash, presence: { sessionRecipeRegistrySnapshotHash: registryHash } });
   }
   const saved = (_, jobId) => own.get(jobId);
   const controls = { own: 'valid', latest: result => result };

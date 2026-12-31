@@ -37,9 +37,10 @@ function assertPaidOnce(w, evidenceSignatures = 2) {
   assert.equal(w.counts.resends, 0, 'no accepted CREATE is sent again');
 }
 
-function assertOpen(w, p) {
+function assertOpen(w, p, allocation = 'live') {
   assert.equal(w.wireState(p).state, 'ended', 'the attempt ends with no outcome');
-  assert.deepEqual(w.snapshot(p).allocations.map(({ state }) => state), ['live'], 'the paid order keeps its place');
+  assert.deepEqual(w.snapshot(p).allocations.map(({ state }) => state), [allocation],
+    allocation === 'live' ? 'the paid order keeps its place' : 'an ordinary order releases its place at terminal closure');
   assert.deepEqual(delivered(w, p), [0, 0, 0], 'no delivery before payment readback');
   assertPaidOnce(w, 1);
 }
@@ -129,7 +130,7 @@ test('a payment retry after a restart finishes the open order under a saved term
   await cutAtRecord(w, p, txHash, 'walletBroadcast');
   assert.deepEqual(await w.closeJob(p, TERMINAL), { terminal: true, state: TERMINAL });
   assert.equal(w.closure(p), TERMINAL, 'the closure is kept across the restart');
-  assertOpen(w, p);
+  assertOpen(w, p, 'released');
   await retryRecordsOnce(w, p, txHash);
   assert.deepEqual(walletSteps(w), [1, 2], 'the kept bytes are sent again; nothing new is signed');
 });
@@ -250,8 +251,6 @@ test('a direct report recovers the retired order’s payment after restart at th
   assert.equal(w.wireState(p).state, 'ended');
   const checkSlots = await retireOrder(w, p, ended), other = await w.purchase();
   checkSlots(other);
-  await assert.rejects(w.purchase({ commit: false }), { code: 'peer_job_capacity' }, 'the retired order still counts');
-  checkSlots(other);
   const paid = await retryDeliversOnce(w, p, txHash);
   assert.deepEqual((await p.send(txHash)).body, paid.body);
   const rival = await p.send(sha256Hex('other transfer'));
@@ -284,6 +283,48 @@ test('a delegated report delivers a retired order after restart at the job limit
   assert.equal(paid.delivery?.status, 'delivered', paid.reason);
   assert.equal(paid.delivery.contentHash, early.delivery.contentHash);
   assert.deepEqual(paid, early);
+  assert.deepEqual(await send(s, DACS_SELLER_HTTP_PATHS.payments, 'replay'), paid);
+  const payout = w.native.agreementOf(s.jobId).terms.payoutBindings[0];
+  assert.deepEqual([w.counts.buyerTransfers, ...walletSteps(w.native), ...delivered(w.native, { ...s, payout })], [1, 1, 1, 1, 1, 1]);
+  checkSlots(other);
+});
+
+test('a direct report recovers the retired order’s payment after restart with one job place (Phase 0)', async (t) => {
+  const ended = new Set();
+  const w = await nativePaymentWorld(t, { contextSessionState: ({ jobId }) => (ended.has(jobId) ? TERMINAL : null),
+    startHost: ({ dataDirectory, buildCapabilities }) => startSellerHost({ dataDirectory, buildCapabilities: async (lease) => ({ ...await buildCapabilities(lease), maxJobs: 1 }) }) });
+  const p = await w.purchase(), txHash = p.pay();
+  w.node.script.transferRead = (hash, record) => (hash === txHash ? null : record);
+  assert.equal((await p.claim(txHash)).status, 'indeterminate');
+  w.node.script.transferRead = null;
+  assert.equal(w.wireState(p).state, 'ended');
+  const checkSlots = await retireOrder(w, p, ended), other = await w.purchase();
+  checkSlots(other);
+  const paid = await retryDeliversOnce(w, p, txHash);
+  assert.deepEqual((await p.send(txHash)).body, paid.body);
+  const rival = await p.send(sha256Hex('other transfer'));
+  assert.deepEqual([rival.status, rival.body.error], [409, 'payment_already_recorded']);
+  assert.deepEqual([...walletSteps(w), ...delivered(w, p)], [1, 1, 1, 1, 1]);
+  checkSlots(other);
+});
+
+test('a delegated report delivers a retired order after restart with one job place and replays its payment (Phase 0)', async (t) => {
+  const ended = new Set();
+  const w = await paidDelegatedHostWorld(t, { capabilities: built => ({ ...built, maxJobs: 1, contextSessionState: ({ jobId }) => (ended.has(jobId) ? TERMINAL : null) }) });
+  const send = async (s, route, id) => {
+    const answer = await w.command(s, { route, requestId: `TEST-${id}-${s.jobId}`, payload: await w.payload(s, route) });
+    assert.equal(answer.status, 200, answer.text);
+    return answer.json.result.answer;
+  };
+  const s = await w.session();
+  await send(s, DACS_SELLER_HTTP_PATHS.proposals, 'proposal');
+  await send(s, DACS_SELLER_HTTP_PATHS.commitments, 'commit');
+  w.paymentTransfer(s);
+  const checkSlots = await retireOrder(w.native, s, ended), other = await w.session();
+  await send(other, DACS_SELLER_HTTP_PATHS.proposals, 'proposal');
+  checkSlots(other);
+  const paid = await send(s, DACS_SELLER_HTTP_PATHS.payments, 'report');
+  assert.equal(paid.delivery.status, 'delivered');
   assert.deepEqual(await send(s, DACS_SELLER_HTTP_PATHS.payments, 'replay'), paid);
   const payout = w.native.agreementOf(s.jobId).terms.payoutBindings[0];
   assert.deepEqual([w.counts.buyerTransfers, ...walletSteps(w.native), ...delivered(w.native, { ...s, payout })], [1, 1, 1, 1, 1, 1]);
@@ -406,8 +447,7 @@ test('a delegated report delivers a retired order after restart at the job limit
     const challenge = await w.command(third, { route: DACS_SELLER_HTTP_PATHS.contextChallenge, requestId: `TEST-challenge-${third.jobId}`, payload: {} });
     assert.equal(challenge.status, 200, challenge.text);
     const refused = await w.command(third, { route: DACS_SELLER_HTTP_PATHS.context, requestId: `TEST-context-${third.jobId}`, payload: {} });
-    assert.deepEqual([refused.status, refused.json.result.answer.error], [503, 'peer_job_capacity'], refused.text);
-    await w.verifyPeer(refused.text, refused.peerHeader);
+    assert.deepEqual([refused.status, refused.json.error, refused.peerHeader, refused.derivedHeader], [503, 'operation_uncertain', null, null], refused.text);
   });
   checkSlots(other);
   const early = await send(s, DACS_SELLER_HTTP_PATHS.payments, 'initial');

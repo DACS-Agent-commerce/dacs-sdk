@@ -30,7 +30,7 @@ import { sha256Hex } from "../canonical/hash.js";
 import { canonicalize } from "../canonical/jcs.js";
 import { isCanonicalJobId } from "../negotiate/jobId.js";
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_ROUTES } from "./routes.js";
-import { admitWireJson, fail, hasKeys, isClaim, isHash, isRecord, isUint, ownedFields, uncurry, type JsonRecord } from "./validate.js";
+import { readOrderJson, fail, hasKeys, isClaim, isHash, isRecord, isUint, ownedFields, uncurry, type JsonRecord } from "./validate.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
 
 /** The outcome an effect handler answered with: what a repeat of its operation is answered with again. */
@@ -43,7 +43,8 @@ export interface WireEffectOutcome {
 
 /**
  * What seller admission returns for an effect route. `new`: no attempt of this operation has run; run the effect, then completeWireEffect. `recover`: an
- * earlier attempt's lease ended with no outcome, and this one now holds the operation alone until `leaseUntil`; that attempt may have acted, so check the
+ * earlier attempt's lease ended with no outcome, or the exclusive seller restored its own pending context after restart.
+ * The holder has the operation until `leaseUntil`; the attempt may have acted, so check the
  * effect's own source of truth (the chain, the delivery store) before acting, then completeWireEffect. `completed`: the operation already has its outcome;
  * answer with it (signed again for this request) and run nothing. The outcome is the answer this seller gave, not a new reading: where it states chain or
  * delivery state, check that again at its source first.
@@ -199,7 +200,7 @@ const outcomeName = (operationId: string) => `o-${operationId}.done`;
 function isSignableText(text: string): boolean {
   if (Buffer.from(text, "utf8").toString("utf8") !== text) return false;
   try {
-    const body = admitWireJson(Buffer.from(text, "utf8"), DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes, "outcome_text_rejected", 500);
+    const body = readOrderJson(Buffer.from(text, "utf8"), DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes, "outcome_text_rejected", 500, "reply");
     return body !== null && typeof body === "object" && !Array.isArray(body);
   } catch { return false; }
 }
@@ -510,6 +511,21 @@ export function lapsedAttempts(journal: WireRequestJournal, target: Pick<EffectR
   const { superseded, leaseUntil } = readAttempt(store, operationId, count - 1) as { superseded: number; leaseUntil: number };
   const spent = superseded + Number(!exists(store, endedName(operationId, count - 1)) || readEnd(store, operationId, count - 1).superseded);
   return resumeAt === undefined ? spent : recoveryCount(store, target.path, spent, leaseUntil, resumeAt);
+}
+
+// Called only for a reauthenticated, accepted context. The restarting seller owns the
+// job exclusively and supplies its saved attempt. Neither the nonce nor the lease changes.
+export function restoreContextEffect(journal: WireRequestJournal, reservation: EffectReservation, attempt: number): WireEffect {
+  const store = journalStore(journal) as Store;
+  const { key, binding, requestHash, path } = reservation;
+  const operationId = operationOf(reservation);
+  if (path !== DACS_SELLER_HTTP_PATHS.context || !isHash(key) || !isUint(attempt)) fail("wire_input_invalid", 500);
+  const nonce = readNonceRecord(store, `k-${key}`, key);
+  const view = inspectWireOperation(journal, reservation);
+  if (nonce.operationId !== operationId || nonce.binding !== binding || nonce.requestHash !== requestHash ||
+      view.state !== "pending" || view.attempt !== attempt || view.binding !== binding || view.requestHash !== requestHash ||
+      readAttempt(store, operationId, attempt).binding !== binding) return fail("peer_request_replayed", 409);
+  return issue(store, { state: "recover", operationId, attempt, leaseUntil: view.leaseUntil });
 }
 
 /** A request's nonce key as the journal recorded it with its reservation. */

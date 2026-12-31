@@ -247,9 +247,14 @@ export function createSellerReplies(options) {
         if (!state.saved || requests.has(jobId) || (reply && reply.hash !== requestHash)) conflict();
         if (!reply) {
           const at = time();
-          if (at >= state.saved.expiresAt) expired();
-          if (at < state.saved.expiresAt - questionMs) unavailable();
-          update(state, { ...state.saved, answer, hash: requestHash, taken: false });
+          // A late answer is never used. While a two-sided purchase has a new question open, the request only fetches that question.
+          // A person's approval can take longer than one question lasts, and the buyer cannot take back a saved answer.
+          if (at >= state.saved.expiresAt) {
+            if (!state.twoSided || !questions.has(jobId)) expired();
+          } else {
+            if (at < state.saved.expiresAt - questionMs) unavailable();
+            update(state, { ...state.saved, answer, hash: requestHash, taken: false });
+          }
         }
       }
       return state;

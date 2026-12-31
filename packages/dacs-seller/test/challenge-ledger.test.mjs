@@ -318,12 +318,22 @@ cardTest('T10', (t) => {
   }
   for (const time of [-1, NaN, MAX_SAFE + 1]) {
     w.control.now = time;
-    assert.deepEqual(w.quiet(() => w.attempt(hash('unknown'))), refused('context_challenge_mismatch'));
+    // The ledger reads kit_challenges to distinguish ordinary from two-sided jobs; nothing is written.
+    w.quiet(() => refusal(() => w.attempt(hash('unknown')), 'peer_clock_invalid', 503));
   }
   assert.equal(w.control.ports, 0);
   w.control.now = MAX_SAFE - LIFETIME;
   assert.equal(w.issue().expiresAt, MAX_SAFE);
   assert.equal(w.rows().length, 1);
+});
+
+test('two-sided attempt with an invalid clock and unknown nonce refuses context_challenge_mismatch with no write', (t) => {
+  const w = world(t, { makeLedger: (ports) => createSellerChallengeLedger({ ...ports, purchaseProfile: () => FIXTURE_PROFILE }) });
+  for (const time of [-1, NaN, MAX_SAFE + 1]) {
+    w.control.now = time;
+    assert.deepEqual(w.quiet(() => w.attempt(hash('unknown'))), refused('context_challenge_mismatch'));
+  }
+  assert.equal(w.control.ports, 0);
 });
 
 cardTest('T11', (t) => {

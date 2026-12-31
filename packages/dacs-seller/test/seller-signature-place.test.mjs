@@ -1,4 +1,4 @@
-// signRetainedInPass and signInPass while another pass holds the wallet's one place, over the real runCreate and effect
+// signRetainedInPass and signInPass for a two-sided order while another pass holds the wallet's one place, over the real runCreate and effect
 // boundary on a manual clock: they ask again after tp1_fence_timeout, sign once, and stop at the end of the authorization, at
 // the end the caller sets, at the total limit and once the signer was called.
 import test from 'node:test';
@@ -37,7 +37,7 @@ async function heldPlace(t, way) {
   await holding;
   const state = { calls: 0, settled: false, value: undefined, error: undefined };
   const sign = (currentAuthorization, signer = async () => 'TEST-signature', waitEnd = undefined) => {
-    const op = { runCreate, operationId: 'TEST-presentation', lane: 'job-TEST', operationClass: 'job-create', currentAuthorization, waitEnd };
+    const op = { runCreate, operationId: 'TEST-presentation', lane: 'job-TEST', operationClass: 'job-create', currentAuthorization, twoSided: true, waitEnd };
     return WAYS[way](op, () => { state.calls += 1; return signer(); })
       .then((value) => { state.value = value; }, (error) => { state.error = error; }).finally(() => { state.settled = true; });
   };

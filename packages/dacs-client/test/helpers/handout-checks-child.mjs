@@ -1,4 +1,5 @@
-import { world, at } from './two-sided-service.mjs';
+await import('../../../../test/wire/privateProfile.mjs');
+const { world, at } = await import('./two-sided-service.mjs');
 
 const [, , file, gate] = process.argv;
 const w = world(null, file);

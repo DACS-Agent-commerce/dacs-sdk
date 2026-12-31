@@ -56,7 +56,7 @@ test('a two-sided CREATE stays unclaimed and open after a saved expiry and two c
   const file = join(dir, 'store.sqlite'), accountId = 'TEST-clock', start = Date.now(), end = start + 900_000;
   let time = start;
   const store = db => createOperationStore({ db, handoffSecret: 'TEST-'.repeat(8), now: () => time });
-  const first = openDatabase(file), initial = store(first);
+  const first = openDatabase(file, { twoSided: true }), initial = store(first);
   first.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)')
     .run(accountId, 'TEST', accountId, new Date(start).toISOString());
   const terms = { protocol: { partyCheck: 'two-sided' } };
@@ -68,7 +68,7 @@ test('a two-sided CREATE stays unclaimed and open after a saved expiry and two c
   const history = initial.history(operation.id);
   first.close();
   for (time = start; time >= start - 60_000; time -= 60_000) {
-    const db = openDatabase(file), ops = store(db);
+    const db = openDatabase(file, { twoSided: true }), ops = store(db);
     try {
       const claims = createAgreementCreateClaim({ db, ops, transaction, isStopped: () => false, sameProgress: () => true,
         now: row => row ? transaction(db, () => purchaseTimes(db, ops, row, time)[0]) : time });

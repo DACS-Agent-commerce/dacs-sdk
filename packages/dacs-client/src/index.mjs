@@ -113,11 +113,13 @@ export { fundingHelpSentence } from './buyer-funding.mjs';
 export { createSqlitePurchaseStore } from './seams/purchase-store-not-wired.mjs';
 /** PURCHASE_STATE_SCHEMA is the host SQLite DDL string required by the buyer factories; db.exec(PURCHASE_STATE_SCHEMA) creates persistent schema objects and may throw SQLite errors. Reading the constant has no effect. */
 export { PURCHASE_STATE_SCHEMA } from './purchase-state-schema.mjs';
+/** TWO_SIDED_PURCHASE_SCHEMA is the host SQLite DDL string of a two-sided buyer: PURCHASE_STATE_SCHEMA with the column operations.vet_operation_id and the tables of the two-sided checks; db.exec may throw SQLite errors. An ordinary purchase does not need it. Reading the constant has no effect. */
+export { TWO_SIDED_PURCHASE_SCHEMA } from './purchase-state-schema.mjs';
 /** composePurchaseChecks(options) returns frozen twoSidedPorts and purchaseChecks for one account. It requires a credentialAges function and opens no connection. */
 export { composePurchaseChecks } from './host/purchase-checks.mjs';
 /** returns the existing transfer journal key string for a pinned buyer network and wallet; it performs no reads or writes. */
 export { transferClaimsKey } from './wallet/devnet-native-transport.mjs';
-/** composeBuyerTwoSided(input) returns a Promise of the buyer two-sided composition (purchaseChecks and twoSidedPorts) and throws OperationError for missing or mismatched local inputs; it sends no payment and signs nothing at composition. */
+/** composeBuyerTwoSided(input) resolves to { purchaseChecks, twoSidedVet, close, startCatchUp } and rejects with OperationError for missing or mismatched local inputs. Composition sends no payment and signs nothing. */
 export { composeBuyerTwoSided } from './host/two-sided-composition.mjs';
 /** SEND_FOUND_PAYMENT_CLAIM, CREDENTIAL_TIME_UNKNOWN and OWN_LIST_UNREADABLE are constant values for found-payment claim sending (false) and buyer refusal messages; reading them has no side effects. */
 export { SEND_FOUND_PAYMENT_CLAIM, CREDENTIAL_TIME_UNKNOWN, OWN_LIST_UNREADABLE } from './purchases.mjs';
@@ -129,7 +131,7 @@ export { createAgeSettingStore } from './host/age-setting-store.mjs';
 export { createOwnListStore } from './host/own-list-store.mjs';
 /** readAgeSetting(value) returns a setting or refusal. ageWords(setting,demandable) returns display text. NO_CHOICE is the constant for no additional demands. */
 export { readAgeSetting, ageWords, NO_CHOICE } from '@kynesyslabs/dacs';
-/** createPurchaseOperations({db,store,handoffSecret,handoffTtlMs,now}) returns the frozen operations store the purchase factories take as `ops`. Writes run in the store's transaction; handoff tokens are HMAC(handoffSecret, id), never stored or extended. Construction throws TypeError(handoff_secret_required|handoff_ttl_invalid) or NotWiredError for another store; createIdempotent throws TypeError(operation_kind_unsupported) and OperationError(idempotency_conflict|job_id_collision), transition OperationError(not_found|invalid_state). twoSidedOrder(operation) returns whether the saved order selects the two-sided party check and throws OperationError(unresolved_payment) if its party-check marker is damaged. */
+/** createPurchaseOperations({db,store,handoffSecret,handoffTtlMs,now}) returns the frozen operations store the purchase factories take as `ops`. Writes run in the store's transaction; handoff tokens are HMAC(handoffSecret, id), never stored or extended. Construction throws TypeError(handoff_secret_required|handoff_ttl_invalid) or NotWiredError for another store; createIdempotent throws TypeError(operation_kind_unsupported) and OperationError(idempotency_conflict|job_id_collision), transition OperationError(not_found|invalid_state). twoSidedOrder(operation) returns whether the saved order selects the two-sided party check and throws OperationError(unresolved_payment) if parts of that check were saved without its marker. */
 export { createPurchaseOperations, twoSidedOrder } from './host/purchase-ops.mjs';
 /** isPurchaseOperationId(value) returns true exactly for `pur_` and 16 base64url characters, the id createPurchaseOperations mints. It reads nothing and never throws. */
 export { isPurchaseOperationId } from './util/ids.mjs';
@@ -168,7 +170,8 @@ const passiveServices = new WeakSet();
 export function createSavedPurchaseReader(options) {
   if (options === null || typeof options !== 'object' || Array.isArray(options)) throw new TypeError('saved_reader_options_invalid');
   if (options.passiveOnly !== undefined && options.passiveOnly !== true) throw new TypeError('passive_only_invalid');
-  const { admission: _ignored, ...rest } = options;
+  const rest = { ...options };
+  delete rest.admission;
   const original = createPublicPurchaseService({ ...rest, passiveOnly: true });
   const members = SAVED_PURCHASE_READER_METHODS.filter(name => typeof original[name] === 'function').map(name => [name, original[name]]);
   const { status } = original, { ops } = options;

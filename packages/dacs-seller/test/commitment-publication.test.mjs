@@ -19,7 +19,7 @@ test('publication reuses the number of a closed replacement while the wallet sti
   const included = new Set();
   source.observeBinding = async () => {};
   source.binding = async ({ hash }) => ({ disposition: included.has(hash) ? 'included' : 'pending' });
-  const { use, over } = provableEnds(w);
+  const { over } = provableEnds(w);
   controls.reader.read = async (address) => {
     const { input } = [...journal.rows.values()].find((row) => row.input?.logicalAddress === address);
     return { status: 'present', artifact: input.artifact, receipt: { contentHash: input.receiptContentHash, transactionRef: { value: 'a'.repeat(64) } }, demosEvidence: {} };
@@ -43,7 +43,6 @@ test('publication reuses the number of a closed replacement while the wallet sti
     return { success: true, data: { hash: tx.hash } };
   };
   await w.publish(w.open(), first);
-  use(1);
   await over();
   clock += 600_000; // The saved wait until the signed bytes may be confirmed again.
   await assert.rejects(w.publish(w.open(), first), /stop after confirmation/);
@@ -55,8 +54,9 @@ test('publication reuses the number of a closed replacement while the wallet sti
       { ...signed, state, ...(state === 'signed' ? { bytes: bytes.toString('base64') } : {}) });
   }
   // Reopen between the proof save and the final artifact save.
-  const node = scriptedChain({ head: 128, number: 1 }); // Another transaction used the original's number.
+  const node = scriptedChain({ head: 128 });
   node.identity = source.pins.chainIdentity;
+  node.connectionId = 'TEST-reopened'; // Another build than the first node's, so another connection.
   const read = node.proof.source.fetchImpl;
   // A transaction the node did not find names the last block it searched.
   const notFound = (options) => {
@@ -73,7 +73,7 @@ test('publication reuses the number of a closed replacement while the wallet sti
     agreement: { terms: { deadline: jobId === first ? 60_000 : 120_000 } } }), () => 0);
   // confirm-started means possibly sent. The seller closed at head 111,
   // checked that block itself and proved the window from 112 through 128.
-  await journal.put(key, { ...intent, commitmentClose: { hash: replacement.hash, nonce: 2, proven: true, sent: true,
+  await journal.put(key, { ...intent, commitmentClose: { hash: replacement.hash, nonce: 1, proven: true, sent: true,
     closingBlock: { number: 111, hash: node.blockHash(111), build: WINDOW_BUILD }, head: 128, needed: 128 } });
   let time = 0;
   trackCommitments({ session: { transport: source, artifactJournal: journal, address: w.owner }, claim: w.seller,
@@ -89,7 +89,7 @@ test('publication reuses the number of a closed replacement while the wallet sti
   assert.equal((await journal.get(wallet)).hash, original.hash);
   await assert.rejects(w.open().readRetained(intent.input), { code: 'agreement_deadline_passed' });
   assert.equal((await w.publish(w.open(), next)).status, 'present');
-  assert.deepEqual(w.captured.map(({ transaction }) => transaction.content.nonce), [1, 2, 2]);
+  assert.deepEqual(w.captured.map(({ transaction }) => transaction.content.nonce), [1, 1, 1]);
 });
 
 test('a read of an archived commitment without a transaction reports its Agreement deadline', async () => {

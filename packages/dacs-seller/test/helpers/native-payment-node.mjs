@@ -150,7 +150,7 @@ export function scriptedDemosNode(now, { buyer, onApply = () => {}, stampedAt = 
     apply(signed, text);
     return true;
   };
-  const pay = ({ from, to, amountOs, timestamp = now(), sign = () => 'TEST-buyer-transfer', onSigned }) => {
+  const pay = ({ from, to, amountOs }) => {
     const nonce = (nonces.get(from) ?? 0) + 1;
     nonces.set(from, nonce);
     if (buyer.address !== from) throw new Error('the transfer requires the test buyer');

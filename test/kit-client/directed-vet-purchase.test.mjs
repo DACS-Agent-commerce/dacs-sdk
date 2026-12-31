@@ -8,9 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { ports, world } from './directed-vet-world.mjs';
 import { DatabaseSync } from 'node:sqlite';
 
-const { PURCHASE_STATE_SCHEMA } = await import('../../packages/dacs-client/src/purchase-state-schema.mjs');
+const { TWO_SIDED_PURCHASE_SCHEMA: PURCHASE_STATE_SCHEMA } = await import('../../packages/dacs-client/src/purchase-state-schema.mjs');
 const { createSqlitePurchaseStore } = await import('../../packages/dacs-client/src/seams/purchase-store-not-wired.mjs');
-const { createCoordinateStore } = await import('../../packages/dacs-client/src/dacs/wallet-transactions.mjs');
 const vet = await import('../../packages/dacs-client/src/dacs/two-sided-vet.mjs');
 const { createProtocolPurchases } = await import('../../packages/dacs-client/src/dacs/protocol-purchases.mjs');
 const file = t => {
@@ -118,6 +117,36 @@ test('an unreadable list holds the wallet and a removed seller stops a late answ
   assert.equal(w.state.writes, 0);
 });
 
+test('a check record whose write stopped is asked for again with the same bytes, once at a time, until the order ends', async t => {
+  const path = file(t), asked = [];
+  let answer = () => { throw Object.assign(Error('no'), { code: 'paid-write-permit-required' }); };
+  const resume = async request => { asked.push([request.logicalAddress, JSON.stringify(request.record)]); return answer(); };
+  let w = await world(path, undefined, undefined, { resume, sent: request => { asked.push([request.logicalAddress, JSON.stringify(request.record)]); answer(); } });
+  await assert.rejects(w.context(), waiting);
+  await w.joined.signature(w.get());
+  const signature = new Uint8Array(64).fill(1), refused = { code: 'paid-write-permit-required' };
+  await assert.rejects(w.joined.signature(w.get(), signature), refused);
+  await assert.rejects(w.joined.signature(w.get()), refused);
+  assert.equal(asked.length, 2);
+  w.db.close();
+  w = await world(path, undefined, undefined, { resume });
+  t.after(() => w.db.close());
+  // Two tabs: while one question is open, the other call only reads.
+  let decide;
+  answer = () => new Promise(resolve => { decide = resolve; });
+  const first = w.joined.signature(w.get());
+  while (!decide) await new Promise(setImmediate);
+  assert.equal((await w.joined.signature(w.get())).message, null);
+  assert.equal(asked.length, 3);
+  decide(null);
+  await first;
+  assert.equal(new Set(asked.map(String)).size, 1);
+  assert.equal(w.state.writes, 0);
+  w.ops.transition(w.get().id, 'agreement_pending', 'cancelled', { event: 'cancelled' });
+  await assert.rejects(w.joined.signature(w.get()), { code: 'purchase_not_open' });
+  assert.equal(asked.length, 3);
+});
+
 test('a damaged requirement closes only a proven unpaid purchase', async t => {
   const path = file(t);
   const w = await world(path);
@@ -132,9 +161,10 @@ test('a damaged requirement closes only a proven unpaid purchase', async t => {
   assert.equal(next.state.reads, 0);
 });
 
-test('the guard checks the saved handout and cancellation under the payment lock', async t => {
+// The two-sided cases, a missing handout and a cancelled payment, are in pay-rows-two-sided-guard.test.mjs.
+test('the guard checks the saved status of an ordinary handout under the payment lock', async t => {
   const { receiptWorld } = await import('../../packages/dacs-client/test/helpers/seller-receipt-reservation-world.mjs');
-  for (const mode of ['ended', 'missing', 'cancelled', 'open']) {
+  for (const mode of ['ended', 'open']) {
     const w = await receiptWorld(t, { bindPurchase: true });
     const { sourceCapability } = w.p.config.walletAgreement;
     assert.equal(sourceCapability, w.p.config.nativeAgreementPayment);
@@ -151,15 +181,6 @@ test('the guard checks the saved handout and cancellation under the payment lock
     payment.withPaymentLane = async (_, work) => {
       payment.withPaymentLane = lane;
       if (mode === 'ended') w.p.ops.transition(current.id, current.status, 'cancelled', { event: 'cancelled' });
-      if (mode === 'missing') w.p.db.exec('DELETE FROM write_coordinates');
-      if (mode === 'cancelled') {
-        const entries = new Map(), journal = w.p.config.walletAgreement.journal;
-        journal.put = async (key, value) => entries.set(key, value);
-        journal.get = async key => entries.get(key) ?? null;
-        const coords = createCoordinateStore({ db: w.p.db }).get(current.id);
-        const held = await w.protocol.cancelNativePayment(current, coords, coords.nonceFence);
-        assert.equal(held.cancelled, true);
-      }
       return work();
     };
     if (mode === 'open') {

@@ -145,7 +145,8 @@ export function createPaymentProofs({ db, ops, coordinates, transaction, protoco
     const watch = setInterval(() => { try { hostStop.assert(); } catch (stop) { ending.abort(stop); } }, 1_000);
     watch.unref();
     const task = Promise.resolve().then(() => proveSettled(operation, reading, ending.signal))
-      .catch(() => {}).finally(() => { clearInterval(watch); running.delete(id); });
+      .catch(error => logger?.warn('payment_proof_failed', { operationId: id, errorCode: error?.code ?? error?.name ?? null }))
+      .catch(() => { /* A failed log changes nothing here. */ }).finally(() => { clearInterval(watch); running.delete(id); });
     running.set(id, task);
   }
 

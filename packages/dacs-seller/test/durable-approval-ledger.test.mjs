@@ -73,11 +73,25 @@ test('a retry in a fresh process syncs the leaf entry a crash left unsynced',asy
 for(const stage of ['file','directory'])test(`ledger ${stage} sync failure is reported and a retry syncs retained publication`,async t=>{
  const dir=await fixture(t),path=join(dir,'leaf','ledger'),original=fs.fsyncSync,cause=new Error(`TEST ${stage} sync failure`);
  try{
-  fs.fsyncSync=fd=>{if(fs.fstatSync(fd).isDirectory()===(stage==='directory'))throw cause;return original(fd);};syncBuiltinESMExports();
+  // The directory case fails the ledger's own directory: its parent is synced before the line is written.
+  const target=stage==='file'?path:dirname(path);
+  fs.fsyncSync=fd=>{if(fs.fstatSync(fd).ino===fs.statSync(target,{throwIfNoEntry:false})?.ino)throw cause;return original(fd);};syncBuiltinESMExports();
   assert.throws(()=>appendApprovalLedgerLine(path,{record:'first'}),error=>error===cause);
  }finally{fs.fsyncSync=original;syncBuiltinESMExports();}
  const synced=recordSyncs(()=>appendApprovalLedgerLine(path,{record:'retry'}));
  assert(synced.includes(dir));
+ assert.equal((await readFile(path,'utf8')).trim().split('\n').length,2);
+});
+
+test('a parent directory that cannot be synced refuses the append with the ledger as it was',async t=>{
+ const dir=await fixture(t),path=join(dir,'leaf','ledger'),first=`${JSON.stringify({record:'first'})}\n`,original=fs.fsyncSync,cause=new Error('TEST parent sync failure');
+ await mkdir(dirname(path),{mode:0o700});await writeFile(path,first);
+ try{
+  fs.fsyncSync=fd=>{if(fs.fstatSync(fd).ino===fs.statSync(dir).ino)throw cause;return original(fd);};syncBuiltinESMExports();
+  assert.throws(()=>appendApprovalLedgerLine(path,{record:'second'}),error=>error===cause);
+ }finally{fs.fsyncSync=original;syncBuiltinESMExports();}
+ assert.equal(await readFile(path,'utf8'),first);
+ appendApprovalLedgerLine(path,{record:'second'});
  assert.equal((await readFile(path,'utf8')).trim().split('\n').length,2);
 });
 

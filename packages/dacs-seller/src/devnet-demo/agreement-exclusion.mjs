@@ -7,7 +7,7 @@ const PROOF_DEADLINE_MS = 30_000;
 const READ_LIMITS = Object.freeze({ timeoutMs: 10_000, maxBytes: 4 * 1024 * 1024 });
 const PROOF_BLOCKS = EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS;
 const unproven = (what) => new StorageWriteFateError(what);
-function chainReads({ source, readQualifiedBuild }, { pins, address, signal }) {
+function chainReads({ source, readQualifiedBuild }, { pins, signal }) {
   const { origin } = new URL(pins.endpoint);
   const fetchImpl = (url, options) => source.fetchImpl(url, { ...options, signal: AbortSignal.any([signal, ...(options?.signal ? [options.signal] : [])]) });
   const call = (message, data) => fetchBoundedJson(`${origin}/`, { ...READ_LIMITS, method: 'POST', body: { method: 'nodeCall', params: [{ message, data }] }, expectedOrigin: origin, fetchImpl });

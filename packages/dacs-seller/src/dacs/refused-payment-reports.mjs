@@ -14,6 +14,11 @@ const PROVES_OTHER = new Set(['demos-transfer-payee-mismatch', AMOUNT_MISMATCH, 
 /** A reported late hash absent from the buyer's confirmed history through the closing block past the deadline. */
 export const ABSENT_IN_WINDOW = 'payment-absent-in-window';
 const PROVES_UNPAID = new Set([...PROVES_OTHER, ABSENT_IN_WINDOW]);
+/** Whether the saved profile of `jobId` names a two-sided order. A missing, older or unreadable profile counts as ordinary. */
+export function savedTwoSided(db, jobId) {
+  const saved = db.prepare('SELECT profile FROM kit_purchase_profiles WHERE job = ?').get(jobId);
+  try { return Object.hasOwn(JSON.parse(saved.profile), 'modules'); } catch { return false; }
+}
 const rejected = answer => answer?.status === 'rejected' && PROVES_OTHER.has(answer.reason);
 const path = paths.payments;
 
@@ -122,8 +127,9 @@ export function paymentReports(db, { jobId, seller, binding, view, allowOpenLate
   const reports = [];
   for (const { tx, reason, binding: held } of late) {
     const claim = claimOf.get(tx);
-    const open = allowOpenLate && reason === null;
-    if (held !== binding || (!open && !PROVES_UNPAID.has(reason)) || !/^[0-9a-f]{64}$/.test(tx)
+    // Only a two-sided order can end over a late hash that never landed. An ordinary order stays held by it, as in Phase 0.
+    const absent = (reason === ABSENT_IN_WINDOW || (allowOpenLate && reason === null)) && savedTwoSided(db, jobId);
+    if (held !== binding || (!absent && !PROVES_OTHER.has(reason)) || !/^[0-9a-f]{64}$/.test(tx)
       || !claim || claim.operationId !== wireOperationId({ jobId: claim.jobId, seller, path })) return false;
     reports.push({ saved: { key: sha256Hex(canonicalize({ jobId, binding, tx })) }, claim, reason: reason ?? ABSENT_IN_WINDOW });
     hashes.add(tx);

@@ -1,3 +1,4 @@
+import { handoff, nativeTerms, partyCheck, vettedProtocol } from './two-sided-order.mjs';
 import { nativePaymentContent, nodeInclusionAnswer, nodeTransactionAnswer, signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { withTransaction } from '../../src/dacs/transfer-record.mjs';
 import { releaseNetworkInfo } from './network-info.mjs';
@@ -22,7 +23,6 @@ const { CANCELLED_FAILED, bindPaymentLane, registerPaymentLane, paymentLaneHeld 
 const { bindPaymentReader, paymentReading, paymentRelease } = await import('../../src/dacs/payment-inclusion.mjs');
 const { createPurchaseService, PURCHASE_RAIL } = await import('../../src/purchases.mjs');
 const { createProtocolPurchases, registerPlanFlightReader, OFFLINE_AGREEMENT_MODE } = await import('../../src/dacs/protocol-purchases.mjs');
-const { NATIVE_AGREEMENT_PAYMENT } = await import('../../src/dacs/native-agreement-payment-consumer.mjs');
 
 const defaultWallet = '1'.repeat(64);
 export { defaultWallet as wallet };
@@ -36,7 +36,7 @@ export function checkpoint(height, hash = block(height).hash, refreshBlocks = []
   ])).digest('hex');
   return { height, hash, genesisHash, refreshBlocks, digest };
 }
-const { createProvenUnpaid, HANDED_TO_WALLET, NO_PAYMENT_REQUEST } = await import('../../src/dacs/unpaid-closing.mjs');
+const { createProvenUnpaid, NO_PAYMENT_REQUEST } = await import('../../src/dacs/unpaid-closing.mjs');
 const no = () => false;
 const network = 'testnet', accountId = 'account';
 const { binding: { profile: wireProfile } } = await bindFixture();
@@ -52,7 +52,7 @@ function agreementFor(from) {
 }
 
 export function world(t, path, cut = () => {}, amountOs = '100', failureSigner) {
-  const db = openDatabase(join(path, 'orders.sqlite'));
+  const db = openDatabase(join(path, 'orders.sqlite'), { twoSided: true });
   const journal = new DatabaseSync(join(path, 'lane.sqlite'));
   t?.after(() => { db.close(); journal.close(); });
   db.exec("INSERT OR IGNORE INTO accounts VALUES ('account','issuer','subject',NULL,'now')");
@@ -70,9 +70,9 @@ export function world(t, path, cut = () => {}, amountOs = '100', failureSigner) 
   const wallet = failureSigner?.address ?? failedBody()?.content.from ?? defaultWallet;
   const admission = payOrder(db, accountId);
   const stats = { reads: 0, proofs: [], nonce: 0, completion: 0, continuation: 0, warnings: [] };
-  const source = {};
+  const source = {}, logged = [];
   const protocol = {
-    available: true, vetStep() {}, usePaymentClock() {}, supportsMode: () => true, prepareTerms: () => ({ terms: { wireProfile }, state: { stage: 'identity' } }),
+    available: true, ...vettedProtocol, usePaymentClock() {}, supportsMode: () => true, prepareTerms: () => ({ terms: { wireProfile }, state: { stage: 'identity', paymentRequest: NO_PAYMENT_REQUEST } }),
     recheck: op => { stats.continuation++; return op; },
     countersignRequest: () => { stats.completion++; return {}; },
     countersign: op => { stats.completion++; return op; },
@@ -115,7 +115,7 @@ export function world(t, path, cut = () => {}, amountOs = '100', failureSigner) 
   const proofs = createPaymentProofs({
     db, ops, coordinates, transaction: store.transaction, protocol, checks, read, hostStop: { assert: assertOpen },
     blockers: (address, except) => coordinates.unresolvedForSender(address, except, ['payment_handoff', 'payment_uncertain']),
-    assertPurchaseOpen: assertOpen, logger: { warn: (code, info) => stats.warnings.push([code, info.reason]) },
+    assertPurchaseOpen: assertOpen, logger: { warn: (code, info) => { logged.push(info); stats.warnings.push([code, info.reason]); } },
   });
 
   function approved(key, address = wallet, two = true, walletAnchor = null) {
@@ -124,8 +124,7 @@ export function world(t, path, cut = () => {}, amountOs = '100', failureSigner) 
     const terms = {
       approvalExpiresAt: expiresAt, network, rail: PURCHASE_RAIL, listing, domain: { network, rail: PURCHASE_RAIL, chainIdentity, mode: 'public-chain-read' },
       buyer: { accountId, wallet: address }, seller: { payee, claim: seller }, price: { amountOs },
-      protocol: { jobId, wireProfile, profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', nativePayment: NATIVE_AGREEMENT_PAYMENT,
-        sellerAgreementProjection: 'public-signed-create', ...(two ? { partyCheck: 'two-sided' } : {}) },
+      protocol: { jobId, wireProfile, ...nativeTerms, ...(two && partyCheck) },
     };
     const state = { protocol: walletAnchor ? { stage: 'agreement-signing', walletAnchor } : { stage: 'seller-committed', paymentRequest: NO_PAYMENT_REQUEST, agreement: { ...agreementFor(address), artifact: { terms: { deadline: Date.parse(expiresAt) } } }, commitment: {} } };
     if (two) admission.seed(terms, state, Date.now());
@@ -143,8 +142,7 @@ export function world(t, path, cut = () => {}, amountOs = '100', failureSigner) 
     if (!handedOff) store.transaction(db, () => {
       coordinates.save({ operationId: id, kind: 'dem-transfer', network, from: address, target: payee, amountOs, nonceFence: 5, expectedNonce: 6, payload: {} });
       // The purchase service marks the order in the same step as the handoff.
-      ops.transition(id, 'approved', 'payment_handoff', { data: { proofStart: checkpoint(height) },
-        state: { protocol: { ...get(id).state.protocol, paymentRequest: HANDED_TO_WALLET } } });
+      ops.transition(id, 'approved', 'payment_handoff', handoff(get(id), { proofStart: checkpoint(height) }));
     });
     cut('handoff');
     put(lane(address), row);
@@ -229,7 +227,7 @@ export function world(t, path, cut = () => {}, amountOs = '100', failureSigner) 
   }
   const prepare = key => ({ ...request(wallet), accountId, idempotencyKey: key });
   const look = id => { proofs.lookForProof(get(id)); return proofs.afterProof({ operation: get(id) }); };
-  return { db, ops, store, protocol, coordinates, event, get, stats, proofs, checks, seed, approved, state, look, service, args, prepare,
+  return { db, ops, store, protocol, coordinates, event, get, stats, logged, proofs, checks, seed, approved, state, look, service, args, prepare,
     failedTransaction, prepareNext, sendNext, journal, allowFailedCancel, allowUnissuedCancel, refusals: id => readRow(id)?.saves,
     writes: () => readRow(lane(wallet))?.saves, held: () => paymentLaneHeld(source, wallet, 6) };
 }

@@ -1,8 +1,9 @@
+await import('../../../test/wire/privateProfile.mjs');
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { dirname } from 'node:path';
-import { settlement } from './helpers/settlement-readback.mjs';
-import { world } from './helpers/payment-proof-world.mjs';
+const { settlement } = await import('./helpers/settlement-readback.mjs');
+const { world } = await import('./helpers/payment-proof-world.mjs');
 
 const { paymentReceipts } = await import('../src/dacs/purchase-completion.mjs');
 

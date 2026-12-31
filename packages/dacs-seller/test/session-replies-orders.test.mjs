@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
-import { withDatabase } from './helpers/delegated-custody-fixture.mjs';
-import { beginWorld, jobOf } from './helpers/delegated-session-routes-world.mjs';
 import { FIXTURE_PROFILE, PUBLIC_PROFILE } from './helpers/wire-authority-fixture.mjs';
+// Load the restart reader before linking any seller modules.
+await import('./helpers/order-revisions.mjs');
+const { withDatabase } = await import('./helpers/delegated-custody-fixture.mjs');
+const { beginWorld, jobOf } = await import('./helpers/delegated-session-routes-world.mjs');
 
 test('the delegated host exposes replies only for its own saved two-sided order', async t => {
   const w = await beginWorld(t);

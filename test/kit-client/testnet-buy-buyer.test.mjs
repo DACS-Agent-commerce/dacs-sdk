@@ -10,10 +10,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PassThrough } from 'node:stream';
-import { contentHash } from '@kynesyslabs/dacs';
+import { DACS_STANDARD_PIN, contentHash } from '@kynesyslabs/dacs';
+import { PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION } from '@kynesyslabs/dacs/ingress/v1';
 import * as wire from '@kynesyslabs/dacs/wire';
-import { OFFLINE_AGREEMENT_MODE, PAID_WRITE_FEE_CEILING_OS, canonicalize, createAuthorityReader, createCoordinateStore, createDevnetNativeCommitmentCapability,
-  createNativePaymentEvidenceConsumer, createPurchaseService, createSourceDemoSellerTransport } from '@kynesyslabs/dacs-client';
+import { OFFLINE_AGREEMENT_MODE, PAID_WRITE_FEE_CEILING_OS, TWO_SIDED_PURCHASE_SCHEMA, canonicalize, createAuthorityReader, createCoordinateStore, createDevnetNativeCommitmentCapability,
+  createNativePaymentEvidenceConsumer, createProtocolPurchases, createPurchaseService, createSourceDemoSellerTransport } from '@kynesyslabs/dacs-client';
 import { DEVNET_DELIVERY_POLICY, DEVNET_SETTLEMENT_POLICY } from '@kynesyslabs/dacs-client/node-wallet';
 import { TP1_DELIVERY_SOURCE_OPTIONS, createDevnetDeliveryTransport } from '@kynesyslabs/dacs-client/wallet/devnet-delivery-transport';
 import { createAuthenticatedReceiptReader } from '@kynesyslabs/dacs-client/dacs/sr2-receipts';
@@ -26,6 +27,7 @@ import { BUYER, SELLER, SESSION, bindWireProfile } from './fixtures.mjs';
 import { protocolSupport } from '../../packages/dacs-client/src/dacs/purchase-protocol.mjs';
 import { buildNativeTransferPayload, payloadHash } from '../../packages/dacs-client/src/dacs/wallet-transactions.mjs';
 import { journalOf } from '../../packages/dacs-client/src/dacs/protocol-purchases.mjs';
+import { createTwoSidedVet } from '../../packages/dacs-client/src/dacs/two-sided-vet.mjs';
 import { timeForPayment } from '../../packages/dacs-client/test/helpers/payment-time.mjs';
 import { fixtureListing } from '../../packages/dacs-client/test/fixtures/listings.mjs';
 import { LOCAL } from '../../packages/dacs-client/test/fixtures/tp1-authority-reader.mjs';
@@ -308,16 +310,43 @@ test('a real passive-only purchase service built through the client entry is acc
   assert.deepEqual(chain.reads, [PAYMENT_HASH]);
 });
 
-test('the readback method list equals the own function members of a real passive-only service built through the client entry, includes nativePaymentLaneRead and holds none of the active-only members', async (t) => {
+test('the readback method list equals the union of real ordinary and two-sided passive-only services, includes nativePaymentLaneRead and holds none of the active-only members', async (t) => {
   const state = await openState(t, await stateRoot(t), 'buy');
-  const passive = await purchaseService(state, passiveChain(null), { passiveOnly: true });
-  const active = await purchaseService(state, passiveChain(null), { feeCeilingOs: PAID_WRITE_FEE_CEILING_OS });
+  const twoSidedState = await openState(t, await stateRoot(t), 'buy');
+  twoSidedState.db.exec('ALTER TABLE operations ADD COLUMN vet_operation_id TEXT');
+  twoSidedState.db.exec(TWO_SIDED_PURCHASE_SCHEMA);
+  const chain = passiveChain(null);
+  const binding = await bindWireProfile();
+  const unused = () => { throw new Error('unexpected passive call'); };
+  const twoSidedVet = createTwoSidedVet({
+    accountId: `local:${BUYER.address}`, ownList: { read: unused }, registry: unused, credentials: { read: unused },
+    requirementFor: unused, write: unused, signatures: { verify: unused, resolvePublicKey: unused },
+    replies: unused, records: { fetch: unused }, clock: () => ({ now: EPOCH, uncertainty: 0 }),
+    currentProfile: { base: DACS_STANDARD_PIN, revision: PHASE1_PROFILE_REVISION, modules: PHASE1_MODULE_VERSIONS },
+  });
+  const twoSidedProtocol = createProtocolPurchases({
+    db: twoSidedState.db, ops: twoSidedState.ops, coordinates: createCoordinateStore({ db: twoSidedState.db, now: () => EPOCH }),
+    store: twoSidedState.store, chain, admission: { binding, currentLocal: () => ({ ...LOCAL }) },
+    passiveOnly: true, dacsProtocol: { twoSidedVet }, now: () => EPOCH,
+  });
+  const passive = await purchaseService(state, chain, { passiveOnly: true });
+  const twoSidedPassive = await purchaseService(twoSidedState, chain, { passiveOnly: true, protocol: twoSidedProtocol });
+  const active = await purchaseService(state, chain, { feeCeilingOs: PAID_WRITE_FEE_CEILING_OS });
+  const ordinaryMembers = ownFunctionMembers(passive);
+  const twoSidedMembers = ownFunctionMembers(twoSidedPassive);
+  const union = [...new Set([...ordinaryMembers, ...twoSidedMembers])].sort();
   assert.ok(Object.isFrozen(READBACK_PASSIVE_METHODS));
-  assert.deepEqual([...READBACK_PASSIVE_METHODS].sort(), ownFunctionMembers(passive));
+  assert.deepEqual([...READBACK_PASSIVE_METHODS].sort(), union);
   assert.ok(READBACK_PASSIVE_METHODS.includes('nativePaymentLaneRead'));
-  const activeOnly = ownFunctionMembers(active).filter((name) => !ownFunctionMembers(passive).includes(name));
-  assert.ok(activeOnly.includes('prepare') && activeOnly.includes('reportWalletResult'));
-  assert.deepEqual(READBACK_PASSIVE_METHODS.filter((name) => activeOnly.includes(name)), []);
+  assert.ok(twoSidedMembers.includes('readApprovalPrompt') && twoSidedMembers.includes('readSavedDelivery'));
+  assert.ok(!ordinaryMembers.includes('readApprovalPrompt') && !ordinaryMembers.includes('readSavedDelivery'));
+  const ordinaryActiveOnly = ownFunctionMembers(active).filter((name) => !ordinaryMembers.includes(name));
+  const twoSidedActiveOnly = ownFunctionMembers(active).filter((name) => !twoSidedMembers.includes(name));
+  assert.ok(ordinaryActiveOnly.includes('prepare') && ordinaryActiveOnly.includes('reportWalletResult'));
+  assert.ok(twoSidedActiveOnly.includes('prepare') && twoSidedActiveOnly.includes('reportWalletResult'));
+  assert.deepEqual(ordinaryMembers.filter((name) => ordinaryActiveOnly.includes(name)), []);
+  assert.deepEqual(twoSidedMembers.filter((name) => twoSidedActiveOnly.includes(name)), []);
+  assert.deepEqual(READBACK_PASSIVE_METHODS.filter((name) => ownFunctionMembers(active).filter((m) => !union.includes(m)).includes(name)), []);
 });
 
 test('regression coverage: a wrong token, account or operation refuses before a passive read, and the original tuple reaches the injected reader', async (t) => {
@@ -649,7 +678,7 @@ async function seedPreparedPurchase(world, { preparedAt = new Date(READBACK_NOW)
     .run(accountId, 'local-wallet', world.buyerAddress, at);
   db.prepare(`INSERT INTO operations (id, account_id, kind, idempotency_key, request_hash, status, subject_id, terms, terms_hash, state,
       handoff_token_hash, expires_at, created_at, updated_at, handoff_expires_at, job_id)
-    VALUES (?, ?, 'purchase', 'TEST-seed-key', 'TEST-request-hash', 'agreement_pending', NULL, ?, ?, '{"protocol":{"stage":"prepared"}}', ?, ?, ?, ?, ?, ?)`)
+    VALUES (?, ?, 'purchase', 'TEST-seed-key', 'TEST-request-hash', 'agreement_pending', NULL, ?, ?, '{"protocol":{"stage":"identity"}}', ?, ?, ?, ?, ?, ?)`)
     .run(SEED_OPERATION_ID, accountId, JSON.stringify(terms), contentHash(terms), tokenHash, new Date(READBACK_NOW + 3_600_000).toISOString(), at, at, new Date(READBACK_NOW + 900_000).toISOString(), jobId);
   db.close();
   return { accountId, operationId: SEED_OPERATION_ID, token };
@@ -1006,8 +1035,9 @@ test('the buyer passive service exposes only the passive readers and opens witho
   await fs.rename(world.keystore, moved);
   try {
     const passive = world.buyer.openPassiveService();
-    assert.deepEqual(ownFunctionMembers(passive).sort(), [...READBACK_PASSIVE_METHODS].sort());
-    assert.ok(READBACK_PASSIVE_METHODS.every((name) => typeof passive[name] === 'function'));
+    const ordinary = ['nativePaymentLaneRead', 'planRunning', 'portalEvidence', 'portalOperation', 'status', 'verifyDeal', 'verifyDealPassive'];
+    assert.deepEqual(ownFunctionMembers(passive), ordinary);
+    assert.ok(ordinary.every((name) => typeof passive[name] === 'function'));
   } finally {
     await fs.rename(moved, world.keystore);
   }
@@ -1119,8 +1149,11 @@ test('a state directory with a tableless or empty purchase database opens for a 
 });
 
 test('resume initializes purchase schema after zero or any partial subset of schema statements and refuses unknown, non-prefix or corrupt stores', async (t) => {
-  const { PURCHASE_STATE_SCHEMA } = await import('@kynesyslabs/dacs-client');
-  const statements = PURCHASE_STATE_SCHEMA.split(';').map((s) => s.trim()).filter(Boolean);
+  const { PURCHASE_STATE_SCHEMA, TWO_SIDED_PURCHASE_SCHEMA } = await import('@kynesyslabs/dacs-client');
+  const split = (sql) => sql.split(';').map((s) => s.trim()).filter(Boolean);
+  assert.equal(split(PURCHASE_STATE_SCHEMA).length, 12);
+  // The first twelve statements of a two-sided store are the ordinary ones, so each prefix of either kind is opened here.
+  const statements = split(TWO_SIDED_PURCHASE_SCHEMA);
   assert.equal(statements.findIndex(sql => sql.includes('CREATE TABLE IF NOT EXISTS directed_vet_rows')), 12);
   assert.equal(statements.length, 22);
   const policy = validatePurchasePolicy({ ...POLICY_CONFIG });
@@ -1135,13 +1168,15 @@ test('resume initializes purchase schema after zero or any partial subset of sch
     try {
       assert.equal(state.emptyPurchase, true, `prefix ${count} opens as empty`);
       const tables = state.db.prepare("SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all().map((row) => row.name);
-      for (const required of ['accounts', 'challenges', 'operations', 'operation_events', 'approvals', 'write_coordinates', 'wallet_nonce_consumptions',
-        'directed_vet_rows', 'identity_challenges', 'identity_refusals', 'credential_reads', 'credential_passes', 'checked_blocks', 'own_list', 'credential_ages']) {
+      for (const required of ['accounts', 'challenges', 'operations', 'operation_events', 'approvals', 'write_coordinates', 'wallet_nonce_consumptions']) {
         assert.ok(tables.includes(required), `prefix ${count} created ${required}`);
       }
       const indexes = state.db.prepare("SELECT name FROM main.sqlite_schema WHERE type = 'index' AND name NOT LIKE 'sqlite_%'").all().map((row) => row.name);
       assert.equal(indexes.filter(name => !name.startsWith('identity_')).length, 5);
-      assert.equal(indexes.length, 7, `prefix ${count} created all schema indexes`);
+      if (count <= 12) {
+        assert.equal(tables.length, 7, `prefix ${count} created only the ordinary tables`);
+        assert.equal(indexes.length, 5, `prefix ${count} created only the ordinary indexes`);
+      }
     } finally {
       state.close();
     }
@@ -1232,9 +1267,23 @@ test('an empty purchase store is refused without modifying the wallet journal wh
 });
 
 test('the composed buyer refuses a transfer without handoff time before reading the approval', async (t) => {
-  const world = await composedBuyer(t), before = signedOrSent(world.node);
-  const result = await world.buyer.wallet.request(paidTransfer(world), { agreedAmountOs: PRICE_OS });
-  assert.equal(result.success, false);
-  assert.equal(result.error.code, 'pay_time_over');
-  assert.deepEqual(signedOrSent(world.node), before);
+  const world = await composedBuyer(t), before = signedOrSent(world.node), request = paidTransfer(world);
+  const refused = async () => {
+    const result = await world.buyer.wallet.request(request, { agreedAmountOs: PRICE_OS });
+    assert.equal(result.success, false);
+    assert.deepEqual(signedOrSent(world.node), before);
+    return result.error.code;
+  };
+  // The payment clock belongs to two-sided orders. Without one the wallet answers as in Phase 0.
+  assert.equal(await refused(), 'approval_unreadable');
+  await seedPreparedPurchase(world);
+  const db = new DatabaseSync(join(world.dir, 'purchases.sqlite'));
+  try {
+    const { terms: text } = db.prepare('SELECT terms FROM operations WHERE id = ?').get(SEED_OPERATION_ID), terms = JSON.parse(text);
+    terms.protocol.partyCheck = 'two-sided';
+    db.prepare("UPDATE operations SET status = 'payment_handoff', terms = ?, terms_hash = ? WHERE id = ?").run(JSON.stringify(terms), contentHash(terms), SEED_OPERATION_ID);
+    createCoordinateStore({ db }).save({ operationId: SEED_OPERATION_ID, kind: 'dem-transfer', network: DOMAIN.network, from: world.buyer.walletAddress,
+      nonceFence: world.node.nonce, expectedNonce: world.node.nonce + 1, target: PAYEE, amountOs: PRICE_OS, payload: request.params[0] });
+  } finally { db.close(); }
+  assert.equal(await refused(), 'pay_time_over');
 });

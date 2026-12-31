@@ -171,7 +171,7 @@ charging.
 Retained accounting rows count against maxRecords; issued challenges count against maxChallenges and context records against maxContextRecords. An accounting row stops
 counting after its request retention window unless it is still reserving or, while the job is not retired, it is neither
 refused nor preceded by a settled row (state `new`, `recover` or `completed`) of its job and route with a lower nonce key; once the job has been retired (it has ended, all its work is finished and its
-retention windows have passed) every expired row except a reserving one stops counting. Reservation and hold records remain durable when they stop counting, except the reservation rows of a proven unpaid order, which its line replaces.
+retention windows have passed) every expired row stops counting, except a reserving one whose saved result does not show that its work never started. Reservation and hold records remain durable when they stop counting, except the reservation rows of a proven unpaid order, which its line replaces.
 
 Nonce retention covers the full minute, with at most 120 new rows per buyer per minute. Cached-effect retries and
 unknown-job state reads insert no rows. Expired completed and no-effect nonces can be reclaimed before new work; the

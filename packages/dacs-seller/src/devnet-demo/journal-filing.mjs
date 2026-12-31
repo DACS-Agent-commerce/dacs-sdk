@@ -1,19 +1,22 @@
-// Files the journal rows of delivered orders. Both journals keep their original rows. One commit in the transport journal names the
-// exact versions outside the active budget. An order that ended unpaid is never filed: unpaid-dispatch.mjs shortens its history.
+// Files the journal rows of delivered orders and of orders that ended unpaid. Both journals keep their original rows. One commit in the
+// transport journal names the exact versions outside the active budget. unpaid-dispatch.mjs can shorten an unpaid history before that.
 import { createRequire } from 'node:module';
 import { isDeepStrictEqual as same } from 'node:util';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
-import { EXECUTION_WINDOW_BLOCKS, windowVersion } from '@kynesyslabs/dacs/substrate';
+import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS, windowVersion } from '@kynesyslabs/dacs/substrate';
 import { DACS_SELLER_HTTP_PATHS as paths } from '@kynesyslabs/dacs/wire';
 import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { NATIVE_PAYMENT_EVIDENCE } from '../dacs/native-payment-evidence-consumer.mjs';
+import { savedTwoSided } from '../dacs/refused-payment-reports.mjs';
+import { retiredReports } from '../dacs/unpaid-order-line.mjs';
 import { unstartedOnly } from '../dacs/unstarted-reservations.mjs';
 import { commitmentKey } from './commitment-window.mjs';
 import { MAX_LISTING_CREATES, recoveryKeyOf, replacementIdOf } from './retained-create-recovery.mjs';
 import { signedHistoryReader } from './signed-judge.mjs';
 import { signedContentDebitOs } from './operator-approval.mjs';
-import { isReleasedRow } from './wallet-lane-hold.mjs';
+import { completeUnpaidProof } from './unpaid-commitment.mjs';
+import { isReleasedRow, retiredVet } from './wallet-lane-hold.mjs';
 
 const vet = 'CompositeVerificationRecord', commitment = 'FinalityCommitmentRecord';
 const delivery = 'Deliverable', evidence = 'SettlementEvidence';
@@ -34,6 +37,14 @@ const paidOrders = db => db.prepare(`SELECT r.job, a.record, o.agreement_hash,
     AND NOT EXISTS (SELECT 1 FROM kit_unpaid_order_lines WHERE jobId = r.job)
   GROUP BY r.job`);
 
+// A retired order that no payment names, or whose saved line holds its unpaid proof.
+const unpaidOrders = db => db.prepare(`SELECT r.job, a.record, o.agreement_hash, u.proof FROM kit_slot_retirements r
+  JOIN kit_terminal_closures t ON t.jobId = r.job JOIN kit_job_owners o ON o.job = r.job
+  JOIN kit_allocations a ON a.jobId = r.job LEFT JOIN kit_unpaid_order_lines u ON u.jobId = r.job
+  WHERE r.job_retired = 1 AND r.context_retired = 1 AND o.closed = 1 AND o.seller = ? AND a.state = 'released'
+    AND t.state = 'aborted-by-self' AND NOT EXISTS (SELECT 1 FROM peer_jobs WHERE job = r.job)
+    AND (u.jobId IS NOT NULL OR NOT EXISTS (SELECT 1 FROM kit_payment_transactions WHERE jobId = r.job))`);
+
 // A first late report is kept in the durable session after verification, without a wire reservation.
 function verifiedReport(db, agent, session, payment) {
   const { jobId, nativeEvidenceWork: { txHash, payerPayingKey, intake }, latePaymentReport: late } = session;
@@ -53,12 +64,35 @@ function verifiedReport(db, agent, session, payment) {
   return late.txHash;
 }
 
+const placesReturned = (allocation, job, seller) => check(allocation.jobId === job && allocation.seller === seller
+  && [paths.context, paths.proposals, paths.commitments, paths.payments].every(route => Object.hasOwn(allocation.slots, route))
+  && Object.values(allocation.slots).every(value => value === 'returned'));
+
+// Throws unless this order ended without a payment: its commitment was included and its line holds the complete unpaid proof, its
+// commitment is proven never to run, or it made none. A payment this seller holds or still works on keeps the order charged.
+export function unpaidOrder({ seller, agent, wireOperationView, commitmentEnded, db }, { job, record, agreement_hash: agreementHash, proof }) {
+  const session = agent.durableSessionOf(job), view = path => wireOperationView({ seller, jobId: job, path });
+  // An ordinary order that ended unpaid keeps its rows in the active budget, as in Phase 0.
+  check(session?.twoSidedProfile === true || Boolean(session?.proofStart) || savedTwoSided(db, job));
+  placesReturned(JSON.parse(record), job, seller);
+  const committed = view(paths.commitments), payment = view(paths.payments), kinds = [vet, vet], expected = new Map();
+  const expired = proof === null && commitmentEnded(job) === true, reports = proof !== null && retiredReports(db, job, seller);
+  check((payment.state === 'none' || (reports && payment.state === 'ended')) && !payment.delivered
+    && agent.holdsRecordedPayment(job) === false && agent.retainsPaymentWork(job) === false);
+  if (proof !== null) {
+    check(hash(proof) && reports !== false && committed.state === 'completed' && committed.outcome.status === 200 && session.jobId === job
+      && session.agreementHash === agreementHash && session.stage === 'committed' && session.settlementBound === false);
+    expected.set(commitment, session.commitment.anchorReceipt.transactionRef.value);
+  } else check(expired || (committed.state === 'none' && agent.retainsCommitmentWork(job) === false));
+  check(expired || ['none', 'completed'].includes(view(paths.commitmentSignature).state));
+  if (proof !== null || expired) kinds.push(commitment);
+  return { kinds, expected, seller, unpaid: true, proof };
+}
+
 // Read the stored payment answer and the authenticated session again. Throws unless the seller delivered this order in full.
 export function deliveredOrder({ seller, agent, wireOperationView, artifactKinds, db }, { job, record, agreement_hash: agreementHash, tx, reserving }) {
-  const allocation = JSON.parse(record), session = agent.durableSessionOf(job), view = path => wireOperationView({ seller, jobId: job, path });
-  check(allocation.jobId === job && allocation.seller === seller
-    && [paths.context, paths.proposals, paths.commitments, paths.payments].every(route => Object.hasOwn(allocation.slots, route))
-    && Object.values(allocation.slots).every(value => value === 'returned'));
+  const session = agent.durableSessionOf(job), view = path => wireOperationView({ seller, jobId: job, path });
+  placesReturned(JSON.parse(record), job, seller);
   // Only an unused signature route can still say 'reserving'. Recheck its startup proof against the live journal as retirement does.
   if (reserving) check(db.prepare('SELECT 1 FROM kit_job_holds WHERE jobId = ? AND seller = ?').get(job, seller)
     && unstartedOnly(db, job, target => target.path === paths.commitmentSignature ? wireOperationView(target) : null));
@@ -113,30 +147,54 @@ export function fullWindowEnd(row, reference) {
 const unresolved = line => line.openAttempt || (line.contextHold && !line.released)
   || (line.decision === 'approved' && (line.signAuthorized || line.held || (line.policy && line.reservationId)) && line.outcome === null);
 
-function collect(group, { kinds, expected, seller }, { native, artifacts, operations, signedByJob, readSigned, approvals }) {
+// The saved end of an unpaid order's CREATE that no receipt names: a commitment closed by its own window, or a withheld Vet.
+// Its block must follow the last block the CREATE could run in, and both journals must keep the same bytes under the same mark.
+function endedUnpaid({ id, row, intent, close, tx, reference, line }) {
+  const { content } = tx, kept = intent?.expiredCommitment ?? intent, block = close ? close.closingBlock : line.closingBlock;
+  const confirmed = kept?.storageWriteReferenceBlock ?? 0;
+  check(height(confirmed) && height(block.number) && hash(block.hash) && windowVersion(block.build.split(' ')[0])
+    && block.number >= Math.max(reference, confirmed) + EXECUTION_WINDOW_BLOCKS);
+  if (!close) return check(retiredVet(intent) && same(row.vetClose, intent.vetClose) && same(intent.withheldVet.signedTransaction, tx));
+  check(intent.stage === 'failed' && same(kept.signedTransaction, tx) && kept.hash === id && !kept.receipt
+    && (row.stage === 'expired' ? row.expiredCommitment.hash === id && same(intent.commitmentClose, close) && same(row.expiredCommitment.signedTransaction, tx)
+      : close.resolved === true && close.neverRuns === true)
+    && close.proven === true && !close.observed && !close.numberUsedBy && close.nonce === content.nonce && height(close.head) && close.head >= close.needed
+    && close.needed === block.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS + (close.sent ? 1 : 0));
+}
+
+function collect(group, { kinds, expected, seller, unpaid = false, proof = null }, { native, artifacts, operations, signedByJob, readSigned, approvals }) {
   const jobId = group[0].facts.input.artifact.jobId, hashes = new Set(), rows = [...group];
   const own = approvals.filter(line => line.jobId === jobId);
+  // An order can end after its first Vet. No other write of it may have been approved then.
+  if (unpaid && kinds.length === 2 && group.length === 1 && !own.some(line => line.decision === 'approved'
+    && line.request.content.logicalAddress !== group[0].facts.input.logicalAddress)) kinds.pop();
   check(group.length === kinds.length && !own.some(unresolved));
   for (const { key, facts: row } of group) {
     const { input, receipt, supersedes: prior } = row, { artifactKind: kind, logicalAddress } = input;
-    check(kinds.includes(kind) && row.stage === 'verified' && row.inputHash === digest(input) && input.writer === seller
-      && !row.expiredCommitment && !row.withheldVet && !row.commitmentClose && !row.vetClose && !row.unpaidClose?.digest
+    const close = unpaid && kind === commitment && !expected.has(kind) ? row.commitmentClose : null;
+    const gone = Boolean(close) || (unpaid && kind === vet && retiredVet(row)), current = close ? close.hash : row.hash;
+    if (gone) check(kinds.includes(kind) && !receipt && !row.signedProjection && row.inputHash === digest(input) && input.writer === seller);
+    else check(kinds.includes(kind) && row.stage === 'verified' && row.inputHash === digest(input) && input.writer === seller
+      && !row.expiredCommitment && !row.withheldVet && !row.commitmentClose && !row.vetClose
+      && (kind === commitment && proof !== null ? row.unpaidClose.digest === proof && hash(row.unpaidClose.scope)
+        && completeUnpaidProof(row.unpaidClose, row.unpaidClose.scope) && windowVersion(row.unpaidClose.closingBlock.build.split(' ')[0]) : !row.unpaidClose?.digest)
       && receipt.writer === seller && receipt.logicalAddress === logicalAddress && receipt.contentHash === contentHash(input.artifact)
       && receipt.transactionRef.value === row.hash && (kind === vet || expected.get(kind) === row.hash));
     kinds.splice(kinds.indexOf(kind), 1);
     const ledger = prior?.approvalHash;
     if (prior !== undefined) check(ledger !== undefined ? hash(ledger) && prior.earlier === undefined : Array.isArray(prior.earlier));
-    const chain = prior ? [...(prior.earlier ?? []), prior.hash, row.hash] : [row.hash];
+    const chain = prior ? [...(prior.earlier ?? []), prior.hash, current] : [current];
     check(chain.length <= MAX_LISTING_CREATES);
     for (const [index, id] of chain.entries()) {
       check(hash(id) && !hashes.has(id));
       hashes.add(id);
       // A CREATE that was signed and never sent has no transfer row. Its approval line holds its proof.
       const source = native.get(transfer + id), intent = source?.facts, unsent = ledger !== undefined && index === 0;
+      const ended = gone && id === current, bare = unsent || ended;
       const operation = index ? replacementIdOf(chain[index - 1]) : key, history = operations.get(operation);
-      const tx = unsent ? readSigned(history[0].facts) : intent.signedTransaction, { content } = tx, create = content.data[1];
-      const pins = unsent ? { ...content, pinVersion: history[0].facts.pinVersion } : intent.networkBinding;
-      check(id === tx.hash && (unsent || id === intent.hash && intent.nonce === content.nonce) && content.from === addressForClaim(seller)
+      const tx = bare ? readSigned(history[0].facts) : intent.signedTransaction, { content } = tx, create = content.data[1];
+      const pins = bare ? { ...content, pinVersion: history[0].facts.pinVersion } : intent.networkBinding;
+      check(id === tx.hash && (bare || id === intent.hash && intent.nonce === content.nonce) && content.from === addressForClaim(seller)
         && content.type === 'storageProgram' && create.metadata.artifactBinding.writer === seller
         && content.network === pins.network && content.chainIdentity === pins.chainIdentity && commitmentKey(content) === key
         && create.metadata.artifactKind === kind && create.metadata.artifactBinding.jobId === jobId
@@ -159,10 +217,16 @@ function collect(group, { kinds, expected, seller }, { native, artifacts, operat
         check(!source && height(block.number) && hash(block.hash) && windowVersion(block.build.split(' ')[0])
           && block.number >= reference + EXECUTION_WINDOW_BLOCKS
           && same(prior.transaction.content.data, content.data) && prior.transaction.content.nonce === content.nonce);
-      } else if (id !== row.hash) check(fullWindowEnd(intent, reference));
+      } else if (ended) {
+        const line = own.find(line => line.operationId === operation && line.neverRuns === true && line.outcome === 'released'
+          && line.referenceBlock === content.reference_block && signedContentDebitOs(content, line.request) !== null);
+        endedUnpaid({ id, row, intent, close, tx, reference, line });
+      } else if (id !== current) check(fullWindowEnd(intent, reference));
       else check(intent.stage === 'observed' && same(tx, row.signedProjection) && intent.receipt.hash === id
         && [...history, ...retries ?? []].some(item => /^(recovery-)?dispatch-acknowledged$/.test(item.facts.state)
-          || hash(intent.receipt.blockHash) && /^(recovery-)?dispatch-started$/.test(item.facts.state))
+          || hash(intent.receipt.blockHash) && /^(recovery-)?dispatch-started$/.test(item.facts.state)
+          || unpaid && item.facts.state === 'observed' && item.facts.audit.hash === id && item.facts.audit.outcome === 'included'
+            && item.facts.audit.nonce === content.nonce && item.facts.audit.blockNumber === intent.receipt.blockNumber)
         && (!row.signedTransaction || same(tx, row.signedTransaction)) && !intent.failure
         && intent.receipt.nonce === intent.nonce && height(intent.receipt.blockNumber)
         && String(intent.receipt.blockNumber) === receipt.blockRef.height);
@@ -222,13 +286,14 @@ function snapshot(db, journal) {
   return new Map(rows.map((row, i) => [row, saved[i].digest]));
 }
 
-/** Files every delivered order among the `unfiled` jobs whose rows are complete. Anything else stays charged; it signs and sends nothing. */
+/** Files every delivered or unpaid ended order among the `unfiled` jobs whose rows are complete. Anything else stays charged; it signs and sends nothing. */
 export function fileDeliveredOrders(source) {
   const { transportJournal, artifactJournal, held, filingApprovals, unfiled } = source;
   let transport, artifacts;
   try {
     if (!held()) return;
-    const orders = new Map(paidOrders(source.db).all(source.seller).filter(({ job }) => unfiled.has(job)).map(order => [order.job, order]));
+    const read = (statement, judge) => statement.all(source.seller).filter(({ job }) => unfiled.has(job)).map(order => [order.job, () => judge(source, order)]);
+    const orders = new Map([...read(paidOrders(source.db), deliveredOrder), ...read(unpaidOrders(source.db), unpaidOrder)]);
     if (!orders.size) return;
     const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
     transport = new DatabaseSync(transportJournal.path);
@@ -236,7 +301,7 @@ export function fileDeliveredOrders(source) {
     artifacts = new DatabaseSync(artifactJournal.path);
     const left = snapshot(transport, transportJournal), right = snapshot(artifacts, artifactJournal);
     const groups = completedGroups([...left.keys()], [...right.keys()], filingApprovals(),
-      job => orders.has(job) && deliveredOrder(source, orders.get(job)));
+      job => orders.get(job)?.());
     commitMembership(transport, groups, [[transportJournal.journalId, left], [artifactJournal.journalId, right]], held);
   } catch { /* Closing an uncommitted connection rolls back both lists. Admission reads the durable usage. */ }
   finally { artifacts?.close(); transport?.close(); }

@@ -15,8 +15,10 @@ function byteAnswer(sdk, { rule, input }) {
     const value = sdk.admitWireJson(bytes, sdk.MAX_INPUT_BYTES, "bad_json");
     return accepted(hash(sdk.canonicalize(value)));
   } catch (error) {
-    if (error instanceof sdk.WireError) return refused(error.cause.cause);
-    throw error;
+    if (!(error instanceof sdk.WireError)) throw error;
+    // An ordinary order keeps the reader's own error; the Phase 1 revision keeps the shared refusal made from it.
+    const { cause } = error;
+    return refused(cause instanceof sdk.RawJsonAdmissionError ? sdk.refusal(cause.code).error.cause : cause.cause);
   }
 }
 

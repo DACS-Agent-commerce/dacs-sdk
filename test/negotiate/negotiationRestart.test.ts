@@ -1,3 +1,4 @@
+import "../wire/private/revision.js";
 // A side of a negotiation is a real process here. It is killed after each of its steps and started again.
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -38,6 +39,7 @@ beforeAll(async () => {
   root = await mkdtemp(join(tmpdir(), "dacs-negotiation-"));
   built = await folder("built");
   buildNegotiationChild(built);
+  await writeFile(join(built, "src/wire/revision.js"), "export const phaseOneWire = true;");
 }, PROCESS_TIMEOUT_MS);
 afterAll(() => rm(root, { recursive: true, force: true }));
 

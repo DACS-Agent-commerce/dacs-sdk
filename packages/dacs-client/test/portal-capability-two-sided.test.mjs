@@ -10,21 +10,21 @@ import { emptyWalletChecks, NO_PAYMENT_REQUEST } from './helpers/unpaid-world.mj
 import { createPurchaseService } from '../src/purchases.mjs';
 import { createSqlitePurchaseStore } from '../src/seams/purchase-store-not-wired.mjs';
 import { createCoordinateStore } from '../src/dacs/wallet-transactions.mjs';
-import { PURCHASE_STATE_SCHEMA } from '../src/purchase-state-schema.mjs';
+
 import { openDatabase } from './helpers/purchase-integrity-database.mjs';
 import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
 
 const WALL = Date.parse('2030-01-01T00:00:00.000Z');
 const LIFETIME = '2040-01-01T00:00:00.000Z';
 const WALLET = '0x' + 'a'.repeat(64), HASH = '1'.repeat(64);
-const METHODS = ['portalOperation', 'portalEvidence', 'protocolRecheck'];
+
 const tokenHash = token => createHash('sha256').update(`dacs-handoff-hash:${token}`).digest('hex');
 const denial = { code: 'not_found', message: 'unknown or invalid approval link' };
 
 // Provision only with valid clocks; the service clock is independently mutable.
 function fixture(t, { path = ':memory:' } = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: WALL });
-  const db = openDatabase(path), store = createSqlitePurchaseStore();
+  const db = openDatabase(path, { twoSided: true }), store = createSqlitePurchaseStore();
   t.after(() => db.close());
   let businessClock = WALL, lookup = null, refusal = null;
   const calls = { lookup: 0, coordinates: 0, readback: 0 };
@@ -81,12 +81,6 @@ async function positive(w, method) {
   const value = await w.run(method);
   assert.ok(value);
   if (method === 'protocolRecheck') assert.equal(value.verification.outcome, 'readback_only');
-}
-
-async function refused(w, method, id = w.op.id, token = w.token) {
-  const before = { ...w.calls };
-  await assert.rejects(async () => w.run(method, id, token), denial);
-  assert.deepEqual(w.calls, before, 'denied before host lookup, coordinates or readback');
 }
 
 for (const status of ['awaiting_approval', 'agreement_pending']) {

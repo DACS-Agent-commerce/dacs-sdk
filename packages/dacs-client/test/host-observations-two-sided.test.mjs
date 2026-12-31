@@ -2,20 +2,18 @@ import { confirmedBody } from './helpers/transfer-answers.mjs';
 import { withTransaction } from '../src/dacs/transfer-record.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
-import { createPayDemSellerObserver } from '@kynesyslabs/dacs/seller';
+
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
 
 // These cases run with purchase actions held, set through the test seam, whatever the shipped constant says.
 installPurchaseAdmissionHook();
 (await loadAdmissionDouble()).setPurchaseAdmission('held');
 const { createPublicPurchaseService } = await import('../src/purchases.mjs');
-const { createDeliveryDeadlineWatch } = await import('../src/dacs/delivery-deadline-watch.mjs');
-const { PURCHASE_STATE_SCHEMA } = await import('../src/purchase-state-schema.mjs');
+
 const { createCoordinateStore } = await import('../src/dacs/wallet-transactions.mjs');
 const { createProtocolPurchases } = await import('../src/dacs/protocol-purchases.mjs');
 const { createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
-const { createDemosChainReader, OS_INTEGER } = await import('../src/dacs/chain.mjs');
+
 const { createPurchaseService, BLOCKS_PURCHASE } = await import('../src/purchases.mjs');
 const { openDatabase } = await import('./helpers/purchase-integrity-database.mjs');
 const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
@@ -27,9 +25,9 @@ const CHAIN = wireProfile.chainIdentity;
 const HASH = '1'.repeat(64), WALLET = '0x' + 'a'.repeat(64), PAYEE = '0x' + '7'.repeat(64);
 const INCLUDED = { status: 'included', txHash: HASH, payer: WALLET, payee: PAYEE, amountOs: '2500000000', blockNumber: 10 };
 // What a purchase keeps of it: also that the transfer ran, and the account number its body used.
-const PROJECTED = { ...INCLUDED, execution: 'executed', nonce: 7 };
+
 function world(t, observation, { native = false, handoff = false, payment = INCLUDED, config = {}, observer = 'TEST-host-reader', buyerRefusal = null, buyerAccess = null, signingAddress = payment.payer, publicApi = false, now = () => 1700000000000 } = {}) {
-  const db = openDatabase(':memory:'), store = createSqlitePurchaseStore();
+  const db = openDatabase(':memory:', { twoSided: true }), store = createSqlitePurchaseStore();
   t.after(() => db.close());
   const ops = createOperationStore({ db, handoffSecret: 'TEST-'.repeat(8), now }), coordinates = createCoordinateStore({ db, now });
   db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer', 'TEST', 'TEST-buyer', new Date(now()).toISOString());
@@ -69,32 +67,8 @@ function world(t, observation, { native = false, handoff = false, payment = INCL
     verify: () => purchases.verifyDeal({ accountId: op.accountId, operationId: op.id, token: ops.handoffTokenFor(op.id) }) };
 }
 
-function assertRetryable(w, result) {
-  assert.equal(result.verification.outcome, 'invalid_observation');
-  assert.equal(result.operation.status, 'broadcast_reported');
-  assert.equal(w.coordinates.get(w.op.id).reportedTxHash, HASH);
-  assert.ok(!w.coordinates.get(w.op.id).verifiedAt);
-  assert.equal(w.consumed(), 0);
-  assert.equal(w.bodyReads(), 0);
-  assert.doesNotThrow(() => JSON.stringify(result));
-}
-
 const WRONG_AMOUNT = { ...INCLUDED, amountOs: '1' };
 const blocksWallet = w => w.coordinates.unresolvedForSender(WALLET, '', BLOCKS_PURCHASE).some(pending => pending.operationId === w.op.id);
-
-const PAYMENT_HASH = '2'.repeat(64);
-const reportedAgain = w => w.purchases.verifyDeal({ accountId: w.op.accountId, operationId: w.op.id, txHash: HASH });
-
-const rejectionCases = [
-  ['null', null, 'chain reader failed'], ['undefined', undefined, 'chain reader failed'],
-  ['string', 'TEST-reader-failed', 'TEST-reader-failed'],
-  ['long Error', new Error('TEST-long-'.repeat(100)), 'TEST-long-'.repeat(100).slice(0, 240)],
-  ['null prototype', Object.create(null), 'chain reader failed'],
-  ['message getter', Object.defineProperty({}, 'message', { get() { assert.fail('message getter called'); } }), 'chain reader failed'],
-  ['empty string', '', 'chain reader failed'], ['empty Error', new Error(''), 'chain reader failed'],
-  ['blank string', ' \n\t', 'chain reader failed'], ['padded Error', new Error(' TEST-reader-down '), ' TEST-reader-down '],
-  ['blank within the cap', ' '.repeat(240) + 'TEST-past-the-cap', 'chain reader failed'],
-];
 
 const DIAGNOSTIC_TIME = 1700000000000;
 // Keep capability wall time aligned with valid provisioning, independently of
@@ -104,9 +78,7 @@ function diagnosticWorld(t, observation, options = {}) {
   return world(t, observation, options);
 }
 
-
-const { buyer, signText, signedWrite, walletContent, emptyWalletChecks, NO_PAYMENT_REQUEST, HANDED_TO_WALLET } = await import('./helpers/unpaid-world.mjs');
-
+const { HANDED_TO_WALLET } = await import('./helpers/unpaid-world.mjs');
 
 test('a different amount keeps the wallet blocked with the account setting', async t => {
   const w = world(t, WRONG_AMOUNT, { config: { nonceSlotProof: 'account' } });
@@ -122,7 +94,7 @@ test('a different amount keeps the wallet blocked with the account setting', asy
 
 test('closed buyer access keeps an elapsed purchase without coordinates open unless absence of handoff is proven', async t => {
   const refusal = Object.assign(new Error('TEST-closed'), { code: 'buyer_access_closed' });
-  const w = diagnosticWorld(t, INCLUDED, { publicApi: true, buyerRefusal: refusal, approval: { status: 'awaiting_approval', expiresAt: 0 } });
+  const w = diagnosticWorld(t, INCLUDED, { publicApi: true, buyerRefusal: refusal, handoff: true });
   for (const [status, paymentRequest] of [['awaiting_approval', undefined], ['awaiting_approval', HANDED_TO_WALLET], ['payment_handoff', HANDED_TO_WALLET]]) {
     w.db.prepare('UPDATE operations SET status=?, state=? WHERE id=?').run(status, JSON.stringify({ protocol: { paymentRequest } }), w.op.id);
     const before = w.snapshot();

@@ -60,16 +60,26 @@ export function approvalWindowElapsed(operation, now, unpaid = false) {
   return Date.parse(operation.expiresAt) <= expiryClock(now);
 }
 
-// Only the saved order chooses the check. A damaged marker or leftover vet
-// terms must never turn a two-sided order into an ordinary one.
+// Only the saved order chooses the check. Leftover terms or state of the
+// two-sided check must never turn a two-sided order into an ordinary one.
+// Another marker value alone, as an older version could save, is ordinary.
 export function twoSidedOrder(operation) {
   const protocol = operation.terms?.protocol;
   if (protocol?.partyCheck === 'two-sided') return true;
-  if (protocol && ['partyCheck', 'requirementHash', 'credentialLimits'].some(key => Object.hasOwn(protocol, key))
+  if (protocol && ['requirementHash', 'credentialLimits'].some(key => Object.hasOwn(protocol, key))
     || operation.state?.protocol?.vet !== undefined) {
     throw new OperationError('unresolved_payment', 'The saved party check cannot be read.');
   }
   return false;
+}
+
+/** The kind of an order at a step that hands out a payment: any other marker value is refused there. */
+export function paymentOrderKind(operation) {
+  const protocol = operation.terms?.protocol;
+  if (protocol && Object.hasOwn(protocol, 'partyCheck') && protocol.partyCheck !== 'two-sided') {
+    throw new OperationError('unresolved_payment', 'The saved party check cannot be read.');
+  }
+  return twoSidedOrder(operation);
 }
 
 /** Saves the expiry of an operation whose approval window has passed and returns it; any other operation is returned as it is. */

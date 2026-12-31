@@ -4,12 +4,14 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
-import { testEffectBoundary } from './helpers/agent-signing.mjs';
-import { jobOf, PIN } from './helpers/delegated-custody-fixture.mjs';
-import { seller, sessionAnswerWorld } from './helpers/session-answer-world.mjs';
 import { FIXTURE_PROFILE, PUBLIC_PROFILE } from './helpers/wire-authority-fixture.mjs';
-import { createWireContext } from '../src/dacs/seller-wire-requests.mjs';
-import { createSellerHttpHandler } from '../src/dacs/seller-http.mjs';
+// Load the restart reader before linking any seller modules.
+await import('./helpers/order-revisions.mjs');
+const { testEffectBoundary } = await import('./helpers/agent-signing.mjs');
+const { jobOf, PIN } = await import('./helpers/delegated-custody-fixture.mjs');
+const { seller, sessionAnswerWorld } = await import('./helpers/session-answer-world.mjs');
+const { createWireContext } = await import('../src/dacs/seller-wire-requests.mjs');
+const { createSellerHttpHandler } = await import('../src/dacs/seller-http.mjs');
 
 test('HTTP dispatch withholds the replies handler from ordinary orders in a mixed store', async t => {
   const calls = [];

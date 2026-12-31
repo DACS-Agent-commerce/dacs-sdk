@@ -30,6 +30,7 @@ test('npm pack ships every package entry point, their reviewed import closure an
   assert.ok(files.includes('src/drive-completed-public-purchase.mjs'));
   for (const path of files) {
     if (path === 'src/public/portal/embedded-wallet/sdk-provider.mjs') continue; // the session's one reviewed portal module
+    if (['src/public/ingress/check.mjs', 'src/public/ingress/network.mjs'].includes(path)) continue; // the reviewed checks of a peer's answers
     assert.doesNotMatch(path, /(?:^|\/)(?:public|portal|portal-intent|config|seller-agent|seller-durable-state|switch-files|FIX-REPORT|\.fix-tmp|\.rr-tmp|\.stack)(?:[/.]|$)/, path);
   }
   assert.deepEqual(files, [...entryPointClosure(), ...LOADING_MODULES, 'package.json', 'README.md', 'LICENSE'].sort());

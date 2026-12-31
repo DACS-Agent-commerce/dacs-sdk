@@ -1,4 +1,5 @@
-import { checkpoint, deliver, world } from './payment-proof-world.mjs';
+await import('../../../../test/wire/privateProfile.mjs');
+const { checkpoint, deliver, world } = await import('./payment-proof-world.mjs');
 
 const [path, stop, next] = process.argv.slice(2);
 const cut = step => { if (step === stop) process.kill(process.pid, 'SIGKILL'); };

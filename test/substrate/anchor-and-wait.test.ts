@@ -2678,7 +2678,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   });
 
   it("refuses a late same-nonce write at confirm and keeps the wallet blocked", async () => {
-    const { adapter, raw } = await makeAdapter();
+    const { adapter, raw, wallet } = await makeAdapter();
     const signedConfirm = raw.tx.confirm.getMockImplementation();
     const { L, getAddressNonce, getLastBlockNumber } = lateWrite.rounds.B1;
     raw.nodeCall.mockImplementation(async (message: string) =>
@@ -2702,12 +2702,14 @@ describe("DemosAdapter.anchorAndWait", () => {
     expect(refused.code).toBe("prepare-failed");
     expect(refused.cause).toMatchObject({ message: lateWrite.confirmL.sdkThrew });
     expect(raw.tx.broadcast).not.toHaveBeenCalled();
-    // Why: the writer keeps its lease while its write is unresolved, so the saved row is read from that lease.
-    const lease = adapter["activeWriteLease"]!;
-    await lease.assertCurrent();
+    const lease = await writeJournal.acquire({
+      chainIdentity: "test-chain",
+      wallet: wallet.toLowerCase(),
+    });
     expect(lease.snapshot.records).toMatchObject([
       { stage: "signed", txRef: refused.receipt.txRef },
     ]);
+    await lease.release();
 
     raw.tx.confirm = vi.fn(signedConfirm);
     await expect(

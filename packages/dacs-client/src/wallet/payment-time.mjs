@@ -1,5 +1,5 @@
 import { normalizeDemosAddress } from '../dacs/read-only-address.mjs';
-import { twoSidedOrder } from '../host/purchase-ops.mjs';
+import { paymentOrderKind } from '../host/purchase-ops.mjs';
 import { nativePayloadDigest } from './payload-helpers.mjs';
 
 // A new service installs a fresh reader for the reopened journal. Only checked
@@ -22,7 +22,7 @@ export async function timedPayment(journal, address, transfer) {
       AND o.status IN ('payment_handoff', 'payment_uncertain')`).all(address, transfer?.nonce ?? null, transfer?.nonce ?? null);
   // A reused nonce alone cannot identify the order. The proof checkpoint
   // survives damage to the terms and must never authorize an untimed lease.
-  const paired = row => twoSidedOrder({ terms: JSON.parse(row.terms), state: JSON.parse(row.state) });
+  const paired = row => paymentOrderKind({ terms: JSON.parse(row.terms), state: JSON.parse(row.state) });
   const guarded = row => row.has_start || paired(row);
   if (!transfer) return rows.some(guarded) ? false : null;
   let match;

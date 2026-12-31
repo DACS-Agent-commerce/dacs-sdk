@@ -242,6 +242,7 @@ test('only the cases about the buyer\'s explicit resume after a signed suspensio
     'packages/dacs-seller/test/helpers/seller-resume-crash-child.mjs': 1 + 1, // Windowed wrapper and its call.
     'packages/dacs-seller/test/cli-approvals.test.mjs': 1,
     'packages/dacs-seller/test/kit-operation-switch.test.mjs': 2, // Guarded commitment and Vet resumes.
+    'packages/dacs-seller/test/ordinary-create-recovery.test.mjs': 1,
     'packages/dacs-seller/test/paid-claim-approval-wait.test.mjs': 1 + 1,
     'packages/dacs-seller/test/seller-commitment-resume.test.mjs': 19 + 1 + 1, // Windowed wrapper and the no-window control.
     'packages/dacs-seller/test/seller-delivery-resume.test.mjs': 21,

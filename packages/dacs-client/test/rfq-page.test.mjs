@@ -510,7 +510,7 @@ test('Page and planned reader use the same local final and retained Vet referenc
 test('Page Agreements remain private at the storage bridge', async () => {
   const { agreement } = await fixture();
   await assert.rejects(readClaimedAgreementCreate({}, { artifactKind: 'Agreement', artifact: agreement }, {}),
-    { code: 'invalid', message: 'This action is blocked.' });
+    { code: 'invalid', message: 'explicit Agreement kind and exact normative job address are required' });
 });
 
 test('Range Agreement CREATE stops before the bridge requests a write', async () => {
@@ -530,7 +530,7 @@ test('Range Agreement CREATE stops before the bridge requests a write', async ()
       fetchImpl: unexpected, walletFactory: () => ({ request: unexpected, getPublicAccount: () => ({ address: wallet }),
         getWriteProfile: () => ({ profile: DEVNET_AGREEMENT_PROFILE, network, transactionKinds: [DEVNET_AGREEMENT_KIND] }) }) });
     await assert.rejects(bridge.anchor({ artifactKind: 'Agreement', artifact: agreement, writer: buyer, logicalAddress: 'dacs3:agreement:' + jobId }),
-      { code: 'invalid', message: 'This action is blocked.' });
+      { code: 'invalid', message: 'explicit Agreement kind and exact normative job address are required' });
     assert.equal(calls, 0);
   } finally { await sourceCapability.close(); }
 });

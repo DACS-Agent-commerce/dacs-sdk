@@ -13,6 +13,7 @@ import * as sdk from '@kynesyslabs/dacs';
 import { admitRawJson, canonicalize, isCanonicalClaimReference, isCanonicalJobId, isIdentityBundle, sameCanonicalClaimIdentity, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, WireError, verifySellerSessionDelegation } from '@kynesyslabs/dacs/wire';
 import { readStopPredicate } from '../kill-switch.mjs';
+import { assertNewText } from '../util/combining.mjs';
 import { addressForClaim } from './demos-claims.mjs';
 import { purchaseSupport, verifyComponent } from './listing.mjs';
 import { listingPin } from './purchase-protocol.mjs';
@@ -80,9 +81,11 @@ function claimRequestId(inFlight, requestId) {
 
 // The begin body's forms at clock `time`, or 400 seller_session_request_invalid; then its challenge scope, which must name the scope's
 // job, buyer, seller and Listing pin and hash to its context hash, or 409 peer_context_mismatch.
-function admitBeginBody(rawBody, body, time) {
+function admitBeginBody(rawBody, body, time, twoSided) {
   const invalid = () => refuseUnsigned('seller_session_request_invalid', 400);
   if (!exactKeys(body, BEGIN_KEYS) || !isCanonicalBody(rawBody, body) || !isRequestId(body.requestId) || !exactKeys(body.scope, SCOPE_KEYS)) invalid();
+  // The HTTP handler has refused new text over the limit; an ordinary begin saved before the limit is repeated as it was.
+  try { if (twoSided) assertNewText(body); } catch { invalid(); }
   const { scope, challengeScope } = body, { expiresAt } = scope;
   if (!isCanonicalClaimReference(scope.buyer) || !isCanonicalJobId(scope.jobId) || scope.agreementHash !== null || typeof scope.route !== 'string'
     || !SCOPE_ROUTE.test(scope.route) || !Number.isSafeInteger(expiresAt) || expiresAt <= time
@@ -156,10 +159,11 @@ export function createDelegatedSessionRoutes({ twoSided = false, replies, listin
     if (balance?.address !== address || typeof balance.balanceOs !== 'string' || !/^(?:0|[1-9][0-9]*)$/.test(balance.balanceOs)) unavailable();
     return BigInt(balance.balanceOs) >= BigInt(support.price.amountOs);
   };
-  const starts = createStartShare({ db: internals.db, now, holdsPrice, maxStartsPerHour });
+  // Only two-sided starts wait for their share, so an ordinary caller may leave the limit out.
+  const starts = twoSided || maxStartsPerHour !== undefined ? createStartShare({ db: internals.db, now, holdsPrice, maxStartsPerHour }) : null;
   const ordinaryStarts = twoSided ? createStartShare({ db: internals.db, now, holdsPrice, maxStartsPerHour, paced: false }) : null;
   const inFlight = new Set();
-  const complete = (path, requestId, requestBytes) => completeSessionAnswer({ internals, store, lease: hostLease, wire, publicEndpoint, path, requestId, requestBytes, now });
+  const complete = (path, requestId, requestBytes) => completeSessionAnswer({ internals, store, lease: hostLease, wire, publicEndpoint, path, requestId, requestBytes, now, twoSided });
 
   // A completed or answer-pending row is completed (or replayed) and returned; a reserved row held by an unfinished request is refused
   // as in flight; any other reserved row is null, for the calling route to resume.
@@ -241,7 +245,7 @@ export function createDelegatedSessionRoutes({ twoSided = false, replies, listin
   // time for one are refused unsigned.
   const handleBegin = async ({ rawBody, body, signal }) => {
     if (readStopPredicate(wire.stopped).stopped) refuseUnsigned('seller_stopped', 503);
-    admitBeginBody(rawBody, body, now());
+    admitBeginBody(rawBody, body, now(), twoSided);
     if (!proofAuthentic(body)) refuseUnsigned('seller_session_proof_invalid', 401);
     assertOpen(signal);
     const { requestId } = body;

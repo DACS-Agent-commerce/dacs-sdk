@@ -1,13 +1,18 @@
 // Seller Directory hint answer checks for shared raw-byte and row examples,
 // trust-source member refusal, and consistency of the shared authority-names
 // table with the built contract module.
-import { directoryTests } from '../../../test/ingress/consumers/directory.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { example as sharedExample, examples as sharedExamples } from '../../../test/ingress/cases/v1/stand-in.mjs';
-import { checkResultRows, exampleHash, resultRun } from '../../../test/ingress/result-rows.mjs';
-import { harnessTlsPair } from './helpers/doctor-running-world.mjs';
-import { DIRECTORY_ANSWERS, DIRECTORY_ORIGIN, answerJson, startHttpsHarness } from './helpers/public-tls-harness.mjs';
+import { registerHooks } from 'node:module';
+
+// Only the two-sided build refuses an answer that names a source of trust; it is chosen in the checkout and in an installed package.
+registerHooks({ load: (url, context, next) => (url.endsWith('/dist/wire/revision.js')
+  ? { format: 'module', source: 'export const phaseOneWire = true;', shortCircuit: true } : next(url, context)) });
+const { directoryTests } = await import('../../../test/ingress/consumers/directory.mjs');
+const { example: sharedExample, examples: sharedExamples } = await import('../../../test/ingress/cases/v1/stand-in.mjs');
+const { checkResultRows, exampleHash, resultRun } = await import('../../../test/ingress/result-rows.mjs');
+const { harnessTlsPair } = await import('./helpers/doctor-running-world.mjs');
+const { DIRECTORY_ANSWERS, DIRECTORY_ORIGIN, answerJson, startHttpsHarness } = await import('./helpers/public-tls-harness.mjs');
 
 const PRODUCER = 'directory-hint';
 const run = resultRun(PRODUCER);

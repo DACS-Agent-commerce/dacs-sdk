@@ -1,8 +1,9 @@
+await import('../../../test/wire/privateProfile.mjs');
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { contentHash } from '@kynesyslabs/dacs';
-import { world } from './helpers/payment-proof-world.mjs';
-import { paymentDirectory } from './helpers/settlement-readback.mjs';
+const { contentHash } = await import('@kynesyslabs/dacs');
+const { world } = await import('./helpers/payment-proof-world.mjs');
+const { paymentDirectory } = await import('./helpers/settlement-readback.mjs');
 
 const { readDisplayFacts } = await import('../src/dacs/purchase-display-facts.mjs');
 const { paymentReceipts } = await import('../src/dacs/purchase-completion.mjs');

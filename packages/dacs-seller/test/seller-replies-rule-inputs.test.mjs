@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSellerReplies } from '../src/dacs/seller-replies.mjs';
-import { ENDPOINT } from './helpers/session-answer-world.mjs';
-import { bytes, conflict } from './helpers/seller-replies-store.mjs';
-import { savedReplies, unavailable } from './helpers/saved-replies.mjs';
+// Load the restart reader before linking any seller modules.
+await import('./helpers/order-revisions.mjs');
+const { createSellerReplies } = await import('../src/dacs/seller-replies.mjs');
+const { ENDPOINT } = await import('./helpers/session-answer-world.mjs');
+const { bytes, conflict } = await import('./helpers/seller-replies-store.mjs');
+const { savedReplies, unavailable } = await import('./helpers/saved-replies.mjs');
 
 // Change only what the replies reader sees, leaving the real capability and session checks in place.
 function route(w, { wire, begin, session }) {

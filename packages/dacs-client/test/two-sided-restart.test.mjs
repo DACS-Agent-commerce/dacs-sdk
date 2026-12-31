@@ -1,3 +1,4 @@
+await import('../../../test/wire/privateProfile.mjs');
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
@@ -5,7 +6,7 @@ import { once } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { world, handoutReads, refusalFor } from './helpers/two-sided-service.mjs';
+const { world, handoutReads, refusalFor } = await import('./helpers/two-sided-service.mjs');
 
 function directory(t) {
   const dir = mkdtempSync(join(tmpdir(), 'purchase-restart-'));
@@ -44,7 +45,8 @@ test('two handouts and an owner cancellation serialize on the latest purchase', 
     const handed = w.get().status === 'payment_handoff';
     if (first) assert.equal(handed, first === a);
     assert.equal(Boolean(w.coordinates.get(id)), handed);
-    assert.equal(w.ops.history(id).filter(e => ['payment_handoff', 'cancelled'].includes(e.type)).length, 1);
+    const ends = w.ops.history(id).filter(e => ['payment_handoff', 'cancelled'].includes(e.type));
+    assert.equal(ends.length, 1, JSON.stringify({ i, status: w.get().status, payment, closing }));
     if (handed) {
       assert.equal(payment.payload, true, JSON.stringify({ i, payment, closing }));
       if (other === 'end') assert.deepEqual(closing, { payload: false, calls: 1 });

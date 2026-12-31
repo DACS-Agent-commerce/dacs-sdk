@@ -138,7 +138,8 @@ it.each([
 ])("never says not listed for a signed block with %s", async (_, list) => {
   const { validators, blocks, validatorLists, trust } = buildSignedChain({ blockCount: 4 });
   const last = blocks[3]!;
-  const { ordered_transactions: _removed, ...content } = JSON.parse(last.contentBytes);
+  const content = JSON.parse(last.contentBytes);
+  delete content.ordered_transactions;
   const signed = resignBlock(last, list === undefined ? content : { ...content, ordered_transactions: list }, validators, trust.signing);
   const raw = { blocks: [...blocks.slice(0, 3), signed], validatorLists };
   const unknown = { state: "not-checked", verdict: "unknown", reason: "proof-unverified" };

@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { SELLER_STATE_SIGNING_DOMAIN } from '../src/dacs/seller-durable-state.mjs';
-import { checkSellerStart } from '../src/dacs/seller-start.mjs';
-import { commitmentFixture } from './helpers/commitment-fixture.mjs';
 import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
-import { JOB, seller } from './helpers/protocol-fixture.mjs';
+// Load the restart reader before linking any seller modules.
+await import('./helpers/order-revisions.mjs');
+const { SELLER_STATE_SIGNING_DOMAIN } = await import('../src/dacs/seller-durable-state.mjs');
+const { checkSellerStart } = await import('../src/dacs/seller-start.mjs');
+const { commitmentFixture } = await import('./helpers/commitment-fixture.mjs');
+const { JOB, seller } = await import('./helpers/protocol-fixture.mjs');
 
 test('a signed null mark holds on live restore and restart until the original mark is recovered', async t => {
   const f = await commitmentFixture(t, { vetMode: 'counterparty', recoveryProfile: FIXTURE_PROFILE });

@@ -57,8 +57,8 @@ async function review(anchor, retained, answer, nextNumber) {
       held('the retained write differs from the paid delivery');
     }
     await checkBudget(anchor, pass.session, artifactKind, prior);
-    const number = await nextNumber(prior);
-    if (number !== prior.transaction.content.nonce) held('the delivery write needs its original account number');
+    // The anchor proves each signed predecessor by its own hash and refuses a number that no other transaction used.
+    await nextNumber(prior);
     const history = canonicalize(prior), previous = pass.proofs.get(logicalAddress);
     if (previous && previous.prior !== history) held('the retained delivery history changed');
     pass.proofs.set(logicalAddress, { prior: history, hash: contentHash(artifact), signed: isDeadRefusedCreate(answer) });
@@ -93,14 +93,17 @@ function checkPublication(input, prior) {
   }
 }
 
+// The storage address follows from the account number, so an earlier write at a lower number has another one.
+const withoutAddress = ([kind, operation]) => canonicalize([kind, Object.fromEntries(Object.entries(operation).filter(([name]) => name !== 'storageAddress'))]);
+
 function checkSigned(anchor, prior, hash, signed) {
   const pass = passes.getStore();
   if (!pass) return;
-  const { nonce, data } = signed.content, { artifactKind, logicalAddress } = data[1].metadata;
-  if (!anchor.projectionAuthentic(signed, { transactionRef: { value: hash } })
-      || nonce !== prior.transaction.content.nonce || logicalAddress !== addressOf(artifactKind, pass.session.jobId)
-      || canonicalize(data) !== canonicalize(prior.transaction.content.data)) {
-    held('the saved delivery writes need the same account number and content');
+  const { nonce, data } = signed.content, { artifactKind, logicalAddress } = data[1].metadata, last = prior.transaction.content;
+  const same = nonce === last.nonce ? canonicalize(data) === canonicalize(last.data)
+    : hash !== prior.hash && nonce < last.nonce && data.length === last.data.length && withoutAddress(data) === withoutAddress(last.data);
+  if (!same || !anchor.projectionAuthentic(signed, { transactionRef: { value: hash } }) || logicalAddress !== addressOf(artifactKind, pass.session.jobId)) {
+    held('the saved delivery writes need the account number and content of their order');
   }
 }
 

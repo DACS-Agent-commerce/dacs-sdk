@@ -5,17 +5,21 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compileFunction } from 'node:vm';
 import ts from 'typescript';
-import { twoSidedProfile } from '../src/dacs/session-admission.mjs';
+import { loadRecoveryStart } from './helpers/seller-recovery-profile.mjs';
 import assert from 'node:assert/strict';
 import { BASE_REQUIREMENT, canonicalize, contentHash, evaluationDigest, expectedEvaluations,
   logicalToStorageProgramName, sha256Hex, vetKey } from '@kynesyslabs/dacs';
-import { fixtureIdentityBundle } from './fixtures/listings.mjs';
-import { proposalAdmissionFixture } from './helpers/proposal-admission-fixture.mjs';
-import { buyer, seller, JOB, NOW } from './helpers/protocol-fixture.mjs';
-import { SELLER_STATE_SIGNING_DOMAIN } from '../src/dacs/seller-durable-state.mjs';
-import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
-import { PUBLIC_PROFILE } from './helpers/wire-authority-fixture.mjs';
-import { world } from './helpers/seller-checks-world.mjs';
+
+await loadRecoveryStart();
+const { twoSidedProfile } = await import('../src/dacs/session-admission.mjs');
+const { fixtureIdentityBundle } = await import('./fixtures/listings.mjs');
+const { proposalAdmissionFixture } = await import('./helpers/proposal-admission-fixture.mjs');
+const { buyer, seller, JOB, NOW } = await import('./helpers/protocol-fixture.mjs');
+const { READ_PEER_CREATE } = await import('../src/dacs/demos-sr2-adapter.mjs');
+const { SELLER_STATE_SIGNING_DOMAIN } = await import('../src/dacs/seller-durable-state.mjs');
+const { sellerStoreInternals } = await import('../src/dacs/seller-transport-auth.mjs');
+const { FIXTURE_PROFILE, PUBLIC_PROFILE } = await import('./helpers/wire-authority-fixture.mjs');
+const { world } = await import('./helpers/seller-checks-world.mjs');
 
 const parties = { buyer: buyer.claim, seller: seller.claim };
 const next = JOB.slice(0, -1) + 'B';
@@ -27,11 +31,13 @@ function deliveryOptions(store, contexts, host, admission) {
   const agent = ts.createSourceFile('agent.mjs',
     readFileSync(new URL('../src/dacs/seller-agent.mjs', import.meta.url), 'utf8'), ts.ScriptTarget.Latest);
   const factory = agent.statements.find(node => node.name?.text === 'createSellerAgent');
-  const delivery = factory.body.statements.find(node => node.name?.text === 'runSdkDeliveryReady');
+  // Part of the factory runs inside its try block.
+  const statements = factory.body.statements.flatMap(node => [node, ...node.tryBlock?.statements ?? []]);
+  const delivery = statements.find(node => node.name?.text === 'runSdkDeliveryReady');
   const deps = delivery.body.statements.flatMap(node => node.declarationList?.declarations ?? [])
     .find(node => node.name?.text === 'deps').initializer;
   const helpers = ['sellerRequirement', 'acceptsPresenceOnlyForSession']
-    .map(name => factory.body.statements.find(node => node.name?.text === name).getText(agent));
+    .map(name => statements.find(node => node.name?.text === name).getText(agent));
   const scope = {
     twoSidedOrder: id => twoSidedProfile(store.challenges.purchaseProfile(id)),
     savedPorts: () => host, admission, canonicalize, BASE_REQUIREMENT,
@@ -54,7 +60,9 @@ function proof(receipt, writer) {
 }
 
 test('the seller reads its own opening, list and DID pair through the host before signing', async t => {
-  const f = await proposalAdmissionFixture(t, { assembled: true, realStoreLayout: true, vetMode: 'counterparty' });
+  const f = await proposalAdmissionFixture(t, { assembled: true, realStoreLayout: true, vetMode: 'counterparty',
+    // An empty requirement proves nothing about a DID, so the Listing asks for the base requirement.
+    buyerRequirement: BASE_REQUIREMENT });
   const original = f.config.sessionAdmission;
   const { readSavedRequest, local, ownList } = original;
   const sessionAdmission = Object.fromEntries(['admit', 'readRevocationSurfaces', 'readRevocationMarker',
@@ -76,8 +84,13 @@ test('the seller reads its own opening, list and DID pair through the host befor
   const read = address => structuredClone(writes.get(address));
   const directory = await mkdtemp(join(tmpdir(), 'TEST-seller-pair-'));
   const w = world(directory, {
+    profile: FIXTURE_PROFILE,
     provider: { vetStore, policyDigest: local.policyDigest,
-      reader: { read, verifyReceipt: () => fault === 'unproven' ? 'indeterminate' : 'valid' },
+      recordProof: { finalResultFrom: 'not-active', readTransaction: async hash => ({ row: { hash, status: 'confirmed', content: { to: 'stor-peer' }, signature: {} } }) },
+      reader: { async read(address, options) {
+        await options[READ_PEER_CREATE]('b'.repeat(64), 'stor-peer', options.signal);
+        return read(address);
+      }, verifyReceipt: () => fault === 'unproven' ? 'indeterminate' : 'valid' },
       anchor: { readRetained: ({ logicalAddress }) => read(logicalAddress), verifyReceipt: () => 'valid' } },
     parts: { stored: () => fault !== 'storage',
       createSellerDirectedVet: () => ({ saved(evaluator, job) {
@@ -112,8 +125,11 @@ test('the seller reads its own opening, list and DID pair through the host befor
       receipt: proof(receipt, artifact === ours ? seller : buyer) });
   }
   const { signature, ...body } = ours;
+  // The saved question also names the order's profile, chain and orchestrator.
+  const about = evaluations.sellerAboutBuyer, asked = { ...about, session: { ...about.session,
+    profile: sha256Hex(canonicalize(FIXTURE_PROFILE)), chain: FIXTURE_PROFILE.chainIdentity, parties: { ...about.session.parties, orchestrator: seller.claim } } };
   own = { evaluator: seller.claim, body, signature, receipt: read(input.buyer.vetRecordRef.anchor.locator).receipt,
-    evaluation: evaluationDigest(evaluations.sellerAboutBuyer), registryHash, presence: { sessionRecipeRegistrySnapshotHash: registryHash } };
+    evaluation: evaluationDigest(asked), registryHash, presence: { sessionRecipeRegistrySnapshotHash: registryHash } };
   const challenge = { for: evaluations.buyerAboutSeller, nonce: sellerBundle.sessionNonce, until: NOW + 600000 };
   const key = 'party-vet/' + sha256Hex(canonicalize([seller.claim, JOB]));
   const row = { version: 'dacs-devnet-demo-party-vet-state/v2', revision: 1, writer: seller.claim, jobId: JOB,
@@ -171,14 +187,17 @@ test('the seller reads its own opening, list and DID pair through the host befor
     const { kind, id, body } = JSON.parse(bytes.slice(SELLER_STATE_SIGNING_DOMAIN.length));
     assert.deepEqual([kind, id, body.session.sellerContribution], ['session', JOB, response.contribution]);
   }
-  const ordinary = await f.proposal(agent, next);
-  db.prepare('UPDATE kit_purchase_profiles SET profile = ? WHERE job = ?').run(canonicalize(PUBLIC_PROFILE), next);
+  // An ordinary order does not accept the presence of a DID alone. Its seller has a Listing without a requirement and the same host.
+  const plain = await proposalAdmissionFixture(t, { assembled: true, realStoreLayout: true, vetMode: 'counterparty' });
+  plain.profiles.set(next, PUBLIC_PROFILE);
+  const other = await plain.open({ twoSided: () => host });
+  const ordinary = await plain.proposal(other, next);
   const count = reads;
   fault = 'unreadable';
-  assert.equal((await agent.receiveProposal(ordinary)).disposition, 'complete');
+  assert.equal((await other.receiveProposal(ordinary)).disposition, 'complete');
   assert.equal(reads, count);
   const options = deliveryOptions(f.store, f.contexts, host, sessionAdmission);
   assert.equal(options(JOB).acceptsPresenceOnlyVetRequirements, true);
-  assert.equal(Object.hasOwn(options(next), 'acceptsPresenceOnlyVetRequirements'), false);
+  assert.equal(Object.hasOwn(deliveryOptions(plain.store, plain.contexts, host, sessionAdmission)(next), 'acceptsPresenceOnlyVetRequirements'), false);
   assert.equal(options(JOB).acceptsPresenceOnlyVetRequirements, true);
 });

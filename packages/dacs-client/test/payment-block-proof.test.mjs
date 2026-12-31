@@ -321,6 +321,18 @@ test('waiters share the lookup, bound their wait and save checked progress on st
   assert.equal(w.writes(), 1);
 });
 
+test('a proof that fails is logged with its code and keeps the payment held', async t => {
+  const w = world(t, directory(t)), id = w.seed();
+  w.state.prove = () => { throw Object.assign(new Error('TEST'), { code: 'TEST_READ_FAILED' }); };
+  await w.look(id);
+  assert.deepEqual(w.stats.warnings.map(([code]) => code), ['not-proven', 'payment_proof_failed']);
+  assert.deepEqual(w.logged.at(-1), { operationId: id, errorCode: 'TEST_READ_FAILED' });
+  assert.equal(w.held(), true);
+  w.state.prove = () => listed(103);
+  await w.look(id);
+  assert.equal(w.event(id, proof).length, 1);
+});
+
 test('a second unresolved outcome prevents a proof request', async t => {
   const w = world(t, directory(t));
   w.seed();

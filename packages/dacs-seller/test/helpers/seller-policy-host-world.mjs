@@ -47,7 +47,7 @@ function purchaseOf(state, jobId, sellerClaim, sourceBinding, payment) {
  * - `restart()`: closes the host and starts it again over the same files.
  * `limits` are the host's policy limits and `operator(request)` its operator's answer to each hold.
  */
-export async function policyHostWorld(t, { railAuthority = railSteward().railAuthority(), limits = {}, operator = () => true, files = null, stateFile, saved } = {}) {
+export async function policyHostWorld(t, { railAuthority = railSteward().railAuthority(), limits = {}, operator = () => true, files = null, stateFile, saved, purchaseProfile } = {}) {
   setPurchaseAdmission('testnet-tp1');
   const readDeploymentEvidence = shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } });
   const connection = await nodeConnection();
@@ -67,6 +67,7 @@ export async function policyHostWorld(t, { railAuthority = railSteward().railAut
       const policy = createExactOperatorApproval({ maxTotalOs: POLICY_MAX_TOTAL_OS, evidencePath: ledgerPath, now: clock.now, sellerApproval: { mode: 'policy', ...limitsOf },
         policy: { address: `0x${claim.slice(CLAIM_PREFIX.length)}`, seller: claim, sourceBinding, artifactAuthority: label, listingPin: () => state.pin ?? null,
           paymentPhaseIndex: () => PAYMENT_PHASE_INDEX, deliveryPhaseIndex: () => DELIVERY_PHASE_INDEX, deliveredPayloadHash: (jobId) => deliverableHashes.get(jobId) ?? null,
+          ...(purchaseProfile ? { purchaseProfile } : {}),
           resolvePurchase: async (jobId) => {
             const purchase = purchaseOf(driven(jobId), jobId, claim, sourceBinding, payments.get(jobId));
             if (purchase) state.pin = purchase.listingPin;

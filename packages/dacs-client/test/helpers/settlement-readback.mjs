@@ -1,3 +1,4 @@
+import { handoff } from './two-sided-order.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -49,7 +50,8 @@ export function settlement(t, { two = true, proof = false } = {}) {
   const id = w.approved('approved', payer, two);
   w.coordinates.save({ operationId: id, kind: 'dem-transfer', network: 'testnet', from: payer, target: payee, amountOs: '100',
     nonceFence: 5, expectedNonce: seen.nonce, payload: { content: own.content } });
-  w.ops.transition(id, 'approved', 'payment_handoff', { data: proof ? { proofStart: checkpoint(100) } : {} });
+  const data = proof ? { proofStart: checkpoint(100) } : {};
+  w.ops.transition(id, 'approved', 'payment_handoff', two ? handoff(w.get(id), data) : { data });
   const verify = txHash => service.verifyDeal({ accountId: 'account', operationId: id, txHash });
   return { w, id, service, verify, own, reads, other: () => transaction(seller, 100), later: () => transaction(buyer, 101) };
 }

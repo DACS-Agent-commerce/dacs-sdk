@@ -6,10 +6,10 @@ import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
-import { setTimeout as delay } from 'node:timers/promises';
+
 import { contentHash } from '@kynesyslabs/dacs';
 import { createProtocolPurchases } from '../../packages/dacs-client/src/index.mjs';
-import { attempts } from '../../packages/dacs-seller/test/helpers/payment-expiry-world.mjs';
+
 import { NOW, completedWorld, openCompletedBuyerWorld, payCompletedPurchase, savedOperation, sellerAuthorityOf, sellerRequestsOf, sellerRoutesOf, signAsBuyer, submitCompletedAgreement, textSignaturesOf } from './client-purchase.mjs';
 
 const RECHECKS = 8;
@@ -245,11 +245,7 @@ export function copyFiles(setup, name) {
 export async function refusesEachChange(t, setup, purchase, expected, step) {
   for (const name of Object.keys(CHANGED_VALUES)) {
     await t.test(`refused: another ${name}`, async (t) => {
-      // The saved network must match the profile at startup. Also check the next step if the network changes after opening.
-      if (name === 'network') await assert.rejects(changedProgram(t, setup, purchase, name), { code: 'previous_purchase_open' });
-      const { world, restore } = name === 'network'
-        ? { world: await openProgram(t, setup), restore: editSaved(setup, purchase, CHANGED_VALUES.network.edit) }
-        : await changedProgram(t, setup, purchase, name);
+      const { world, restore } = await changedProgram(t, setup, purchase, name);
       try { await refuses(world, setup, purchase, expected[name] ?? expected.other, step); } finally { await world.close(); restore?.(); }
     });
   }

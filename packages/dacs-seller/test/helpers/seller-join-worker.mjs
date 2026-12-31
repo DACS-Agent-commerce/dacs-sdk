@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { canonicalize, compositeVerificationAddress, contentHash, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { createDevnetDemoAgreementContextProvider } from '../../src/devnet-demo/agreement-context.mjs';
 import { resumeContext } from '../../src/dacs/seller-context-recovery.mjs';
 import { verifyComponent } from '../../src/dacs/listing.mjs';
@@ -34,8 +34,7 @@ const w = productionFixture();
 const input = w.input(), { jobId, buyer } = input.scope;
 const base = w.listing.buyerRequirement;
 const hash = value => sha256Hex(canonicalize(value));
-const receipt = record => ({ transactionRef: { value: hash(record) }, writer: record.signature.signer, contentHash: contentHash(record), state: 'finalized',
-  logicalAddress: compositeVerificationAddress(jobId, record.evaluatedParty) });
+import { receiptFor as receipt } from './vet-receipt.mjs';
 const signedRecord = row => row.signature && { ...row.body, signature: row.signature };
 if (!disk.own) {
   const { signature, ...body } = await recordFor({ jobId, identityBundle: input.buyerIdentityBundle, requirement: base }, seller);
@@ -124,7 +123,7 @@ const ports = {
 provider.bindCounterparty(ports);
 assert.throws(() => provider.bindCounterparty(ports), TypeError);
 const options = { writable: () => true };
-const answer = Object.keys(disk.rows).length ? await resumeContext(provider, input)(options) : await provider.resolveBuyer(input, options);
+const answer = Object.keys(disk.rows).length ? await resumeContext(provider, input, { twoSided: true })(options) : await provider.resolveBuyer(input, options);
 assert.equal(answer.disposition, 'present');
 assert.deepEqual([disk.issues, disk.signs, disk.evaluations, disk.writes], [1, 1, 1, 1]);
 if (disk.outcome) assert.deepEqual(answer, disk.outcome);

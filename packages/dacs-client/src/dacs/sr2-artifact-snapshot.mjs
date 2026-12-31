@@ -74,7 +74,7 @@ export function snapshot(input, fail) {
       fail('invalid', 'the buyer record, subject address or signature differs');
   } else if (Object.hasOwn(value, 'artifactType')) {
     if (value.artifactType === BUYER_RECORD) fail('invalid', 'the buyer record requires an explicit out-of-band kind');
-    if (Object.hasOwn(value, 'derivedFromPattern') && value.derivedFromPattern !== 'fixed-price') fail('invalid', 'only fixed-price artifacts are supported');
+    if (['Agreement', 'PayeeBoundAgreementDocument'].includes(value.artifactType) && Object.hasOwn(value, 'derivedFromPattern') && value.derivedFromPattern !== 'fixed-price') fail('invalid', 'only fixed-price artifacts are supported');
     if (input.artifactKind === 'SettlementEvidence') fail('invalid', 'SettlementEvidence kind is out-of-band and must not be injected into its signed artifact');
     if (typeof value.artifactType !== 'string' || !value.artifactType || (input.artifactKind !== undefined && input.artifactKind !== value.artifactType)) fail('invalid', 'artifact kind differs from its declared type');
   } else {

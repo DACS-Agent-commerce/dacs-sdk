@@ -16,7 +16,6 @@ import { accountingFixture } from './helpers/reservation-accounting-fixture.mjs'
 import { SELLER_PROFILE } from '../src/dacs/session-admission.mjs';
 import { boundedCall, isBoundedCallTimeout } from '../src/dacs/bounded-call.mjs';
 import * as fixture from './helpers/reservation-accounting-fixture.mjs';
-import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
 import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const T0 = Date.UTC(2026, 10, 4, 12), UNITS = 17, FOUR = 68, FIVE = 85;
@@ -762,7 +761,7 @@ test('with `maxRecords` small and `free` 0, 100 fresh requests from 100 distinct
       const jobId = generateCanonicalJobId({ timestamp: T0, entropy: Buffer.from([round, n, 1, 2, 3, 4, 5, 6, 7, 8]) });
       const payload = w.f.payload({ jobId, buyer: claim(`flood-${round}-${n}`) });
       await rejects(w.reserve({ checked: { reserve: async () => assert.fail('a refused request reaches the journal') }, payload, route: payload.path, operationId: wireOperationId(payload),
-        newJob: true, contextStart: false, paymentTx: null, keepProfile: FIXTURE_PROFILE, retainedWork: false }), 'peer_store_capacity', 503);
+        newJob: true, contextStart: false, paymentTx: null, keepProfile: payload.profile, retainedWork: false }), 'peer_store_capacity', 503);
     }
     assert.deepEqual(w.counts(), before, `round ${round}`); assert.deepEqual(w.f.files(), files, `round ${round}`);
     assert.ok(w.counts().kit_reservations <= 10);
@@ -785,7 +784,7 @@ test('refused polls fill the store only until their requests expire, then a repe
   await rejects(w.reserve(await w.request({}, { retainedWork: false })), 'seller_effect_pending', 503);
   const jobId = generateCanonicalJobId({ timestamp: T0, entropy: Buffer.alloc(10, 9) }), payload = w.f.payload({ jobId, buyer: claim('new-job-buyer') });
   const effect = await w.reserve({ checked: { reserve: async () => ({ state: 'new' }) }, payload, route: payload.path, operationId: wireOperationId(payload),
-    newJob: true, contextStart: false, paymentTx: null, keepProfile: FIXTURE_PROFILE, retainedWork: false });
+    newJob: true, contextStart: false, paymentTx: null, keepProfile: payload.profile, retainedWork: false });
   assert.equal(effect.state, 'new');
 });
 
@@ -1374,8 +1373,10 @@ test('terminal-reader-installation-audit', () => {
   assert.deepEqual(callers(/\bcontextSessionState\(/), ['dacs/seller-transport-auth.mjs'], 'the host calls no port itself');
   const store = sources.get('dacs/seller-transport-auth.mjs');
   for (const line of store.split('\n').filter(text => text.includes('TERMINAL_CONTEXT_STATES.has('))) {
-    assert.ok(/contextSessionState\(|readSessionStateWithin\(|\bstate\b/.test(line), `a terminal check reads through the adapter: ${line.trim()}`);
+    assert.ok(/contextSessionState\(|readSessionStateWithin\(|\bstate\b|\bclosed\b/.test(line), `a terminal check reads through the adapter: ${line.trim()}`);
   }
+  // `closed` is a state that the adapter already observed: the saved closure or the pending observation.
+  assert.match(store, /const saved = closureOf\.get\(jobId\)\?\.state, closed = saved \?\? pending\.get\(jobId\)\?\.state;/);
   assert.equal(store.match(/createSellerChallengeLedger\(\{[^}]*sessionState: contextSessionState/g)?.length, 1, 'the ledger is given the adapter');
   assert.ok(sources.get('host.mjs').includes('sessionState: sellerStoreInternals(store).sessionState'), 'the capacity is given the store\'s adapter');
 });

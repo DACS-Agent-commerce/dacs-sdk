@@ -1,3 +1,4 @@
+import "../wire/private/revision.js";
 import { describe, expect, test, vi } from "vitest";
 
 import {

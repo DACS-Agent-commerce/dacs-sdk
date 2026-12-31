@@ -63,6 +63,7 @@ import {
 } from "@kynesyslabs/dacs";
 
 import { createDacsNodeOfflineProtocolBinding } from "./offline.js";
+import { TWO_SIDED_BUILD } from "./twoSidedBuild.js";
 
 const PAYMENT_PHASE_INDEX = 2;
 const DELIVERY_PHASE_INDEX = 3;
@@ -522,6 +523,7 @@ function railAuthority() {
   };
 }
 
+
 function listingDraft(
   seller: RoleIdentity,
   context: Readonly<OfflineSimulationContext>,
@@ -531,7 +533,8 @@ function listingDraft(
     listingVersion: 1,
     listingId: context.listingId,
     seller: {
-      identity: roleIdentity(seller.seed, undefined, context.nowMs).bundle, // A Listing belongs to no session.
+      // A two-sided Listing belongs to no session. Otherwise it keeps the seller's own bundle.
+      identity: TWO_SIDED_BUILD ? roleIdentity(seller.seed, undefined, context.nowMs).bundle : structuredClone(seller.bundle),
       displayName: "DACS verifier simulation seller fixture",
       publicEndpoint: "https://simulation.invalid/not-a-live-endpoint",
     },

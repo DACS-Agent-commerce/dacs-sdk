@@ -1,17 +1,18 @@
+await import('../../../../test/wire/privateProfile.mjs');
 import { once } from 'node:events';
 import { join } from 'node:path';
-import { openDatabase, createOperationStore, transaction } from './composed-purchase-store.mjs';
-import { createSqlitePurchaseStore } from '../../src/seams/purchase-store-not-wired.mjs';
-import { composePurchaseChecks, composeTwoSidedVet } from '../../src/host/purchase-checks.mjs';
-import { joinTwoSidedVet } from '../../src/dacs/two-sided-vet.mjs';
-import { createSellerRequestRecords } from '../../src/dacs/protocol-purchases.mjs';
-import { createSellerSessionCommandClient } from '../../src/dacs/seller-session-command-client.mjs';
-import { createFsFencedSessionStore } from '../../../../dist/agent/fencedSessionStoreFs.js';
-import { authenticateInCodeRecipeSnapshot } from '../../../../dist/registry/inCodeRecipe.js';
-import { ed25519Verify, publicKeyFromRaw } from '../../../../dist/crypto/ed25519.js';
+const { openDatabase, createOperationStore, transaction } = await import('./composed-purchase-store.mjs');
+const { createSqlitePurchaseStore } = await import('../../src/seams/purchase-store-not-wired.mjs');
+const { composePurchaseChecks, composeTwoSidedVet } = await import('../../src/host/purchase-checks.mjs');
+const { joinTwoSidedVet } = await import('../../src/dacs/two-sided-vet.mjs');
+const { createSellerRequestRecords } = await import('../../src/dacs/protocol-purchases.mjs');
+const { createSellerSessionCommandClient } = await import('../../src/dacs/seller-session-command-client.mjs');
+const { createFsFencedSessionStore } = await import('../../../../dist/agent/fencedSessionStoreFs.js');
+const { authenticateInCodeRecipeSnapshot } = await import('../../../../dist/registry/inCodeRecipe.js');
+const { ed25519Verify, publicKeyFromRaw } = await import('../../../../dist/crypto/ed25519.js');
 
 const [{ path, id, at, accountId, list, mode }] = await once(process, 'message');
-const now = () => at, db = openDatabase(path), store = createSqlitePurchaseStore();
+const now = () => at, db = openDatabase(path, { twoSided: true }), store = createSqlitePurchaseStore();
 const ops = createOperationStore({ db, handoffSecret: 'TEST-'.repeat(8), now });
 const operation = ops.get(accountId, id);
 const { terms: { protocol: { wireProfile: currentProfile }, seller: { claim: seller } } } = operation;

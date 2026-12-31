@@ -1132,7 +1132,7 @@ test('one read failing throws for own and turns into refusedPeer for peer while 
 });
 
 test('both reads failing rejects with the own error even when peer fails first, leaving no unhandled rejection', async t => {
-  const { restart, slots } = world(t);
+  const { restart } = world(t);
   const { seed, ports } = await restart();
   const { own, peer } = await seed(job);
   const unhandled = [];

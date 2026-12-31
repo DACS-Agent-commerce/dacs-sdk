@@ -13,6 +13,7 @@ import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/
 const { delegatedBuyerWorld } = await import('./delegated-buyer-world.mjs');
 const { workEnded } = await import('../../../dacs-seller/test/helpers/payment-expiry-world.mjs');
 const { acknowledgeOpenOrder, effectsOf, observationHold, ONE_OF_EACH, plannedPaidPurchase, protocolOf } = await import('./paid-receipt-steps.mjs');
+
 const { REASK_GAP_MS } = await import('../../src/dacs/delegated-commands.mjs');
 const { protocolView } = await import('../../src/dacs/protocol-purchases.mjs');
 const { transportPath } = await import('../../../dacs-seller/test/helpers/delegated-custody-fixture.mjs');
@@ -154,6 +155,7 @@ export async function recheck(b, p) {
   for (let turn = 0; turn < 20; turn++) {
     await p.call('protocolRecheck');
     const protocol = protocolOf(b, p), reason = protocol.attempts.at(-1).reason;
+    if (protocol.paymentProgress?.lateAfterLookup) { b.advanceBoth(REASK_GAP_MS); continue; }
     if (reason === IN_PROGRESS.reason) { await pause(); continue; }
     if (protocol.stage === 'delivered-evidence-pending' || reason === 'payment_evidence_pending') {
       await workEnded({ native: { dataDirectory: b.native.dataDirectory, listing: b.native.listing }, s: { jobId: p.jobId } }).catch(() => {});

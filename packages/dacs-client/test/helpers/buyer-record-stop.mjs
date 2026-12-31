@@ -38,6 +38,7 @@ export async function buyerWallet(t, path) {
     return normal(row);
   };
   const operationFor = jobId => ({
+    id: 'order-' + jobId,
     terms: { buyer: { wallet }, seller: { claim: seller }, protocol: { partyCheck: 'two-sided', jobId } },
     state: { protocol: { versionAdmission: { jobId, role: 'seller', party: seller, admittedAt: T0 } } },
   });
@@ -58,18 +59,32 @@ export async function buyerWallet(t, path) {
       return answer;
     }, ceiling, controls.checks) };
   };
-  async function buy(jobId = SECOND_JOB, ceiling = limit) {
-    const body = { recordVersion: '1', jobId, evaluatedParty: seller, generatedAt: T0, bundleHash: 'a'.repeat(64),
+  async function recordFor(jobId = SECOND_JOB, generatedAt = T0) {
+    const body = { recordVersion: '1', jobId, evaluatedParty: seller, generatedAt, bundleHash: 'a'.repeat(64),
       requirementHash: 'b'.repeat(64), overallDecision: 'pass', freshness: [], supplementary: [], dealSpecific: [] };
     const hex = await counts.signHex('dacs-composite:v1:' + contentHash(body));
-    const artifact = { ...body, signature: { algorithm: 'ed25519', signer: writer, value: Buffer.from(hex.slice(2), 'hex').toString('base64url') } };
+    return { ...body, signature: { algorithm: 'ed25519', signer: writer, value: Buffer.from(hex.slice(2), 'hex').toString('base64url') } };
+  }
+  // The product's own record ports, as the joined check calls them. `answer` is the person's answer to the fee question.
+  function port(name, record, { answer = () => true, lastCheck = () => {} } = {}) {
+    const permit = allow(limit);
+    const ports = recordPorts({ ...recordStore(), operationFor, now: () => T0, vetFeeCeilingOs: limit, walletFactoryForVet: walletFactory(limit),
+      walletAgreement: { ...walletAgreement, async obtainPaidWritePermit(...question) {
+        if (await answer(...question)) return permit(...question);
+        counts.approvals++;
+        return null;
+      } } });
+    return ports[name]({ record, logicalAddress: partyVetCompositeAddress(record.jobId, seller), lastCheck });
+  }
+  async function buy(jobId = SECOND_JOB, ceiling = limit) {
+    const artifact = await recordFor(jobId);
     const bridge = createDemosSr2WalletBridge({ ...walletAgreement, obtainPaidWritePermit: allow(ceiling), walletFactory: walletFactory(ceiling) });
     return createPathOf(bridge).anchor({ writer, logicalAddress: partyVetCompositeAddress(jobId, seller), artifactKind: 'CompositeVerificationRecord', artifact },
       buyerRecordClaim(operationFor(jobId), artifact, () => {}, ceiling), ceiling);
   }
   const read = (record, pending = true) => recordPorts({ ...recordStore(), operationFor, walletAgreement, now: () => T0,
     walletFactoryForVet: () => assert.fail('readback opened a wallet'), vetFeeCeilingOs: limit }).records.fetch(record.jobId, pending ? record : undefined);
-  return { ...w, counts, buy, read, controls };
+  return { ...w, counts, buy, read, controls, recordFor, port, walletAgreement };
 }
 
 if (process.argv[2] === 'stop-record') test('cut a live buyer write', async t => {

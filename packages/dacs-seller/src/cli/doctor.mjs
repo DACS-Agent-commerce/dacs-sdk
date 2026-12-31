@@ -53,6 +53,9 @@ const WALLET_JOURNALS = 'wallet-journals';
 // The wallet's transport journal and artifact journal, and how many whole orders must still fit for a pass without a code.
 const [TRANSPORT_JOURNAL, ARTIFACT_JOURNAL] = SELLER_ISSUANCE_JOURNALS;
 const ENOUGH_ORDERS = 10;
+// The profile check belongs to two-sided orders. Without them doctor reports as it did before Phase 1.
+const twoSided = () => KIT_TP1_VET_MODE === 'counterparty';
+const checksAfter = (name) => { const order = twoSided() ? CHECK_ORDER : CHECK_ORDER.filter((entry) => entry !== 'profile'); return order.slice(order.indexOf(name) + 1); };
 const CHECK_ORDER = ['config', 'profile', 'data-directory', 'seller-key', 'operation-guard', 'kill', 'runtime', ...NODE_CHECKS, 'tls', LISTING, READINESS, WALLET_JOURNALS, ...RUNNING_CHECKS];
 const SUPPORTED_PROFILE_KINDS = new Set(['profile']);
 const HEX64_RE = /^[0-9a-f]{64}$/;
@@ -112,7 +115,7 @@ async function checkConfig(dataDirectory) {
   let bound;
   try {
     bound = await readBoundSellerConfig(dataDirectory);
-    if (KIT_TP1_VET_MODE === 'counterparty') sellerClockBounds(bound);
+    if (twoSided()) sellerClockBounds(bound);
     assertStartFieldsSet(bound);
   } catch (error) {
     const isProfileError = error instanceof SellerConfigError && (
@@ -164,9 +167,10 @@ function safeConfigField(code, rawField) {
   return '$';
 }
 
-// Config refusals report only closed allowlisted field names, never arbitrary keys from seller.json.
+// With two-sided orders a config refusal reports only closed allowlisted field names. Otherwise its field can name a key
+// seller.json supplied, so it is shown only as visible text.
 function configFailure(error) {
-  if (error instanceof SellerConfigError) return failed('config', error.code, safeConfigField(error.code, error.field));
+  if (error instanceof SellerConfigError) return failed('config', error.code, twoSided() ? safeConfigField(error.code, error.field) : visibleText(error.field));
   return failed('config', 'seller_config_unavailable', FILESYSTEM_CODES.includes(error?.cause?.code) ? error.cause.code : 'filesystem-error');
 }
 
@@ -542,12 +546,12 @@ export async function runDoctor({ dataDirectory, stdout, identity, running = fal
   const configured = await checkConfig(dataDirectory);
   const context = { config: configured.config, sellerClaim: null, binding: null, local: null, checks: [configured.result], localReadinessCauses: Object.freeze([]) };
   if (configured.mismatch) {
-    context.checks.push(...CHECK_ORDER.slice(1).map((name) => notRun(name, 'config_directory_mismatch')));
+    context.checks.push(...checksAfter('config').map((name) => notRun(name, 'config_directory_mismatch')));
   } else {
-    const profile = await checkProfile({ configured, enable, testDependencies });
-    context.checks.push(profile);
-    if (profile.status !== 'PASS') {
-      context.checks.push(...CHECK_ORDER.slice(2).map((name) => notRun(name, 'profile_refused')));
+    const profile = twoSided() ? await checkProfile({ configured, enable, testDependencies }) : null;
+    if (profile !== null) context.checks.push(profile);
+    if (profile !== null && profile.status !== 'PASS') {
+      context.checks.push(...checksAfter('profile').map((name) => notRun(name, 'profile_refused')));
     } else {
       const key = await checkSellerKey(dataDirectory, identity);
       const privateDirectory = isPrivateDirectory(dataDirectory);

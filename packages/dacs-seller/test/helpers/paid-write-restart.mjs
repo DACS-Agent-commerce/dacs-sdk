@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { policyHostWorld } from './seller-policy-host-world.mjs';
 import { spendPaidWrites } from './paid-write-budget.mjs';
+import { FIXTURE_PROFILE } from './wire-authority-fixture.mjs';
 import { operatorClosingError, SELLER_POLICY_WINDOW_MS } from '../../src/devnet-demo/operator-approval.mjs';
 
 const [directory, step] = process.argv.slice(2);
@@ -14,7 +15,7 @@ const operator = ({ content }) => {
   if (content.artifactKind === 'CompositeVerificationRecord') return true;
   throw operatorClosingError();
 };
-const host = await policyHostWorld({ mock, after() {} }, { files, saved, stateFile: join(directory, 'chain.json'), operator });
+const host = await policyHostWorld({ mock, after() {} }, { files, saved, stateFile: join(directory, 'chain.json'), operator, purchaseProfile: () => FIXTURE_PROFILE });
 let id = jobId, answer;
 if (step === 'pay') {
   const { job } = await host.commit();

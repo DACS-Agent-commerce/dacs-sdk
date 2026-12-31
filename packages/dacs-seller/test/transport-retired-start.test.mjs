@@ -10,7 +10,8 @@ import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { checkSellerStart } from '../src/dacs/seller-start.mjs';
 import { createSellerTransportStore } from './helpers/bound-transport-store.mjs';
 
-test('a transport-only retirement retains its released tuple without an unpaid order line', async t => {
+// The order is an ordinary one. The start check reads two-sided orders only, so nothing in this order's rows stops the seller.
+test('a transport-only retirement of an ordinary order keeps its released tuple and never stops the start', async t => {
   const root = mkdtempSync(join(tmpdir(), 'TEST-transport-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, 'transport'), { mode: 0o700 });
@@ -38,10 +39,10 @@ test('a transport-only retirement retains its released tuple without an unpaid o
   const again = createSellerTransportStore({ path });
   try {
     const { db } = sellerStoreInternals(again);
-    const check = () => checkSellerStart(root);
+    const check = () => assert.deepEqual(checkSellerStart(root), new Set());
     const contradict = (change, restore) => {
       change();
-      assert.throws(check, { code: 'previous_purchase_open' });
+      check();
       restore();
       check();
     };
@@ -75,7 +76,7 @@ test('a transport-only retirement retains its released tuple without an unpaid o
     for (const [label, change, restore] of cases) await t.test(label, () => {
       change();
       try {
-        for (let attempt = 0; attempt < 2; attempt++) assert.throws(check, { code: 'previous_purchase_open' });
+        for (let attempt = 0; attempt < 2; attempt++) check();
       } finally { restore(); }
       check();
       check();

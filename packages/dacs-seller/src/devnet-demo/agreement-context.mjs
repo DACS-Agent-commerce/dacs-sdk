@@ -26,6 +26,7 @@ export const directedPairReader = provider => pairReaders.get(provider);
 export const COUNTERPARTY_QUESTION_MS = 10_000;
 export const COUNTERPARTY_WAIT_MS = 240_000;
 const READ_AGAIN_MS = 1_000;
+const without = (value, name) => { const rest = { ...value }; delete rest[name]; return rest; };
 const closed = () => Object.assign(new Error('the purchase is no longer pending'), { code: 'not-pending' });
 const unsettled = () => Object.assign(new Error('buyer evaluation has no authoritative outcome yet'), { code: 'seller_vet_reconciliation_required' });
 
@@ -520,7 +521,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // identity, that it never signed it and never will under that reservation.
   async function readPresentationSignature(request) {
     if(typeof wallet.reconcilePresentationSignature!=='function')presentationUnknown('the seller presentation signer outcome requires wallet reconciliation');
-    const controller=new AbortController();let timer;
+    const controller=new AbortController();let timer,receipt;
     try{
       const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort();reject(new DOMException('presentation signature lookup deadline expired','TimeoutError'));},PRESENTATION_LOOKUP_TIMEOUT_MS);});
       const raw=await Promise.race([Promise.resolve().then(()=>wallet.reconcilePresentationSignature(Object.freeze({...request}),{
@@ -530,11 +531,12 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
       // brand check is the same one admitRawJson uses.
       if(!nodeTypes.isUint8Array(raw))throw new TypeError('wallet signature lookup must return bounded raw JSON bytes');
       const {status,signature,...identity}=admitRawJson(raw,{maxBytes:PRESENTATION_LOOKUP_MAX_BYTES});
-      const answered=status==='signed'?signature!==undefined:status==='unsigned'&&signature===undefined;
-      if(!answered||!same(identity,request))presentationUnknown('the wallet has no matching seller presentation receipt');
-      return status==='unsigned'?null:signature;
+      receipt={status,signature,matches:same(identity,request)};
     }catch(cause){presentationUnknown('seller presentation signature reconciliation failed',cause);}
     finally{clearTimeout(timer);controller.abort();}
+    const {status,signature,matches}=receipt,answered=status==='signed'?signature!==undefined:status==='unsigned'&&signature===undefined;
+    if(!answered||!matches)presentationUnknown('the wallet has no matching seller presentation receipt');
+    return status==='unsigned'?null:signature;
   }
   function verifiedPresentation(kept,signature) {
     try{return attachIdentityPresentation({bundle:kept.bundle,bundleHash:identityBundleHash(kept.bundle)},signature);}
@@ -573,7 +575,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // pass refusal before the wallet is called, or the wallet's definitive
   // refusal, restores the reservation: nothing was signed. The signature is
   // made in a pass of runCreate and retained under the reservation's operation.
-  // The wait for the wallet's place ends when the challenge can no longer be used.
+  // Only a two-sided order (`binding.directed`) waits longer for the wallet's place; that wait ends when the challenge can no longer be used.
   async function signUnderReservation(job,kept,request) {
     try{
       guard(job,'seller presentation');await authorizeEffect(job);
@@ -586,10 +588,15 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
       const raw=await wallet.signBytes(Buffer.from(request.signedBytes,'hex'),request);
       return typeof raw==='string'?raw:Buffer.from(raw).toString('base64url');
     };
-    const {operationClass,currentAuthorization}=vetCreatePass(job);
-    const waitEnd={inMs:challengeLeftMs(kept.challenge),error:()=>Object.assign(new Error('seller challenge expired while the presentation waited for the wallet'),{code:'seller_challenge_expired'})};
-    const authorized=()=>{if(!usableChallenge(kept.challenge))throw waitEnd.error();return currentAuthorization();};
-    try{return await signRetainedInPass({runCreate,operationId:`presentation-${request.reservation}`,lane:`job-${job.jobId}`,operationClass,currentAuthorization:authorized,waitEnd},signValue);}
+    const pass=vetCreatePass(job);
+    if(job.binding.directed===true){
+      const {currentAuthorization}=pass;
+      const waitEnd={inMs:challengeLeftMs(kept.challenge),error:()=>Object.assign(new Error('seller challenge expired while the presentation waited for the wallet'),{code:'seller_challenge_expired'})};
+      pass.currentAuthorization=()=>{if(!usableChallenge(kept.challenge))throw waitEnd.error();return currentAuthorization();};
+      pass.twoSided=true;
+      pass.waitEnd=waitEnd;
+    }
+    try{return await signRetainedInPass({runCreate,operationId:`presentation-${request.reservation}`,lane:`job-${job.jobId}`,...pass},signValue);}
     catch(error){throw !called||DEFINITIVE_REFUSAL_CODES.has(error?.code)?await restoredOrHeld(job,request.reservation,error):error;}
   }
   async function signPresentation(job,kept) {
@@ -666,7 +673,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // An answer that expired before it was retained was never presented, so the next attempt may ask anew.
   const releaseIssuance=(job,key)=>state.update(job.jobId,current=>{
     if(!liveJob(current,job)||current.issuance?.key!==key)return undefined;
-    const {issuance:_released,...rest}=current;return rest;
+    return without(current,'issuance');
   });
   async function sellerSession(job) {
     const retained=await state.read(job.jobId);
@@ -708,7 +715,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
         || typeof challenge.sessionNonce!=='string' || !/^[a-f0-9]{32,}$/.test(challenge.sessionNonce)) fail('seller_challenge_invalid','buyer challenge is not bound to this session');
       if(!usableChallenge(challenge)){await releaseIssuance(job,idempotencyKey);fail('seller_challenge_invalid','buyer challenge expired before it was retained');}
       if(expired&&challenge.sessionNonce===expired.challenge.sessionNonce)fail('seller_challenge_reused','the expired seller challenge cannot be issued again');
-      const {presentation:_publicationProof,...identity}=listing.seller.identity;
+      const identity=without(listing.seller.identity,'presentation');
       const value={challenge:clone(challenge),bundle:{...identity,presentedAt:now(),sessionNonce:challenge.sessionNonce}};
       value.signing={state:'prepared',signedBytes:presentationBytes(value.bundle)};
       // The challenge was issued while the purchase was pending; if it closed
@@ -726,8 +733,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
         if(!liveJob(current,job)) fail('binding-changed','seller presentation binding changed');
         if(current.presentation&&(!expired||!same(current.presentation,expired)))return undefined;
         if(current.counterpartyRecord)fail('seller_vet_reconciliation_required','the seller challenge already has a retained record');
-        const {issuance:_asked,...unasked}=current;
-        return {...unasked,presentation:value};
+        return {...without(current,'issuance'),presentation:value};
       })).presentation;
     }
     return clone(await signPresentation(job,kept));
@@ -1002,9 +1008,8 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
       if (!isAnchorReceipt(receipt) || !/^[0-9a-f]{64}$/.test(receipt.transactionRef.value)) throw unsettled();
       const proof = decodeDemosAnchorReceiptProof(receipt);
       if (proof.operation !== 'create') throw unsettled();
-      const { observedAt, ...write } = receipt;
       delete proof.nativeRead.observedAt;
-      return { ...write, evidence: proof };
+      return { ...without(receipt, 'observedAt'), evidence: proof };
     }
     try {
       const first = peerWrite(copy.receipt);
@@ -1199,7 +1204,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // quarantined for good (nothing is read back, signed or sent for it).
   // Answers 'bound', 'conflict' (bound to another binding), 'mode' (the same binding
   // under the other Vet mode, with writes started) or 'legacy'.
-  const withoutMode=binding=>{const {vetMode:_mode,...rest}=binding;return rest;};
+  const withoutMode=binding=>without(binding,'vetMode');
   const disposable=row=>!row.writeStarted&&!['selected','ended'].includes(row.lifecycle?.state);
   async function bind(job,addresses) {
     for(let tries=0;tries<3;tries+=1){
@@ -1306,7 +1311,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   }
   // Admission tickets fence production; membership records only answered times.
   // The orchestrator mode is part of its binding only, so counterparty bindings stay byte-identical.
-  const bindingFor=(scope,buyerIdentityBundle)=>{const {generatedAt,...terms}=scope;return{scope:terms,buyerIdentityBundle,sellerRequirement:joined?.BASE_REQUIREMENT??SELLER_REQUIREMENT,...(joined?{directed:true}:{}),...(orchestrator?{vetMode}:{})};};
+  const bindingFor=(scope,buyerIdentityBundle)=>{return{scope:without(scope,'generatedAt'),buyerIdentityBundle,sellerRequirement:joined?.BASE_REQUIREMENT??SELLER_REQUIREMENT,...(joined?{directed:true}:{}),...(orchestrator?{vetMode}:{})};};
   const validate=(scope)=>{requireJobId(scope?.jobId);if(!Number.isSafeInteger(scope.generatedAt)||scope.generatedAt<0)fail('context_time_invalid','context time must be a nonnegative safe integer');};
   const admissible=(row,ticket)=>Boolean(row?.binding&&same(row.binding,ticket.binding)
     &&row.lifecycle?.incarnation===ticket.incarnation&&row.lifecycle.epoch===ticket.epoch
@@ -1334,7 +1339,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     });
     return{ticket:ticketFor(row,scope.generatedAt)};
   }
-  const descriptor=(input,vetRequirements)=>{const {generatedAt,...base}=input;return{input:base,vetRequirements};};
+  const descriptor=(input,vetRequirements)=>({input:without(input,'generatedAt'),vetRequirements});
   const checkpointRecord=(row,role)=>{
     const kept=Object.values(row.ops?.[role]?.checkpoints??{}).filter(value=>['composite-submitting','complete'].includes(value.stage)&&value.record);
     return kept.length===1?kept[0].record:null;

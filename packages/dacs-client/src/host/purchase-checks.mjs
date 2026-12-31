@@ -1,4 +1,4 @@
-import { setTimeout as wait } from 'node:timers/promises';
+import timers from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
@@ -82,7 +82,7 @@ function savedChecks(db, accountId) {
 
 // Host-only assembly. The registry, writer, receipt reader, clock and approved session client
 // must come from the host. Never infer them from an order, a seller reply or a node response.
-export function composeTwoSidedVet({ twoSidedPorts, registry, write, records, clock, db, ops, clientFor, proofFor }) {
+export function composeTwoSidedVet({ twoSidedPorts, registry, write, resume, records, clock, db, ops, clientFor, proofFor }) {
   const { accountId, ownList, credentials, requirementFor, currentProfile, releaseProfiles } = twoSidedPorts ?? {};
   const required = { own_list: ownList?.read, credentials: credentials?.read, requirement: requirementFor,
     registry, write, records: records?.fetch, clock, replies: clientFor, database: db?.prepare, operations: ops?.get };
@@ -123,15 +123,15 @@ export function composeTwoSidedVet({ twoSidedPorts, registry, write, records, cl
         onHistoryLimit(progress) { historyLimit = progress; } }) : null;
     } };
   } };
-  async function checkedWrite(request) {
-    const receipt = await write(request);
+  const checked = port => async request => {
+    const receipt = await port(request);
     if (!receipt) return null;
     const proof = await proofFor(request.record.jobId, request.record, receipt);
     if (proof?.direction !== 'own' || proof.logicalAddress !== request.logicalAddress) return null;
     return (await readRecordReceipt({ ...proof, record: request.record, receipt }))?.receipt ?? null;
-  }
+  };
   return createTwoSidedVet({ accountId, ownList, credentials, requirementFor, currentProfile, releaseProfiles, registry, clock,
-    write: checkedWrite, records: checkedRecords,
+    write: checked(write), ...(resume && { resume: checked(resume) }), records: checkedRecords,
     signatures, replies: createBuyerReplies({ db, ops, clock, clientFor }) });
 }
 
@@ -374,7 +374,11 @@ function paymentPorts(db, chain, signing, nodeSource, finalResultFrom) {
       readCheckedBlock: () => checkedBlock(blockRow(db, chain.genesisHash), chain.genesisHash),
       readWalk: (source, from, count, signal) => historyReader(source, signal, () => refresh)(from, count),
     }, {
-      startFor,
+      startFor(...args) {
+        const start = startFor(...args);
+        refresh = start.refreshBlocks ?? [];
+        return start;
+      },
       trustFrom(...args) {
         const start = trustFrom(...args);
         refresh = start.refreshBlocks ?? [];
@@ -396,16 +400,19 @@ function paymentPorts(db, chain, signing, nodeSource, finalResultFrom) {
   };
 }
 
+const NODE_START_WAIT_MS = 50 * 60_000;
+
 // A complete reply only supplies material for the verifier. Only catchUp can advance the checkpoint.
-function historyReader(nodeSource, signal, refresh, background = false) {
+function historyReader(nodeSource, signal, refresh, onWait = null) {
   async function fetch(question) {
     signal?.throwIfAborted();
     let result = await nodeSource.fetch(question, { signal });
-    // Only the hourly reader waits for a node that is still starting.
-    for (let delay = 1000; background && !result.complete && result.replies?.[0]?.httpStatus === 503;
-      delay = Math.min(delay * 2, 60_000)) {
-      await wait(delay, undefined, { signal });
-      signal.throwIfAborted();
+    // Only the hourly reader waits for a node that is still starting. It ends before the next hourly read.
+    for (let delay = 1000, waited = 0; onWait && waited < NODE_START_WAIT_MS && !result.complete && result.replies?.[0]?.httpStatus === 503;
+      waited += delay, delay = Math.min(delay * 2, 60_000)) {
+      if (waited === 0) onWait();
+      await timers.setTimeout(delay, undefined, { signal });
+      signal?.throwIfAborted();
       result = await nodeSource.fetch(question, { signal });
     }
     signal?.throwIfAborted();
@@ -540,12 +547,15 @@ export function startBlockCatchUp({ db, chain, nodeSource, signing, log, everyMs
     db.prepare('DELETE FROM block_catch_up WHERE owner = ?').run(owner);
     owner = null;
   }
-  function failed(reason) {
-    stopped = reason;
+  function report(reason) {
     try {
       if (typeof log === 'function') log(reason);
       else log?.error(reason);
     } catch { /* Logging cannot change the purchase or the checkpoint. */ }
+  }
+  function failed(reason) {
+    stopped = reason;
+    report(reason);
   }
   async function run() {
     if (active || signal.aborted) return;
@@ -564,7 +574,8 @@ export function startBlockCatchUp({ db, chain, nodeSource, signing, log, everyMs
       stopped = null;
       let refresh = start.refreshBlocks ?? [];
       const result = await catchUp({
-        start, signal, read: historyReader(nodeSource, signal, () => refresh, true),
+        start, signal, read: historyReader(nodeSource, signal, () => refresh,
+          () => report({ verdict: 'unknown', reason: 'node-starting' })),
         async save(block) {
           signal.throwIfAborted();
           saveBlock(db, genesis, block, damaged);

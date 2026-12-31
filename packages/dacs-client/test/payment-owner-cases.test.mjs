@@ -1,8 +1,9 @@
+await import('../../../test/wire/privateProfile.mjs');
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { dirname } from 'node:path';
-import { settlement, paymentDirectory } from './helpers/settlement-readback.mjs';
-import { world } from './helpers/payment-proof-world.mjs';
+const { settlement, paymentDirectory } = await import('./helpers/settlement-readback.mjs');
+const { world } = await import('./helpers/payment-proof-world.mjs');
 
 const { EARLIER_PAYMENT_OPEN } = await import('../src/dacs/payment-inclusion.mjs');
 const { withTransaction } = await import('../src/dacs/transfer-record.mjs');
@@ -79,6 +80,8 @@ test('a saved two-sided blocker retains its own guidance and an ordinary blocker
   for (const two of [true, false]) {
     const w = world(t, paymentDirectory(t));
     const id = w.approved('held', undefined, two);
+    // The product saves the request mark on a two-sided order only.
+    if (!two) w.db.prepare("UPDATE operations SET state = json_remove(state, '$.protocol.paymentRequest') WHERE id = ?").run(id);
     assert.ok((await w.service().prepareHandoff(w.args(id))).payload);
     const before = snapshot(w);
     for (const active of [true, false]) {
@@ -89,4 +92,12 @@ test('a saved two-sided blocker retains its own guidance and an ordinary blocker
       assert.deepEqual(snapshot(w), before);
     }
   }
+});
+
+for (const event of [false, true]) test('a two-sided approval ' + (event ? 'with a payment event recorded during the handoff is not handed out' : 'without a payment event is handed out'), async t => {
+  const w = world(t, paymentDirectory(t)), id = w.approved('two-sided');
+  if (event) w.protocol.nativePaymentTermsCancelled = () => { w.ops.record(id, 'payment_handoff', {}); return false; };
+  const answer = await w.service().prepareHandoff(w.args(id));
+  assert.deepEqual([Boolean(answer.payload), answer.refused, w.coordinates.get(id) !== null, w.get(id).status],
+    event ? [false, 'payment_state_unknown', false, 'approved'] : [true, undefined, true, 'payment_handoff']);
 });

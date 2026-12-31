@@ -121,7 +121,7 @@ export function bindPaymentLane(protocol, source, db, passiveOnly = false) {
       const terms = JSON.parse(row.terms);
       if (!sameAddress(row.from_address, address) && !sameAddress(terms?.buyer?.wallet, address)) continue;
       const protocol = terms?.protocol, handoff = JSON.parse(row.data);
-      if (!terms || (protocol !== undefined && (!protocol || typeof protocol !== 'object' || Array.isArray(protocol)))) damaged();
+      if ([terms, protocol ?? {}].some(value => !value || typeof value !== 'object' || Array.isArray(value)) || protocol === null) damaged();
       if (protocol?.partyCheck === undefined) {
         // A sole signature needs its own ordinary purchase to pass the same integrity checks.
         if (protocol?.requirementHash !== undefined || handoff?.proofStart !== undefined) damaged();

@@ -122,9 +122,9 @@ export function stubAgent() {
 
 /** One seller: a transport store, a bound profile, the wire journal and the handler, with a buyer that signs for it. */
 // With `allocatedStages`, the wire context reads the purchase capacity, so a stage of a purchase with a live allocation and a settled
-// successful context is retained work (`allocated`), as on the host. `keyed(built)` gives the wire's `signer` its seller key object.
+// successful context is retained work (`allocated`), as on the host. `records` are the store's readers of the seller's own records. `keyed(built)` gives the wire's `signer` its seller key object.
 export async function world(t, { maxJobs, maxRecords, maxNoncesPerBuyerPerWindow, readAuthority = authorityReader(), fixture = null, leaseMs = JOURNAL_LEASE_MS, commitOnSignature = true, existingDirectory = null,
-  allocatedStages = false, keyed = (built) => built, readPaymentState, wireOperationView, readOnly = false } = {}) {
+  allocatedStages = false, keyed = (built) => built, readPaymentState, wireOperationView, records = {}, readOnly = false } = {}) {
   const pin = fixture ? listingPin(fixture.listing) : PIN;
   // A world over an existing directory reopens its store and journal; whoever made the directory removes it.
   const directory = existingDirectory ?? await mkdtemp(join(tmpdir(), 'TEST-wire-routes-'));
@@ -185,7 +185,7 @@ export async function world(t, { maxJobs, maxRecords, maxNoncesPerBuyerPerWindow
   const handle = { store: null, handler: null, finishFails: false, wireOverrides: {} };
   const mount = () => {
     if (fixture) fixture.admittedListing = admitWireArtifact(Buffer.from(JSON.stringify(fixture.listing)));
-    const store = createUnboundStore({ path: storePath, maxJobs, maxRecords, maxNoncesPerBuyerPerWindow, now: clock, contextSessionState: () => state.session, readPaymentState, wireOperationView });
+    const store = createUnboundStore({ path: storePath, maxJobs, maxRecords, maxNoncesPerBuyerPerWindow, now: clock, contextSessionState: () => state.session, readPaymentState, wireOperationView, ...records });
     const capacity = createPurchaseCapacity({ store, now: clock, maxRecords, commitOnSignature, sessionState: sellerStoreInternals(store).sessionState });
     // A restart reopens the same journal.
     const journalDirectory = join(directory, 'wire-journal');

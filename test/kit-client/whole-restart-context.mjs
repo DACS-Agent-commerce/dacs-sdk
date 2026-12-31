@@ -48,6 +48,7 @@ export function sellerQuestion(world, jobId) {
 // context response there, after the seller finished and before the buyer saved it.
 async function disconnect(world, service, auth, twoSided) {
   const cut = Promise.withResolvers();
+  const connections = new AbortController();
   let disconnected = false;
   const lost = new Promise(() => {});
   const forward = world.options.fetchImpl;
@@ -56,11 +57,17 @@ async function disconnect(world, service, auth, twoSided) {
     const path = new URL(url).pathname;
     const capture = () => {
       disconnected = true;
+      // A stopped program closes every connection it still holds.
+      connections.abort();
       cut.resolve({ url, init, packet: JSON.parse(Buffer.from(init.body)) });
       return lost;
     };
     if (twoSided && path === paths.replies && JSON.parse(Buffer.from(init.body)).answer) return capture();
-    const response = await forward(url, init);
+    const signal = init.signal ? AbortSignal.any([init.signal, connections.signal]) : connections.signal;
+    const response = await forward(url, { ...init, signal }).catch(error => {
+      if (disconnected) return lost;
+      throw error;
+    });
     if (disconnected) return lost;
     if (!twoSided && path === paths.commands && response.status === 200) return capture();
     return response;

@@ -7,7 +7,7 @@ import { BASE_REQUIREMENT, compositeVerificationAddress, contentHash, evaluation
 import { createDevnetDemoAgreementContextProvider } from '../../src/devnet-demo/agreement-context.mjs';
 import { verifyFixtureReceipt } from '../../src/dacs/fixture-anchors.mjs';
 import { world } from './seller-checks-world.mjs';
-import { buyer, seller, fixtureRecord, JOB, NOW } from './protocol-fixture.mjs';
+import { buyer, seller, fixtureRecord, NOW } from './protocol-fixture.mjs';
 import { productionFixture, recordFor } from './vet-production-fixture.mjs';
 import { inCodeSessionRegistry } from './session-registry-fixture.mjs';
 
@@ -22,7 +22,7 @@ import { proposalForInput } from './proposal-admission-fixture.mjs';
 import { FIXTURE_PROFILE } from './wire-authority-fixture.mjs';
 
 const hash = value => sha256Hex(canonicalize(value));
-function receiptFor(record, observedAt) {
+export function receiptFor(record, observedAt) {
   const logicalAddress = compositeVerificationAddress(record.jobId, record.evaluatedParty);
   const writer = record.signature.signer;
   const proof = {
@@ -43,7 +43,8 @@ function receiptFor(record, observedAt) {
 
 export async function setup(t) {
   const f = await commitmentFixture(t, { vetMode: 'counterparty', recoveryProfile: FIXTURE_PROFILE });
-  const { signature: _, ...draft } = f.listing;
+  const draft = { ...f.listing };
+  delete draft.signature;
   const listing = await signComponentArtifact({ ...draft, buyerRequirement: structuredClone(BASE_REQUIREMENT) },
     ARTIFACT_SEPARATORS.Listing, { algorithm: 'ed25519', signer: seller.claim, sign: seller.signBytes });
   f.config.listing = listing;

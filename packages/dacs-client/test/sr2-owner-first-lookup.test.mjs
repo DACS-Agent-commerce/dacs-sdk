@@ -684,13 +684,11 @@ test('full client purchase succeeds and frees the wallet when an unreadable fore
   };
 
   async function nextPurchase(w, first) {
-    const { network, buyer, seller, price } = w.row(first).terms;
+    const { buyer, seller, price } = w.row(first).terms;
     const nonceFence = w.node.nonce, expectedNonce = nonceFence + 1;
     const payload = buildNativeTransferPayload({ from: buyer.wallet, to: seller.payee, amountOs: price.amountOs,
       nonce: expectedNonce, timestamp: Date.now(), encoding: 'os-string' });
-    w.coordinates.save({ operationId: first, kind: 'dem-transfer', network, from: buyer.wallet, nonceFence, expectedNonce,
-      target: seller.payee, amountOs: price.amountOs, payload });
-    assert.deepEqual(await w.reachGuard(first), { offered: 'offered', guard: 'broadcast-accepted', issued: true });
+    assert.deepEqual(await w.reachGuard(first, { nonceFence, expectedNonce, payload }), { offered: 'offered', guard: 'broadcast-accepted', issued: true });
 
     const next = w.purchase(), before = [w.wallet.requests, w.node.broadcasts];
     await assert.rejects(w.submit(next), { code: 'unresolved_payment' });

@@ -1,3 +1,4 @@
+import '../../../test/wire/privateProfile.mjs';
 import '../../dacs-seller/test/helpers/kit-guard-fixture.mjs';
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';

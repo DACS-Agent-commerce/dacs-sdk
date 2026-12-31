@@ -1,3 +1,4 @@
+import { phaseOneWire } from "../wire/revision.js";
 import { isNfc } from "../canonical/combining.js";
 import { canonicalize, contentHash, sha256Hex } from "../canonical/index.js";
 import type {
@@ -646,6 +647,11 @@ function expectedListMatches(
   );
 }
 
+/** @internal Directed Vet also selects the in-code registry before the wire switch. */
+export function usesPhaseOneVet(scope: Pick<CompositeVerificationExpectations, "acceptedAnchoring">): boolean {
+  return phaseOneWire || scope.acceptedAnchoring === "in-code";
+}
+
 /** @internal An empty in-code requirement supports neither a selector nor a DID presenter. */
 export function emptyRequirementFails(
   { acceptedAnchoring, requirement }: Pick<CompositeVerificationExpectations, "acceptedAnchoring" | "requirement">,
@@ -741,8 +747,8 @@ function addSeconds(timestamp: number, seconds: number): number | null {
 }
 
 /** @internal DGCR-4 dates the inclusion, which can precede the query. */
-export function hasValidResultTimeOrder(result: Readonly<VerifyResult>): boolean {
-  return result.method === "demos-gcr-domain"
+export function hasValidResultTimeOrder(result: Readonly<VerifyResult>, methodOrder = true): boolean {
+  return methodOrder && result.method === "demos-gcr-domain"
     ? result.verifiedAt <= result.fetchedAt
     : result.fetchedAt <= result.verifiedAt;
 }
@@ -1667,7 +1673,8 @@ export async function verifyCompositeVerificationRecord<TKey>(
     );
   }
 
-  if (!signingBytesFor(record, "CompositeVerificationRecord", isCompositeVerificationRecord).ok) {
+  const phaseOne = usesPhaseOneVet(expectedSnapshot);
+  if (phaseOne && !signingBytesFor(record, "CompositeVerificationRecord", isCompositeVerificationRecord).ok) {
     return invalid("record-shape");
   }
   const recordSignature = await verifyComponentSignature(
@@ -1849,7 +1856,7 @@ export async function verifyCompositeVerificationRecord<TKey>(
     });
   }
 
-  const failed = record.overallDecision === "fail";
+  const checkAtIssue = phaseOne && record.overallDecision === "fail";
   const resolved = [...resolvedFreshness, ...resolvedDealSpecific];
   for (const entry of resolved) {
     for (const memberExpected of entry.members) {
@@ -1858,7 +1865,7 @@ export async function verifyCompositeVerificationRecord<TKey>(
         memberExpected,
         capturedDeps,
         entry.members.length > 1,
-        failed ? record.generatedAt : undefined,
+        checkAtIssue ? record.generatedAt : undefined,
       );
       if (decision === null) continue;
       if (typeof decision !== "string") return decision;
@@ -1870,10 +1877,7 @@ export async function verifyCompositeVerificationRecord<TKey>(
       });
     }
   }
-  // Parameter qualification is callback-driven and may be asynchronous. The
-  // acceptance instant therefore has to be sampled after every authentication
-  // and qualification callback, not before them, or evidence could expire
-  // while a predicate is being checked and still be accepted as current.
+  // Sample acceptance after async authentication and qualification, which may outlast the evidence.
   let acceptanceTime: number;
   try {
     acceptanceTime = capturedDeps.nowMs();
@@ -1881,28 +1885,23 @@ export async function verifyCompositeVerificationRecord<TKey>(
     return unresolved("verification-time", String(error));
   }
   if (!isSafeUint(acceptanceTime)) {
-    return unresolved(
-      "verification-time",
-      "acceptance clock must return a non-negative safe integer",
-    );
+    return unresolved("verification-time", "acceptance clock must return a non-negative safe integer");
   }
-  for (const entry of failed ? [] : resolved) {
-    const timeFailure = validateResultTime(
-      entry.resolution.result,
-      entry.expected,
-      entry.resolution.recipe,
-      acceptanceTime,
-      entry.members.length === 1,
-    );
+  for (const entry of checkAtIssue ? [] : resolved) {
+    const { result, recipe } = entry.resolution;
+    const timeFailure = validateResultTime(result, entry.expected, recipe, acceptanceTime, entry.members.length === 1);
     if (timeFailure) return timeFailure;
   }
   const applicable: MixedVerificationEntry[] = [];
   for (const entry of mixedEntries) {
     const maxAge = entry.expected?.requirement.maxAge;
-    if (!failed && entry.result && maxAge !== undefined) {
+    if (!checkAtIssue && entry.result && maxAge !== undefined) {
       const expiry = addSeconds(entry.result.verifiedAt, maxAge);
       if (expiry === null) return invalid("verify-result-time", "listing freshness window overflows");
-      if (acceptanceTime > expiry) continue;
+      if (acceptanceTime > expiry) {
+        if (phaseOne) continue;
+        entry.effectiveDecision = "fail";
+      }
     }
     applicable.push(entry);
   }

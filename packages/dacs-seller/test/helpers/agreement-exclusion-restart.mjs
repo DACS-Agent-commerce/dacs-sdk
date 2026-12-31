@@ -27,7 +27,7 @@ await withRigProfile(profile, async () => {
   const [jobId, next] = JOBS;
   if (step === 'reserve') {
     await store.withJob(jobId, () => store.saveSession({
-      jobId, buyerBundle: { presentedBy: buyer.claim }, signatureCommitmentAttempt: true, agreementSignedProjection: signed,
+      twoSidedProfile: true, jobId, buyerBundle: { presentedBy: buyer.claim }, signatureCommitmentAttempt: true, agreementSignedProjection: signed,
     }));
     process.kill(process.pid, 'SIGKILL');
   }

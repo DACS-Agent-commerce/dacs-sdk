@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SELLER_STATE_SIGNING_DOMAIN } from '../src/dacs/seller-durable-state.mjs';
-import { JOB } from './helpers/protocol-fixture.mjs';
-import { inCodeSessionRegistry } from './helpers/session-registry-fixture.mjs';
-import { next, setup } from './helpers/directed-vet-agreement.mjs';
+import { loadRecoveryStart } from './helpers/seller-recovery-profile.mjs';
+
+await loadRecoveryStart();
+const { SELLER_STATE_SIGNING_DOMAIN } = await import('../src/dacs/seller-durable-state.mjs');
+const { JOB } = await import('./helpers/protocol-fixture.mjs');
+const { inCodeSessionRegistry } = await import('./helpers/session-registry-fixture.mjs');
+const { next, setup } = await import('./helpers/directed-vet-agreement.mjs');
 
 test('T35 — startup waits for the bound provider and the original registry before restoring the signature', async t => {
   const { f, pins, reopen, proposal, starts } = await setup(t);

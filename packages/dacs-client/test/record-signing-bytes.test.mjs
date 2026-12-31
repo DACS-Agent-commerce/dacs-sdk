@@ -78,8 +78,8 @@ test('an invalid presentation or a changed bundle hash stops before verification
   assert.deepEqual(messages, []);
 });
 
-function agreementCheck(artifact) {
-  const operation = { terms: { protocol: { jobId }, buyer: { wallet: address }, seller: { claim: seller, payee: terms.payoutBindings[0].payeeAddress },
+function agreementCheck(artifact, paired = false) {
+  const operation = { terms: { protocol: { jobId, ...(paired ? { partyCheck: 'two-sided' } : {}) }, buyer: { wallet: address }, seller: { claim: seller, payee: terms.payoutBindings[0].payeeAddress },
     price: terms.price, listing: listingRef }, state: { protocol: { agreement: { artifact, hash: contentHash(artifact) } } } };
   return evaluateCompletionReadiness(operation).requirements.find((item) => item.id === 'agreement.signed').code;
 }
@@ -188,7 +188,8 @@ test('a typed artifact cannot bypass the fixed-price check on the Agreement wall
 });
 
 async function signedPayment(blockNumber = 1) {
-  const { signature: _signature, ...unsigned } = payment;
+  const unsigned = { ...payment };
+  delete unsigned.signature;
   unsigned.paymentTxRefs = [{ ...payment.paymentTxRefs[0], blockNumber }];
   return signComponentArtifact(unsigned, ARTIFACT_SEPARATORS.SettlementEvidence,
     { signer: SELLER.claim, algorithm: 'ed25519', sign: SELLER.sign });
@@ -282,7 +283,7 @@ test('the buyer checks the exact domain and hash for each purchase record', (t) 
     const input = signingBytesFor(payment, 'SettlementEvidence', isSettlementEvidence);
     assert.equal(input.ok, true);
     assert.equal(input.value.recordHash, contentHash(payment));
-    assert.deepEqual(input.value.bytes, new TextEncoder().encode('dacs-evidence:v1:' + contentHash(payment)));
+    assert.deepEqual(Buffer.from(input.value.bytes), Buffer.from('dacs-evidence:v1:' + contentHash(payment)));
   }
 });
 
@@ -300,4 +301,27 @@ test('attachIdentityPresentation reads presentedBy once from the caller object',
   assert.equal(reads, 1);
   assert.equal(signed.presentedBy, buyer);
   assert.equal(signed.presentation.signatures[0].ref, buyer);
+});
+
+test('ordinary agreement verification keeps the original signature input without two-sided capture', t => {
+  const messages = observeVerification(t);
+  const clone = t.mock.method(globalThis, 'structuredClone');
+  const captured = () => clone.mock.calls.some(call => call.arguments[0] === agreement);
+  for (const paired of [false, true]) {
+    assert.equal(agreementCheck(agreement, paired), 'agreement.signatures-verified');
+    assert.equal(captured(), paired);
+    assert.deepEqual(messages.splice(0), agreement.signatures.map(() =>
+      ARTIFACT_SEPARATORS.PayeeBoundAgreementDocument + contentHash(agreement)));
+  }
+});
+
+test('ordinary commitment verification uses the record and its domain-separated hash directly', t => {
+  const messages = observeVerification(t);
+  const clone = t.mock.method(globalThis, 'structuredClone');
+  const pin = { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) };
+  const record = { ...commitment, listingRef: pin, agreementHash: 'b'.repeat(64) };
+  const context = { agreement: { ...agreement, listingRef: pin }, listing, session: { orchestrator: seller } };
+  assert.equal(commitmentRecordContradicts(record, context), true);
+  assert.deepEqual(messages, ['dacs-finality-commitment:v1:' + contentHash(record)]);
+  assert.equal(clone.mock.calls.some(call => call.arguments[0] === record), false);
 });

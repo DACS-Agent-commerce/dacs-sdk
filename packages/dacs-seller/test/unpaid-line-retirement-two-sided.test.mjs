@@ -9,15 +9,16 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as paths, isTp1WireProfile, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
-import { closeUnpaidOrderWithin, lineCompleted, lineKeeps, lineRequests, retiredRequests } from '../src/dacs/unpaid-order-line.mjs';
+import { lineRequests, retiredRequests } from '../src/dacs/unpaid-order-line.mjs';
 import { loadRecoveryStart, RECOVERY_PROFILE } from './helpers/seller-recovery-profile.mjs';
 
 const { checkSellerStart } = await loadRecoveryStart();
-const { createContextAdmissionTransaction } = await import('../src/dacs/seller-admission-transaction.mjs');
+
 const { createPurchaseCapacity } = await import('../src/dacs/seller-purchase-capacity.mjs');
 const { createSellerTransportStore, sellerStoreInternals } = await import('../src/dacs/seller-transport-auth.mjs');
+const { buyerAdmission } = await import('./helpers/two-sided-order.mjs');
 
-const jobId = '01M5YKPJG0248H248H248H248H', otherJob = '01M5YKPJG048H248H248H248H2', seller = 'TEST-seller', buyer = 'TEST-buyer';
+const jobId = '01M5YKPJG0248H248H248H248H', otherJob = '01M5YKPJG048H248H248H248H2', seller = 'TEST-seller';
 const listingPin = { listingId: 'TEST-listing', version: 1, contentHash: sha256Hex('listing') };
 const routes = [paths.context, paths.proposals, paths.commitments];
 const now = () => 10_000_000;
@@ -31,7 +32,7 @@ function fixture(t, inspect, { jobs = [jobId], dir = mkdtempSync(join(tmpdir(), 
   if (seed) mkdirSync(join(dir, 'transport'), { mode: 0o700 });
   const store = createSellerTransportStore({
     path: join(dir, 'transport', 'transport.sqlite'), now, contextSessionState: () => 'aborted-by-self',
-    wireOperationView: inspect ?? answered,
+    wireOperationView: inspect ?? answered, buyerAdmission,
     keepsPurchase: () => true, retainsCommitmentWork: () => false, holdsPayment: () => false, retainsOrder: () => true, ...options,
   });
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -45,7 +46,7 @@ function fixture(t, inspect, { jobs = [jobId], dir = mkdtempSync(join(tmpdir(), 
     run('INSERT INTO peer_jobs VALUES (?, ?)', job, JSON.stringify({ jobId: job, buyer, seller, listingPin, agreementHash }));
     keepPurchaseProfileWithin(job, RECOVERY_PROFILE, 1);
     run("INSERT INTO kit_context_admissions VALUES (?, ?, 1, 'settled', 4, ?)", job, buyer,
-      JSON.stringify({ jobId: job, seller, buyer, listingPin, cleanup: { releasePending: false, holdCall: 'none', cause: null } }));
+      JSON.stringify({ jobId: job, seller, buyer, listingPin, vetOperationId: sha256Hex('vet ' + job), cleanup: { releasePending: false, holdCall: 'none', cause: null } }));
     capacity.allocateWithin({ jobId: job, buyer, seller, listingPin });
     for (const path of routes) {
       run("INSERT INTO kit_reservations VALUES (?, ?, ?, ?, ?, NULL, 'general', ?, 1, 'new', NULL, 1)",
@@ -95,28 +96,16 @@ if (process.argv[2] === 'stop') {
   process.exit(3);
 }
 
-const changes = {
-  'a delegated payment command': db => {
-    db.exec('CREATE TABLE delegated_command_requests (jobId TEXT, route TEXT)');
-    return db.prepare('INSERT INTO delegated_command_requests VALUES (?, ?)').run(jobId, paths.payments);
-  },
-  'no purchase profile': db => db.prepare('DELETE FROM kit_purchase_profiles WHERE job = ?').run(jobId),
-  'no terminal closure': db => db.prepare('DELETE FROM kit_terminal_closures WHERE jobId = ?').run(jobId),
-  'a counting request': db => db.prepare('UPDATE kit_reservations SET at = ? WHERE route = ?').run(now(), paths.context),
-};
-
-const unreadable = () => { throw new Error('TEST record unavailable'); };
-
-test('restart refuses an empty profile and a retired revision even when listed', t => {
+test('restart refuses a retired revision even when listed, and leaves an empty profile to the wire', t => {
   const { db, dir } = fixture(t);
   const check = () => checkSellerStart(dir, [RECOVERY_PROFILE.revision, 'TP-1'], { now });
   check();
   const retired = { ...RECOVERY_PROFILE, revision: 'TP-1' };
   assert.equal(isTp1WireProfile(retired), true);
   const save = db.prepare('UPDATE kit_purchase_profiles SET profile = ? WHERE job = ?');
-  for (const profile of [{}, retired]) {
+  for (const [profile, refused] of [[{}, false], [retired, true]]) {
     assert.equal(save.run(canonicalize(profile), jobId).changes, 1);
-    assert.throws(check, { code: 'previous_purchase_open' });
+    if (refused) assert.throws(check, { code: 'previous_purchase_open' }); else assert.doesNotThrow(check);
     save.run(canonicalize(RECOVERY_PROFILE), jobId);
     check();
   }
@@ -157,7 +146,7 @@ test('the watcher rechecks the exact saved proof and order in the retirement tra
   const { commitmentKey } = await import('../src/devnet-demo/commitment-window.mjs');
   const { watchUnpaidCommitments } = await import('../src/devnet-demo/unpaid-commitment.mjs');
   const buyer = payer.claim, seller = shop.claim, profile = RECOVERY_PROFILE, deadline = 100_000;
-  const agreement = { jobId, parties: [{ role: 'buyer', primaryClaim: buyer }, { role: 'seller', primaryClaim: seller }],
+  const agreement = { jobId, listingRef: listingPin, parties: [{ role: 'buyer', primaryClaim: buyer }, { role: 'seller', primaryClaim: seller }],
     terms: { payoutBindings: [{ payeeAddress: shop.address }], price: { amount: '1', currency: 'DEM' }, deadline } };
   const agreementHash = contentHash(agreement), record = { jobId, agreementHash }, logicalAddress = 'TEST-commitment';
   const agreementAnchor = { nativeAddress: 'TEST-agreement', txRef: { kind: 'storage-program', address: 'TEST-agreement', writeTxHash: sha256Hex('agreement') } };
@@ -287,11 +276,15 @@ test('the watcher rechecks the exact saved proof and order in the retirement tra
   assert.equal(store.jobSlotReleased(jobId), false);
   agent.holdsRecordedPayment = () => false;
   assert.equal(store.jobSlotReleased(jobId), true);
-  watch.begin();
-  assert.equal(store.jobSlotReleased(jobId), false);
+  // The next sweep keeps the returned order verified by its listed row, and a row that is gone withdraws it.
+  watch.begin([[key, structuredClone(row)]]);
   await check();
   assert.equal(watch.ended(jobId), true);
+  assert.equal(store.jobSlotReleased(jobId), true);
   sellerStoreInternals(store).transaction(() => assert.equal(watch.lineFor(jobId).proven(), false));
   assert.deepEqual(state(), RETURNED);
+  watch.begin([]);
+  assert.equal(watch.ended(jobId), false);
+  assert.equal(store.jobSlotReleased(jobId), false);
   assert.equal(writes, 1);
 });

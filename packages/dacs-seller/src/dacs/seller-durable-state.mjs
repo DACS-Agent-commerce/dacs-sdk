@@ -14,8 +14,10 @@ import { readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
 import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { anchorWriteMessage, canonicalSignature, verifyFixtureRecord } from './fixture-anchors.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from './seller-capacity-defaults.mjs';
-import { cutText } from '../util/text.mjs';
-import { leaseFile, leaseHolderState, PROCESS_LEASE_ID as PROCESS, PROCESS_NAMESPACE as NAMESPACE, ProcessLeaseError, takeLease as takeProcessLease } from './process-lease.mjs';
+import { leaseFile, PROCESS_LEASE_ID as PROCESS, PROCESS_NAMESPACE as NAMESPACE } from './process-lease.mjs';
+import { takeLease, fail, releaseRefusal, PROVEN_LIVE, holderState } from './seller-state-holder.mjs';
+import { checkStateFileAfterRefusal, namedEntries } from './seller-state-file.mjs';
+export { SellerRecoveryError } from './seller-state-holder.mjs';
 
 const publicKey = sellerClaim => createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(sellerClaim.slice(16), 'hex')]), format: 'der', type: 'spki' });
 export function sellerRecordReader(sellerClaim, pin, network = rememberNetwork(), key = publicKey(sellerClaim)) {
@@ -43,7 +45,6 @@ export const SELLER_STATE_SIGNING_DOMAIN = 'dacs-chatgpt-plugin:offline-seller-s
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const same = (a, b) => canonicalize(a) === canonicalize(b);
 const droppedByJson = (v) => v === undefined || typeof v === 'function' || typeof v === 'symbol';
-const fail = (code, cause, detail) => { throw new SellerRecoveryError(code, { cause, detail }); };
 // A job lock row's owner is `<pid>:<process>:<acquired ms>:<acquisition>`,
 // then `:<namespace>` where this host names this process's boot and start.
 // `<process>` is made once per realm and shared by every copy of this module
@@ -66,7 +67,6 @@ const fail = (code, cause, detail) => { throw new SellerRecoveryError(code, { ca
 // exact-row release. The acquisition time is shown to the operator only;
 // nothing is reclaimed by age.
 const OWNER = /^(\d+):([0-9a-f-]{36}):(\d{1,15}):[0-9a-f-]{36}(?::(\d{1,20})\.([0-9a-f-]{36}|bt\d{1,20})\.(\d{1,20}))?$/;
-const LEGACY_OWNER = /^\d+:[0-9a-f-]{36}$/;
 function lockHolder(row) {
   const match = OWNER.exec(row.owner);
   if (!match || Number(match[1]) !== row.pid) return null;
@@ -77,33 +77,6 @@ const sameBoot = (holder) => Boolean(NAMESPACE && holder.namespace && holder.nam
 const sameNamespace = (holder) => sameBoot(holder) && holder.namespace.ns === NAMESPACE.ns;
 const holderFile = leaseFile;
 const privateEntry = (stat, kind) => stat[kind]() && !stat.isSymbolicLink() && stat.uid === process.getuid?.() && !(stat.mode & 0o077);
-// Takes this process's lifetime lease on `dir` (process-lease.mjs), refusing as
-// a recovery error when it can't be taken.
-function takeLease(dir) {
-  try { takeProcessLease(dir); } catch (error) { if (error instanceof ProcessLeaseError) fail(error.code, error); throw error; }
-}
-// Why a row is, or is not, reclaimable. Only 'exited' is: its holder ran on
-// this boot of this kernel, so its lease is in this kernel's lock table, that
-// lease can be taken, and it does not still run in this PID namespace.
-// - 'this-process', 'live': its holder runs (its lease is held, or its PID here
-//   still runs it);
-// - 'other-boot': it names another boot (or another kernel sharing the
-//   directory), whose holder no free lease here can prove gone;
-// - 'no-identity': it, or this process, has no boot and start identity;
-// - 'lease-unproven': it names this boot, and its lease can't be checked;
-// - 'legacy-format' (`<pid>:<uuid>`) or 'unrecognised': it names no process.
-function holderState(dir, row, holder) {
-  if (!holder) return LEGACY_OWNER.test(row.owner) ? 'legacy-format' : 'unrecognised';
-  return leaseHolderState(dir, { process: holder.process, pid: row.pid, namespace: holder.namespace });
-}
-const PROVEN_LIVE = new Set(['this-process', 'live']);
-// Rows the operator can release: an exited holder, or one nothing here can
-// check (another boot or kernel, no identity, no process), on the operator's
-// word that every process that could hold it has stopped. A live holder, and a
-// holder on this boot whose lease can't be checked, are refused.
-const RELEASABLE = new Set(['exited', 'other-boot', 'no-identity', 'legacy-format', 'unrecognised']);
-// The refusal code for a row in `state`, or null when it may be released.
-const releaseRefusal = (state) => PROVEN_LIVE.has(state) ? 'seller_state_lock_live' : RELEASABLE.has(state) ? null : 'seller_state_lock_unproven';
 // A busy answer on a row nothing proves alive or gone is reported once per row
 // in this interval, so a held job is never silent.
 const NOTICE_INTERVAL_MS = 10 * 60 * 1000;
@@ -116,15 +89,6 @@ let identityWarned = false;
 // The acquisition running in this async context: { api, jobId, owner }.
 const running = new AsyncLocalStorage();
 
-/** A refused seller store: `code` names the refusal, and the message is that code, then any `detail` for the operator. */
-export class SellerRecoveryError extends Error {
-  constructor(code, { cause, detail } = {}) { super(detail ? `${code}: ${detail}` : code, { cause }); this.code = code; this.status = 503; }
-}
-
-// Names the first few entries of a directory that holds no seller database, each quoted and cut.
-const MAX_NAMED_ENTRIES = 3, MAX_ENTRY_NAME = 64;
-const namedEntries = (names) => names.slice(0, MAX_NAMED_ENTRIES).map(name => JSON.stringify(cutText(name, MAX_ENTRY_NAME))).join(', ')
-  + (names.length > MAX_NAMED_ENTRIES ? ` and ${names.length - MAX_NAMED_ENTRIES} more` : '');
 // The Listing pin every record is signed with: a JSON object with canonical bytes.
 function pinCopy(listingPin) {
   try {
@@ -149,12 +113,20 @@ const MAX_ANCHOR_ADDRESS_LENGTH = 512, MAX_BUYER_LENGTH = 512;
 // `integritySigner.sign(bytes)` must be synchronous and return the 64 signature bytes. A Promise, or anything else
 // that is not a valid signature, is refused as seller_state_signer_invalid at the first record it signs. That is
 // after `dir` exists; every other configuration error is refused before the filesystem is touched.
-export async function createSellerDurableState({ dir, twoSided = true, signaturesNameJob = true, integritySigner, listingPin, maxJobs = DEFAULT_SELLER_MAX_JOBS, jobSlotReleased = () => false }) {
+export async function createSellerDurableState({ dir, twoSided = false, signaturesNameJob = twoSided, integritySigner, listingPin, maxJobs = DEFAULT_SELLER_MAX_JOBS, jobSlotReleased = () => false }) {
   if (typeof dir !== 'string' || !isAbsolute(dir) || !/^did:demos:agent:[0-9a-f]{64}$/.test(integritySigner?.claim) || typeof integritySigner.sign !== 'function' || !Number.isSafeInteger(maxJobs) || maxJobs < 1) fail('seller_state_configuration_invalid');
   const sellerClaim = integritySigner.claim, pin = pinCopy(listingPin);
   // A worker shares the process's leases but not its realm: keep seller state on the main thread.
   if (!isMainThread) fail('seller_state_main_thread_required');
-  if (twoSided) (await import('./seller-start.mjs')).checkSellerStart(dirname(dir), undefined, { statePath: join(dir, 'seller-state.sqlite') });
+  const path = join(dir, 'seller-state.sqlite');
+  if (twoSided) {
+    const { checkSellerStart } = await import('./seller-start.mjs');
+    try { checkSellerStart(dirname(dir), undefined, { statePath: path }); }
+    catch (error) {
+      if (error.code === 'previous_purchase_open') checkStateFileAfterRefusal(dir, path);
+      throw error;
+    }
+  }
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const network = rememberNetwork();
   if (realpathSync(dir) !== dir) fail('seller_state_directory_unsafe', undefined, 'dir must be the real path, without symbolic links, `.` or `..` parts or a trailing slash');
@@ -175,7 +147,6 @@ export async function createSellerDurableState({ dir, twoSided = true, signature
     'CREATE TABLE seller_locks (job TEXT PRIMARY KEY, owner TEXT NOT NULL, pid INTEGER NOT NULL)',
   ];
   const schema = [...sessionSchema, ...effectsSchema];
-  const path = join(dir, 'seller-state.sqlite');
   try {
     lstatSync(path);
   } catch (error) {
@@ -500,7 +471,8 @@ export async function createSellerDurableState({ dir, twoSided = true, signature
         const prior = effect(buyerCommitment(buyer));
         return prior?.pending && commitmentExpiry.get(jobSlotReleased)?.(prior.jobId) !== true ? prior.jobId : null;
       },
-      saveSession(session, publicationProof, releaseSignaturePlace = false) {
+      // `directed`: whether this order is two-sided. An ordinary order takes and gives back its signature place by its own calls only.
+      saveSession(session, publicationProof, releaseSignaturePlace = false, directed = twoSided) {
         const jobId = session.jobId;
         // The row is keyed by `jobId` but signed over this copy: they must agree.
         const snapshot = clone(session);
@@ -514,8 +486,8 @@ export async function createSellerDurableState({ dir, twoSided = true, signature
             if (!mayPublishAgain(publicationProof, finalityCommitmentAddress(jobId)) || !previous || previous.session.commitment || previous.session.signatureCommitmentHeld) fail('seller_state_binding_invalid');
             releaseBuyer(buyerCommitment(previous.session.buyerBundle.presentedBy), jobId);
           }
-          if (snapshot.signatureCommitmentAttempt || releaseSignaturePlace) {
-            // An ordinary attempt reserves its place explicitly, never by re-saving an old job.
+          if ((snapshot.signatureCommitmentAttempt || releaseSignaturePlace) && [previous?.session, snapshot].some(row =>
+            row && (Object.hasOwn(row, 'twoSidedProfile') || Object.hasOwn(row, 'proofStart') || (directed && row.demDeliveryContext?.vetMode === 'counterparty')))) {
             const retained = (previous?.session ?? snapshot).demDeliveryContext;
             const incoming = snapshot.demDeliveryContext;
             for (const context of [retained, incoming]) {
@@ -523,7 +495,7 @@ export async function createSellerDurableState({ dir, twoSided = true, signature
             }
             const mode = sellerFulfilmentVetModeOf(retained?.vetMode);
             if (!mode || mode !== sellerFulfilmentVetModeOf(incoming?.vetMode)) fail('seller_state_binding_invalid');
-            // Absence means counterparty, but an existing context must keep its exact stamp.
+            // An existing two-sided context must keep its exact stamp.
             if (retained && (!incoming || retained.vetMode !== incoming.vetMode)) fail('seller_state_binding_invalid');
             if (mode === 'counterparty') saveSignaturePlace(snapshot);
           }
@@ -702,10 +674,11 @@ export async function createSellerDurableState({ dir, twoSided = true, signature
       // these bytes for good, a paid order's evidence included.
       // A fresh signature comes only from `passSigner`, the synchronous inner
       // signer of the current effect boundary pass; without one nothing is kept.
-      signOnce(id, bytes, passSigner) {
+      // `namesJob` false saves the signature without its job, as an ordinary order always did. The default is the store's own form.
+      signOnce(id, bytes, passSigner, namesJob = signaturesNameJob) {
         assertKitOperationAdmitted('signOnce');
         if (typeof passSigner !== 'function') fail('seller_effect_signer_required');
-        const bytesHash = sha256Hex(bytes), jobId = scopedJob();
+        const bytesHash = sha256Hex(bytes), jobId = scopedJob(), record = { kind: 'signature', ...(namesJob ? { jobId } : {}), bytesHash };
         return transaction(() => {
           fence(jobId);
           const prior = effect(id);
@@ -724,8 +697,7 @@ export async function createSellerDurableState({ dir, twoSided = true, signature
             fence(jobId);
             const prior = effect(id);
             if (prior && !(prior.kind === 'signature' && prior.bytesHash === bytesHash && prior.state === 'intent')) fail('seller_state_busy');
-            // Without the two-sided check the record keeps its Phase 0 form.
-            if (!prior) putEffect(id, { kind: 'signature', ...(signaturesNameJob && { jobId }), bytesHash, state: 'intent' });
+            if (!prior) putEffect(id, { ...record, state: 'intent' });
           });
           const signature = Buffer.from(passSigner(Buffer.from(bytes)));
           if (signature.length !== 64 || !verify(null, Buffer.from(bytes), key, signature)) fail('seller_state_signer_invalid');
@@ -734,7 +706,7 @@ export async function createSellerDurableState({ dir, twoSided = true, signature
           // its retained intent leaves the outcome to the next holder's readback.
           transaction(() => {
             fence(jobId);
-            putEffect(id, { kind: 'signature', ...(signaturesNameJob && { jobId }), bytesHash, state: 'complete', signature: signature.toString('base64url') });
+            putEffect(id, { ...record, state: 'complete', signature: signature.toString('base64url') });
           });
           return signature;
         })();

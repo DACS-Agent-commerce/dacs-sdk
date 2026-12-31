@@ -22,7 +22,7 @@ export function confirmedPayment(operation, coords) {
 // operation, its saved coordinates and its event history. A receipt is shown only when the verified pointer, its observation,
 // the saved transfer and a stored source event all name the same transaction; otherwise none is shown.
 
-export const PURCHASE_TERMINAL_STATUSES = new Set(['settled_verified', 'payment_failed', 'payment_mismatch', 'expired', 'terms_changed', 'cancelled', 'superseded', 'agreement_rejected']);
+export { PURCHASE_TERMINAL_STATUSES } from '../purchase-status.mjs';
 
 /** The sources of a stored payment pointer that give a `payment` receipt: the portal's report, the portal's report with a wallet error, verify_deal, the source readback and the retained native journal. */
 export const PAYMENT_SOURCES = Object.freeze(['portal', 'portal-wallet-error', 'verify_deal', 'source-readback', 'retained-native-journal']);

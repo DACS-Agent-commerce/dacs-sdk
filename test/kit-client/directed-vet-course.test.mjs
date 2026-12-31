@@ -1,3 +1,5 @@
+// The saved order is a two-sided one, so this file and the child processes it starts run in the private build.
+import '../wire/privateProfile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

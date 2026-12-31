@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { address, seller, buyer, pin, agreementHash, sourceBinding, artifactAuthority, JOBS, PAYMENT_TX_REF, deliveredHashFor, requestFor } from './d5-policy-fixtures.mjs';
+import { FIXTURE_PROFILE } from './wire-authority-fixture.mjs';
 import { createExactOperatorApproval } from '../../src/devnet-demo/operator-approval.mjs';
 
 // Completed paid writes of other orders, recorded through the same policy ledger.
 export function paidPolicy(host) {
   return createExactOperatorApproval({ evidencePath: host.ledgerPath, now: host.clock.now, maxTotalOs: '50000000000', sellerApproval: { mode: 'policy' },
     policy: { address, seller, sourceBinding, artifactAuthority, listingPin: () => pin, paymentPhaseIndex: () => 2, deliveryPhaseIndex: () => 3,
-      deliveredPayloadHash: deliveredHashFor, resolvePurchase: (jobId) => ({ jobId, seller, buyer, listingPin: pin, sourceBinding, verifiedAgreementBinding: sourceBinding,
+      deliveredPayloadHash: deliveredHashFor, purchaseProfile: () => FIXTURE_PROFILE, resolvePurchase: (jobId) => ({ jobId, seller, buyer, listingPin: pin, sourceBinding, verifiedAgreementBinding: sourceBinding,
         agreementHash, amountOs: '1000000000', paymentObserved: true, paymentTxRef: PAYMENT_TX_REF, prePaymentOpen: false }) } });
 }
 

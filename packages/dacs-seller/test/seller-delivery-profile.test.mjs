@@ -25,7 +25,12 @@ test('delivery accepts the DID invocation only for the job whose saved profile a
       build + ' return deps; } };');
   });
   const check = (agent, jobId, enabled) => {
-    const deps = agent.forDelivery({ jobId });
+    const sellerRef = { contentHash: '2'.repeat(64), signer: buyer.claim,
+      anchor: { kind: 'storage-program', locator: compositeVerificationAddress(jobId, seller.claim) } };
+    const deps = agent.forDelivery({ jobId, demDeliveryContext: {
+      input: { seller: { vetRecordRef: sellerRef } },
+      vetRequirements: [{ vetRecordRef: sellerRef, requirement: BASE_REQUIREMENT }],
+    } });
     assert.equal(Object.hasOwn(deps, 'acceptsPresenceOnlyVetRequirements'), enabled);
     const party = (primaryClaim, signer, digit) => ({ primaryClaim, vetRecordRef: { contentHash: digit.repeat(64), signer,
       anchor: { kind: 'storage-program', locator: compositeVerificationAddress(jobId, primaryClaim) } } });
@@ -41,7 +46,8 @@ test('delivery accepts the DID invocation only for the job whose saved profile a
     else assert.match(issue, /presence-only/);
   };
   for (const restart of [false, true]) {
-    const agent = await createSellerAgent({ ...f.config, ...f.signing, closedBootstrapGate: () => null });
+    const agent = await createSellerAgent({ ...f.config, ...f.signing, closedBootstrapGate: () => null,
+      twoSided: () => ({ readSavedRequest: () => null, ownList: [], readVetPair: () => null }) });
     try {
       check(agent, JOB, true);
       check(agent, ordinary, false);

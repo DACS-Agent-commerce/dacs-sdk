@@ -20,7 +20,7 @@ const wireProfile = binding.profile;
 
 // Keep the real service, display, prompt builder, transaction and WAL. Only local host answers are supplied.
 export function orders(t, file) {
-  const db = openDatabase(file);
+  const db = openDatabase(file, { twoSided: true });
   t.after(() => db.close());
   db.exec(DIRECTED_VET_TABLE);
   if (!db.prepare('PRAGMA table_info(operations)').all().some(c => c.name === 'vet_operation_id')) {

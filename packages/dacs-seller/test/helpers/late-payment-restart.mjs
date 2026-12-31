@@ -75,8 +75,9 @@ const wire = { signer, bootstrap, readSigner(purpose, body, live, evidence) {
 
 // The payment agent retains its result across processes. A retry must identify the same claim.
 const receipt = join(directory, 'payment.json');
-const agent = { assertSettlementCredit() {}, submitLatePayment({ claimable, ...claim }) {
+const agent = { assertSettlementCredit() {}, submitLatePayment({ claimable, startReport, ...claim }) {
   assert.equal(claimable(), true);
+  assert.equal(typeof startReport, 'function');
   if (!existsSync(receipt)) {
     writeFileSync(receipt, canonicalize({ claim, paid }), { flag: 'wx', flush: true });
     mark('paid');

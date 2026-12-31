@@ -1,9 +1,10 @@
+await import('../../../test/wire/privateProfile.mjs');
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { api, at, world } from './helpers/two-sided-service.mjs';
+const { api, at, world } = await import('./helpers/two-sided-service.mjs');
 
 function database(t) {
   const dir = mkdtempSync(join(tmpdir(), 'pay-readers-'));

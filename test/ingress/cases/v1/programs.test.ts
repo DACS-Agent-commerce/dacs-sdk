@@ -21,7 +21,7 @@ import {
   isCanonicalBase64Url,
   isComponentSignatureAlgorithm,
 } from "../../../../src/artifacts/signaturePredicates.js";
-import { listingEnvelopeRefusal } from "../../../../src/artifacts/validators.js";
+import { listingEnvelopeRefusal, listingEnvelopeShapeRefusal } from "../../../../src/artifacts/validators.js";
 import type { VerificationDecision } from "../../../../src/artifacts/types.js";
 import {
   listingAddress,
@@ -560,7 +560,8 @@ function runSignValue(ex: SharedExample): void {
   const alg = ex.input.algorithm as string;
   const base64Ok = isComponentSignatureAlgorithm(alg) && isCanonicalBase64Url(sig);
   const decoded = base64Ok ? Buffer.from(sig, "base64url") : null;
-  const listingRefusal = listingEnvelopeRefusal({
+  // The length bound is the shared rule; the reader of an ordinary Listing leaves the length to the signature verifier.
+  const listingRefusal = listingEnvelopeShapeRefusal({
     ...BASE_LISTING_FOR_SIG_CHECK,
     signature: {
       ...(BASE_LISTING_FOR_SIG_CHECK.signature as Record<string, unknown>),
@@ -701,6 +702,7 @@ async function runDirectoryRow(ex: SharedExample): Promise<void> {
   const row = ex.input.row as Record<string, unknown>;
   const client = createDirectoryClient({
     origin: "https://directory.example",
+    twoSided: true, // the examples hold the row rules of a two-sided buyer
     fetchImpl: async () => new Response(JSON.stringify({ listings: [row], total: 1 }), { status: 200, headers: { "content-type": "application/json" } }),
   });
   if (ex.expected === "accepted") {
@@ -714,6 +716,7 @@ async function runDirectoryRow(ex: SharedExample): Promise<void> {
     const badRow = { ...row, ...extra };
     const badClient = createDirectoryClient({
       origin: "https://directory.example",
+      twoSided: true,
       fetchImpl: async () => new Response(JSON.stringify({ listings: [badRow], total: 1 }), { status: 200, headers: { "content-type": "application/json" } }),
     });
     const res = await badClient.search({});

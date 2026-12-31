@@ -55,7 +55,6 @@ CREATE TABLE IF NOT EXISTS operations (
      updated_at TEXT NOT NULL,
      job_id TEXT,
      withdrawn_at TEXT,
-     ${DIRECTED_VET_MARK},
      UNIQUE (account_id, kind, idempotency_key)
    );
 CREATE UNIQUE INDEX IF NOT EXISTS operations_job_id_unique ON operations(job_id);
@@ -106,7 +105,12 @@ CREATE TABLE IF NOT EXISTS wallet_nonce_consumptions (
      operation_id TEXT NOT NULL REFERENCES operations(id),
      recorded_at TEXT NOT NULL,
      PRIMARY KEY (from_address, network, nonce, tx_hash, operation_id)
-   );
+   );`;
+
+// A two-sided buyer's DDL for a new database: the schema above with one more column of `operations` and the tables of its checks.
+// An ordinary purchase never applies it. On an existing database it adds the tables; the host adds the column itself.
+export const TWO_SIDED_PURCHASE_SCHEMA = PURCHASE_STATE_SCHEMA.replace('withdrawn_at TEXT,\n', `withdrawn_at TEXT,
+     ${DIRECTED_VET_MARK},\n`) + `
 ${DIRECTED_VET_TABLE}
 CREATE TABLE IF NOT EXISTS identity_challenges (
   nonce TEXT PRIMARY KEY,

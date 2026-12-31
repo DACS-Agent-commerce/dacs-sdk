@@ -1,18 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp,readFile,rm,writeFile } from 'node:fs/promises';
+import { mkdtemp,readFile,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
-import {paymentEvidenceAddress} from '@kynesyslabs/dacs';
-import { address,seller,buyer,pin,sourceBinding,artifactAuthority,T0,JOBS,PAYMENT_TX_REF,deliveredHashFor,requestFor,confirmationFor } from './helpers/d5-policy-fixtures.mjs';
-const { composeSellerApproval,createExactOperatorApproval,createSellerContextAdmission,parsePolicyLedger,withContextHolds,heldPolicyBudget,sellerPurchaseSource,releaseSellerContextHolds }=await import('../src/devnet-demo/operator-approval.mjs');
-const { sellerRecordsPurchaseResolver,sellerHeldEvidenceJobs }=await import('../src/devnet-demo/seller-purchase-source.mjs');
-const { sellerJournalIssuance }=await import('../src/devnet-demo/seller-issuance.mjs');
-const { acquireSellerStateLock,SELLER_STATE_LOCK_REFUSALS }=await import('../src/devnet-demo/seller-state-lock.mjs');
+
+import { address,seller,buyer,pin,sourceBinding,artifactAuthority,T0,JOBS,PAYMENT_TX_REF,deliveredHashFor,requestFor } from './helpers/d5-policy-fixtures.mjs';
+const { createExactOperatorApproval,createSellerContextAdmission,parsePolicyLedger,withContextHolds,heldPolicyBudget }=await import('../src/devnet-demo/operator-approval.mjs');
+
 async function directory(t){const root=await mkdtemp(join(tmpdir(),'d5-unit-'));t.after(()=>rm(root,{recursive:true,force:true}));return root;}
 const purchase=()=>({jobId:JOBS[0],seller,buyer,listingPin:pin,sourceBinding,verifiedAgreementBinding:sourceBinding,agreementHash:'e'.repeat(64),amountOs:'1000000000',paymentObserved:true,paymentTxRef:{...PAYMENT_TX_REF},prePaymentOpen:false});
-const unpaid=(prePaymentOpen)=>({...purchase(),paymentObserved:false,paymentTxRef:null,prePaymentOpen});
+
 const policyInputs=(resolvePurchase,paymentPhaseIndex)=>({address,seller,sourceBinding,artifactAuthority,listingPin:()=>pin,resolvePurchase,paymentPhaseIndex,deliveryPhaseIndex:()=>3,deliveredPayloadHash:deliveredHashFor});
 async function policy(t,{resolvePurchase=()=>null,limits={},paymentPhaseIndex=()=>2}={}){
  const evidencePath=join(await directory(t),'approvals.jsonl');

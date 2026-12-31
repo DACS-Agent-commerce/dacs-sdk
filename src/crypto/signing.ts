@@ -8,13 +8,14 @@ import {
   privateKeyFromSeed,
   publicKeyFromRaw,
 } from "./ed25519.js";
-import { type DomainSeparator, isCompositeSeparator, isRegisteredSeparator, signedBytes } from "./signedBytes.js";
+import { type DomainSeparator, isCompositeSeparator, isRegisteredSeparator } from "./signedBytes.js";
+import { signedBuffer as signedBytes } from "./signedBuffer.js";
 
 export {
   SIGNATURE_DOMAIN_SEPARATORS, COMPOSITE_DOMAIN_SEPARATORS, type DomainSeparator, type CompositeDomainSeparator,
   isRegisteredSeparator, isCompositeSeparator,
 } from "./signedBytes.js";
-export { signedBuffer as signedBytes } from "./signedBuffer.js";
+export { signedBytes };
 
 /**
  * SIG-4: an artifact kind not in the closed §B.7 registry signs under a

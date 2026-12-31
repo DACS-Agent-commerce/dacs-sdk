@@ -135,7 +135,7 @@ const WIRE_REFUSAL_CODES = [
   'seller_replay_guard_required', 'seller_retained_agreement_required', 'tp1_authority_required', 'tp1_binding_required',
   'tp1_connection_unverified', 'tp1_identity_fixture', 'tp1_identity_pin_missing', 'tp1_identity_record_invalid', 'tp1_identity_record_missing',
   'tp1_identity_refused', 'tp1_identity_unapproved', 'tp1_local_binding_changed', 'tp1_local_binding_invalid', 'tp1_participant_profile_mismatch',
-  'tp1_profile_missing', 'wire_input_invalid', 'wire_route_requires_preagreement',
+  'tp1_profile_missing', 'tp1_purchase_profile_mismatch', 'wire_input_invalid', 'wire_route_requires_preagreement',
 ];
 const REFUSAL_CODES = new Set([...WIRE_REFUSAL_CODES,'operation_uncertain', 'seller_session_unavailable', 'session_admission_unavailable',
   'context_challenge_already_ended', 'refused_message_limit',

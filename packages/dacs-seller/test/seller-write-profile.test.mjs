@@ -22,7 +22,8 @@ function prepare(twoSided) {
   const calls = [], session = { jobId: 'job' }, work = { walletJournal: 'journal', anchorAttempts: 1,
     intake: { settlementId: 'settled', evidenceHash: 'hash' }, evidence: {} };
   const ports = {
-    session, work, twoSided,
+    session, work, twoSidedOrder: () => twoSided, ownFinish: { getStore: () => undefined },
+    savedScopes: new WeakMap(), deliveryCheck: () => undefined, deliveryCheckRefused: () => false,
     readFacts: job => { calls.push('read ' + job); return { current: false }; },
     profileInput: () => ({}), gate: { verify: facts => ({ ok: true, value: facts }) },
     allow: (facts, act) => { calls.push(act); if (!facts.current) throw new Error('profile held'); },

@@ -1,6 +1,7 @@
+await import('../../../../test/wire/privateProfile.mjs');
 import { once } from 'node:events';
 import { existsSync, writeFileSync } from 'node:fs';
-import { world, interruptRead } from './two-sided-service.mjs';
+const { world, interruptRead } = await import('./two-sided-service.mjs');
 
 async function run({ path, id, action, cut, order, port, answer }) {
   const w = world(null, path, { reopen: true });
@@ -58,7 +59,9 @@ async function run({ path, id, action, cut, order, port, answer }) {
       return { cancelled: (await w.cancel()).cancelled };
     }
     if (action === 'end') w.admission = 'ended';
-    if (!cut && action !== 'repeat') w.verify = ready;
+    // A handout reads the Listing twice. It waits at the second read, the last one before its transaction.
+    let listingReads = 0;
+    if (!cut && action !== 'repeat') w.verify = () => ++listingReads === 2 ? ready() : undefined;
     const result = await w.handout();
     return { payload: Boolean(result.payload), refused: result.refused, calls: w.calls.length };
   } catch (error) {

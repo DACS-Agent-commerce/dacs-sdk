@@ -4,29 +4,25 @@
 // creation, TLS verification, writes and response parsing are Node's own, so
 // every byte count is measured at the server.
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+
 import { once } from 'node:events';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import https from 'node:https';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test, { after, before, mock } from 'node:test';
+import test, { after, before } from 'node:test';
 import tls from 'node:tls';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
-import { resolveDacsPublicHostV1 } from '@kynesyslabs/dacs';
-import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
+
+import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { sellerFailureCause } from '../src/dacs/seller-http.mjs';
 import { createSellerHttpsConnector, SellerHttpsConnectorError } from '../src/dacs/seller-https-connector.mjs';
 import { createLoopbackTestCa } from './helpers/loopback-test-ca.mjs';
 import { createLoopbackTestTlsMaterial } from './helpers/loopback-test-tls.mjs';
 
-const packageDir = fileURLToPath(new URL('..', import.meta.url));
-const connectorPath = join(packageDir, 'src/dacs/seller-https-connector.mjs');
 const HOST = 'seller.example.test';
 const PUBLIC_A = '8.8.8.8';
-const PUBLIC_B = '1.1.1.1';
+
 const PUBLIC_V6 = '2606:4700:4700::1111';
 const ORIGIN = `https://${HOST}:8443`;
 const PATH = DACS_SELLER_HTTP_PATHS.proposals;
@@ -65,15 +61,6 @@ const reply = (socket, status, headers = {}, body = '') => {
   const payload = Buffer.from(body);
   socket.end(Buffer.concat([Buffer.from(head(status, { 'content-length': payload.length, ...headers })), payload]));
 };
-const CHUNK = Buffer.from(`400\r\n${'x'.repeat(1024)}\r\n`);
-const endless = (socket, status, headers = {}, { stall = false } = {}) => {
-  socket.write(head(status, { 'transfer-encoding': 'chunked', ...headers }));
-  const pump = () => {
-    while (!socket.destroyed && socket.write(CHUNK) && !stall);
-    if (!socket.destroyed && !stall) socket.once('drain', pump);
-  };
-  pump();
-};
 
 // A raw TLS server: it counts connections and request bytes and lets each test answer.
 async function startSeller(t, material, respond = () => {}) {
@@ -106,18 +93,8 @@ async function startSeller(t, material, respond = () => {}) {
   return { port: server.address().port, seen, connected, requested };
 }
 const originOf = (seller, host = HOST) => `https://${host}:${seller.port}`;
-const closed = (seller) => Promise.all(seller.seen.sockets.map((socket) => (socket.destroyed ? null : once(socket, 'close'))));
-const flush = () => new Promise((resolve) => setImmediate(resolve));
-const gate = () => {
-  let open;
-  let enter;
-  const opened = new Promise((resolve) => { open = resolve; });
-  const entered = new Promise((resolve) => { enter = resolve; });
-  return { wait: () => { enter(); return opened; }, entered, open };
-};
 
 const counts = (emitter) => Object.fromEntries(emitter.eventNames().map((name) => [name, emitter.listenerCount(name)]));
-const OWNED_EVENTS = { req: ['socket', 'error'], socket: ['connect', 'secureConnect'], res: ['data', 'end', 'error', 'aborted', 'close'] };
 
 // The connector's own request function seam: Node's real https.request, with the
 // admitted address mapped to loopback and the test CA trusted.
@@ -162,42 +139,6 @@ const refused = (phase, causeCode) => ({ phase, causeCode, dispatched: false });
 const unknown = (phase, causeCode) => ({ phase, causeCode, dispatched: 'unknown' });
 
 // Listeners the connector registers must be gone, its timers cleared and its socket closed.
-function assertReleased(trace, liveTimers) {
-  assert.equal(liveTimers.size, 0, 'a connector timer is still pending');
-  for (const [key, emitter, baseline] of [['req', trace.req, trace.reqBaseline], ['socket', trace.socket, trace.socketBaseline], ['res', trace.res, trace.resBaseline]]) {
-    if (!emitter) continue;
-    for (const name of OWNED_EVENTS[key]) assert.ok(emitter.listenerCount(name) <= (baseline[name] ?? 0) + (name === 'error' ? 1 : 0), `${key} still has ${name} listeners`);
-  }
-  assert.equal(trace.socket?.destroyed ?? true, true, 'the socket is still open');
-}
-function trackTimers(t) {
-  const live = new Set();
-  const { setTimeout: set, clearTimeout: clear } = globalThis;
-  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...rest) => {
-    const timer = set(() => { live.delete(timer); callback(...rest); }, ms);
-    live.add(timer);
-    return timer;
-  });
-  t.mock.method(globalThis, 'clearTimeout', (timer) => { live.delete(timer); clear(timer); });
-  return live;
-}
-
-const CHILD = `
-import https from 'node:https';
-const { createSellerHttpsConnector } = await import(process.argv[1]);
-const request = (options, callback) => https.request({ ...options, lookup: (host, lookupOptions, done) => (lookupOptions.all ? done(null, [{ address: '127.0.0.1', family: 4 }]) : done(null, '127.0.0.1', 4)) }, callback);
-const connector = createSellerHttpsConnector({ resolveHost: async () => ['8.8.8.8'], request });
-const outcome = await connector.send({ origin: process.argv[2], path: process.argv[3], method: 'POST', headers: {}, body: new Uint8Array(), deadlineMs: 10000, maxResponseBytes: 1024, maxResponseHeaderBytes: 2048 })
-  .then((result) => ({ status: result.status }), (error) => ({ code: error.code, phase: error.phase }));
-console.log(JSON.stringify(outcome));
-`;
-
-const TLS_REFUSALS = [
-  ['an expired leaf fails seller_tls_unusable with its expiry cause, dispatched false and zero request bytes', 'expired', 'CERT_HAS_EXPIRED'],
-  ['a not-yet-valid leaf fails seller_tls_unusable with its not-yet-valid cause, dispatched false and zero request bytes', 'notYetValid', 'CERT_NOT_YET_VALID'],
-  ['an untrusted leaf fails seller_tls_unusable with its trust cause, dispatched false and zero request bytes', 'selfSigned', 'DEPTH_ZERO_SELF_SIGNED_CERT'],
-  ['a wrong-host leaf fails seller_tls_unusable with its host-mismatch cause, dispatched false and zero request bytes', 'wrongHost', 'ERR_TLS_CERT_ALTNAME_INVALID'],
-];
 
 test('five session routes use the pinned HTTPS connector with bounded requests', async (t) => {
   const sessionPaths = ['/dacs/v1/sessions/begin', '/dacs/v1/sessions/bootstrap', '/dacs/v1/sessions/identity', '/dacs/v1/sessions/commands', '/dacs/v1/sessions/replies'];

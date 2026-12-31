@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { canonicalSellerSettlementId, contentHash, generateCanonicalJobId, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { deliverableAddress, deliveryEvidenceAddress } from '../src/dacs/purchase-protocol.mjs';
-import { PURCHASE_STATE_SCHEMA } from '../src/purchase-state-schema.mjs';
+import { TWO_SIDED_PURCHASE_SCHEMA as PURCHASE_STATE_SCHEMA } from '../src/purchase-state-schema.mjs';
 import { createPurchaseOperations } from '../src/host/purchase-ops.mjs';
 import { createSqlitePurchaseStore } from '../src/index.mjs';
 import { createCoordinateStore } from '../src/dacs/wallet-transactions.mjs';
@@ -184,9 +184,9 @@ test('delivery is accepted when every condition holds, keeps payment_uncertain, 
 test('one refusal per missing or contradicting condition keeps held', async (t) => {
   const cases = [
     ['not eligible (wrong amount/payee)', (f, op) => ({ alternate: { ...op.state.alternatePayment, eligible: false } })],
-    ['wrong network', (f, op) => ({ sourceCapability: { pins: { network: 'mainnet', chainIdentity: CHAIN_ID } } })],
-    ['wrong chain identity', (f, op) => ({ sourceCapability: { pins: { network: NETWORK, chainIdentity: 'd'.repeat(64) } } })],
-    ['no seller record (held)', (f) => ({ sellerFor: () => ({ submitPayment: async () => ({ status: 'held', reason: 'payment_evidence_pending' }) }) })],
+    ['wrong network', () => ({ sourceCapability: { pins: { network: 'mainnet', chainIdentity: CHAIN_ID } } })],
+    ['wrong chain identity', () => ({ sourceCapability: { pins: { network: NETWORK, chainIdentity: 'd'.repeat(64) } } })],
+    ['no seller record (held)', () => ({ sellerFor: () => ({ submitPayment: async () => ({ status: 'held', reason: 'payment_evidence_pending' }) }) })],
     ['seller read throws', () => ({ sellerFor: () => ({ submitPayment: async () => { throw new Error('TEST-down'); } }) })],
     ['seller answer names another settlement hash', (f) => ({ sellerFor: () => ({ submitPayment: async () => f.validAnswer({ settlementId: canonicalSellerSettlementId({ kind: 'demos', txHash: OTHER_HASH }) }) }) })],
     ['seller answer names another job', (f) => ({ sellerFor: () => ({ submitPayment: async () => f.validAnswer({ jobId: generateCanonicalJobId() }) }) })],

@@ -1,10 +1,11 @@
+await import('../../../test/wire/privateProfile.mjs');
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { PAYMENT_NODE_ONLY } from '../src/dacs/payment-inclusion.mjs';
-import { world } from './helpers/payment-proof-world.mjs';
+const { PAYMENT_NODE_ONLY } = await import('../src/dacs/payment-inclusion.mjs');
+const { world } = await import('./helpers/payment-proof-world.mjs');
 
 test('purchase and portal guidance show the saved delivery while payment proof is pending', async t => {
   const path = mkdtempSync(join(tmpdir(), 'payment-view-'));

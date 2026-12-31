@@ -8,6 +8,7 @@ import { DACS_SELLER_HTTP_PATHS, WireError, admitWireArtifact, admitWireResponse
 import { profileGate } from '@kynesyslabs/dacs/ingress/v1';
 import { writeDiagnosticLine } from '../seller-diagnostics.mjs';
 import { heldJobRefusal, isHex64, savedRequestFor } from './seller-saved-request.mjs';
+import { twoSidedProfile } from './session-admission.mjs';
 import { createAnswerSigners } from './answer-signers.mjs';
 import { boundedCall } from './bounded-call.mjs';
 import { effectBoundaryBinding } from './effect-boundary.mjs';
@@ -158,7 +159,7 @@ export function createWireContext({ binding, tp1Network, signer, effectBoundary,
   if (policyDigest !== null && !isHex64(policyDigest)) throw new TypeError('the policy digest must be 64 lower-case hex characters');
   // The transport store belongs to one seller and Listing from its first bind on: a store made for another one is refused here.
   store.bind({ seller: signer.claim, listingPin: agent.listingPin }, binding.profile);
-  const profileHolds = policyDigest === null ? 0 : sellerStoreInternals(store).countProfileHolds(agent, profileGate, signer.claim, { profile: binding.profile, policyDigest });
+  const profileHolds = policyDigest === null || !twoSidedProfile(binding.profile) ? 0 : sellerStoreInternals(store).countProfileHolds(agent, profileGate, signer.claim, { profile: binding.profile, policyDigest });
   if (profileHolds) writeDiagnosticLine(`PROFILE-JOB-HELD: ${profileHolds} open purchases need operator attention. New purchases are closed.`);
   // Set once by the context route; a state read before any session asks it for the draft the job's completed context plans.
   let readPlannedAgreement = null;
@@ -180,12 +181,14 @@ export function createWireContext({ binding, tp1Network, signer, effectBoundary,
 }
 
 /**
- * Open the signed request envelope under the host's binding, carrying no kept tuple, and refuse a small-order signer. Calls
+ * Open the signed request envelope under the host's binding, carrying no kept tuple, and refuse a small-order signer. A request
+ * with an ordinary profile under a two-sided build opens only under the profile saved for its job; the caller's later check
+ * compares every request with that saved profile again. Calls
  * `onOpened(request)` as soon as the envelope is verified, so a refusal after it can be signed. Returns the opened envelope.
  * Throws the wire's own refusal for the envelope, or `peer_signature_invalid` / `peer_delegation_signature_invalid` (401).
  */
 export async function openWireRequest(wire, header, onOpened) {
-  const opened = await openWireEnvelope(header, 'request', { binding: wire.binding, local: wire.local(), purchaseProfile: null, requireDelegation: wire.requireDelegation });
+  const opened = await openWireEnvelope(header, 'request', { binding: wire.binding, local: wire.local(), purchaseProfile: null, savedProfileOf: wire.tuple, requireDelegation: wire.requireDelegation });
   assertNoSmallOrderSigner(opened);
   onOpened(opened.payload);
   return opened;
@@ -206,8 +209,8 @@ export async function openWireRequest(wire, header, onOpened) {
  * Throws the wire's own refusal with its code, status and cause, `seller_stopped` 503, `peer_unknown_job` 404 for a job the host holds nothing for
  * (only after the exchange checks pass), `seller_source_unavailable` 503 for such a state read whose context cannot be read back (after the
  * same checks), `tp1_purchase_profile_mismatch` 500 (cause `missing`) for a held job with neither
- * a kept tuple nor a bound completed operation after retirement, PROFILE-JOB-HELD 503 for an open payment (never for the completed answer
- * of an ordinary order whose place is released), or the seller's body refusal.
+ * a kept tuple nor a bound completed operation after retirement, PROFILE-JOB-HELD 503 for an open payment of any but an
+ * ordinary order, or the seller's body refusal.
  */
 async function admitWireRoute(wire, agent, limits, { header, method, path, rawBody, body, onOpened }) {
   const opened = await openWireRequest(wire, header, onOpened);

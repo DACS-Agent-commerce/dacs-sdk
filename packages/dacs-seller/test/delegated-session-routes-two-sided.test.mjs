@@ -4,8 +4,6 @@
 // answers and refusals, the wire refusals' codes, replay, restart and the resume of a reserved row.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 
 // The saved orders carry the private profile, so select that build before the SDK loads.
 await import('../../../test/wire/privateProfile.mjs');
@@ -17,17 +15,13 @@ const { fixtureListing } = await import('./fixtures/listings.mjs');
 const { custodyWorld, seller } = await import('./helpers/delegated-custody-fixture.mjs');
 const { testWalletSession } = await import('./helpers/kit-wallet-session.mjs');
 const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
-const { WireError } = await import('@kynesyslabs/dacs/wire');
-const { createOperatorBuyerAccess } = await import('../src/devnet-demo/buyer-access.mjs');
+
 const { addressForClaim } = await import('../src/dacs/demos-claims.mjs');
-const { packagedDeploymentRecordEnd } = await import('../src/devnet-demo/deployment-qualification.mjs');
-const { listingPin } = await import('../src/dacs/purchase-protocol.mjs');
-const { SellerTransportError } = await import('../src/dacs/seller-transport-auth.mjs');
-const { challengeWorld } = await import('./helpers/challenge-route-fixture.mjs');
-const { keyRows, withDatabase } = await import('./helpers/delegated-custody-fixture.mjs');
+
+const { withDatabase } = await import('./helpers/delegated-custody-fixture.mjs');
 const { BEGIN_PATH, BOOTSTRAP_PATH, IDENTITY_PATH, LIFETIME_MS, beginWorld, buyer, jobOf } = await import('./helpers/delegated-session-routes-world.mjs');
 const { enrollment } = await import('./helpers/kit-wallet-session.mjs');
-const { fetchAsHost, rawExchange, requestText } = await import('./helpers/listener-host.mjs');
+const { fetchAsHost } = await import('./helpers/listener-host.mjs');
 const { testWallet } = await import('./helpers/protocol-fixture.mjs');
 const { saveTwoSidedOrder } = await import('./helpers/saved-two-sided-order.mjs');
 const { FIXTURE_PROFILE } = await import('./helpers/wire-authority-fixture.mjs');
@@ -35,20 +29,14 @@ const { FIXTURE_PROFILE } = await import('./helpers/wire-authority-fixture.mjs')
 const OTHER = testWallet(13);
 const SKEW_MS = 600_000;
 const DAY_MS = 86_400_000;
-const LARGEST_BEGIN_BYTES = 3298;
+
 const live = () => new AbortController().signal;
 const once = (run) => { let used = false; return (...args) => { if (used) return undefined; used = true; return run(...args); }; };
 const fail = (message) => () => { throw new Error(`TEST ${message}`); };
 const refused = (code, status) => (error) => error?.code === code && error.status === status;
-const without = (value, member) => Object.fromEntries(Object.entries(value).filter(([key]) => key !== member));
+
 // The Listing terms a challenge scope may get wrong, each as an edit of a valid scope.
-const TERM_EDITS = [
-  ['source', (s) => ({ ...s, source: 'TEST-other-source' })],
-  ['wallet', (s) => ({ ...s, wallet: addressForClaim(OTHER.claim) })],
-  ['payee', (s) => ({ ...s, payee: addressForClaim(OTHER.claim) })],
-  ['price', (s) => ({ ...s, price: { ...s.price, amount: '2' } })],
-  ['rail', (s) => ({ ...s, rail: { ...s.rail, railVersion: 2 } })],
-];
+
 const refusedTerms = { challengeScope: { payee: addressForClaim(OTHER.claim) } };
 
 function saveOrder(w, jobId) {
@@ -65,7 +53,7 @@ async function restarted(w) {
   await w.start();
   w.clear();
 }
-const toAnswer = ({ status, bodyBytes, proofHeader }) => ({ status, bytes: Buffer.from(bodyBytes), json: JSON.parse(Buffer.from(bodyBytes).toString('utf8')), header: proofHeader });
+
 const sameAnswer = (left, right) => assert.deepEqual([right.status, right.bytes, right.header], [left.status, left.bytes, left.header]);
 function assertUnsigned(answer, status, code) {
   assert.equal(answer.status, status);
@@ -77,39 +65,16 @@ function assertSignedRefusal(w, body, answer, code, path = BEGIN_PATH) {
   assert.equal(answer.bytes.toString('utf8'), canonicalize({ error: code, message: w.stores.at(-1).REFUSAL_MESSAGES[code] }));
   assert.ok(w.signedFor(body, answer, path), 'the seller signed the refusal for these request bytes');
 }
-const refusalRequest = (body) => ({ requestId: body.requestId, method: 'POST', path: BEGIN_PATH, route: BEGIN_PATH, bodyHash: sha256Hex(canonicalize(body)), wireBodyHash: null,
-  jobId: null, buyer: null, seller: null, listingPin: null, contextScopeHash: null, agreementHash: null, nonce: null, expiresAt: null, generation: null });
-const successRequest = (w, body) => ({ ...refusalRequest(body), jobId: body.scope.jobId, buyer: body.scope.buyer, seller: w.seller, listingPin: body.scope.listingPin,
-  contextScopeHash: body.scope.contextScopeHash, expiresAt: body.scope.expiresAt });
-const assertNothingKept = (w, requestId) => {
-  assert.equal(w.row(requestId), null);
-  assert.equal(w.count('reservePreCapability'), 0);
-  assert.equal(w.count('sessions.begin'), 0);
-};
-const kill = (w) => writeFileSync(join(w.dataDirectory, 'KILL'), '');
+
 // The error `pending` rejects with, or null when it resolves; the rejection is handled as soon as the request starts.
-const settled = (pending) => pending.then(() => null, (error) => error);
 
 // Begins job 1 under two request IDs: the second reserves while the first is between its reservation and its staging, so the first
 // holds the job and the second loses the held-job index when it stages.
-async function raceForJob(w) {
-  const first = w.body({ requestId: 'TEST-begin-1' }), second = w.body({ requestId: 'TEST-begin-2' });
-  let pending = null;
-  w.faults.before['sessions.begin'] = once(() => { pending = w.handle(second, live()); });
-  const firstAnswer = await w.post(first);
-  return { first, second, firstAnswer, secondAnswer: toAnswer(await pending) };
-}
 
 // Leaves `body`'s row reserved and nothing else, as a process killed right after the reservation does, then restarts the host.
-async function reservedThenRestarted(w, body) {
-  w.faults.after.reservePreCapability = once(fail('killed after the reservation'));
-  assertUnsigned(await w.post(body), 503, 'seller_session_unavailable');
-  assert.equal(w.row(body.requestId).state, 'reserved');
-  await restarted(w);
-}
 
 const HOUR_MS = 3_600_000;
-const SIGNED_LIFETIME_MS = 30_000;
+
 const postBootstrap = (w, body, options = {}) => w.post(body, { ...options, path: BOOTSTRAP_PATH });
 const postIdentity = (w, body, options = {}) => w.post(body, { ...options, path: IDENTITY_PATH });
 const counts = (w, ...names) => names.map(w.count);
@@ -145,9 +110,7 @@ async function lateSession(w, n) {
   return { ...s, delegation: w.delegation({ claim: s.claim, jobId: s.jobId }) };
 }
 // The fifteen request fields a bootstrap or identity answer of session `s` stores for `body` at `path`, before its nonce and expiry.
-const routeRequest = (w, s, body, path) => ({ ...successRequest(w, s.begin), requestId: body.requestId, path, route: path, bodyHash: sha256Hex(canonicalize(body)),
-  expiresAt: null });
-const assertNoStagedRow = (w, requestId) => assert.ok([undefined, 'reserved'].includes(w.row(requestId)?.state), 'nothing staged');
+
 // Posts `body` with the session-answer signer failing once: 503 with no success body and the row answer-pending. Then, after a restart
 // when `restart`, the same request completes that row once, with no second challenge or mint.
 async function completedAfterSignerFailure(w, path, body, { restart = false } = {}) {
@@ -168,12 +131,6 @@ async function completedAfterSignerFailure(w, path, body, { restart = false } = 
 }
 
 // The sixteen wire refusals bootstrap answers with their own code and status.
-const WIRE_REFUSALS = [['peer_delegation_invalid', 401], ['peer_delegation_signature_invalid', 401], ['peer_signature_invalid', 401], ['peer_delegation_expired', 408],
-  ['peer_expired', 408], ['peer_delegation_mismatch', 409], ['tp1_profile_missing', 409], ['tp1_profile_revision_missing', 409], ['tp1_profile_revision_unknown', 409],
-  ['tp1_profile_mismatch', 409], ['tp1_participant_profile_mismatch', 500], ['tp1_authority_required', 500], ['tp1_connection_unverified', 500],
-  ['tp1_binding_required', 500], ['tp1_local_binding_changed', 500], ['wire_input_invalid', 500]];
-
-
 
 function useStates(w, s) {
   const challenge = nonces(w).find((row) => row.nonce === s.nonce);
@@ -181,7 +138,6 @@ function useStates(w, s) {
   return [challenge.state, use.state, JSON.parse(challenge.failure)?.code];
 }
 const openUse = ['issued', 'issued', undefined];
-
 
 test('a route with no saved evaluation can issue a challenge and leaves the first answer retryable', async (t) => {
   const { store, clock } = await custodyWorld(t), now = () => clock.time, ledger = store.challenges;

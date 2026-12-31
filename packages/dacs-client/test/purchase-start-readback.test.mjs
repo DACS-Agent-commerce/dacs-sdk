@@ -12,10 +12,11 @@ test('direct buyer readback checks the retained purchase before taking a journal
   } });
   t.after(() => hooks.deregister());
   const { world, purchase } = await import('./helpers/unpaid-world.mjs');
-  const { directory, paths, refusal } = await import('./helpers/purchase-start-files.mjs');
+  const { directory, paths, openBuyerRefusal } = await import('./helpers/purchase-start-files.mjs');
   const { composeTestnetBuyer, openBuyerReadback, openBuyerState } = await import('../../../scripts/testnet-buy/buyer.mjs');
   const w = world(t), stateDir = directory(t);
-  purchase(w, 'payment_handoff');
+  const order = purchase(w, 'payment_handoff');
+  const refusal = openBuyerRefusal(order.id);
   const [file, journal] = paths(stateDir);
   await backup(w.db, file);
   const source = new DatabaseSync(join(w.dir, 'journal.sqlite'), { readOnly: true });
@@ -23,7 +24,7 @@ test('direct buyer readback checks the retained purchase before taking a journal
 
   let reads = 0;
   const fsOps = { async open() { reads++; throw new Error('test read'); } };
-  const options = { stateDir, mode: 'readback', now: Date.now, fsOps };
+  const options = { stateDir, mode: 'readback', twoSided: true, paymentInclusionMarginMs: 180_000, now: Date.now, fsOps };
   await assert.rejects(composeTestnetBuyer(options), refusal);
   await assert.rejects(openBuyerReadback(options), refusal);
   assert.equal(reads, 0);

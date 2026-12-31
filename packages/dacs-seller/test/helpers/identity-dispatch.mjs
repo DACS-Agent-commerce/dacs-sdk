@@ -4,11 +4,10 @@ import { canonicalize } from '@kynesyslabs/dacs';
 import { createDelegatedSessionRoutes } from '../../src/dacs/seller-delegated-sessions.mjs';
 import { sellerSessionStore } from '../../src/dacs/seller-delegated-keys.mjs';
 import { sellerCapabilityStore } from '../../src/dacs/seller-delegated-capabilities.mjs';
-import { BEGIN_PATH, BOOTSTRAP_PATH, IDENTITY_PATH, beginWorld, jobOf } from './delegated-session-routes-world.mjs';
+import { BEGIN_PATH, BOOTSTRAP_PATH, beginWorld, jobOf } from './delegated-session-routes-world.mjs';
 import { custodyWorld } from './delegated-custody-fixture.mjs';
 import { signingWorld, ENDPOINT } from './session-answer-world.mjs';
 import { LOCAL } from './seller-key-fixture.mjs';
-
 
 import { FIXTURE_PROFILE } from './wire-authority-fixture.mjs';
 

@@ -11,6 +11,7 @@ import {
   signedBytes,
   isIdentityBundle,
   hasListingDraftShape,
+  isListingDraft,
   listingEnvelopeShapeRefusal,
   LISTING_SIZE_LIMIT_OCTETS,
   oversizedListingOctets,
@@ -75,8 +76,15 @@ function assertListingDraft(draft) {
     + 'shorten its text, or publish the long text elsewhere and name it in offering.extendedDescriptionUrl with offering.extendedDescriptionHash');
 }
 
-/** Whether `value` is a whole signed Listing, of any size. It says nothing about who signed it or whether its signature verifies. */
-export function isSignedListing(value) {
+/**
+ * Whether `value` is a whole signed Listing. It says nothing about who signed it or whether its signature verifies.
+ * An ordinary order takes the Phase 0 shape, within the size limit. `twoSided: true` checks the whole envelope, at any size.
+ */
+export function isSignedListing(value, { twoSided = false } = {}) {
+  if (!twoSided) {
+    const { signature, ...unsigned } = value ?? {};
+    return typeof signature?.value === 'string' && isListingDraft(unsigned);
+  }
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const draft = { ...value };
   if (listingEnvelopeShapeRefusal(draft) !== null) return false;

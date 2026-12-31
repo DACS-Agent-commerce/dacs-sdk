@@ -18,6 +18,7 @@ export const namesLogicalAddress = (metadata, plan) => typeof plan.logicalAddres
 export const namesAddress = ({ content }, plan) => typeof content.to !== 'string' || content.to === plan.nativeAddress || namesLogicalAddress(content.data?.[1]?.metadata, plan);
 // Account use must also respect another target's reservation of this number.
 export const conflictsWithPlan = (signed, plan) => namesAddress(signed, plan) || !Number.isSafeInteger(signed.content.nonce) || signed.content.nonce === plan.nonce;
+export { conflictsWithPlan as namesPlan };
 // Whether the dispatch history shows a signed CREATE that `names` this plan: by its addresses, or also by its nonce. Bytes that
 // can't be read, or that don't say which address or nonce they use, count as signed; an unreadable history throws.
 // Only a proven end excludes a matching write.

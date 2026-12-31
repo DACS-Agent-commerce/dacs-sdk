@@ -14,7 +14,8 @@ import { createNativeDemDeliveryCapability, nativeDemDeliverySubmitsOf, readNati
 import { KIT_TP1_VET_MODE } from '../src/host.mjs';
 import { agentSigning } from './helpers/agent-signing.mjs';
 import { createSellerTransportStore, keepPurchaseProfileIfMissing } from './helpers/bound-transport-store.mjs';
-import { nativePaymentWorld, demToOs, T0 } from './helpers/native-payment-wire-fixture.mjs';
+import { nativePaymentWorld, T0 } from './helpers/native-payment-wire-fixture.mjs';
+import { demToOs } from './helpers/party-identity.mjs';
 import { phaseOneReader } from './helpers/phase-one-seller-reader.mjs';
 import { proposalAdmissionFixture, proposalForInput } from './helpers/proposal-admission-fixture.mjs';
 import { JOB, NOW, buyer } from './helpers/protocol-fixture.mjs';
@@ -34,7 +35,7 @@ function loseDeliveryReply(delivery) {
   });
 }
 
-test('only the current TP-1 seller resumes the same open TP-1 order after payment handoff', async t => {
+test('a TP-1 seller resumes the same open TP-1 order after payment handoff, and a later start check leaves that order alone', async t => {
   assert.equal(TP1_PROFILE_REVISION, 'TP-1');
   assert.equal(KIT_TP1_VET_MODE, 'tp1-g3-orchestrator');
   const later = await phaseOneReader('../../src/dacs/seller-start.mjs');
@@ -47,7 +48,8 @@ test('only the current TP-1 seller resumes the same open TP-1 order after paymen
       built.nativeDemDelivery = loseDeliveryReply(built.nativeDemDelivery);
     } else {
       // The first seller and wallet have closed. Both readers see the same files.
-      assert.throws(() => later.checkSellerStart(dataDirectory), { code: 'previous_purchase_open' });
+      // The later one leaves an ordinary order to its own reader, so it does not stop there.
+      assert.doesNotThrow(() => later.checkSellerStart(dataDirectory));
       assert.doesNotThrow(() => checkSellerStart(dataDirectory));
     }
     const store = createSellerTransportStore({ path: join(dataDirectory, 'transport', 'transport.sqlite'), now: built.now });

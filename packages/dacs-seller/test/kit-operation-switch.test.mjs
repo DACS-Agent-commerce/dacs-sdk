@@ -35,7 +35,7 @@ const BASE_GUARD_ENTRIES = ['sellerDirectedVet', 'startSellerHost', 'createSelle
   'guardedCreate', 'createNativePaymentEvidenceConsumer', 'submitNativeDemDelivery', 'createDevnetDemoDeliveryCapability.submit', 'signatureCommitmentAnchor', 'signAnchorWrite',
   'createDevnetDemoAgreementContextProvider', 'createDevnetDemoListingPublisher', 'effectBoundary', 'publish', 'storageWriteRpcSigner', 'createSellerNodeWallet',
   'createSellerWalletSession', 'sellerWalletSession.finalize', 'sellerKey.sign', 'sellerKey.readOnlyAnswerSigner',
-  'sellerDelegatedKey.sign'];
+  'sellerDelegatedKey.sign', 'twoSidedHost.readVetPair'];
 const REMOVED_GUARD_ENTRIES = ['createSellerWireClientAuth'];
 const CLIENT_METHODS = ['propose', 'agreementState', 'commit', 'commitOnSignature', 'submitPayment', 'bundleRequest', 'countersign', 'confirmBuyerCopy', 'agreementContext',
   'contextChallenge'];
@@ -57,7 +57,7 @@ const WITHHELD_AND_RECORDED_GUARD_ENTRIES = ['agreementContextProvider.resumeWit
 // The entries the off-state probe cannot reach, in order: the capability-only and token entries, then the Vet provider's, the kit
 // client's and the wallet adapter's, then the Vet resume, the withheld-reopen members and the issued wallet's own approveAhead,
 // approveRecorded and releaseRecordedUnsent.
-const SEPARATELY_PROBED = ['sellerDirectedVet', 'complete', 'terminalSession', 'sellerWalletSession.finalize', 'createDemDeliveryContext', 'createNativeDemDeliveryCapability',
+const SEPARATELY_PROBED = ['sellerDirectedVet', 'twoSidedHost.readVetPair', 'complete', 'terminalSession', 'sellerWalletSession.finalize', 'createDemDeliveryContext', 'createNativeDemDeliveryCapability',
   'createDevnetDemoDeliveryCapability', 'agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller',
   ...CLIENT_METHODS.map((method) => `sellerAgentClient.${method}`),
   ...PAYMENT_EFFECTS.map((member) => `paymentEvidenceAdapter.${member}`),
@@ -66,7 +66,7 @@ const SEPARATELY_PROBED = ['sellerDirectedVet', 'complete', 'terminalSession', '
 const PAYMENT_GROUPS = ['payment-pass', 'payment-adapter'];
 const START_AND_RESUME_GROUPS = ['cli-factory', 'resume'];
 const WITHHELD_AND_RECORDED_GROUPS = ['vet-resume', 'withheld-reopen', 'recorded-approval'];
-const GROUPS = ['host', 'admission', 'state', 'journal', 'evidence', 'agreement', 'boundary', 'anchor', 'wallet', 'key', 'delegated-key', 'context-provider', 'agent-client', 'authority',
+const GROUPS = ['host', 'admission', 'state', 'journal', 'evidence', 'agreement', 'boundary', 'anchor', 'wallet', 'key', 'delegated-key', 'vet-pair', 'context-provider', 'agent-client', 'authority',
   'listing-publish', ...PAYMENT_GROUPS, ...START_AND_RESUME_GROUPS, ...WITHHELD_AND_RECORDED_GROUPS];
 // The members the start command's capability factory hands the host.
 const FACTORY_MEMBERS = ['afterFinalize', 'artifactAnchor', 'buyerAccess', 'deliverableProducer', 'deliverySchemaVerifier', 'listener', 'listing', 'maxJobs', 'maxRecords', 'newOrdersUntil',
@@ -130,6 +130,7 @@ const ADMITTED = {
   'sellerKey.sign': { outcome: { signatureBytes: 64 }, signs: 1, sends: 0 },
   'sellerKey.readOnlyAnswerSigner': { outcome: { readyTrueSignatureBytes: 64 }, signs: 1, sends: 0 },
   'sellerDelegatedKey.sign': { outcome: { signatureBytes: 64 }, signs: 1, sends: 0 },
+  'twoSidedHost.readVetPair': { outcome: { ownRecord: true, peerReceipt: { from: 'chain', state: 'finalized' }, reads: { own: 1, peer: 1 }, snapshot: true }, signs: 0, sends: 0 },
   'agreementContextProvider.resolveBuyer': { outcome: { disposition: 'present', sameScope: true }, signs: 2, sends: 2 },
   'agreementContextProvider.recoverBuyer': { outcome: { disposition: 'present', sameContext: true }, signs: 0, sends: 0 },
   'agreementContextProvider.resolveSeller': { outcome: { disposition: 'present', sameContext: true }, signs: 0, sends: 0 },
@@ -233,6 +234,10 @@ test('with the guard on, each seller inventory path proceeds under the approved 
       for (const run of [admitted, shipped]) {
         assert.deepEqual(run.controls.copiedBinding, { refusal: COPIED_BINDING[group], outcome: null, signs: 0, sends: 0 }, `${group} (${run.guard}): a copied binding refuses`);
       }
+    }
+    if (group === 'vet-pair') {
+      assert.deepEqual([admitted.controls.reads, shipped.controls.reads, held.controls.reads], [{ own: 1, peer: 1 }, { own: 1, peer: 1 }, { own: 0, peer: 0 }],
+        'vet-pair: the pair is read once from the chain, and the guard refuses before any read');
     }
     if (PAYMENT_GROUPS.includes(group)) {
       assert.deepEqual([admitted.controls.asked, shipped.controls.asked, held.controls.asked], [paymentAsks(entries, true), paymentAsks(entries, true), paymentAsks(entries, false)],

@@ -68,7 +68,7 @@ export function copyWithAdmission(t, state) {
 }
 
 // What the composition world needs besides the installed package.
-const COMPOSITION_FILES = ['test/helpers/public-composition-world.mjs', 'test/helpers/purchase-integrity-operations.mjs',
+const COMPOSITION_FILES = ['test/helpers/public-composition-world.mjs', 'test/helpers/payment-approval.mjs', 'test/helpers/purchase-integrity-operations.mjs',
   'test/helpers/purchase-integrity-database.mjs', 'test/helpers/passive-native-world.mjs', 'test/helpers/network-info.mjs', 'test/helpers/read-only-boundary.mjs', 'test/fixtures/listings.mjs', 'test/fixtures/wallet.mjs',
   'test/helpers/lease-relay.mjs', 'test/helpers/tp1-node-fixture.mjs', 'test/helpers/tp1-node-recorded-reads.json',
   'test/helpers/purchase-admission-hook.mjs', 'test/helpers/purchase-admission-double.mjs', 'test/helpers/payment-evidence-approval-double.mjs',

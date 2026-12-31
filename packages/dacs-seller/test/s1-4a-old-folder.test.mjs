@@ -8,11 +8,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canonicalize, fixedPriceAgreementLogicalAddress, generateCanonicalJobId } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS, wireOperationId } from '@kynesyslabs/dacs/wire';
-import { KIT_DATA_FORMAT, assertKitDataFormat } from '../src/dacs/kit-data-format.mjs';
+import { KIT_DATA_FORMAT } from '../src/dacs/kit-data-format.mjs';
 import { createPurchaseCapacity } from '../src/dacs/seller-purchase-capacity.mjs';
 import { createSellerTransportStore, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { acquireSellerStateLock } from '../src/devnet-demo/seller-state-lock.mjs';
 import { JOB, buyer, fixtureRecord, seller } from './helpers/protocol-fixture.mjs';
+import { privateModule } from './helpers/private-module.mjs';
+import { saveTwoSidedAdmission } from './helpers/saved-two-sided-order.mjs';
+// The marker as the two-sided build keeps it. The host below runs the ordinary build, whose marker never changes.
+const { assertKitDataFormat } = await privateModule(new URL('../src/dacs/kit-data-format.mjs', import.meta.url), [], source => source.replace("TP1_PROFILE_REVISION !== 'TP-1'", 'true'));
 const { allocationSlots, earlyHostWorld } = await import('./helpers/early-commitment-host-world.mjs');
 
 const MARKER = 'kit-format.json';
@@ -175,13 +179,14 @@ test('stop between temp write and rename or before directory sync leaves a whole
   assert.equal(existsSync(join(dir3, MARKER)), true);
 });
 
-test('old four-slot order survives switch to on, uses ordinary commitment, and new orders take 85 units (117 vs 147 at 10000)', (t) => {
+test('old four-slot two-sided order survives switch to on, uses ordinary commitment, and new orders take 85 units (117 vs 147 at 10000)', (t) => {
   const w = storeWorld(t, { maxRecords: 10_000, commitOnSignature: false });
   assert.equal(w.capacity().allotment(), 68);
   assert.equal(Math.floor(w.report().maxRecords / w.capacity().allotment()), 147);
 
   const oldOrder = w.purchase(1);
   const oldAlloc = w.allocate(oldOrder);
+  saveTwoSidedAdmission(w.internals().db, oldOrder.jobId, buyer.claim, T0);
   assert.deepEqual(Object.keys(oldAlloc.slots).sort(), BASE_ROUTES);
   assert.equal(w.report().allotted, 68);
 
@@ -208,7 +213,7 @@ test('old four-slot order survives switch to on, uses ordinary commitment, and n
   assert.deepEqual(Object.keys(newAlloc.slots).sort(), EARLY_ROUTES);
   assert.equal(w.report().allotted, 68 + 85);
 
-  // Release old order -> frees its 68 units.
+  // Release old order (nothing signed, nothing paid) -> frees its 68 units.
   const freed = w.within(() => w.capacity().releaseAllWithin({ allocationId: oldAlloc.allocationId, allocationRev: oldAlloc.rev }));
   assert.equal(freed, 68);
   assert.equal(w.report().allotted, 85);
@@ -239,7 +244,7 @@ test('at full capacity, recordExhaustion ignores missing slot on old order witho
   assert.equal(w.capacity().classify(classifyInput(oldOrder, PATHS.commitments)).class, 'purchase-stage');
 });
 
-test('host upgrades off folder with open four-slot order, keeps it on ordinary commitment, and refuses switch back to off', { timeout: 240_000 }, async (t) => {
+test('an ordinary host takes the setting for one run: the marker never changes, and an open four-slot order commits in general room as before', { timeout: 240_000 }, async (t) => {
   const w = await earlyHostWorld(t);
   const hostOff = await w.start({ commitOnSignature: false });
   const oldJob = await w.agree(hostOff, JOB);
@@ -253,19 +258,16 @@ test('host upgrades off folder with open four-slot order, keeps it on ordinary c
   await hostKeptOff.close();
   assert.equal(JSON.parse(readFileSync(join(w.dataDirectory, MARKER), 'utf8')).commitOnSignature, undefined);
 
-  // Restart with true: upgrades marker once forward under the host lock.
+  // Restart with true: the setting holds for this run, and the marker stays.
   const hostOn = await w.start({ commitOnSignature: true });
-  assert.equal(JSON.parse(readFileSync(join(w.dataDirectory, MARKER), 'utf8')).commitOnSignature, true);
-  const beforeSigs = w.commitmentSignatures(), beforePubs = w.counts.publishes;
+  assert.equal(JSON.parse(readFileSync(join(w.dataDirectory, MARKER), 'utf8')).commitOnSignature, undefined);
+  const beforeSigs = w.commitmentSignatures();
 
-  // Old four-slot order cannot use early commitment (no slot, refused before signing or publishing).
+  // An ordinary four-slot order has no early slot; its request takes one general unit and is signed once.
   const onClient = w.clientFor(hostOn, oldJob);
-  await assert.rejects(
-    onClient.commitOnSignature(oldJob.jobId, oldJob.agreement, oldJob.signedCreate),
-    { code: 'signature_commitment_disabled', status: 422 },
-  );
-  assert.equal(w.commitmentSignatures(), beforeSigs);
-  assert.equal(w.counts.publishes, beforePubs);
+  assert.equal((await onClient.commitOnSignature(oldJob.jobId, oldJob.agreement, oldJob.signedCreate)).status, 'commitment-held');
+  assert.equal(w.commitmentSignatures(), beforeSigs + 1);
+  assert.deepEqual(allocationSlots(w.dataDirectory, oldJob.jobId), BASE_ROUTES);
 
   // Old order finishes on the ordinary commitment route.
   w.f.controls.agreement = fixtureRecord(fixedPriceAgreementLogicalAddress(oldJob.jobId), oldJob.agreement, buyer);
@@ -279,7 +281,7 @@ test('host upgrades off folder with open four-slot order, keeps it on ordinary c
   assert.deepEqual(allocationSlots(w.dataDirectory, oldJob.jobId), BASE_ROUTES);
   assert.deepEqual(allocationSlots(w.dataDirectory, newJob.jobId), EARLY_ROUTES);
 
-  // Restart with setting false: refused, marker stays true.
-  await assert.rejects(w.start({ commitOnSignature: false }), { code: 'commit_on_signature_invalid' });
-  assert.equal(JSON.parse(readFileSync(join(w.dataDirectory, MARKER), 'utf8')).commitOnSignature, true);
+  // Restart with setting false: accepted again, because no choice was saved.
+  await (await w.start({ commitOnSignature: false })).close();
+  assert.equal(JSON.parse(readFileSync(join(w.dataDirectory, MARKER), 'utf8')).commitOnSignature, undefined);
 });

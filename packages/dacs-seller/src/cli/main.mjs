@@ -84,6 +84,7 @@ const MAX_COMMAND_WORDS = 2;
 const RUNNING_OPTION = '--running', RUNNING_COMMAND = 'doctor';
 // The error fields a refusal report forwards to the diagnostic, which keeps only their allowlisted values.
 const FORWARDED_FIELDS = ['step', 'cause', 'reason', 'hint'];
+const BUYERS_USAGE = '  buyers           list | add <account claim> | remove <account claim>\n';
 const USAGE = 'Usage: dacs-seller <command> --data-dir <absolute canonical path>\n'
   + '       dacs-seller doctor --data-dir <absolute canonical path> [--running]\n'
   + '       dacs-seller --help\nCommands:\n'
@@ -94,7 +95,7 @@ const USAGE = 'Usage: dacs-seller <command> --data-dir <absolute canonical path>
   + '  start            run the seller from seller.json until SIGTERM or SIGINT\n'
   + '  session-key      create the key that seals delegated session keys, or keep the one already there\n'
   + '  status           print the seller\'s state, read-only\n'
-  + '  buyers           list | add <account claim> | remove <account claim>\n'
+  + BUYERS_USAGE
   + '  approvals        list | approve <approvalHash|approvalId> | decline <approvalHash|approvalId> | abort <jobId>\n'
   + '  backup           copy the allowlisted stores to a new private directory (--output <absolute new dir>)\n';
 
@@ -151,6 +152,11 @@ async function withSellerProfile(dataDirectory, run, stderr, passive) {
     return EXIT_REFUSED;
   }
 }
+
+// Loaded only when a command needs it, as the commands' own modules are.
+const twoSidedBuild = async () => (await import('../dacs/listing.mjs')).LISTING_WITHOUT_NONCE;
+// The list of admitted buyers belongs to two-sided orders, so an ordinary seller's usage doesn't name it.
+const usage = async () => (await twoSidedBuild().catch(() => false) ? USAGE : USAGE.replace(BUYERS_USAGE, ''));
 
 async function sellerRuns(dataDirectory) {
   const { SELLER_STATE_LOCK_FILE, sellerStateHolderState } = await import('../devnet-demo/seller-state-lock.mjs');
@@ -287,22 +293,23 @@ function safeConfigField(code, rawField) {
   return '$';
 }
 
-function formatSellerConfigRefusal(error) {
+// `twoSided`: whether this is the two-sided build. An ordinary refusal names the field as config.mjs gave it.
+function formatSellerConfigRefusal(error, twoSided) {
   const listed = Object.hasOwn(PROFILE_REFUSAL_META, error.code);
   const code = !listed && (error.code.startsWith('profile_') || error.code.startsWith('PROFILE-')) ? 'seller_config_invalid' : error.code;
   const field = safeConfigField(code, error.field);
   if (code === 'own_credentials_unavailable') return { code, field, reason: ownString(error, 'reason') };
   if (code === 'credential_age_not_offered') return { code, field, reason: error.cause.reason };
-  if (!listed) return { code, field, ...(error.hint ? { hint: error.hint } : {}) };
+  if (!listed) return { code, field: twoSided || code !== error.code || /^negotiation\b/.test(error.field) ? field : error.field.slice(0, MAX_REPORTED_FIELD_LENGTH), ...(error.hint ? { hint: error.hint } : {}) };
   const meta = PROFILE_REFUSAL_META[code];
   const next = field === 'PROFILE.json' && meta.packagedNext ? meta.packagedNext : meta.next;
   return { code, field, cause: meta.cause, effect: 'none', next, ...(field === 'PROFILE.json' ? { hint: PROFILE_FILE_HINT } : {}) };
 }
 
-function refusalReport(error) {
+function refusalReport(error, twoSided) {
   if (['terminal_required', 'buyer_claim_invalid', 'buyer_not_confirmed', 'buyer_already_listed',
     'seller_store_busy', 'seller_store_unavailable'].includes(error.code)) return { code: error.code };
-  if (error instanceof SellerConfigError) return formatSellerConfigRefusal(error);
+  if (error instanceof SellerConfigError) return formatSellerConfigRefusal(error, twoSided);
   if (FILESYSTEM_REFUSAL_CODES.includes(error.code)) {
     return { code: error.code, reason: filesystemCause(error.cause) };
   }
@@ -325,7 +332,7 @@ function refusalReport(error) {
 export async function main(argv, { stdout = process.stdout, stderr = process.stderr, commands = COMMANDS, identity } = {}) {
   try {
     const parsed = parseSyntax(argv);
-    if (parsed.help) { stdout.write(USAGE); return EXIT_OK; }
+    if (parsed.help) { stdout.write(await usage()); return EXIT_OK; }
     const { command, operands } = resolveCommand(commands, parsed);
     assertCommandOptions(commands[command], parsed);
     // While the operation guard is off, `listing publish` is refused before its data directory, node or stages are read.
@@ -333,9 +340,11 @@ export async function main(argv, { stdout = process.stdout, stderr = process.std
     const dataDirectory = await canonicalDirectory(parsed.dataDirectory);
     const passive = ['status', 'backup', 'doctor'].includes(command) ||
       (command === 'approvals' && operands.length === 1 && operands[0] === 'list');
+    // `start` and `listing publish` take the seller's state lock, which makes this check itself.
+    const checkedElsewhere = passive || ['approvals', 'start', 'listing publish'].includes(command);
     const run = async () => {
       // `approvals` changes no store, and a running seller has already made this check for `buyers`.
-      if (!passive && command !== 'approvals' && !(command === 'buyers' && await sellerRuns(dataDirectory))) (await import('../dacs/seller-start.mjs')).checkSellerStart(dataDirectory);
+      if (!checkedElsewhere && !(command === 'buyers' && await sellerRuns(dataDirectory))) (await import('../dacs/seller-start.mjs')).checkStoredOrders(dataDirectory);
       return commands[command].run({ dataDirectory, stdout, identity, operands, output: parsed.output, ...(parsed.running ? { running: true } : {}) });
     };
     const status = await withSellerProfile(dataDirectory, run, stderr, passive);
@@ -343,10 +352,11 @@ export async function main(argv, { stdout = process.stdout, stderr = process.std
   } catch (error) {
     if (error?.code === 'previous_purchase_open' || error instanceof TwoSidedStartError) {
       stderr.write(error.message + '\n');
+      if (error.cause) stderr.write('The check itself failed: ' + (error.cause.code ?? error.cause.name ?? 'unknown') + '\n');
       return EXIT_REFUSED;
     }
-    if (error?.code === 'cli_usage') { stderr.write(error.message + '\n' + USAGE); return EXIT_USAGE; }
-    stderr.write(JSON.stringify(refusalReport(error ?? {})) + '\n');
+    if (error?.code === 'cli_usage') { stderr.write(error.message + '\n' + await usage()); return EXIT_USAGE; }
+    stderr.write(JSON.stringify(refusalReport(error ?? {}, error instanceof SellerConfigError && await twoSidedBuild())) + '\n');
     return EXIT_REFUSED;
   }
 }
