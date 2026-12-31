@@ -1292,27 +1292,40 @@ class DurableBuyerCoordinator {
     let heartbeat = Promise.resolve();
     const noError = Symbol();
     let heartbeatError: unknown = noError;
+    let beating = false, missed = false;
     const interval = Math.max(
       1,
       Math.min(30_000, Math.floor(this.#durability.leaseTtlMs / 3)),
     );
     const timer = setInterval(() => {
+      if (beating) { missed = true; return; }
+      beating = true;
       heartbeat = heartbeat
-        .then(() => this.#renew())
+        .then(async () => {
+          do {
+            missed = false;
+            await this.#renew();
+          } while (missed);
+        })
         .catch((error: unknown) => {
           if (heartbeatError === noError) heartbeatError = error;
-        });
+        })
+        .finally(() => { beating = false; });
     }, interval);
     timer.unref();
     try {
       const result = await callbackResult(operation(fence), "buyer effect callback");
       clearInterval(timer);
+      missed = false;
       await heartbeat;
       if (heartbeatError !== noError) throw heartbeatError;
       await this.#renew();
       return result;
     } finally {
       clearInterval(timer);
+      missed = false;
+      // A rejected effect can still be reconciled and saved by the caller.
+      await heartbeat;
     }
   }
 

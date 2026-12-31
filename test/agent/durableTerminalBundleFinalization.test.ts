@@ -513,6 +513,238 @@ function concurrentWrongReceiptStore(store: FencedSessionStoreV2): FencedSession
 }
 
 describe("durable role-local terminal bundle finalization", () => {
+  test.each(["keeps the lease", "returns", "throws", "loses the renewal"] as const)(
+    "slow signature heartbeat when the signer %s",
+    async (path) => {
+      vi.useFakeTimers({ now: NOW + 1 });
+      try {
+        const authority = failureAuthority();
+        const effects = roleEffects();
+        const store = createInMemoryFencedSessionStore();
+        await store.create({ jobId: authority.jobId, phase: "created", now: NOW - 1 });
+        const input = durableInput(authority, { kind: "co-signed" }, "buyer", effects);
+        const options = {
+          ...durability(store, transportState(), effects, "buyer-worker"),
+          leaseTtlMs: 1_200,
+          leaseNowMs: () => path === "loses the renewal" ? NOW + 1 : Date.now(),
+        };
+        const renew = store.renewLease.bind(store);
+        let active = 0;
+        let peak = 0;
+        let expired = false;
+        const starts: number[] = [];
+        const renewals = vi.spyOn(store, "renewLease");
+        const loads = vi.spyOn(store, "load");
+        const claims = vi.spyOn(store, "claimCheckpoint");
+        const transition = store.transition.bind(store);
+        let savedAfter: number | undefined;
+        vi.spyOn(store, "transition").mockImplementation(async (request) => {
+          const saved = await transition(request);
+          if (saved.ok && request.checkpoint?.stage === "outcome" &&
+              request.checkpoint.key.includes("signature:")) {
+            savedAfter ??= renewals.mock.calls.length;
+          }
+          return saved;
+        });
+
+        let started!: () => void;
+        const signing = new Promise<void>((resolve) => { started = resolve; });
+        let finish!: () => void;
+        const pending = new Promise<void>((resolve) => { finish = resolve; });
+        const sign = input.local.signer;
+        let calls = 0;
+        input.local.signer = async (...args) => {
+          if (effects.signerCalls > 0) return sign(...args);
+          calls++;
+          const start = Date.now();
+          renewals.mockClear().mockImplementation(async (request) => {
+            peak = Math.max(peak, ++active);
+            try {
+              starts.push(Date.now() - start);
+              if (!expired && starts.length <= 3) await new Promise((resolve) => setTimeout(resolve, 900));
+              if (path === "loses the renewal") throw new Error("renewal failed");
+              const result = await renew(request);
+              if (!result.ok && result.reason === "lease-expired") expired = true;
+              return result;
+            } finally {
+              active--;
+            }
+          });
+          loads.mockClear();
+          claims.mockClear();
+          started();
+          await pending;
+          const value = await sign(...args);
+          if (path === "loses the renewal") effects.signatures.clear();
+          if (path === "throws") throw new Error("signature reply lost");
+          return value;
+        };
+
+        const finished = advanceTerminalBundleDurable(input, provider("buyer", effects), options);
+        await signing;
+        await vi.advanceTimersByTimeAsync(path === "keeps the lease" ? 3_150 : 2_050);
+        const during = starts.slice();
+        renewals.mockImplementation((request) => {
+          peak = Math.max(peak, active + 1);
+          return renew(request);
+        });
+        finish();
+        await vi.advanceTimersByTimeAsync(path === "keeps the lease" ? 900 : path === "loses the renewal" ? 450 : 0);
+        if (path === "returns" || path === "throws") {
+          // The second renewal is still running, with two more beats coalesced.
+          expect.soft(active).toBe(1);
+          expect.soft(loads).not.toHaveBeenCalled();
+          expect.soft(claims).not.toHaveBeenCalled();
+          expect.soft(savedAfter).toBeUndefined();
+          await vi.advanceTimersByTimeAsync(150);
+        }
+        const progress = await finished;
+        expect(expired, "lease expired between renewal attempts").toBe(false);
+        expect(peak).toBe(1);
+        expect(active).toBe(0);
+        expect(calls).toBe(1);
+        expect(vi.getTimerCount()).toBe(0);
+        if (path === "loses the renewal") {
+          expect(during).toEqual([400, 1_600]);
+          expect(progress).toMatchObject({
+            disposition: "indeterminate",
+            reason: "terminal signer outcome is ambiguous: renewal failed",
+          });
+          expect(savedAfter).toBeUndefined();
+        } else {
+          expect(during).toEqual(path === "keeps the lease" ? [400, 1_300, 2_200, 3_100] : [400, 1_300]);
+          if (path !== "throws") {
+            expect(progress).toMatchObject({ disposition: "waiting", stage: "contribution-publication" });
+            // Only the post-effect and pre-save renewals can follow signing.
+            expect(savedAfter).toBe(during.length + 2);
+          } else {
+            // The recovered signature only needs the pre-save renewal.
+            expect(savedAfter).toBe(during.length + 1);
+          }
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  test("keeps the lease alive after one failed renewal during a long signature", async () => {
+    vi.useFakeTimers({ now: NOW + 1 });
+    try {
+      const authority = failureAuthority();
+      const effects = roleEffects();
+      const store = createInMemoryFencedSessionStore();
+      await store.create({ jobId: authority.jobId, phase: "created", now: NOW - 1 });
+      const input = durableInput(authority, { kind: "co-signed" }, "buyer", effects);
+      const renew = store.renewLease.bind(store);
+      const load = store.load.bind(store);
+      const failure = new Error("renewal failed");
+      const starts: number[] = [];
+      let calls = 0;
+      let failed = false;
+      let expiresAtAtEnd: number | undefined;
+      let nowAtEnd: number | undefined;
+      const renewals = vi.spyOn(store, "renewLease");
+      const sign = input.local.signer;
+      input.local.signer = async (...args) => {
+        if (effects.signerCalls > 0) return sign(...args);
+        calls++;
+        const start = Date.now();
+        let ended = false;
+        renewals.mockClear().mockImplementation(async (request) => {
+          if (!ended) {
+            starts.push(Date.now() - start);
+            if (!failed) { failed = true; throw failure; }
+          }
+          return renew(request);
+        });
+        await vi.advanceTimersByTimeAsync(1_350);
+        ended = true;
+        nowAtEnd = Date.now();
+        const loaded = await load(authority.jobId);
+        if (loaded.status === "ok") expiresAtAtEnd = loaded.record.lease?.expiresAt;
+        const value = await sign(...args);
+        effects.signatures.clear();
+        return value;
+      };
+      const progress = await advanceTerminalBundleDurable(input, provider("buyer", effects), {
+        ...durability(store, transportState(), effects, "buyer-worker"),
+        leaseTtlMs: 1_200,
+        leaseNowMs: () => Date.now(),
+      });
+      expect(progress).toMatchObject({
+        disposition: "indeterminate",
+        reason: "terminal signer outcome is ambiguous: renewal failed",
+      });
+      expect(starts).toEqual([400, 800, 1_200]);
+      expect(expiresAtAtEnd).toBeGreaterThan(nowAtEnd!);
+      expect(calls).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test.each(["returned", "reconciled"])("skips beats during a slow renewal for a %s signature", async (path) => {
+    vi.useFakeTimers();
+    try {
+      const authority = failureAuthority();
+      const effects = roleEffects();
+      const store = createInMemoryFencedSessionStore();
+      await store.create({ jobId: authority.jobId, phase: "created", now: NOW - 1 });
+      const input = durableInput(authority, { kind: "co-signed" }, "buyer", effects);
+      const options = durability(store, transportState(), effects, "buyer-worker");
+      const renew = store.renewLease.bind(store);
+      const renewals = vi.spyOn(store, "renewLease");
+      const loads = vi.spyOn(store, "load");
+      const claims = vi.spyOn(store, "claimCheckpoint");
+      const transition = store.transition.bind(store);
+      let savedAfter: number | undefined;
+      vi.spyOn(store, "transition").mockImplementation(async (request) => {
+        const saved = await transition(request);
+        if (saved.ok && request.checkpoint?.stage === "outcome" &&
+            request.checkpoint.key.includes("signature:")) {
+          savedAfter ??= renewals.mock.calls.length;
+        }
+        return saved;
+      });
+
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      let signed!: () => void;
+      const signing = new Promise<void>((resolve) => { signed = resolve; });
+      const sign = input.local.signer;
+      input.local.signer = async (...args) => {
+        if (effects.signerCalls > 0) return sign(...args);
+        renewals.mockClear().mockImplementationOnce(async (request) => {
+          await held;
+          return renew(request);
+        });
+        loads.mockClear();
+        claims.mockClear();
+        await vi.advanceTimersByTimeAsync(6 * 33);
+        const value = await sign(...args);
+        signed();
+        if (path === "reconciled") throw new Error("signature reply lost");
+        return value;
+      };
+
+      const finished = advanceTerminalBundleDurable(input, provider("buyer", effects), options);
+      await signing;
+      await vi.advanceTimersByTimeAsync(0);
+      expect.soft(renewals.mock.calls.length).toBe(1);
+      expect.soft(loads.mock.calls.length).toBe(0);
+      expect.soft(claims.mock.calls.length).toBe(0);
+      expect.soft(savedAfter).toBeUndefined();
+      release();
+      await expect(finished).resolves.toMatchObject({ disposition: "waiting", stage: "contribution-publication" });
+      // One beat, a renewal on normal return, and one before saving.
+      expect(savedAfter).toBe(path === "returned" ? 3 : 2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test.each([undefined, null, 0, "", false, 0n, NaN, new Error("renewal failed")])("stops after a heartbeat rejection with %s", async (reason) => {
     vi.useFakeTimers();
     try {
@@ -536,8 +768,13 @@ describe("durable role-local terminal bundle finalization", () => {
         effects.signatures.clear();
         return value;
       };
-      await expect(advanceTerminalBundleDurable(input, provider("buyer", effects), options))
-        .resolves.toMatchObject({ disposition: "indeterminate", stage: "contribution-signing" });
+      const progress = await advanceTerminalBundleDurable(input, provider("buyer", effects), options);
+      expect(progress).toMatchObject({ disposition: "indeterminate", stage: "contribution-signing" });
+      if (reason instanceof Error) {
+        expect(progress).toMatchObject({
+          reason: "terminal signer outcome is ambiguous: renewal failed",
+        });
+      }
       const loaded = await store.load(authority.jobId);
       expect(loaded.status).toBe("ok");
       if (loaded.status !== "ok") throw new Error("session missing");
