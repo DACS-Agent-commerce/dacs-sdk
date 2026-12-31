@@ -383,7 +383,7 @@ test("the final install lock must be bounded and regular", () => {
 
 test("the publisher refuses a final install lock whose graph matches the manifest but whose SDK entry is not an exact registry entry", () => {
   const edits = {
-    "file resolution": (lock) => { lock.packages[`node_modules/${CORE}`].resolved = "file:../dacs-0.1.0-alpha.4.tgz"; return lock; },
+    "file resolution": (lock) => { lock.packages[`node_modules/${CORE}`].resolved = "file:../dacs-0.1.0-alpha.4.1.tgz"; return lock; },
     "other version": (lock) => { lock.packages[`node_modules/${CORE}`].version = "0.1.0-alpha.5"; return lock; },
   };
   for (const [label, edit] of Object.entries(edits)) {
