@@ -119,6 +119,33 @@ function slotRow(tx, wallet) {
   return { nonce, hash: tx.hash };
 }
 
+/**
+ * Every row of the history of `address`, read with `node`, or null when an answer cannot be read. Each page starts at the last row already read and must begin with that row, so a list that moves between two reads is not taken as whole; the end is a page that holds only that row
+ * (a first page of one row also needs an empty answer after it). At most 2377 rows can be read (100, then 99 new ones on each of 23 pages, then the end page):
+ * a wallet with more rows, or with an unreadable sender in any row, keeps such a payment held.
+ */
+async function wholeHistory(node, address) {
+  const rows = [], read = start => node('getTransactionHistory', { address, type: 'all', start, limit: HISTORY_PAGE_SIZE }).catch(() => null);
+  for (let page = 0, next; page < 2 || next.length > 1; rows.push(...next.slice(page && 1)), page += 1) {
+    next = page < HISTORY_MAX_PAGES ? await read(Math.max(rows.length - 1, 0)) : null;
+    if (!Array.isArray(next) || !next.length || next.length > HISTORY_PAGE_SIZE || next.some(tx => !TX_HASH.test(tx?.hash)) || (page && next[0].hash !== rows.at(-1).hash)) return null;
+  }
+  return new Set(rows.map(tx => tx.hash)).size !== rows.length || (rows.length === 1 && JSON.stringify(await read(1)) !== '[]') ? null : rows;
+}
+
+/**
+ * Whether the whole history of `address` shows the failed `hash` of `blockNumber` as its one write at `nonce`. An answer or row that cannot be read is false.
+ * The history is read twice and must name the same rows in the same order: a list that gains one row and loses another between two pages keeps its length and is seen only by the second read.
+ */
+export async function onlyWriteAtNonce(node, { address, nonce, hash, blockNumber }) {
+  const first = await wholeHistory(node, address), rows = first && await wholeHistory(node, address);
+  if (!rows || rows.length !== first.length || rows.some((tx, at) => tx.hash !== first[at].hash)) return false;
+  return rows.some(tx => tx?.hash === hash) && rows.every(tx => {
+    const { from, from_ed25519_address: key = from, nonce: number } = tx?.content ?? {}, payers = [from, key].map(demosAddressOrNull), own = payers.includes(address), at = nodeProjectedNonce(number);
+    return !payers.includes(null) && (tx.hash === hash ? own && at === nonce && (tx.status ?? 'failed') === 'failed' && (tx.blockNumber ?? blockNumber) === blockNumber : !own || (at !== null && at !== nonce));
+  });
+}
+
 /** The `code` of the refusal to start a purchase while the node asks for an additional fee. */
 export const ADDITIONAL_FEE_UNSUPPORTED = 'additional_fee_unsupported';
 
