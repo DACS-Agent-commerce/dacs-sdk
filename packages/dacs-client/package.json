@@ -33,6 +33,7 @@
     "src/dacs/seller-replies.mjs",
     "src/host/purchase-checks.mjs",
     "src/host/two-sided-composition.mjs",
+    "src/dacs/approval-steps.mjs",
     "src/dacs/continue-request.mjs",
     "src/dacs/two-sided-vet.mjs",
     "src/dacs/two-sided-vet-decision.mjs",

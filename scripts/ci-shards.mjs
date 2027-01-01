@@ -1125,6 +1125,7 @@ export const WEIGHTS = {
     "test/credential-list.test.mjs": 2,
     "test/pay-lease-order.test.mjs": 1,
     "test/purchase-card-facts.test.mjs": 2,
+    "test/purchase-card-inputs.test.mjs": 2,
     "test/two-sided-bootstrap-time.test.mjs": 1,
     // Each file timed once on a shared server with node 22, two files at a time, rounded up to whole seconds.
     // Estimate: seven of its eight cases took 115 s when the timing stopped.
