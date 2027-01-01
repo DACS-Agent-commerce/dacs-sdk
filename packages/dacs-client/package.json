@@ -1,6 +1,6 @@
 {
   "name": "@kynesyslabs/dacs-client",
-  "version": "0.1.0-alpha.4",
+  "version": "0.1.0-alpha.5",
   "description": "Buyer purchase services, protocol readers and host integration seams for DACS clients, admitting purchases on the DACS TP-1 testnet only.",
   "exports": {
     ".": "./src/index.mjs",
@@ -23,6 +23,9 @@
   },
   "type": "module",
   "files": [
+    "src/dacs/alternate-payment.mjs",
+    "src/dacs/negotiation-buyer-rules.mjs",
+    "src/dacs/paid-order-create.mjs",
     "src/dacs/payment-proof-display.mjs",
     "src/host/payment-proof-checks.mjs",
     "src/public/ingress/check.mjs",
@@ -30,6 +33,7 @@
     "src/host/own-list-store.mjs",
     "src/host/age-setting-store.mjs",
     "src/dacs/buyer-directed-vet.mjs",
+    "src/wallet/buyer-record-create.mjs",
     "src/dacs/seller-replies.mjs",
     "src/host/purchase-checks.mjs",
     "src/host/two-sided-composition.mjs",
@@ -41,12 +45,17 @@
     "src/dacs/payment-inclusion.mjs",
     "src/dacs/payment-proof-lookups.mjs",
     "src/wallet/payment-proof-lane.mjs",
+    "src/dacs/restart-stop.mjs",
     "src/dacs/purchase-display-facts.mjs",
     "src/dacs/purchase-display.mjs",
+    "src/dacs/seller-start-wait.mjs",
     "src/dacs/unpaid-closing.mjs",
+    "src/dacs/buyer-start.mjs",
     "src/dacs/wallet-release-decision.mjs",
     "src/dacs/wallet-release-reader.mjs",
+    "src/util/public-purchase.mjs",
     "src/wallet/payment-time.mjs",
+
     "src/buyer-funding.mjs", "src/client-errors.mjs", "src/host-stop.mjs",
     "src/host/local-account.mjs", "src/host/purchase-challenges.mjs", "src/host/purchase-ops.mjs",
     "src/host/enrollment-proof.mjs", "src/host/verified-enrollment-reader.mjs",
@@ -109,12 +118,12 @@
     "url": "https://github.com/DACS-Agent-commerce/dacs-sdk/issues"
   },
   "dependencies": {
-    "@kynesyslabs/dacs-node": "0.1.0-alpha.4",
+    "@kynesyslabs/dacs-node": "0.1.0-alpha.5",
     "@kynesyslabs/demosdk": "4.0.35",
     "@scure/bip39": "2.2.0"
   },
   "peerDependencies": {
-    "@kynesyslabs/dacs": "0.1.0-alpha.4"
+    "@kynesyslabs/dacs": "0.1.0-alpha.5"
   },
   "publishConfig": {
     "access": "public",

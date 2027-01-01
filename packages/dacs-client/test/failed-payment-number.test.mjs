@@ -419,6 +419,23 @@ function serveConfirmed(w, tx, { status = 'confirmed', blockNumber = PAID_BLOCK,
   };
 }
 
+test('an ordinary failed payment returns success without reading the journal after cancellation', async t => {
+  let cancelled = false;
+  const { w, p } = await failedPayment(t, 'TEST-ordinary-end', { ownRpc: false, sourceMembers: source => ({
+    binding: request => request.failedNonceFence === undefined ? source.binding(request)
+      : { disposition: 'failed', hash: w.failedHash, resolved: true, neverExecuted: true },
+    cancelNativeTransfer: async () => { cancelled = true; return { cancelled: true }; },
+    journal: { ...source.journal, async get(key) {
+      if (cancelled) throw new Error('TEST-journal-after-cancel');
+      return source.journal.get(key);
+    } },
+  }) });
+  const why = {};
+  assert.equal(await w.protocol.nativePaymentFailed(w.operation(p), w.coordinates.get(p.operationId), why), true);
+  assert.equal(cancelled, true);
+  assert.deepEqual(why, {});
+});
+
 test('a failed payment stays held until its source names the proof for this hash', async (t) => {
   let proof, cancellations = 0;
   const { w, p } = await failedPayment(t, 'TEST-proof', { ownRpc: false, sourceMembers: source => ({

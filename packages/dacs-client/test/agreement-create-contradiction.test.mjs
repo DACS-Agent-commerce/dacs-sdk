@@ -10,6 +10,23 @@ const PENDING = 'agreement_pending', effects = ({ questions, requests, broadcast
 const last = (w, id) => w.row(id).state.protocol.attempts.at(-1);
 const [, sentAndLost] = LEFT_BEHIND.find(([name]) => name === 'sent and not found');
 
+test('a failed first wallet intent save leaves the ordinary Agreement indeterminate', async t => {
+  const w = scriptedSellerWorld(t), id = w.purchase();
+  w.db.exec("CREATE TEMP TRIGGER fail_intent BEFORE INSERT ON operation_events WHEN NEW.type = 'protocol_wallet_anchor_intent' BEGIN SELECT RAISE(ABORT, 'TEST-intent'); END");
+  await w.submit(id);
+  const { step, outcome, reason } = last(w, id);
+  assert.deepEqual({ step, outcome, reason }, {
+    step: 'agreement', outcome: 'indeterminate', reason: 'agreement-anchor: agreement anchor outcome is ambiguous: Error: TEST-intent',
+  });
+  assert.equal(w.row(id).status, PENDING);
+  assert.equal(w.row(id).state.protocol.walletAnchor, undefined);
+  assert.deepEqual(effects(w.spent()), { questions: 0, requests: 0, broadcasts: 0 });
+  w.db.exec('DROP TRIGGER fail_intent');
+  await w.submit(id);
+  assert.equal(w.row(id).state.protocol.stage, 'agreement-anchored');
+  assert.deepEqual(effects(w.spent()), { questions: 1, requests: 1, broadcasts: 1 });
+});
+
 // The two ways a claimed CREATE is saved as read back on an open purchase. Only a withdrawn or closed purchase saves the receipt alone,
 // and the client never takes a withdrawal back: the test clears it in the store, so that the seller is asked again.
 const READ_BACK = [

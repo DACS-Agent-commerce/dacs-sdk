@@ -9,13 +9,23 @@ import { installRetainedReadbackStandIns } from './helpers/retained-native-readb
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld, NOW } = await import('./helpers/retained-native-lane-world.mjs');
 const { listingOnNode } = await import('./helpers/listing-on-node.mjs');
+const { canonicalize, LISTING_SIZE_LIMIT_OCTETS } = await import('@kynesyslabs/dacs/listing/read-only');
+const { NO_PAYMENT_REQUEST } = await import('../src/dacs/unpaid-closing.mjs');
 const { OutboundError } = await import('../src/util/http.mjs');
 const { createEphemeralWallet } = await import('./fixtures/wallet.mjs');
 const HOUR = 60 * 60 * 1000;
 
-async function listedPurchase(t) {
-  const w = await retainedLaneWorld(t, standIns), listed = listingOnNode(w.seller, NOW), purchase = await w.seedCommitted('TEST-recheck');
-  w.db.prepare("UPDATE operations SET terms = json_set(terms, '$.listing.contentHash', ?) WHERE id = ?").run(listed.contentHash, purchase.operationId);
+// A two-sided order: its mark is saved before its approval. The two helpers are loaded only for it.
+async function twoSidedLaneWorld(t) {
+  const { retainedLaneWorld: laneWorld } = await import('./helpers/retained-native-lane-world-two-sided.mjs');
+  const { timedLane } = await import('./helpers/two-sided-order.mjs');
+  return timedLane(await laneWorld(t, standIns));
+}
+
+async function listedPurchase(t, { twoSided = false } = {}) {
+  const w = twoSided ? await twoSidedLaneWorld(t) : await retainedLaneWorld(t, standIns), listed = listingOnNode(w.seller, NOW), purchase = await w.seedCommitted('TEST-recheck');
+  w.db.prepare("UPDATE operations SET terms = json_set(terms, '$.listing.contentHash', ?), state = json_set(state, '$.protocol.paymentRequest', ?) WHERE id = ?")
+    .run(listed.contentHash, NO_PAYMENT_REQUEST, purchase.operationId);
   w.verifier.verify = listed.verify;
   const request = { operationId: purchase.operationId, token: purchase.token };
   const ask = () => w.service.issueApprovalChallenge({ ...request, address: w.wallet.address });
@@ -63,6 +73,35 @@ for (const [name, interrupt] of Object.entries(UNANSWERED)) {
     recover(p.node);
     assert.ok((await p.handOff()).payload);
   });
+}
+
+for (const size of [LISTING_SIZE_LIMIT_OCTETS - 1, LISTING_SIZE_LIMIT_OCTETS + 1]) {
+  for (const [name, damage] of [
+    ['missing signer', ({ algorithm, value }) => ({ algorithm, value })],
+    ['missing algorithm', ({ signer, value }) => ({ signer, value })],
+    ['long ed25519 signature', ({ signer }) => ({ signer, algorithm: 'ed25519', value: Buffer.alloc(65).toString('base64url') })],
+    ['long ecdsa-secp256k1 signature', ({ signer }) => ({ signer, algorithm: 'ecdsa-secp256k1', value: Buffer.alloc(73).toString('base64url') })],
+    ['noncanonical signature text', (signature) => ({ ...signature, value: signature.value.slice(0, -1) + 'B' })],
+  ]) {
+    test(`a ${size}-byte Listing with a ${name} holds the handoff until a whole answer arrives`, async (t) => {
+      // Only a two-sided order waits for a Listing whose signature cannot be read; an ordinary one ends, as in Phase 0.
+      const p = await listedPurchase(t, { twoSided: true }), challenge = await p.ask();
+      const { signature, ...body } = p.listing;
+      body.extension = '';
+      body.extension = 'x'.repeat(size - Buffer.byteLength(canonicalize(body)));
+      assert.equal(Buffer.byteLength(canonicalize(body)), size);
+      p.node.answer = p.stored({ data: { ...body, signature: damage(signature) } });
+      const { operation, payload, refused } = await p.approve(challenge);
+      assert.deepEqual([operation.status, payload, refused], ['approved', null, 'listing_recheck_unavailable']);
+      assert.equal(p.status(), 'approved');
+      p.unpaid();
+      recover(p.node);
+      assert.ok((await p.handOff()).payload);
+      assert.equal(p.status(), 'payment_handoff');
+      assert.equal((await p.handOff()).payload, null);
+      assert.equal(p.w.sends(), 0);
+    });
+  }
 }
 
 test('one unanswered read is asked again within the same step, before the approval and at the handoff', async (t) => {

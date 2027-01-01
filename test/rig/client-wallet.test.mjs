@@ -101,11 +101,26 @@ test('unselected public network keeps exact start-3 signed and saved bytes', asy
     pdb.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
     pdb.exec(PURCHASE_STATE_SCHEMA);
     checkSqlitePurchaseDatabase(pdb);
-    assert.deepEqual(
-      pdb.prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name").all().map(r => r.name),
-      ['accounts', 'approvals', 'challenges', 'operation_events', 'operations', 'wallet_nonce_consumptions', 'write_coordinates'],
-    );
+    const schemaRows = pdb.prepare('SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name').all().map(r => ({ ...r }));
+    const tableNames = schemaRows.filter(r => r.type === 'table').map(r => r.name);
+    assert.deepEqual(tableNames, ['accounts', 'approvals', 'challenges', 'operation_events', 'operations', 'wallet_nonce_consumptions', 'write_coordinates']);
+    // The ordinary schema is the released one, text for text. The tables of a two-sided purchase are in client-wallet-two-sided.test.mjs.
+    assert.equal(sha256Hex(JSON.stringify(schemaRows)), '6d1317b128e959595b6e504e257df0aa1b74ee02475208258fcddf5f715d2ec9');
+    for (const name of tableNames) assert.equal(pdb.prepare(`SELECT count(*) AS n FROM ${name}`).get().n, 0, name);
     pdb.close();
+
+    // A database made by the released version still opens, and opening it changes nothing.
+    const oldPath = join(dir, 'purchase-released.sqlite');
+    const oldDb = new DatabaseSync(oldPath);
+    oldDb.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
+    for (const { sql } of schemaRows.toSorted((a, b) => (a.type < b.type ? 1 : -1))) if (sql) oldDb.exec(sql);
+    oldDb.close();
+    const oldBytes = readFileSync(oldPath);
+    const oldOpened = new DatabaseSync(oldPath);
+    oldOpened.exec('PRAGMA synchronous = FULL;');
+    checkSqlitePurchaseDatabase(oldOpened);
+    oldOpened.close();
+    assert.deepEqual(readFileSync(oldPath), oldBytes);
 
     const prefixInactive = await readTransactionSignaturePrefix(async () => ({ chainId: 1, forks: { osDenomination: { activated: true }, signatureDomain: { activated: false, activationHeight: 0 } } }), 10);
     const prefixChain1 = await readTransactionSignaturePrefix(async () => ({ chainId: 1, forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 5 } } }), 10);

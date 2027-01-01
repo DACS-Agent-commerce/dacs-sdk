@@ -55,7 +55,8 @@ test('the installed ./substrate/demos entry exports one testnet-pinned reader th
     const options = { rpcUrl: 'https://rpc.testnet.invalid', network: 'testnet', pinnedIdentity: identity, fetchImpl };
     assert.throws(() => demos.createDemosPublicChainReader({ ...options, network: 'mainnet' }), { code: 'invalid_configuration' });
     const chain = demos.createDemosPublicChainReader(options);
-    for (const name of ['getIdentities', 'observePassiveTransfer', 'raw', 'inner', 'request', 'fetch']) assert.equal(name in chain, false, name);
+    assert.equal(typeof chain.getIdentities, 'function');
+    for (const name of ['observePassiveTransfer', 'raw', 'inner', 'request', 'fetch']) assert.equal(name in chain, false, name);
     const local = { endpoint: 'https://rpc.example.invalid/', transportAuthority: 'vector-authority', connectionId: 'vector-conn-1' };
     const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local, readAuthority: async scope => ({ local: { ...scope.local },
       chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, provenance: 'TEST-authority', sessionId: scope.sessionId, participants: [] }) });

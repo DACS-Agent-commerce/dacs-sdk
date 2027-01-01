@@ -53,9 +53,13 @@ test('preparing a purchase keeps the public https origin of a seller whose trans
   const p = await purchase(t, w, { paid: true });
   // The seller agent origin is the verified Listing's own endpoint.
   const listing = fixtureListing(w.seller, { now: T0, publicEndpoint: SELLER_ORIGIN });
-  const { terms } = await p.service.prepareTerms({ verification: { listing }, domain: { mode: 'public-chain-read', network: 'testnet', chainIdentity: w.binding.profile.chainIdentity }, sellerClaim: w.seller.claim });
+  const { terms, state } = await p.service.prepareTerms({ verification: { listing }, domain: { mode: 'public-chain-read', network: 'testnet', chainIdentity: w.binding.profile.chainIdentity }, sellerClaim: w.seller.claim });
   assert.equal(terms.sellerAgent, SELLER_ORIGIN);
   assert.deepEqual(terms.sellerTransport, p.transport.declaration);
+  // Without the two-sided check the saved state is the one phase 0 saves: no payment mark and no session mark.
+  assert.equal(terms.partyCheck, undefined);
+  assert.deepEqual(Object.keys(state), ['stage', 'listing', 'attempts']);
+  assert.equal(state.stage, 'identity');
 });
 
 // The seller transport is declared only alongside native payment evidence, so a payable purchase lacking either cannot authenticate its seller requests.

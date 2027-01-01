@@ -2,11 +2,12 @@ import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, openSync, readSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { admitRawJson, canonicalize, sha256Hex } from "@kynesyslabs/dacs";
 import { assertTp1Binding, TP1_APPROVED_IDENTITY_RECORD, TP1_CAPABILITIES } from "@kynesyslabs/dacs/wire";
 import {
-  BUYER_HOST_TRANSPORT_AUTHORITY, PAID_WRITE_FEE_CEILING_OS, PURCHASE_STATE_SCHEMA, createBuyerHostInputs,
+  BUYER_HOST_TRANSPORT_AUTHORITY, PAID_WRITE_FEE_CEILING_OS, PURCHASE_STATE_SCHEMA, TWO_SIDED_PURCHASE_SCHEMA, createBuyerHostInputs,
+  composePurchaseChecks, createAgeSettingStore, transferClaimsKey,
   createCoordinateStore, createDelegatedPurchaseApprovalReader, createListingVerifier, createLocalPurchaseAccount, createNativeDemDeliveryCapability,
   createPaidSendAuthorizer, createProtocolPurchases, createPurchaseChallenges, createPurchaseOperations,
   createPurchaseService, createSourceDemoSellerTransport, createSqlitePurchaseStore, driveCompletedPublicPurchase,
@@ -18,7 +19,7 @@ import { parseTrustedNodePin } from "@kynesyslabs/dacs-client/host/verified-enro
 import { createNodeTransportOwner, DEVNET_DELIVERY_POLICY, DEVNET_SETTLEMENT_POLICY, openKeystoreWalletSession, passContext } from "@kynesyslabs/dacs-client/node-wallet";
 import { createDemosPublicChainReader } from "@kynesyslabs/dacs-client/substrate/demos";
 import { TP1_DELIVERY_SOURCE_OPTIONS } from "@kynesyslabs/dacs-client/wallet/devnet-delivery-transport";
-import { openDurableWalletJournal } from "@kynesyslabs/dacs-client/wallet/durable-journal";
+import { assertBuyerStoreReady, openDurableWalletJournal } from "@kynesyslabs/dacs-client/wallet/durable-journal";
 
 const PASSPHRASE_CHILD_FD = 3, APPROVAL_CHILD_FD = 4, PASSPHRASE_LIMIT = 1024;
 const CONFIG_LIMIT = 64 * 1024, INPUT_LIMIT = 16 * 1024, EVENT_LIMIT = 4096;
@@ -26,6 +27,9 @@ const TWO_PROCESS_RUN_TIMEOUT_MS = 1_800_000, PAID_PASS_WINDOW_MS = 10_000, PURC
 const GAS_FEE_OS = 1_000_000_000n;
 const CLIENT_CONFIG_KEYS = ["buyerKeystorePath", "buyerAddress", "buyerPassphraseFd", "durableStoreDir",
   "chainRpcOrigin", "directoryOrigin", "publicOrigin", "listingId", "trustedNode", "buyerMandateCapOs"];
+// Any two-sided mark, or terms that cannot be read, is an order this driver may not take for an ordinary one.
+const OTHER_ORDER = `SELECT 1 FROM operations WHERE kind = 'purchase'
+  AND CASE WHEN json_valid(terms) THEN json_type(terms, '$.protocol.partyCheck') IS NOT NULL ELSE 1 END LIMIT 1`;
 const PROTOCOL_INPUT_KEYS = ["authority", "sourceCapability", "nativePaymentEvidence", "demDeliveryContext",
   "directory", "receiptFeeCeilings", "buyerMandateCapOs", "close", "nativeSellerCommitment", "buyerAccess"];
 const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -57,17 +61,24 @@ function readFile(path, limit) {
   } finally { closeSync(fd); }
 }
 
+const isTwoSided = input => input.terms?.protocol?.partyCheck === "two-sided";
+
+// Only a two-sided purchase needs the margin. An ordinary one may leave it out.
 function readClientConfig(path, input) {
   try {
     const config = admitRawJson(readFile(path, CONFIG_LIMIT), { maxBytes: CONFIG_LIMIT });
+    const withMargin = isTwoSided(input);
+    if (withMargin && (!record(config) || !Number.isSafeInteger(config.paymentInclusionMarginMs) || config.paymentInclusionMarginMs <= 0 || config.paymentInclusionMarginMs >= 420_000)) {
+      throw Object.assign(new Error("this network needs a measured payment inclusion margin (1 through 419999); set paymentInclusionMarginMs in the client configuration file"), { code: "payment_margin_unmeasured" });
+    }
     const { buyerPassphraseFd, buyerMandateCapOs, listingId, publicOrigin } = config;
     parseTrustedNodePin(config.trustedNode);
-    if (exact(config, CLIENT_CONFIG_KEYS) && isAbsolute(config.buyerKeystorePath) && isAbsolute(config.durableStoreDir) &&
+    if (exact(config, withMargin ? [...CLIENT_CONFIG_KEYS, "paymentInclusionMarginMs"] : CLIENT_CONFIG_KEYS) && isAbsolute(config.buyerKeystorePath) && isAbsolute(config.durableStoreDir) &&
         [config.chainRpcOrigin, config.directoryOrigin, publicOrigin].every(origin) && publicOrigin === input.buyerPublicOrigin &&
         typeof listingId === "string" && listingId.length > 0 && listingId.length <= 256 && listingId === input.listing.listingId &&
         typeof buyerPassphraseFd === "string" && /^[1-9]\d*$/.test(buyerPassphraseFd) && +buyerPassphraseFd >= 3 && +buyerPassphraseFd <= 1023 &&
         typeof buyerMandateCapOs === "string" && /^[1-9]\d*$/.test(buyerMandateCapOs)) return config;
-  } catch (cause) { refuse("client_config_invalid", cause); }
+  } catch (cause) { if (cause?.code === "payment_margin_unmeasured") throw cause; refuse("client_config_invalid", cause); }
   refuse("client_config_invalid");
 }
 
@@ -223,12 +234,13 @@ function paidAdapters({ session, owner, approval, stopped, db }) {
     await assertTp1Binding(session.binding, owner.currentLocal());
     signal.throwIfAborted();
   }
-  async function sendInPass(view, args, payment) {
+  async function sendInPass(view, args, payment, vetCheck) {
     const feeCeilingOs = limits.get(args[1].paidApproval);
     if (feeCeilingOs === undefined) refuse("paid_write_limit_missing");
     const request = args[0];
     const synchronousChecks = payment && request?.params?.[0]?.content?.type === "native"
       ? [({ phase }) => { if (phase === "sign") assertPaymentWindowOpen(request.params[0]); }] : [];
+    if (vetCheck) synchronousChecks.push(vetCheck);
     synchronousChecks.push(() => { if (stopped() !== false) refuse("writes_stopped"); });
     const fence = await owner.acquireConnectionFence();
     try {
@@ -237,11 +249,12 @@ function paidAdapters({ session, owner, approval, stopped, db }) {
       return await session.runInEffectPass(pass, () => view.request(...args));
     } finally { fence.release(); }
   }
-  const paidView = (view, payment) => Object.freeze({ ...view, request(...args) {
-    return args[0]?.method === "sendTransaction" && args[1]?.paidApproval ? sendInPass(view, args, payment) : view.request(...args);
+  const paidView = (view, payment, vetCheck) => Object.freeze({ ...view, request(...args) {
+    return args[0]?.method === "sendTransaction" && args[1]?.paidApproval ? sendInPass(view, args, payment, vetCheck) : view.request(...args);
   } });
   const walletFactoryForBridge = options => paidView(session.walletFactory(options), false);
-  return { authorizeForCall, obtainPaidWritePermit, walletFactoryForBridge, walletForCall: paidView(session.wallet, true) };
+  const walletFactoryForVet = (options, guard) => paidView(session.walletFactory(options), false, guard);
+  return { authorizeForCall, obtainPaidWritePermit, walletFactoryForBridge, walletFactoryForVet, walletForCall: paidView(session.wallet, true) };
 }
 
 async function dispose(closers) {
@@ -252,20 +265,47 @@ async function dispose(closers) {
   if (failure) throw failure;
 }
 
+// Open read-only so SQLite does not recover side files before startCheck() inspects the store.
+function savesOtherOrder(file) {
+  if (!existsSync(file)) return false;
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    db.exec("PRAGMA busy_timeout=5000;");
+    return Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'operations'").get() && db.prepare(OTHER_ORDER).get());
+  } finally { db.close(); }
+}
+
 /** Opens the installed buyer and returns its purchase inputs and close function. Rejects invalid files or refused admission. */
-export async function composeBuyer({ configPath, input, approval, stopped }) {
+export async function composeBuyer({ configPath, input, approval, stopped, twoSided }) {
   const config = readClientConfig(configPath, input);
+  const checksBoth = isTwoSided(input);
+  const startCheck = () => assertBuyerStoreReady(join(config.durableStoreDir, "purchases.sqlite"), join(config.durableStoreDir, "wallet.journal"));
+  let recheck = checksBoth ? await startCheck() : undefined;
   let passphrase = readPassphrase();
   const closers = [], close = () => dispose(closers);
   const own = resource => { closers.push(() => resource.close()); return resource; };
   try {
-    const { durableStoreDir: directory, buyerAddress, chainRpcOrigin, directoryOrigin, buyerMandateCapOs, trustedNode } = config;
+    const { durableStoreDir: directory, buyerAddress, chainRpcOrigin, directoryOrigin, buyerMandateCapOs, trustedNode, paymentInclusionMarginMs } = config;
     const { listing, pinnedIdentity } = input, { listingId, version, contentHash } = listing;
     const stat = lstatSync(directory, { throwIfNoEntry: false });
     if (!stat?.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o022)) refuse("durable_store_invalid");
-    const db = own(new DatabaseSync(join(directory, "purchases.sqlite")));
-    db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
-    db.exec(PURCHASE_STATE_SCHEMA);
+    const file = join(directory, "purchases.sqlite");
+    // An ordinary start opens its store as before. A saved order of another or unreadable kind still asks the start check.
+    if (!checksBoth && savesOtherOrder(file)) recheck = await startCheck();
+    const begin = recheck?.();
+    const fresh = begin && !existsSync(file);
+    let db = own(new DatabaseSync(!begin ? file : fresh ? ":memory:" : pathToFileURL(file).href + "?mode=rw"));
+    const pragmas = "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;";
+    db.exec(begin ? "PRAGMA synchronous=FULL;" : pragmas);
+    begin?.(db);
+    db.exec(checksBoth ? TWO_SIDED_PURCHASE_SCHEMA : PURCHASE_STATE_SCHEMA);
+    if (checksBoth
+      && !db.prepare("PRAGMA table_info(operations)").all().some(column => column.name === "vet_operation_id")) {
+      db.exec("ALTER TABLE operations ADD COLUMN vet_operation_id TEXT");
+    }
+    if (begin) db.exec("COMMIT");
+    if (fresh) { db.prepare("VACUUM INTO ?").run(file); db = own(new DatabaseSync(file)); }
+    if (begin) db.exec(pragmas);
     const store = createSqlitePurchaseStore(), coordinates = createCoordinateStore({ db });
     const accounts = createLocalPurchaseAccount({ db, store, wallet: buyerAddress });
     const handoffSecret = obtainHandoffSecret({ directory, db });
@@ -302,7 +342,7 @@ export async function composeBuyer({ configPath, input, approval, stopped }) {
     if (typeof inputs.close === "function") own(inputs);
     const keys = Reflect.ownKeys(inputs);
     if (keys.length !== PROTOCOL_INPUT_KEYS.length || keys.some((key, index) => key !== PROTOCOL_INPUT_KEYS[index])) refuse("driver_input_missing");
-    const adapters = paidAdapters({ session, owner, approval, stopped, db });
+    const { walletFactoryForVet, ...adapters } = paidAdapters({ session, owner, approval, stopped, db });
     const admission = { binding: session.binding, currentLocal: owner.currentLocal };
     const feeChain = recordingChain(createDemosPublicChainReader({ rpcUrl: chainRpcOrigin, network: "testnet", pinnedIdentity }));
     const chain = recordingChain(inputs.sourceCapability.chainReader(), feeChain);
@@ -318,15 +358,47 @@ export async function composeBuyer({ configPath, input, approval, stopped }) {
       effectBoundary: session.effectBoundary, delegatedCommandsFor });
     const nativeDemDelivery = deliveryFor(inputs, session, walletAgreement, listing);
     const common = { admission, db, ops, coordinates, store, stopped, chain, feeCeilingOs };
+    let selected, controller;
+    if (checksBoth) {
+      const { composeBuyerTwoSided } = await import("../packages/dacs-client/src/host/two-sided-composition.mjs");
+      const { createDemosChainReader } = await import("../packages/dacs-client/src/dacs/chain.mjs");
+      // The public fee reader deliberately omits identity links. Keep its pinned fee methods.
+      const vetChain = recordingChain(createDemosChainReader({ rpcUrl: chainRpcOrigin, network: "testnet", pinnedIdentity }), feeChain);
+      // Switch-only input from the local release and buyer host. Never copy the purchase request.
+      const { recipes, leaseMs, clockUncertaintyMs, maxFutureSkewMs, finalResultFrom, signing,
+        evidenceChain, vetFeeCeilingOs, maxEncodedWriteBytes } = twoSided ?? {};
+      controller = new AbortController();
+      selected = await composeBuyerTwoSided({
+        recipes, directory, leaseMs, clockUncertaintyMs, maxFutureSkewMs, finalResultFrom, signing, evidenceChain,
+        db, store, ops, journal, now: Date.now, accountId: accounts.accountId, chain: vetChain, paymentChain: chain, networkName: "testnet",
+        claimsKey: address => transferClaimsKey(inputs.sourceCapability.pins, address), currentProfile: session.binding.profile,
+        credentialAges: createAgeSettingStore({ db, accountId: accounts.accountId }).read,
+        walletAgreement, walletFactoryForVet, vetFeeCeilingOs, maxEncodedWriteBytes, delegatedCommandsFor,
+        signal: controller.signal, protocolFor: () => protocolPurchases,
+      });
+      own(selected);
+    }
     const protocolPurchases = createProtocolPurchases({ ...common, buyerAccess: inputs.buyerAccess,
       receiptFeeCeilings: inputs.receiptFeeCeilings, buyerMandateCapOs: inputs.buyerMandateCapOs, listingVerifier: verifier,
-      service, dacsProtocol: { walletAgreement, nativeSellerCommitment: inputs.nativeSellerCommitment,
+      service, dacsProtocol: { ...(selected && { twoSidedVet: selected.twoSidedVet }), walletAgreement, nativeSellerCommitment: inputs.nativeSellerCommitment,
         nativeAgreementPayment: inputs.sourceCapability, nativePaymentEvidence: inputs.nativePaymentEvidence,
         sellerTransport, demDeliveryContext: inputs.demDeliveryContext, nativeDemDelivery } });
+    if (selected) {
+      if (typeof protocolPurchases.vetClientFor !== "function") refuse("two_sided_replies_required");
+      const catchUp = selected.startCatchUp();
+      closers.push(() => { controller.abort(); catchUp.stop(); });
+    }
     const challenges = createPurchaseChallenges({ db, store, origin: hostInputs.config.publicOrigin,
       purpose: hostInputs.purposes.APPROVE_PURCHASE, ttlMs: PURCHASE_CHALLENGE_TTL_MS });
+    // Use the same capability test as createPurchaseService. TP-1 keeps its existing inputs.
+    const purchaseChecks = selected ? selected.purchaseChecks : typeof protocolPurchases.vetStep === "function" ? composePurchaseChecks({
+      db, store, ops, journal, now: Date.now, accountId: accounts.accountId, chain: feeChain, networkName: "testnet",
+      claimsKey: address => transferClaimsKey(inputs.sourceCapability.pins, address), currentProfile: session.binding.profile,
+      credentialAges: createAgeSettingStore({ db, accountId: accounts.accountId }).read,
+    }).purchaseChecks : null;
     const purchaseService = createPurchaseService({ ...common, config: hostInputs.config, accounts, verifier, challenges,
-      protocol: protocolPurchases, purposes: hostInputs.purposes });
+      protocol: protocolPurchases, purposes: hostInputs.purposes, ...(checksBoth && { paymentInclusionMarginMs }),
+      ...(purchaseChecks && { purchaseChecks, networkName: "testnet" }) });
     const purchase = { sellerOrigin: input.sellerOrigin, purchaseService, protocolPurchases, wallet: adapters.walletForCall,
       chain, listing, accountId: accounts.accountId, handoffTokenFor: ops.handoffTokenFor, authorizePaidSend: adapters.authorizeForCall };
     return { purchase, feeChain, session, owner, journal, ...adapters, close };
@@ -397,7 +469,7 @@ async function main() {
 if (process.argv[1] === fileURLToPath(import.meta.url)) await main().catch(error => {
   const name = error.code ?? error.message;
   const code = /^[a-z][a-z0-9_]{0,80}$/.test(name) ? name : "driver_failed";
-  process.stderr.write(code + "\n");
+  process.stderr.write((code === "previous_purchase_open" || code === "payment_margin_unmeasured" ? error.message : code) + "\n");
   emit({ event: "error", code });
   // Something in the installed libraries can set process.exitCode back to 0 after this point, so the code is set as the process exits.
   process.once("exit", () => { process.exitCode = code === "driver_input_invalid" ? 2 : 1; });

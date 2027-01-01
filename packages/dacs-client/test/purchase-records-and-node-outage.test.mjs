@@ -118,7 +118,9 @@ test('a payment record whose transaction number was used by another send after i
 for (const [name, wallet, build, code] of [
   ...Object.entries(KINDS).flatMap(([kind, [wallet, build]]) => [
     [`${kind} one byte over 24 KiB`, wallet, (w) => ofBytes(w, build, BYTE_LIMIT + 1), 'artifact-bound'],
-    [`${kind} with text that is not ASCII`, wallet, (w) => build(w, 'é'), 'non-ascii-held'],
+    [`${kind} with text that is not ASCII`, wallet, kind === 'a payment record'
+      ? (w) => paymentRecord(w, { change: (record) => { record.paymentAmount.currency += 'é'; } })
+      : (w) => build(w, 'é'), 'non-ascii-held'],
   ]),
   ...Object.entries({
     'of another phase': { change: (record) => { record.phase = 'pay-x402'; } },
@@ -127,6 +129,7 @@ for (const [name, wallet, build, code] of [
     'that names another signer': { signer: `did:demos:agent:${'d'.repeat(64)}` },
     'signed with another key': { otherKey: true },
     'with an extra field': { change: (record) => { record.note = 'TEST'; } },
+    'with a malformed payment amount': { change: (record) => { record.paymentAmount.amount += 'é'; } },
   }).map(([difference, options]) => [`a payment record ${difference}`, sellerWallet, (w) => paymentRecord(w, options), 'invalid']),
 ]) {
   test(`${name} is refused before any approval, signature or send`, async (t) => {
