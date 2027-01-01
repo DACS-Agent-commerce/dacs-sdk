@@ -6,7 +6,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { RawJsonAdmissionError, admitRawJson } from '@kynesyslabs/dacs';
 import { activeRig } from '@kynesyslabs/dacs/rig';
-import { rememberNetwork } from '@kynesyslabs/dacs/wire';
+import { TP1_PROFILE_REVISION, rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { KitOperationGuardError, assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { withAdmittedTlsConnection } from './public-tls.mjs';
 import { PUBLIC_TLS_DEPENDENCIES } from './public-tls-dependencies.mjs';
@@ -49,6 +49,27 @@ class DirectoryHintError extends Error {
 }
 
 const matches = (pattern, value) => typeof value === 'string' && pattern.test(value);
+
+// The names of settings for a source of trust, compared without case, `-` and `_`.
+const plainName = (name) => name.replace(/[-_]/g, '').toLowerCase();
+const AUTHORITY_NAMES = new Set([
+  'trustedNode', 'trustedBlock', 'trustRoot', 'trustRoots', 'trustSource',
+].map(plainName));
+
+// Whether a member of `value`, at any depth, has such a name. Only member names count, never text.
+// The client and the seller package each hold this list and function; test/fixtures/directory-authority-names.json tests both.
+function namesAuthority(value) {
+  const open = [value];
+  while (open.length > 0) {
+    const next = open.pop();
+    if (next === null || typeof next !== 'object') continue;
+    for (const [name, member] of Object.entries(next)) {
+      if (AUTHORITY_NAMES.has(plainName(name))) return true;
+      open.push(member);
+    }
+  }
+  return false;
+}
 
 // The trimmed name, cut to the longest prefix of whole code points that fits MAX_DISPLAY_NAME_UNITS.
 function shortDisplayName(displayName) {
@@ -132,7 +153,7 @@ function exchange(socket, signal, { url, body }, record) {
 }
 
 // The outcome of a whole answer: 200 with `ok: true` is registered and the Directory's exact already-registered 403 is done.
-// Raw JSON admission runs before any member is read.
+// Raw JSON admission runs before any member is read. In the two-sided build an answer that names a source of trust is neither.
 function interpret({ status, bytes }) {
   if (status !== 200 && status !== 403) throw new DirectoryHintError('status', { status });
   let value;
@@ -141,6 +162,7 @@ function interpret({ status, bytes }) {
     throw error;
   }
   const record = value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (TP1_PROFILE_REVISION !== 'TP-1' && namesAuthority(value)) throw new DirectoryHintError('response-shape', { status });
   if (status === 200) {
     if (record && value.ok === true) return { outcome: 'registered', status };
     throw new DirectoryHintError('response-shape', { status });

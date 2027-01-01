@@ -107,7 +107,8 @@ export function deliverySaved() {
 
 export function pendingDelivery(session) {
   const work = session?.nativeEvidenceWork;
-  if (!owesPaymentEvidence(session) || !session.deliveryReady || work.nativeReceipt) return null;
+  // A delivery is named only with the receipt of its saved record.
+  if (!owesPaymentEvidence(session) || !session.deliveryReady?.anchorReceipt || work.nativeReceipt) return null;
   const { fulfilmentId, logicalAddress, contentHash, anchorReceipt, evidenceHash, deliveryBinding, substrate } = session.deliveryReady;
   return { status: 'held', reason: 'payment_evidence_pending', evidenceAddress: work.address, evidenceHash: work.intake.evidenceHash,
     deliveredEvidencePending: { settlementId: work.intake.settlementId, delivery: { status: 'delivery-ready',

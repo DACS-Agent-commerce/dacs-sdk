@@ -529,6 +529,7 @@ export const WEIGHTS = {
     "withheld-vet.test.mjs": 6,
     "write-ceiling-agreement.test.mjs": 1.2,
     "write-exclusion-window.test.mjs": 2.1,
+    "seller-share-inputs.test.mjs": 4,
     // Files both lines timed carry the larger of the two weights.
     // One local run, rounded up: one case asks a failing first question again until its real 240 seconds are over.
     // The first weight is one local run; the other two are estimates from ordinary-order-as-before.test.mjs.

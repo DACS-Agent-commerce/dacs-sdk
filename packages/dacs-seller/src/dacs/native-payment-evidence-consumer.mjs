@@ -174,6 +174,7 @@ export function createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability =
           evidenceMode: source ? 'explicit-pinned-source; one-node-included-view; not-independent-finality' : 'simulated-fixture; one-node-included-view; not-independent-finality' };
       } catch (error) { return { disposition: 'indeterminate', nativeReadStatus: error.code ?? 'error',
         ...(error.observation === 'name-index-miss' && error.connectionId ? { connectionId: error.connectionId } : {}),
+        ...(error.createdByAnother === true ? { createdByAnother: true } : {}),
         ...(error.code ? { code:error.code } : {}), ...(NATIVE_READ_MISSES.includes(error.observation)?{nativeObservation:error.observation}:{}), reason: String(error.message).slice(0,240) }; }
     } });
   capabilities.add(capability);

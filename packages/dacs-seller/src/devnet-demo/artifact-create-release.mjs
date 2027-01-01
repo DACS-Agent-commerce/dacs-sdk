@@ -1,4 +1,6 @@
-import { storageWriteAccountNonce } from './storage-write-recovery.mjs';
+import { activeRig } from '@kynesyslabs/dacs/rig';
+import { boundedResolutionValue, resolveWithDeadline } from '../util/bounded-resolution.mjs';
+import { rpcEnvelope, storageWriteAccountNonce } from './storage-write-recovery.mjs';
 import { checkReleasedApproval } from './job-create-continuation.mjs';
 import { MAX_LISTING_CREATES, RELEASE_NOT_ALLOWED } from './retained-create-recovery.mjs';
 import { deliverySweep } from './delivery-sweep.mjs';
@@ -17,6 +19,19 @@ export const nonceAnswer=(value)=>{
   const exact=Object.keys(value).length===2 && Number.isSafeInteger(value.nonce) && value.nonce>=0 && Number.isSafeInteger(value.blockHeight) && value.blockHeight>=0;
   return {nonce:exact?value.nonce:null,blockHeight:exact?value.blockHeight:null};
 };
+/** The account nonce of `owner`, read through `source` as { nonce, blockHeight }. Rejects `indeterminate` when it cannot be read. */
+export async function readAccountNonce(source,owner) {
+  let response;
+  try {
+    response=boundedResolutionValue(await resolveWithDeadline(limits=>source.readRpc('/',{method:'nodeCall',params:[{message:'getAddressNonce',data:{address:owner}}]},limits),NONCE_READ_LIMITS),
+      {...NONCE_READ_LIMITS,maxValues:64,maxDepth:8,maxListEntries:16});
+  } catch(cause) {
+    throw Object.assign(new Error(`seller nonce read failed or exceeded its deadline: ${cause.message}`,{cause}),{code:'indeterminate'});
+  }
+  const snapshot=nonceAnswer(response?.response);
+  if(!rpcEnvelope(response,200,activeRig()?extra=>extra===null || extra==='':null) || snapshot.nonce===null) fail('indeterminate','seller nonce is unavailable');
+  return snapshot;
+}
 // The search of the wallet's history for the transaction that used a lost CREATE's nonce: rows of a page, pages, and the time for all.
 export const RELEASE_SEARCH=Object.freeze({limit:20,pages:25,timeoutMs:60_000});
 // Only the CREATE's own proof can release it. A record naming another transaction keeps it held.
@@ -44,6 +59,17 @@ export const endedByNumber=(answer)=>answer?.disposition==='failed' && answer.re
     }
     await keepReason(hash,projection,reason);
     return observed;
+  }
+
+  // Whether the replacement of `supersedes`, whose full proof was read just before, may take the number after `current`. It takes the
+  // original number while that is next. A used number proves nothing by itself: after the proof the replacement takes the next number
+  // only when the wallet's history names a transaction other than the ended CREATEs at the original one.
+  export async function requireReplacementNumber(supersedes,current,transactionAt) {
+    const priorNonce=supersedes?.transaction.content.nonce;
+    if(!supersedes || current+1===priorNonce) return;
+    if(deliverySweep.needsOriginalNumber()) fail('indeterminate','the delivery write needs its original account number');
+    const user=current<priorNonce?null:await transactionAt(priorNonce).catch(cause=>{throw Object.assign(new Error('the wallet history does not show which transaction used the released account number',{cause}),{code:'indeterminate'});});
+    if(user?.status!=='found'||[...(supersedes.earlier??[]),supersedes.hash].includes(user.hash)) fail('indeterminate','the released account number is no longer next');
   }
 
   // Proves for every CREATE a replacement supersedes, by its own hash, that it can never run: right before the replacement is prepared

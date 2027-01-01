@@ -5,6 +5,8 @@ import { OperationError } from '../operations.mjs';
 import { claimForAddress } from '../dacs/demos-claims.mjs';
 
 const capabilities=new WeakSet();
+// capability -> the seller agent's own reader of verified, saved payments (keepPaidJobs).
+const paidJobs=new WeakMap();
 const claimOrNull=(wallet)=>{try{return claimForAddress(wallet);}catch{return null;}};
 
 // buyerLookupReady is false until the operator's purchase store is attached:
@@ -48,7 +50,7 @@ export function createOperatorBuyerAccess({openBuyerAccess,custodyBuyer,custodyS
     // including open admission: no wallet acts for another buyer's job.
     const buyer=retainedBuyer(jobId);
     if(!buyer||claimOrNull(wallet)!==buyer)refuse();
-    if(!allowsWallet(wallet)&&paymentObserved(jobId)!==true)refuse();
+    if(!allowsWallet(wallet)&&paymentObserved(jobId)!==true&&paidJobs.get(capability)?.(jobId)!==true)refuse();
   },jobAccess(jobId){
     // 'open'; 'custody' (the custody buyer's job); 'outside' (any other or no
     // retained buyer, paid or not); 'unknown' (the lookup is not attached yet).
@@ -61,6 +63,12 @@ export function createOperatorBuyerAccess({openBuyerAccess,custodyBuyer,custodyS
     return allowsWallet(wallet)?null:'This buyer is outside closed access. Payment was already observed. Approve this exact seller transaction manually to continue delivery.';
   }});
   capabilities.add(capability);return capability;
+}
+
+// The seller agent's reader of the orders whose payment it verified and saved: isPaid(jobId) is synchronous and answers
+// true only for those. A paid order keeps its retained buyer's access after that buyer's admission ended.
+export function keepPaidJobs(access,isPaid){
+  if(access!==null)paidJobs.set(operatorBuyerAccessConfig(access),isPaid);
 }
 
 // Returns the constructed capability unchanged (null stays null); throws

@@ -107,7 +107,11 @@ export function sellerRecordsPurchaseResolver({sessionOf,buyerAccess,now,observe
       buyerAddress=addressForClaim(buyer);
       if(buyerAddress!==addressForClaim(presented))return false;
     } catch { return false; }
-    if(!buyerAccess().allowsWallet(buyerAddress))return false;
+    // Outside closed access only a paid order goes on: the access knows its saved payment, and the reading below must verify it again.
+    // An access object that cannot answer for a job refuses every order outside closed access.
+    const access=buyerAccess(),outside=!access.allowsWallet(buyerAddress);
+    if(outside&&typeof access.assertSellerWallet!=='function')return false;
+    if(outside)try{access.assertSellerWallet(buyerAddress,jobId);}catch(error){if(error?.code==='buyer_access_closed')return false;throw error;}
     const ref=agreement?.listingRef,price=agreement?.terms?.price,amount=price?.currency==='DEM'?demOs(price.amount):null;
     const binding=agreementBinding(session.agreementSignedProjection);
     const projection={jobId:session.jobId,seller:party('seller'),buyer,listingPin:ref?{listingId:ref.listingId,version:ref.version,contentHash:ref.contentHash}:null,
@@ -120,6 +124,7 @@ export function sellerRecordsPurchaseResolver({sessionOf,buyerAccess,now,observe
     if((session.agreement??null)===null&&(session.commitment??null)===null&&typeof projection.agreementHash==='string')
       return Object.assign(projection,{paymentObserved:false});
     const payment=await freshPaymentReading(observePayment,projection,session.agreement,now);
+    if(outside&&payment?.observed===false)return false;
     Object.assign(projection,{paymentObserved:payment?.observed??null,paymentTxRef:payment?.txRef??null});
     return projection;
   };

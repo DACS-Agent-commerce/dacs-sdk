@@ -33,6 +33,7 @@ function requestFields(bytes) {
       key = string;
       if (stack.length === 1 && (key === 'claim' || key === 'capability')) name = key;
       if (key === 'jobId') {
+        if (stack.length === 1) name = 'reply';
         if (stack.length === 2 && (stack[1] === 'scope' || stack[1] === 'body')) name = stack[1];
         if (stack.length === 3 && stack[1] === 'delegation' && stack[2] === 'payload') name = 'delegation';
       }
@@ -47,7 +48,7 @@ function requestFields(bytes) {
     key = null;
     name = null;
   }
-  if (!fields.scope) return null;
+  if (!fields.scope && !fields.reply) return null;
   try { JSON.parse(text); } catch { return null; }
   return fields;
 }
@@ -57,19 +58,20 @@ function requestFields(bytes) {
 export function createJobLook({ db, now }, paths) {
   let byDigest, byStart;
   return (rawBody, path) => {
-    const command = path === paths.commands;
-    if (!command && path !== paths.bootstrap && path !== paths.identity) return null;
+    // A reply names its job beside the capability; a command names it in its scope and body.
+    const reply = path === paths.replies, command = path === paths.commands;
+    if (!command && !reply && path !== paths.bootstrap && path !== paths.identity) return null;
     if (!(rawBody instanceof Uint8Array) || rawBody.byteLength === 0) return null;
     const fields = requestFields(rawBody);
-    if (!fields?.scope) return null;
-    const jobId = fields.scope;
-    if (!command) {
+    const jobId = reply ? fields?.reply : fields?.scope;
+    if (!jobId) return null;
+    if (!command && !reply) {
       if (fields.capability !== undefined || !CLAIM.test(fields.claim)) return null;
       byStart ??= db.prepare(`SELECT 1 FROM seller_delegated_keys
         WHERE jobId = ? AND claim = ? AND status = 'live' AND generation = 0 AND expiresAt > ?`);
       return byStart.get(jobId, fields.claim, now()) ? { jobId, stage: 'started' } : null;
     }
-    if (!CAPABILITY.test(fields.capability) || fields.body !== jobId || fields.delegation !== jobId) return null;
+    if (!CAPABILITY.test(fields.capability) || (command && fields.body !== jobId) || fields.delegation !== jobId) return null;
     const digest = createHash('sha256').update(fields.capability, 'utf8').digest('hex');
     byDigest ??= db.prepare(`SELECT c.jobId, c.agreementHash, c.expiresAt, c.delegation_expires_at
       FROM seller_delegated_capabilities c JOIN seller_delegated_keys k ON k.jobId = c.jobId AND k.generation = c.generation
@@ -181,25 +183,35 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
     }
   };
 
-  const take = (rawBody, path) => {
+  // Only an order saved as two-sided shares its running command; an ordinary order, or one whose profile cannot be read, does not.
+  const savedTwoSided = (twoSidedCommand, jobId) => {
+    try { return twoSidedCommand(jobId) === true; } catch { return false; }
+  };
+
+  const take = (rawBody, path, twoSidedCommand = null) => {
     const job = known(rawBody, path);
     const total = job === null ? general : totals[job.stage];
+    // A run that started before the signature keeps its entry when the order becomes signed, so its repeat still finds it.
+    const command = (job?.stage === 'open' || job?.stage === 'signed') && twoSidedCommand !== null;
     let entry = null, overflow = null;
     if (job === null) {
       const time = now();
       if (time - windowStart >= windowMs) { windowStart = time; requests = 0; }
       if (++requests > maxRequestsPerWindow || general.active >= general.limit) return null;
     } else {
-      if (total && total.active >= total.limit) return null;
       entry = entryFor(job);
       if (!entry) return null;
       overflow = entry.overflow;
-      if (entry.active >= entry.atOnce || (overflow && overflow.active >= overflow.atOnce)) return null;
+      // Only a run that passed the capability and session checks can share. Each
+      // arrival still spends its rate allowance and faces the same checks again.
+      const joining = command && entry.commands?.some(bytes => bytes.equals(rawBody)) && savedTwoSided(twoSidedCommand, job.jobId);
+      if (!joining && ((total && total.active >= total.limit) || entry.active >= entry.atOnce || (overflow && overflow.active >= overflow.atOnce))) return null;
       const needed = [entry.requests];
       if (overflow) needed.push(overflow.requests);
       if (job.stage === 'started') needed.push(started);
       if (!needed.every((one) => one.ready())) return null;
       for (const one of needed) one.draw();
+      if (joining) return Object.freeze({ end() {} });
       entry.pool.idle.delete(job.jobId);
       entry.pool.entries.set(job.jobId, entry);
       entry.active++;
@@ -207,7 +219,16 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
     }
     if (total) total.active++;
     let ended = false;
+    // An order's first command saves its kind only while it runs. So every command names its run here, and `savedTwoSided`
+    // decides when an equal one arrives.
+    const shareCommand = id => {
+      if (ended || id !== job.jobId) return;
+      const bytes = Buffer.from(rawBody);
+      (entry.commands ??= []).push(bytes);
+      return () => { entry.commands = entry.commands.filter(item => item !== bytes); };
+    };
     return Object.freeze({
+      ...(command && { shareCommand }),
       end() {
         if (ended) return;
         ended = true;

@@ -153,7 +153,7 @@ function createApprovalAttempt(approve, diagnostics, stopped, clock) {
   const outcomeOf = (attempt, result, request) => !attempt.sent
     ? (attempt.left || vetKeyAsked(attempt, request) ? 'unknown' : 'released')
     : result?.data?.writeProof?.disposition === 'included' || result?.error?.code === 'broadcast_rejected' ? 'spent' : 'unknown';
-  const newAttempt = (authorize, mode = null) => ({ sent: false, asked: false, left: false, closing: false, requests: [], approved: [], authorize, withdrawn: null, mode, capture: null, hold: null, holdUsed: false });
+  const newAttempt = (authorize, mode = null) => ({ sent: false, asked: false, left: false, closing: false, requests: [], approved: [], keyChecks: [], authorize, withdrawn: null, mode, capture: null, hold: null, holdUsed: false });
   async function settleAttempt(attempt, result) {
     for (const request of attempt.requests.splice(0)) {
       try { await approve.settle(request, outcomeOf(attempt, result, request)); } catch (error) { reportDiagnostic(diagnostics, error); }
@@ -209,7 +209,7 @@ function createApprovalAttempt(approve, diagnostics, stopped, clock) {
       if (attempt?.mode === HOLD) return answerFromHold(attempt, request);
       return ask(request);
     },
-    signingCheck: ({ phase, nonce, referenceBlock }) => {
+    signingCheck: ({ phase, nonce, referenceBlock, keyUnused }) => {
       const attempt = scope.getStore();
       if (phase === 'confirmTx' && attempt?.asked) attempt.left = true;
       if (TRANSMISSION_STAGES.includes(phase)) return;
@@ -226,7 +226,7 @@ function createApprovalAttempt(approve, diagnostics, stopped, clock) {
         attempt.withdrawn = 'because its approval expired';
         throw new OperationError('approval_ask_expired', 'the approval expired before signing');
       }
-      if (attempt && phase === 'sign') attempt.signing = true;
+      if (attempt && phase === 'sign') { attempt.signing = true; attempt.keyChecks.push(keyUnused); }
     },
     issuing(value) {
       if (value?.stage === 'broadcast-started') { const attempt = scope.getStore(); if (attempt) attempt.sent = true; }

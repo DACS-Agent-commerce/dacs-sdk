@@ -4,6 +4,7 @@
 // on in this host, under the agent's job lock and its own wire attempt, and stores its outcome there; a later command reads it back.
 // A command that comes while its own payment runs waits for it within the same limit, before its request is opened: every check of
 // that request is made after the wait. It then only reads what the payment stored; it never starts or recovers the work.
+import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, inspectWireOperation } from '@kynesyslabs/dacs/wire';
 import { refusalIdentity, writeDiagnosticLine } from '../seller-diagnostics.mjs';
 import { watchDelivery, pendingDelivery } from './payment-phase.mjs';
@@ -22,10 +23,37 @@ export const SELLER_BACKGROUND_PAYMENTS_MAX = 8;
 export const PAYMENT_IN_PROGRESS = Object.freeze({ status: 'held', reason: 'payment_in_progress' });
 // Progress is a projection of the durable job for this exact payment. No route or journal is opened.
 export function paymentProgress(agent, jobId, body) {
-  const session = agent.durableSessionOf?.(jobId), work = session?.nativeEvidenceWork;
+  const session = agent?.durableSessionOf?.(jobId), work = session?.nativeEvidenceWork;
   if (!work || work.txHash !== paymentTxHash(body.txHash) || work.payerPayingKey !== body.payerPayingKey) return PAYMENT_IN_PROGRESS;
   if (work.deliveryFirst === true && work.evidenceDiffers) return { status: 'held', reason: 'payment_evidence_differs', evidenceAddress: work.address, evidenceHash: work.intake.evidenceHash };
   return pendingDelivery(session) ?? PAYMENT_IN_PROGRESS;
+}
+// A sweep can finish a saved delivery after its wire attempt ended. The lookup verifies all its sources before use.
+export function savedPaymentOutcome(agent, jobId) {
+  const session = agent.durableSessionOf?.(jobId), work = session?.nativeEvidenceWork, ready = session?.deliveryReady;
+  if (!work?.deliveryFirst || !work.nativeReceipt || !ready?.anchorReceipt || work.evidenceDiffers || !work.publicSignedProjectionJson) return null;
+  const evidence = session.deliveryEvidenceWork;
+  if ((work.deliveryEvidenceRequired || evidence) && !evidence?.receipt) return null;
+  const { fulfilmentId, logicalAddress, contentHash, anchorReceipt, evidenceHash, deliveryBinding, substrate } = ready;
+  const delivery = { fulfilmentId, logicalAddress, contentHash, anchorReceipt, evidenceHash, deliveryBinding, substrate,
+    ...(evidence ? { status: 'delivered', evidencePublication: 'native-read-back', evidenceReceipt: evidence.receipt,
+      evidenceRef: { anchor: { kind: 'storage-program', locator: evidence.address }, contentHash: evidenceHash, signer: agent.claim } }
+      : { status: 'delivery-ready', evidencePublication: 'deferred-to-explicit-sdk-finaliser' }) };
+  return { status: 200, text: JSON.stringify({ status: 'payment-evidenced', settlementId: work.intake.settlementId,
+    evidenceAddress: work.address, evidenceHash: work.intake.evidenceHash, anchorReceipt: work.nativeReceipt,
+    signedProjection: JSON.parse(work.publicSignedProjectionJson), anchorAttempts: work.anchorAttempts,
+    finality: 'one-node-included-view-not-independent', delivery }) };
+}
+/** The early answer as its saved payment and delivery give it now. It stays true while only the delivery's evidence is awaited. */
+export function rebuiltEarlyAnswer(agent, jobId, body) {
+  const session = agent.durableSessionOf(jobId), work = session?.nativeEvidenceWork;
+  return paymentProgress({ durableSessionOf: () => work && { ...session, nativeEvidenceWork: { ...work, nativeReceipt: undefined } } }, jobId, body);
+}
+/** Whether two early answers name the same payment and delivery. The signed CREATE is only a hint: either may lack it, but two must be equal. */
+export function sameEarlyAnswer(saved, rebuilt) {
+  const [a, b] = [saved, rebuilt].map(({ publicSignedCreates: texts, ...answer }) => ({ answer: canonicalize(answer),
+    creates: texts && canonicalize(Object.fromEntries(Object.entries(texts).map(([address, text]) => [address, JSON.parse(text)]))) }));
+  return a.answer === b.answer && (!a.creates || !b.creates || a.creates === b.creates);
 }
 /** Whether a payment answer is the one above. */
 export const isPaymentInProgress = (answer) => answer?.status === PAYMENT_IN_PROGRESS.status && answer.reason === PAYMENT_IN_PROGRESS.reason;

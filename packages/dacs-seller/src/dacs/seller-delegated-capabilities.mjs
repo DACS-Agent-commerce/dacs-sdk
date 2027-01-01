@@ -87,6 +87,8 @@ const mintScopeProblem = (scope) => !exactKeys(scope, MINT_SCOPE_KEYS) || !isCla
  *   copy of the presentation bytes an unexpired capability of the live generation stores.
  * - `bindDelegatedAgreement({ jobId, capabilityDigest, agreementHash, expectedGeneration, lease })` -> `{ agreementHash, generation }`:
  *   binds the Agreement once; the same hash again returns the stored pair, and another hash is a conflict.
+ * - `readCapabilityJob(digest, { includeEnded })` -> `{ jobId, stage } | null`: identifies a purchase for request limits. Only an
+ *   opted-in lookup includes ended codes with a signed agreement in the live generation.
  * - `readBootstrapDelegation({ jobId, nonce, lease })` -> `{ delegationHash, delegationExpiresAt, consumed }`: the delegation that the
  *   completed bootstrap answer of the nonce's challenge use stored, and whether that nonce is consumed.
  * `capabilityDigest` is the session store's `delegatedDigest` of the capability's UTF-8 bytes.
@@ -185,6 +187,16 @@ export function sellerCapabilityStore(internals) {
     return row === undefined ? conflict() : { ...row, scope: storedJson(row.scope) };
   };
   const liveGeneration = (session, row) => session?.status === 'live' && session.generation === row.generation;
+  const capabilityJobOf = db.prepare('SELECT jobId, generation, expiresAt, delegation_expires_at, agreementHash FROM seller_delegated_capabilities WHERE capabilityDigest = ?');
+  const readCapabilityJob = (digest, { includeEnded = false } = {}) => {
+    if (!isHash(digest)) return null;
+    const row = capabilityJobOf.get(digest);
+    if (row === undefined) return null;
+    const time = now(), ended = row.expiresAt <= time || row.delegation_expires_at <= time;
+    if (ended && (!includeEnded || row.agreementHash === null)) return null;
+    if (!liveGeneration(internals.readSession(row.jobId), row)) return null;
+    return Object.freeze({ jobId: row.jobId, stage: ended ? 'ended' : row.agreementHash === null ? 'open' : 'signed' });
+  };
   const assertUnexpired = (row) => { const time = now(); if (row.expiresAt <= time || row.delegation_expires_at <= time) capabilityExpired(); };
   const presentationIntact = (row) => sha256Hex(row.presentationBytes) === row.scope.identityPresentationHash && presentationNonce(row.presentationBytes) === row.nonce;
 
@@ -250,5 +262,5 @@ export function sellerCapabilityStore(internals) {
     });
   };
 
-  return Object.freeze({ mintCapability, requireDelegatedCapability, requirePaymentReadback, readIdentityPresentation, bindDelegatedAgreement, readBootstrapDelegation });
+  return Object.freeze({ mintCapability, readCapabilityJob, requireDelegatedCapability, requirePaymentReadback, readIdentityPresentation, bindDelegatedAgreement, readBootstrapDelegation });
 }

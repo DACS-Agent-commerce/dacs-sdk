@@ -20,7 +20,7 @@ const PARTY_VET_NON_PASS = 'party_vet_non_pass';
  * `{ writes: 0, kept }`. `kept: 'landed'` proves both records anchored, so `provider.resolveBuyer` finishes from them and writes nothing;
  * `kept: 'refused'` proves that a CREATE can never land, and the error thrown then carries `vetWriteRefused: true`.
  */
-export function resumeContext(provider, body) {
+export function resumeContext(provider, body, { twoSided = false } = {}) {
   return async ({ admitResume = null, expectedAgreementHash, keptStart = false, ...options }) => {
     const resumable = admitResume !== null && typeof provider.resumeWithheldVet === 'function';
     let recovered, readFailure = null;
@@ -32,6 +32,7 @@ export function resumeContext(provider, body) {
     const cut = await provider.resumableBuyer(structuredClone(body), keptStart ? { ...options, keptStart } : options);
     const held = () => new SellerTransportError('operation_uncertain', 503, { cause: 'context_recovery_held' });
     if (keptStart && cut?.kept === 'refused') throw Object.assign(held(), { vetWriteRefused: true });
+    if (twoSided && cut?.again === true) return provider.resolveBuyer(structuredClone(body), options);
     const landed = keptStart && cut?.kept === 'landed';
     if (!landed && (!Number.isSafeInteger(cut?.writes) || cut.writes < 1 || cut.writes > VET_WRITES)) throw held();
     return provider.resolveBuyer(structuredClone(body), options);

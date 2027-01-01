@@ -9,7 +9,7 @@
 import { createHash, createPrivateKey, createPublicKey, sign as signEd25519 } from 'node:crypto';
 import { dirname, isAbsolute } from 'node:path';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, assertTp1Authority, assertTp1Binding, discoverySigningBytes, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, savedOrderKind, assertTp1Authority, assertTp1Binding, discoverySigningBytes, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
 import { loadDacsSecretV1 } from '@kynesyslabs/dacs-node/secrets';
 import { assertAnswerPurpose, assertClosedRefusalBody } from './dacs/answer-body-check.mjs';
 import { matchesCommandRefusal } from './dacs/delegated-answer.mjs';
@@ -34,10 +34,9 @@ const DELEGATED_REFUSAL = 'delegated-refusal';
 const READ_ONLY_PURPOSES = Object.freeze(['discovery', 'read-answer', 'refusal', 'payment-progress', DELEGATED_REFUSAL, SESSION_ANSWER]);
 /** The domain of a session route answer's signing bytes: this text, then the canonical JSON of its ten signed members. */
 export const SESSION_ANSWER_DOMAIN = 'dacs-session-answer:v1:';
-// The three session routes whose answers the session-answer purpose signs, as the delegated session store records them, and the
-// commands route, where it signs a payment answer only (assertPaymentAnswer).
+// Session answers use the read-only role. The commands path is restricted to payment answers.
 const COMMANDS_PATH = '/dacs/v1/sessions/commands';
-const SESSION_ANSWER_PATHS = Object.freeze(['/dacs/v1/sessions/begin', '/dacs/v1/sessions/bootstrap', '/dacs/v1/sessions/identity', COMMANDS_PATH]);
+const SESSION_ANSWER_PATHS = Object.freeze(['/dacs/v1/sessions/begin', '/dacs/v1/sessions/bootstrap', '/dacs/v1/sessions/identity', COMMANDS_PATH, '/dacs/v1/sessions/replies']);
 const SESSION_ANSWER_FIELDS = ['bodyHash', 'endpoint', 'expiresAt', 'issuedAt', 'path', 'requestHash', 'requestId', 'seller', 'status', 'version'];
 const SESSION_EVIDENCE_FIELDS = ['buyer', 'endpoint', 'expiresAt', 'issuedAt', 'jobId', 'path', 'requestBytes', 'requestId', 'status'];
 const JOURNAL_DOMAIN_BYTES = Buffer.from(SELLER_STATE_SIGNING_DOMAIN);
@@ -247,7 +246,9 @@ function assertReadOnlyBytes(scope, bytes) {
   if (session) return assertSessionAnswer(scope, text.slice(domain.length));
   const { payload, bytes: recomputed } = wireBytesFor(purpose, text.slice(domain.length));
   if (!Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length).equals(recomputed)) throw refusedRole('not-the-wire-bytes');
-  if (canonicalize(payload.profile) !== canonicalize(binding.profile) || payload.seller !== claim) throw refusedRole('wrong-binding-or-seller');
+  // An answer carries the profile kept for its order, which may be ordinary or an earlier known one. Discovery always names the current one.
+  const expected = discovery ? canonicalize(payload.profile) === canonicalize(binding.profile) : savedOrderKind(payload.profile, binding.profile) !== 'unreadable';
+  if (!expected || payload.seller !== claim) throw refusedRole('wrong-binding-or-seller');
   if (!discovery && !commandRefusal(scope, payload)) assertAnswerPurpose(scope, payload, refusedRole);
   return payload;
 }
@@ -297,11 +298,16 @@ function assertSigningAuthority({ purpose, binding, local, evidence }, payload) 
     if (jobId !== null && (evidence.path === '/dacs/v1/sessions/begin' || evidence.path === '/dacs/v1/sessions/identity')) {
       return wireAuthority(() => assertTp1Authority(binding, local, [payload.seller], DACS_SELLER_DISCOVERY_FORMAT));
     }
+    if (evidence.path === COMMANDS_PATH) {
+      const profile = JSON.parse(strictText(evidence.requestBytes)).delegation?.payload?.profile;
+      if (profile === undefined) throw refusedRole('not-a-payment-answer');
+      return wireAuthority(() => assertTp1Authority(binding, local, [buyer, payload.seller], jobId, profile));
+    }
     return wireAuthority(() => (jobId === null ? assertTp1Authority(binding, local, [], null) : assertTp1Authority(binding, local, [buyer, payload.seller], jobId)));
   }
   const discovery = purpose === 'discovery';
   return wireAuthority(() => assertTp1Authority(binding, local, discovery ? [payload.seller] : [payload.buyer, payload.seller],
-    discovery ? DACS_SELLER_DISCOVERY_FORMAT : payload.jobId));
+    discovery ? DACS_SELLER_DISCOVERY_FORMAT : payload.jobId, payload.profile));
 }
 
 // A discovery document that says ready lets buyers start purchases, and a session success lets a buyer start a session, so each

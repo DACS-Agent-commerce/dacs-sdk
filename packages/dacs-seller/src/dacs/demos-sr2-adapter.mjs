@@ -16,7 +16,7 @@ import {
   demosWriteEvidenceToAnchorReceipt,
 } from '@kynesyslabs/dacs';
 import { activeRig, networkIdentityDigests } from '@kynesyslabs/dacs/rig';
-import { rememberNetwork, selectedNodeEndpoint, selectedRig, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
+import { rememberNetwork, selectedNodeEndpoint, selectedRig, TP1_PROFILE_REVISION, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
 import { fetchBoundedJson, OutboundError } from '../util/http.mjs';
 import { addressForClaim, verifyDemosSignature } from './demos-claims.mjs';
 import { assertNoCallerSignatureDomain, BARE_HASH_DOMAIN, inSignatureDomainPoolGrace, signatureDomainFromNetworkInfo, transactionSignatureMessage } from './signature-domain.mjs';
@@ -202,7 +202,7 @@ export function demosSr2TxRef(receipt) {
  * the identity the shared reader observes now, `undefined` for a connection it cannot authenticate, and rejects with its own error
  * when it cannot read. An observation is only compared with `binding`; it never authorizes a record. A record whose writer is
  * `ownWriter` must carry the source's own binding exactly; a record of any other writer needs the shared tuple only. Without
- * `ownWriter` every record is held to the exact binding. A live read of the buyer's verification of this seller can also
+ * `ownWriter` every record is held to the exact binding. In the two-sided build a live read of the buyer's verification of this seller can also
  * recover a missing CREATE from history as below. It returns the authenticated projection for the subsequent receipt check.
  *
  * With an `identityRecord` and no `sourceCapability` the adapter is passive: it reads a published record over a node it neither
@@ -484,9 +484,11 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     // independently and authenticated below.
     if ((Object.hasOwn(native, 'createdByTx') || Object.hasOwn(native, 'interactionTxs'))
       && !creationProvenanceMatches(native, txHash, false)) {
-      if (typeof native.createdByTx !== 'string' || !HASH.test(native.createdByTx) ||
-          !creationProvenanceMatches(native, native.createdByTx, false)) reject('invalid', 'native creation provenance is incomplete');
-      reject('invalid', 'native creation provenance names another transaction');
+      const createdByAnother = typeof native.createdByTx === 'string' && HASH.test(native.createdByTx) &&
+        creationProvenanceMatches(native, native.createdByTx, false);
+      if (TP1_PROFILE_REVISION !== 'TP-1' && !createdByAnother) reject('invalid', 'native creation provenance is incomplete');
+      // The released profile has one text for both. The mark tells a complete answer about another transaction from an incomplete one.
+      throw Object.assign(new DemosSr2Error('invalid', 'native creation provenance names another transaction'), { createdByAnother });
     }
     const tx = await nodeCall('getTxByHash', { hash: txHash });
     if (!object(tx) || tx.status !== 'confirmed' || !integer(tx.blockNumber) || tx.blockNumber < 1) reject('indeterminate', 'transaction inclusion is not established');
@@ -612,7 +614,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
       // A caller with its own peer lookup also decides there about a program that names no CREATE.
       const peerLookup = sourceCapability && readPeerCreate && projection === undefined;
       const fromHistory = !peerLookup && projection === undefined && !Object.hasOwn(native, 'createdByTx') && !Object.hasOwn(native, 'interactionTxs')
-        && (passive || (sourceCapability !== null && saved === undefined && nativeAddress === undefined && isKept === undefined
+        && (passive || (TP1_PROFILE_REVISION !== 'TP-1' && sourceCapability !== null && saved === undefined && nativeAddress === undefined && isKept === undefined
           && expectedArtifactKind === 'CompositeVerificationRecord'
           && matchesBuyerVerification(native.data, logicalAddress, expectedWriter, ownWriter)));
       const currentProjection = peerLookup ? await readPeerCreate(native.createdByTx, native.storageAddress, readBudget.getStore().signal)

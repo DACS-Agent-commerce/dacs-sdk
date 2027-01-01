@@ -60,7 +60,7 @@ async function listingTermsFailure(config, sellerClaim, listing) {
   if (differing.length > 0 && differing[0] !== 'expectedSizeBytes') return failedCheck(LISTING, 'listing_terms_differ', differing.join(','));
   if (fromListing.expectedSizeBytes === undefined) return failedCheck(LISTING, 'listing_expected_size_mismatch', 'missing-size', { hint: 'publish-with-new-listing-id' });
   let expectedSizeBytes;
-  try { expectedSizeBytes = await resolveServiceReportSize(config, sellerClaim, listing.listingVersion, { allowUnloadedFallback: true, expectedSizeBytes: fromListing.expectedSizeBytes }); } catch (error) {
+  try { expectedSizeBytes = await resolveServiceReportSize(config, sellerClaim, listing.listingVersion, { allowUnloadedFallback: true, expectedSizeBytes: fromListing.expectedSizeBytes, identity: listing.seller.identity }); } catch (error) {
     if (['service_module_async', 'service_report_invalid'].includes(error?.code)) return failedCheck(LISTING, error.code, 'service.modulePath', RESTORE_SERVICE);
     if (error?.code === 'service_report_size_required') return failedCheck(LISTING, 'service_report_size_required', 'service.expectedSizeBytes', RESTORE_SERVICE);
     if (error?.code === 'service_report_size_mismatch') return failedCheck(LISTING, 'service_report_size_mismatch', 'service.expectedSizeBytes', { ...error.details, ...RESTORE_SERVICE });
