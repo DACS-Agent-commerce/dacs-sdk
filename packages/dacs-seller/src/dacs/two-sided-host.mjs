@@ -1,22 +1,44 @@
+import { buyerDecisionPorts, timedRequirement } from './buyer-credential-read.mjs';
+import { directedPairReader } from '../devnet-demo/agreement-context.mjs';
+import { SellerAgentError } from './seller-agent.mjs';
+import { withClosedVetWrite } from './closed-vet-write.mjs';
+export { endedVetWrite } from './closed-vet-write.mjs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import {
-  authenticateInCodeRecipeSnapshot, createFsFencedSessionStore, ed25519Verify, publicKeyFromRaw, sha256Hex,
-  pinSessionRecipeRegistrySnapshot, recoverSessionRecipeRegistrySnapshot,
-  SESSION_RECIPE_REGISTRY_SNAPSHOT_CHECKPOINT_KEY, decodeDemosAnchorReceiptProof, DACS_STANDARD_PIN,
-  DEMOS_CCI_RESPONSE_LIMITS, contentHash, readListedSocialLinks,
-} from "@kynesyslabs/dacs";
+import { authenticateInCodeRecipeSnapshot, createFsFencedSessionStore, ed25519Verify, publicKeyFromRaw, sha256Hex, vetKey, pinSessionRecipeRegistrySnapshot, recoverSessionRecipeRegistrySnapshot, SESSION_RECIPE_REGISTRY_SNAPSHOT_CHECKPOINT_KEY, CONTROL_PROVED, decidePair, evaluationDigest, ownSide, BASE_REQUIREMENT, compositeVerificationAddress, decodeDemosAnchorReceiptProof, expectedEvaluations, otherSide, possibleRequirements, signedRecord, DACS_STANDARD_PIN, DEMOS_CCI_RESPONSE_LIMITS, canonicalDemosAgentPublicKey, canonicalize, contentHash, ageLimits, inCodeDomainRecipe, readAgeSetting, readListedSocialLinks } from '@kynesyslabs/dacs';
 import { PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION, admitParticipant, expectParticipant, stillAdmitted } from '@kynesyslabs/dacs/ingress/v1';
 import { EVIDENCE_HARD_LIMITS, catchUp, paymentProgressStatus, startFor } from '@kynesyslabs/dacs/evidence';
+import { signRetainedInPass } from '../devnet-demo/wallet-signature-pass.mjs';
+import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { writeDiagnosticLine } from '../seller-diagnostics.mjs';
 import { fetchBoundedJson } from '../util/http.mjs';
+import { prepareSellerAnswer, checkAnswer } from './seller-presentation.mjs';
 import { twoSidedParts } from './two-sided-parts.mjs';
+import { isProvenUnsignedAbsence } from './native-dem-delivery-consumer.mjs';
+import { READ_PEER_CREATE } from './demos-sr2-adapter.mjs';
+import { verifyComponent } from './listing.mjs';
 import { OWN_LIST_TABLE, createOwnListStore } from './own-list-store.mjs';
 import { readSavedRequestFromDb } from './seller-saved-request.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
-import { walkReader, count } from "./two-sided-vet-ports.mjs";
+import { settledWithoutContext } from './unpaid-reservation.mjs';
+import { ownLinks, walkReader, count, credentialPorts, decisionRows } from './two-sided-vet-ports.mjs';
 
 const HOUR = 3_600_000;
 const own = Object.freeze({ base: DACS_STANDARD_PIN, revision: PHASE1_PROFILE_REVISION, modules: PHASE1_MODULE_VERSIONS });
+const providers = new WeakMap();
+
+export function bindSellerProvider(context, inputs) {
+  if (providers.has(context)) throw new TypeError('seller provider already bound');
+  providers.set(context, inputs);
+}
+
+export function sellerPairReader(context) {
+  return directedPairReader(providers.get(context)?.provider);
+}
+
+export function sellerPolicyDigest(context) {
+  return providers.get(context)?.policyDigest ?? null;
+}
 
 function buyerChecks({ db, store, admission, log }) {
   db.exec(OWN_LIST_TABLE);
@@ -325,6 +347,88 @@ async function peerCreate(recordProof, hash, storageAddress, signal) {
   return { hash: row.hash, content: row.content, signature: row.signature };
 }
 
+function counterpartyPorts({ inputs, admission, seller, signal, stored, recordProven, now }) {
+  const { reader } = inputs;
+  async function receiptOf(record, callSignal) {
+    const readSignal = callSignal ? AbortSignal.any([signal, callSignal]) : signal;
+    if (readSignal.aborted || !record?.signature?.signer) return null;
+    const { jobId, evaluatedParty } = record;
+    const row = admission().admissionRecord(jobId);
+    if (row?.seller !== seller || evaluatedParty !== seller || row.buyer !== record.signature.signer) return null;
+    const logicalAddress = compositeVerificationAddress(jobId, seller);
+    const artifactKind = 'CompositeVerificationRecord', expectedWriter = row.buyer;
+    try {
+      recordProven(jobId);
+      // Active SR-2 reads do not echo the signed input. Keep the original
+      // projection for this invocation only, including reauthentication.
+      let signedProjection;
+      const read = await reader.read(logicalAddress, { expectedWriter, expectedArtifactKind: artifactKind, signal: readSignal,
+        async [READ_PEER_CREATE](hash, address, stop) {
+          signedProjection = await peerCreate(inputs.recordProof, hash, address, stop);
+          return signedProjection;
+        } });
+      if (!signedProjection) return null;
+      if (!await provenRead(read, { logicalAddress, record, signal: readSignal, stored })) return null;
+      const { receipt } = read;
+      const verdict = await reader.verifyReceipt({ receipt, logicalAddress, artifact: record, expectedWriter, artifactKind, signedProjection, signal: readSignal });
+      if (readSignal.aborted || verdict !== 'valid') return null;
+      recordProven(jobId, 2);
+      return { from: 'chain', receipt };
+    } catch { return null; }
+  }
+  // No operator recipe authority is available. The provider scopes the presence checks to one verified presentation.
+  const deps = { nowMs: now, resolve: async () => null, resolveRecipe: async () => null,
+    isRecipeSignerAuthorized: () => false, isVerifyResultSignerAuthorized: () => false,
+    verifyAuthorityAttestation: () => 'unresolved', verify: verifyComponent,
+    resolvePublicKey: ({ signer }) => canonicalDemosAgentPublicKey(signer) ? signer : null };
+  return { prepareSellerAnswer, checkAnswer, otherSide, possibleRequirements, expectedEvaluations,
+    BASE_REQUIREMENT, signedRecord, receiptOf, deps };
+}
+
+function sellerRecordPorts({ vetStore, seller, anchor, runCreate, signBytes, signal, ended, stored, recordProven }) {
+  const signatures = { resolvePublicKey: signature => signature.signer === seller ? seller : null, verify: verifyComponent };
+  async function sign({ operationId, bytes, lastCheck }) {
+    const matches = (await vetStore.entries()).filter(([, row]) => row?.evaluator === seller && row.operationId === operationId);
+    if (matches.length !== 1 || !matches[0][1].body?.jobId) throw new Error('seller record unavailable');
+    const lane = 'job-' + matches[0][1].body.jobId;
+    const currentAuthorization = () => { signal.throwIfAborted(); lastCheck(); return true; };
+    return signRetainedInPass({ runCreate, operationId, lane, operationClass: 'job-create', currentAuthorization, twoSided: true }, async () => {
+      currentAuthorization();
+      return Buffer.from(await signBytes(bytes)).toString('base64url');
+    });
+  }
+  async function write({ logicalAddress, record, lastCheck, signal: callSignal }, recoverOnly = false) {
+    const readSignal = callSignal ? AbortSignal.any([signal, callSignal]) : signal;
+    const artifactKind = 'CompositeVerificationRecord';
+    const input = { logicalAddress, artifactKind, fresh: true };
+    const failed = record.overallDecision !== 'pass', job = failed ? '/' + record.jobId : record.jobId;
+    recordProven(job, 0, failed, !recoverOnly);
+    let read = await anchor.readRetained({ ...input, proofOfNoIntent: true }, { resend: false, signal: readSignal });
+    if (read?.status !== 'present') {
+      if (recoverOnly || !isProvenUnsignedAbsence(read)) return null;
+      const scope = { hash: contentHash(record), active: true, ended: () => ended(record) };
+      const authorize = () => {
+        signal.throwIfAborted();
+        lastCheck();
+        if (record.overallDecision !== 'pass' && !scope.ended()) throw new Error('unpaid closing not established');
+        return true;
+      };
+      authorize();
+      try {
+        read = await withClosedVetWrite(scope, () => anchor.publish({ logicalAddress, artifactKind, artifact: record,
+          awaitInclusion: true, authorize, authorizeSigning: authorize, currentAuthorization: authorize, operationClass: 'job-create' }));
+      } finally { scope.active = false; }
+    }
+    if (record.signature?.signer !== seller || !await provenRead(read, { logicalAddress, record, stored, signal: readSignal })) return null;
+    const { receipt } = read;
+    const verdict = await anchor.verifyReceipt({ ...input, receipt, artifact: record, verifier: seller });
+    if (readSignal.aborted || verdict !== 'valid') return null;
+    recordProven(job, failed ? 3 : 1);
+    return receipt;
+  }
+  return { sign, write, recover: request => write(request, true), signatures };
+}
+
 function schedule(work, period, { signal, track, log }) {
   let running = false;
   function tick() {
@@ -364,4 +468,259 @@ function assertTwoSidedParts(parts, { chain, needsNodeSource }) {
   if (Object.hasOwn(parts, 'provenLink') && parts.provenLink !== undefined && typeof parts.provenLink !== 'function') missingPart('provenLink');
   if (!isValidSigningRules(parts.signing)) missingPart('signing');
   if (!chain?.genesisHash) missingPart('chain.genesisHash');
+}
+
+/** One provider, one transport store and one stop signal for the lifetime of the seller. */
+export function wireTwoSidedHost({ context, db, store, dataDirectory, seller, listing, profile, admission, agent,
+  inspectWireOperation, track, stopped, signal, now, log = writeDiagnosticLine }, parts = twoSidedParts) {
+  const inputs = providers.get(context);
+  if (!inputs || !parts) throw new TypeError('two-sided seller capabilities required');
+  if (parts === twoSidedParts && inputs.release) parts = { ...parts, signing: inputs.release.signing };
+  assertTwoSidedParts(parts, { chain: inputs.chain, needsNodeSource: !inputs.nodeSource });
+  const ages = readAgeSetting(inputs.credentialAges);
+  if (!ages.ok) throw Object.assign(new TypeError(ages.error.reason), { code: ages.error.code });
+  const records = recordReaders(inputs, parts, { seller, admission, signal, log });
+  providers.set(context, { policyDigest: inputs.policyDigest });
+  const { createSellerDirectedVet, createOwnRecord, createSellerReplies, createUnpaidReservation, createSellerVetRowState,
+    createCheckEnd, recoverSellerVetAtStartup, requiredStanding, signing } = parts;
+  const { provider, vetStore, chosen, chain, node, fetchImpl } = inputs;
+  const host = { db, now, signal, seller, track, log };
+  const { buyerAdmission, buyerListed, ownList } = buyerChecks({ ...host, admission, store });
+  const readIdentity = inputs.readIdentity ?? identityReader(inputs);
+  const credentials = {
+    ...credentialPorts({ ...host, readIdentity, domainRecipe: inCodeDomainRecipe(null), provenLink: parts.provenLink }),
+    limits: ageLimits(ages.value),
+  };
+  const decision = buyerDecisionPorts(createOwnRecord, credentials, listing);
+  const buyerCredentials = { seller, listing, policyDigest: inputs.policyDigest, save: credentials.save,
+    read: credentials.read, limits: credentials.limits, saved: jobId => directedVet.saved(seller, jobId) };
+  const links = ownLinks({ ...host, dataDirectory, chosen, readIdentity });
+  const nodeSource = inputs.nodeSource ?? parts.createDemosSource({ node, limits: records.limits, fetchImpl });
+  // An aborted order never opens again. A released place belongs to an order that was delivered or closed unpaid.
+  // An unreadable order has not ended.
+  function orderEnded(jobId) {
+    try { return admission().admissionRecord(jobId)?.state === 'aborted' || store.jobSlotReleased(jobId) === true; }
+    catch { return false; }
+  }
+  const blocks = blockChecks({ ...host, chain, signing, nodeSource, orderEnded, finalResultFrom: records.finalResultFrom }, parts);
+  const storage = records.forSource(nodeSource, blocks);
+  const { recordProven } = blocks;
+  const unpaid = jobId => {
+    const { commitment, payment, attempt } = reservation.facts(jobId);
+    return commitment === 'none' && payment === 'none' && attempt === 'none';
+  };
+  function ended(record) {
+    const row = admission().admissionRecord(record.jobId);
+    return ['fail', 'indeterminate', 'error'].includes(record.overallDecision) && record.signature.signer === seller
+      && row?.seller === seller && row.buyer === record.evaluatedParty
+      && (row.state === 'aborted' || settledWithoutContext(row)) && unpaid(record.jobId);
+  }
+  function purchaseOpen(jobId) {
+    const row = admission().admissionRecord(jobId);
+    if (signal.aborted || stopped() || row?.seller !== seller || !['admitted', 'running'].includes(row.state)
+      || canonicalize(store.purchaseProfile(jobId)) !== canonicalize(profile) || !unpaid(jobId)) {
+      throw new SellerTransportError('PROFILE-JOB-HELD', 503);
+    }
+    recordProven(jobId, 0, true, true);
+  }
+  async function checkUnsigned(jobId, buyer) {
+    const logicalAddress = compositeVerificationAddress(jobId, buyer);
+    const read = await inputs.anchor.readRetained({ logicalAddress, artifactKind: 'CompositeVerificationRecord',
+      fresh: true, proofOfNoIntent: true }, { resend: false });
+    if (!isProvenUnsignedAbsence(read)) return false;
+    purchaseOpen(jobId);
+    return true;
+  }
+  const replies = createSellerReplies();
+  const peer = counterpartyPorts({ inputs, admission, seller, signal, stored: storage.peer, recordProven, now });
+  let directedVet, reservation, endCheck, vetRowState, decisions, ownPorts, registry;
+  function bind() {
+    if (directedVet) throw new TypeError('seller checks already bound');
+    const transaction = admission();
+    // With no recipe release, existing party-store records can still be inspected.
+    // The production guard below refuses new decisions without that release.
+    if (inputs.release?.recipes) decisions = decisionRows({ db, store, seller, listing, transaction, credentials, buyerCredentials });
+    const rows = decisions?.rows ?? vetStore;
+    ownPorts = sellerRecordPorts({ ...inputs, vetStore: rows, seller, signal, ended, stored: storage.own, recordProven });
+    const vet = createSellerDirectedVet({ createOwnRecord: decision.own, store: rows, admission: decisions?.admission ?? transaction, purchaseOpen, buyerListed, now,
+      ...ownPorts });
+    registry = sellerRegistry(inputs.release?.recipes, dataDirectory, now);
+    directedVet = inputs.release?.recipes || parts.stored === twoSidedParts.stored ? Object.freeze({ ...vet, async decide(question, saveCredentials) {
+      const pin = await registry(question?.session?.job);
+      return vet.decide({ ...question, registry: pin }, binding => {
+        if (transaction.admissionRecord(binding.jobId)?.presentationHash !== sha256Hex(canonicalize(question.presented.bundle))) {
+          throw new SellerTransportError('operation_uncertain', 503);
+        }
+        return saveCredentials(binding);
+      });
+    } }) : vet;
+    reservation = createUnpaidReservation({ admission: transaction, seller, inspectWireOperation,
+      retainsCommitmentWork: agent.retainsCommitmentWork, retainsPaymentWork: agent.retainsPaymentWork, holdsRecordedPayment: agent.holdsRecordedPayment });
+    vetRowState = createSellerVetRowState({ directedVet, admission: transaction, seller });
+    endCheck = createCheckEnd({ reservation, directedVet, seller, track, onError: () => log('Seller check held.') });
+    provider.bindCounterparty({ ...peer,
+      counterparty: replies.counterparty, directedVet, endCheck, readRegistry: jobId => registry(jobId, true), ownCredentialClaims: links.claims });
+    // The answer is staged during the first decision. Its mark then saves it with the date and the operation id.
+    return { directedVet, endCheck, credentials: decision.credentials, registry, BASE_REQUIREMENT, checkUnsigned };
+  }
+  async function recover() {
+    const recovery = await recoverSellerVetAtStartup({ admission: admission(), directedVet, track, stopped: () => signal.aborted || stopped(),
+      onEntryError: () => log('Seller check held.') });
+    if (!signal.aborted) {
+      schedule(blocks.refresh, HOUR, host);
+      await schedule(links.refresh, 24 * HOUR, host);
+    }
+    return recovery;
+  }
+  function checkStanding(jobId, bundleHash) {
+    let read, ended = false;
+    try {
+      const requirement = listing.buyerRequirement;
+      const demand = requirement?.required ? timedRequirement(requirement) : requirement;
+      if (requiredStanding(demand, null, now()) !== 'current') {
+        read = admission().credentialRead(jobId, { forSigning: true });
+        const at = now();
+        if (read?.jobId !== jobId || typeof bundleHash !== 'string' || read.bundleHash !== bundleHash ||
+            !Number.isSafeInteger(at) || at < read.judgedAt) throw new TypeError();
+        if (!read.ended && !Number.isSafeInteger(read.countsUntil)) throw new TypeError();
+        ended = Boolean(read.ended) || at > read.countsUntil;
+      }
+      if (!ended && !decisions) return;
+      if (!ended) {
+        // The read saved with the decision must hold as well. The stricter answer wins.
+        const decided = decisions.credentialRead(jobId);
+        if (decided?.jobId !== jobId || typeof bundleHash !== 'string' || decided.bundleHash !== bundleHash) throw new TypeError();
+        const standing = requiredStanding(requirement, decided, now());
+        if (standing === 'current') return;
+        if (standing !== 'ended') throw new TypeError();
+      }
+    } catch {
+      if (read === null) {
+        endCheck(jobId, { sign: false });
+        track(() => admission().recheckBuyer(jobId, bundleHash)).catch(() => log("The seller could not recheck the buyer's credentials."));
+      }
+      throw new SellerTransportError('PROFILE-JOB-HELD', 503);
+    }
+    if (read?.ended === 'unavailable') {
+      throw new SellerAgentError('PROFILE-JOB-MISSING', 'Your earlier check could not be verified. Start a new purchase so the seller can read your credentials again.', 409);
+    }
+    log("The time limit of the buyer's check ran out.");
+    if (!read?.ended) endCheck(jobId, { sign: false });
+    throw new SellerAgentError('PROFILE-JOB-MISSING', 'Your check expired. Start a new purchase so the seller can read your credentials again.', 409);
+  }
+  function beforeSigning(jobId, bundleHash) {
+    try { buyerListed(jobId); }
+    catch (error) {
+      if (['ADMISSION-NOT-LISTED', 'ADMISSION-OTHER-VERSION', 'ADMISSION-OTHER-SESSION', 'ADMISSION-OTHER-PARTY', 'ADMISSION-MISSING'].includes(error.code)) {
+        throw new SellerTransportError('buyer_access_closed', 403);
+      }
+      throw new SellerTransportError('PROFILE-JOB-HELD', 503);
+    }
+    checkStanding(jobId, bundleHash);
+  }
+  function commitmentStart(jobId, bundleHash) {
+    const start = blocks.proofStart();
+    if (!start) throw new SellerTransportError('PROFILE-JOB-HELD', 503);
+    beforeSigning(jobId, bundleHash);
+    return start;
+  }
+  // Same key and descriptor as agreement-context's partyVetState. Never search another job for an answer.
+  async function readVetPair({ jobId, evaluations, context, buyerBundle, sellerBundle, buyerChallenge }, limits) {
+    assertKitOperationAdmitted('twoSidedHost.readVetPair');
+    const fail = () => { throw new SellerTransportError('PROFILE-JOB-HELD', 503); };
+    const same = (left, right) => canonicalize(left) === canonicalize(right);
+    const key = 'party-vet/' + sha256Hex(canonicalize([seller, jobId]));
+    const kept = await vetStore.read(key);
+    const { generatedAt, ...input } = context.input;
+    const life = kept?.lifecycle;
+    if (kept?.version !== 'dacs-devnet-demo-party-vet-state/v2' || kept.writer !== seller || kept.jobId !== jobId ||
+        !life?.times.includes(generatedAt) || !(life.state === 'open' || (life.state === 'selected' && life.selected === generatedAt)) ||
+        !same(kept.binding.buyerIdentityBundle, buyerBundle) || !same(kept.presentation.bundle, sellerBundle) ||
+        !same(kept.seller, { input, vetRequirements: context.vetRequirements }) ||
+        contentHash(kept.counterpartyRecord) !== input.seller.vetRecordRef.contentHash) fail();
+
+    const row = await directedVet.saved(seller, jobId);
+    if (!row) fail();
+    const hash = row.registryHash, record = signedRecord(row);
+    // The record answers the question saved with the buyer's challenge (savedEvaluationFor). It also names this job's profile, chain and orchestrator.
+    const about = evaluations.sellerAboutBuyer, bound = store.purchaseProfile(jobId);
+    const asked = { ...about, session: { ...about.session, profile: sha256Hex(canonicalize(bound)), chain: bound.chainIdentity,
+      parties: { ...about.session.parties, orchestrator: seller } } };
+    if (!row.receipt || row.evaluator !== seller || row.evaluation !== evaluationDigest(asked) ||
+        !/^[0-9a-f]{64}$/.test(hash) || hash !== row.presence?.sessionRecipeRegistrySnapshotHash ||
+        !same(record, kept.directedRecord) || contentHash(record) !== input.buyer.vetRecordRef.contentHash) fail();
+    // The saved hash must still be this job's own pin. This read never creates one.
+    if (inputs.release?.recipes) {
+      const pinned = await registry(jobId, true);
+      if (pinned?.jobId !== jobId || pinned.snapshotHash !== hash) fail();
+    }
+    const answers = {
+      sellerAboutBuyer: checkAnswer(buyerBundle, { ...buyerChallenge, for: evaluations.sellerAboutBuyer }),
+      buyerAboutSeller: checkAnswer(sellerBundle, kept.presentation.challenge),
+    };
+    if (!same(answers.buyerAboutSeller.presented.for, evaluations.buyerAboutSeller)) fail();
+    const answer = bundle => Object.values(answers).find(item => same(item.presented.bundle, bundle));
+    const deps = { ...peer.deps, isSessionRecipeRegistrySnapshotAuthenticated: asked => asked === hash,
+      verifyIdentityPresentation: ({ bundle }) => Boolean(answer(bundle)),
+      isPresentedClaimControlled: ({ bundle, claim }) => answer(bundle)?.claims.some(c => c.ref === claim.ref && c.standing === CONTROL_PROVED) };
+
+    // Authenticate the seller's retained CREATE without publishing. Only observation times may differ.
+    const identity = receipt => {
+      const fields = { ...receipt };
+      for (const name of ['observedAt', 'evidence']) delete fields[name];
+      const { nativeRead: read, ...proof } = decodeDemosAnchorReceiptProof(receipt), nativeRead = { ...read };
+      delete nativeRead.observedAt;
+      return { fields, proof, nativeRead };
+    };
+    limits.signal.throwIfAborted();
+    const peerAbort = new AbortController();
+    const onAbort = () => peerAbort.abort(limits.signal.reason);
+    limits.signal.addEventListener('abort', onAbort, { once: true });
+    const cleanup = () => limits.signal.removeEventListener('abort', onAbort);
+    const peerRead = Promise.resolve().then(() => peer.receiptOf(kept.counterpartyRecord, peerAbort.signal));
+    peerRead.catch(() => {});
+    const ownRead = Promise.resolve().then(() => ownPorts.recover({ logicalAddress: input.buyer.vetRecordRef.anchor.locator, record, signal: limits.signal }));
+    const [ownResult] = await Promise.allSettled([ownRead]);
+    if (limits.signal.aborted || ownResult.status === 'rejected') {
+      peerAbort.abort();
+      cleanup();
+      limits.signal.throwIfAborted();
+      throw ownResult.reason;
+    }
+    const fresh = ownResult.value;
+    if (!fresh || !same(identity(row.receipt), identity(fresh))) {
+      peerAbort.abort();
+      cleanup();
+      fail();
+    }
+    peerRead.then(cleanup, cleanup);
+    const receiptOf = async copy => {
+      limits.signal.throwIfAborted();
+      if (!same(copy, kept.counterpartyRecord)) {
+        peerAbort.abort();
+        fail();
+      }
+      return peerRead;
+    };
+    // Read every saved peer copy. Do not repair a missing copy or cache a receipt during admission.
+    const copies = vetKey(buyerBundle.presentedBy, jobId) + '/copies';
+    const vetRows = {
+      async read(key) {
+        const value = await vetStore.read(key);
+        if (key === copies) {
+          const entry = value?.proven?.[0];
+          if (!entry || entry.pending || entry.content !== input.seller.vetRecordRef.contentHash ||
+              entry.id !== sha256Hex(canonicalize(kept.counterpartyRecord))) fail();
+        }
+        return value;
+      },
+      update: () => undefined,
+    };
+    const presented = { sellerAboutBuyer: answers.sellerAboutBuyer.presented, buyerAboutSeller: answers.buyerAboutSeller.presented };
+    return { row, presented, deps, sessionRecipeRegistrySnapshotHash: hash, vetRows, arrived: [], receiptOf };
+  }
+  return { bind, recover, buyerAdmission, replies: replies.handler,
+    admission: { buyerCredentials, vetRowState: jobId => vetRowState(jobId), paymentExposed: jobId => !unpaid(jobId) },
+    agent: { local: { profile, policyDigest: inputs.policyDigest }, expectedEvaluations, otherSide, ownSide, decidePair, readVetPair,
+      commitmentStart, finalResultFrom: records.finalResultFrom, listed: blocks.listed, beforeSigning, ownList, readSavedRequest: id => store.readSavedRequest(id) } };
 }
