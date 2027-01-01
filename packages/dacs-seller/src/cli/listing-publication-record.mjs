@@ -142,6 +142,8 @@ function localStagesAgree([intent, presentation, draft, signature, published]) {
   if (terms.listingId !== listingId || terms.seller !== bundle.presentedBy) return false;
   if (!presentation) return true;
   const identityBundle = attachIdentityPresentation({ bundle, bundleHash }, presentation.presentationSignature);
+  // A price range Listing keeps its presentation signature in the very text the Listing carries.
+  if (Object.hasOwn(terms, 'band') && identityBundle.presentation.signatures[0].signature !== presentation.presentationSignature) return false;
   if (!draft) return true;
   const expected = rebuildListingDraft({ ...terms, identityBundle, listingVersion, notBefore, notAfter });
   if (canonicalize(expected) !== canonicalize(draft.draft)) return false;
