@@ -137,9 +137,10 @@ test('a state file that is not SQLite is corrupt, keeps the cause and leaves no 
   const dir = await directory(t), close = Database.prototype.close;
   let closed = 0;
   await writeFile(join(dir, 'seller-state.sqlite'), 'TEST not a database '.repeat(100), { mode: 0o600 });
+  await assert.rejects(createSellerDurableState({ ...config(dir), twoSided: true }), { code: 'seller_state_corrupt' });
   Database.prototype.close = function () { closed += 1; return close.call(this); };
   try {
-    await assert.rejects(createSellerDurableState(config(dir)), error => error.code === 'seller_state_corrupt' && error.cause?.code === 'SQLITE_NOTADB');
+    await assert.rejects(createSellerDurableState({ ...config(dir), twoSided: false }), error => error.code === 'seller_state_corrupt' && error.cause?.code === 'SQLITE_NOTADB');
   } finally { Database.prototype.close = close; }
   assert.equal(closed, 1);
 });

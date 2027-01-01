@@ -23,3 +23,10 @@ export function createSellerTransportStore({ capacityUnits, ...options }) {
 
 /** Returns the purchase capacity bound by this fixture. */
 export const purchaseCapacityOf = store => boundPurchaseOf(store).capacity;
+
+/** Saves `profile` in canonical form for `jobId` when absent, matching what product payment reservations write. */
+export function keepPurchaseProfileIfMissing(store, jobId, profile, at = Date.now()) {
+  const { db, keepPurchaseProfileWithin } = sellerStoreInternals(store);
+  if (db.prepare('SELECT 1 FROM kit_purchase_profiles WHERE job = ?').get(jobId)) return;
+  keepPurchaseProfileWithin(jobId, profile, at);
+}

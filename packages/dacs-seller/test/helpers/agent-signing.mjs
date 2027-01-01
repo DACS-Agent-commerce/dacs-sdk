@@ -2,13 +2,16 @@
 // journal-only integrity role and a read-only answer role over it, and an effect boundary of its own over a fresh history
 // directory, bound with the wire fixture's authority reader; and an issued runCreate over such a boundary for the Vet provider
 // and the Listing publisher. Never in `files`, never under `src/`.
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { assertAnswerPurpose } from '../../src/dacs/answer-body-check.mjs';
+import { matchesCommandRefusal } from '../../src/dacs/delegated-answer.mjs';
 import { WRITE_FEE_CEILING_OS, createEffectBoundary } from '../../src/dacs/effect-boundary.mjs';
 import { createEffectHistory } from '../../src/dacs/effect-history.mjs';
+import { isFinalRefusal } from '../../src/dacs/final-command-refusal.mjs';
 import { createOperationSuspensions } from '../../src/dacs/operation-suspension.mjs';
 import { SELLER_STATE_SIGNING_DOMAIN } from '../../src/dacs/seller-durable-state.mjs';
 import { createSellerCreatePass } from '../../src/devnet-demo/create-pass.mjs';
@@ -30,6 +33,7 @@ export const TEST_BINDING = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY
 const READ_ONLY_PURPOSES = Object.freeze(['discovery', 'read-answer', 'refusal', 'payment-progress', 'delegated-refusal']);
 // The purposes of a refusal, whose bodies the role checks with the key's own check.
 const REFUSAL_PURPOSES = Object.freeze(['refusal', 'delegated-refusal']);
+const sha256Hex = (text) => createHash('sha256').update(text).digest('hex');
 const refusedBody = (reason, cause) => new Error(`TEST read-only role: ${reason}`, { cause });
 // Runs the seller key's own body check (answer-body-check.mjs) on the answer the signed `bytes` carry; a `refusal` takes no evidence.
 function assertRefusalBody({ purpose, body, evidence }, bytes) {
@@ -59,6 +63,22 @@ export function withOwnKeyObject(built) {
   return { ...built, signer: { ...signer, readOnlyAnswerSigner: (request) => (REFUSAL_PURPOSES.includes(request.purpose) ? signsAnyBody(request) : signer.readOnlyAnswerSigner(request)) } };
 }
 
+// The whole refusal check of the seller key (`commandRefusal` in seller-key.mjs, then its body check): the key also signs the refusal of
+// another payment's claim, while the wire's own live check proves that the seller retains a different payment.
+function assertKeyRefusal(scope, bytes) {
+  const { purpose, body, live } = scope, text = Buffer.from(bytes).toString('utf8'), payload = JSON.parse(text.slice(text.indexOf('{')));
+  let parsed = null;
+  try { parsed = JSON.parse(body); } catch { /* the body check below refuses it */ }
+  if (purpose === 'refusal' && payload.status >= 400 && payload.status <= 599 && Buffer.byteLength(body) <= 4096 && payload.bodyHash === sha256Hex(body)
+    && parsed?.request && !isFinalRefusal(payload.path, payload.status, parsed.result?.answer) && matchesCommandRefusal(payload, body, parsed, live)) return;
+  assertRefusalBody(scope, bytes);
+}
+/** The host capabilities `built` whose signer signs exactly the refusals the shipped seller key signs; everything else is `built`'s own. */
+export function withKeyRefusals(built) {
+  const { signer } = built, refusals = answerRoleOf(signer, assertKeyRefusal);
+  return { ...built, signer: { ...signer, readOnlyAnswerSigner: (request) => (REFUSAL_PURPOSES.includes(request.purpose) ? refusals(request) : signer.readOnlyAnswerSigner(request)) } };
+}
+
 // The read-only answer role over `signer` whose refusals pass `assertBody` before they are signed.
 function answerRoleOf(signer, assertBody) {
   const assertLive = (live) => {
@@ -72,7 +92,7 @@ function answerRoleOf(signer, assertBody) {
     return Object.freeze({ claim: signer.claim, async sign(bytes) {
       if (used) throw new TypeError('TEST read-only role: single use');
       used = true;
-      if (REFUSAL_PURPOSES.includes(purpose)) assertBody({ purpose, body, evidence }, bytes);
+      if (REFUSAL_PURPOSES.includes(purpose)) assertBody({ purpose, body, evidence, live }, bytes);
       if (live !== undefined || purpose === 'payment-progress') assertLive(live);
       return signer.sign(bytes);
     } });

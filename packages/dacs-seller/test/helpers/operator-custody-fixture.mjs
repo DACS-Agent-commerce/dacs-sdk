@@ -2,10 +2,8 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { privateModule } from './private-module.mjs';
 
-// operator-custody.mjs imports three sources that no part of the stack ships,
-// so it cannot load as it is. This loads its real source with those three
-// imports replaced by stubs, and with `node:fs/promises` replaced by a wrapper
-// that records every file operation and can fail or interleave one.
+// Load custody with stand-ins for the session, claims and runtime. The file system wrapper
+// records each operation and can fail or interleave one.
 const CUSTODY_URL = new URL('../../src/devnet-demo/operator-custody.mjs', import.meta.url);
 const DURABLE_FILE_URL = new URL('../../src/devnet-demo/durable-file.mjs', import.meta.url);
 let loads = 0;
@@ -99,12 +97,15 @@ export async function loadCustody() {
     beforeUnlink: null, afterLstat: null, beforeMkdir: null, afterMkdir: null, mkdirCreated: [], failOpen: null, failSync: null, filesystemError: null };
   globalThis[key] = state;
   const fileSystem = dataUrl(filesystemStub(key));
-  const swap = (source, replacements) => replacements.reduce((text, [from, to]) => text.split(from).join(to), source);
+  const swap = (source, replacements) => replacements.reduce((text, [from, to]) => {
+    if (!text.includes(from)) throw new Error(`TEST the source to rewrite no longer contains ${from}`);
+    return text.split(from).join(to);
+  }, source);
   // The durable-file module is new in this part; the earlier head has none.
   const durableFileUrl = existsSync(DURABLE_FILE_URL) ? dataUrl(swap(await readFile(DURABLE_FILE_URL, 'utf8'), [["'node:fs/promises'", JSON.stringify(fileSystem)]])) : null;
   const custody = await privateModule(CUSTODY_URL, [], (source) => swap(source, [
-    ["'../../public/portal/embedded-wallet/sdk-provider.mjs'", JSON.stringify(dataUrl(sdkProviderStub))],
-    ["'../wallet/demos-signature.mjs'", JSON.stringify(dataUrl(demosSignatureStub))],
+    ["'../../../dacs-client/src/public/portal/embedded-wallet/sdk-provider.mjs'", JSON.stringify(dataUrl(sdkProviderStub))],
+    ["'../dacs/demos-claims.mjs'", JSON.stringify(dataUrl(demosSignatureStub))],
     ["'../../public/portal/embedded-wallet/demos-runtime.mjs'", JSON.stringify(dataUrl(demosRuntimeStub(key)))],
     ["'node:fs/promises'", JSON.stringify(fileSystem)],
     ...(durableFileUrl ? [["'./durable-file.mjs'", JSON.stringify(durableFileUrl)]] : []),
