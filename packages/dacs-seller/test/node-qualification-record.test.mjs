@@ -348,6 +348,7 @@ async function commandWithRecordDirectory(t, change) {
   const commandUrl = `${SCRIPT_URL.href}?record-directory=${instances}`;
   const qualification = readFileSync(qualificationModule, 'utf8')
     .replace(/^const RECORD_DIRECTORY = .*;$/m, () => `const RECORD_DIRECTORY = new URL(${JSON.stringify(pathToFileURL(`${directory}/`).href)});`);
+  assert.ok(qualification.includes(pathToFileURL(`${directory}/`).href), 'the qualification copy reads this record directory');
   const command = readFileSync(SCRIPT_URL, 'utf8').replace('"../packages/dacs-seller/src/devnet-demo/deployment-qualification.mjs"', () => JSON.stringify(qualificationUrl));
   assert.ok(command.includes(JSON.stringify(qualificationUrl)), 'the command imports the copy of the qualification module that reads this record directory');
   register(LOAD_HOOK, { data: { sources: [[qualificationUrl, qualification], [commandUrl, command]] } });

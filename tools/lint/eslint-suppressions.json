@@ -44,7 +44,7 @@
   },
   "packages/dacs-client/src/purchases.mjs": {
     "no-unused-vars": {
-      "count": 2
+      "count": 1
     }
   },
   "packages/dacs-client/src/seams/buyer-access-not-wired.mjs": {
@@ -68,11 +68,6 @@
     }
   },
   "packages/dacs-client/test/buyer-chain-indeterminate.test.mjs": {
-    "no-unused-vars": {
-      "count": 1
-    }
-  },
-  "packages/dacs-client/test/d11-import-boundary.test.mjs": {
     "no-unused-vars": {
       "count": 1
     }
@@ -346,11 +341,6 @@
       "count": 1
     }
   },
-  "packages/dacs-seller/src/dacs/seller-agent.mjs": {
-    "no-unused-vars": {
-      "count": 9
-    }
-  },
   "packages/dacs-seller/src/dacs/seller-durable-state.mjs": {
     "no-unsafe-finally": {
       "count": 1
@@ -364,11 +354,6 @@
   "packages/dacs-seller/src/dacs/session-admission.mjs": {
     "no-unused-vars": {
       "count": 3
-    }
-  },
-  "packages/dacs-seller/src/devnet-demo/agreement-context.mjs": {
-    "no-unused-vars": {
-      "count": 6
     }
   },
   "packages/dacs-seller/src/devnet-demo/operator-custody.mjs": {
@@ -454,11 +439,6 @@
   "packages/dacs-seller/test/seller-lifecycle-gates.test.mjs": {
     "no-unused-vars": {
       "count": 1
-    }
-  },
-  "packages/dacs-seller/test/seller-settlement-profile.test.mjs": {
-    "no-unused-vars": {
-      "count": 6
     }
   },
   "packages/dacs-seller/test/seller-substrate-profile.test.mjs": {

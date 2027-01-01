@@ -54,11 +54,15 @@ this release.
    discovery document from the address the Listing names. That first request
    is not signed; the discovery document it returns is. After it, every
    request and response between them, and any session delegation the buyer's
-   wallet signs, is signed and names the TP-1 profile: its identifier, its
-   revision (`TP-1`) and the Standard revision it is measured against. Each
-   side refuses a message whose profile is missing, unknown or different from
-   its own, or from the one it kept for that purchase, before acting on it.
+   wallet signs, names the signed profile. New purchases require both sides to
+   use the current profile. Each side refuses a missing or unknown profile or
+   a message that differs from the profile for that purchase.
    This rule was approved on 2026-10-15.
+
+   This build uses TP-1. Before opening an existing store it checks each
+   TP-1 purchase for verified completion or proof of nonpayment. If the
+   proof is incomplete, finish the purchase with the previous version first.
+
 3. They record an Agreement.
 4. The buyer pays in DEM on the Demos testnet.
 5. The seller writes the result to Demos storage, and the buyer reads it. The
@@ -69,6 +73,22 @@ set up (one that makes no outside calls and gives the same output for the same
 input), up to 16,384 characters. The buyer cannot
 send its own input to the service. Any other kind of Listing is refused before
 anything is approved or signed.
+
+## Seller purchase limits
+
+In policy mode the seller keeps its configured hourly totals. Half of each total,
+rounded up, is reserved for orders with verified payment. The other half covers
+two Vet writes and a commitment per new order. At a ceiling of 50 DEM per write,
+the following limits apply in any rolling hour.
+
+| Hourly totals | For paid orders | For starts and commitments | Maximum new orders | Timing when starts are spaced over 75 minutes |
+| --- | --- | --- | --- | --- |
+| 24 writes, 1,200 DEM (default) | 12 writes, 600 DEM | 12 writes, 600 DEM | 4 | One immediately, then one every 18.75 minutes |
+| 72 writes, 3,600 DEM | 36 writes, 1,800 DEM | 36 writes, 1,800 DEM | 12 | Three immediately, then one every 7.5 minutes |
+
+The seller needs room for six writes at the configured ceiling to start.
+Existing starts and writes count after restart. A paid order can wait for
+room in the paid share. The buyer can retry the same order without paying again.
 
 ## What it is not
 
