@@ -32,6 +32,13 @@ const exactNamespace = (value) => value === null || (plainObject(value, Object.k
 const exactRecord = (value) => plainObject(value, FIELDS) && value.format === FORMAT && typeof value.host === 'string'
   && typeof value.process === 'string' && Number.isSafeInteger(value.pid) && value.pid > 0
   && Number.isSafeInteger(value.acquiredAt) && value.acquiredAt >= 0 && exactNamespace(value.namespace);
+// A retained attempt records the text we published. Validate its shape without probing a past holder.
+export function isSellerLockText(text) {
+  if (typeof text !== 'string') return false;
+  const record = JSON.parse(text);
+  return exactRecord(record) && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(record.process)
+    && text === JSON.stringify(record) + '\n';
+}
 const lockRecord = (at) => ({ format: FORMAT, host: hostname(), process: PROCESS_LEASE_ID, pid: process.pid,
   namespace: PROCESS_NAMESPACE && { ns: PROCESS_NAMESPACE.ns, boot: PROCESS_NAMESPACE.boot, start: PROCESS_NAMESPACE.start }, acquiredAt: at });
 function acquiredAtOrThrow(at) {

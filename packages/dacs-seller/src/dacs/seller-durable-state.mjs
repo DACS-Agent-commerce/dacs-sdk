@@ -17,6 +17,21 @@ import { DEFAULT_SELLER_MAX_JOBS } from './seller-capacity-defaults.mjs';
 import { cutText } from '../util/text.mjs';
 import { leaseFile, leaseHolderState, PROCESS_LEASE_ID as PROCESS, PROCESS_NAMESPACE as NAMESPACE, ProcessLeaseError, takeLease as takeProcessLease } from './process-lease.mjs';
 
+const publicKey = sellerClaim => createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(sellerClaim.slice(16), 'hex')]), format: 'der', type: 'spki' });
+export function sellerRecordReader(sellerClaim, pin, network = rememberNetwork(), key = publicKey(sellerClaim)) {
+  return function verified(value, kind, id) {
+    network.assertSame();
+    try {
+      const envelope = JSON.parse(value);
+      const { payload: p, signature } = envelope;
+      if (Object.keys(envelope).sort().join(',') !== 'payload,signature' || Object.keys(readEvidence(p)).sort().join(',') !== 'body,id,kind,listingPin,seller,version' || p.version !== '1' || p.kind !== kind || p.id !== id || p.seller !== sellerClaim || !same(p.listingPin, pin) || typeof signature !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(signature)) fail('seller_state_corrupt');
+      const sig = Buffer.from(signature, 'base64url');
+      if (sig.toString('base64url') !== signature || !verify(null, Buffer.from(`${SELLER_STATE_SIGNING_DOMAIN}${canonicalize(p)}`), key, sig)) fail('seller_state_corrupt');
+      return clone(p.body);
+    } catch { fail('seller_state_corrupt'); }
+  };
+}
+
 // The transport store's job reader identifies this open host. Only its wallet's
 // completed proof can end a pending early commitment without an inclusion.
 const commitmentExpiry = new WeakMap();
