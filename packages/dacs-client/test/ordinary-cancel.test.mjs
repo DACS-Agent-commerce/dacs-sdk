@@ -17,7 +17,16 @@ for (const reason of ['unspecified sameTerms', 'earlier deferred nonce', 'handof
     const cancel = () => service.cancel(request);
     const update = () => w.db.prepare('UPDATE write_coordinates SET handoffs=handoffs+1 WHERE operation_id=?').run(operationId);
     if (reason === 'unissued count changed') {
-      protocol.cancelNativePayment = async () => { update(); return { cancelled: true }; };
+      let counted = false;
+      protocol.cancelNativePayment = async () => {
+        if (!counted) { counted = true; update(); }
+        return { cancelled: true };
+      };
+      assert.equal((await cancel()).cancelled, false);
+      assert.equal(w.ops.get(w.accountId, operationId).status, 'payment_handoff');
+      assert.equal(w.ops.history(operationId).some(e => e.type === 'cancelled'), false);
+      await assert.rejects(w.handOff('TEST-blocked', { createNonce: w.chainNonce + 1, listingId: 'TEST-blocked-listing' }),
+        { code: 'unresolved_payment' });
     } else {
       w.chainNonce++;
       if (reason === 'earlier deferred nonce') w.ops.record(operationId, 'cancel_deferred', { reason: 'older record', usedNonce: w.chainNonce });
