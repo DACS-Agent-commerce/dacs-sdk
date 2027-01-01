@@ -1,30 +1,36 @@
 import assert from 'node:assert/strict';
+import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { register } from 'node:module';
 import { contentHash, listingAddress } from '@kynesyslabs/dacs';
-import { buildListingDraft, buildUnsignedIdentityBundle, identityBundleAtSignedSize } from '../../src/dacs/listing.mjs';
+import { attachIdentityPresentation, buildListingDraft, buildUnsignedIdentityBundle, storedListingMessage } from '../../src/dacs/listing.mjs';
 import { publishListingStage, readListingPublication } from '../../src/cli/listing-publication-record.mjs';
 import { unexpected } from './listing-restart-stubs.mjs';
 
 const [, , dataDirectory, mode, number] = process.argv;
 const stage = Number(number);
 const listingId = 'example', presentedAt = 1_800_000_000_000;
-const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: '0x' + 'ab'.repeat(32), presentedAt });
+// A throwaway test key from a constant seed: every process of this test must be the same seller.
+const key = createPrivateKey({ key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.alloc(32, 7)]), format: 'der', type: 'pkcs8' });
+const signText = (text) => sign(null, Buffer.from(text), key).toString('base64url');
+const address = '0x' + createPublicKey(key).export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex');
+const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address, presentedAt });
 const claim = bundle.presentedBy;
 const terms = { seller: claim, displayName: 'Seller', publicEndpoint: 'https://seller.example.invalid', listingId, priceDem: '1',
   category: 'data.market', deadlineSecAfterCommit: 3600, description: 'Daily prices', tags: ['market'], title: 'Market data' };
 const dates = { listingVersion: 1, notBefore: presentedAt, notAfter: presentedAt + 3600000 };
-const draft = buildListingDraft({ ...terms, ...dates, identityBundle: identityBundleAtSignedSize(bundle) });
-const value = Buffer.alloc(64).toString('base64url');
-const signature = { algorithm: 'ed25519', signer: claim, value };
+const presentationSignature = signText(message);
+const draft = buildListingDraft({ ...terms, ...dates, identityBundle: attachIdentityPresentation({ bundle, bundleHash }, presentationSignature) });
 
 if (mode === 'save') {
-  const listing = { ...draft, signature };
+  // Stage 5 keeps a Listing signature that does not verify: its readback must refuse the Listing as invalid.
+  const listing = { ...draft, signature: { algorithm: 'ed25519', signer: claim, value: Buffer.alloc(64).toString('base64url') } };
   const category = 'data.' + 'x'.repeat(17_000);
+  const largeDraft = { ...draft, offering: { ...draft.offering, category } };
   const fields = {
     1: { ...dates, terms: { ...terms, category }, presentedAt, unsignedIdentityBundle: bundle, bundleHash, message },
-    2: { presentationSignature: value },
-    3: { draft: { ...draft, offering: { ...draft.offering, category } } },
-    4: { signature },
+    2: { presentationSignature },
+    3: { draft: largeDraft },
+    4: { signature: { algorithm: 'ed25519', signer: claim, value: signText(storedListingMessage(largeDraft)) } },
     5: { origin: 'adopted', listing, logicalAddress: listingAddress(claim, listingId, 1), listingVersion: 1, signedProjection: {},
       contentHash: contentHash(listing), observedAt: presentedAt, reference: { nativeAddress: 'fixture', transactionRef: { value: 'a'.repeat(64) } } },
   };
