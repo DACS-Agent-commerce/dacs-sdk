@@ -1,8 +1,7 @@
 // A buyer act can repeat the saved command or link one successor. Only the seller can admit a send.
 import { randomUUID } from 'node:crypto';
 import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
-import { OperationError } from '../client-errors.mjs';
-import { answeredHandoffEntry, commandExpectation, delegatedCommandBody, mayHaveReachedSeller, pendingHandoffEntry, requestOutlived, savedCommandBody, stillUndecided } from './delegated-commands.mjs';
+import { answeredHandoffEntry, commandExpectation, delegatedCommandBody, mayHaveReachedSeller, pendingHandoffEntry, requestOutlived, savedCommandBody, refusalErrorFor, stillUndecided } from './delegated-commands.mjs';
 import { resumeHead, sendingAt, unanswered } from './delegated-payment-resume.mjs';
 import { EXPLICIT_RESUME_REQUIRED } from './seller-http.mjs';
 
@@ -77,9 +76,9 @@ async function exchangeResume({ holder, failures, client }, requestId, entry, re
 // Save the unresolved predecessor first so a stop between writes leaves the buyer a suspension.
 export async function sendPaymentResume(pipe, requestId, entry, { saveEntry, finishAnswer, timeout, minimum, closed }) {
   const { holder, requestRecords } = pipe;
-  let restored = false;
+  let restored = false, refusedAnswer;
   function restore() {
-    if (!restored) saveEntry(requestId, { unresolved: true }, true, 'protocol_seller_resume_unresolved');
+    if (!restored) saveEntry(requestId, { unresolved: true, ...(refusedAnswer ? { refusedAnswer } : {}) }, true, 'protocol_seller_resume_unresolved');
     restored = true;
   }
   function retry() {
@@ -95,10 +94,14 @@ export async function sendPaymentResume(pipe, requestId, entry, { saveEntry, fin
     const ended = closed(entry);
     if (ended) throw ended;
     sent = await exchangeResume(pipe, requestId, entry, retry, timeout, minimum);
-    const { request, wireBodyHash, answer, refusal } = answeredHandoffEntry(entry, sent.request, sent.bodyBytes, sent.status);
+    const { request, wireBodyHash, answer, refusal } = answeredHandoffEntry(entry, sent.request, sent.bodyBytes, sent.status, holder.get());
     withheld = refusal?.cause === EXPLICIT_RESUME_REQUIRED;
     if (refusal && !withheld && !['session_scope_refused', 'seller_session_request_conflict'].includes(refusal.error)) {
-      throw new OperationError(refusal.error, refusal.message, { status: refusal.status });
+      if (holder.get().terms?.protocol?.partyCheck === 'two-sided') {
+        refusedAnswer = { status: refusal.status, answer };
+        throw refusalErrorFor(holder.get(), refusal, savedCommandBody(entry).body.payload.txHash);
+      }
+      throw refusalErrorFor(holder.get(), refusal);
     }
     change = { request, wireBodyHash, answer, ...(refusal ? { refusal } : {}), ...(withheld ? { refusedUnsent: true } : {}), stage: 'answered' };
   } catch (error) {

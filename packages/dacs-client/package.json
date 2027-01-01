@@ -23,6 +23,7 @@
   },
   "type": "module",
   "files": [
+    "src/dacs/seller-replies.mjs",
     "src/dacs/payment-inclusion.mjs",
     "src/wallet/payment-proof-lane.mjs",
     "src/dacs/wallet-release-decision.mjs",
