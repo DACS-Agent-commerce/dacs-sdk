@@ -58,7 +58,8 @@ export function scriptedNode(signer) {
       getTransactionHistory: () => created.filter(tx => tx.content.from === data.address).slice(-10).reverse()
         .map(tx => ({ ...tx, status: node.status, blockNumber: 7 })),
       getLastBlockNumber: () => node.head,
-      getNetworkInfo: () => ({ nodeVersion: { version: node.version ?? '1.0.0-rc.33' }, forks: { referenceBlockRoom10: { activated: true }, osDenomination: { activationHeight: 0, activated: true, currentHeight: 9 }, signatureDomain: { activationHeight: null, activated: false, currentHeight: 9 } } }),
+      getNetworkInfo: () => ({ nodeVersion: node.reviewed && node.version === undefined ? { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false } : { version: node.version ?? '1.0.0-rc.33' },
+        forks: { l2psGate: { activated: true, activationHeight: 0 }, referenceBlockRoom10: { activated: true }, osDenomination: { activationHeight: 0, activated: true, currentHeight: 9 }, signatureDomain: { activationHeight: null, activated: false, currentHeight: 9 } } }),
       searchStoragePrograms: () => (node.indexed ? created : []).filter(({ content }) => content.data[1].programName === data.query).map(({ content }) => ({ storageAddress: content.to, programName: content.data[1].programName })),
       getTransactionStatus: () => (tx ? { state: 'included', blockNumber: 7 } : { state: 'unknown' }),
       getTxByHash: () => (tx ? { ...tx, status: node.status, blockNumber: 7 } : null),

@@ -8,9 +8,8 @@ import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from "@kynesyslabs/dacs/
 import { contentHash } from "@kynesyslabs/dacs";
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from "../../../packages/dacs-seller/src/dacs/demos-sr2-adapter.mjs";
 import { memoryJournal } from "../../../packages/dacs-seller/test/helpers/anchor-isolated-fixture.mjs";
-import { createCompletedSellerPorts, readSource } from "../../../packages/dacs-client/test/helpers/completed-purchase-seller.mjs";
 import { observeCompletedPurchase } from "../../../packages/dacs-client/test/helpers/completed-purchase-observer.mjs";
-import { startSellerHost } from "../../../packages/dacs-seller/src/host.mjs";
+import { onWindowDeployment } from "../../../packages/dacs-client/test/helpers/practice-deployment.mjs";
 import { deriveWalletIdentity } from "../../../packages/dacs-seller/src/cli/node-identity.mjs";
 import { fetchAsHost } from "../../../packages/dacs-seller/test/helpers/listener-host.mjs";
 import { buyer, seller as writer } from "../../../packages/dacs-seller/test/helpers/protocol-fixture.mjs";
@@ -18,6 +17,10 @@ import { authorityReader, TEST_CONNECTION } from "../../../packages/dacs-seller/
 import { summaryFor } from "../../../packages/dacs-seller/test/fixtures/listings.mjs";
 import { createInstalledPurchaseNode } from "./qualification-installed-purchase-node.mjs";
 import { openBridge } from "./qualification-installed-purchase-transport.mjs";
+
+// Both load the seller host, so they come after the practice deployment is registered.
+const { createCompletedSellerPorts, readSource } = await import("../../../packages/dacs-client/test/helpers/completed-purchase-seller.mjs");
+const { startSellerHost } = await import("../../../packages/dacs-seller/src/host.mjs");
 
 const write = (path, value) => writeFileSync(path, value, { flag: "wx", mode: 0o600 });
 async function credentials(directory) {
@@ -75,7 +78,7 @@ async function startSeller(node, dataDirectory, identity, after) {
           txRef: { kind: "demos", txHash: signedProjection.hash, blockNumber: node.inclusion(signedProjection.hash).blockNumber } } };
     } } };
   }
-  const host = await startSellerHost({ dataDirectory, buildCapabilities: createCapabilities, delegatedSessions: { encryptionKey } });
+  const host = await onWindowDeployment(startSellerHost, { dataDirectory,buildCapabilities: createCapabilities, delegatedSessions: { encryptionKey } });
   after(() => host.close());
   return { host, fixture, dataDirectory, events };
 }

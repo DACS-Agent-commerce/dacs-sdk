@@ -4,7 +4,7 @@ import { sha256Hex } from '@kynesyslabs/dacs';
 import { bindCommitmentWindow } from '../src/devnet-demo/commitment-window.mjs';
 import { createRetainedCreateRecovery } from '../src/devnet-demo/retained-create-recovery.mjs';
 import { createNeverSignedProof } from '../src/devnet-demo/never-signed-line.mjs';
-import { WINDOW_BUILD } from './helpers/asked-line-world.mjs';
+import { windowNetworkInfo, WINDOW_BUILD } from './helpers/asked-line-world.mjs';
 import { address, claim, confirmedLine, endedUnused, json, keepConfirmation, kind, lane, ok, order, pins, proveApprovalEnd, shop, wallet } from './helpers/commitment-close-world.mjs';
 
 for (const stopAt of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
@@ -109,7 +109,8 @@ for (const listed of [false, true]) {
   }
 }
 
-test('a confirmation-only approval uses the asked-line proof until its commitment is closed', async () => {
+for (const legacy of [false, true]) test(legacy ? 'an rc.33 confirmation-only approval stays held' :
+  'a confirmation-only approval uses the asked-line proof until its commitment is closed', async () => {
   const { key, tx, line, journal } = confirmedLine(), intent = {};
   const path = import.meta.filename, stateLock = { held: () => true, path };
   const artifactJournal = { get: async (name) => { assert.equal(name, key); return intent; } };
@@ -121,7 +122,7 @@ test('a confirmation-only approval uses the asked-line proof until its commitmen
       const { message, data } = JSON.parse(options.body).params[0];
       if (message === 'getAddressNonce') return json(ok(0));
       if (message === 'getLastBlockNumber') return json(ok(head));
-      if (message === 'getNetworkInfo') return json(ok({ nodeVersion: { version: '1.0.0-rc.33' }, forks: { referenceBlockRoom10: { activated: true } } }));
+      if (message === 'getNetworkInfo') return json(ok(legacy ? { ...windowNetworkInfo(), nodeVersion: { version: '1.0.0-rc.33' } } : windowNetworkInfo()));
       if (message === 'getTransactionStatus') {
         assert.equal(data.hash, tx.hash);
         return json({ result: 404, response: { state: 'unknown', checkedThroughBlock: head }, extra: { reason: 'not_found' }, require_reply: false });
@@ -139,6 +140,7 @@ test('a confirmation-only approval uses the asked-line proof until its commitmen
   line.closingBlock = (await prove(line, path, [])).closingBlock;
   assert.equal(line.closingBlock?.number, 110);
   head = 126;
+  if (legacy) return assert.notEqual((await prove(line, path, [])).reason, 'never-executed');
   assert.equal((await prove(line, path, [])).reason, 'never-executed');
   intent.commitmentClose = { hash: tx.hash, nonce: 1 };
   const before = calls;

@@ -64,6 +64,10 @@ async function stopped(t, { stop, states }) {
   w.readNode = async (message, data) => {
     if (message === 'getBlockByNumber' && data.blockNumber === 0) return;
     const answer = await chain.handle({ method: 'nodeCall', params: [{ message, data }] });
+    if (message === 'getNetworkInfo') {
+      answer.response.nodeVersion = { ...VERSION };
+      answer.response.forks.l2psGate = { activated: true, activationHeight: 0 };
+    }
     if (message === 'getBlockByNumber' && answer.response) answer.response.content.timestamp = NOW / 1000 + data.blockNumber;
     return Response.json(answer);
   };
@@ -121,7 +125,8 @@ async function stopped(t, { stop, states }) {
 const REFUSED = { refused: 'payment_recovery_uncertain' }, WAITING = { status: 'broadcast_reported', outcome: 'awaiting_inclusion' };
 const ENDED = { status: 'payment_uncertain', outcome: 'never_executed' }, SETTLED = { status: 'settled_verified', outcome: 'verified' };
 
-const BUILD = '1.0.0-rc.33';
+const VERSION = { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false };
+const BUILD = VERSION.version + '@' + VERSION.commit;
 const BLOCKED = { refused: 'invalid_state' };
 const unansweredCases = CASES.filter(({ ends }) => !ends);
 
@@ -256,7 +261,7 @@ for (const [what, edit] of [
   });
 }
 
-for (const version of ['0.9.8', 'unread', null, 'changed']) {
+for (const version of ['1.0.0-rc.33', '0.9.8', 'unread', null, 'changed']) {
   test(`a node version of ${version} cannot prove an unanswered payment`, async (t) => {
     const s = await stopped(t, CASES[0]), { chain, w } = s;
     const { readNode } = w;
@@ -274,7 +279,7 @@ for (const version of ['0.9.8', 'unread', null, 'changed']) {
       count++;
       const info = await result.json();
       if (version === null) return Response.json({ result: 500, response: null });
-      info.response.nodeVersion.version = version === 'changed' ? (count === 1 ? BUILD : '0.9.8') : version;
+      info.response.nodeVersion.version = version === 'changed' ? (count === 1 ? VERSION.version : '0.9.8') : version;
       return Response.json(info);
     };
     assert.notEqual((await s.recheck()).outcome, 'never_executed');
@@ -502,3 +507,58 @@ for (const entry of CASES) {
     });
   }
 }
+
+test('saved unanswered end needs history and final payment reads again across restart', async t => {
+  const s = await stopped(t, CASES[0]), { w, chain, hash } = s;
+  chain.later(11);
+  await s.recheck();
+  await s.recheck();
+  chain.later(16);
+  const seen = [], read = w.readNode;
+  let conflict = false;
+  w.readNode = async (message, data) => {
+    seen.push(message);
+    if (message === 'getTransactionHistory' && conflict) {
+      return Response.json({ result: 200, require_reply: false, extra: null, response: [{ hash, status: 'confirmed' }] });
+    }
+    return read(message, data);
+  };
+  for (let turn = 0; turn < 4; ++turn) {
+    if (turn === 3) await s.restart();
+    seen.length = 0;
+    assert.deepEqual(await s.recheck(), ENDED);
+    const page = seen.indexOf('getTransactionHistory');
+    assert.ok(page >= 0);
+    for (const name of ['getTransactionStatus', 'getTxByHash', 'getNetworkInfo']) assert.ok(seen.lastIndexOf(name) > page);
+  }
+  conflict = true;
+  assert.notEqual((await s.cancel()).cancelled, true);
+  assert.equal(w.sends(), 0);
+  conflict = false;
+  assert.deepEqual(await s.cancel(), { status: 'cancelled', cancelled: true });
+  assert.deepEqual(await s.cancel(), BLOCKED);
+  assert.equal(w.history(s.p).filter(row => row.type === 'cancelled').length, 1);
+});
+
+test('inclusion during the history read settles once and cannot authorize cancellation', async t => {
+  const s = await stopped(t, CASES[0]), { w, chain } = s;
+  chain.later(11);
+  await s.recheck();
+  await s.recheck();
+  chain.later(16);
+  const read = w.readNode;
+  let arrived = false;
+  w.readNode = async (message, data) => {
+    const reply = await read(message, data);
+    if (!arrived && message === 'getTransactionHistory') {
+      arrived = true;
+      s.include(SIGNED_AT + 1);
+    }
+    return reply;
+  };
+  assert.notEqual((await s.recheck()).outcome, 'never_executed');
+  assert.equal(arrived, true);
+  assert.notEqual((await s.cancel()).cancelled, true);
+  if (w.operation(s.p).status !== 'settled_verified') assert.deepEqual(await s.recheck(), SETTLED);
+  s.assertPaidOnce();
+});

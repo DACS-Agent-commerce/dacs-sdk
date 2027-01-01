@@ -40,7 +40,7 @@ const logicalAddressOf = (transaction) => transaction?.content?.data?.[1]?.metad
  */
 export function createReferenceBlockNode({
   head = 100,
-  rule = 'new',
+  rule = 'new', reviewed = false,
   room10 = rule !== 'old',
   notFoundMode = '400',
   expiredMode = 'fail',
@@ -233,6 +233,9 @@ export function createReferenceBlockNode({
         return envelope(200, { state: 'failed', blockNumber: record.blockNumber, ...expired,
           checkedThroughBlock: chain.head, resultCommittedInBlock: record.blockNumber + 1 });
       }
+      if (reviewed && record?.status === 'confirmed' && chain.head > record.blockNumber) {
+        return envelope(200, { state: 'included', blockNumber: record.blockNumber, checkedThroughBlock: chain.head, resultCommittedInBlock: record.blockNumber + 1 });
+      }
       if (record) return envelope(200, { state: record.status === 'failed' ? chain.failedState : 'included', blockNumber: record.blockNumber });
       return chain.notFoundMode === '404'
         ? envelope(404, { state: 'unknown', checkedThroughBlock: chain.head }, { reason: 'not_found' })
@@ -251,11 +254,12 @@ export function createReferenceBlockNode({
             forks: {
               osDenomination: { activated: true },
               signatureDomain: chain.activationHeight === null ? { activated: false } : { activated: true, activationHeight: chain.activationHeight },
+              ...(reviewed && { l2psGate: { activated: true, activationHeight: 0 } }),
               referenceBlockRoom10: { activated: chain.room10 },
               nonceEnforcement: { activated: true, activationHeight: 0 },
             },
             chainId: CHAIN_ID,
-            nodeVersion: { version: '1.0.0-rc.33' },
+            nodeVersion: reviewed ? { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false } : { version: '1.0.0-rc.33' },
           }),
       getNetworkParameters: () => ({ networkFee, rpcFee }),
       getLastBlockNumber: () => chain.head,

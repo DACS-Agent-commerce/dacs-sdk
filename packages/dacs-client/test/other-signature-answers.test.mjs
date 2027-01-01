@@ -23,12 +23,12 @@ const status = response => ({ result: 200, response, require_reply: false, extra
 const row = value => [value?.stage, value?.closing?.block?.number, value?.failure];
 const complete = at => ['failed', at, { blockNumber: at, nonceFence: 1 }];
 
-async function purchase(t, { twice = true, send = true, spend = true, buyerWallet } = {}) {
+async function purchase(t, { twice = true, send = true, spend = true, reviewed = true, buyerWallet } = {}) {
   const w = await retainedLaneWorld(t, standIns, { fileBacked: true, pinVersion: BOUND_PIN_VERSION, buyerWallet });
   const connection = 'TEST-answers';
   w.native.context.connectionId = connection;
   const p = await w.issue('TEST-payment', { createNonce: 1, deadline: NOW + 1_800_000 });
-  const chain = createReferenceBlockNode({ address: w.wallet.address, signHex: w.wallet.signHex, notFoundMode: '404' });
+  const chain = createReferenceBlockNode({ reviewed, address: w.wallet.address, signHex: w.wallet.signHex, notFoundMode: '404' });
   chain.number = 1;
   const own = await signPayment(w, p, { change: { reference_block: 100 } });
   const other = twice ? await signPayment(w, p, { change: { reference_block: 99 } }) : undefined;
@@ -735,4 +735,11 @@ test('unbroadcast proof: a native read without agreement support cannot save the
   assert.deepEqual(await rows(), before);
   assert.equal((await read()).resolved, true);
   quiet();
+});
+
+test('one signature stays held on rc.33 beyond the closing block', async t => {
+  const { check, refused } = await purchase(t, { twice: false, reviewed: false });
+  await check(111, waiting);
+  await check(127, waiting);
+  await refused();
 });

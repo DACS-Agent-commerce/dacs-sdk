@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './order-deployment.mjs';
 // A native-profile seller behind the wire handler, run by the real standalone host. The artifact anchor is the shipped one, the delivery
 // capability is the shipped devnet capability with its evidence reader on, and the payment evidence goes through the shipped wallet journal.
 // The Demos node is scripted (native-payment-node.mjs). Test stand-ins besides the node: the Agreement readback (an in-memory map, so an
@@ -455,7 +456,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     return built;
   };
   const start = async () => {
-    const running = await (walletSession === null ? startHost : walletSession.startHost)({ dataDirectory, buildCapabilities });
+    const running = await onWindowDeployment(walletSession === null ? startHost : walletSession.startHost, { dataDirectory, buildCapabilities });
     hosts.push(running);
     return running;
   };

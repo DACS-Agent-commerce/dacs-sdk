@@ -12,8 +12,9 @@ const event = 'protocol_wallet_anchor_failed';
 const blockHash = 'b'.repeat(64);
 
 // Keep the failure in the block and transaction history, separate from the programs that exist.
-async function failedOrder(t, { used = true, open = false, w = agreementCreateWorld(t) } = {}) {
+async function failedOrder(t, { reviewed = true, used = true, open = false, w = agreementCreateWorld(t) } = {}) {
   const id = w.purchase(), { node } = w;
+  node.reviewed = reviewed;
   w.wallet.outcome = 'lost';
   node.hidden = true;
   if (!used) w.wallet.referenceBlock = node.head;
@@ -28,7 +29,8 @@ async function failedOrder(t, { used = true, open = false, w = agreementCreateWo
   const proof = { bodies: 0, blocks: 0, status: { state: 'failed', blockNumber: 7 }, used, rule: { activated: true, activationHeight: 0 } };
   if (!used) { node.nonce--; node.head = 18; }
   node.readSpend = ({ message, data }) => {
-    if (message === 'getNetworkInfo') return { nodeVersion: { version: '1.0.0-rc.33' }, forks: {
+    if (message === 'getNetworkInfo') return { nodeVersion: reviewed ? { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false } : { version: '1.0.0-rc.33' }, forks: {
+      l2psSettlement: { activated: true, activationHeight: 0 },
       referenceBlockRoom10: { activated: true }, nonceIntegrity: { activated: proof.used, activationHeight: 1 }, nonceEnforcement: proof.rule,
       osDenomination: { activationHeight: 0, activated: true, currentHeight: node.head },
       signatureDomain: { activationHeight: null, activated: false, currentHeight: node.head } } };
@@ -163,7 +165,7 @@ for (const missing of [[], ['contentJson'], ['contentJson', 'nonce'], ['contentJ
   assert.equal((await w.planOf(next)).nonce, nonce);
 });
 
-const BUILD = '1.0.0-rc.33';
+const BUILD = '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a';
 
 test('a failed CREATE that used its number keeps the node build of that reading', async t => {
   const { w, id, intent } = await failedOrder(t);
@@ -321,7 +323,7 @@ function otherKeyRow(tx) {
   const contentJson = JSON.stringify(content);
   return { stage: 'key-called', requestId: 'earlier', requestHash: '2'.repeat(64), nonce: content.nonce,
     contentJson, hash: sha256Hex(contentJson), referenceBlock: 3,
-    closing: { build: '1.0.0-rc.33', block: { number: 18, hash: 'c'.repeat(64) }, proof: { numberUsedBy: null, sameLogicalAddress: false } } };
+    closing: { build: BUILD, block: { number: 18, hash: 'c'.repeat(64) }, proof: { numberUsedBy: null, sameLogicalAddress: false } } };
 }
 
 test('a retired key call leaves its number available for failure proof and the next purchase', async t => {
@@ -788,10 +790,38 @@ test('the absence check stays on the connection that confirmed the failed CREATE
       if (message === 'searchStoragePrograms') { listed = true; return []; }
       return node.readSpend({ message, data });
     },
+    checkRoute: async () => binding.connectionId,
     fetchImpl: node.fetch, timeoutMs: 1000, saveIntent: () => assert.fail('intent save'), saveLane: () => assert.fail('lane save'),
   }), /unproven/);
   assert.deepEqual(reads, ['getTxByHash', 'getNetworkInfo', 'searchStoragePrograms']);
   assert.deepEqual(await journal.get(intent), row);
+});
+
+test('a failed CREATE is not released when the route check answers with another connection', async t => {
+  const { releaseFailedAgreement } = await import('../src/wallet/failed-agreement-create.mjs');
+  const { w, id, tx, intent, proof } = await failedOrder(t);
+  const plan = { ...await w.planOf(id), authorizedTransaction: tx };
+  const row = await w.journal.get(intent), { journal, node } = w, { pins } = w.source;
+  const binding = { ...pins, connectionId: 'original' };
+  for (const lostAt of [1, 2]) {
+    let checks = 0;
+    await assert.rejects(releaseFailedAgreement({ plan, journal }, {
+      journal, pins, row, latest: row, binding, recover: async () => binding, context: async () => binding,
+      readStatus: async () => proof.status, failedInBlock: () => true,
+      failedStorageWrite: async (_hash, _row, _binding, _status, _body, _kept, observe) => {
+        observe({ hash: blockHash });
+        return { disposition: 'failed' };
+      },
+      node: async (message, data) => message === 'searchStoragePrograms' ? [] : node.readSpend({ message, data }),
+      checkRoute: async () => {
+        if (++checks === lostAt) throw new Error('The proof connection changed');
+        return binding.connectionId;
+      },
+      fetchImpl: node.fetch, timeoutMs: 1000, saveIntent: () => assert.fail('intent save'), saveLane: () => assert.fail('lane save'),
+    }), /proof connection changed/);
+    assert.equal(checks, lostAt);
+    assert.deepEqual(await journal.get(intent), row);
+  }
 });
 
 // Keep the same name answer across the initial plan, a failed block and a restart.
@@ -882,5 +912,15 @@ test('a lost GET cannot close a failed CREATE through an empty owner list', asyn
   assert.deepEqual(seen.pages, []);
   assert.equal((await w.journal.get(intent)).stage, 'broadcast-started');
   assert.equal(w.events(id, event).length, 0);
+  assert.deepEqual([w.wallet.requests, w.node.broadcasts], [1, 1]);
+});
+
+test('an unused Agreement number on rc.33 stays held at the full head', async t => {
+  const { w, id, intent } = await failedOrder(t, { reviewed: false, used: false });
+  await w.recheck(id);
+  w.node.head = 34;
+  await w.recheck(id);
+  assert.equal((await w.journal.get(intent)).failure, undefined);
+  assert.deepEqual(w.events(id, event), []);
   assert.deepEqual([w.wallet.requests, w.node.broadcasts], [1, 1]);
 });

@@ -107,6 +107,81 @@ function fixture(t, delivery) {
   return world;
 }
 
+const reviewedNode = { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false };
+for (const used of [false, true]) test('an approval rechecks its signed delivery from the new transport window, number used=' + used, async t => {
+  const w = fixture(t, true);
+  w.node.versionInfo = reviewedNode;
+  if (used) w.node.number = 1;
+  const mark = 'dacs/approval-closing/v1/' + w.tx.hash;
+  const first = await w.run();
+  assert.equal(first.outcome, undefined);
+  assert.equal(first.until, 246);
+  assert.equal(first.closingBlock, undefined, 'the ledger still matches the transport end');
+  assert.deepEqual(w.store.get(mark).block, { number: 230, hash: blockHash(230),
+    build: WINDOW_BUILD.replace('1.0.0-rc.33', reviewedNode.version + '@' + reviewedNode.commit) });
+  assert.ok(w.node.blocks.every(block => block.locked));
+  w.store = restart(w.store);
+  w.connection = {};
+  w.node.head = 245;
+  assert.equal((await w.run()).outcome, undefined);
+  w.node.head++;
+  const result = await w.run();
+  assert.equal(result.outcome, 'released', JSON.stringify(result));
+  assert.equal(result.reason, 'never-executed');
+  assert.deepEqual(w.blocks, heights(99, 246));
+});
+
+for (const seen of ['listed', 'included']) test('a ' + seen + ' delivery keeps the renewed approval held', async t => {
+  const w = fixture(t, true);
+  w.node.versionInfo = reviewedNode;
+  assert.equal((await w.run()).until, 246);
+  w.node.head = 246;
+  if (seen === 'listed') w.node.listedAt = 104;
+  else w.node.included = true;
+  assert.equal((await w.run()).outcome, undefined);
+});
+
+test('a different commit and a lower head cannot restart a delivery approval', async t => {
+  const w = fixture(t, true);
+  const key = 'dacs/approval-closing/v1/' + w.tx.hash;
+  w.node.versionInfo = { ...reviewedNode, commit: 'a'.repeat(40) };
+  assert.equal((await w.run()).outcome, undefined);
+  assert.equal(w.store.has(key), false);
+  w.node.versionInfo = reviewedNode;
+  w.node.head = w.close - 1;
+  assert.equal((await w.run()).outcome, undefined);
+  assert.equal(w.store.has(key), false);
+  w.node.head = w.close;
+  assert.equal((await w.run()).until, w.close + 16);
+  assert.equal(w.store.get(key).block.number, w.close);
+});
+
+test('a node change inside a sent commitment window frees nothing, and the new node frees the wallet for its next write', async () => {
+  const s = shop(0, true), { key } = s.first, close = () => s.artifacts.get(key).commitmentClose;
+  const held = async (number, version) => {
+    await s.open()();
+    assert.equal(close().closingBlock.number, number);
+    assert.ok(close().closingBlock.build.startsWith(version + ' '), close().closingBlock.build);
+    assert.deepEqual([close().proven, s.released(), s.held().state], [false, false, 'held']);
+    assert.equal(await s.completeNext(), false);
+  };
+  await held(100, '1.0.0-rc.33');
+  s.node.head = 108;
+  s.node.versionInfo = reviewedNode;
+  const build = reviewedNode.version + '@' + reviewedNode.commit;
+  await held(108, build);
+  // Block 117 would have ended the window of the old build.
+  s.node.head = 124;
+  await held(108, build);
+  s.node.head = 125;
+  s.node.blocks = [];
+  await s.open()();
+  const read = new Set(s.node.blocks.map(({ number }) => number));
+  for (const number of heights(89, 125)) assert.ok(read.has(number), 'missing block ' + number);
+  assert.deepEqual([s.released(), s.held().state], [true, 'free']);
+  assert.equal(await s.completeNext(), true);
+});
+
 for (const fault of ['deadline', 'refusal', 'other interruption']) {
   test('delivery reads HTTP headers before a body ' + fault, async t => {
     const w = fixture(t, true);
@@ -977,3 +1052,24 @@ test('a locked listing that contradicts a cached preflight block still vetoes la
   assert.equal(s.released(), false);
   assert.equal(s.held().state, 'held');
 });
+
+for (const delivery of [false, true]) for (const change of ['another chain', 'another node build', 'a damaged row']) {
+  test((delivery ? 'transport close' : 'signed commitment') + ' stays held for one turn after ' + change + ', then ends only on the full proof', async t => {
+    const w = fixture(t, delivery), key = await w.slow();
+    if (change === 'another chain') w.scope.chainIdentity = 'b'.repeat(64);
+    if (change === 'another node build') w.node.versionInfo = { version: '1.0.0-rc.33', commit: 'different' };
+    if (change === 'a damaged row') w.store.get(key).prefix.last.hash = 'f'.repeat(64);
+    assert.equal((await w.run()).outcome, undefined);
+    assert.ok(!w.blocks.includes(138), 'the saved position earned credit');
+    assert.equal(w.store.get(key).consumed, true);
+    assert.equal(w.store.get(key).prefix, undefined);
+    // The next turn begins at the first block. One missing block near the end still frees nothing.
+    w.refuse = 226;
+    assert.equal((await w.run(225)).outcome, undefined);
+    assert.equal(w.blocks[0], 99);
+    const last = await w.run();
+    assert.equal(last.outcome, 'released', JSON.stringify(last));
+    assert.equal(last.reason, 'never-executed');
+    assert.deepEqual(w.blocks, heights(99, 226));
+  });
+}

@@ -10,6 +10,7 @@ import { REASK_GAP_MS, delegatedCommandBody } from '../src/dacs/delegated-comman
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { JOB2, PATHS, TEST_CONNECTION, allotmentUnits, composedWorld, deliveryEvidenceAddress, walletSign } from './helpers/composed-recovery-world.mjs';
 import { load } from './helpers/composed-recovery-hooks.mjs';
+import { onPackagedDeployment, onWindowDeployment } from '../../dacs-seller/test/helpers/order-deployment.mjs';
 import { canonicalize, createFixedPriceAgreementSignatureContribution, fixedPriceAgreementLogicalAddress, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_SESSION_PATHS, signSellerSessionDelegation } from '@kynesyslabs/dacs/wire';
 
@@ -303,6 +304,51 @@ test('the buyer\'s test wallet signs a CREATE only within the fee limit it is gi
   assert.deepEqual(limits, ['13000000000'], '18 DEM less the 3 DEM storage reserve and the 2 DEM a payment costs in this world, gas included');
   assert.equal(stage(a), 'seller-committed');
   assert.equal(world.chain.creates({ writer: world.buyer, artifactKind: 'Agreement' }).length, 1);
+});
+
+test('only the delegated purchase begun on the bounded deployment continues through delivery on the packaged deployment', { timeout: TEST_TIMEOUT_MS }, async (t) => {
+  const world = await onWindowDeployment(composedWorld, t, { commitOnSignature: false });
+  const purchase = await begin(world, 'TEST-a');
+  // Prepare a second authentic request before the restart, without sending it to the seller.
+  const other = await world.purchase('TEST-b');
+  const { message } = await world.protocol().sessionBeginRequest(other.get(), world.buyer.address);
+  const { requestId, scope, challengeScope, proofPayload } = other.get().state.protocol.sessionBegin;
+  const text = canonicalize({ requestId, scope, challengeScope, buyerProof: { payload: proofPayload, signature: walletSign(message) } });
+  assert.notEqual(scope.jobId, purchase.jobId);
+
+  world.restart();
+  await onPackagedDeployment(world.restartSeller);
+  const held = { ready: false, causes: ['execution_window_unproven'] };
+  assert.deepEqual(await world.ready(), held);
+  const effects = () => [world.counts.sellerSignatures, world.counts.buyerTransferSignatures, world.chain.executions()];
+  const before = effects();
+  const fresh = await world.post(DACS_SELLER_SESSION_PATHS.begin, { text });
+  assert.deepEqual([fresh.status, fresh.body.error], [503, 'seller_not_ready']);
+  assert.match(fresh.body.message, /no proven execution window/);
+  assert.deepEqual(effects(), before, 'zero new signatures or transaction sends');
+  assert.equal((await world.discoveryDocument()).payload.ready, false);
+
+  const mark = world.requests.length;
+  const a = await identify(world, purchase);
+  const { challenge, contextChallenge } = purchase.get().state.protocol;
+  assert.equal(contextChallenge.answer.sessionNonce, challenge.sessionNonce, 'identity saved the challenge for the bootstrapped session');
+  const [asked] = world.sent(PATHS.contextChallenge);
+  assert.deepEqual(JSON.parse(asked.body).body, { route: PATHS.contextChallenge, jobId: purchase.jobId, payload: {} });
+  await plan(world, a);
+  const steps = [DACS_SELLER_SESSION_PATHS.bootstrap, DACS_SELLER_SESSION_PATHS.identity, PATHS.contextChallenge, PATHS.context];
+  assert.deepEqual(since(world, mark).map(request => request.path).filter(path => steps.includes(path)), steps);
+  for (const path of steps) {
+    assert.deepEqual(world.sent(path).map(request => request.status), [200], path);
+  }
+  await submit(world, a);
+  assert.equal(stage(a), 'seller-committed');
+  await pay(world, a);
+  await deliver(world, a);
+  assert.equal(world.counts.buyerTransferSignatures, 1);
+  assert.equal(world.chain.transfers(world.buyer.address, world.payee).length, 1);
+  assert.equal(world.chain.creates({ writer: world.seller, artifactKind: 'Deliverable' }).length, 1);
+  assert.deepEqual(await world.ready(), held);
+  assert.equal((await world.discoveryDocument()).payload.ready, false);
 });
 
 test('a purchase from a seller whose wallet journals have no room is refused before the buyer signs anything, and completes once there is room', { timeout: TEST_TIMEOUT_MS }, async (t) => {

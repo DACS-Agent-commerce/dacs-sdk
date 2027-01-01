@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { bindProofRoute } from '@kynesyslabs/dacs/substrate';
 import { ownNetwork } from './helpers/own-network.mjs';
 import { causeChain } from './helpers/node-wallet-signing-spy.mjs';
 import { gateWorld, openPass } from './helpers/effect-gate-world.mjs';
@@ -124,3 +125,42 @@ test("a node that reports another chain id after the approval is refused before 
   await assert.rejects(signIn(w, own, evidenceInput(w)), carries('identity_mismatch'));
   assert.equal(w.nodeDemosPrototype.sign.mock.callCount(), 0, 'the SDK was not asked to sign'); assert.deepEqual(releasedIds(w), ['TEST-ledger-1']); assertNothingSent(w);
 });
+
+// The wallet's own route check, given the answer of a node that is not the signed build, or a good answer that comes too late.
+for (const [title, answer, late, code] of [
+  ['a wrong build', { commit: '0'.repeat(40) }, false, 'deployment_unqualified'],
+  ['a wrong build answered after the deadline', { commit: '0'.repeat(40) }, true, 'deployment_unqualified'],
+  ['an unknown build answered after the deadline', { version: 'TEST-unknown-build' }, true, 'deployment_unqualified'],
+  ['the signed build answered after the deadline', null, true, 'tp1_authority_timeout'],
+  ['a connection that changes while the node answers', null, false, 'effect_gate_refused'],
+]) {
+  test(`a signature is refused ${code} on ${title}: no signature, nothing sent`, async t => {
+    const own = await ownNetwork(t), w = await own.run(() => gateWorld(t, { own, seller: false }));
+    const owner = w.currentOwner(), { checkRoute } = owner, { commit, dirty, reportedVersion } = own.rig.deployment.payload;
+    const { chainId, forks } = own.rig.chain;
+    let checks = 0, now = w.clock.now();
+    w.clock.now = () => now;
+    const result = await own.run(async () => {
+      const pass = await openPass(w);
+      // The reads before the gate hand over the node's answer or its absence; the gate alone asks for a fresh one.
+      owner.checkRoute = (...request) => {
+        if (request.length > 1) return checkRoute(...request);
+        checks++;
+        if (late) now += 10_001;
+        if (code === 'effect_gate_refused') {
+          let local = { endpoint: own.rig.deployment.payload.endpoint, connectionId: 'TEST-first' };
+          return bindProofRoute(() => local, undefined, async () => {
+            local = { ...local, connectionId: 'TEST-second' };
+            return { chainId, forks, nodeVersion: { version: reportedVersion, commit, dirty } };
+          }).checkRoute(request[0]);
+        }
+        return checkRoute(request[0], answer && { chainId, forks, nodeVersion: { version: reportedVersion, commit, dirty, ...answer } });
+      };
+      return pass.run(() => w.send());
+    });
+    assert.equal(checks, 1);
+    assert.equal(result.error?.code, code, JSON.stringify(result));
+    assert.equal(causeChain(w.session.internalCauseOf(result)).some(link => link.message === 'The node does not match the signed deployment'), answer !== null);
+    assert.equal(w.signsInsideSign, 0); assertNothingSent(w);
+  });
+}

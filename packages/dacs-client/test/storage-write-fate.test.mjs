@@ -14,7 +14,7 @@ const HASH = 'a1'.repeat(32), OTHER = 'b2'.repeat(32), ADDRESS = `0x${'c'.repeat
 const CLOSING_BLOCK = { number: CLOSING, hash: CLOSING_HASH };
 const PINS = { network: 'demos-testnet', chainIdentity: 'd'.repeat(64) };
 const CREATE = { storageAddress: `stor-${'1'.repeat(40)}`, programName: 'TEST-program', metadata: { logicalAddress: 'TEST-address' } };
-const ROOM10_INFO = { nodeVersion: { version: '1.0.0-rc.33' }, forks: { osDenomination: { activated: true }, signatureDomain: { activated: false }, referenceBlockRoom10: { activated: true }, nonceEnforcement: { activated: true, activationHeight: 0 } } };
+const ROOM10_INFO = { nodeVersion: { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false }, forks: { l2psGate: { activated: true, activationHeight: 0 }, osDenomination: { activated: true }, signatureDomain: { activated: false }, referenceBlockRoom10: { activated: true }, nonceEnforcement: { activated: true, activationHeight: 0 } } };
 const envelope = (result, response, extra = null) => ({ result, response, require_reply: false, extra });
 
 const heightHash = number => number.toString(16).padStart(64, '0');
@@ -33,7 +33,7 @@ function node(change = {}) {
     getNetworkInfo: () => envelope(200, next(state.networkInfos)),
     getLastBlockNumber: () => envelope(200, state.head),
     getAddressNonce: () => envelope(200, next(state.numbers)),
-    getTransactionHistory: () => envelope(200, state.history.status === 'found' ? [{ hash: state.history.hash, status: 'confirmed' }] : []),
+    getTransactionHistory: () => envelope(200, state.history.status === 'found' ? [{ ...state.other.body, hash: state.history.hash, status: 'confirmed' }] : []),
     getBlockByNumber: ({ blockNumber }) => envelope(200, { number: blockNumber, status: 'confirmed', hash: blockHash(blockNumber),
       content: { previousHash: blockHash(blockNumber - 1), ordered_transactions: state.listed[blockNumber] ?? [] } }),
     getTransactionStatus: ({ hash }) => (hash === HASH ? state.own.status : envelope(200, state.other.status)),
@@ -376,3 +376,7 @@ for (const [field, answer, reason] of [
       && error.cause.message === `the node does not clearly show that the write was not executed: ${reason}`);
   });
 }
+
+test('the same complete window stays held on rc.33', async () => {
+  await assert.rejects(prove(node({ networkInfo: { ...ROOM10_INFO, nodeVersion: { version: '1.0.0-rc.33' } } })), { code: FATE_UNPROVEN });
+});

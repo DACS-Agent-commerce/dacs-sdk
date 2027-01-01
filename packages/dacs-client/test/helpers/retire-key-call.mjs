@@ -18,8 +18,10 @@ export async function fixture(journal) {
   const [[key, row]] = await journal.entries();
   const content = JSON.parse(row.contentJson);
   const request = { ...content, requestHash: row.requestHash, matches: candidate => candidate.to === content.to };
-  const node = { head: first, nonce: 0, currentStatus: true, version: '1.0.0-rc.33', reads: [], connectionId: 'test-retirement-' + ++connection };
+  const node = { head: first, nonce: 0, currentStatus: true, version: '1.0.0-rc.35', reads: [], connectionId: 'test-retirement-' + ++connection };
   const source = { pins, rpc: assert.fail,
+    // As the wallet transport without a signed profile: it names the connection that is there now. Set `node.connectionId` for another one.
+    checkRoute: async () => node.connectionId,
     observeBinding: async () => ({ ...pins, connectionId: node.connectionId }),
     async readRpc(path, body) {
       assert.ok((await journal.get(key)).closing);
@@ -29,7 +31,7 @@ export async function fixture(journal) {
       if (node.fail === message) throw new Error('read unavailable');
       if (message === 'getLastBlockNumber') return answer(node.head);
       if (message === 'getBlockByNumber') return answer(block(data.blockNumber, [], hashAt));
-      if (message === 'getNetworkInfo') return answer({ nodeVersion: { version: node.version }, forks: { referenceBlockRoom10: { activated: true } } });
+      if (message === 'getNetworkInfo') return answer({ nodeVersion: node.version === '1.0.0-rc.35' ? { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false } : { version: node.version }, forks: node.forks ?? { l2psSettlement: { activated: true, activationHeight: 0 }, l2psGate: { activated: true, activationHeight: 0 }, referenceBlockRoom10: { activated: true } } });
       if (message === 'getTransactionStatus') return node.currentStatus
         ? { result: 404, response: { state: 'unknown', checkedThroughBlock: node.through ?? node.head }, extra: { reason: 'not_found' }, require_reply: false }
         : answer({ state: 'unknown' });

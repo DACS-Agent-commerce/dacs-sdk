@@ -1,3 +1,4 @@
+import { windowNetworkInfo } from './asked-line-world.mjs';
 import assert from 'node:assert/strict';
 import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { classifyDispatchHistory, createEffectHistoryReader, nativeWalletLaneKey, isNativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
@@ -82,7 +83,9 @@ export function shop(stopAt = 0, sent = false, reference = 89) {
   const chainSource = closeSource(pins, tx, node, () => assert.ok(artifacts.get(key).commitmentClose), () => locked);
   function open(retryNow) {
     const connectionId = crypto.randomUUID();
-    const chain = { source: { ...chainSource, currentLocal: () => ({ connectionId }) }, readQualifiedBuild: async () => ({ commit: node.commit, connectionGeneration: connectionId }) };
+    // As the session's own route check, which answers its connection. A test can let it name another one (`route`) or refuse (`routeLost`).
+    const checkRoute = async () => { if (node.routeLost) throw node.routeLost; return node.route ?? connectionId; };
+    const chain = { checkRoute, source: { ...chainSource, currentLocal: () => ({ connectionId }) }, readQualifiedBuild: async () => ({ commit: node.commit, connectionGeneration: connectionId }) };
     stopped = false;
     const artifactJournal = journal(artifacts);
     const transport = { pins, journal: journal(source), async withWalletNonceLock(scope, work) {
@@ -201,7 +204,7 @@ export function closeSource(pins, tx, node, checkClose, isLocked) {
           node.editBlock?.(block, locked);
           return json(ok(block));
         }
-        case 'getNetworkInfo': return json(ok({ nodeVersion: node.versionInfo ?? { version: '1.0.0-rc.33' }, forks: node.forks ?? (node.known ? { referenceBlockRoom10: { activated: true } } : { referenceBlockRoom20: { activated: true } }) }));
+        case 'getNetworkInfo': return json(ok({ nodeVersion: node.versionInfo ?? windowNetworkInfo().nodeVersion, forks: node.forks ?? (node.known ? windowNetworkInfo().forks : { referenceBlockRoom20: { activated: true } }) }));
         case 'getTransactionStatus': {
           assert.equal(data.hash, hash);
           const state = node.states?.shift() ?? (node.included ? 'included' : 'unknown');

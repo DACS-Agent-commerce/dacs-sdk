@@ -451,6 +451,34 @@ for (const { title, reply, restart = false } of UNPROVEN) {
   });
 }
 
+// The route check is asked once at the end of the proof that frees the reservation, and once in the read after it, before the replacement is
+// signed. The one of a real connection refuses when that connection is gone, and every later answer is then on another connection.
+for (const [how, other] of [['refuses', () => { throw new Error('The proof connection changed'); }], ['names another connection', () => 'TEST-other-connection']]) {
+  for (const nth of [1, 2]) test(`a record is not replaced when route check ${nth} ${how}, and is replaced exactly once after a full read`, async (t) => {
+    const s = await evidenceSeller(t), { connection } = s.chain;
+    drops(s.chain);
+    await s.ask();
+    await closeAndAdvance(s);
+    lands(s.chain);
+    let checks = 0;
+    Object.defineProperty(s.chain, 'connection', { configurable: true, get() {
+      if (/\bcheckRoute\b/.test(new Error().stack)) checks += 1;
+      return checks >= nth ? other() : connection;
+    } });
+    const { active } = await s.wallet.reservation();
+    await s.ask();
+    assert.ok(checks >= nth, 'the route check was asked');
+    assert.deepEqual(s.counts(), { signatures: 1, sends: 1, records: 0, deliveries: 0 });
+    // Without the first check the proof is not complete. With it the proof stands, and only the replacement waits.
+    const kept = await s.wallet.reservation(), { txHash, closed } = active.signed;
+    assert.deepEqual(kept.active, nth === 1 ? active : null);
+    if (nth === 2) assert.deepEqual(kept.closedBlocks, { [txHash]: { ...closed.block, build: closed.build, nonce: active.nonce } });
+    Object.defineProperty(s.chain, 'connection', { configurable: true, writable: true, value: connection });
+    for (let request = 0; request < 3; request += 1) await s.ask();
+    assert.deepEqual(s.counts(), { signatures: 2, sends: 2, records: 1, deliveries: 1 });
+  });
+}
+
 test('a held record that appears in a block later is the one record of the order, also after another transaction used its number', async (t) => {
   const s = await evidenceSeller(t);
   drops(s.chain);

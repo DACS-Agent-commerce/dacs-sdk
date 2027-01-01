@@ -1,3 +1,4 @@
+const reviewed = { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false };
 // Unshipped test helper: an open sign line whose key was asked and whose signature nobody saved, as a process that is gone left it,
 // over the real policy ledger and the real seller lock, and a scripted chain that answers the reads of its proof.
 import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
@@ -16,10 +17,10 @@ import { JOBS, PAYMENT_TX_REF, T0, artifactAuthority, buyer, confirmationFor, pi
 export const NONCE = 1, REFERENCE_BLOCK = 100;
 const inOperation = (work, operationId) => runAheadOperation({ operationId, operationClass: 'job-create', currentAuthorization: () => true }, work);
 const RECEIVER = `0x${'5'.repeat(64)}`;
-const FATE_FORKS = Object.freeze({ osDenomination: { activated: true }, signatureDomain: { activated: false }, referenceBlockRoom10: { activated: true } });
-export const windowNetworkInfo = () => ({ chainId: 1, forks: FATE_FORKS, nodeVersion: { version: '1.0.0-rc.33' } });
+const FATE_FORKS = Object.freeze({ l2psSettlement: { activated: true, activationHeight: 0 }, l2psGate: { activated: true, activationHeight: 0 }, osDenomination: { activated: true }, signatureDomain: { activated: false }, referenceBlockRoom10: { activated: true } });
+export const windowNetworkInfo = () => ({ chainId: 1, forks: FATE_FORKS, nodeVersion: { ...reviewed } });
 /** The build the seller saves of a node that answers windowNetworkInfo(). */
-export const WINDOW_BUILD = '1.0.0-rc.33 [[true,null],[null,null]]';
+export const WINDOW_BUILD = '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a [[true,null],[null,null]]';
 /** Makes `version` one more known build with the rules of 1.0.0-rc.33 until the test ends. */
 export function knownVersion(t, version) {
   const { get } = Map.prototype;
@@ -54,7 +55,7 @@ export function scriptedChain({ head = REFERENCE_BLOCK, number = NONCE - 1, sear
     getLastBlockNumber: () => chain.head,
     getBlockByNumber: ({ blockNumber }) => block(blockNumber),
     getNetworkInfo: () => ({ forks: chain.forks, chainId: 1,
-      nodeVersion: { version: Object.hasOwn(chain.forks, 'referenceBlockRoom10') ? '1.0.0-rc.33' : '0.9.8' } }),
+      nodeVersion: Object.hasOwn(chain.forks, 'referenceBlockRoom10') ? { ...reviewed } : { version: '0.9.8' } }),
     getTransactionHistory: ({ start, limit }) => [...included.values()].sort((left, right) => right.tx.content.nonce - left.tx.content.nonce).map(shown).slice(start, start + limit),
     getTransactionStatus: ({ hash }) => (included.has(hash) ? { state: 'included', blockNumber: included.get(hash).block } : { state: 'unknown' }),
     getTxByHash: ({ hash }) => shown(included.get(hash)),
@@ -76,7 +77,9 @@ export function scriptedChain({ head = REFERENCE_BLOCK, number = NONCE - 1, sear
   };
   /** Starts the counts that `answer` is given again from 1. */
   chain.recount = () => counts.clear();
+  // As the session's own: the route check answers the connection. A test that sets `route` lets it answer that one instead.
   chain.proof = { source: { fetchImpl, currentLocal: () => ({ connectionId: chain.connectionId }), observeIdentity: async () => chain.identity },
+    checkRoute: async () => chain.route ?? chain.proof.source.currentLocal().connectionId,
     readQualifiedBuild: async () => (typeof chain.build === 'function' ? chain.build() : chain.build) };
   return chain;
 }
@@ -93,7 +96,7 @@ export function scriptedChain({ head = REFERENCE_BLOCK, number = NONCE - 1, sear
  * - `saveSigned(tx, operationId, states)`: puts the signed bytes of `tx` in the history, as `operationId` saved them, and the later `states`
  *   of that transaction, by default a confirmation and a broadcast that were started.
  */
-export async function askedLineSeller(t, { named = true, asked = true, searched = false } = {}) {
+export async function askedLineSeller(t, { named = true, asked = true, searched = false, artifactJournal } = {}) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'TEST-asked-line-')));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const path = join(directory, 'ledger'), stateLock = await acquireSellerStateLock(directory);
@@ -119,8 +122,8 @@ export async function askedLineSeller(t, { named = true, asked = true, searched 
   await writeFile(path, (await text()).replaceAll(own, reservationId));
   const seller = { approve, chain, clock, history, key, path, policy, request, requestOf, reservationId, rows, stateLock, text, historyError: null };
   seller.line = async () => (await rows()).find((row) => row.reservationId === reservationId);
-  seller.prove = createNeverSignedProof({ pins: sourceBinding, address: key.address, chain: chain.proof,
-    stateLock: { path: stateLock.path, held: () => stateLock.held() && !seller.lockLost }, journal: { entries: async () => { if (seller.historyError) throw seller.historyError; return history; } } });
+  seller.prove = createNeverSignedProof({ artifactJournal, pins: sourceBinding, address: key.address, chain: chain.proof,
+    stateLock: { path: stateLock.path, held: () => stateLock.held() && !seller.lockLost }, journal: { withOwnedOrAcquiredLane: artifactJournal?.withOwnedOrAcquiredLane, entries: async () => { if (seller.historyError) throw seller.historyError; return history; } } });
   seller.reconcile = async (approval = policy()) => {
     chain.recount();
     const { released, held } = await approval.reconcile(null, seller.prove);

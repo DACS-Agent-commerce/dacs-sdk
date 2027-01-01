@@ -35,7 +35,7 @@ async function start(t) {
 test('retirement marks before reading and waits for the full storage proof without issuing a write', async t => {
   const { journal, node, key, retire } = await start(t);
   await assert.rejects(retire(), held(/closing block is saved/));
-  assert.deepEqual(node.reads, ['getLastBlockNumber', 'getNetworkInfo', 'getBlockByNumber', 'getNetworkInfo']);
+  assert.deepEqual(node.reads, ['getNetworkInfo', 'getLastBlockNumber', 'getBlockByNumber', 'getNetworkInfo']);
   node.head = end - 1;
   await assert.rejects(retire(), held(/once block/));
   assert.equal((await approvedWrite(journal)).calls, 0);
@@ -73,7 +73,7 @@ test('missing content, an independent signer, retained bytes and a future refere
   node.head = end;
   await assert.rejects(retire(), held(/closing block is saved/));
   assert.equal((await journal.get(key)).closing.block.number, end);
-  assert.deepEqual(node.reads, ['getLastBlockNumber', 'getNetworkInfo', 'getBlockByNumber', 'getNetworkInfo', 'getLastBlockNumber', 'getNetworkInfo', 'getBlockByNumber', 'getNetworkInfo']);
+  assert.deepEqual(node.reads, ['getNetworkInfo', 'getLastBlockNumber', 'getBlockByNumber', 'getNetworkInfo', 'getNetworkInfo', 'getLastBlockNumber', 'getBlockByNumber', 'getNetworkInfo']);
   assert.equal((await approvedWrite(journal)).calls, 0);
   node.head += end - first;
   assert.deepEqual(await retire(), { numberUsedBy: null, sameLogicalAddress: false });
@@ -103,7 +103,7 @@ test('an unavailable closing block, unknown node version or interrupted proof ke
   node.head = end;
   node.version = 'unknown';
   await assert.rejects(retire(), held(/node version/));
-  node.version = '1.0.0-rc.33';
+  node.version = '1.0.0-rc.35';
   node.fail = 'getBlockByNumber';
   await assert.rejects(retire(), held(/read failed/));
   assert.equal((await approvedWrite(journal)).calls, 0);
@@ -140,10 +140,13 @@ test('a changed connection or signed copy at the final check keeps the number he
   const marked = await journal.get(key);
   node.head = end;
   const observe = source.observeBinding;
-  let checks = 0;
-  source.observeBinding = async () => ({ ...await observe(), connectionId: ++checks === 1 ? 'first' : 'second' });
-  await assert.rejects(retire(), held(/connection changed during the proof/));
-  assert.deepEqual(await journal.get(key), marked);
+  // The connection is read twice before the proof starts, and once more at the final check.
+  for (const [before, message] of [[1, /connection changed before the proof/], [2, /connection changed during the proof/]]) {
+    let checks = 0;
+    source.observeBinding = async () => ({ ...await observe(), connectionId: ++checks <= before ? 'first' : 'second' });
+    await assert.rejects(retire(), held(message));
+    assert.deepEqual(await journal.get(key), marked);
+  }
   source.observeBinding = observe;
   let copies = 0;
   await assert.rejects(retireKeyCall(journal, source, key, request, async hash => {
@@ -153,6 +156,47 @@ test('a changed connection or signed copy at the final check keeps the number he
   assert.equal(copies, 2);
   assert.deepEqual(await journal.get(key), marked);
   assert.equal((await approvedWrite(journal)).calls, 0);
+});
+
+test('a route check that refuses, or another connection during the reads, saves no closing block and no proof', async t => {
+  const { journal, node, key, row, source, retire } = await start(t);
+  const { checkRoute } = source, original = node.connectionId;
+  const refusedAt = async (last, saved) => {
+    let checks = 0;
+    source.checkRoute = async () => {
+      if (++checks === last) throw new Error('The proof connection changed');
+      return checkRoute();
+    };
+    await assert.rejects(retire(), held(/read failed/));
+    assert.equal(checks, last);
+    source.checkRoute = checkRoute;
+    assert.deepEqual(await journal.get(key), saved);
+    assert.equal((await approvedWrite(journal)).calls, 0);
+  };
+  const replacedAt = async (message, reason, saved) => {
+    const { readRpc } = source;
+    source.readRpc = async (path, body) => {
+      if (body.params[0].message === message) node.connectionId = original + '-replaced';
+      return readRpc(path, body);
+    };
+    await assert.rejects(retire(), held(reason));
+    assert.notEqual(await source.checkRoute(), original);
+    source.readRpc = readRpc;
+    node.connectionId = original;
+    assert.deepEqual(await journal.get(key), saved);
+    assert.equal((await approvedWrite(journal)).calls, 0);
+  };
+  // Before the mark is read, before the mark is saved, and before the closing block is saved.
+  for (const at of [1, 2]) await refusedAt(at, row);
+  await refusedAt(3, { ...row, closing: {} });
+  await replacedAt('getBlockByNumber', /connection changed/, { ...row, closing: {} });
+  await assert.rejects(retire(), held(/closing block is saved/));
+  const marked = await journal.get(key);
+  node.head = end;
+  // Before the proof, and after it, when only its save is left.
+  for (const at of [1, 2]) await refusedAt(at, marked);
+  await replacedAt('getTransactionStatus', /connection changed during the proof/, marked);
+  assert.deepEqual(await retire(), { numberUsedBy: null, sameLogicalAddress: false });
 });
 
 test('a used number keeps the call held whatever is shown of the transaction that used it, and the call ends by its own blocks', async t => {
@@ -311,7 +355,7 @@ for (const state of ['unlisted', 'without a window', 'changed around the block',
     await assert.rejects(retire(), { code: 'agreement_handoff_issued' });
     assert.deepEqual((await journal.get(key)).closing, {});
     if (state === 'without a window') {
-      node.version = '1.0.0-rc.33';
+      node.version = '1.0.0-rc.35';
       node.head = end;
       await assert.rejects(retire(), held(/closing block is saved/));
       assert.equal((await journal.get(key)).closing.block.number, end);
@@ -366,4 +410,13 @@ test('retirement explains a saved key call closing block without a node build', 
   await assert.rejects(retire(), held(/saved closing record has no node build.*kept.*nothing is sent/i));
   assert.deepEqual(await journal.get(key), saved);
   assert.deepEqual(node.reads, []);
+});
+
+test('a key call still holds its number on rc.33', async t => {
+  const { node, journal, retire } = await start(t);
+  node.version = '1.0.0-rc.33';
+  await assert.rejects(retire(), held(/closing block is saved/));
+  node.head = end;
+  await assert.rejects(retire(), held(/rc.35/));
+  assert.equal((await approvedWrite(journal)).calls, 0);
 });

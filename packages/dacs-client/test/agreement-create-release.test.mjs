@@ -5,7 +5,7 @@ import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
 import { BLOCK_SECONDS } from './helpers/agreement-create-node.mjs';
 import { networkInfoBeforeNonceFork } from './helpers/network-info.mjs';
 import { BARE_HASH_DOMAIN } from '../src/dacs/transaction-signature-domain.mjs';
-import { agreementCreateWorldWithDomain as agreementCreateWorld } from './helpers/agreement-create-world.mjs';
+import { agreementCreateWorldWithDomain as openWorld } from './helpers/agreement-create-world.mjs';
 
 const { createPurchaseService } = await import('../src/purchases.mjs');
 const { withTransaction } = await import('../src/dacs/transfer-record.mjs');
@@ -241,7 +241,7 @@ const OWN_WALLET_PROOF = { numberUsedBy: null, sameLogicalAddress: false };
 const HELD_CALL = { code: 'agreement_handoff_issued' };
 const BLOCK_SAVED = { ...HELD_CALL, message: /closing block is saved/ };
 // The closing record names the node's build and the hash of the closing block itself.
-const closingAt = (number) => ({ build: '1.0.0-rc.33', block: { number, hash: number.toString(16).padStart(64, '0') } });
+const closingAt = (number) => ({ build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', block: { number, hash: number.toString(16).padStart(64, '0') } });
 
 async function ownWalletPurchase(t) {
   const host = { reads: [], answer: record => record };
@@ -758,8 +758,8 @@ for (const copy of ['call', 'wallet']) {
     const { requestHash, referenceBlock } = await w.journal.get(key);
     let exclusive = false, checks = 0;
     const retire = () => {
-      const { pins, journal, observeBinding, readRpc, binding } = w.source;
-      const sourceCapability = Object.freeze({ pins, journal, observeBinding, readRpc, binding, transportBinding: w.source.transportBinding });
+      const { pins, journal, checkRoute, observeBinding, readRpc, binding } = w.source;
+      const sourceCapability = Object.freeze({ pins, journal, checkRoute, observeBinding, readRpc, binding, transportBinding: w.source.transportBinding });
       registerHeldTransportFacade(sourceCapability, w.source);
       return retireUnsentAgreementCreate({ network: pins.network, rpcUrl: pins.endpoint, journal: w.journal, sourceCapability,
         readAgreementDelivery: () => assert.fail('delivery belongs to the purchase transaction') },
@@ -785,6 +785,41 @@ for (const copy of ['call', 'wallet']) {
     assert.deepEqual([w.wallet.requests, w.node.broadcasts], [1, 0]);
   });
 }
+
+// The wallet record is read by the transport itself; its case is the connection switch between the own window and the closing proof.
+test('a read-only purchase source on another connection keeps the call record held and unchanged', async t => {
+  const { registerHeldTransportFacade } = await import('../src/wallet/devnet-native-transport.mjs');
+  const { retireUnsentAgreementCreate } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
+  const { w, id, key, plan } = await ownWalletPurchase(t);
+  const { referenceBlock } = await w.journal.get(key);
+  let lost = false, routeChecks = 0;
+  const retire = () => {
+    const { pins, journal, observeBinding, readRpc, binding, transportBinding } = w.source;
+    const checkRoute = async (...request) => {
+      routeChecks++;
+      if (lost) throw new Error('The proof connection changed');
+      return w.source.checkRoute(...request);
+    };
+    const sourceCapability = Object.freeze({ pins, journal, checkRoute, observeBinding, readRpc, binding, transportBinding });
+    registerHeldTransportFacade(sourceCapability, w.source);
+    return retireUnsentAgreementCreate({ network: pins.network, rpcUrl: pins.endpoint, journal: w.journal, sourceCapability,
+      readAgreementDelivery: () => assert.fail('delivery belongs to the purchase transaction') },
+    { writer: plan.writer, logicalAddress: plan.logicalAddress, agreementHash: plan.hash }, () => true);
+  };
+  w.node.head = referenceBlock + EXECUTION_WINDOW_BLOCKS;
+  await assert.rejects(retire(), HELD_CALL);
+  w.reopen();
+  w.node.head += EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS;
+  const saved = await w.journal.get(key);
+  lost = true; routeChecks = 0;
+  await assert.rejects(retire());
+  assert.ok(routeChecks > 0, 'the route check was asked');
+  assert.deepEqual(await w.journal.get(key), saved);
+  assert.deepEqual(await w.planOf(id), plan);
+  lost = false;
+  assert.deepEqual(await retire(), { retired: true });
+  assert.deepEqual([w.wallet.requests, w.node.broadcasts], [1, 0]);
+});
 
 for (const copy of ['call', 'wallet']) {
   test(`retirement and the next purchase require the saved block and hash of the ${copy} after restart`, async t => {
@@ -1633,7 +1668,7 @@ test('a saved key call needs the entire execution window and the matching retain
   const { provedCreateEnd } = await import('../src/wallet/create-end.mjs');
   const { w, id, key, row, plan } = await ownWalletPurchase(t);
   const number = row.referenceBlock + EXECUTION_WINDOW_BLOCKS;
-  const closed = height => ({ ...row, closing: { build: '1.0.0-rc.33', block: { number: height, hash: 'b'.repeat(64) }, proof: OWN_WALLET_PROOF } });
+  const closed = height => ({ ...row, closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', block: { number: height, hash: 'b'.repeat(64) }, proof: OWN_WALLET_PROOF } });
   assert.equal(provedCreateEnd(closed(number - 1)), false);
   assert.equal(provedCreateEnd(closed(number)), true);
   await w.journal.put(key, closed(number));
@@ -1649,7 +1684,7 @@ test('a saved key call needs the entire execution window and the matching retain
 test('a saved key call keeps the request hash of its Agreement on every read', async t => {
   const { w, id, key, row, events } = await ownWalletPurchase(t);
   const block = { number: row.referenceBlock + EXECUTION_WINDOW_BLOCKS, hash: 'b'.repeat(64) };
-  const closed = { ...row, closing: { build: '1.0.0-rc.33', block, proof: OWN_WALLET_PROOF } };
+  const closed = { ...row, closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', block, proof: OWN_WALLET_PROOF } };
   await w.journal.put(key, closed);
   assert.deepEqual(await w.retire(id), { retired: true });
   const plan = await w.planOf(id);
@@ -1702,7 +1737,7 @@ test('the wallet waits for the signed CREATE’s own result on a saved number ob
 test('the closing proof stays with an identified key call', async () => {
   const { provedCreateEnd } = await import('../src/wallet/create-end.mjs');
   const row = called({ type: 'storageProgram', nonce: 1, reference_block: 5 }, 'c'.repeat(64));
-  row.closing = { build: '1.0.0-rc.33', block: { number: 5 + EXECUTION_WINDOW_BLOCKS, hash: 'b'.repeat(64) }, proof: OWN_WALLET_PROOF };
+  row.closing = { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', block: { number: 5 + EXECUTION_WINDOW_BLOCKS, hash: 'b'.repeat(64) }, proof: OWN_WALLET_PROOF };
   assert.equal(provedCreateEnd(row), true);
   for (const change of [{ requestHash: '' }, { requestId: '' }, { requestId: 1 }]) {
     assert.equal(provedCreateEnd({ ...row, ...change }), false);
@@ -1759,5 +1794,25 @@ test('a signed own-wallet call with an interrupted stop needs its full window af
   assert.deepEqual(await w.retire(id), { retired: true });
   const ended = await w.planOf(id);
   assert.deepEqual([ended.stage, ended.retirement.proof.hash, await w.journal.get(wallet)], ['never-included', hash, null]);
+  assert.deepEqual([w.wallet.requests, w.node.broadcasts], [1, 0]);
+});
+
+function agreementCreateWorld(t, options) {
+  const world = openWorld(t, options);
+  world.node.reviewed = true;
+  return world;
+}
+test('on rc.33 a saved closing block cannot retire the signed key call', async t => {
+  const w = openWorld(t), first = w.purchase();
+  const { bridge } = permitBridge(w, { key: 'lost', code: 'outcome_unknown' });
+  w.bridgeFor = () => bridge;
+  await w.submit(first);
+  await w.cancel(first);
+  w.node.head += EXECUTION_WINDOW_BLOCKS;
+  w.node.searched = true;
+  await assert.rejects(w.retire(first), { code: 'agreement_handoff_issued' });
+  w.reopen();
+  w.node.head += EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS;
+  await assert.rejects(w.retire(first), { code: 'agreement_handoff_issued' });
   assert.deepEqual([w.wallet.requests, w.node.broadcasts], [1, 0]);
 });

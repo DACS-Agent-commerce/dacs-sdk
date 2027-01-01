@@ -6,14 +6,16 @@ import { packagedDeploymentRecordEnd } from '../src/devnet-demo/deployment-quali
 const { lastOrderFor } = await privateModule(new URL('../src/host.mjs', import.meta.url), ['lastOrderFor']);
 const hour = 3_600_000, age = 30 * 24 * hour;
 const listing = { pricing: { price: { currency: 'DEM' } }, terms: { deadlineSecAfterCommit: 7200 } };
+// The packaged record names a build without a proven execution window, so beside the cutoff the host keeps new orders out.
+const until = newOrdersUntil => ({ newOrdersUntil, windowProven: false });
 
 test('a DEM Listing takes the earlier of the deployment cutoff and the configured last order time', async t => {
   const end = await packagedDeploymentRecordEnd(), last = end - 28 * hour;
   t.mock.method(Date, 'now', () => end - age + hour);
   for (const [value, expected] of [[undefined, last], [last + 1, last], [last, last], [last - 1, last - 1], [0, 0]]) {
-    assert.equal(await lastOrderFor(listing, value), expected, String(value));
+    assert.deepEqual(await lastOrderFor(listing, value), until(expected), String(value));
   }
-  assert.equal(await lastOrderFor({ ...listing, terms: { deadlineSecAfterCommit: Number.MAX_SAFE_INTEGER } }, undefined), 0);
+  assert.deepEqual(await lastOrderFor({ ...listing, terms: { deadlineSecAfterCommit: Number.MAX_SAFE_INTEGER } }, undefined), until(0));
 });
 
 for (const [when, offset] of [['before observation', -age - 1], ['after expiry', 1]]) {
@@ -21,7 +23,7 @@ for (const [when, offset] of [['before observation', -age - 1], ['after expiry',
     const end = await packagedDeploymentRecordEnd();
     t.mock.method(Date, 'now', () => end + offset);
     for (const value of [undefined, end]) {
-      assert.equal(await lastOrderFor(listing, value), end - 28 * hour);
+      assert.deepEqual(await lastOrderFor(listing, value), until(end - 28 * hour));
     }
   });
 }

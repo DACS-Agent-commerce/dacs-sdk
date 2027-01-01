@@ -2,7 +2,8 @@
 // It serves two installed modules changed, each in lines that must occur exactly once:
 // - the seller's node-qualification module, with only its two deployment pins and its three packaged record file names set to
 //   the fixture record's digest, its signer's key and the absolute file URLs of the fixture's files; the reviewed builds, the
-//   record reader and the verifier run as shipped;
+//   record reader and the verifier run as shipped. With a `windowBuild` (order-deployment.mjs) the host's read of the order
+//   deployment answers that build once the record has passed every check, since no reviewed build has a proven window yet;
 // - the client's purchase hold, set from 'held' to the TP-1 admission, as the client's own tests lift it, so the installed
 //   `start` can build its native transport. The hold's per-call checks run as shipped.
 import { pathToFileURL } from 'node:url';
@@ -26,9 +27,9 @@ function replaceOnce(source, pattern, replacement, where) {
  * The installed qualification module `source` served for `fixtureRecord` (`{ digest, publicKeyHex, paths: { record, digest, key } }`):
  * each `export const <pin> = '<64 hex>';` line set to the record's value and each record file name literal set to the absolute file
  * URL of its fixture file. Throws `TEST-cli-fixture-loader:qualification-source:<pin or file name>` for a declaration or name that
- * does not occur exactly once.
+ * does not occur exactly once. With `windowBuild`, `readOrderDeployment` returns it in place of the reviewed build, never in place of none.
  */
-export function substitutedQualificationSource(source, { digest, publicKeyHex, paths }) {
+export function substitutedQualificationSource(source, { digest, publicKeyHex, paths, windowBuild }) {
   const values = { digest, publicKeyHex };
   let served = source;
   for (const [name, pin] of Object.entries(PINS)) {
@@ -36,6 +37,9 @@ export function substitutedQualificationSource(source, { digest, publicKeyHex, p
   }
   for (const [name, file] of Object.entries(RECORD_FILES)) {
     served = replaceOnce(served, new RegExp(`'${file.replaceAll('.', '\\.')}'`), JSON.stringify(pathToFileURL(paths[name]).href), `qualification-source:${file}`);
+  }
+  if (windowBuild !== undefined) {
+    served = replaceOnce(served, /^ {2}return \{ build, limit \};$/m, `  return { build: build && ${JSON.stringify(windowBuild)}, limit };`, 'qualification-source:order-deployment');
   }
   return served;
 }

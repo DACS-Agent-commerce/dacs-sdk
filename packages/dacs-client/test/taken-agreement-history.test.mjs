@@ -436,6 +436,7 @@ test('A stays provable when B failed in its own confirmed block and used the num
   const block = { number: 12, status: 'confirmed', hash: '4'.repeat(64), content: { ordered_transactions: [hash] } };
   const reads = {
     journal, pins: connection, binding: connection, kept: true, context: () => connection, recover: () => connection,
+    checkRoute: async () => reads.context().connectionId,
     readStatus: h => h === hash && { state: 'failed', blockNumber: block.number },
     failedInBlock: status => status.state === 'failed' && status.blockNumber === block.number,
     node(message, data) {

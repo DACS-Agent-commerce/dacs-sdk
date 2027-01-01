@@ -138,6 +138,7 @@ const rpcAuth = (wallet, timestamp) => {
  * simulation markers removed, which is the client source's one endpoint; and that source, over a fence owner that queues.
  */
 async function startWorldChain({ clock, directory }) {
+  let executions = 0;
   const fixture = await startAnchorFixture({ postFork: true, ...CHAIN_FEES });
   fixture.faults.chainIdentity = WORLD_CHAIN_IDENTITY;
   const transfers = [], confirmedTransfers = new Map(), inclusions = new Map(), blocks = new Map();
@@ -237,6 +238,7 @@ async function startWorldChain({ clock, directory }) {
         return send(tx ? storageProgram(tx) : { success: false });
       }
       const body = JSON.parse(text), call = body.params?.[0];
+      if (body.method === 'execute') executions++;
       if (body.method === 'execute' && (call.extra === 'confirmTx' ? call.data : call.data?.response?.data?.transaction)?.content?.type === 'native') return send(await nativeExecute(call, req.headers));
       if (body.method === 'nodeCall') return send(await nodeCall(call, body));
       return send(await fixtureCall(body));
@@ -288,6 +290,7 @@ async function startWorldChain({ clock, directory }) {
   const networkInfo = async () => (await nodeCall({ message: 'getNetworkInfo' }, { method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] })).response;
   return {
     url, fetchImpl: plainFetch, httpsUrl, tlsFetch, capability, submit, nonceOf, networkInfo,
+    executions: () => executions,
     included: (hash) => accepted().some((tx) => tx.hash === hash),
     /** The native transfers accepted from `from` to `to`. */
     transfers: (from, to) => transfers.filter((tx) => tx.content.from === from && tx.content.to === to).map((tx) => structuredClone(tx)),
@@ -394,6 +397,7 @@ function buyerWallet(world) {
 /** The seller signer, counting its SettlementEvidence signatures and its Agreement contributions by Agreement hash. */
 function countingSigner(world, base) {
   const signer = { claim: base.claim, sign(bytes) {
+    world.counts.sellerSignatures++;
     const text = Buffer.from(bytes).toString('utf8');
     if (text.startsWith(core.ARTIFACT_SEPARATORS.SettlementEvidence)) world.counts.sellerEvidenceSignatures++;
     const separator = CONTRIBUTION_SEPARATORS.find((prefix) => text.startsWith(prefix));
@@ -543,11 +547,13 @@ export async function composedWorld(t, { commitOnSignature, journalRoom = null }
   // The purchase service also reads the wall clock for approval expiry, so the wall clock is the world's clock too.
   t.mock.timers.enable({ apis: ['Date'], now: NOW });
   let time = NOW;
-  const hooks = { proofReads: [], kinds: [], stateHandlerCalls: [], cut: null, cutOperations: [] };
+  const hooks = { proofReads: [], kinds: [], stateHandlerCalls: [], cut: null, cutOperations: [],
+    // The refusal a purchase shows has no reason in it, so a red run would not say why the read failed.
+    agreementReadFailed: ({ name, ms, result }) => t.diagnostic(`${name} did not verify after ${ms} ms: ${JSON.stringify(result).slice(0, 600)}`) };
   const world = {
     commitOnSignature, journalRoom, buyer, otherBuyer: testWallet(OTHER_BUYER_TAG), jobs: new Set(), finished: new Set(), contextInputs: new Map(), contextAnswers: new Map(),
     proofReads: hooks.proofReads, signatureCommitments: new Map(), kinds: hooks.kinds, stateHandlerCalls: hooks.stateHandlerCalls,
-    counts: { buyerTransferSignatures: 0, sellerEvidenceSignatures: 0, challengesIssued: 0, sellerContributionSignatures: new Map() },
+    counts: { sellerSignatures: 0, buyerTransferSignatures: 0, sellerEvidenceSignatures: 0, challengesIssued: 0, sellerContributionSignatures: new Map() },
     clock: () => time,
   };
   globalThis[HOOK_STATE] = Object.assign(hooks, { wrapCoordinator: (factory) => (options) => cutCoordinator(hooks, factory(options)) });
@@ -616,6 +622,7 @@ export async function composedWorld(t, { commitOnSignature, journalRoom = null }
   world.lose = (path, { times }) => { losses.set(path, times); };
   /** The host's unsigned readiness: `{ ready, causes }`. */
   world.ready = async () => (await toHost(`${FIXTURE_ENDPOINT}/ready`, { method: 'GET' })).json();
+  world.discoveryDocument = async () => (await toHost(FIXTURE_ENDPOINT + wire.DACS_SELLER_DISCOVERY_PATH, { method: 'GET' })).json();
   world.sent = (path) => requests.filter((request) => request.path === path);
   world.requests = requests;
   world.discovery = forwardDiscovery(t, (url, init) => toHost(url, init));

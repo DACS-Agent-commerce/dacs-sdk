@@ -15,7 +15,8 @@ function transaction(nonce) {
 // One second per concurrent batch. Fire the proof's own deadline while
 // requests are in flight, without making the suite sleep for minutes.
 function slowNode(t) {
-  const state = { signed: transaction(1), pins: { ...sourceBinding }, build: '1.0.0-rc.33', rows: new Map() };
+  const { version, commit } = windowNetworkInfo().nodeVersion;
+  const state = { signed: transaction(1), pins: { ...sourceBinding }, build: version + '@' + commit, commit, rows: new Map() };
   let deadline, remaining, pending;
   const wait = () => pending ??= new Promise(resolve => setImmediate(() => {
     pending = undefined;
@@ -33,6 +34,7 @@ function slowNode(t) {
         get: async key => structuredClone(rows.get(key)),
         put: async (key, value) => rows.set(key, structuredClone(value)),
       },
+      checkRoute: node.proof.checkRoute,
       observeBinding: async () => ({ connectionId: node.connectionId }),
       async readRpc(url, request, { signal }) {
         const { message, data } = request.params[0];
@@ -50,7 +52,7 @@ function slowNode(t) {
     node.answer = (message, data) => {
       const answer = state.answer?.(message, data);
       if (answer !== undefined) return answer;
-      if (message === 'getNetworkInfo') return { ...windowNetworkInfo(), nodeVersion: { version: state.build, commit: state.commit } };
+      if (message === 'getNetworkInfo') return { ...windowNetworkInfo(), nodeVersion: { version: state.build.split('@')[0], commit: state.commit, dirty: false } };
     };
   }
   restart();
@@ -97,14 +99,15 @@ test('a late CREATE finishes over bounded attempts including a restart', async t
 });
 
 for (const change of ['hash', 'closing height', 'closing hash', 'build', 'commit', 'network', 'chain', 'damage', 'unreadable']) {
-  test('a prefix with foreign or unreadable evidence starts at the signed block: ' + change, async t => {
+  const different = ['build', 'commit', 'chain'].includes(change);
+  for (const restart of different ? [false, true] : [false]) test('a prefix with foreign or unreadable evidence starts at the signed block: ' + change + (restart ? ' after restart' : ''), async t => {
     const s = slowNode(t);
     await timedOut(s);
     assert.equal(s.rows.size, 1, 'one saved prefix');
     s.restart();
     const [saved] = s.rows.values();
     // Even if the journal returns a valid record copied from a different key.
-    s.source.journal.get = async () => structuredClone(saved);
+    if (!different) s.source.journal.get = async () => structuredClone(saved);
     switch (change) {
       case 'hash': s.signed = transaction(2); break;
       case 'closing height': s.block.number++; break;
@@ -115,6 +118,17 @@ for (const change of ['hash', 'closing height', 'closing hash', 'build', 'commit
       case 'chain': s.pins.chainIdentity = 'e'.repeat(64); break;
       case 'damage': saved.checked.number++; break;
       case 'unreadable': s.source.journal.get = async () => { throw new Error('unreadable'); }; break;
+    }
+    if (different) {
+      const signed = structuredClone(s.signed);
+      await assert.rejects(s.tryProof(), {
+        code: 'indeterminate',
+        message: `the chain does not prove that the CREATE ${signed.hash} can never run (the saved seller scan belongs to a different proof context); it stays held and nothing was signed`,
+      });
+      assert.deepEqual(s.blocks, []);
+      assert.deepEqual(s.signed, signed);
+      assert.deepEqual([...s.rows.values()], [{}]);
+      if (restart) s.restart();
     }
     await timedOut(s);
     assert.equal(s.blocks[0], first);
@@ -224,4 +238,12 @@ test('checked blocks alone never appear as an open transport write', async t => 
   s.restart();
   assert.equal(s.rows.size, 1);
   assert.equal(findHeldWrite({ sourceRows: [...s.rows], artifactRows: [] }).state, 'free');
+});
+
+test('a late CREATE cannot finish on rc.33', async t => {
+  const s = slowNode(t);
+  s.build = '1.0.0-rc.33';
+  s.commit = undefined;
+  await assert.rejects(s.tryProof(), { code: 'indeterminate' });
+  assert.equal(s.blocks.length, 0);
 });

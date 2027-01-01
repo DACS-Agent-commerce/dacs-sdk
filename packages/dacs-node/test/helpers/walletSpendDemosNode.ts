@@ -75,9 +75,12 @@ export function demosPolicy(overrides: Partial<WalletSpendPolicyV1> = {}): Walle
  */
 export const DEMOS_NODE_URL = "https://demos-node.test/";
 
-/** `base`, except that requests for `DEMOS_NODE_URL` go to `target`. */
+/** `base`, except that requests for `DEMOS_NODE_URL` go to `target`. Their answers name the URL that was asked, as an https node's do. */
 export function fetchRoutingDemosNodeTo(target: string, base: typeof fetch = globalThis.fetch): typeof fetch {
-  return (input, init) => base(String(input) === DEMOS_NODE_URL ? target : input, init);
+  return async (input, init) => {
+    if (String(input) !== DEMOS_NODE_URL) return base(input, init);
+    return Object.defineProperty(await base(target, init), "url", { value: DEMOS_NODE_URL });
+  };
 }
 
 export const DEMOS_RAIL_ID = "pay-dem-native";

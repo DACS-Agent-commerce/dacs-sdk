@@ -1,3 +1,6 @@
+import { hasWriteFailureProof } from "../../src/substrate/demosWriteFailure.js";
+import { endpoint, signedProfile as profile } from "../helpers/operator-route.js";
+import { activeRig } from "../../src/wire/rig.js";
 import assert from "node:assert/strict";
 import { it, vi } from "vitest";
 import { canonicalize, sha256Hex } from "../../src/canonical/index.js";
@@ -37,11 +40,14 @@ function record(generation: number, txRef = hash): DemosWriteJournalRecord {
   };
 }
 
-async function setup() {
-  const adapter = new DemosAdapter({ rpc: "https://node.invalid" });
+async function setup(wallet = key.wallet, rpc = "https://node.invalid") {
+  const adapter = new DemosAdapter({ rpc });
   await adapter.initialize();
+  const deployment = activeRig()?.deployment.payload;
+  const build: Record<string, unknown> = deployment ? { commit: deployment.commit, dirty: deployment.dirty } : {};
   const node = {
-    version: "1.0.0-rc.33", head: 111, status: { state: "unknown" } as unknown, row: null as unknown,
+    version: reviewed.version as string, build, head: 111, status: { state: "unknown" } as unknown, row: null as unknown,
+    dirty: false as boolean | undefined, commit: reviewed.commit as string | undefined, forkActive: true,
     proofStatus: undefined as unknown, proofBody: undefined as unknown,
     blocks: [] as number[], listed: -1, posts: 0, changed: -1, gap: -1, enforcement: true, activation: 0,
     onRead: (() => {}) as (message: string) => void,
@@ -49,7 +55,7 @@ async function setup() {
   const noPost = async () => { node.posts++; throw new Error("read only"); };
   Object.assign(adapter.raw, {
     connect: async () => true,
-    getAddress: () => key.wallet,
+    getAddress: () => wallet,
     nodeCall: async (method: string) => {
       if (method === "getLastBlockNumber") return node.head;
       if (method === "getAddressNonce") return 3;
@@ -68,9 +74,10 @@ async function setup() {
     requestBoundedJson: async (_url: string, init: RequestInit) => {
       const { message, data } = JSON.parse(String(init.body)).params[0];
       node.onRead(message);
-      if (message === "getNetworkInfo") return ok({ nodeVersion: { version: node.version }, forks: {
-        referenceBlockRoom10: { activated: true }, nonceEnforcement: { activated: node.enforcement, activationHeight: node.activation },
+      if (message === "getNetworkInfo") return ok({ nodeVersion: { version: node.version, ...(!deployment && { commit: node.commit, dirty: node.dirty }), ...node.build }, forks: {
+        l2psGate: { activated: true, activationHeight: 0 }, referenceBlockRoom10: { activated: node.forkActive }, nonceEnforcement: { activated: node.enforcement, activationHeight: node.activation },
       } });
+      if (message === "getAddressNonce") return ok(2);
       if (message === "getTransactionHistory") return { ...ok(null), result: 503 };
       if (message === "getLastBlockNumber") return ok(node.head);
       if (message === "getTransactionStatus") return node.proofStatus ?? unknownAt(node.head);
@@ -92,7 +99,7 @@ async function setup() {
 }
 
 it("waits for the confirmation reference and the full proof after a refused broadcast", async () => {
-  const { adapter, node, lease, recover } = await setup();
+  const { adapter, node, lease, recover, journal } = await setup();
   const signed = { ...record(lease.generation), stage: "signed" as const };
   await lease.put(signed);
   Object.assign(adapter, { activeWriteLease: lease, activeWriteRecord: signed });
@@ -126,9 +133,15 @@ it("waits for the confirmation reference and the full proof after a refused broa
   node.proofBody = undefined;
   await recover();
   assert.equal(lease.snapshot.records[0]?.failureProof?.kind, "never-executed");
+  await lease.release();
+  for (let restart = 0; restart < 2; restart++) {
+    const next = await journal.acquire(key);
+    await adapter.reconcileWalletJournal(next);
+    assert.deepEqual(next.snapshot.records, lease.snapshot.records);
+    await next.release();
+  }
   assert.equal(confirmations, 1);
   assert.equal(node.posts, 0);
-  await lease.release();
 });
 
 it("checks each saved failure in turn and keeps the wallet held until each proof is saved", async () => {
@@ -314,6 +327,276 @@ it("binds saved progress to the write, closing block and checked range", async (
   await lease.release();
 });
 
+// The checkpoint as releases before the expanded node observation saved it.
+function olderCheckpoint(saved: DemosWriteJournalRecord, build = "referenceBlockRoom10:[true,null]:[true,0]"): DemosWriteJournalRecord {
+  const { binding, ...prefix } = saved.proofProgress!;
+  void binding;
+  const older = { ...prefix, build };
+  const writeBinding = sha256Hex(canonicalize({
+    kind: "never-executed", chain: key.chainIdentity, writeId: saved.writeId, owner: saved.owner, nonce: saved.nonce,
+    txRef: saved.txRef, signed: saved.signedTransaction, digest: saved.signedTransactionHash,
+    build: saved.closingBuild ?? null, reference: saved.confirmedReference ?? null, closing: saved.closingBlock ?? null,
+  }));
+  const { closingRoute, ...original } = saved;
+  void closingRoute;
+  return { ...original, proofProgress: { ...older, binding: sha256Hex(canonicalize({ writeBinding, prefix: older })) } };
+}
+
+it("reads the whole window again after an upgrade over an older checkpoint", async () => {
+  const { adapter, lease, recover, node } = await setup();
+  node.head = 200;
+  await lease.put(record(lease.generation));
+  await assert.rejects(recover(), held);
+  node.head = 216;
+  node.gap = 135;
+  await assert.rejects(recover(), held);
+  const current = lease.snapshot.records[0]!;
+  assert.equal(current.proofProgress?.number, 119);
+  assert.match(current.closingRoute!, /^[a-f0-9]{64}$/);
+  assert.match(current.proofProgress!.build, /referenceBlockRoom10/);
+  const oldBuild = "storage-proof-v2:" + sha256Hex(JSON.stringify(["https://node.invalid", current.proofProgress!.build]));
+  const older = olderCheckpoint(current, oldBuild);
+  assert.match(older.proofProgress!.build, /^storage-proof-v2:/);
+  const restored = async (row: DemosWriteJournalRecord) => {
+    const next = await createInMemoryDemosWriteJournal().acquire(key);
+    await next.put({ ...row, generation: next.generation });
+    node.blocks = [];
+    return next;
+  };
+
+  // An interrupted rescan keeps the hold and replaces the older row.
+  const next = await restored(older);
+  await assert.rejects(adapter.reconcileWalletJournal(next), held);
+  assert.equal(node.blocks[0], 100);
+  const replaced = next.snapshot.records[0]!;
+  assert.equal(replaced.failureProof, undefined);
+  assert.equal(replaced.proofProgress?.number, 119);
+  assert.equal(replaced.proofProgress?.build, current.proofProgress?.build);
+  assert.deepEqual(replaced.proofProgress, current.proofProgress);
+  node.blocks = [];
+  node.gap = -1;
+  await adapter.reconcileWalletJournal(next);
+  assert.deepEqual(node.blocks, Array.from({ length: 98 }, (_, i) => 119 + i));
+  assert.equal(next.snapshot.records[0]?.failureProof?.kind, "never-executed");
+  await next.release();
+
+  // A complete rescan in one pass ends it and starts at the first block.
+  const legacy = await restored(olderCheckpoint(current));
+  await adapter.reconcileWalletJournal(legacy);
+  assert.deepEqual(node.blocks, [119, ...Array.from({ length: 117 }, (_, i) => 100 + i)]);
+  assert.equal(legacy.snapshot.records[0]?.failureProof?.kind, "never-executed");
+  await legacy.release();
+
+  const single = await restored(older);
+  await adapter.reconcileWalletJournal(single);
+  assert.deepEqual([...node.blocks].sort((a, b) => a - b), Array.from({ length: 117 }, (_, i) => 100 + i));
+  assert.equal(single.snapshot.records[0]?.failureProof?.kind, "never-executed");
+  await single.release();
+
+  // A listing in the part the older row covered still holds the write.
+  node.listed = 105;
+  const listed = await restored(older);
+  await assert.rejects(adapter.reconcileWalletJournal(listed), { ...held, message: /the saved listing changed at block 105\./ });
+  assert.equal(listed.snapshot.records[0]?.failureProof, undefined);
+  await listed.release();
+
+  const unknown = await restored(olderCheckpoint(current, "storage-proof-v3:future"));
+  await assert.rejects(adapter.reconcileWalletJournal(unknown), { ...held, message: /the saved listing changed at block 105\./ });
+  assert.equal(node.blocks[0], 100);
+  assert.equal(unknown.snapshot.records[0]?.failureProof, undefined);
+  await unknown.release();
+  node.listed = -1;
+
+  // An older row whose digest does not match stays held.
+  const altered = await restored({ ...older, proofProgress: { ...older.proofProgress!, number: 120 } });
+  await assert.rejects(adapter.reconcileWalletJournal(altered), held);
+  assert.deepEqual(node.blocks, []);
+  assert.equal(altered.snapshot.records[0]?.failureProof, undefined);
+  await altered.release();
+  assert.equal(node.posts, 0);
+  await lease.release();
+});
+
+async function interruptedScan(forkActive = true) {
+  const context = await setup();
+  const { node, lease, recover } = context;
+  node.head = 200;
+  node.forkActive = forkActive;
+  await lease.put({ ...record(lease.generation), confirmedReference: 102 });
+  await assert.rejects(recover(), held);
+  node.head = 216;
+  node.gap = 135;
+  await assert.rejects(recover(), held);
+  const saved = lease.snapshot.records[0]!;
+  assert.equal(saved.proofProgress?.number, 119);
+  assert.equal(hasWriteFailureProof(saved, key.chainIdentity), false);
+  node.blocks = [];
+  node.gap = -1;
+  return { ...context, saved };
+}
+
+it("rechecks the signed reference through the full margin after fork activation", async () => {
+  const { node, lease, recover } = await interruptedScan(false);
+  node.forkActive = true;
+  node.head = 217;
+  const observations: boolean[] = [];
+  node.onRead = () => observations.push(hasWriteFailureProof(lease.snapshot.records[0]!, key.chainIdentity));
+  await recover();
+  assert.deepEqual(node.blocks, Array.from({ length: 117 }, (_, i) => 100 + i));
+  assert.ok(observations.length > 117 && observations.every(value => !value));
+  const final = lease.snapshot.records[0]!;
+  assert.equal(final.proofProgress, undefined);
+  assert.ok(hasWriteFailureProof(final, key.chainIdentity));
+  assert.equal(hasWriteFailureProof({ ...final, txRef: blockHash(7) }, key.chainIdentity), false);
+  assert.equal(node.posts, 0);
+  await lease.release();
+});
+
+it.each(["gap", "changed"] as const)("keeps a post-fork write held on a %s block inside the old prefix", async fault => {
+  const { node, lease, recover, saved } = await interruptedScan(false);
+  node.forkActive = true;
+  node[fault] = 105;
+  await assert.rejects(recover(), held);
+  assert.equal(node.blocks[0], 100);
+  assert.ok(node.blocks.includes(105));
+  assert.deepEqual(lease.snapshot.records[0], saved);
+  assert.equal(node.posts, 0);
+  await lease.release();
+});
+
+it("starts over after the fork and resumes only the new checked range after restart", async () => {
+  const { node, lease, journal, recover, saved } = await interruptedScan(false);
+  node.forkActive = true;
+  node.gap = 155;
+  await assert.rejects(recover(), held);
+  assert.equal(node.blocks[0], 100);
+  const next = lease.snapshot.records[0]!;
+  assert.notEqual(next.proofProgress?.build, saved.proofProgress?.build);
+  assert.equal(next.proofProgress?.number, 139);
+  assert.equal(next.failureProof, undefined);
+  await lease.release();
+
+  const fresh = await setup();
+  fresh.node.head = 216;
+  const resumed = await journal.acquire(key);
+  await fresh.adapter.reconcileWalletJournal(resumed);
+  assert.equal(fresh.node.blocks[0], 139);
+  assert.equal(fresh.node.blocks.at(-1), 216);
+  assert.ok(hasWriteFailureProof(resumed.snapshot.records[0]!, key.chainIdentity));
+  await resumed.release();
+  await fresh.lease.release();
+});
+
+it.each(["route", "build"])("restarts at 100 on another %s even with the same genesis and node version", async change => {
+  const { lease } = await interruptedScan();
+  const replacement = await setup(key.wallet, change === "route" ? "https://other.invalid/private" : undefined);
+  replacement.node.head = 216;
+  if (change === "build") replacement.node.commit = "new-build";
+  await replacement.adapter.reconcileWalletJournal(lease);
+  assert.deepEqual(replacement.node.blocks, Array.from({ length: 117 }, (_, i) => 100 + i));
+  assert.ok(hasWriteFailureProof(lease.snapshot.records[0]!, key.chainIdentity));
+  await replacement.lease.release();
+  await lease.release();
+});
+
+it.each(["url", "redirected"])("rejects a proof response from another route (%s)", async field => {
+  const { adapter, lease } = await setup();
+  const reply = Response.json(ok(216));
+  Object.defineProperty(reply, field, { value: field === "url" ? "https://other.invalid/" : true });
+  const fetch = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(async () => reply);
+  vi.stubGlobal("fetch", fetch);
+  try {
+    const request = DemosAdapter.prototype["requestBoundedJson"];
+    await assert.rejects(request.call(adapter, "https://node.invalid/", {}, "write proof"), /redirected/);
+    assert.equal(fetch.mock.calls[0]?.[1].redirect, "error");
+  } finally {
+    vi.unstubAllGlobals();
+    await lease.release();
+  }
+});
+
+it.each(["route", "build"])("holds if the %s changes during a live scan", async change => {
+  const { adapter, lease, node, recover } = await interruptedScan();
+  node.onRead = message => {
+    if (message !== "getBlockByNumber") return;
+    if (change === "build") node.commit = "changed";
+    else Object.assign(adapter, { config: { ...adapter["config"], rpc: "https://changed.invalid" } });
+  };
+  await assert.rejects(recover(), held);
+  assert.equal(lease.snapshot.records[0]?.failureProof, undefined);
+  assert.equal(node.posts, 0);
+  await lease.release();
+});
+
+it("refuses a bad digest even when the fork state no longer matches", async () => {
+  const { node, lease, saved, recover } = await interruptedScan(false);
+  node.forkActive = true;
+  const altered = { ...saved, proofProgress: { ...saved.proofProgress!, binding: "0".repeat(64) } };
+  await lease.put(altered);
+  await assert.rejects(recover(), held);
+  assert.deepEqual(node.blocks, []);
+  assert.deepEqual(lease.snapshot.records[0], altered);
+  await lease.release();
+});
+
+it.each(["generation", "throw", "other transaction", "persistent"])(
+  "reads the owner's published inclusion under the same lease after a snapshot fault (%s)", async fault => {
+    const { adapter, lease } = await setup();
+    const intent = { ...record(lease.generation), stage: "broadcast-intent" as const };
+    await lease.put(intent);
+    let reads = 0;
+    const puts: string[] = [];
+    const owner = {
+      ...lease,
+      get snapshot() {
+        const view = lease.snapshot;
+        const row = view.records[0]!;
+        if (row.stage !== "canonical-confirmed") return view;
+        reads++;
+        if (fault === "other transaction") return { ...view, records: [{ ...row, txRef: blockHash(33) }] };
+        if (fault === "throw" && reads === 1) throw new Error("temporary snapshot error");
+        if (fault === "persistent" || reads === 1) return { ...view, generation: view.generation + 1 };
+        return view;
+      },
+      async put(row: DemosWriteJournalRecord) {
+        puts.push(row.stage);
+        await lease.put(row);
+      },
+    };
+    const lookup = vi.fn(async () => "included");
+    const authenticate = vi.fn(async () => ({ blockNumber: 104, blockHash: blockHash(104) }));
+    const native = vi.fn(async (row: DemosWriteJournalRecord) => {
+      assert.equal(reads, 2);
+      assert.deepEqual(row, lease.snapshot.records[0]);
+      return { owner: row.owner, programName: row.programName, valueHash: row.valueHash, observedAt: 1 };
+    });
+    Object.assign(adapter, {
+      activeWriteLease: owner, activeWriteRecord: intent, waitForTerminal: lookup,
+      authenticateCanonicalWrite: authenticate, waitForNativeJournalVisibility: native,
+    });
+    const ctx = adapter["newContext"]("entry", 1_000, 1);
+    ctx.receipt.completion = "accepted";
+    const save = vi.spyOn(adapter as any, "saveInclusion");
+    // The observer itself reports nothing: its caller decides, and holds the write.
+    await adapter["resolveInBackground"]("key", hash, 3, adapter["snapshot"](ctx), 1, false, ctx.deadline);
+    assert.equal(save.mock.calls.length, 1);
+    if (fault === "other transaction" || fault === "persistent") {
+      await assert.rejects(save.mock.results[0]!.value as Promise<void>, /inclusion/);
+      assert.equal(native.mock.calls.length, 0);
+      assert.deepEqual(puts, ["canonical-confirmed"]);
+      assert.equal(adapter["activeWriteRecord"]?.stage, "broadcast-intent");
+    } else {
+      await save.mock.results[0]!.value;
+      assert.equal(native.mock.calls.length, 1);
+      assert.deepEqual(puts, ["canonical-confirmed", "native-visible"]);
+      assert.equal(lease.snapshot.records[0]?.stage, "native-visible");
+    }
+    assert.equal(lookup.mock.calls.length, 1);
+    assert.equal(authenticate.mock.calls.length, 1);
+    await lease.release();
+  },
+);
+
 it("reports an uncertain outcome after confirmation and on the next recovery attempt", async () => {
   const { adapter, lease, node, recover } = await setup();
   const intent = { ...record(lease.generation), stage: "broadcast-intent" as const };
@@ -443,7 +726,7 @@ it("keeps the node build with the closing block through the proof", async () => 
   const { lease, node, recover } = await setup();
   await lease.put(record(lease.generation));
   await assert.rejects(recover(), held);
-  assert.equal(lease.snapshot.records[0]?.closingBuild, node.version);
+  assert.equal(lease.snapshot.records[0]?.closingBuild, reviewedId);
   node.head = 127;
   await recover();
   assert.equal(lease.snapshot.records[0]?.failureProof?.kind, "never-executed");
@@ -489,3 +772,547 @@ it("keeps a legacy window decision without a node build held", async () => {
   await assert.rejects(recover(), held);
   assert.deepEqual(node.blocks, []);
 });
+
+
+const reviewed = { version: "1.0.0-rc.35", commit: "6efbaae1d337adc89009955b59585dc25bee568a", dirty: false };
+const reviewedId = reviewed.version + "@" + reviewed.commit;
+
+it.each([
+  ["reviewed", reviewed, true],
+  ["tag commit", { ...reviewed, commit: "e2523ed9a5298ee029936853de2e8e9d44994301" }, false],
+  ["no commit", { ...reviewed, commit: undefined }, false],
+  ["short commit", { ...reviewed, commit: reviewed.commit.slice(0, 8) }, false],
+  ["dirty", { ...reviewed, dirty: true }, false],
+  ["no dirty flag", { ...reviewed, dirty: undefined }, false],
+] as const)("checks the %s build before closing or proving a held write", async (_, build, known) => {
+  const { node, lease, recover } = await setup();
+  const original = record(lease.generation);
+  await lease.put(original);
+  Object.assign(node, build);
+  await assert.rejects(recover(), held);
+  const closed = lease.snapshot.records[0]!;
+  assert.equal(closed.failureProof, undefined);
+  node.head = 127;
+  if (known) {
+    assert.equal(closed.closingBuild, reviewedId);
+    node.blocks = [];
+    await recover();
+    assert.deepEqual(node.blocks, Array.from({ length: 28 }, (_, i) => 100 + i));
+    assert.ok(hasWriteFailureProof(lease.snapshot.records[0]!, key.chainIdentity));
+  } else {
+    assert.deepEqual(closed, original);
+    const prior = { ...original, closingBlock: { number: 111, hash: blockHash(111) }, closingBuild: "1.0.0-rc.33" };
+    await lease.put(prior);
+    await assert.rejects(recover(), held);
+    assert.deepEqual(lease.snapshot.records[0], prior);
+    assert.deepEqual(node.blocks, []);
+  }
+  assert.equal(node.posts, 0);
+  await lease.release();
+});
+
+it("replaces a known close under its lease and waits for a new margin even after restart", async () => {
+  const { node, journal, lease, recover, saved } = await interruptedScan();
+  Object.assign(node, reviewed);
+  await assert.rejects(recover(), held);
+  const next = lease.snapshot.records[0]!;
+  assert.deepEqual(node.blocks, [216]);
+  assert.equal(next.closingBuild, reviewedId);
+  assert.deepEqual(next.closingBlock, { number: 216, hash: blockHash(216) });
+  const { binding, ...prefix } = saved.proofProgress!;
+  assert.deepEqual(next.proofProgress, { ...prefix, rescan: true, binding: next.proofProgress?.binding });
+  assert.match(next.proofProgress!.binding, /^[a-f0-9]{64}$/);
+  assert.notEqual(next.proofProgress!.binding, binding);
+  assert.equal(next.failureProof, undefined);
+  assert.equal(next.generation, saved.generation);
+  assert.equal(next.signedTransaction, saved.signedTransaction);
+  assert.equal(next.confirmedReference, 102);
+  await lease.release();
+
+  const fresh = await setup();
+  const resumed = await journal.acquire(key);
+  Object.assign(fresh.node, reviewed, { head: 231 });
+  await assert.rejects(fresh.adapter.reconcileWalletJournal(resumed), held);
+  assert.deepEqual(resumed.snapshot.records[0], next);
+  fresh.node.head++;
+  fresh.node.blocks = [];
+  await fresh.adapter.reconcileWalletJournal(resumed);
+  assert.deepEqual(fresh.node.blocks, Array.from({ length: 133 }, (_, i) => 100 + i));
+  const final = resumed.snapshot.records[0]!;
+  assert.ok(hasWriteFailureProof(final, key.chainIdentity));
+  assert.equal(hasWriteFailureProof({ ...final, closingBuild: saved.closingBuild }, key.chainIdentity), false);
+  assert.equal(hasWriteFailureProof({ ...final, txRef: blockHash(1) }, key.chainIdentity), false);
+  assert.equal(node.posts + fresh.node.posts, 0);
+  await resumed.release();
+  await fresh.lease.release();
+});
+
+it("holds across a change during the scan, then starts over from the signed height", async () => {
+  const { node, lease, recover } = await setup();
+  await lease.put(record(lease.generation));
+  await assert.rejects(recover(), held);
+  node.head = 127;
+  node.onRead = message => {
+    if (message === "getBlockByNumber" && node.blocks.includes(105)) Object.assign(node, reviewed);
+  };
+  await assert.rejects(recover(), held);
+  assert.equal(node.version, reviewed.version);
+  assert.equal(lease.snapshot.records[0]?.failureProof, undefined);
+  node.blocks = [];
+  await assert.rejects(recover(), held);
+  assert.deepEqual(node.blocks, [127]);
+  assert.equal(lease.snapshot.records[0]?.closingBuild, reviewedId);
+  assert.equal(lease.snapshot.records[0]?.failureProof, undefined);
+  node.head = 143;
+  node.blocks = [];
+  await recover();
+  assert.deepEqual(node.blocks, Array.from({ length: 44 }, (_, i) => 100 + i));
+  assert.ok(hasWriteFailureProof(lease.snapshot.records[0]!, key.chainIdentity));
+  assert.equal(node.posts, 0);
+  await lease.release();
+});
+
+it.each(["missing version", "commit", "short commit", "dirty", "version", "chain", "endpoint"])(
+  "holds the refused write on signed deployment disagreement (%s)", reason => signedProfile(
+    reason === "chain" ? hash : key.chainIdentity, async rig => {
+      const { lease, recover, node } = await setup(key.wallet, reason === "endpoint" ? undefined : endpoint);
+      const kept = record(lease.generation);
+      await lease.put(kept);
+      node.head = 200;
+      const changes: Record<string, object> = {
+        "missing version": { version: undefined }, commit: { commit: "00".repeat(20) },
+        "short commit": { commitShort: rig.deployment.payload.commit.slice(0, 6) },
+        dirty: { dirty: true }, version: { version: "0.9.8" },
+      };
+      Object.assign(node.build, changes[reason]);
+      await assert.rejects(recover(), held);
+      assert.deepEqual(lease.snapshot.records, [kept]);
+      assert.equal(node.posts, 0);
+      await lease.release();
+    }));
+
+for (const missing of [["commit"], ["dirty"], ["commit", "dirty"]]) {
+  it(`keeps the original closing block and write held without ${missing.join(" and ")} under a signed profile`, () =>
+    signedProfile(key.chainIdentity, async () => {
+      const { lease, recover, node } = await setup(key.wallet, endpoint);
+      const kept = record(lease.generation);
+      await lease.put(kept);
+      const complete = { ...node.build };
+      for (const field of missing) delete node.build[field];
+      await assert.rejects(recover(), held);
+      assert.deepEqual(lease.snapshot.records, [kept]);
+      node.build = complete;
+      await assert.rejects(recover(), held);
+      const saved = structuredClone(lease.snapshot.records);
+      assert.deepEqual(saved[0]?.closingBlock, { number: 111, hash: blockHash(111) });
+      node.head += 16;
+      for (const field of missing) delete node.build[field];
+      await assert.rejects(recover(), held);
+      assert.deepEqual(lease.snapshot.records, saved);
+      assert.equal(node.posts, 0);
+      await lease.release();
+    }));
+
+  it(`closes an ordinary write without ${missing.join(" and ")}`, async () => {
+    const { lease, recover, node } = await setup();
+    Object.assign(node.build, { commit: "ab".repeat(20), dirty: false });
+    for (const field of missing) delete node.build[field];
+    await lease.put(record(lease.generation));
+    await assert.rejects(recover(), held);
+    node.head += 16;
+    await recover();
+    assert.equal(lease.snapshot.records[0]?.failureProof?.kind, "never-executed");
+    assert.equal(node.posts, 0);
+    await lease.release();
+  });
+}
+
+it("holds an answer change during the scan and resumes on a new connection to the same signed deployment", () =>
+  signedProfile(key.chainIdentity, async () => {
+    const { lease, recover, node } = await setup(key.wallet, endpoint);
+    await lease.put(record(lease.generation));
+    node.head = 200;
+    await assert.rejects(recover(), held);
+    node.head += 16;
+    node.gap = 135;
+    await assert.rejects(recover(), held);
+    assert.ok(lease.snapshot.records[0]?.proofProgress);
+    node.gap = -1;
+    node.onRead = message => { if (message === "getBlockByNumber") node.build.builtAt = "changed"; };
+    await assert.rejects(recover(), held);
+    assert.equal(lease.snapshot.records[0]?.failureProof, undefined);
+    const boundary = lease.snapshot.records[0]?.proofProgress?.number;
+    assert.equal(boundary, 119);
+    const fresh = await setup(key.wallet, endpoint);
+    fresh.node.head = node.head;
+    await fresh.adapter.reconcileWalletJournal(lease);
+    assert.deepEqual(fresh.node.blocks, Array.from({ length: 217 - boundary }, (_, i) => boundary + i));
+    assert.equal(lease.snapshot.records[0]?.proofProgress, undefined);
+    assert.equal(lease.snapshot.records.at(0)?.failureProof?.kind, "never-executed");
+    assert.equal(node.posts + fresh.node.posts, 0);
+    await fresh.lease.release();
+    await lease.release();
+  }));
+
+it("rechecks the signed node answer inside journal publication", () => signedProfile(key.chainIdentity, async () => {
+  const { lease, recover, node } = await setup(key.wallet, endpoint);
+  await lease.put(record(lease.generation));
+  await assert.rejects(recover(), held);
+  node.head += 16;
+  const before = { ...node.build };
+  const put = lease.put.bind(lease);
+  lease.put = (row, guard) => {
+    if (row.failureProof) node.build.builtAt = "changed";
+    return put(row, guard);
+  };
+  await assert.rejects(recover(), held);
+  assert.deepEqual(node.build, { ...before, builtAt: "changed" });
+  assert.equal(lease.snapshot.records[0]?.failureProof, undefined);
+  assert.equal(node.posts, 0);
+  await lease.release();
+}));
+
+async function interruptedWrite(rpc?: string) {
+  const { lease, recover, node, journal } = await setup(key.wallet, rpc);
+  await lease.put(record(lease.generation));
+  node.head = 200;
+  await assert.rejects(recover(), held);
+  node.head = 216;
+  node.gap = 135;
+  await assert.rejects(recover(), held);
+  const saved = lease.snapshot.records[0]!;
+  assert.equal(saved.proofProgress?.number, 119);
+  assert.equal(saved.failureProof, undefined);
+  assert.equal(node.posts, 0);
+  await lease.release();
+  return { journal, saved };
+}
+
+async function finishWrite(journal: ReturnType<typeof createInMemoryDemosWriteJournal>, from: number, rpc?: string, legacy = false) {
+  const { adapter, node, lease } = await setup(key.wallet, rpc);
+  await lease.release();
+  const next = await journal.acquire(key);
+  node.head = 216;
+  await adapter.reconcileWalletJournal(next);
+  const suffix = Array.from({ length: 217 - from }, (_, i) => i + from);
+  assert.deepEqual(node.blocks, legacy ? [from, ...Array.from({ length: from - 100 }, (_, i) => 100 + i), ...suffix] : suffix);
+  assert.equal(next.snapshot.records[0]?.proofProgress, undefined);
+  assert.equal(next.snapshot.records[0]?.failureProof?.kind, "never-executed");
+  assert.equal(node.posts, 0);
+  await next.release();
+}
+
+it("resumes an ordinary journal at the saved block with a new adapter and lease", async () => {
+  const { journal, saved } = await interruptedWrite();
+  await finishWrite(journal, saved.proofProgress!.number);
+});
+
+it("resumes the e796241c journal prefix without a closingRoute", async () => {
+  const journal = createInMemoryDemosWriteJournal();
+  const lease = await journal.acquire(key);
+  await lease.put({ ...record(lease.generation), stage: "broadcast-intent", closingBuild: "1.0.0-rc.33",
+    closingBlock: { number: 200, hash: blockHash(200) },
+    proofProgress: { build: "referenceBlockRoom10:[true,null]:[true,0]", head: 216, number: 119,
+      hash: blockHash(119), listed: null, binding: "294984486ad0eb510574ea5c780ca9212abe163dc02cc4ba05fcf46e506bb103" },
+  });
+  await lease.release();
+  await finishWrite(journal, 119, undefined, true);
+});
+
+it("keeps an e796241c row held through an interrupted reread and gives its saved range no credit", async () => {
+  const { node, lease, recover, saved } = await interruptedScan();
+  const old = olderCheckpoint(saved);
+  assert.equal(old.closingRoute, undefined);
+  await lease.put(old);
+  // Block 103 cannot be read, so not even one new block is saved. The close and the hold stay.
+  node.gap = 103;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    node.blocks = [];
+    await assert.rejects(recover(), held);
+    assert.deepEqual(node.blocks.slice(0, 2), [119, 100]);
+    const row = lease.snapshot.records[0]!;
+    assert.equal(row.failureProof, undefined);
+    assert.deepEqual([row.closingBlock, row.closingBuild], [saved.closingBlock, saved.closingBuild]);
+  }
+  node.gap = -1;
+  node.blocks = [];
+  await recover();
+  assert.deepEqual(node.blocks, [119, ...Array.from({ length: 117 }, (_, i) => 100 + i)]);
+  assert.ok(hasWriteFailureProof(lease.snapshot.records[0]!, key.chainIdentity));
+  assert.equal(node.posts, 0);
+  await lease.release();
+});
+
+it("ends a write whose node changed inside its closing window, then settles the wallet's next payment there", async () => {
+  const { adapter, node, lease, recover } = await interruptedScan();
+  Object.assign(node, reviewed);
+  await assert.rejects(recover(), held);
+  node.head = 231;
+  await assert.rejects(recover(), held);
+  const waiting = lease.snapshot.records[0]!;
+  assert.deepEqual([waiting.failureProof, waiting.closingBuild, waiting.closingBlock?.number], [undefined, reviewedId, 216]);
+  node.head = 232;
+  node.blocks = [];
+  await recover();
+  assert.deepEqual(node.blocks, Array.from({ length: 133 }, (_, i) => 100 + i));
+  const ended = lease.snapshot.records[0]!;
+  assert.ok(hasWriteFailureProof(ended, key.chainIdentity));
+
+  const payee = "56".repeat(32), txRef = blockHash(4_000);
+  await lease.put({
+    writeId: "payment", generation: lease.generation, stage: "broadcast-intent",
+    kind: "native-transfer", operation: "transfer", owner: key.wallet, logicalName: "payment",
+    nativeAddress: payee, programName: "native-dem-transfer", nonce: 4, txRef, valueHash: txRef,
+    transfer: { payer: key.wallet, payee, amountOs: "1", denomination: "os", network: "demos" }, updatedAt: 1,
+  });
+  node.status = { state: "included", blockNumber: 230 };
+  node.row = { hash: txRef, status: "confirmed", blockNumber: 230, content: { type: "native", from: key.wallet, to: payee,
+    amount: "1", nonce: 4, data: ["native", { nativeOperation: "send", args: [payee, "1"] }] } };
+  Object.assign(adapter.raw, {
+    getAddressNonce: async () => 4,
+    getBlockByNumber: async () => ({ number: 230, hash: blockHash(230), status: "confirmed",
+      content: { ordered_transactions: [txRef], timestamp: 1_750_000_000_000 }, validation_data: { signatures: ["fixture"] } }),
+  });
+  await recover();
+  assert.deepEqual(lease.snapshot.records.map(row => row.stage), [ended.stage, "canonical-confirmed"]);
+  assert.deepEqual(lease.snapshot.records[0], ended);
+  assert.equal(node.posts, 0);
+  await lease.release();
+});
+
+it.each([
+  ["https://node.invalid", "https://node.invalid/"],
+  ["https://node.invalid/", "https://node.invalid"],
+])("resumes ordinary progress from %s at the saved block on %s", async (first, next) => {
+  const { journal, saved } = await interruptedWrite(first);
+  await finishWrite(journal, saved.proofProgress!.number, next);
+});
+
+// Rows as 19584300 saved them, when an ordinary route was bound to the address exactly as it was typed.
+it.each([
+  ["https://node.invalid", "bc0f7a0a84fb22248614c57d6b0ca10ea010a66543da5db95300f7ffb31b4d8c",
+    "d3bcc47a4d76153d49f9b56adac3b22954813eb969b9f18a1f4823fb47dcea21", "faa0e3e58c29c76c5aaf944bcde49c224f1d184d2dd29a1d6ba07e4a24faeb66"],
+  ["HTTPS://NODE.invalid:443", "fab1c5aadc10d56e23e0585cb203bdab90a1e656f4cfb394568f402ac8dbbe55",
+    "b202afaa555ae34399a9938bd86b97934c790c52557963f530fc6c346b434dc7", "606efee94d3c85472a59068aa41534f8cb26f3bbb4f4fd5986bd12fadbb6eeb7"],
+])("scans once more and finishes an ordinary write saved with the address form %s", async (rpc, closingRoute, progressBinding, proofBinding) => {
+  const saved = (generation: number): DemosWriteJournalRecord => ({ ...record(generation), closingRoute, closingBuild: "1.0.0-rc.33",
+    closingBlock: { number: 200, hash: blockHash(200) } });
+  const interrupted = (generation: number): DemosWriteJournalRecord => ({ ...saved(generation), stage: "broadcast-intent",
+    proofProgress: { build: "referenceBlockRoom10:[true,null]:[true,0]", head: 216, number: 119,
+      hash: blockHash(119), listed: null, binding: progressBinding } });
+  const keep = async (row: (generation: number) => DemosWriteJournalRecord) => {
+    const journal = createInMemoryDemosWriteJournal(), lease = await journal.acquire(key);
+    await lease.put(row(lease.generation));
+    await lease.release();
+    return journal;
+  };
+  await finishWrite(await keep(interrupted), 100, rpc);
+  await finishWrite(await keep(generation => ({ ...saved(generation), stage: "broadcast-intent" })), 100, rpc);
+
+  // An interruption of that one repeated scan is resumed. The range is not read from its start each time.
+  const again = await keep(interrupted), first = await setup(key.wallet, rpc), lease = await again.acquire(key);
+  Object.assign(first.node, { head: 216, gap: 135 });
+  await assert.rejects(first.adapter.reconcileWalletJournal(lease, 1_000, { pollMs: 1 }), held);
+  assert.equal(first.node.blocks[0], 100);
+  assert.equal(first.node.posts, 0);
+  assert.equal(lease.snapshot.records[0]?.failureProof, undefined);
+  assert.equal(lease.snapshot.records[0]?.proofProgress?.number, 119);
+  const progress = lease.snapshot.records[0]?.proofProgress;
+  await first.lease.release();
+  await lease.release();
+  await finishWrite(again, 119, rpc);
+  assert.deepEqual(progress, (await interruptedWrite(rpc)).saved.proofProgress);
+
+  const longer = await keep(interrupted), resumed = await longer.acquire(key);
+  Object.assign(first.node, { blocks: [], gap: 155 });
+  await assert.rejects(first.adapter.reconcileWalletJournal(resumed, 1_000, { pollMs: 1 }), held);
+  assert.equal(first.node.blocks[0], 100);
+  assert.equal(first.node.posts, 0);
+  assert.equal(resumed.snapshot.records[0]?.failureProof, undefined);
+  assert.equal(resumed.snapshot.records[0]?.proofProgress?.number, 139);
+  await resumed.release();
+  await finishWrite(longer, 139, rpc);
+
+  // A finished end stays finished, with no block read and no new save.
+  const ended = await keep(generation => ({ ...saved(generation), failureProof: { kind: "never-executed", binding: proofBinding } }));
+  const last = await setup(key.wallet, rpc), next = await ended.acquire(key), before = next.snapshot.records;
+  last.node.head = 216;
+  await last.adapter.reconcileWalletJournal(next);
+  assert.deepEqual(next.snapshot.records, before);
+  assert.deepEqual([last.node.blocks, last.node.posts], [[], 0]);
+  await last.lease.release();
+  await next.release();
+});
+
+it("rereads the whole range on another ordinary endpoint", async () => {
+  const { journal } = await interruptedWrite();
+  await finishWrite(journal, 100, "https://other.invalid");
+});
+
+it("rereads the whole range after the signed profile changes on the same endpoint and chain", async () => {
+  let saved!: Awaited<ReturnType<typeof interruptedWrite>>;
+  await signedProfile(key.chainIdentity, async () => { saved = await interruptedWrite(endpoint); });
+  await signedProfile(key.chainIdentity, async () => finishWrite(saved.journal, 100, endpoint));
+});
+
+it.each(["listing", "boundary", "interrupted", "consistent"])(
+  "carries an intact prefix across a new closing build and restart (%s)", async mode => {
+    const { journal, node, lease, recover, saved } = await interruptedScan();
+    Object.assign(node, reviewed);
+    await assert.rejects(recover(), held);
+    const renewed = lease.snapshot.records[0]!;
+    assert.equal(renewed.closingBuild, reviewedId);
+    assert.equal(renewed.proofProgress?.hash, saved.proofProgress!.hash);
+    assert.equal(renewed.proofProgress?.number, saved.proofProgress!.number);
+    assert.equal(renewed.proofProgress?.listed, saved.proofProgress!.listed);
+    assert.equal(renewed.proofProgress?.head, 216);
+    assert.notEqual(renewed.proofProgress?.binding, saved.proofProgress!.binding);
+    await lease.release();
+
+    const fresh = await setup();
+    const resumed = await journal.acquire(key);
+    Object.assign(fresh.node, reviewed, { head: 232 });
+    if (mode === "listing") fresh.node.listed = 105;
+    if (mode === "boundary") fresh.node.changed = saved.proofProgress!.number;
+    if (mode === "interrupted") fresh.node.gap = 135;
+    const reread = fresh.adapter.reconcileWalletJournal(resumed);
+    if (mode === "consistent") {
+      await reread;
+      assert.ok(hasWriteFailureProof(resumed.snapshot.records[0]!, key.chainIdentity));
+    } else {
+      await assert.rejects(reread, held);
+      assert.deepEqual(resumed.snapshot.records[0], renewed);
+    }
+    assert.equal(fresh.node.blocks[0], 100);
+    assert.equal(node.posts + fresh.node.posts, 0);
+    await resumed.release();
+    await fresh.lease.release();
+  },
+);
+
+async function checkpointRetry(boundary: 119 | 199, upgrade = true, listed = -1) {
+  const { adapter, lease, node, recover } = await setup();
+  const sign = vi.spyOn(adapter.raw.storagePrograms, "sign");
+  const confirm = vi.spyOn(adapter.raw.tx, "confirm");
+  const broadcast = vi.spyOn(adapter.raw.tx, "broadcast");
+  const transfer = vi.fn(async () => assert.fail("unexpected payment"));
+  Object.assign(adapter.raw, { transfer });
+  node.head = 200;
+  await lease.put(record(lease.generation));
+  await assert.rejects(recover(), held);
+  Object.assign(node, { head: 216, gap: boundary + 2, listed });
+  await assert.rejects(recover(), held);
+  const current = lease.snapshot.records[0]!;
+  assert.equal(current.proofProgress?.number, boundary);
+  if (upgrade) {
+    const build = "storage-proof-v2:" + sha256Hex(JSON.stringify(["https://node.invalid", current.proofProgress.build]));
+    await lease.put(olderCheckpoint(current, build));
+  }
+  const old = lease.snapshot.records[0]!;
+  const publish = lease.put.bind(lease);
+  const put = vi.spyOn(lease, "put");
+
+  async function attempt(gap: number, from: number, through: number, saves: number[], finish = false) {
+    node.gap = gap;
+    node.blocks = [];
+    put.mockClear();
+    if (finish) await recover();
+    else await assert.rejects(recover(), held);
+    assert.deepEqual(node.blocks, Array.from({ length: through - from + 1 }, (_, index) => from + index));
+    assert.deepEqual(put.mock.calls.map(([row]) => row.proofProgress?.number ?? row.failureProof?.kind),
+      finish ? [...saves, "never-executed"] : saves);
+    assert.deepEqual([sign.mock.calls.length, confirm.mock.calls.length, broadcast.mock.calls.length,
+      transfer.mock.calls.length, node.posts], [0, 0, 0, 0, 0]);
+    const [row] = lease.snapshot.records;
+    assert.ok(row);
+    assert.equal(hasWriteFailureProof(row, key.chainIdentity), finish);
+    if (finish) {
+      assert.equal(row.failureProof?.kind, "never-executed");
+      assert.equal(row.proofProgress, undefined);
+    } else {
+      assert.equal(row.failureProof, undefined);
+      assert.equal(row.stage, old.stage);
+    }
+    return row;
+  }
+  return { old, current, node, put, publish, lease, attempt };
+}
+
+it("finishes across two partial reads by saving the repeated predecessor of closing", async () => {
+  const { current, lease, attempt } = await checkpointRetry(199);
+  const repeated = await attempt(201, 100, 216, [199]);
+  assert.deepEqual(repeated.proofProgress, current.proofProgress);
+  await attempt(-1, 199, 216, [], true);
+  await lease.release();
+});
+
+it.each([
+  [105, 120, []], [119, 120, []], [120, 120, []], [121, 140, [119]],
+  [155, 160, [119, 139]], [200, 200, [119, 139, 159, 179]],
+  [201, 216, [119, 139, 159, 179, 199]], [216, 216, [119, 139, 159, 179, 199]],
+] as const)("holds an upgraded scan interrupted at block %i", async (gap, through, saves) => {
+  const { old, current, lease, attempt } = await checkpointRetry(119);
+  const row = await attempt(gap, 100, through, [...saves]);
+  const last = saves.at(-1);
+  if (last === undefined) assert.equal(JSON.stringify(row), JSON.stringify(old));
+  else {
+    assert.equal(row.proofProgress?.number, last);
+    assert.equal(row.proofProgress?.hash, blockHash(last));
+    assert.equal(row.proofProgress?.build, current.proofProgress?.build);
+    assert.equal(row.proofProgress?.rescan, undefined);
+  }
+  await lease.release();
+});
+
+it("keeps the original bytes if publishing the repeated checkpoint fails", async () => {
+  const { old, lease, put, publish, attempt } = await checkpointRetry(199);
+  put.mockImplementationOnce((row, guard) => publish(row, async () => {
+    await guard?.();
+    throw new Error("interrupted during publication");
+  }));
+  const row = await attempt(-1, 100, 200, [199]);
+  assert.equal(JSON.stringify(row), JSON.stringify(old));
+  await lease.release();
+});
+
+it("starts from the first block after another build change following a repeated save", async () => {
+  const { node, lease, attempt } = await checkpointRetry(199);
+  const repeated = await attempt(201, 100, 216, [199]);
+  node.commit = "next-build";
+  const row = await attempt(105, 100, 120, []);
+  assert.equal(JSON.stringify(row), JSON.stringify(repeated));
+  await lease.release();
+});
+
+it.each([
+  ["saved hash", 119, -1, -1], ["saved listing", -1, 119, -1],
+  ["older listing", -1, -1, 105], ["older listing hash", 105, 105, 105],
+] as const)("preserves the hold and original bytes on a changed %s", async (_, changed, listed, previous) => {
+  const { old, node, lease, attempt } = await checkpointRetry(119, true, previous);
+  Object.assign(node, { changed, listed });
+  const row = await attempt(-1, 100, 120, []);
+  assert.equal(JSON.stringify(row), JSON.stringify(old));
+  await lease.release();
+});
+
+it("keeps ordinary resume reads and saves unchanged for the same build", async () => {
+  const { lease, attempt } = await checkpointRetry(119, false);
+  await attempt(165, 119, 179, [138, 158]);
+  await attempt(-1, 158, 216, [177, 197], true);
+  await lease.release();
+});
+
+it("keeps a write held when rc.33 supplied the whole window", async () => {
+  const { lease, node, recover } = await setup();
+  node.version = "1.0.0-rc.33";
+  await lease.put(record(lease.generation));
+  await assert.rejects(recover(), held);
+  node.head = 127;
+  await assert.rejects(recover(), held);
+  assert.equal(lease.snapshot.records[0]?.failureProof, undefined);
+  assert.equal(node.posts, 0);
+});
+
+function signedProfile(...[genesis, run, select, build]: Parameters<typeof profile>) {
+  return profile(genesis, run, select, build ?? { reportedVersion: "1.0.0-rc.35", commit: "6efbaae1d337adc89009955b59585dc25bee568a" });
+}

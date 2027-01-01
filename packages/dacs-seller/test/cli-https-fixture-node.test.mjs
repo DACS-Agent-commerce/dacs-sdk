@@ -484,10 +484,10 @@ const RECORD_FILE_NAMES = { record: 'deployment-record.json', digest: 'deploymen
 const installedUrl = (app, segments) => pathToFileURL(realpathSync(join(app, ...segments))).href;
 
 // A loader for the `start` children of a world in `directory`, writing its transcript in its own new directory `label`.
-function startLoader(directory, label, { app, node, nodeCa, fixtureRecord }) {
+function startLoader(directory, label, { app, node, nodeCa, fixtureRecord, windowDeployment }) {
   const work = join(directory, label);
   mkdirSync(work, { mode: 0o700 });
-  return { work, loader: cliFixtureLoader({ app, work, allowedPorts: [portOf(node)], nodeCa, fixtureRecord }) };
+  return { work, loader: cliFixtureLoader({ app, work, allowedPorts: [portOf(node)], nodeCa, fixtureRecord, windowDeployment }) };
 }
 
 // GET `path` from the listener at `url` with the given Host (fetch cannot set Host): `{ status, body }`, the body parsed.
@@ -541,7 +541,8 @@ test('installed `start` loads the test-only signed record and reaches the HTTPS 
   // Trusted CA, approved chain and the fixture record: start confirms its adopted Listing over the node, then serves readiness.
   const accepted = await prepareStartWorld({ app, directory: join(work, 'accepted'), defer, publicOrigin: PUBLIC_ORIGIN });
   const { node, world, fixtureRecord } = accepted;
-  const trusted = startLoader(join(work, 'accepted'), 'start', { app, node, nodeCa: node.caFile, fixtureRecord });
+  // The record names the one reviewed build, whose window is not proven, so readiness needs the practice deployment.
+  const trusted = startLoader(join(work, 'accepted'), 'start', { app, node, nodeCa: node.caFile, fixtureRecord, windowDeployment: true });
   const before = node.reads().length;
   const started = await launchUnitStart({ app, work: trusted.work, dataDirectory: world.dataDirectory, loader: trusted.loader });
   defer(() => started.stop());

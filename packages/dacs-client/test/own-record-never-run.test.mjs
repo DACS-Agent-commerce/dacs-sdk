@@ -3,6 +3,7 @@
 // transport, boundary and durable journal run against the shared node that enforces the reference-block rule. No network, chain or funds.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { signedCreateContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { createReferenceBlockNode } from '../../../test/helpers/reference-block-node.mjs';
@@ -14,11 +15,11 @@ import { createReopenGrants } from '../src/wallet/withheld-reopen-grants.mjs';
 
 const sha = value => createHash('sha256').update(value).digest('hex');
 const GAP = 10 * 60_000, HEAD = 100;
-const closing = number => ({ build: '1.0.0-rc.33', block: { number, hash: sha(`TEST-block-${number}`) } });
+const closing = number => ({ build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', block: { number, hash: sha(`TEST-block-${number}`) } });
 
 // The demo transport over the rule-enforcing node at block 100, and one commitment record sent under that block, which no block took.
 async function sentRecord(t, { chain: options = {}, referenceBlock = HEAD, world = {} } = {}) {
-  const c = await boundedCreateWorld(t, world), { wallet } = c.world, chain = createReferenceBlockNode({ head: HEAD, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex, ...options });
+  const c = await boundedCreateWorld(t, world), { wallet } = c.world, chain = createReferenceBlockNode({ reviewed: true, head: HEAD, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex, ...options });
   chain.onBroadcast = () => 'held';
   chain.reply = (message, data) => (message === 'getBlockByNumber' && data.blockNumber === 0
     ? { result: 200, response: { number: 0, status: 'confirmed', hash: 'c'.repeat(64), content: { ordered_transactions: [] } }, require_reply: false, extra: null } : undefined);
@@ -239,7 +240,7 @@ test('a CREATE is over by its own blocks, whether its number is used before or a
 
 test('a seller CREATE stopped before its two rows saves storageWriteTries zero at readback and ends unused', async t => {
   const c = await boundedCreateWorld(t), { wallet } = c.world;
-  const chain = createReferenceBlockNode({ head: HEAD, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex });
+  const chain = createReferenceBlockNode({ reviewed: true, head: HEAD, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex });
   chain.reply = (message, data) => (message === 'getBlockByNumber' && data.blockNumber === 0
     ? { result: 200, response: { number: 0, status: 'confirmed', hash: 'c'.repeat(64), content: { ordered_transactions: [] } }, require_reply: false, extra: null } : undefined);
   c.answer = (_message, call) => chain.handle({ method: call.extra ? 'execute' : 'nodeCall', params: [call] });
@@ -325,7 +326,7 @@ test('a sent CREATE with a saved closing block waits for its own proof across re
 
 for (const moved of [false, true]) test(`a replaced unsent commitment waits for its own close with the lane ${moved ? 'moved' : 'retained'}`, async t => {
   const c = await boundedCreateWorld(t), { wallet, laneKey } = c.world;
-  const chain = createReferenceBlockNode({ head: HEAD, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex });
+  const chain = createReferenceBlockNode({ reviewed: true, head: HEAD, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex });
   chain.reply = (message, data) => (message === 'getBlockByNumber' && data.blockNumber === 0
     ? { result: 200, response: { number: 0, status: 'confirmed', hash: 'c'.repeat(64), content: { ordered_transactions: [] } }, require_reply: false, extra: null } : undefined);
   c.answer = (_message, call) => chain.handle({ method: call.extra ? 'execute' : 'nodeCall', params: [call] });
@@ -357,7 +358,7 @@ for (const state of ['missing', 'changed', 'unchanged']) {
       const row = await c.journal.get(key);
       if (state === 'missing') delete row.closing.build;
       if (state === 'changed') row.closing.build = '0.9.8';
-      if (state === 'unchanged') assert.equal(row.closing.build, '1.0.0-rc.33');
+      if (state === 'unchanged') assert.equal(row.closing.build, '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a');
       await c.journal.put(key, row);
     }
     const before = await rows();
@@ -447,7 +448,7 @@ test('failed seller CREATE readback finishes the lane save after restart', async
 
 test('failed Agreement CREATE retirement finishes the lane save after restart', async t => {
   const c = await boundedCreateWorld(t), { wallet } = c.world;
-  const chain = createReferenceBlockNode({ head: HEAD, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex });
+  const chain = createReferenceBlockNode({ reviewed: true, head: HEAD, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex });
   chain.reply = (message, data) => message === 'getBlockByNumber' && data.blockNumber === 0
     ? { result: 200, response: { number: 0, status: 'confirmed', hash: 'c'.repeat(64), content: { ordered_transactions: [] } }, require_reply: false, extra: null } : undefined;
   c.answer = (_message, call) => chain.handle({ method: 'nodeCall', params: [call] });
@@ -524,4 +525,97 @@ test('unknown CREATE readback after restart requires the intent proof for this n
   assert.equal((await read()).disposition, 'pending');
   assert.deepEqual(await rows(), [intent, lane]);
   assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+});
+
+test('both retained copies reclose on the reviewed build before a restarted proof', async t => {
+  const { c, chain, tx, read, rows } = await sentRecord(t, { chain: { reviewed: false } });
+  // sentRecord already asserted one confirmation and one broadcast. Counts span restarts.
+  const before = { ...c.calls };
+  const noNewSends = () => assert.deepEqual({
+    confirmTx: c.calls.confirmTx - before.confirmTx, broadcastTx: c.calls.broadcastTx - before.broadcastTx,
+  }, { confirmTx: 0, broadcastTx: 0 });
+  chain.later(11);
+  assert.equal((await read()).disposition, 'pending');
+  noNewSends();
+  for (const row of await rows()) assert.deepEqual(row.closing, { ...closing(111), build: '1.0.0-rc.33' });
+  const answer = c.answer, commit = '6efbaae1d337adc89009955b59585dc25bee568a';
+  c.answer = async (message, call) => {
+    const reply = await answer(message, call);
+    if (call.message === 'getNetworkInfo') {
+      reply.response.nodeVersion = { version: '1.0.0-rc.35', commit, dirty: false };
+      reply.response.forks.l2psGate = { activated: true, activationHeight: 0 };
+    }
+    return reply;
+  };
+  chain.later(16);
+  assert.equal((await read()).disposition, 'pending');
+  noNewSends();
+  for (const row of await rows()) assert.deepEqual(row.closing, { ...closing(127), build: '1.0.0-rc.35@' + commit });
+  c.restart();
+  chain.later(15);
+  assert.equal((await read()).disposition, 'pending');
+  noNewSends();
+  chain.later(1);
+  assert.deepEqual(await read(), over(tx));
+  noNewSends();
+});
+
+for (const cut of ['before either row', 'after the lane', 'after both rows', 'after commit']) {
+  test(`restarting a CREATE renewal stopped ${cut} keeps one build and needs its entire window`, async t => {
+    let stop = false;
+    const wrap = journal => ({ ...journal, async putPaymentPair(...args) {
+      await journal.putPaymentPair(...args);
+      if (stop) throw Object.assign(new Error('TEST-stop'), { code: 'journal-error' });
+    } });
+    const { c, chain, tx, read, rows } = await sentRecord(t, { world: { wrap }, chain: { reviewed: false } });
+    chain.later(11);
+    assert.equal((await read()).disposition, 'pending');
+    const answer = c.answer, commit = '6efbaae1d337adc89009955b59585dc25bee568a';
+    const renewed = { ...closing(127), build: '1.0.0-rc.35@' + commit };
+    c.answer = async (message, call) => {
+      const reply = await answer(message, call);
+      if (call.message === 'getNetworkInfo') {
+      reply.response.nodeVersion = { version: '1.0.0-rc.35', commit, dirty: false };
+      reply.response.forks.l2psGate = { activated: true, activationHeight: 0 };
+    }
+      return reply;
+    };
+    chain.later(16);
+    stop = cut === 'after commit';
+    const db = new DatabaseSync(c.journal.path);
+    try {
+      // The paired transaction writes the lane first, then the intent.
+      const when = cut === 'before either row' ? 'BEFORE' : 'AFTER';
+      const key = cut === 'after both rows' ? 'devnet/native-transfer/' + tx.hash : c.world.laneKey;
+      if (!stop) db.exec(`CREATE TRIGGER stop_save ${when} UPDATE ON records WHEN NEW.key = '${key.replaceAll("'", "''")}'
+        BEGIN SELECT RAISE(ABORT, 'TEST-stop'); END`);
+      await assert.rejects(read(), error => [error, error.cause, error.cause?.cause].some(e => e?.message.includes('TEST-stop')));
+    } finally {
+      db.exec('DROP TRIGGER IF EXISTS stop_save');
+      db.close();
+    }
+    c.restart();
+    for (const row of await rows()) assert.deepEqual(row.closing, stop ? renewed : { ...closing(111), build: '1.0.0-rc.33' });
+    stop = false;
+    assert.equal((await read()).disposition, 'pending');
+    for (const row of await rows()) assert.deepEqual(row.closing, renewed);
+    c.restart();
+    chain.later(15);
+    assert.equal((await read()).disposition, 'pending');
+    const blocks = new Set();
+    c.nodeHook = (message, { data }) => { if (message === 'getBlockByNumber') blocks.add(data.blockNumber); };
+    chain.later(1);
+    assert.deepEqual(await read(), over(tx));
+    for (let height = HEAD; height <= 143; height++) assert.ok(blocks.has(height), 'missing block ' + height);
+    assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+  });
+}
+
+test('a complete seller record window stays held on rc.33', async t => {
+  const w = await sentRecord(t, { chain: { reviewed: false } });
+  w.chain.later(11);
+  await w.read();
+  w.chain.later(16);
+  assert.equal((await w.read()).disposition, 'pending');
+  for (const row of await w.rows()) assert.equal(row.stage, 'broadcast-accepted');
 });

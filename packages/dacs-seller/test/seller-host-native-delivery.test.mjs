@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './helpers/order-deployment.mjs';
 // The shipped standalone host on its native path, from payment evidence to
 // delivery: startSellerHost with the package's wallet journal over scripted
 // wallet primitives and every other operator capability scripted, and the
@@ -255,7 +256,7 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
     return agentUrl === null ? cut : cut.replace("from './dacs/seller-agent.mjs'", `from '${agentUrl}'`);
   });
   hostModule.setCutAgent(cutAgent);
-  const startHost = hostModule.startSellerHost;
+  const startHost = options => onWindowDeployment(hostModule.startSellerHost, options);
   const sellerKey = key(17), buyerKey = key(12), now = NOW, steward = railSteward(), node = demosNode(() => clock(), buyerKey);
   // The host's and the buyer client's clock: wall time, never behind the
   // node's latest block (the node stamps its blocks at least 2 s apart, so

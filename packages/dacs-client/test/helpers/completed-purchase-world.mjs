@@ -11,6 +11,7 @@ import { withSeller } from './seller-stand-in.mjs';
 import { connectorFromFetch } from './seller-https-rig.mjs';
 import { observeCompletedPurchase } from './completed-purchase-observer.mjs';
 import { walletPaymentContent } from './signed-transfer.mjs';
+import { onWindowDeployment } from './practice-deployment.mjs';
 
 const api = await import('../../src/index.mjs');
 const { forwardDiscovery } = await import('./discovery-connector-loader.mjs');
@@ -275,7 +276,7 @@ async function build(options = {}) {
     const { events } = seller;
     Object.assign(events, options, { closed, leaseOpened: seller.resources.opened, leaseClosed: seller.resources.closed });
     t.after(() => assert.deepEqual(events.leaseClosed, [...events.leaseOpened].reverse()));
-    let host = await startSellerHost({ dataDirectory: directory, delegatedSessions: { encryptionKey: seller.resources.encryptionKey },
+    let host = await onWindowDeployment(startSellerHost, { dataDirectory: directory, delegatedSessions: { encryptionKey: seller.resources.encryptionKey },
       buildCapabilities: async lease => ({ ...await seller.buildCapabilities(lease), ...options.hostChanges }) });
     t.after(track('host', async () => {
       await host.close();
@@ -385,7 +386,7 @@ async function build(options = {}) {
         Object.assign(events, { leaseOpened: seller.resources.opened, leaseClosed: seller.resources.closed });
         const { directory: dataDirectory, rows } = stopped;
         seller.kept.rows = rows;
-        host = await startSellerHost({ dataDirectory, delegatedSessions: { encryptionKey: seller.resources.encryptionKey },
+        host = await onWindowDeployment(startSellerHost, { dataDirectory,delegatedSessions: { encryptionKey: seller.resources.encryptionKey },
           buildCapabilities: async lease => ({ ...await seller.buildCapabilities(lease), ...options.hostChanges }) });
         Object.assign(seller, { host, dataDirectory });
         delete events.stopAt;
@@ -397,7 +398,7 @@ async function build(options = {}) {
         const nextDir = realpathSync(mkdtempSync(join(directory, 'seller-')));
         seller = await createCompletedSellerPorts({ t, node, binding, observeIdentity, now, version, events });
         Object.assign(events, { leaseOpened: seller.resources.opened, leaseClosed: seller.resources.closed });
-        host = await startSellerHost({ dataDirectory: nextDir, delegatedSessions: { encryptionKey: seller.resources.encryptionKey },
+        host = await onWindowDeployment(startSellerHost, { dataDirectory: nextDir,delegatedSessions: { encryptionKey: seller.resources.encryptionKey },
           buildCapabilities: async lease => ({ ...await seller.buildCapabilities(lease), ...options.hostChanges }) });
         seller.host = host;
         seller.dataDirectory = nextDir;

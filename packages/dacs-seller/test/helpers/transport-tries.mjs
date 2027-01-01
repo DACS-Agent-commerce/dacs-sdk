@@ -26,7 +26,9 @@ export function countTries(source) {
 }
 
 // The double's chain: a CREATE signed under block REFERENCE can run up to block CLOSING, and its proof needs every block through HEAD.
-const REFERENCE = 1, CLOSING = 12, HEAD = 28, BUILD = '1.0.0-rc.33';
+const REFERENCE = 1, CLOSING = 12, HEAD = 28;
+export const reviewedBuild = { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false };
+const BUILD = reviewedBuild.version + '@' + reviewedBuild.commit;
 const blockHash = (number) => String(number).padStart(64, 'b');
 const reply = (response, { result = 200, extra = null } = {}) => ({ result, response, require_reply: false, extra });
 
@@ -42,6 +44,10 @@ export function provableEnds({ source, sourceJournal, journal, controls }) {
   // The proof keeps the blocks and the build it read of a connection, so each double is a connection of its own.
   const { binding, observeBinding, readRpc } = source, ended = new Map(), ownConnection = `TEST-connection-${randomUUID()}`;
   source.observeBinding = async (...args) => ({ ...await observeBinding?.(...args), connectionId: controls.connectionId ?? ownConnection });
+  // As the transport's own: the route check answers the connection, and its durable journal answers undefined for a row it does not hold.
+  source.checkRoute ??= async () => (await source.observeBinding()).connectionId;
+  const { get } = sourceJournal;
+  sourceJournal.get = async (...args) => await get.apply(sourceJournal, args) ?? undefined;
   source.binding = async (query) => {
     const answer = await binding(query), { hash } = query;
     if (answer?.disposition !== 'pending') return answer;
@@ -60,7 +66,8 @@ export function provableEnds({ source, sourceJournal, journal, controls }) {
     if (ended.has(data?.hash) && message === 'getTxByHash') return reply(null, { result: 404, extra: { reason: 'not_found', checkedThroughBlock: HEAD } });
     const answer = await readRpc(path, body, ...rest);
     if (message !== 'getNetworkInfo') return answer;
-    return reply({ ...answer.response, nodeVersion: { version: BUILD }, forks: { ...answer.response?.forks, referenceBlockRoom10: { activated: true, activationHeight: 0 } } });
+    return reply({ ...answer.response, nodeVersion: controls.legacyProof ? { version: '1.0.0-rc.33' } : reviewedBuild,
+      forks: { ...answer.response?.forks, l2psSettlement: { activated: true, activationHeight: 0 }, l2psGate: { activated: true, activationHeight: 0 }, referenceBlockRoom10: { activated: true, activationHeight: 0 } } });
   };
   return {
     use(nonce) {
@@ -73,7 +80,7 @@ export function provableEnds({ source, sourceJournal, journal, controls }) {
         const { hash, content: { nonce } } = signedTransaction;
         if ((await binding({ phase: 'readback', hash }))?.disposition !== 'pending') continue;
         const end = { stage: 'failed', hash, nonce, signedTransaction, storageWriteTries: { count: 0, lastAt: 0 }, storageWriteReferenceBlock: REFERENCE,
-          closing: { build: BUILD, block: { number: CLOSING, hash: blockHash(CLOSING) } }, failure: { blockNumber: CLOSING, nonceFence: nonce - 1 } };
+          closing: { build: controls.legacyProof ? '1.0.0-rc.33' : BUILD, block: { number: CLOSING, hash: blockHash(CLOSING) } }, failure: { blockNumber: CLOSING, nonceFence: nonce - 1 } };
         for (const [key, row] of rows) if (row?.hash === hash) await sourceJournal.put(key, { ...row, ...end });
         await sourceJournal.put(`devnet/native-transfer/${hash}`, end);
         ended.set(hash, nonce);
