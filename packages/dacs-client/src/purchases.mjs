@@ -1,4 +1,4 @@
-import { beforePayment, lookAgain, restartReview, separateStart } from "./dacs/restart-stop.mjs";
+import { beforePayment, lookAgain, restartReview, restartReadback, separateStart } from './dacs/restart-stop.mjs';
 import { PAYMENT_OPEN } from './dacs/seller-session-lifecycle.mjs';
 import { paymentClock, twoSidedOrder } from "./host/purchase-ops.mjs";
 import { createPaymentProofs, paymentChecks } from "./dacs/payment-proof-lookups.mjs";
@@ -44,6 +44,7 @@ import { duringPaymentClose } from './dacs/payment-close-journal.mjs';
 import { createPortalCapability, pendingDeliveryStage } from './portal-capability.mjs';
 import { OS_DENOMINATION_REQUIRED } from './dacs/os-denomination.mjs';
 import { canonicalize, contentHash } from './dacs/listing.mjs';
+import { CONTINUE_PURPOSE, continueBinding } from './dacs/continue-request.mjs';
 import { isLocalPurchaseAccount } from './host/local-account.mjs';
 import { walletPurposes } from './seams/wallet-actions-not-wired.mjs';
 import { generateCanonicalJobId, isCanonicalJobId } from '@kynesyslabs/dacs';
@@ -60,10 +61,11 @@ import { ADDITIONAL_FEE_UNSUPPORTED, nodeProjectedNonce, OS_INTEGER, OS_DIGITS_M
 import { normalizeDemosAddress } from './signatures.mjs';
 import { projectDiagnostic, projectDiagnosticOperation, DIAGNOSTIC_LIMITS } from './diagnostic-projection.mjs';
 import {
-  purchaseTimes, approvalDate, OFFLINE_AGREEMENT_MODE, assertAgreementPaymentHeld, buildAnchorWrite,
-  protocolApprovalFields, protocolStageHelp, protocolView, diagnosticProtocolView, planRunningOf, unpaidProofOf,
-  checksBothSides, approvalRenewalOf, continuationOf, restartReaderOf, paymentSoFar, createSellerRequestRecords,
-  BUYER_CANCEL, closesPayments, finishPaymentClose, isOfflineWalletAgreement,
+  purchaseTimes, approvalDate, PAYMENT_START_MIN_LEFT_MS, OFFLINE_AGREEMENT_MODE, assertAgreementPaymentHeld,
+  buildAnchorWrite, protocolApprovalFields, protocolStageHelp, protocolView, diagnosticProtocolView, planRunningOf,
+  unpaidProofOf, checksBothSides, requirePurchasePolicy, requirePaymentTime, approvalRenewalOf, continuationOf,
+  checkedRenewalOf, restartReaderOf, paymentSoFar, createSellerRequestRecords, BUYER_CANCEL, closesPayments,
+  finishPaymentClose, isOfflineWalletAgreement,
 } from "./dacs/protocol-purchases.mjs";
 import { usesNativeAgreementPayment } from './dacs/native-agreement-payment-consumer.mjs';
 import { paymentFacts, requireUnpaid, unmarkedApprovalHeld as heldWithoutMark } from "./dacs/unpaid-closing.mjs";
@@ -509,6 +511,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return check(row, ...purchaseTimes(db, ops, row, time));
   };
   const withPaymentTime = (operation, check, clock = payClock) => transaction(db, () => readPaymentTime(operation, check, clock));
+  const paymentStartTime = operation => withPaymentTime(operation, (row, time) => { requirePaymentTime(row, time); return payClock(); });
+  const refusalData = (operation, reason) => isTwoSided(operation) && reason === 'payment_time_too_short' ? { reason, paymentTime: payClock() } : { reason };
   function payLeft(operation, time = payClock()) {
     const approval = approvalFor.get(operation.id);
     if (!approval || !Number.isSafeInteger(time)) return 0;
@@ -517,6 +521,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       const end = approvalDate(operation.expiresAt);
       return start > time ? 0 : Math.max(0, (isTwoSided(operation) ? Math.min(start + 900_000, end) : end) - time);
     } catch { return 0; }
+  }
+  const marginMeasured = Number.isSafeInteger(paymentInclusionMarginMs) && paymentInclusionMarginMs > 0 && paymentInclusionMarginMs < PAYMENT_START_MIN_LEFT_MS;
+  const needsMargin = operation => isTwoSided(operation);
+  function requireInclusionMargin(operation) {
+    if (operation.terms.protocol && needsMargin(operation) && !marginMeasured) throw new OperationError('payment_margin_unmeasured', 'this service has no measured value for how long a payment takes to get into a block on this network, so this request started no payment');
   }
   function paymentHeld(operation) {
     if (unmarkedApprovalHeld(operation, provenUnpaid)) return true;
@@ -920,6 +929,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // Read-only: an elapsed approval window is reported as expired without
   // persisting the transition (mutating paths persist it).
   const restart = restartReaderOf(protocol);
+  function requireApprovalHolder(operation) {
+    if (!separateStart(operation)) return;
+    if (!restart?.requireHolder) throw new OperationError('approval_scope_changed', 'The approved values cannot be checked. Restore the approved connection to continue.');
+    restart.requireHolder(operation);
+  }
   const reviewsRestart = op => separateStart(op) && (beforePayment.includes(op.status) || op.status === 'cancelled');
   function restartView(operation, read) {
     if (diagnostic() || !reviewsRestart(operation)) return read();
@@ -1041,12 +1055,16 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   async function issueApprovalChallenge({ operationId, token, address }) {
     assertPurchaseOpen();
     let operation = portalOperation(operationId, token);
+    if (unmarkedApprovalHeld(operation, provenUnpaid, db)) throw new OperationError('payment_state_unknown', PURCHASE_HELD);
+    requireApprovalHolder(operation);
+    requireInclusionMargin(operation);
     assertAgreementPaymentHeld(operation);
     assertNativeAgreement(operation);
     // A renewal is the fresh approval a program needs to go on before the seller committed. It opens no payment.
-    let renewal = operation.status === 'agreement_pending' ? approvalRenewalOf(protocol, operation) : null;
+    let renewal = isTwoSided(operation) || operation.status !== 'agreement_pending' ? null : await checkedRenewalOf(protocol, operation);
     const open = renewal ? 'agreement_pending' : 'awaiting_approval';
     if (operation.status !== open) throw new OperationError('invalid_state', `purchase is ${operation.status}`);
+    if (isTwoSided(operation)) requirePurchasePolicy(protocol);
     if (address !== operation.terms.buyer.wallet) throw new OperationError('wrong_wallet', 'connect the wallet bound to this purchase');
     assertNoUnresolved(operation);
     // Preflight: never ask for a signature on terms the listing no longer
@@ -1069,7 +1087,12 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     // Approval requires a finalized commitment read independently of the seller. It can reuse this purchase's verified
     // proofs within their short TTL. Handoff reads again before payment. With DACS_READBACK_CACHE=1 the Agreement
     // read checks current program state and reuses the authenticated transaction and block.
-    if (!renewal) await protocolGate(operation, 'pre-approval');
+    if (!renewal) {
+      // The listing and domain reads can outlast the approval window.
+      operation = portalOperation(operationId, token);
+      if (operation.status !== open) throw new OperationError('invalid_state', `purchase is ${operation.status}`);
+      await protocolGate(operation, 'pre-approval');
+    }
     // The reads above can take a while: an approval that ended meanwhile is not asked for.
     operation = portalOperation(operationId, token);
     if (operation.status !== open) throw new OperationError('invalid_state', `purchase is ${operation.status}`);
@@ -1079,7 +1102,77 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     }
     paidOrders.check(operation);
     assertPurchaseOpen();
+    if (isTwoSided(operation)) {
+      if (!twoSided) throw new OperationError('two_sided_check_off', TWO_SIDED_CHECK_OFF);
+      const held = new OperationError('payment_state_unknown', PURCHASE_HELD);
+      const refreshed = await paymentRead(operation, options => protocol.refreshCredentials(operation, options)).catch(() => { throw held; });
+      if (refreshed !== true) throw held;
+      let status = null, saved;
+      const issued = await paymentRead(operation, ({ signal }) => protocol.twoSidedStep(operation, () => {
+        if (signal.aborted || saved !== undefined) return null;
+        saved = null;
+        assertPurchaseOpen();
+        const current = ops.get(operation.accountId, operation.id);
+        const at = Number.isFinite(readCheck(now)) ? readCheck(payClock) : null;
+        if (!Number.isFinite(at)) throw held;
+        if (current?.status === 'awaiting_approval' && !Number.isFinite(Date.parse(current.expiresAt))) throw held;
+        if (current?.status !== 'awaiting_approval' || !(Date.parse(current.expiresAt) > at)) {
+          status = current?.status ?? 'missing';
+          return null;
+        }
+        // Replace an outstanding Pay challenge in the same transaction. Verification requires its stored id.
+        db.prepare(`DELETE FROM challenges WHERE purpose = ? AND account_id = ? AND consumed_at IS NULL
+          AND json_extract(binding, '$.operation') = ?`).run(PURPOSES.APPROVE_PURCHASE, current.accountId, current.id);
+        saved = challenges.issue({ purpose: PURPOSES.APPROVE_PURCHASE, address, accountId: current.accountId, binding: approvalBinding(current) });
+        return saved;
+      }, { signal })).catch(error => {
+        const code = readCheck(() => error instanceof OperationError && error.code);
+        const message = PAY_REFUSALS.get(code);
+        if (message) throw new OperationError(code, message);
+        throw held;
+      });
+      if (status !== null) throw new OperationError('invalid_state', `purchase is ${status}`);
+      if (saved == null || issued !== saved) throw held;
+      return issued;
+    }
     return challenges.issue({ purpose: PURPOSES.APPROVE_PURCHASE, address, accountId: operation.accountId, binding: { ...approvalBinding(operation), ...renewal } });
+  }
+
+  // Phase 1 only: a two-sided purchase goes on after a restart by a request of its own. It is never an approval to pay:
+  // it saves no approval row, hands out no payment and moves no deadline, and Pay still asks for its own approval.
+  function continuing(operationId, token) {
+    assertPurchaseOpen();
+    const current = portalOperation(operationId, token);
+    if (!isTwoSided(current) || current.status !== 'agreement_pending') throw new OperationError('invalid_state', `purchase is ${current.status}`);
+    if (paymentHeld(current)) throw new OperationError('payment_state_unknown', PURCHASE_HELD);
+    const next = continuationOf(protocol, current);
+    if (!next) throw new OperationError('invalid_state', 'this purchase needs no request to go on');
+    if (typeof challenges?.continuation?.issue !== 'function') throw new OperationError('continue_request_unavailable', 'this service cannot ask to go on after a restart; nothing was signed or paid');
+    return { current, until: next.until, binding: continueBinding(current, next.connection) };
+  }
+
+  async function issueContinueChallenge({ operationId, token, address }) {
+    assertPurchaseOpen();
+    portalOperation(operationId, token); // Saves an elapsed window, which a refusal below would undo.
+    return transaction(db, () => {
+      const { current, until, binding } = continuing(operationId, token);
+      if (address !== current.terms.buyer.wallet) throw new OperationError('wrong_wallet', 'connect the wallet bound to this purchase');
+      db.prepare(`DELETE FROM challenges WHERE purpose = ? AND account_id = ? AND consumed_at IS NULL
+        AND json_extract(binding, '$.operation') = ?`).run(CONTINUE_PURPOSE, current.accountId, current.id);
+      return challenges.continuation.issue({ address, accountId: current.accountId, binding, until });
+    });
+  }
+
+  async function continuePurchase({ operationId, token, challengeId, signature }) {
+    assertPurchaseOpen();
+    portalOperation(operationId, token);
+    transaction(db, () => {
+      const { current, binding } = continuing(operationId, token);
+      const consumed = challenges.continuation.verifyAndConsume({ challengeId, purpose: CONTINUE_PURPOSE,
+        expectedBinding: { ...binding, address: current.terms.buyer.wallet }, signature, consumedBy: current.id });
+      continuationOf(protocol, current, consumed.challengeId);
+    });
+    return { operation: portalOperation(operationId, token), payload: null };
   }
 
   const protocolUnavailable = (operation) => new OperationError('dacs_protocol_unavailable', `DACS protocol purchases are not configured on this server; ${paidSoFar(operation)}`);
@@ -1087,10 +1180,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     if (!protocol?.available) throw protocolUnavailable(operation);
     try {
       await protocol.recheckCommitment(operation, { reuseVerified: stage === 'pre-approval' });
+      if (stage === 'pre-approval' && isTwoSided(operation)) paymentStartTime(operation);
     } catch (error) {
       if (admissionRefused(error) || isHostStopRefusal(error)) throw error;
       assertPurchaseOpen();
-      if (error instanceof OperationError) ops.record(operation.id, 'commitment_recheck_refused', { stage, reason: error.code });
+      if (error instanceof OperationError) ops.record(operation.id, 'commitment_recheck_refused', { stage, ...refusalData(operation, error.code) });
       throw error;
     }
   }
@@ -1098,22 +1192,52 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   async function approve({ operationId, token, challengeId, signature }) {
     assertPurchaseOpen();
     // Refuse an expired link before opening the SQLite write lease. Reauthenticate inside it.
-    handoffPurchase(operationId, token);
-    const result = transaction(db, () => {
-      const operation = portalOperation(operationId, token);
-      assertAgreementPaymentHeld(operation);
-      assertNativeAgreement(operation);
-      const renewal = approvalRenewalOf(protocol, operation);
-      // Let the store commit any expiry recorded by portalOperation before reporting the refusal.
-      if (operation.status !== 'awaiting_approval' && !renewal) return new OperationError('invalid_state', `purchase is ${operation.status}`);
-      const expected = { ...approvalBinding(operation), ...renewal, address: operation.terms.buyer.wallet };
-      assertNoUnresolved(operation);
-      paidOrders.check(operation);
-      const consumed = challenges.verifyAndConsume({ challengeId, purpose: PURPOSES.APPROVE_PURCHASE, expectedBinding: expected, signature, consumedBy: operation.id });
-      if (renewal) return approvalRenewalOf(protocol, operation, consumed.challengeId);
-      insertApproval.run(newId('apv'), operation.id, consumed.challengeId, consumed.address, operation.termsHash, signature, new Date(now()).toISOString());
-      ops.transition(operation.id, 'awaiting_approval', 'approved', { data: { signer: consumed.address, challengeId: consumed.challengeId } });
-    });
+    const { operation } = handoffPurchase(operationId, token);
+    if (unmarkedApprovalHeld(operation, provenUnpaid, db)) throw new OperationError('payment_state_unknown', PURCHASE_HELD);
+    const delegated = isTwoSided(operation) && operation.terms.protocol?.sellerTransport?.delegation;
+    const checked = delegated && canonicalize(operation.state.protocol);
+    let result;
+    try {
+      result = transaction(db, () => {
+        assertPurchaseOpen();
+        const current = portalOperation(operationId, token);
+        if (delegated && (current.status !== operation.status || canonicalize(current.state.protocol) !== checked)) {
+          return new OperationError('approval_scope_changed', 'The purchase changed during the approval check. Check the approved values again.');
+        }
+        requireApprovalHolder(current);
+        requireInclusionMargin(current);
+        assertAgreementPaymentHeld(current);
+        assertNativeAgreement(current);
+        if (unmarkedApprovalHeld(current, provenUnpaid, db)) throw new OperationError('payment_state_unknown', PURCHASE_HELD);
+        const renewal = isTwoSided(current) ? null : approvalRenewalOf(protocol, current);
+        if (current.status !== 'awaiting_approval' && !renewal) return new OperationError('invalid_state', `purchase is ${current.status}`);
+        if (isTwoSided(current)) requirePurchasePolicy(protocol);
+        if (isTwoSided(current) && approvalRenewalOf(protocol, current) !== null) {
+          throw new OperationError('approval_scope_changed', 'The approved connection changed. Check the approved values again.');
+        }
+        assertNoUnresolved(current);
+        paidOrders.check(current);
+        if (isTwoSided(current)) {
+          if (paymentHeld(current)) throw new OperationError('payment_state_unknown', PURCHASE_HELD);
+          const end = Date.parse(current.expiresAt), at = Number.isFinite(readCheck(now)) ? readCheck(payClock) : null;
+          if (!Number.isFinite(at) || !Number.isFinite(end)) throw new OperationError('payment_state_unknown', PURCHASE_HELD);
+          if (at >= end) {
+            expire(current);
+            return new OperationError('invalid_state', 'purchase is expired');
+          }
+        }
+        const expected = { ...approvalBinding(current), ...renewal, address: current.terms.buyer.wallet };
+        if (!renewal && isTwoSided(current)) paymentStartTime(current);
+        const consumed = challenges.verifyAndConsume({ challengeId, purpose: PURPOSES.APPROVE_PURCHASE, expectedBinding: expected, signature, consumedBy: current.id });
+        if (renewal) return approvalRenewalOf(protocol, current, consumed.challengeId);
+        const approvedAt = isTwoSided(current) ? paymentStartTime(current) : now();
+        insertApproval.run(newId('apv'), current.id, consumed.challengeId, consumed.address, current.termsHash, signature, new Date(approvedAt).toISOString());
+        ops.transition(current.id, 'awaiting_approval', 'approved', { data: { signer: consumed.address, challengeId: consumed.challengeId } });
+      });
+    } catch (error) {
+      if (error?.code !== 'payment_time_too_short') throw error;
+      return refusedToHandOut(operation, error);
+    }
     if (result instanceof OperationError) throw result;
     if (result) return { operation: portalOperation(operationId, token), payload: null };
     return prepareHandoff({ operationId, token });
@@ -1122,7 +1246,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // A payment is handed out once and then only read back: its payload is never returned again, whatever the wallet's nonce says.
   function readbackOnly(operation) {
     assertPurchaseOpen();
-    ops.record(operation.id, 'handoff_readback_only', { reason: 'native payment delivery already issued', payloadHash: coordinates.get(operation.id).payloadHash });
+    const saved = coordinates.get(operation.id);
+    if (!saved && isTwoSided(operation)) return unknownHandoff(operation);
+    ops.record(operation.id, 'handoff_readback_only', { reason: 'native payment delivery already issued', payloadHash: saved?.payloadHash ?? null });
     return { operation, payload: null, refused: 'native_payment_already_issued' };
   }
 
@@ -1149,6 +1275,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     ops.record(operation.id, 'handoff_refused', { reason: code });
     return { operation, payload: null, refused: code, ...(['payment_time_too_short', 'approval_scope_changed'].includes(code) ? { refusal: message } : {}) };
   }
+  const paymentUnknown = { code: 'payment_state_unknown', text: PURCHASE_HELD };
+  const unknownHandoff = row => ({ ...heldHandoff(row, paymentUnknown.code), refusal: PURCHASE_HELD });
+  const paymentRead = (row, read) => isTwoSided(row) ? raceWithDeadline(read, { timeoutMs: chainReadTimeoutMs }) : Promise.resolve(read());
   async function prepareHandoffCore({ operationId, token }) {
     let operation = portalOperation(operationId, token);
     const t = operation.terms;
@@ -2565,6 +2694,61 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     protocol?.assertBuyerAccess?.(operation.terms.buyer.wallet, operation);
     if (!protocol?.retireUnsentAgreementPlan) throw protocolUnavailable(operation);
     return protocol.retireUnsentAgreementPlan(operation);
+  }
+
+  // Cancel a purchase that was never handed to a wallet (no coordinates); a
+  // native handoff is decided by the operator's source below; any other
+  // handoff stays open unless its nonce slot shows this payment, which settles
+  // it. The model may call this: cancelling never moves funds, and a
+  // late landing of the old payload is still recorded by verify_deal.
+  async function reviewRestart(row, closing) {
+    const latest = () => ownedPurchase(row.accountId, row.id);
+    const review = current => restartReview(current, coordinates.get(row.id), ops.history(row.id), { ...restart, holder: () => restart.holder(current, closing) });
+    const held = (operation = latest()) => ({ operation, cancelled: operation.status === 'cancelled', ...lookAgain, message: 'Not known yet. The wallet remains held.' });
+    try {
+      if (row.status === 'cancelled') {
+        const fresh = latest(), { guidance } = review(fresh);
+        return { operation: fresh, cancelled: true, ...guidance, message: guidance?.next };
+      }
+      const initial = review(row);
+      if (!closing && initial.holder === 'prepared') return { operation: row };
+      if (!closing && initial.holder) return null;
+      if (!initial.create && !initial.seller && !initial.cancellable && initial.guidance?.stoppedAfterRestart !== 'cancel') return held();
+      const patch = await restartReadback(row, initial, restart);
+      if (!patch) return held();
+      const operation = transaction(db, () => {
+        assertPurchaseOpen();
+        let current = latest();
+        protocol.assertBuyerAccess(current.terms.buyer.wallet, current);
+        if (current.status !== row.status || approvalElapsed(current)
+          || JSON.stringify(current.state) !== JSON.stringify(row.state)) return null;
+        const checked = review(current);
+        if (checked.holder !== initial.holder || checked.guidance?.stoppedAfterRestart !== initial.guidance?.stoppedAfterRestart
+          || checked.create !== initial.create || checked.seller !== initial.seller) return null;
+        if (initial.create || initial.seller) {
+          const p = current.state.protocol, revision = (p.revision ?? 0) + 1;
+          const state = { protocol: { ...p, ...patch, revision, progressGeneration: (p.progressGeneration ?? p.revision ?? 0) + 1 } };
+          current = ops.transition(row.id, row.status, row.status, { state, event: 'protocol_restart_read_back' });
+        }
+        if (!closing) return current;
+        const { guidance, cancellable } = review(current);
+        if (Boolean(initial.holder) !== Boolean(cancellable) || (!cancellable && guidance?.stoppedAfterRestart !== 'cancel')) return null;
+        requireUnpaid(provenUnpaid, current);
+        if (checked.unclaimed) current = restart.dropUnissuedIntent(current, 'handoff-not-issued');
+        const closed = move(current, 'cancelled', { reason: 'cancelled by account owner', nonceFence: null,
+          ...(checked.holder !== 'prepared' && { stoppedAfterRestart: !cancellable }) });
+        if (checked.unclaimed && (closed.status !== 'cancelled' || closed.state.protocol.walletAnchor !== null)) throw new OperationError('invalid_state', lookAgain.next);
+        return closed;
+      });
+      if (!operation) return held();
+      const fresh = latest(), { guidance } = review(fresh);
+      if (initial.holder === 'prepared') return { operation: fresh, cancelled: fresh.status === 'cancelled' };
+      return { operation: fresh, cancelled: fresh.status === 'cancelled', ...guidance, message: guidance?.next };
+    } catch (error) {
+      if (admissionRefused(error) || isHostStopRefusal(error)) throw error;
+      logger?.warn('restart_review_held', { operationId: row.id, errorCode: error?.code ?? null, record: error?.details?.record ?? null });
+      return held();
+    }
   }
 
   // Cancel a purchase that was never handed to a wallet (no coordinates); a
