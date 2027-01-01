@@ -424,9 +424,9 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
   if (!sameCanonicalClaimIdentity(sellerBundlePresentedBy, seller)) throw new TypeError('the provider is pinned to a seller presenter other than the Listing\'s');
 
   // The tuple is kept when the admission is accepted, so a job without one is either not accepted yet (its hold is pending), closed
-  // (aborted, fenced before its acceptance, or retired) or, for an open accepted job, a damaged store.
-  function refusalWithoutTuple(row) {
-    if (row.state === 'intent') return new SellerTransportError('context_attempt_pending', 503);
+  // (aborted, fenced before its acceptance, or retired) or, for an open accepted job, a damaged store. A two-sided job refuses a code never issued as it does without a row.
+  function refusalWithoutTuple(row, nonce) {
+    if (row.state === 'intent') return twoSided && ledger.retained(nonce) === null ? new SellerTransportError('context_challenge_mismatch', 409) : new SellerTransportError('context_attempt_pending', 503);
     const retired = db.prepare('SELECT 1 FROM kit_slot_retirements WHERE job = ? AND job_retired = 1').get(row.jobId) !== undefined;
     if (row.state === 'aborted' || row.admittedAt === null || retired) return new SellerTransportError('context_job_closed', 409);
     return new SellerTransportError('tp1_purchase_profile_mismatch', 500, { cause: 'missing' });
@@ -446,7 +446,7 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
     assertOpenForChallenges(stopped);
     // First contact retains the host's seller and the body's job and buyer; a job with an admission row retains that row's, and needs its kept tuple.
     const row = admissionTransaction.admissionRecord(request.jobId);
-    if (row !== null && wire.tuple(request.jobId) === null) throw refusalWithoutTuple(row);
+    if (row !== null && wire.tuple(request.jobId) === null) throw refusalWithoutTuple(row, body.buyerIdentityBundle.sessionNonce);
     if (row === null && !isCanonicalClaimReference(body.scope.buyer)) refuse('peer_agreement_party_mismatch');
     const retained = row === null ? { jobId: request.jobId, agreementHash: sellerContextScopeHash(body.scope), buyer: body.scope.buyer, seller, accepted: false }
       : { jobId: row.jobId, agreementHash: row.contextScopeHash, buyer: row.buyer, seller: row.seller, accepted: continuesAccepted(row) };
