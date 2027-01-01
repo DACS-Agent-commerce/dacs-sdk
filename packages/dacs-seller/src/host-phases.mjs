@@ -11,9 +11,11 @@ const notSettledBy = (pending) => Object.assign(new Error('owned work did not se
  * `dataDirectory`, the host's effect `gate` (createHostEffectGate) and `writers` (createOwnedWork), where registered stops, startup
  * steps and the host's own background work are tracked.
  * - `own(ownership)` keeps createHostOwnership's controller and returns its lease extended to a frozen `{ ...lease, register(close,
- *   settled, { stop }), signal, manualApprovalSignal, stopCheck, assertLocalEffectAdmission }`: `signal` aborts at `closed`,
- *   `manualApprovalSignal` at drain and with `signal`, and the last two are the gate's. `register` throws TypeError('register stop
- *   must be a function') for a malformed `stop`, before registering; a `stop` is called once at `closed` (at once after it).
+ *   settled, { stop }), signal, closeSignal, manualApprovalSignal, stopCheck, assertLocalEffectAdmission }`: `signal` aborts at
+ *   `closed`, `closeSignal` as soon as a close begins and with `signal`, `manualApprovalSignal` at drain and with `signal`, and the last
+ *   two are the gate's. A wait inside a request takes `closeSignal`: a close waits for its requests before it enters `closed`.
+ *   `register` throws TypeError('register stop must be a function') for a malformed `stop`, before registering; a `stop` is called once
+ *   at `closed` (at once after it).
  * - `phase()` is `running`, `draining` or `closed`; `markStartFailed()` and `abortForStartup()` enter `closed` for a failed or an
  *   aborted start, without the gate.
  * - `finish(deadline)` ends the connections that owe nothing (once `serve` gave it the hook), then waits within `deadline` for the
@@ -23,10 +25,11 @@ const notSettledBy = (pending) => Object.assign(new Error('owned work did not se
  */
 export function createHostPhases({ dataDirectory, gate, writers }) {
   let phase = 'running', ownership = null, stopsCalled = false, endIdle = () => {};
-  const stops = [], closing = new AbortController(), approvals = new AbortController();
+  const stops = [], closing = new AbortController(), closeBegan = new AbortController(), approvals = new AbortController();
   const callStop = (stop) => writers.track('stop', Promise.resolve().then(stop));
   const enterClosed = () => {
     phase = 'closed';
+    closeBegan.abort();
     closing.abort();
     approvals.abort();
     stopsCalled = true;
@@ -40,8 +43,8 @@ export function createHostPhases({ dataDirectory, gate, writers }) {
       lease.register(close, settled);
       if (stop !== undefined) { if (stopsCalled) callStop(stop); else stops.push(stop); }
     };
-    return Object.freeze({ ...lease, register, signal: closing.signal, manualApprovalSignal: approvals.signal, stopCheck: gate.stopCheck,
-      assertLocalEffectAdmission: gate.assertLocalEffectAdmission });
+    return Object.freeze({ ...lease, register, signal: closing.signal, closeSignal: closeBegan.signal, manualApprovalSignal: approvals.signal,
+      stopCheck: gate.stopCheck, assertLocalEffectAdmission: gate.assertLocalEffectAdmission });
   };
 
   const unsettled = (cause, pending) => ({ settled: false, cause, pending });
@@ -94,7 +97,9 @@ export function createHostPhases({ dataDirectory, gate, writers }) {
       return withinDeadline(ownership.settled(), deadline).then((outcome) => { deadline.cancel(); return !outcome.timedOut; });
     };
     const closeWithin = async (deadlineMs) => {
-      // Before any await: an approval the operator has not answered ends, no new payment-evidence signature is made and the sweep stops.
+      // Before any await: the waits inside requests end, an approval the operator has not answered ends, no new payment-evidence
+      // signature is made and the sweep stops.
+      closeBegan.abort();
       endApprovalWaits();
       // No new sweep starts once close is called, including while the serving window is open.
       stopSweep();

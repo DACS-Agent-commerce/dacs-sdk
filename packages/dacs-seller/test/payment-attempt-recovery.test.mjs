@@ -20,7 +20,7 @@ import { SLOT_UNITS } from '../src/dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationCoordinator, requestNonceKey } from '../src/dacs/seller-reservation-accounting.mjs';
 import { createSellerTransportStore } from './helpers/bound-transport-store.mjs';
 import { paymentChargeCases, stopAfterCharge } from './helpers/payment-charge-cases.mjs';
-import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
+import { PUBLIC_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
 const start = 1_793_102_400_000, leaseMs = 300_000;
 const path = DACS_SELLER_HTTP_PATHS.payments, jobId = '01M5YKPJG0248H248H248H248H';
@@ -28,7 +28,7 @@ const buyer = 'did:demos:agent:' + '1'.repeat(64), seller = 'did:demos:agent:' +
 const listingPin = { listingId: 'test-order', version: 1, contentHash: sha256Hex('listing') };
 const body = { payerPayingKey: buyer, txHash: sha256Hex('payment') }, wireBody = canonicalize(body);
 const payload = { version: '1', kind: 'request', method: 'POST', path, buyer, seller, listingPin, jobId, agreementHash: sha256Hex('agreement'),
-  bodyHash: sha256Hex(wireBody), nonce: 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYX', expiresAt: start + 30_000, profile: FIXTURE_PROFILE };
+  bodyHash: sha256Hex(wireBody), nonce: 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYX', expiresAt: start + 30_000, profile: PUBLIC_PROFILE };
 const charge = (store, request, reserve, claim = body) => store.reservationAccounting.reserveAccounted({ payload: request, checked: { body: claim, reserve },
   route: path, operationId: wireOperationId(request), keepProfile: request.profile, paymentTx: claim.txHash });
 function transport(directory, now, request = payload, capacityUnits) {

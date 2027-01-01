@@ -237,8 +237,9 @@ const NEXT = '01ARZ3NDEKTSV4RRFFQ69G5FAX';
 const networkInfo = (activated) => ({ chainId: 42, forks: { osDenomination: { activated: true }, signatureDomain: { activated, activationHeight: 1 } } });
 
 // Ask the anchor to publish one order. The wallet records the signed bytes before confirmation and keeps only the last accepted CREATE.
+// A CREATE it accepted was sent, so its history says that too; a failed confirmation sent nothing.
 async function firstOrder(w, replaced, bound) {
-  const lane = nativeWalletLaneKey(w.source.pins, w.owner), hashes = [];
+  const lane = nativeWalletLaneKey(w.source.pins, w.owner), hashes = [], states = ['signed', 'confirm-started', ...(replaced ? ['dispatch-started'] : [])];
   let operationId;
   w.controls.readNetworkInfo = async () => networkInfo(bound);
   w.controls.runCreate = Object.assign(async (operation, work) => {
@@ -247,7 +248,7 @@ async function firstOrder(w, replaced, bound) {
   }, { recordStoppedBeforePass: () => {} });
   w.source.binding = async () => ({ disposition: 'pending' });
   if (replaced) recordCommitmentApprovals(w);
-  const { use, over } = provableEnds(w);
+  const { over } = provableEnds(w);
   w.controls.request = async ({ transaction }) => {
     const intent = (await w.journal.entries()).find(([key]) => key.startsWith('demo/artifact/'))[1];
     assert.deepEqual(intent.signatureDomain, { activated: bound, chainId: bound ? 42 : null });
@@ -255,7 +256,7 @@ async function firstOrder(w, replaced, bound) {
     const writer = bound ? { signBytes: (hash) => seller.signBytes(Buffer.concat([Buffer.from('demos-tx:v1:42:'), hash])) } : seller;
     const tx = await signSdkCreate(transaction, { writer, referenceBlock: hashes.length ? 28 : 1 });
     hashes.push(tx.hash);
-    for (const entry of signedHistory(tx, { lane, operationId })) await w.sourceJournal.put(...entry);
+    for (const entry of signedHistory(tx, { lane, operationId, states })) await w.sourceJournal.put(...entry);
     if (!replaced) return { success: false, error: { code: 'internal_error' } };
     await w.journal.put(`demo/wallet/${lane}`, { stage: 'broadcast-accepted', hash: tx.hash, signatureDomain: intent.signatureDomain, signedTransaction: tx });
     return { success: true, data: { hash: tx.hash } };
@@ -263,11 +264,10 @@ async function firstOrder(w, replaced, bound) {
   const anchor = w.open();
   assert.equal((await w.publish(anchor, JOB)).status, 'indeterminate');
   if (replaced) {
-    use(1);
     await over();
     assert.equal((await w.publish(anchor, JOB)).status, 'indeterminate');
     assert.equal(operationId, replacementIdOf(hashes[0]));
-    w.controls.nonce = 2;
+    w.controls.nonce = 1;
   }
   assert.equal(hashes.length, replaced ? 2 : 1);
   const rows = await w.journal.entries(), [key, row] = rows.find(([name]) => name.startsWith('demo/artifact/'));
@@ -293,7 +293,7 @@ for (const replaced of [false, true]) for (const restart of [false, true]) for (
       if (restart) {
         close();
         w = await open('open');
-        w.controls.nonce = replaced ? 2 : 0;
+        w.controls.nonce = replaced ? 1 : 0;
         w.source.binding = async () => ({ disposition: 'pending' });
         w.controls.readNetworkInfo = async () => networkInfo(form !== 'bare hash');
       }

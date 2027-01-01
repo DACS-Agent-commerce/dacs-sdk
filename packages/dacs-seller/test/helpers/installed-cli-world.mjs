@@ -5,7 +5,6 @@
 // its own child, approve the seller's held writes as its operator, and read the seller's routed commitment back.
 import assert from 'node:assert/strict';
 import { fork, spawn, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, watch } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -169,7 +168,7 @@ export async function preparePrepublicationSeller({ app, work, fixtureNode, load
   const child = (operation, input) => runSellerUserChild({ operation, input, env: loader.env, mode: 'same-user' });
   await child('writeSellerConfig', { dataDirectory, config });
   const now = Date.now();
-  const { listing, signedTransaction, claim } = await child('signHeldListing', { dataDirectory, presentedAt: now, sessionNonce: randomBytes(32).toString('hex'),
+  const { listing, signedTransaction, claim } = await child('signHeldListing', { dataDirectory, presentedAt: now,
     listingVersion: 1, notBefore: now - LISTING_LEAD_MS, notAfter: now + LISTING_VALIDITY_MS, createNonce: 1, timestamp: now });
   assert.equal(canonicalize(listingTermsFromListing(listing)), canonicalize(listingTermsFromConfig(parseSellerConfig(Buffer.from(JSON.stringify(config))), claim)),
     'the held Listing carries the terms seller.json gives');

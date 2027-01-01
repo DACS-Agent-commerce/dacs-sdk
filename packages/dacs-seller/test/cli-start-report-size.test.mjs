@@ -14,7 +14,7 @@ const { hostBuyer } = await import('./helpers/host-context-client.mjs');
 const { wireBuyer } = await import('./helpers/wire-buyer.mjs');
 const { buyer } = await import('./helpers/protocol-fixture.mjs');
 const { FIXTURE_MNEMONIC, T0 } = await import('./helpers/seller-node-wallet-world.mjs');
-const { completeConfig } = await import('./helpers/listing-publish-world.mjs');
+const { completeConfig, writeConfig } = await import('./helpers/listing-publish-world.mjs');
 const { deriveWalletIdentity } = await import('../src/cli/node-identity.mjs');
 const { resolveServiceReportSize } = await import('../src/cli/service-producer.mjs');
 const { deliverableAddress, finalityCommitmentAddress, paymentEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
@@ -167,6 +167,23 @@ test('sample purchase input matches member names, member order and value lengths
   assert.notEqual(sampleA.listing.validity.notAfter, sampleB.listing.validity.notAfter);
   assert.notEqual(sampleA.listing.signature.value, sampleB.listing.signature.value);
   assert.notEqual(sampleA.settlementId, sampleB.settlementId);
+});
+
+test('a report that holds the seller\'s identity is sized by the published Listing\'s identity: one with a session nonce adds its member, and the seller starts and delivers one Deliverable', async (t) => {
+  const modulePath = join(tempModuleDir(t), 'identity.mjs'), sessionNonce = 'ab'.repeat(32), service = { kind: 'text-module', modulePath };
+  writeFileSync(modulePath, 'export default ({ listing }) => JSON.stringify(listing.seller.identity);\n');
+  const config = { ...completeConfig('/x'), service }, sizeWithout = await resolveServiceReportSize(config, SELLER_CLAIM, 1, { identity: {} });
+  const size = await resolveServiceReportSize(config, SELLER_CLAIM, 1, { identity: { sessionNonce } });
+  assert.equal(size - sizeWithout, JSON.stringify(`"sessionNonce":"${sessionNonce}",`).length - 2, 'the escaped member');
+  assert.equal(await resolveServiceReportSize(config, SELLER_CLAIM, 1), size, 'a new Listing is sized with its nonce');
+  // seller.json declares the size only while the Listing is made; the start measures it.
+  const world = await purchaseWorld(t, { listingSessionNonce: sessionNonce, config: (initial) => ({ ...initial, service: { ...service, expectedSizeBytes: size } }) });
+  delete world.config.service.expectedSizeBytes;
+  writeConfig(world.dataDirectory, world.config);
+  const started = await world.start(), job = await started.buyer.agree(started.buyer.newJobId());
+  assert.equal((await started.buyer.commit(job.jobId)).status, 200);
+  assert.equal((await started.buyer.pay(job.jobId)).status, 200);
+  assert.equal(broadcastsAt(world, deliverableAddress(job.jobId)).length, 1);
 });
 
 test('whole purchases with vet record addresses and agreed deliverable hash deliver one Deliverable, and an async module with a declared size is refused before start', async (t) => {

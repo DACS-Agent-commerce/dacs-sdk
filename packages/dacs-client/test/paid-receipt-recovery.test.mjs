@@ -45,6 +45,17 @@ async function heldPayment(t, { paidHost = {}, ...options } = {}) {
   const outlast = () => held.reached.then(() => b.advanceBoth(PAYMENT_ANSWER_WAIT_MS));
   return { b, p, held, outlast };
 }
+/**
+ * Lets the wall clock pass with each real pause between the buyer's progress checks, as on every machine: a late report after a pause of
+ * five seconds or more is due by that clock. The pause itself already spends the monotonic clock of the buyer's budget.
+ */
+function passPauses(t, b) {
+  const timer = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    if (!progressTimer()) return timer(callback, ms, ...args);
+    return timer(() => { b.native.setClock(b.now() + ms); callback(); }, ms);
+  });
+}
 /** Runs `act()` once, at the first transaction read any reader of the node makes while `when()` holds. */
 function atRead(b, when, act) {
   const { script } = b.native.node, prior = script.onRead;
@@ -608,6 +619,7 @@ test('a session that ends while the payment runs does not keep the buyer from it
   assert.deepEqual(entriesOn(b, p).map(([, entry]) => entry.answer?.result.answer), [IN_PROGRESS], 'the payment was accepted in the session\'s last moment');
   b.advanceBoth(LAST_MOMENT_MS + 1);
   b.restart();
+  passPauses(t, b);
   const signatures = b.host.counts.delegatedSignatures;
   const recheck = p.call('protocolRecheck');
   await until(() => b.relayed(PAYMENTS).length === 2, 'the first lookup');
@@ -631,6 +643,7 @@ test('a payment made before the Agreement deadline is delivered once after it, a
   assert.ok(deadline - b.now() < 60_000, 'the deadline passes while the seller still works on this payment');
   b.advanceBoth(deadline - b.now() + 1);
   b.restart();
+  passPauses(t, b);
   const recheck = p.call('protocolRecheck');
   await until(() => b.relayed(PAYMENTS).length === 2, 'the first lookup');
   assert.deepEqual(effectsOf(b, p), ONLY_PAID, 'the seller is still working when the deadline passes');
@@ -819,3 +832,7 @@ test('a proxy 503 preserves the progress pause before lease expiry and spaces a 
   assert.equal(b.signatures(), signatures);
   assert.equal(b.stored(p.id).status, 'settled_verified');
 });
+
+
+// The same budget, told by what the buyer sends: the first check a second after the answer, each later one after a longer pause.
+test('a full payment budget asks a second after the first answer, then ever later, with one transfer and one saved session request', (t) => countedProgress(t, PAYMENT_BUDGET_MS, 13));

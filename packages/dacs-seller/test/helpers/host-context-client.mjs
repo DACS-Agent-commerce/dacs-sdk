@@ -83,18 +83,18 @@ export async function contextHostFixture(t, { publicEndpoint = FIXTURE_ENDPOINT,
  * challenge request without sending it, `signContext(jobId, nonce, options)` the context request over that nonce, `signedChallenge(jobId)` does the
  * same as `signChallenge` and answers `{ path, header, text }`, `post(path, signed, { headers })` sends a signed request as it is, with any extra `headers` (its answer also carries the
  * response `header` and the request `payload`, and `verify(answer)` resolves when its response signature verifies under the buyer's binding), and `send(path, jobId, body)` signs `body` under a new envelope at the buyer's clock and posts it. Each
- * request sent is also pushed, as `{ url, init }`, onto `requests` when given. `agent` is the `fetchAsHost` option.
+ * request sent is also pushed, as `{ url, init }`, onto `requests` when given. `orderProfile` signs under another profile than the build's. `agent` is the `fetchAsHost` option.
  */
 export async function hostBuyer(host, listing, { jobId: defaultJob, ca, buyer: buyerKey = buyer, seller: sellerKey = seller, clock = () => NOW, requests,
-  connection = () => ({ ...TEST_CONNECTION }), readAuthority = authorityReader(), direct = false, agent }) {
+  connection = () => ({ ...TEST_CONNECTION }), readAuthority = authorityReader(), direct = false, agent, orderProfile = null }) {
   const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: connection(), readAuthority });
   const session = testWallet(99), support = purchaseSupport(listing);
-  const wire = await wireBuyer({ buyer: signerOf(buyerKey), seller: signerOf(sellerKey), listingPin: host.listingPin, clock, connection, readAuthority });
+  const wire = await wireBuyer({ buyer: signerOf(buyerKey), seller: signerOf(sellerKey), listingPin: host.listingPin, clock, connection, readAuthority, orderProfile });
   const scopeFor = (jobId) => ({ source: AGREEMENT_CONTEXT_SOURCE, wallet: buyerKey.address, jobId, buyer: buyerKey.claim, seller: sellerKey.claim, listingPin: host.listingPin,
     rail: { railId: 'demos-native:DEM', railVersion: 1 }, payee: support.payee, price: support.price, generatedAt: clock() });
   const delegationFor = (jobId) => {
     const payload = { version: '1', kind: 'seller-session-delegation', buyer: buyerKey.claim, sessionPublicKey: session.claim.slice('did:demos:agent:'.length), seller: sellerKey.claim,
-      listingPin: host.listingPin, jobId, notBefore: clock() - DELEGATION_LEAD_MS, expiresAt: clock() + DELEGATION_LIFETIME_MS, profile: binding.profile };
+      listingPin: host.listingPin, jobId, notBefore: clock() - DELEGATION_LEAD_MS, expiresAt: clock() + DELEGATION_LIFETIME_MS, profile: orderProfile ?? binding.profile };
     return { payload, signature: buyerKey.signBytes(Buffer.from(DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(payload))).toString('base64url') };
   };
   const sign = (path, jobId, body, { delegated = !direct } = {}) => wire.signRequest(path, body, { jobId, agreementHash: sha256Hex(canonicalize(body.scope)),

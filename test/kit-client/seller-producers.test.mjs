@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { canonicalize, contentHash, finalityCommitmentAddress, fixedPriceAgreementLogicalAddress, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { createDemDeliveryContext, demDeliveryContextHost } from '../../packages/dacs-seller/src/dacs/dem-delivery-context-consumer.mjs';
-import { KIT_TP1_VET_MODE } from '../../packages/dacs-seller/src/host.mjs';
+import { KIT_TP1_VET_MODE } from '../../packages/dacs-seller/test/helpers/seller-vet-mode.mjs';
 import { JOB, NOW, buyer as walletA, testWallet } from '../../packages/dacs-seller/test/helpers/protocol-fixture.mjs';
 import { captureServers } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
 import { mnemonicSigner } from '../../packages/dacs-seller/test/helpers/seller-wallet-session-world.mjs';

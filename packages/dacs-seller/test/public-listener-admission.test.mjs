@@ -11,15 +11,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 import Database from 'better-sqlite3';
-import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { createSellerHttpHandler } from '../src/dacs/seller-http.mjs';
 import { contextHostFixture } from './helpers/host-context-client.mjs';
 import { LISTING_AUTHORITY, captureServers, distinctHeaders, proxyListener, rawExchange, requestText, tlsListener } from './helpers/listener-host.mjs';
 import { NOW } from './helpers/protocol-fixture.mjs';
 import { privateModule } from './helpers/private-module.mjs';
 import { FIXTURE_ENDPOINT } from './helpers/wire-buyer.mjs';
-import { world as routesWorld } from './helpers/wire-routes-world.mjs';
+import { createDelegatedSessionRoutes } from '../src/dacs/seller-delegated-sessions.mjs';
+import { LISTING, world as routesWorld } from './helpers/wire-routes-world.mjs';
+import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const WINDOW_REQUESTS = 120;
@@ -283,21 +286,25 @@ test('a 4,097-character envelope is peer_envelope_invalid 401, headers over 16 K
   assert.deepEqual(world.state(), world.before);
 });
 
-test('the 121st request in a window answers 429 and the window resets (controllable clock)', async (t) => {
+test('public requests use a fixed minute with a full allowance on reset', async (t) => {
   const clock = { now: NOW };
   t.mock.method(performance, 'now', () => clock.now);
   const world = await admissionWorld(t, { hostChanges: { now: () => NOW } });
-  for (let n = 1; n <= WINDOW_REQUESTS; n++) assert.equal((await world.send(requestText({ method: 'GET', target: '/nothing' }))).status, 404, `request ${n}`);
-  const limited = await world.send(requestText({ method: 'GET', target: '/nothing' }));
+  const health = () => world.send(requestText({ method: 'GET', target: '/health' }));
+  for (let n = 1; n <= WINDOW_REQUESTS; n++) assert.equal((await health()).status, 200, `request ${n}`);
+  const limited = await health();
   assert.equal(limited.status, 429);
   assert.equal(errorOf(limited), 'seller_rate_limited');
-  clock.now += WINDOW_MS - 1;
-  assert.equal((await world.send(requestText({ method: 'GET', target: '/nothing' }))).status, 429, 'the window has not ended');
+  clock.now += WINDOW_MS / WINDOW_REQUESTS;
+  assert.equal((await health()).status, 429);
+  clock.now += WINDOW_MS - WINDOW_MS / WINDOW_REQUESTS - 1;
+  assert.equal((await health()).status, 429);
   clock.now += 1;
-  assert.equal((await world.send(requestText({ method: 'GET', target: '/nothing' }))).status, 404, 'the window has reset');
+  for (let n = 0; n < WINDOW_REQUESTS; n++) assert.equal((await health()).status, 200);
+  assert.equal((await health()).status, 429);
 });
 
-test('a ninth concurrent request answers 429 while eight are in flight', async (t) => {
+test('eight unfinished general requests hold their places until they close', async (t) => {
   const world = await admissionWorld(t);
   const held = [];
   for (let n = 0; n < CONCURRENT_REQUESTS; n++) {
@@ -310,21 +317,21 @@ test('a ninth concurrent request answers 429 while eight are in flight', async (
     held.push(socket);
   }
   for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setImmediate(resolve));
-  const ninth = await world.send(requestText({ method: 'GET', target: '/nothing' }));
-  assert.equal(ninth.status, 429);
-  assert.equal(errorOf(ninth), 'seller_rate_limited');
+  const answer = await world.send(requestText({ method: 'GET', target: '/health' }));
   const closed = held.map((socket) => once(socket, 'close'));
   for (const socket of held) socket.destroy();
   await Promise.all(closed);
-  let answered = 429;
-  for (let attempt = 0; attempt < 50 && answered === 429; attempt++) {
-    answered = (await world.send(requestText({ method: 'GET', target: '/nothing' }))).status;
-    if (answered === 429) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(answer.status, 429);
+  assert.equal(errorOf(answer), 'seller_rate_limited');
+  let status = 429;
+  for (let attempt = 0; attempt < 50 && status === 429; attempt++) {
+    status = (await world.send(requestText({ method: 'GET', target: '/health' }))).status;
+    if (status === 429) await new Promise((resolve) => setImmediate(resolve));
   }
-  assert.equal(answered, 404, 'the slots of the ended requests are free again');
+  assert.equal(status, 200);
 });
 
-test('refused requests count against the window and release their concurrency slot', async (t) => {
+test('early refusals spend the general window and release their places', async (t) => {
   const clock = { now: NOW };
   t.mock.method(performance, 'now', () => clock.now);
   const world = await admissionWorld(t, { hostChanges: { now: () => NOW } });
@@ -334,12 +341,148 @@ test('refused requests count against the window and release their concurrency sl
     unsentBody(PAYMENTS, [['content-type', 'text/plain']]),
     unsentBody(PAYMENTS),
   ];
-  // More refusals in a row than the concurrency limit: each one gave its slot back.
-  for (let n = 0; n < WINDOW_REQUESTS; n++) assert.notEqual((await world.send(refusals[n % refusals.length])).status, 429, `refusal ${n + 1}`);
+  const reasons = [[405, 'method_not_allowed'], [421, 'host_not_served'], [415, 'json_required'], [413, 'body_too_large']];
+  for (let n = 0; n < WINDOW_REQUESTS; n++) {
+    const index = n % refusals.length, answer = await world.send(refusals[index]);
+    assert.deepEqual([answer.status, errorOf(answer)], reasons[index], `refusal ${n + 1}`);
+  }
   const limited = await world.send(refusals[0]);
-  assert.equal(limited.status, 429, 'the refusals used the window');
+  assert.deepEqual([limited.status, errorOf(limited)], [429, 'seller_rate_limited']);
   clock.now += WINDOW_MS;
-  assert.equal((await world.send(refusals[0])).status, 405);
+  const fresh = await world.send(refusals[0]);
+  assert.deepEqual([fresh.status, errorOf(fresh)], reasons[0]);
+  assert.equal((await world.send(requestText({ method: 'GET', target: '/health' }))).status, 200);
+});
+
+// Exercise admission alone. No request in these checks opens a wire envelope.
+const admission = await privateModule(new URL('../src/dacs/seller-http.mjs', import.meta.url), [], (source) =>
+  source.replace('const auth = wireAuthenticator(wire, agent);', 'const auth = {};'));
+
+// `profile` is the seller's own; without it the handler follows the build.
+function admissionRequests({ profile, ...options }) {
+  const agent = { claim: 'seller', transportAgreementOf: assert.fail, retainsPaymentWork() {}, assertSettlementCredit() {} };
+  const wire = { signer: { claim: agent.claim }, stopped: () => false, publicEndpoint: null, requireDelegation: Boolean(options.delegatedCommands), ...(profile && { binding: { profile } }) };
+  const publicRoutes = { serves: (url) => url === '/health', answer: () => ({ status: 200, bytes: '{}' }) };
+  const handler = admission.createSellerHttpHandler(agent, { wire, publicRoutes, maxRequestsPerWindow: 1, ...options });
+  return async (url, body = '') => {
+    const headers = { 'content-type': 'application/json' };
+    const req = Object.assign(body instanceof PassThrough ? body : new PassThrough(), { url, method: body ? 'POST' : 'GET', headers, headersDistinct: distinctHeaders(headers), socket: { remoteAddress: '127.0.0.1', localAddress: '127.0.0.1' } });
+    const res = { writeHead(status) { this.statusCode = status; }, end() {}, once() {}, off() {} };
+    if (req !== body) req.end(body);
+    await handler(req, res);
+    return res.statusCode;
+  };
+}
+
+test('rate limiting leaves the refused message count of a two-sided seller unchanged', async () => {
+  const refused = [];
+  let now = NOW;
+  const context = { path: DACS_SELLER_HTTP_PATHS.context, challengePath: DACS_SELLER_HTTP_PATHS.contextChallenge, challengeOnWire() {}, handleContext() {},
+    messageLimit: { enter: () => assert.fail('invalid JSON reached the message limit'), refused: (address) => refused.push(address) } };
+  const send = admissionRequests({ profile: FIXTURE_PROFILE, context, now: () => now });
+  assert.equal(await send('/health'), 200);
+  assert.equal(await send(context.path, '{'), 429);
+  const replies = DACS_SELLER_SESSION_PATHS.replies;
+  const reply = admissionRequests({ profile: FIXTURE_PROFILE, context, now: () => now, sessionRoutes: { handlers: { [replies]: () => assert.fail() } } });
+  assert.equal(await reply('/health'), 200);
+  assert.equal(await reply(replies, '{'), 429);
+  assert.deepEqual(refused, []);
+  now += WINDOW_MS;
+  assert.equal(await send(context.path, '{'), 400);
+  assert.deepEqual(refused, ['127.0.0.1']);
+  assert.equal(await reply(replies, '{'), 400);
+  assert.deepEqual(refused, ['127.0.0.1', '127.0.0.1']);
+});
+
+test('a two-sided identity enters the connection limit and an oversized message is counted once', async () => {
+  const events = [], identity = DACS_SELLER_SESSION_PATHS.identity;
+  const context = { path: DACS_SELLER_HTTP_PATHS.context, challengePath: DACS_SELLER_HTTP_PATHS.contextChallenge, challengeOnWire() {}, messageLimit: {
+    enter({ connection, jobId, code }) { events.push({ connection, jobId, code }); return { answered: status => events.push(status) }; },
+    refused(address) { events.push(['refused', address]); },
+  } };
+  const handler = ({ connection }) => {
+    events.push(connection);
+    return { status: 400, bodyBytes: '{}', proofHeader: 'test' };
+  };
+  const send = admissionRequests({ profile: FIXTURE_PROFILE, context, sessionRoutes: { handlers: { [identity]: handler } }, maxRequestsPerWindow: WINDOW_REQUESTS });
+  const body = JSON.stringify({ scope: { jobId: 'job' }, buyerIdentityBundle: { sessionNonce: 'nonce' } });
+  assert.equal(await send(identity, body), 400);
+  assert.deepEqual(events, [{ connection: '127.0.0.1', jobId: 'job', code: 'nonce' }, '127.0.0.1', 400]);
+  events.length = 0;
+  assert.equal(await send(identity, body.padEnd(MAX_BODY_BYTES + 1)), 413);
+  assert.deepEqual(events, [['refused', '127.0.0.1']]);
+});
+
+test('absent lookup uses shared admission and two-sided identity requires a message limit', async () => {
+  for (const absent of [null, undefined]) {
+    const identity = DACS_SELLER_SESSION_PATHS.identity;
+    const context = { path: DACS_SELLER_HTTP_PATHS.context, challengePath: DACS_SELLER_HTTP_PATHS.contextChallenge, challengeOnWire() {}, messageLimit: absent };
+    const sessionRoutes = { handlers: { [identity]: () => ({ status: 200, bodyBytes: '{}', proofHeader: 'test' }) }, jobOf: absent };
+    assert.throws(() => admissionRequests({ profile: FIXTURE_PROFILE, context, sessionRoutes }), TypeError);
+    const messageLimit = { enter: () => ({ answered() {} }), refused: assert.fail };
+    const send = admissionRequests({ context: { ...context, messageLimit }, sessionRoutes });
+    assert.equal(await send(identity, '{}'), 200);
+    assert.equal(await send('/health'), 429);
+    const begin = DACS_SELLER_SESSION_PATHS.begin;
+    const start = admissionRequests({ context, sessionRoutes: { handlers: { [begin]: sessionRoutes.handlers[identity] }, jobOf: absent } });
+    assert.equal(await start(begin, '{}'), 200);
+    assert.equal(await start('/health'), 429);
+  }
+});
+
+test('each handler admits a routed command for a live purchase beside a full general window', async (t) => {
+  const fixture = await import('./helpers/delegated-custody-fixture.mjs');
+  const { sellerCapabilityStore } = await import('../src/dacs/seller-delegated-capabilities.mjs');
+  const { custody } = await fixture.custodyWorld(t);
+  const { internals, sessions } = custody, { db, now } = internals;
+  const jobId = fixture.jobOf(1), expiresAt = now() + WINDOW_MS, capability = 'b'.repeat(43);
+  const digest = value => createHash('sha256').update(value).digest('hex');
+  const capabilityStore = sellerCapabilityStore(internals);
+  sessions.begin({ jobId, buyer: fixture.buyer.claim, listingPin: fixture.PIN, expiresAt });
+  db.prepare('UPDATE seller_delegated_keys SET generation = 1 WHERE jobId = ?').run(jobId);
+  db.prepare("INSERT INTO seller_delegated_capabilities VALUES (?, ?, ?, 1, ?, 'test', ?, X'00', X'00', X'00', ?, ?, '{}', 1)")
+    .run(digest(capability), jobId, 'b', expiresAt, digest('agreement'), digest('delegation'), expiresAt);
+  const commands = DACS_SELLER_SESSION_PATHS.commands;
+  const body = JSON.stringify({ capability, scope: { jobId }, delegation: { payload: { jobId } }, body: { jobId, route: PAYMENTS } });
+  let calls = 0;
+  const delegatedCommands = { handlers: {}, command: () => { calls++; throw Object.assign(new Error('TEST'), { code: 'session_scope_refused' }); } };
+  for (let start = 0; start < 2; start++) {
+    const sessionRoutes = createDelegatedSessionRoutes({ listing: LISTING, internals, capabilityStore, now, maxStartsPerHour: 12 });
+    const context = { path: DACS_SELLER_HTTP_PATHS.context, challengePath: DACS_SELLER_HTTP_PATHS.contextChallenge,
+      challengeOnWire: assert.fail, messageLimit: { enter: assert.fail, refused: assert.fail } };
+    const handler = () => admissionRequests({ now, sessionRoutes, context, delegatedCommands });
+    const send = handler();
+    assert.equal(calls, start);
+    assert.equal(await send('/missing'), 404);
+    assert.equal(await send('/health'), 429);
+    assert.equal(await send(PAYMENTS, '{'), 429);
+    assert.equal(await send(commands, body + '!'), 429);
+    assert.equal(await send(commands, body), 403);
+    assert.equal(calls, start + 1);
+    for (const [url, text, status] of [[commands, body + '!', 400], [PAYMENTS, body, 403]]) {
+      const fresh = handler();
+      assert.equal(await fresh(url, text), status);
+      assert.equal(await fresh('/health'), 429);
+    }
+    for (const text of [JSON.stringify({ claim: fixture.buyer.claim, jobId }) + '!', JSON.stringify({ capability }) + '!']) {
+      const direct = admissionRequests({ now, sessionRoutes, context });
+      assert.equal(await direct(PAYMENTS, text), 400);
+      assert.equal(await direct('/health'), 429);
+    }
+  }
+});
+
+test('unfinished lookup bodies leave general places free', async () => {
+  const commands = DACS_SELLER_SESSION_PATHS.commands;
+  const send = admissionRequests({ sessionRoutes: { handlers: {}, jobOf: () => null },
+    delegatedCommands: { command: null, handlers: {} }, maxRequestsPerWindow: WINDOW_REQUESTS });
+  const bodies = Array.from({ length: 16 }, () => new PassThrough());
+  const pending = bodies.map(body => send(commands, body));
+  assert.equal(await send('/health'), 200);
+  for (const [index, body] of bodies.entries()) {
+    body.end('{}');
+    assert.equal(await pending[index], 403);
+  }
 });
 
 test('a signed request through proxy mode with the right Host reaches the wire check', async (t) => {

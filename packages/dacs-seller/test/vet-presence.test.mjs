@@ -18,7 +18,7 @@ function wallet(tag) {
     signWallet: (message) => `0x${Buffer.from(core.ed25519Sign(Buffer.from(message), privateKey)).toString('hex')}` };
 }
 const presentationOf = (party) => {
-  const unsigned = seller.buildUnsignedIdentityBundle({ address: party.address, presentedAt: NOW, sessionSeed: 'vet-presence' });
+  const unsigned = seller.buildUnsignedIdentityBundle({ address: party.address, presentedAt: NOW, sessionNonce: core.sha256Hex('TEST vet-presence') });
   return seller.attachIdentityPresentation(unsigned, party.signWallet(unsigned.message));
 };
 const presence = (scheme, extra = {}) => ({ requirementVersion: '1', required: [{ scheme, verificationRequired: false }], preferredPresentation: 'any', ...extra });
@@ -156,4 +156,56 @@ for (const equivalent of [true, false]) test(`presence presentation checks canon
   const problem = await f.problem({ bundle });
   if (equivalent) assert.equal(problem, null);
   else assert.match(problem, /identity-presentation/);
+});
+
+function mutateAfterHash(mutate, run) {
+  const original = String.prototype.normalize;
+  const previousLimit = Error.stackTraceLimit;
+  Error.stackTraceLimit = Math.max(previousLimit, 50);
+  let mutated = false;
+  String.prototype.normalize = function (form) {
+    // Trigger once signingBytesFor starts hashing its copy, before the caller object is read again.
+    if (!mutated && new Error().stack.includes('identityBundleHash')) {
+      mutated = true;
+      mutate();
+    }
+    return original.call(this, form);
+  };
+  try { return { result: run(), mutated }; } finally {
+    String.prototype.normalize = original;
+    Error.stackTraceLimit = previousLimit;
+  }
+}
+
+test('identityPresentationValid and vetRecordProblem read one plain copy and refuse proxies or changing values', async () => {
+  const f = await fixture(presence('did'));
+  const buyerKey = wallet(42), sellerKey = wallet(41);
+  const hash = core.identityBundleHash(f.buyerBundle);
+  const sellerSig = sellerKey.sign(Buffer.from('dacs-bundle-presentation:v1:' + hash)).toString('base64url');
+
+  // Changing presentedBy between bytes construction and signature lookup must not verify with seller's key.
+  const swappedPresenter = structuredClone(f.buyerBundle);
+  swappedPresenter.presentation = { kind: 'per-claim', signatures: [{ ref: sellerKey.claim, signature: sellerSig }] };
+  const presenterRun = mutateAfterHash(() => { swappedPresenter.presentedBy = sellerKey.claim; },
+    () => identityPresentationValid(swappedPresenter, hash));
+  assert.deepEqual(presenterRun, { result: false, mutated: true });
+
+  // Changing presentation between bytes construction and signature lookup must not verify with the valid proof.
+  const swappedPresentation = structuredClone(f.buyerBundle);
+  swappedPresentation.presentation = { kind: 'per-claim', signatures: [{ ref: 'x:other', signature: 's' }] };
+  const presentationRun = mutateAfterHash(() => { swappedPresentation.presentation = structuredClone(f.buyerBundle.presentation); },
+    () => identityPresentationValid(swappedPresentation, hash));
+  assert.deepEqual(presentationRun, { result: false, mutated: true });
+
+  // Proxy and getter bundles are refused without throwing.
+  const getterBundle = { ...f.buyerBundle };
+  Object.defineProperty(getterBundle, 'presentedBy', { enumerable: true, get() { return buyerKey.claim; } });
+  assert.equal(identityPresentationValid(getterBundle, hash), false);
+  assert.equal(identityPresentationValid(new Proxy(f.buyerBundle, {}), hash), false);
+
+  // vetRecordProblem refuses a proxy and a getter record without throwing.
+  const getterRecord = { ...f.record };
+  Object.defineProperty(getterRecord, 'signature', { enumerable: true, get() { return f.record.signature; } });
+  assert.equal(await vetRecordProblem(getterRecord, { ref: { contentHash: core.contentHash(f.record) }, jobId: f.jobId, party: buyerKey.claim, bundleHash: hash, verifier: sellerKey.claim }), 'the Vet reference names no CompositeVerificationRecord');
+  assert.equal(await vetRecordProblem(new Proxy(f.record, {}), { ref: { contentHash: core.contentHash(f.record) }, jobId: f.jobId, party: buyerKey.claim, bundleHash: hash, verifier: sellerKey.claim }), 'the Vet reference names no CompositeVerificationRecord');
 });

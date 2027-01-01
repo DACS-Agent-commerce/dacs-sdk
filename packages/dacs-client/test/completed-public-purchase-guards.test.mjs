@@ -1,3 +1,5 @@
+import { once } from 'node:events';
+import { fork } from 'node:child_process';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openWorld } from './helpers/completed-purchase-world.mjs';
@@ -327,4 +329,113 @@ test('a payment awaiting confirmation stays held after the approval ends and the
   const held = await w.inputs.purchaseService.cancel({ accountId: w.inputs.accountId, operationId: first.id });
   assert.deepEqual([held.cancelled, held.operation.status], [false, 'payment_uncertain']);
   assert.deepEqual(w.counts(), before);
+});
+
+
+
+async function runDriver(w, stop) {
+  const { sellerOrigin, listing, accountId, chain: { network, pinnedIdentity }, purchaseService, wallet, handoffTokenFor } = w.inputs;
+  const child = fork(new URL('./helpers/identity-driver-child.mjs', import.meta.url), [], { serialization: 'advanced' });
+  const exit = once(child, 'exit');
+  try {
+    child.send({ input: { sellerOrigin, listing, accountId, chain: { network, pinnedIdentity } }, methods: Object.keys(purchaseService) });
+    for (;;) {
+      const call = await Promise.race([once(child, 'message').then(([message]) => message), exit.then(() => assert.fail('driver exited'))]);
+      if (!call.method) return call;
+      const { method, args } = call;
+      if (method === 'request' && stop === 'page' && w.events.signatures.length === 2) return 'page';
+      const result = await (wallet[method] ?? purchaseService[method])(...args);
+      if (method === stop || (stop === 'signature' && w.events.signatures.length === 3)) return stop;
+      child.send({ result, token: method === 'prepare' ? handoffTokenFor(result.operation.id) : undefined });
+    }
+  } finally {
+    child.kill('SIGKILL');
+    await exit;
+  }
+}
+
+
+test('a new driver asks again for an unanswered identity signature of an ordinary purchase', async t => {
+  for (const cut of ['agreementDelegation', 'page', 'signature']) await guardRow(t, cut, async w => {
+    assert.equal(await runDriver(w, cut), cut);
+    const before = w.counts(), saved = w.snapshot();
+    assert.equal(before.signatures, cut === 'signature' ? 3 : 2);
+    assert.equal(saved.protocol.buyerBundle, undefined);
+    await w.reopen();
+    await drive(w.inputs);
+    w.checkResume(saved);
+    assert.equal(w.events.signatures.length, before.signatures + 3);
+    assert.equal(w.counts().payments, 1);
+    assert.equal(w.operation().status, 'settled_verified');
+  });
+});
+
+test('two drivers sharing a saved delegation of an ordinary purchase sign one identity message and pay once', async t => {
+  const w = await openWorld(t);
+  w.pause('delegation');
+  await assert.rejects(drive(w.inputs));
+  assert.equal(w.events.signatures.length, 2);
+  const both = Promise.withResolvers();
+  let arrived = 0;
+  const inputs = w.replace('agreementDelegation', async args => {
+    const result = await w.inputs.purchaseService.agreementDelegation(args);
+    if (++arrived === 2) both.resolve();
+    await both.promise;
+    return result;
+  });
+  const outcomes = await Promise.allSettled([drive(inputs), drive(inputs)]);
+  assert.deepEqual(outcomes.map(row => row.reason?.code ?? row.status).sort(), ['fulfilled', 'invalid_state']);
+  // Both drivers may ask, and the wallet signs the same saved message for both.
+  assert.equal(w.events.signatures.length, 6);
+  assert.equal(new Set(w.events.signatures).size, 5);
+  assert.equal(w.counts().payments, 1);
+});
+
+test('a saved identity bundle survives a driver restart with no further identity request', async t => {
+  const w = await openWorld(t);
+  w.pause('bundle');
+  await assert.rejects(runDriver(w, 'agreementIdentityAccept'));
+  const saved = w.operation().state.protocol.buyerBundle;
+  assert.ok(saved);
+  await w.reopen();
+  assert.equal(await runDriver(w, 'agreementPlan'), 'agreementPlan');
+  assert.deepEqual(w.operation().state.protocol.buyerBundle, saved);
+  assert.equal(w.events.signatures.length, 3);
+});
+
+test('an unnumbered purchase keeps its idempotency key across updates', async () => {
+  const sellerOrigin = 'https://seller.example.test', unused = () => assert.fail('unexpected call');
+  const listing = { listingId: 'TEST-listing', version: 3, seller: 'did:demos:agent:' + '2'.repeat(64),
+    contentHash: '3'.repeat(64), endpoint: sellerOrigin, provenance: { source: 'TEST' } };
+  const wallet = { request: unused, getPublicAccount: () => ({ address: '0x' + '1'.repeat(64) }) };
+  let key;
+  const prepare = ({ idempotencyKey }) => { key = idempotencyKey; throw new Error('TEST stop at prepare'); };
+  const purchaseService = new Proxy({ prepare }, { get: (service, name) => service[name] ?? unused });
+  await assert.rejects(drive({ sellerOrigin, listing, wallet, purchaseService, accountId: 'TEST-account',
+    protocolPurchases: { agreementContextCapabilityAvailable: true, observeReportedPayment: unused },
+    chain: { network: 'testnet', pinnedIdentity: 'TEST' }, handoffTokenFor: unused, authorizePaidSend: unused }), /TEST stop at prepare/);
+  const expected = 'ed41337c003feb64a714a0836e337a68abf83e34c08d88627271a8c3134db2a7';
+  assert.equal(key, expected);
+});
+
+test('a numbered purchase needs a free account and keeps its own idempotency key', async t => {
+  const w = await openWorld(t, { hostChanges: { maxStartsPerHour: 12 } });
+  for (const purchaseNumber of [0, -1, 1.5, '2', null, undefined, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(drive({ ...w.inputs, purchaseNumber }), { name: 'TypeError', message: /purchaseNumber/ });
+  }
+  assert.deepEqual(w.events.calls, []);
+  w.pause('agreementDelegation');
+  await assert.rejects(drive(w.inputs), { code: 'interrupted' });
+  const first = w.operation(), second = { ...w.inputs, purchaseNumber: 2 };
+  // The ordinary order saved its delegation and challenge, so the same purchase goes on at the identity step.
+  w.pause('agreementIdentityAccept');
+  await assert.rejects(drive({ ...w.inputs, purchaseNumber: 1 }), { code: 'interrupted' });
+  assert.equal(w.operation().id, first.id);
+  await assert.rejects(drive(second), { code: 'unpaid_purchase_account_limit' });
+  await w.inputs.purchaseService.cancel({ accountId: w.inputs.accountId, operationId: first.id });
+  await assert.rejects(drive(w.inputs), { code: 'invalid_state' });
+  const result = await drive(second);
+  assert.notEqual(w.operation().id, first.id);
+  assert.deepEqual(await drive(second), result);
+  assert.equal(w.counts().payments, 1);
 });

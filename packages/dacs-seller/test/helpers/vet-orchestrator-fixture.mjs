@@ -15,7 +15,9 @@ import { createOperatorBuyerAccess } from '../../src/devnet-demo/buyer-access.mj
 import { testEffectBoundary, testRunCreate } from './agent-signing.mjs';
 import { TEST_CONNECTION } from './wire-authority-fixture.mjs';
 export { BUYER, SELLER, T0, JOB };
-export const W = 'tp1-g3-orchestrator', OTHER = testWallet(4), copy = structuredClone;
+import { EXPECTED_KIT_VET_MODE as W } from './seller-vet-mode.mjs';
+export { W };
+export const OTHER = testWallet(4), copy = structuredClone;
 export const address = party => compositeVerificationAddress(JOB, party.claim);
 export const deferred = () => { let resolve; const promise = new Promise(done => resolve = done); return { promise, resolve }; };
 export async function signedRecord(record, signer = SELLER) { const unsigned = { ...record }; delete unsigned.signature; return signComponentArtifact(unsigned, ARTIFACT_SEPARATORS.CompositeVerificationRecord, { signer: signer.claim, algorithm: 'ed25519', sign: signer.signBytes }); }

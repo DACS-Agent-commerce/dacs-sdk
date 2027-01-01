@@ -1,6 +1,7 @@
 // A valid strict-verification result authenticates a record, independently of
 // its overallDecision. Stub only those two SDK operations to supply each
 // valid non-pass result; run the actual provider and party-Vet state store.
+import { EXPECTED_KIT_VET_MODE } from './helpers/seller-vet-mode.mjs';
 import { privateModule } from './helpers/private-module.mjs';
 import * as sdk from '@kynesyslabs/dacs';
 import test from 'node:test';
@@ -103,10 +104,10 @@ test('a truthy authenticated non-pass recovery result never authorizes a durable
 });
 
 for(const value of ['fail','indeterminate','error'])test("VPC4w a non-pass seller self-Vet refuses the W context with party_vet_non_pass and writes no buyer record"+' ('+value+')',async()=>{
- records=new Map();decision=value;nonPassParty=seller;const p=provider(undefined,'tp1-g3-orchestrator');
+ records=new Map();decision=value;nonPassParty=seller;const p=provider(undefined,EXPECTED_KIT_VET_MODE);
  const answer=await p.resolveBuyer({scope,buyerIdentityBundle:bundle});assert.equal(answer.code,'party_vet_non_pass');assert.equal(records.size,1);assert.equal(records.has(compositeVerificationAddress(jobId,buyer)),false);
 });
 for(const value of ['fail','indeterminate','error'])test("VPC4w restarting from T31's actual one-record state, with no buyer record made up, recovery and repeated reconciliation answer the same refusal and make zero further signatures or CREATEs. The counterparty VPC4 test (:43-49), which plants both records, stays as it is"+' ('+value+')',async()=>{
- records=new Map();decision=value;nonPassParty=seller;const p=provider(undefined,'tp1-g3-orchestrator'),input={scope,buyerIdentityBundle:bundle};const first=await p.resolveBuyer(input);assert.equal(first.code,'party_vet_non_pass');const snapshot=structuredClone([...records]);
- for(let retry=0;retry<2;retry++)assert.deepEqual(await provider(undefined,'tp1-g3-orchestrator').recoverBuyer(input),first);assert.deepEqual([...records],snapshot);assert.equal(records.size,1);
+ records=new Map();decision=value;nonPassParty=seller;const p=provider(undefined,EXPECTED_KIT_VET_MODE),input={scope,buyerIdentityBundle:bundle};const first=await p.resolveBuyer(input);assert.equal(first.code,'party_vet_non_pass');const snapshot=structuredClone([...records]);
+ for(let retry=0;retry<2;retry++)assert.deepEqual(await provider(undefined,EXPECTED_KIT_VET_MODE).recoverBuyer(input),first);assert.deepEqual([...records],snapshot);assert.equal(records.size,1);
 });

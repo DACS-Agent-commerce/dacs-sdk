@@ -7,7 +7,7 @@ import fs, { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { api, finalization, jsonResponse, ok, privateDataDirectory, T0 } from './helpers/seller-node-wallet-world.mjs';
 import { canonicalize, compositeVerificationAddress, contentHash, encodeAddressSegment, FINALITY_COMMITMENT_SEPARATOR, sha256Hex, signComponentArtifact } from '@kynesyslabs/dacs';
-import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 
 const { walletSessionWorld, LISTING_PIN } = await import('./helpers/seller-wallet-session-world.mjs');
 const { enrolled, enrollment, TP1_PROFILE } = await import('./helpers/kit-wallet-session.mjs');
@@ -72,7 +72,7 @@ function scriptedChain() {
     anchor: { verifyReceipt: async (input) => { record('verifyReceipt', input); return answer(world.verdict); },
       readRetained: async (input, ...rest) => { record('readRetained', { input, rest }); return answer(world.retained); } },
     transport: { pins: { endpoint: 'https://rpc.example.invalid/' }, chainReader: () => ({ observeTransfer: async (hash, options) => { record('observeTransfer', hash); world.signal = options?.signal; return answer(world.observation, hash); } }) },
-    binding: { profile: { ...TP1_PROFILE } },
+    binding: { profile: { ...TP1_PROFILE, modules: TESTNET_PROFILE_TP1.tuple } },
     observeIdentity: async () => { record('observeIdentity'); return answer(world.identity); },
     clock: { now: () => NOW },
   });
@@ -436,6 +436,25 @@ test('sessionAdmission has exactly the six methods, is frozen, and sessionAdmiss
   assert.deepEqual(Object.keys(sessionAdmission).sort(), [...ADMISSION_METHODS].sort());
   assert.ok(Object.isFrozen(sessionAdmission));
   assert.equal(sessionAdmissionConfig(sessionAdmission), sessionAdmission);
+});
+
+test('seller admission uses the wire profile module versions object', () => {
+  assert.strictEqual(SELLER_PROFILE.documentVersions, TESTNET_PROFILE_TP1.tuple);
+});
+
+test('public admission checks the enrolled profile and the separate TP-1 tuple independently', async () => {
+  const world = scriptedChain();
+  world.bound.binding.profile = { ...TP1_PROFILE };
+  const admission = world.readers().sessionAdmission;
+  for (const [patch, expected] of [
+    [{}, 'admitted'],
+    [{ profile: { ...TP1_PROFILE, pinVersion: 'other' } }, 'not-admitted'],
+    [{ modules: { ...TESTNET_PROFILE_TP1.tuple, extra: 'other' } }, 'not-admitted'],
+    [{ profile: { ...TP1_PROFILE, modules: TESTNET_PROFILE_TP1.tuple } }, 'not-admitted'],
+  ]) {
+    world.source.entries.set(buyer.claim, [enrolled(buyer.claim, patch)]);
+    assert.equal((await admission.admit(admitQuery(), LIMITS)).disposition, expected);
+  }
 });
 
 test('admit answers for an enrolled buyer an answer sessionAdmissionProblem accepts, with both participants on SELLER_PROFILE', async () => {

@@ -15,7 +15,7 @@ import { SELLER_PROFILE } from '../src/dacs/session-admission.mjs';
 
 function sellerWorld() {
   const party=fixtureSeller,wallet=message=>'0x'+fixtureSeller.signBytes(Buffer.from(message)).toString('hex');
-  const now=NOW,unsigned=seller.buildUnsignedIdentityBundle({address:party.address,presentedAt:now-1000,sessionSeed:'profile'});
+  const now=NOW,unsigned=seller.buildUnsignedIdentityBundle({address:party.address,presentedAt:now-1000});
   const draft = seller.buildListingDraft({ identityBundle: seller.attachIdentityPresentation(unsigned, wallet(unsigned.message)), displayName: 'Profile seller',
     publicEndpoint: 'https://seller.invalid/agent', listingId: 'profile-report', listingVersion: 1, title: 'Profile report', description: 'Substrate profile vectors.',
     expectedSizeBytes: 1024, category: 'services.market-report', tags: ['profile'], priceDem: '1', notBefore: now - 60000 });

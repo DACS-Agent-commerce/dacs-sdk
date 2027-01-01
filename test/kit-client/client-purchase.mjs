@@ -164,7 +164,7 @@ export async function purchaseWorld(t, { host, listing }) {
       nativeSellerCommitment: commitment, nativeAgreementPayment: native.source, sellerTransport,
       nativePaymentEvidence: createNativePaymentEvidenceConsumer({ rpcUrl: native.source.pins.endpoint, sourceCapability: evidenceSource }),
       agreementContext } }));
-  const service = createPurchaseService({ db, ops, coordinates, store, accounts: { listWallets: () => [{ address: buyer.address }] }, verifier, chain, protocol,
+  const service = createPurchaseService({ paymentInclusionMarginMs: 180_000, db, ops, coordinates, store, accounts: { listWallets: () => [{ address: buyer.address }] }, verifier, chain, protocol,
     challenges: {}, config: { demAmountEncoding: 'os-string', publicOrigin: 'https://portal.example.invalid' }, now, purposes: { APPROVE_PURCHASE: 'TEST-approve' }, feeCeilingOs, admission });
   const prepare = () => service.prepare({ accountId: ACCOUNT_ID, listingId: listing.listingId, version: listing.listingVersion, seller: seller.claim,
     idempotencyKey: IDEMPOTENCY_KEY, walletAddress: buyer.address, protocol: OFFLINE_AGREEMENT_MODE });
@@ -673,7 +673,7 @@ export async function openCompletedBuyerWorld(options) {
         ...(sellerRequestTimeoutMs === undefined ? {} : { sellerRequestTimeoutMs }) } }));
     const account = createLocalPurchaseAccount({ db, store, wallet: address, now });
     const challenges = createPurchaseChallenges({ db, store, origin: APPROVAL_ORIGIN, purpose: APPROVAL_PURPOSE, ttlMs: CHALLENGE_TTL_MS, now });
-    const service = createPurchaseService({ db, ops, coordinates, store, accounts: account, verifier, chain, protocol, challenges,
+    const service = createPurchaseService({ paymentInclusionMarginMs: 180_000, db, ops, coordinates, store, accounts: account, verifier, chain, protocol, challenges,
       config: { demAmountEncoding: 'os-string', publicOrigin: APPROVAL_ORIGIN }, now, purposes: { APPROVE_PURCHASE: APPROVAL_PURPOSE }, feeCeilingOs, admission });
     node?.buyerEnrollment.entries.set(walletClaim, [enrolled(walletClaim)]);
     if (scanEvents(buyerEventsPath).corrupt) throw new TypeError(CORRUPT_EVENTS);

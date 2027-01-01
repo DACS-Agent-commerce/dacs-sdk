@@ -67,7 +67,7 @@ const CLAIM_PREFIX = 'did:demos:agent:';
 // The seller's signed Listing over `signer` (`{ claim, signBytes }`), sized for the report `produce` makes.
 function sellerListing(signer, produce, deadlineSecAfterCommit, priceDem = PRICE_DEM) {
   const signWallet = (message) => `0x${signer.signBytes(Buffer.from(message)).toString('hex')}`;
-  const unsigned = buildUnsignedIdentityBundle({ address: addressForClaim(signer.claim), presentedAt: T0 - PRESENTATION_LEAD_MS, sessionSeed: 'seller-session-host-world' });
+  const unsigned = buildUnsignedIdentityBundle({ address: addressForClaim(signer.claim), presentedAt: T0 - PRESENTATION_LEAD_MS });
   const draft = buildListingDraft({ identityBundle: attachIdentityPresentation(unsigned, signWallet(unsigned.message)), displayName: 'Session host seller',
     publicEndpoint: FIXTURE_ENDPOINT, listingId: 'seller-session-host-world', listingVersion: 1, title: 'Session host report',
     description: 'A paid report from the seller session host world.', category: 'services.market-report', tags: ['session'], priceDem, deadlineSecAfterCommit, notBefore: T0 - LISTING_LEAD_MS });

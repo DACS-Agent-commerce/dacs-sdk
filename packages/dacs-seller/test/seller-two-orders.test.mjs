@@ -14,7 +14,6 @@ import { JOBS, sourceBinding } from './helpers/d5-policy-fixtures.mjs';
 import { jobId, journalRows, roomWorld } from './helpers/wallet-journal-room-world.mjs';
 import { openSignLineWorld, sellerFiles, signLines, writeKind } from './helpers/open-sign-line-world.mjs';
 import { losingNode, SHOWN, spendNumber } from './helpers/lost-write-node.mjs';
-import { commitmentFixture } from './helpers/commitment-fixture.mjs';
 import { buyer, JOB, NOW, fixtureRecord } from './helpers/protocol-fixture.mjs';
 import { createDevnetPurchasedReportProducer, purchasedReportSize } from '../src/devnet-demo/deliverable.mjs';
 import { createDevnetDemoDeliveryCapability } from '../src/devnet-demo/native-delivery.mjs';
@@ -62,6 +61,7 @@ async function orders(t, now = () => NOW) {
   const world = await roomWorld(t, { directory, node, stopped, deliveryEvidence: true, options: { approve, ...windowDeployment(t), clock: { now } } });
   const { session } = await world.finalize(), anchor = world.port.artifactAnchor;
   inputs.sourceBinding = structuredClone(session.transport.transportBinding);
+  const { commitmentFixture } = await import('./helpers/commitment-fixture.mjs');
   const fixture = await commitmentFixture(t, { publisher: anchor, seller: signer, deferPaymentEvidence: true });
   listing = listingPin(fixture.listing);
   const { offering, listingId, listingVersion } = fixture.listing;

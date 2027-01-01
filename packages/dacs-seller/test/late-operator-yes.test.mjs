@@ -198,9 +198,9 @@ test('a buyer whose paid order was approved too late for its wallet number claim
   } });
   const { job } = await host.commit();
   await host.pay([job]);
-  // Three other payments and this job's payment evidence fill the paid hour.
+  // Four other payments fill the paid hour before delivery.
   const prior = ledgerPair(t, { limits: {} }, host.ledgerPath).other;
-  for (const nonce of [1, 2, 3]) {
+  for (const nonce of [1, 2, 3, 4]) {
     await writeBy(prior, requestFor({ job: JOBS[nonce], artifactKind: 'SettlementEvidence', phase: 'pay-dem', nonce }), 'spent');
   }
   const delivered = () => host.node.broadcasts.filter((tx) => tx.content.data[1].metadata.artifactKind === 'Deliverable').length;

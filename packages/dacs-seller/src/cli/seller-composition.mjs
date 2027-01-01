@@ -27,14 +27,15 @@ import { isDevnetPurchasedReport } from '../devnet-demo/deliverable.mjs';
 import { createVerifiedDeploymentEvidenceReader, lastNewOrderAt, readPackagedDeploymentRecord } from '../devnet-demo/deployment-qualification.mjs';
 import { readFileUpTo } from '../devnet-demo/durable-file.mjs';
 import { authenticatedListingReadback, signedListingValid } from '../devnet-demo/listing.mjs';
-import { SELLER_ISSUANCE_JOURNALS } from '../devnet-demo/operator-approval.mjs';
+import { SELLER_ISSUANCE_JOURNALS, sellerStartsPerHour } from '../devnet-demo/operator-approval.mjs';
+import { KIT_TP1_VET_MODE } from '../host.mjs';
 import { createPassiveListingReader } from '../devnet-demo/passive-listing-reader.mjs';
 import { createSellerWalletSession, sellerWithheldReopen } from '../devnet-demo/seller-wallet-session.mjs';
 import { STORAGE_WRITE_SUBMISSION_PROFILE, storageWriteRpcSigner } from '../devnet-demo/storage-write-recovery.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { OperationError } from '../operations.mjs';
 import { SELLER_KEY_FORMAT, loadKeyFile, openSellerKey } from '../seller-key.mjs';
-import { SellerConfigError, differingListingTerms, listingTermsFromConfig, listingTermsFromListing, sellerEnrollmentTrustPin, sellerReceiptFeeCeilings } from './config.mjs';
+import { SellerConfigError, differingListingTerms, listingTermsFromConfig, listingTermsFromListing, sellerClockBounds, sellerEnrollmentTrustPin, sellerReceiptFeeCeilings } from './config.mjs';
 import { keptCreatesIn } from './held-write-report.mjs';
 import { listingRefusal, readListingPublication } from './listing-publication-record.mjs';
 import { capabilityUnavailable, createSellerApprovers } from './seller-approvers.mjs';
@@ -43,6 +44,7 @@ import { buildSessionCapabilities } from './testnet-capabilities.mjs';
 
 // The client composition's and the artifact anchor's journals, which a port opens; the third is never opened by one.
 const [COMPOSITION_JOURNAL, ARTIFACT_JOURNAL, WALLET_JOURNAL] = SELLER_ISSUANCE_JOURNALS;
+const MANUAL_STARTS_PER_HOUR = 12;
 const LISTING_DIRECTORY = 'listing';
 // The packaged rail record, its digest and the steward key, each a regular file of at most 4 MiB.
 const EVIDENCE_DIRECTORY = new URL('../../vectors/testnet-records/', import.meta.url);
@@ -491,8 +493,9 @@ const termField = (term) => (term === 'publicEndpoint' ? 'publicOrigin' : `listi
 const RESTORE_SERVICE_ADVICE = 'restore the text or module this Listing was published with, so that open orders can be delivered; use a new listingId only for new sales';
 
 // The report size of the loaded `text-module`; a size refusal of a published Listing also says to restore its module.
-function publishedModuleSize(config, sellerClaim, version, produce, expectedSizeBytes) {
-  try { return resolveProducerReportSize(config, sellerClaim, version, produce, { expectedSizeBytes }); } catch (error) {
+function publishedModuleSize(config, sellerClaim, { listingVersion, seller, offering }, produce) {
+  const published = { expectedSizeBytes: offering.deliverable.expectedSizeBytes, identity: seller.identity };
+  try { return resolveProducerReportSize(config, sellerClaim, listingVersion, produce, published); } catch (error) {
     if (['service_report_size_required', 'service_report_size_mismatch', 'service_module_async', 'service_report_invalid'].includes(error?.code)) error.hint = 'restore-published-service';
     throw error;
   }
@@ -613,9 +616,18 @@ export function createSellerCapabilityFactory(config, { identity, now, railAutho
   if (typeof now !== 'function' || typeof enrollmentSourceFactory !== 'function') throw new TypeError('now and enrollmentSourceFactory must be functions');
   // The approvers and the wallet session both read this one mode.
   if (config.sellerApproval === null) throw new TypeError('sellerApproval must be resolved with sellerApprovalFromConfig before the factory');
+  let maxStartsPerHour, bounds;
+  if (KIT_TP1_VET_MODE === 'counterparty') {
+    bounds = sellerClockBounds(config);
+    maxStartsPerHour = config.sellerApproval.mode === 'policy' ? sellerStartsPerHour(config.sellerApproval) : MANUAL_STARTS_PER_HOUR;
+    if (maxStartsPerHour < 1) {
+      const field = config.sellerApproval.maxWritesPerHour < 6 ? 'maxWritesPerHour' : 'maxTotalOsPerHour';
+      throw new SellerConfigError('seller_config_invalid', 'sellerApproval.' + field);
+    }
+  }
   const trustedNode = sellerEnrollmentTrustPin(config), receiptFeeCeilings = sellerReceiptFeeCeilings(config);
   const connection = sellerNodeConnection(config, { fetchImpl });
-  return async (lease) => {
+  return async (lease, purchaseProfile) => {
     const { dataDirectory } = lease;
     const stage5 = await confirmPublishedStage(dataDirectory, config, connection), { listing } = stage5;
     const key = await openConfiguredKey(dataDirectory, config, identity, listing.seller.identity.presentedBy);
@@ -625,7 +637,7 @@ export function createSellerCapabilityFactory(config, { identity, now, railAutho
       buyerLookupReady: lease.admissionBuyerLookupReady }));
     const deliverableProducer = await capabilityStep('deliverableProducer', () => loadServiceProducer(config.service, key.claim));
     if (config.service.kind === 'text-module') {
-      const expectedSizeBytes = publishedModuleSize(config, key.claim, listing.listingVersion, deliverableProducer, listing.offering.deliverable.expectedSizeBytes);
+      const expectedSizeBytes = publishedModuleSize(config, key.claim, listing, deliverableProducer);
       assertConfigMatchesListing(config, listing, expectedSizeBytes);
     }
     // The policy observes payments through the port built below; it decides nothing before the binding, after finalize.
@@ -633,7 +645,7 @@ export function createSellerCapabilityFactory(config, { identity, now, railAutho
     // Not a capabilityStep: a channel whose pending asks are over the read bound refuses the start under its own code.
     let approvers;
     try {
-      approvers = await createSellerApprovers({ config, dataDirectory, claim: key.claim, listing, buyerAccess, sellerSessions: lease.sellerSessions,
+      approvers = await createSellerApprovers({ config, dataDirectory, claim: key.claim, listing, buyerAccess, sellerSessions: lease.sellerSessions, purchaseProfile, vetMode: KIT_TP1_VET_MODE,
         observePayment: (query, options) => port.observePayment(query, options), artifactAuthority: sellerPublicationAuthority(),
         manualApprovalSignal: lease.manualApprovalSignal, now });
     } catch (cause) { throw cause?.code === 'report_limit_exceeded' ? cause : capabilityUnavailable('approval', cause); }
@@ -644,17 +656,20 @@ export function createSellerCapabilityFactory(config, { identity, now, railAutho
     const journalMode = sellerJournalMode(dataDirectory);
     port = await capabilityStep('walletSession', () => createSellerWalletSession({ ...connection, signer: { claim: key.claim, sign: key.sign },
       loadKeyRecord: () => keyRecordBytes(config.keyPath), approve: approvers.approve, approvalMode: config.sellerApproval.mode, journalMode,
-      publications: sellerPublications(sellerPublicationAuthority()), clock: { now }, buyerAccess, participantImplementations: enrollmentSource,
+      publications: sellerPublications(sellerPublicationAuthority()), clock: { now, ...bounds }, buyerAccess, participantImplementations: enrollmentSource,
       sessionOf: lease.sellerSessions.durableSessionOf, readDeploymentEvidence }));
     const newOrdersUntil = await capabilityStep('deploymentRecord', () => lastNewOrderAt({ readDeploymentEvidence, deadlineSecAfterCommit: listing.terms.deadlineSecAfterCommit }));
     const afterFinalize = async ({ session, binding, observeIdentity, lease: hookLease }) => {
       approvers.bindSourceBinding(session.transport.transportBinding);
       approvers.bindFinalizedAdmission({ stage5, session, binding, observeIdentity });
-      return buildSessionCapabilities({ session, binding, observeIdentity, lease: hookLease, walletSession: port, key, listing, buyerAccess, now, railAuthority },
+      return buildSessionCapabilities({ session, binding, observeIdentity, lease: hookLease, walletSession: port, key, listing, buyerAccess, now, railAuthority,
+        policyDigest: config.profile?.policyDigest, ownCredentials: config.ownCredentials, credentialAges: config.credentialAges },
         { step: capabilityStep });
     };
     return { walletSession: port, artifactAnchor: port.artifactAnchor, signer: key, listing, listener, buyerAccess, deliverableProducer,
       deliverySchemaVerifier: purchasedReportSchema(listing, key.claim), participantImplementations: enrollmentSource, maxJobs: config.maxJobs,
-      maxRecords: config.maxRecords, now, receiptFeeCeilings, newOrdersUntil, afterFinalize };
+      maxRecords: config.maxRecords, ...(maxStartsPerHour === undefined ? {} : { maxStartsPerHour }),
+      ...(config.commitOnSignature === undefined ? {} : { commitOnSignature: config.commitOnSignature }),
+      now, receiptFeeCeilings, newOrdersUntil, afterFinalize };
   };
 }

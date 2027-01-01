@@ -17,9 +17,11 @@ import { createSellerTransportStore } from './helpers/bound-transport-store.mjs'
 import { createOperatorBuyerAccess } from '../src/devnet-demo/buyer-access.mjs';
 import { SELLER_STATE_LOCK_FILE } from '../src/devnet-demo/seller-state-lock.mjs';
 import { KEY, LIFETIME_MS, NOW, OTHER_KEY, PIN, buyer, builtinCalls, custodyWorld, delegatedHostWorld, fileBytes, jobOf, keyRows, openDelegatedRequest,
-  reportRows, requestFor, seller, transportPath, wireSignerFor, withDatabase } from './helpers/delegated-custody-fixture.mjs';
+  reportRows, requestFor as custodyRequest, seller, transportPath, wireSignerFor, withDatabase } from './helpers/delegated-custody-fixture.mjs';
 import { testWallet } from './helpers/protocol-fixture.mjs';
+import { PUBLIC_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
+const requestFor = (scope, expiresAt) => custodyRequest(scope, expiresAt, { profile: PUBLIC_PROFILE });
 const WORKER = fileURLToPath(new URL('./helpers/delegated-custody-worker.mjs', import.meta.url));
 const INSTALLED_RUN_TIMEOUT_MS = 120_000;
 const OTHER_BUYER = testWallet(13).claim, OTHER_SELLER = testWallet(14).claim;
@@ -67,7 +69,7 @@ test('seller key creation replays one claim after a restart', async (t) => {
   assert.equal(signed.claim, saved.claim);
   assert.match(signed.signature, /^[A-Za-z0-9_-]{86}$/);
   assert.deepEqual(fileBytes(world.path), beforeSignature);
-  await openDelegatedRequest({ request, claim: saved.claim, signature: signed.signature });
+  await openDelegatedRequest({ request, claim: saved.claim, signature: signed.signature, profile: PUBLIC_PROFILE });
 
   // A new job draws exactly one seed and one nonce: the counter is bound to the module's draws.
   const second = { ...scope, jobId: jobOf(2) };
@@ -98,7 +100,7 @@ test('seller key creation replays one claim after a restart', async (t) => {
   assert.deepEqual(draws.calls, []);
   assert.equal(resigned.claim, saved.claim);
   assert.deepEqual(fileBytes(world.path), beforeRestartSignature);
-  await openDelegatedRequest({ request, claim: saved.claim, signature: resigned.signature });
+  await openDelegatedRequest({ request, claim: saved.claim, signature: resigned.signature, profile: PUBLIC_PROFILE });
   const signatures = builtinCalls(t, 'sign');
   assert.throws(() => signatures.during(() => signOnce(firstHandle)), stoppedRefusal);
   assert.deepEqual(signatures.calls, []);
@@ -460,10 +462,10 @@ test('the private key handle signs and seals only for a live row under the curre
   const signature = adapter.sign(wireEnvelopeSigningBytes(request));
   assert.equal(adapter.claim, claimA);
   assert.throws(() => adapter.sign(Buffer.from('TEST other bytes')), /signs only its own request/);
-  await openDelegatedRequest({ request, claim: claimA, signature });
-  await assert.rejects(openDelegatedRequest({ request, claim: claimB, signature }), (error) => error.code === 'peer_signature_invalid');
+  await openDelegatedRequest({ request, claim: claimA, signature, profile: PUBLIC_PROFILE });
+  await assert.rejects(openDelegatedRequest({ request, claim: claimB, signature, profile: PUBLIC_PROFILE }), (error) => error.code === 'peer_signature_invalid');
   const requestB = requestFor({ jobId: jobB }, expiresAt);
-  await openDelegatedRequest({ request: requestB, claim: claimB, signature: internals.signDelegatedRequest({ ...input, jobId: jobB, request: requestB }).signature });
+  await openDelegatedRequest({ request: requestB, claim: claimB, signature: internals.signDelegatedRequest({ ...input, jobId: jobB, request: requestB }).signature, profile: PUBLIC_PROFILE });
 
   // Each refusal signs nothing.
   const refusals = [
@@ -527,7 +529,7 @@ test('the private key handle signs and seals only for a live row under the curre
   assert.equal(resigned.claim, claimA);
   assert.deepEqual(fileBytes(world.path), beforeSignature);
   assert.deepEqual(keyRows(transportPath(world.dataDirectory)), savedRows);
-  await openDelegatedRequest({ request, claim: claimA, signature: resigned.signature });
+  await openDelegatedRequest({ request, claim: claimA, signature: resigned.signature, profile: PUBLIC_PROFILE });
 });
 
 // The public retirement entry, run from the packed package in the consumer made by `npm run seller:prepare`:

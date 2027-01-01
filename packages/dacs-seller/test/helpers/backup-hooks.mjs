@@ -14,7 +14,7 @@ import { appendFileSync, cpSync, existsSync, renameSync, unlinkSync, writeFileSy
 import fsp from 'node:fs/promises';
 import { register } from 'node:module';
 import RealDatabase from 'better-sqlite3';
-import { acquireSellerStateLock as acquireRealLock } from '../../src/devnet-demo/seller-state-lock.mjs';
+import { acquireSellerBackupLock as acquireRealLock } from '../../src/devnet-demo/seller-state-lock.mjs';
 
 const plan = JSON.parse(process.env.BACKUP_HOOKS_PLAN ?? '{}');
 const seen = new Set();
@@ -88,8 +88,8 @@ export default class Database {
   close() { step('before', 'sqlite-close', this.#path); this.#database.close(); completed('sqlite-close', this.#path); }
 }
 
-export async function acquireSellerStateLock(directory, options) {
-  const lock = await acquireRealLock(directory, options);
+export async function acquireSellerBackupLock(directory) {
+  const lock = await acquireRealLock(directory);
   return Object.freeze({ path: lock.path, held: lock.held,
     release: () => { step('before', 'lock-release', lock.path); lock.release(); completed('lock-release', lock.path); } });
 }

@@ -1,20 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {proposalAdmissionFixture,proposalForInput} from './helpers/proposal-admission-fixture.mjs';
-import {JOB,NOW} from './helpers/protocol-fixture.mjs';
-import {canonicalize,identityBundleHash} from '@kynesyslabs/dacs';
-import {createDemDeliveryContext} from '../src/dacs/dem-delivery-context-consumer.mjs';
+import { loadRecoveryStart } from './helpers/seller-recovery-profile.mjs';
+import { canonicalize,identityBundleHash} from '@kynesyslabs/dacs';
+
+await loadRecoveryStart();
+const {proposalAdmissionFixture,proposalForInput}=await import('./helpers/proposal-admission-fixture.mjs');
+const {JOB,NOW}=await import('./helpers/protocol-fixture.mjs');
+const {createDemDeliveryContext}=await import('../src/dacs/dem-delivery-context-consumer.mjs');
 
 const MINIMUM_REPORT_SIZE=Buffer.byteLength(canonicalize({jobId:'0'.repeat(26),agreementHash:'0'.repeat(64),settlementId:`demos:${'0'.repeat(64)}`}));
 const REFUSED_REPORT_SIZES=[null,MINIMUM_REPORT_SIZE-1,...[1,2,3,4].map(offset=>MINIMUM_REPORT_SIZE+offset)];
 
 test('completed proposal survives reject-different-proposal and exact replay after restart',async t=>{
- const f=await proposalAdmissionFixture(t,{assembled:true}),agent=await f.open(),a=await f.proposal(agent),complete=await agent.receiveProposal(a);assert.equal(complete.disposition,'complete');
+ const f=await proposalAdmissionFixture(t,{assembled:true,realStoreLayout:true}),agent=await f.open(),a=await f.proposal(agent),complete=await agent.receiveProposal(a);assert.equal(complete.disposition,'complete');
  const changed=structuredClone(f.contexts.get(JOB).input);changed.buyer.vetRecordRef.contentHash='f'.repeat(64);const b=await proposalForInput(changed);f.advance(1000);assert.equal((await agent.receiveProposal(b)).disposition,'rejected');agent.close();
  const fresh=await f.open(),replay=await fresh.receiveProposal(a);assert.equal(replay.disposition,'complete');assert.deepEqual(replay.contribution,complete.contribution);
 });
 test('agreement state is exact, isolated, unknown-safe and retained across restart',async t=>{
- const f=await proposalAdmissionFixture(t,{assembled:true}),agent=await f.open(),request=await f.proposal(agent);await agent.receiveProposal(request);
+ const f=await proposalAdmissionFixture(t,{assembled:true,realStoreLayout:true}),agent=await f.open(),request=await f.proposal(agent);await agent.receiveProposal(request);
  const original=agent.agreementState(request.transportIdentity),copy=agent.agreementState(request.transportIdentity);copy.proposal.plan.draft.generatedAt++;copy.contribution.signature.value='TEST-changed';assert.deepEqual(agent.agreementState(request.transportIdentity),original);
  assert.deepEqual(agent.agreementState({...request.transportIdentity,proposalHash:'0'.repeat(64)}),{proposal:null,contribution:null});agent.close();assert.deepEqual((await f.open()).agreementState(request.transportIdentity),original);
 });
@@ -23,15 +26,15 @@ test('rejected unsigned context retains no live job and the next job can enter a
  const fresh=await f.open(),next=await f.proposal(fresh,'01J8N4YV7YVYQ4DB7M8T4C7W0B');assert.equal((await fresh.receiveProposal(next)).disposition,'complete');
 });
 for(const method of ['resolveVetRecord','readVetAnchorReceipt','verifyVetAnchorReceipt'])test(`${method} timeout stays indeterminate and preserves the actual cause`,async t=>{
- const f=await proposalAdmissionFixture(t,{assembled:true}),agent=await f.open(),request=await f.proposal(agent),cause=Object.assign(new Error('TEST source timeout'),{code:'ETIMEDOUT'});f.admission.sessionAdmission[method]=async()=>{throw cause;};
+ const f=await proposalAdmissionFixture(t,{assembled:true,vetMode:'tp1-g3-orchestrator'}),agent=await f.open(),request=await f.proposal(agent),cause=Object.assign(new Error('TEST source timeout'),{code:'ETIMEDOUT'});f.admission.sessionAdmission[method]=async()=>{throw cause;};
  const result=await agent.receiveProposal(request);assert.equal(result.disposition,'indeterminate');assert.equal(result.cause,cause);assert.equal(result.causeCode,'timeout');
 });
 test('an indeterminate receipt authentication stays indeterminate',async t=>{
- const f=await proposalAdmissionFixture(t,{assembled:true}),agent=await f.open(),request=await f.proposal(agent);f.admission.verifyReceiptWith(()=> 'indeterminate');assert.equal((await agent.receiveProposal(request)).disposition,'indeterminate');
+ const f=await proposalAdmissionFixture(t,{assembled:true,vetMode:'tp1-g3-orchestrator'}),agent=await f.open(),request=await f.proposal(agent);f.admission.verifyReceiptWith(()=> 'indeterminate');assert.equal((await agent.receiveProposal(request)).disposition,'indeterminate');
 });
 for(const role of ['buyer','seller'])for(const method of ['resolveVetRecord','readVetAnchorReceipt']){
  test(`${role} ${method} absence stays indeterminate and an exact retry signs once`,async t=>{
-  const f=await proposalAdmissionFixture(t,{assembled:true}),agent=await f.open(),request=await f.proposal(agent);
+  const f=await proposalAdmissionFixture(t,{assembled:true,vetMode:'tp1-g3-orchestrator'}),agent=await f.open(),request=await f.proposal(agent);
   const original=f.admission.sessionAdmission[method];
   f.admission.sessionAdmission[method]=async(query,options)=>query.role===role?null:original(query,options);
   const signatures=()=>f.signed.filter(bytes=>bytes.startsWith('dacs-payee-bound-agreement:v1:')).length;
@@ -43,7 +46,7 @@ for(const role of ['buyer','seller'])for(const method of ['resolveVetRecord','re
   assert.equal(signatures(),1);
  });
  test(`${role} ${method} resolved malformed evidence stays rejected without signing`,async t=>{
-  const f=await proposalAdmissionFixture(t,{assembled:true}),agent=await f.open(),request=await f.proposal(agent);
+  const f=await proposalAdmissionFixture(t,{assembled:true,vetMode:'tp1-g3-orchestrator'}),agent=await f.open(),request=await f.proposal(agent);
   const original=f.admission.sessionAdmission[method];
   f.admission.sessionAdmission[method]=async(query,options)=>query.role===role?{}:original(query,options);
   assert.equal((await agent.receiveProposal(request)).disposition,'rejected');
@@ -51,17 +54,17 @@ for(const role of ['buyer','seller'])for(const method of ['resolveVetRecord','re
  });
 }
 for(const role of ['buyer','seller'])test(`${role} established dropped Vet receipt stays rejected without signing`,async t=>{
- const f=await proposalAdmissionFixture(t,{assembled:true}),agent=await f.open(),request=await f.proposal(agent);
+ const f=await proposalAdmissionFixture(t,{assembled:true,vetMode:'tp1-g3-orchestrator'}),agent=await f.open(),request=await f.proposal(agent);
  const original=f.admission.sessionAdmission.readVetAnchorReceipt;
  f.admission.sessionAdmission.readVetAnchorReceipt=async(query,options)=>{const receipt=await original(query,options);return query.role===role?{...receipt,state:'dropped'}:receipt;};
  assert.equal((await agent.receiveProposal(request)).disposition,'rejected');
  assert.equal(f.signed.filter(bytes=>bytes.startsWith('dacs-payee-bound-agreement:v1:')).length,0);
 });
 test('oversized Vet data is held before cloning and authentication',async t=>{
- const f=await proposalAdmissionFixture(t,{assembled:true}),agent=await f.open(),request=await f.proposal(agent);f.admission.sessionAdmission.resolveVetRecord=async()=>({extra:'x'.repeat(65537)});const answer=await agent.receiveProposal(request);assert.equal(answer.disposition,'indeterminate');assert.ok(answer.cause instanceof RangeError);
+ const f=await proposalAdmissionFixture(t,{assembled:true,vetMode:'tp1-g3-orchestrator'}),agent=await f.open(),request=await f.proposal(agent);f.admission.sessionAdmission.resolveVetRecord=async()=>({extra:'x'.repeat(65537)});const answer=await agent.receiveProposal(request);assert.equal(answer.disposition,'indeterminate');assert.ok(answer.cause instanceof RangeError);
 });
 test('a stalled Vet reader aborts and releases the active job fence',async t=>{
- const f=await proposalAdmissionFixture(t,{assembled:true}),agent=await f.open(),request=await f.proposal(agent);let enter,limits;const started=new Promise(r=>enter=r);f.admission.sessionAdmission.resolveVetRecord=(_input,options)=>{limits=options;enter();return new Promise(()=>{});};
+ const f=await proposalAdmissionFixture(t,{assembled:true,vetMode:'tp1-g3-orchestrator'}),agent=await f.open(),request=await f.proposal(agent);let enter,limits;const started=new Promise(r=>enter=r);f.admission.sessionAdmission.resolveVetRecord=(_input,options)=>{limits=options;enter();return new Promise(()=>{});};
  t.mock.timers.enable({apis:['setTimeout']});const pending=agent.receiveProposal(request);await started;t.mock.timers.tick(10001);const answer=await pending;assert.equal(answer.disposition,'indeterminate');assert.equal(answer.cause?.name,'TimeoutError');assert.equal(limits.signal.aborted,true);agent.close();
 });
 
@@ -79,7 +82,7 @@ test('a stalled DEM delivery context resolver aborts and releases the job fence'
 });
 
 test('an exact retry reuses the retained context admission after the callback is lost',async t=>{
- const f=await proposalAdmissionFixture(t,{assembled:true});f.config.contextRequest=()=>true;
+ const f=await proposalAdmissionFixture(t,{assembled:true,realStoreLayout:true});f.config.contextRequest=()=>true;
  const agent=await f.open(),request=await f.proposal(agent,JOB,{generatedAt:NOW-30000});
  // The challenge is still live, but the proposal is older than the plain clock window.
  f.advance(590000);const complete=await agent.receiveProposal(request);assert.equal(complete.disposition,'complete');agent.close();
@@ -107,7 +110,7 @@ test('a non-canonical proposal job is a definite job-invalid refusal, not an unc
 });
 
 test('a failed contribution save cannot leave publication ahead of durable session state',async t=>{
- const f=await proposalAdmissionFixture(t,{assembled:true});let cut=true;const original=f.config.signer.sign;
+ const f=await proposalAdmissionFixture(t,{assembled:true,realStoreLayout:true});let cut=true;const original=f.config.signer.sign;
  f.config.signer.sign=bytes=>{const text=Buffer.from(bytes).toString();if(cut&&text.includes('"kind":"session"')){const payload=JSON.parse(text.slice(text.indexOf('{')));const session=payload.body?.session;if(session?.sellerContribution){cut=false;throw new Error('TEST contribution save interrupted');}}return original(bytes);};
  const agent=await f.open(),request=await f.proposal(agent);
  const first=await agent.receiveProposal(request);assert.equal(first.disposition,'indeterminate');assert.equal(agent.durableSessionOf(JOB)?.sellerContribution??null,null);
@@ -146,7 +149,7 @@ test('a clock crossing the proposal window during the responder checkpoints is r
 });
 
 test('a pre-upgrade session without a retained generatedAt keeps its context-time signing decision',async t=>{
- const f=await proposalAdmissionFixture(t,{assembled:true}),first=await f.open(),request=await f.proposal(first);first.close();
+ const f=await proposalAdmissionFixture(t,{assembled:true,realStoreLayout:true}),first=await f.open(),request=await f.proposal(first);first.close();
  // A session retained before generatedAt was recorded: its admission was
  // decided at the context time, so the signing gate must not re-interpret the
  // missing field as an out-of-window proposal.
@@ -163,13 +166,13 @@ test('a pre-upgrade session without a retained generatedAt keeps its context-tim
 });
 
 test('validated contribution is retained before the final proposal snapshot and reused after restart',async t=>{
- const f=await proposalAdmissionFixture(t,{assembled:true});let cut=true,signatures=0,contributionSaves=0;const original=f.config.signer.sign;
+ const f=await proposalAdmissionFixture(t,{assembled:true,realStoreLayout:true});let cut=true,signatures=0,contributionSaves=0;const original=f.config.signer.sign;
  f.config.signer.sign=bytes=>{const text=Buffer.from(bytes).toString();if(text.startsWith('dacs-payee-bound-agreement:v1:'))signatures++;if(text.includes('"kind":"session"')){const payload=JSON.parse(text.slice(text.indexOf('{')));const session=payload.body?.session;if(cut&&session?.sellerContribution&&++contributionSaves===2){cut=false;throw new Error('TEST final proposal save interrupted');}}return original(bytes);};
  const agent=await f.open(),request=await f.proposal(agent);await assert.rejects(agent.receiveProposal(request),/TEST final proposal save interrupted/);const kept=agent.durableSessionOf(JOB);assert.ok(kept.sellerContribution);assert.ok(kept.proposal,'publication retains the exact proposal');assert.deepEqual(agent.agreementState(request.transportIdentity).contribution,kept.sellerContribution);agent.close();assert.deepEqual((await (await f.open()).receiveProposal(request)).contribution,kept.sellerContribution);assert.equal(signatures,1);
 });
 
 test('a crash between contribution publication and the final snapshot still reports the retained contribution',async t=>{
- const f=await proposalAdmissionFixture(t,{assembled:true});let cuts=0;const original=f.config.signer.sign;
+ const f=await proposalAdmissionFixture(t,{assembled:true,realStoreLayout:true});let cuts=0;const original=f.config.signer.sign;
  f.config.signer.sign=bytes=>{const text=Buffer.from(bytes).toString();if(text.includes('"kind":"session"')){const payload=JSON.parse(text.slice(text.indexOf('{')));if(payload.body?.session?.sellerContribution&&++cuts===2)throw new Error('TEST final proposal save interrupted');}return original(bytes);};
  const agent=await f.open(),request=await f.proposal(agent);
  await assert.rejects(agent.receiveProposal(request),/TEST final proposal save interrupted/);
@@ -180,7 +183,7 @@ test('a crash between contribution publication and the final snapshot still repo
 });
 
 test('retained proposal authenticates the context references actually stored by this phase',async t=>{
- const f=await proposalAdmissionFixture(t,{assembled:true}),agent=await f.open(),request=await f.proposal(agent);
+ const f=await proposalAdmissionFixture(t,{assembled:true,realStoreLayout:true}),agent=await f.open(),request=await f.proposal(agent);
  const first=await agent.receiveProposal(request);assert.equal(first.disposition,'complete');agent.close();
  const resumed=await f.open(),answer=await resumed.receiveProposal(request);assert.equal(answer.disposition,'complete');
  assert.deepEqual(answer.contribution,first.contribution);

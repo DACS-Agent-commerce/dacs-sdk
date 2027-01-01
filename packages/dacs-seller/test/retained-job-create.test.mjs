@@ -249,14 +249,20 @@ test('the seller replaces a Deliverable once after another order uses its releas
   withoutCreate(seller.node, seller.node.confirms[0].hash);
   for (seller.node.head of [12, 28]) await writeKind(seller, 'commitment', JOBS[1]);
   assert.deepEqual(seller.sent(), ['FinalityCommitmentRecord']);
-  assert.equal(signLines(files.directory).ended[0].reason, 'never-executed');
+  const { signed, ended } = signLines(files.directory);
+  assert.equal(ended[0].reason, 'never-executed');
+  assert.notEqual(signed.at(-1).operationId, signed[0].operationId);
   await seller.stop();
-  const next = await openSeller(t, files, { open: true, now: () => T0 + gap, script: (node) => withoutCreate(node, seller.node.confirms[0].hash) });
-  for (let i = 0; i < 2; i++) { const { status, reason } = await writeKind(next, 'delivery'); assert.equal(status, 'present', reason); }
-  assert.deepEqual(next.sent(), ['FinalityCommitmentRecord', 'Deliverable']);
-  assert.deepEqual(next.node.confirms.map((tx) => tx.content.nonce), [1, 1, 2]);
-  assert.equal(signatures.length, 3);
-  assert.notEqual(signLines(files.directory).signed.at(-1).operationId, signLines(files.directory).signed[0].operationId);
+  let decisions = 0;
+  const next = await openSeller(t, files, { open: true, now: () => T0 + gap, script: (node) => withoutCreate(node, seller.node.confirms[0].hash), decided: () => { decisions++; } });
+  for (let i = 0; i < 2; i++) {
+    const { status, reason } = await writeKind(next, 'delivery');
+    assert.equal(status, 'present', reason);
+    assert.deepEqual([decisions, signatures], [1, [1, 1, 2]]);
+    assert.deepEqual(next.node.confirms.map((tx) => tx.content.nonce), [1, 1, 2]);
+    assert.deepEqual(next.sent(), ['FinalityCommitmentRecord', 'Deliverable']);
+  }
+  assert.notEqual(signLines(files.directory).signed.at(-1).operationId, signed[0].operationId);
 });
 
 for (const kind of ['commitment', 'buyerVet']) test(`a ${kind} continues the signed CREATE after a restart`, limited, async (t) => {
@@ -817,8 +823,9 @@ test('the Listing hold follows the exact saved proof through a fresh read of the
 });
 
 for (const kind of ['Listing', 'Deliverable']) {
-  test(`a retained ${kind} waits for a complete window across restart before one new approval`, limited, async t => {
-    const files = sellerFiles(t);
+  const outcome = kind === 'Listing' ? 'a different Deliverable may use the next number' : 'the same Deliverable is replaced once at the next number';
+  test(`after a retained ${kind} closes across restart, ${outcome}`, limited, async t => {
+    const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock);
     let decisions = 0, at = T0, tries = 0;
     // Each check comes once the saved confirmation interval has passed.
     const pass = () => { at += gap * 2 ** tries++; };
@@ -874,29 +881,36 @@ for (const kind of ['Listing', 'Deliverable']) {
     }
     for (let i = 0; i < 2; i++) assert.equal((await publish(world, delivery)).status, 'present');
     assert.deepEqual(node.confirms.map(tx => tx.content.nonce), [1, 2]);
+    assert.deepEqual(signatures, [1, 2]);
     assert.deepEqual([decisions, node.broadcasts.length], [2, 1]);
   });
 }
 
-test('the saved approval waits for its own confirmed blocks after restart', limited, async t => {
-  const files = sellerFiles(t), first = await openSeller(t, files);
+for (const spent of [true, false]) test(`after restart and proof for its saved approval, a Deliverable is replaced once at ${spent ? 'the next number after its own was spent' : 'its free number'}`, limited, async t => {
+  const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock);
+  let decisions = 0;
+  const decided = () => { decisions++; };
+  const first = await openSeller(t, files, { decided });
   replyTo(first.node, 'confirmTx', lost);
   assert.equal((await writeKind(first, 'delivery')).status, 'indeterminate');
   const [signed] = first.node.confirms;
   await first.stop();
-  const next = await openSeller(t, files, { open: true, now: () => T0 + gap,
+  const next = await openSeller(t, files, { decided, open: true, now: () => T0 + gap,
     script: node => {
       Object.assign(node, { head: 12, room10: true });
-      spendNumber(node, signed.content.from);
+      if (spent) spendNumber(node, signed.content.from);
       losingNode({ node }, { next: 'lands', unsent: signed.hash });
     } });
   assert.equal(openLines(files.directory)[0].closingBlock.number, 12);
   next.node.head = 27;
   assert.equal((await writeKind(next, 'delivery')).status, 'indeterminate');
   assert.deepEqual([next.node.confirms, next.sent(), signLines(files.directory).ended], [[signed], [], []]);
+  assert.deepEqual([decisions, signatures], [1, [1]]);
   next.node.head = 28;
   for (let i = 0; i < 2; i++) assert.equal((await writeKind(next, 'delivery')).status, 'present');
-  assert.deepEqual(next.node.confirms.map(tx => tx.content.nonce), [1, 2]);
+  const numbers = [1, spent ? 2 : 1];
+  assert.deepEqual(next.node.confirms.map(tx => tx.content.nonce), numbers);
+  assert.deepEqual([decisions, signatures], [2, numbers]);
   assert.deepEqual(next.sent(), ['Deliverable']);
   assert.deepEqual(signLines(files.directory).ended.map(line => line.reason ?? line.outcome), ['never-executed', 'spent']);
 });

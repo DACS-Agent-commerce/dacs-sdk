@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { commitmentBody, signedProjectionOfText } from '../src/dacs/commit-on-signature.mjs';
 import { DELEGATED_COMMAND_ROUTES, delegatedCommandRoutes } from '../src/dacs/seller-delegated-capabilities.mjs';
 import { createDelegatedSessionRoutes } from '../src/dacs/seller-delegated-sessions.mjs';
 import { createEffectCommandRows } from '../src/dacs/seller-effect-rows.mjs';
@@ -14,6 +15,25 @@ import { JOURNAL_LEASE_MS, proposeJob, stubAgent, world } from './helpers/wire-r
 
 const { proposals: PROPOSALS, commitments: COMMITMENTS, commitmentSignature: SIGNATURE } = DACS_SELLER_HTTP_PATHS;
 const NOT_BOOLEAN = { name: 'TypeError', message: 'commitOnSignature must be boolean' };
+const escapedDuplicate = '{"hash":1,"\\u0068ash":2}';
+const underflow = '{"amount":1e-400}';
+
+test('only a two-sided order requires distinct decoded names and exact numbers in the projection text', async () => {
+  const payload = { jobId: 'TEST-job', agreement: {} }, asked = [];
+  const rebuild = (twoSided, signedProjectionText) => createEffectCommandRows({ agent: stubAgent(), publicSignedCreates: null, commitOnSignature: true,
+    twoSidedOrder: (jobId) => { asked.push(jobId); return twoSided; } }).commitmentSignature.rebuild({ jobId: 'TEST-job', payload: { ...payload, signedProjectionText } });
+  for (const text of ['{"hash":1,"hash":2}', escapedDuplicate, underflow]) {
+    assert.deepEqual(signedProjectionOfText(text), JSON.parse(text), text);
+    assert.deepEqual(commitmentBody({ ...payload, signedProjectionText: text }), { ...payload, signedProjection: JSON.parse(text) }, text);
+    assert.equal((await rebuild(false, text)).wireBody.signedProjectionText, text);
+    assert.equal(signedProjectionOfText(text, true), undefined, text);
+    assert.throws(() => commitmentBody({ ...payload, signedProjectionText: text }, true), { code: 'bad_request', status: 400 }, text);
+    await assert.rejects(rebuild(true, text), { code: 'bad_request', status: 400 }, text);
+  }
+  assert.deepEqual(new Set(asked), new Set(['TEST-job']));
+  assert.equal(JSON.stringify(signedProjectionOfText('{"z":1,"a":2}', true)), '{"z":1,"a":2}', 'the key order is kept');
+});
+
 // What a refused signature commitment must leave as it was: no proof read, row, signature or agent run.
 const effects = (w) => ({ proofReads: w.counts.proofReads, delegatedSignatures: w.counts.delegatedSignatures, responseSignatures: w.counts.responseSignatures,
   signatureCommitments: w.counts.signatureCommitments, rows: commandRows({ path: transportPath(w.native.dataDirectory) }).length });

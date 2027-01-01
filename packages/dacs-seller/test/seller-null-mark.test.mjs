@@ -1,0 +1,41 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { dirname, join } from 'node:path';
+import Database from 'better-sqlite3';
+import { canonicalize } from '@kynesyslabs/dacs';
+import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
+// Load the restart reader before linking any seller modules.
+await import('./helpers/order-revisions.mjs');
+const { SELLER_STATE_SIGNING_DOMAIN } = await import('../src/dacs/seller-durable-state.mjs');
+const { checkSellerStart } = await import('../src/dacs/seller-start.mjs');
+const { commitmentFixture } = await import('./helpers/commitment-fixture.mjs');
+const { JOB, seller } = await import('./helpers/protocol-fixture.mjs');
+
+test('a signed null mark holds on live restore and restart until the original mark is recovered', async t => {
+  const f = await commitmentFixture(t, { vetMode: 'counterparty', recoveryProfile: FIXTURE_PROFILE });
+  f.config.twoSided = () => ({ beforeSigning() {}, commitmentStart: () => ({ height: 7 }) });
+  const { agent } = await f.prepare();
+  const db = new Database(join(f.dir, 'seller-state.sqlite'));
+  t.after(() => db.close());
+  const read = () => db.prepare('SELECT value FROM seller_jobs WHERE job=?').pluck().get(JOB);
+  const write = value => db.prepare('UPDATE seller_jobs SET value=? WHERE job=?').run(value, JOB);
+  const original = read(), { payload } = JSON.parse(original);
+  payload.body.session.twoSidedProfile = null;
+  const signature = seller.signBytes(Buffer.from(SELLER_STATE_SIGNING_DOMAIN + canonicalize(payload))).toString('base64url');
+  const damaged = JSON.stringify({ payload, signature });
+  write(damaged);
+  assert.deepEqual(checkSellerStart(dirname(f.dir)), new Set([JOB]));
+  const held = { code: 'PROFILE-JOB-HELD' };
+  await assert.rejects(agent.commit({ jobId: JOB }), held);
+  await assert.rejects(agent.commit({ jobId: JOB }), held);
+  await agent.close();
+  const restarted = await f.open();
+  await assert.rejects(restarted.commit({ jobId: JOB }), held);
+  await restarted.close();
+  assert.equal(read(), damaged);
+  write(original);
+  const recovered = await f.open();
+  assert.equal((await recovered.commit({ jobId: JOB })).status, 'committed');
+  const next = JOB.slice(0, -1) + 'C';
+  assert.equal((await recovered.receiveProposal(await f.proposal(recovered, next))).disposition, 'complete');
+});

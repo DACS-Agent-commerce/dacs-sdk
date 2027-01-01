@@ -6,8 +6,10 @@ import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
+
 import { contentHash } from '@kynesyslabs/dacs';
 import { createProtocolPurchases } from '../../packages/dacs-client/src/index.mjs';
+
 import { NOW, completedWorld, openCompletedBuyerWorld, payCompletedPurchase, savedOperation, sellerAuthorityOf, sellerRequestsOf, sellerRoutesOf, signAsBuyer, submitCompletedAgreement, textSignaturesOf } from './client-purchase.mjs';
 
 const RECHECKS = 8;
@@ -24,17 +26,23 @@ export const writesOf = (node) => {
  * What `world` asked since it opened, `{ signatures, routes }`: the wallet's signatures (texts and transactions together) and the seller
  * routes, and what the chain has from the buyer and the seller, `{ sends, seller }`: the buyer's transactions and the kinds the seller wrote.
  */
-export function askedOf(world, { node }, { address }) {
+export function askedOf(world, { node, setupBroadcasts = 0 }, { address }) {
+  const broadcasts = node.broadcasts.slice(setupBroadcasts);
   return { signatures: textSignaturesOf(world) + world.approver.seen.length, routes: sellerRoutesOf(sellerRequestsOf(world)),
-    sends: node.broadcasts.filter((tx) => tx.content.from === address).length,
-    seller: node.broadcasts.filter((tx) => tx.content.from !== address).map((tx) => tx.content.data?.[1]?.metadata?.artifactKind ?? tx.content.type).sort() };
+    sends: broadcasts.filter((tx) => tx.content.from === address).length,
+    seller: broadcasts.filter((tx) => tx.content.from !== address).map((tx) => tx.content.data?.[1]?.metadata?.artifactKind ?? tx.content.type).sort() };
 }
 
 /**
  * A completed world whose seller requests pass the client's checks right before their first byte, as in every program opened here.
  * `options` are the world's, kept for each later program over its files.
  */
-export const firstProgram = async (t, options = {}) => ({ ...await completedWorld(t, { guardedSeller: true, ...options }), options });
+export const firstProgram = async (t, options = {}) => {
+  let time = NOW;
+  const clock = options.clock ?? { now: () => time };
+  const setClock = (next) => { time = Math.max(time, next); };
+  return { ...await completedWorld(t, { guardedSeller: true, clock, ...options }), options, clock, setClock };
+};
 
 const broadcastOf = (row) => { const call = row.body?.params?.[0]; return call?.extra === 'broadcastTx' ? call.data.response.data.transaction : null; };
 
@@ -57,11 +65,22 @@ export function loseAnswers(fixture, route) {
   return lost;
 }
 
+const clocks = new WeakMap();
 /** Opens a program over the files of `setup`; `changes` replace the world's options. It closes when the test ends. */
-export async function openProgram(t, { node, fixture, paths, options }, changes = {}) {
-  const world = await openCompletedBuyerWorld({ ...paths, fixture, now: () => NOW, node, guardedSeller: true, ...options, ...changes });
+export async function openProgram(t, { node, fixture, paths, options, clock, setClock, started }, changes = {}) {
+  let time = clock ? clock.now() : NOW;
+  const now = clock ? () => clock.now() : () => time;
+  const world = await openCompletedBuyerWorld({ ...paths, fixture, now, node, guardedSeller: true, ...options, ...changes });
+  const seller = started && { dataDirectory: started.dataDirectory, listing: started.seller.listing };
+  clocks.set(world, { advance: setClock ?? ((next) => { time = Math.max(time, next); }), seller });
   t.after(() => world.close());
   return world;
+}
+
+/** Moves `world`'s clock forward past a saved `deliveredPending.retryAt` before the next recheck. */
+export function advancePastRetry(world, purchase) {
+  const pending = savedOperation(world, purchase.operationId).state.protocol.deliveredPending;
+  if (pending) clocks.get(world)?.advance(pending.retryAt);
 }
 
 /** Closes `world` and opens the same database and wallet journal again, with a new wallet session. */
@@ -131,7 +150,13 @@ export function editSaved({ paths }, { operationId }, edit) {
     const row = { ...saved }, terms = JSON.parse(row.terms), state = JSON.parse(row.state);
     edit({ terms, state, snapshot: state.protocol.sessionBegin.approvalSnapshot, row });
     write({ ...row, terms: JSON.stringify(terms), state: JSON.stringify(state) });
-    return () => { const again = new DatabaseSync(paths.dbPath); try { again.prepare('UPDATE operations SET terms = ?, terms_hash = ?, state = ?, expires_at = ? WHERE id = ?').run(saved.terms, saved.terms_hash, saved.state, saved.expires_at, operationId); } finally { again.close(); } };
+    return ({ termsOnly = false } = {}) => {
+      const again = new DatabaseSync(paths.dbPath);
+      try {
+        if (termsOnly) again.prepare('UPDATE operations SET terms = ?, terms_hash = ? WHERE id = ?').run(saved.terms, saved.terms_hash, operationId);
+        else again.prepare('UPDATE operations SET terms = ?, terms_hash = ?, state = ?, expires_at = ? WHERE id = ?').run(saved.terms, saved.terms_hash, saved.state, saved.expires_at, operationId);
+      } finally { again.close(); }
+    };
   } finally { db.close(); }
 }
 
@@ -198,7 +223,8 @@ export const CHANGED_VALUES = Object.freeze({
 export async function changedProgram(t, setup, purchase, name) {
   const { edit, options } = CHANGED_VALUES[name], restore = edit && editSaved(setup, purchase, edit);
   if (name === 'network node') serveAt(t, setup.node, ANOTHER_NODE);
-  return { world: await openProgram(t, setup, options?.(setup)), restore };
+  try { return { world: await openProgram(t, setup, options?.(setup)), restore }; }
+  catch (error) { restore?.(); throw error; }
 }
 
 /** `setup` over its own copy, in the directory `name`, of its closed files. */

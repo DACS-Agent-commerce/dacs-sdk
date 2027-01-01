@@ -215,7 +215,9 @@ test('the seller key signs a staged identity answer once after its authority ret
     Object.assign(row, { state: 'completed', proofHeader });
     return { status: row.status, bodyBytes: row.bodyBytes, proofHeader };
   } };
-  const complete = () => completeSessionAnswer({ wire, publicEndpoint, path, requestId, requestBytes, now, store, internals: { transaction: (run) => run({}) } });
+  // The answer first reads the saved kind of its order: this one is ordinary.
+  const db = { prepare: () => ({ get: () => ({ jobId: null, profile: null }) }) };
+  const complete = () => completeSessionAnswer({ wire, publicEndpoint, path, requestId, requestBytes, now, store, internals: { db, transaction: (run) => run({}) } });
   stall = true;
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const pending = assert.rejects(complete(), (error) => error.code === 'seller_session_answer_unavailable'

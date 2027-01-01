@@ -11,13 +11,16 @@ import assert from 'node:assert/strict';
 import { mock } from 'node:test';
 import DatabaseSync from 'better-sqlite3';
 import * as core from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_HEADER, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_HEADER, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
+import { createDevnetAgreementTransport, createDevnetSettlementTransport, DEVNET_SETTLEMENT_POLICY } from '../../../dacs-client/src/wallet/devnet-native-transport.mjs';
+import { readOnlyBoundary } from '../../../dacs-client/test/helpers/read-only-boundary.mjs';
 import { RECEIPT_FEE_CEILINGS, testWallet } from './protocol-fixture.mjs';
 import { integrityRoleOf, readOnlyRoleOf } from './agent-signing.mjs';
 import { T0 } from './reservation-accounting-fixture.mjs';
 import { sellerApi as seller } from './seller-internal-api.mjs';
 import { anchorFixture, signSdkCreate } from './anchor-isolated-fixture.mjs';
 import { scriptedDemosNode } from './native-payment-node.mjs';
+import { DEMOS_SR2_FIXTURE_CHAIN_IDENTITY } from '../../src/dacs/demos-sr2-adapter.mjs';
 import { INACTIVE_FORK_NETWORK_INFO, readInactiveForkNetworkInfo } from './network-info.mjs';
 import { createSessionAdmissionFixture } from './session-admission-fixture.mjs';
 import { presentContextAnswer } from './host-context-callbacks.mjs';
@@ -31,11 +34,14 @@ import { finalizedCommitmentReader } from './finalized-commitment-reader.mjs';
 import { createNativeRetrySeam } from './native-retry-seam.mjs';
 import { demToOs, identityFor } from './party-identity.mjs';
 import { railSteward } from './rail-authority-fixture.mjs';
-import { hostAuthority } from './kit-wallet-session.mjs';
-import { FIXTURE_PROFILE } from './wire-authority-fixture.mjs';
+import { enrolled, hostAuthority } from './kit-wallet-session.mjs';
+import { FIXTURE_PROFILE, ORDINARY_PROFILE, PUBLIC_PROFILE, authorityReader } from './wire-authority-fixture.mjs';
 import { createSellerDurableState } from '../../src/dacs/seller-durable-state.mjs';
+import { killState } from '../../src/kill-switch.mjs';
 import { createDemDeliveryContext } from '../../src/dacs/dem-delivery-context-consumer.mjs';
-import { KIT_TP1_VET_MODE, startSellerHost } from '../../src/host.mjs';
+import { bindSellerProvider } from '../../src/dacs/two-sided-host.mjs';
+import { startSellerHost } from '../../src/host.mjs';
+import { KIT_TP1_VET_MODE } from './seller-vet-mode.mjs';
 import { createNativePaymentEvidenceConsumer, NATIVE_PAYMENT_EVIDENCE } from '../../src/dacs/native-payment-evidence-consumer.mjs';
 import { createDevnetDemoDeliveryCapability } from '../../src/devnet-demo/native-delivery.mjs';
 import { createDevnetPurchasedReportProducer } from '../../src/devnet-demo/deliverable.mjs';
@@ -135,11 +141,20 @@ let jobSequence = 0;
  * With `sourceBinding` (`{ network, chainIdentity, transportBinding }`, without `walletSession`) the seller's artifact anchor and its
  * payment-evidence CREATEs name that network and chain and bind that source, so a buyer whose source has those pins can verify them;
  * without it the anchor keeps its local-only pins and the evidence CREATEs carry no binding.
+ *
+ * `ordinaryOrders`, a Set of job ids, names orders an earlier process saved as ordinary: their buyer signs under the ordinary profile
+ * and the enrollment names it under that profile, whatever this process's build is.
  */
 export async function nativePaymentWorld(t, worldOptions = {}) {
   const { directories = null, retained = null, onEvent = () => {}, contextSessionState = null, walletSession = null, startAt = T0, ticking = false,
     startHost = startSellerHost, listingNotAfterMs, vettedContext = null, sourceBinding = null, stampedAt = null, deadlineSecAfterCommit = DELEGATION_MS / 1000 + 1,
-    priceDem = PRICE_DEM } = worldOptions;
+    priceDem = PRICE_DEM, vetMode = KIT_TP1_VET_MODE, ordinaryOrders = new Set() } = worldOptions;
+  const orderBuyer = (jobId) => (ordinaryOrders.has(jobId) ? { orderProfile: ORDINARY_PROFILE, readAuthority: authorityReader({ ordinary: true }) } : {});
+  const partyAuthority = () => {
+    const { walletSession: port, participantImplementations } = parties();
+    return { walletSession: port, participantImplementations: { entriesFor: (claim, { sessionId } = {}) => participantImplementations.entriesFor(claim)
+      .map((entry) => (ordinaryOrders.has(sessionId) ? { ...entry, profile: { ...ORDINARY_PROFILE } } : entry)) } };
+  };
   const publishSignedCreates = Object.hasOwn(worldOptions, 'publishSignedCreates') ? worldOptions.publishSignedCreates : true;
   let afterPaymentObservation = worldOptions.afterPaymentObservation ?? null;
   const sellerKey = walletSession === null ? walletOf(17) : keyOf(walletSession.signer);
@@ -151,7 +166,44 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   let node = null;
   const realStart = Date.now(), elapsed = () => (ticking ? Date.now() - realStart : 0);
   const clock = () => Math.max(wallClock + elapsed(), stampedAt === null ? node?.latestBlockMs() ?? 0 : 0);
-  node = scriptedDemosNode(clock, { buyer: buyerKey, stampedAt, onApply: (entry, bytes) => onEvent('write', { address: entry.logicalAddress, ...(bytes === null ? {} : { bytesHash: core.sha256Hex(bytes) }) }) });
+  const chainIdentity = sourceBinding?.chainIdentity ?? DEMOS_SR2_FIXTURE_CHAIN_IDENTITY;
+  const readerBinding = chainIdentity === TP1_APPROVED_IDENTITY_RECORD.chainIdentity && sourceBinding?.transportBinding
+    ? await bindTp1Profile({
+      record: TP1_APPROVED_IDENTITY_RECORD,
+      local: { endpoint: sourceBinding.transportBinding.endpoint, transportAuthority: sourceBinding.transportBinding.transportAuthority, connectionId: 'TEST-node-reader' },
+      readAuthority: authorityReader({ chainIdentity }),
+    })
+    : null;
+  let readerSource = null, settlementSource = null;
+  const createReaderOptions = readerBinding
+    ? ({ fetchImpl, now }) => {
+      const { network, pinVersion, endpoint, transportAuthority } = sourceBinding.transportBinding;
+      const expected = { network, chainIdentity, pinVersion, endpoint, transportAuthority };
+      const context = { network, endpoint, transportAuthority, connectionId: 'TEST-node-reader' };
+      const records = new Map(), locks = new Map();
+      const journal = {
+        get: async (key) => structuredClone(records.get(key)),
+        entries: async () => structuredClone([...records]),
+        put: async (key, value) => { records.set(key, structuredClone(value)); },
+        withWalletLock: async (key, work) => {
+          const prior = locks.get(key) ?? Promise.resolve();
+          let release;
+          const gate = new Promise((resolve) => { release = resolve; });
+          locks.set(key, prior.then(() => gate));
+          await prior;
+          try { return await work(); } finally { release(); }
+        },
+      };
+      const transportOwner = { getContext: () => ({ ...context }), acquireConnectionFence: async () => ({ context: { ...context }, release() {} }) };
+      readerSource = createDevnetAgreementTransport({ boundary: readOnlyBoundary, expected, journal, now, fetchImpl, transportOwner });
+      const evidenceJournal = { get: async () => null, entries: async () => [], put: async () => { throw new Error('TEST the evidence source writes nothing'); }, withWalletLock: (_key, work) => work() };
+      settlementSource = createDevnetSettlementTransport({ boundary: readOnlyBoundary, expected, journal: evidenceJournal, now, fetchImpl, transportOwner,
+        settlementPublication: { policy: DEVNET_SETTLEMENT_POLICY, artifactKind: 'SettlementEvidence', phase: 'pay-dem', railId: 'demos-native:DEM', phaseIndex: 2, authority: 'TEST-delegated-buyer-settlement' } });
+      return { rpcUrl: endpoint, sourceCapability: readerSource, binding: readerBinding, observeIdentity: async () => chainIdentity };
+    }
+    : null;
+  node = scriptedDemosNode(clock, { buyer: buyerKey, stampedAt, chainIdentity, createReaderOptions, onApply: (entry, bytes) => onEvent('write', { address: entry.logicalAddress, ...(bytes === null ? {} : { bytesHash: core.sha256Hex(bytes) }) }) });
+  t.after(() => { readerSource?.close(); settlementSource?.close(); });
   const advance = (milliseconds) => { wallClock = clock() - elapsed() + milliseconds; advancedMs += milliseconds; };
   const setClock = (milliseconds) => { wallClock = milliseconds - elapsed(); };
   // The wire times an admission with `performance.now`, which moves forward with the world's clock.
@@ -175,13 +227,16 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   draft.offering.deliverable.expectedSizeBytes = Buffer.byteLength(core.canonicalize(sample));
   if (worldOptions.storedTitle !== undefined) draft.offering.title = worldOptions.storedTitle;
   const message = worldOptions.storedTitle === undefined && storedClaimMetadata === undefined ? seller.listingSigningMessage(draft) : seller.storedListingMessage(draft);
-  const listing = seller.attachListingSignature(draft, sellerKey.signWallet(message)), pin = seller.listingPin(listing);
+  // A seller keeps its published Listing across a restart; a new one under another build could differ.
+  const listing = retained?.listing ?? seller.attachListingSignature(draft, sellerKey.signWallet(message)), pin = seller.listingPin(listing);
 
   const counts = { evidenceSignatures: 0, walletSignatures: 0, walletBroadcasts: 0, responseSignatures: 0, resends: 0, rpcSignatures: 0 };
   const faults = { walletSignature: 0, walletBroadcast: 0, responseSignature: 0, identityWrite: 0 };
   // `hold(point)` stops the next step at that point once the step has happened and counted, until the test calls `release()`. It returns
   // `reached`, which settles when the seller is stopped there. The points are `responseSignature`, `walletSignature`, `walletSend`
-  // (before the node receives anything), `walletBroadcast` and `deliverableBlock`.
+  // (before the node receives anything), `walletBroadcast`, `deliverableApproval` and `deliverableBlock`.
+  let crashed = false;
+  const stopWrites = () => { crashed = true; return () => { crashed = false; }; };
   const holds = new Map();
   const hold = (point) => {
     const held = {};
@@ -223,11 +278,12 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     }
     return buyerBundles.get(jobId);
   };
+  const directVerifier = vetMode === 'counterparty' ? buyerKey : sellerKey;
   const vettedInput = async (jobId) => {
     if (!inputs.has(jobId)) {
       const buyerBundle = await buyerBundleFor(jobId), input = seller.agreementInput({ jobId, listing, buyerBundle, generatedAt: clock() });
       inputs.set(jobId, { ...input, buyer: { ...input.buyer, vetRecordRef: await admission.vetRecord(jobId, buyerKey.claim, buyerBundle, { requirement: listing.buyerRequirement }) },
-        seller: { identityBundle: listing.seller.identity, vetRecordRef: await admission.vetRecord(jobId, sellerKey.claim, listing.seller.identity, { requirement: SELLER_REQUIREMENT, verifier: sellerKey }) } });
+        seller: { identityBundle: listing.seller.identity, vetRecordRef: await admission.vetRecord(jobId, sellerKey.claim, listing.seller.identity, { requirement: SELLER_REQUIREMENT, verifier: directVerifier }) } });
     }
     return clone(inputs.get(jobId));
   };
@@ -295,7 +351,11 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     anchors.controls.approvedCreateRequests = () => structuredClone(approvals);
     if (worldOptions.runCreate) anchors.controls.runCreate = worldOptions.runCreate;
     anchors.controls.request = async ({ transaction }) => {
-      const { logicalAddress } = transaction.content.data[1].metadata;
+      const { logicalAddress, artifactKind } = transaction.content.data[1].metadata;
+      if (artifactKind === 'Deliverable' && holds.has('deliverableApproval')) {
+        await holdHere('deliverableApproval');
+        if (crashed) throw new Error('TEST process stopped before signing');
+      }
       approvals.push({ request: { content: { logicalAddress } } });
       const signed = await signSdkCreate(transaction, { writer: sellerKey });
       await anchors.sourceJournal.put(`source/${signed.hash}`, { stage: 'observed', hash: signed.hash, signedTransaction: signed });
@@ -335,8 +395,10 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       if (approval) await approval;
       // A wallet that fails before it signs: nothing is signed and nothing is sent.
       if (faults.walletSignature > 0) { faults.walletSignature--; throw new Error('TEST wallet failed before signing'); }
+      if (killState(dataDirectory).present) throw new Error('seller_stopped');
       counts.walletSignatures++;
-      const signed = node.create(sellerKey, { logicalAddress, artifact, artifactKind }, sourceBinding), signedTransaction = JSON.stringify(signed);
+      const evidenceBinding = settlementSource ? { network: settlementSource.pins.network, chainIdentity: settlementSource.pins.chainIdentity, transportBinding: settlementSource.transportBinding } : sourceBinding;
+      const signed = node.create(sellerKey, { logicalAddress, artifact, artifactKind }, evidenceBinding), signedTransaction = JSON.stringify(signed);
       onEvent('walletSigned', { bytesHash: core.sha256Hex(signedTransaction) });
       await holdHere('walletSignature');
       return { signedTransaction, txHash: signed.hash, nonce: signed.content.nonce };
@@ -349,6 +411,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     },
     broadcast: async ({ signedTransaction, txHash }) => {
       steps.push({ step: 'walletBroadcast', locks: lockedJobs() });
+      if (killState(dataDirectory).present) throw new Error('seller_stopped');
       counts.walletBroadcasts++;
       onEvent('evidenceSigned');
       // A broadcast that fails before the node receives anything: the signed CREATE stays in the wallet journal.
@@ -367,10 +430,10 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     } });
   let wallet = walletSession === null ? openWallet() : null;
   // The full derive input over the presentation the buyer's context request carries, with both parties' Vet records; the seller's
-  // own record is signed by the seller, or with `vettedContext: 'independent'` by a separate verifier.
+  // own record is signed by the buyer in counterparty mode, otherwise by the seller, or with `vettedContext: 'independent'` by a separate verifier.
   // Each job's answer is kept, and a passive read of the job's retained records gives it back, so the seller can read its planned
   // Agreement for a state read before the proposal.
-  const sellerVerifier = vettedContext === 'independent' ? walletOf(19) : sellerKey, vettedAnswers = new Map();
+  const sellerVerifier = vettedContext === 'independent' ? walletOf(19) : directVerifier, vettedAnswers = new Map(retained?.vettedAnswers);
   const vettedContextAnswer = async ({ scope, buyerIdentityBundle }) => {
     // An identity record write whose outcome the writer does not know yet: the provider fails with that cause.
     if (faults.identityWrite > 0) { faults.identityWrite--; throw Object.assign(new Error('TEST the identity record write is not known yet'), { code: 'indeterminate' }); }
@@ -381,7 +444,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     vettedAnswers.set(scope.jobId, answer);
     return clone(answer);
   };
-  const demDeliveryContext = createDemDeliveryContext({ authority: AUTHORITY, vetMode: KIT_TP1_VET_MODE,
+  const demDeliveryContext = createDemDeliveryContext({ authority: AUTHORITY, vetMode,
     resolveBuyer: async (input) => (vettedContext ? vettedContextAnswer(input) : presentContextAnswer(input)),
     recoverBuyer: async ({ scope }) => (vettedAnswers.has(scope?.jobId) ? clone(vettedAnswers.get(scope.jobId)) : null), resumableBuyer: async () => null,
     bindRetainedScope: () => ({ sellerBundlePresentedBy: sellerKey.claim }),
@@ -390,8 +453,10 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       const vetted = vettedAnswers.has(jobId), input = vetted ? clone(vettedAnswers.get(jobId).value.input) : await vettedInput(jobId);
       const invocation = (party, claim, verifier) => ({ vetRecordRef: input[party].vetRecordRef, evaluatedParty: claim, requirement: clone(party === 'buyer' ? listing.buyerRequirement : SELLER_REQUIREMENT),
         verifier, freshness: [], dealSpecific: [] });
-      return { disposition: 'present', value: { input, vetRequirements: [invocation('buyer', buyerKey.claim, sellerKey.claim), invocation('seller', sellerKey.claim, vetted ? sellerVerifier.claim : sellerKey.claim)] } };
+      return { disposition: 'present', value: { input, vetRequirements: [invocation('buyer', buyerKey.claim, sellerKey.claim), invocation('seller', sellerKey.claim, vetted ? sellerVerifier.claim : directVerifier.claim)] } };
     } });
+  // With a policy digest the host keeps each order's opening request, as a two-sided order needs.
+  if (worldOptions.policyDigest !== undefined) bindSellerProvider(demDeliveryContext, { policyDigest: worldOptions.policyDigest });
   const readCommitmentReceipt = Object.assign(async (commitment) => artifactAnchor.verifyReceipt({
     logicalAddress: commitment.anchorReceipt.logicalAddress, artifact: commitment.record, artifactKind: 'FinalityCommitmentRecord', receipt: commitment.anchorReceipt,
     signedProjection: await artifactAnchor.retainedSignedCreate({ logicalAddress: commitment.anchorReceipt.logicalAddress, artifactKind: 'FinalityCommitmentRecord' }) }), { chainIdentity: FIXTURE_PROFILE.chainIdentity });
@@ -410,6 +475,11 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   const listingFetch = fetchAsHost({ authority: new URL(listing.seller.publicEndpoint).host });
   const answers = [];
   const hostFetch = async (input, init) => {
+    if (worldOptions.onPaymentRequest && new URL(input).pathname === PAYMENTS_PATH) {
+      const header = new Headers(init.headers).get(DACS_SELLER_HTTP_HEADER);
+      const { payload } = JSON.parse(Buffer.from(header, 'base64url').toString('utf8'));
+      worldOptions.onPaymentRequest(payload, init.body);
+    }
     const response = await listingFetch(input, init);
     answers.push({ path: new URL(input).pathname, status: response.status, text: await response.clone().text() });
     return response;
@@ -429,14 +499,22 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     }
   });
   // One buyer access for every host start and, over the production port, every port, so the port's anchor admits the world's jobs.
-  const buyerAccess = seller.createOperatorBuyerAccess({ buyerForJob: (jobId) => (buyerBundles.has(jobId) ? buyerKey.address : null), openBuyerAccess: true });
+  let buyerAccess = seller.createOperatorBuyerAccess({ buyerForJob: (jobId) => (buyerBundles.has(jobId) ? buyerKey.address : null), openBuyerAccess: true });
   // Over the production port the host takes the payment-evidence pair from the session, so none is built here.
   const evidencePair = () => (walletSession !== null ? {} : { reconcilePaymentEvidence: wallet.reconcilePaymentEvidence,
-    nativePaymentEvidence: createNativePaymentEvidenceConsumer({ rpcUrl: node.rpcUrl, fetchImpl: node.fetchImpl, anchorEvidence: wallet.anchorEvidence, now: clock }) });
+    nativePaymentEvidence: createNativePaymentEvidenceConsumer(settlementSource
+      ? { rpcUrl: settlementSource.pins.endpoint, sourceCapability: settlementSource, binding: readerBinding, observeIdentity: async () => chainIdentity, anchorEvidence: wallet.anchorEvidence, now: clock }
+      : { rpcUrl: node.rpcUrl, fetchImpl: node.fetchImpl, anchorEvidence: wallet.anchorEvidence, now: clock }) });
+  // The build's own profile: on the private build it also names the record rule, which the shared enrollment does not carry.
+  const parties = () => {
+    const host = hostAuthority(), { modules, ...profile } = PUBLIC_PROFILE;
+    if (modules !== undefined) host.participantImplementations.entries.set(buyerKey.claim, [enrolled(buyerKey.claim, { profile })]);
+    return host;
+  };
   const capabilities = () => ({ ...(contextSessionState === null ? {} : { contextSessionState }), readCommitmentReceipt, signer: sellerSigner, listing, buyerAccess,
     agreementAnchor, deliverableProducer: produce, deliveryEvidenceEnabled: true, ...evidencePair(), demDeliveryContext,
     nativeDemDelivery: createDevnetDemoDeliveryCapability({ authority: AUTHORITY, anchor: { ...artifactAnchor, authority: AUTHORITY }, deliveryEvidenceEnabled: true }),
-    railAuthority: rails.authority, sessionAdmission: admission.sessionAdmission, ...hostAuthority(), listener: proxyListener({ publicOrigin: listing.seller.publicEndpoint }), now: clock,
+    railAuthority: rails.authority, sessionAdmission: admission.sessionAdmission, ...partyAuthority(), listener: proxyListener({ publicOrigin: listing.seller.publicEndpoint }), now: clock,
     artifactAnchor: walletSession === null ? hostAnchor() : artifactAnchor,
     receiptFeeCeilings: RECEIPT_FEE_CEILINGS, ...(publishSignedCreates === undefined ? {} : { publishSignedCreates }),
     ...(afterPaymentObservation === null ? {} : { afterPaymentObservation }) });
@@ -525,7 +603,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     const jobId = resume ?? `01J8N4YV7YVYQ4DB7M8T${String(++jobSequence).padStart(6, '0')}`;
     const plan = core.createFixedPriceAgreementSigningPlan(core.deriveFixedPriceAgreement(await vettedInput(jobId)));
     const client = () => signedBuyerClient({ url: host.url, timeoutMs: CLIENT_TIMEOUT_MS, fetchImpl: hostFetch, authentication: wireAuthentication(
-      { buyer: buyerKey, seller: sellerKey, listingPin: pin, clock, evidenceFor, readCommitmentReceipt, publicEndpoint: listing.seller.publicEndpoint }, () => plan.agreementHash) });
+      { buyer: buyerKey, seller: sellerKey, listingPin: pin, clock, evidenceFor, readCommitmentReceipt, publicEndpoint: listing.seller.publicEndpoint, ...orderBuyer(jobId) }, () => plan.agreementHash) });
     let committed;
     if (resume === null) {
       const buyerContribution = await core.createFixedPriceAgreementSignatureContribution(plan, 'buyer', { party: buyerKey.claim, algorithm: 'ed25519', sign: buyerKey.sign });
@@ -547,7 +625,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     const sign = async (txHash, { lapse = true, delegated = false, lifetimeMs, delegationEndsAt } = {}) => {
       if (lapse) retrySeam.beforeRetry();
       const body = { jobId, txHash, payerPayingKey: buyerKey.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE }, text = JSON.stringify(body);
-      const buyerWire = await wireBuyer({ buyer: buyerKey, seller: sellerKey, listingPin: pin, clock, evidenceFor, readCommitmentReceipt, publicEndpoint: listing.seller.publicEndpoint });
+      const buyerWire = await wireBuyer({ buyer: buyerKey, seller: sellerKey, listingPin: pin, clock, evidenceFor, readCommitmentReceipt, publicEndpoint: listing.seller.publicEndpoint, ...orderBuyer(jobId) });
       const delegation = delegated ? delegationFor(jobId, buyerWire.binding.profile, delegationEndsAt) : null;
       const { header, payload } = await buyerWire.signRequest(PAYMENTS_PATH, body, { jobId, agreementHash: plan.agreementHash, text, delegation, signer: delegated ? sessionKey : buyerKey, lifetimeMs });
       return { header, text, delegation, payload, verify: (response) => buyerWire.authentication(() => plan.agreementHash).verifyResponse(payload, response) };
@@ -558,7 +636,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     const signCommit = async ({ lapse = true, lifetimeMs } = {}) => {
       if (lapse) retrySeam.beforeRetry();
       const body = { jobId }, text = JSON.stringify(body);
-      const buyerWire = await wireBuyer({ buyer: buyerKey, seller: sellerKey, listingPin: pin, clock, evidenceFor, readCommitmentReceipt, publicEndpoint: listing.seller.publicEndpoint });
+      const buyerWire = await wireBuyer({ buyer: buyerKey, seller: sellerKey, listingPin: pin, clock, evidenceFor, readCommitmentReceipt, publicEndpoint: listing.seller.publicEndpoint, ...orderBuyer(jobId) });
       const { header, payload } = await buyerWire.signRequest(COMMITMENTS_PATH, body, { jobId, agreementHash: plan.agreementHash, text, lifetimeMs });
       return { header, text, payload, verify: (response) => buyerWire.authentication(() => plan.agreementHash).verifyResponse(payload, response) };
     };
@@ -627,16 +705,18 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       holds: db.prepare('SELECT count(*) AS n FROM kit_job_holds').get().n,
       releases: db.prepare('SELECT count(*) AS n FROM kit_slot_retirements WHERE job_retired = 1').get().n,
       allocations: db.prepare('SELECT allocationId, state, rev FROM kit_allocations WHERE jobId = ?').all(p.jobId) })) });
-  const retain = () => ({ node: node.retain(), finalized: finalized.retain(), admission: admission.retain(), journals: anchorJournals.map(({ rows }) => [...rows]),
-    agreements: [...agreements], inputs: [...inputs], buyerBundles: [...buyerBundles] });
+  const retain = () => ({ listing, node: node.retain(), finalized: finalized.retain(), admission: admission.retain(), journals: anchorJournals.map(({ rows }) => [...rows]),
+    agreements: [...agreements], inputs: [...inputs], buyerBundles: [...buyerBundles], vettedAnswers: [...vettedAnswers] });
   return { node, agreementReads, anchors, artifactAnchor, purchase, restart, closeJob, closure, retain, faults, counts, dataDirectory, listing, sellerKey, buyerKey, advance, setClock, host: () => host,
-    hold, steps, lockedJobs, snapshot, inputOf: vettedInput, agreementOf, takeBuyerBundle, takeAgreement, leaseMs: JOURNAL_LEASE_MS, leaseUntil: openLeaseUntil, clock, hostAdvancedMs: () => advancedMs, grantedReceipts, answers, buyerReader, createsAt,
+    hold, stopWrites, steps, lockedJobs, snapshot, inputOf: vettedInput, agreementOf, takeBuyerBundle, takeAgreement, leaseMs: JOURNAL_LEASE_MS, leaseUntil: openLeaseUntil, clock, hostAdvancedMs: () => advancedMs, grantedReceipts, answers, buyerReader, createsAt,
     lookupWith: (replacement) => {
       if (walletSession !== null) throw new TypeError('TEST-lookupWith-not-with-walletSession');
       lookup = replacement;
     },
     /** Sets the host's post-observation callback from the next start; `null` removes it. */
     observeWith: (callback) => { afterPaymentObservation = callback; },
+    /** Sets the host's buyer access from the next start. */
+    accessWith: (access) => { buyerAccess = access; },
     /** For each payment request sent so far, the jobs whose durable lock was held at each read of the transfer the seller made for it. */
     transferReads: () => steps.reduce((requests, entry) => {
       if (entry.step === 'request') requests.push([]);
