@@ -5,6 +5,8 @@ import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
 import { agreementCreateWorld } from './helpers/agreement-create-world.mjs';
+import { issueDelivery, readDelivery, reportRetired } from './helpers/prepared-delivery.mjs';
+import { schema } from './helpers/purchase-host-schemas.mjs';
 
 const CLAIM = 'protocol_wallet_anchor_claimed', RELEASE = 'protocol_wallet_anchor_not_issued', REFUSED = 'protocol_wallet_anchor_release_refused';
 const CLOSING = 7, PROVABLE = 23, UNPROVEN = 'agreement_delivery_unproven';
@@ -13,21 +15,21 @@ const CLOSING = 7, PROVABLE = 23, UNPROVEN = 'agreement_delivery_unproven';
 async function retiredRequest(t) {
   const host = { read: undefined, reads: 0 };
   const w = agreementCreateWorld(t, {
-    onAgreementCreateClaimed({ operationId, requestHash }) { w.db.prepare('INSERT INTO requests VALUES (?, ?, ?)').run(operationId, requestHash, 'issued'); },
+    onAgreementCreateClaimed(claim) { issueDelivery(w.db, claim); },
     readAgreementDelivery({ operationId }) {
       host.reads += 1;
       assert.equal(inTransaction(w.db), true);
-      const row = w.db.prepare('SELECT state, hash AS requestHash FROM requests WHERE id = ?').get(operationId), delivery = row ? { ...row } : null;
+      const delivery = readDelivery(w.db, operationId);
       return host.read ? host.read(operationId, delivery) : { operationId, complete: true, delivery };
     },
   });
-  w.db.exec('CREATE TABLE requests (id TEXT PRIMARY KEY, hash TEXT, state TEXT)');
+  w.db.exec(schema('web'));
   const id = w.purchase();
   w.onPut = (_key, plan) => { if (plan.stage === 'handoff-issued') throw new Error('TEST the process stops before the handoff'); };
   await w.submit(id);
   w.onPut = undefined;
   await w.cancel(id);
-  w.db.prepare("UPDATE requests SET state = 'retired' WHERE id = ?").run(id);
+  reportRetired(w.db, id);
   const [claim] = w.events(id, CLAIM), plan = await w.planOf(id);
   assert.deepEqual([plan.stage, plan.nonce, w.node.head, w.wallet.requests], ['prepared', w.node.nonce + 1, CLOSING, 0]);
   return { w, id, host, claim };
@@ -41,6 +43,11 @@ async function assertHeld({ w, id, claim }, label) {
     ['prepared', undefined, plan.logicalAddress, true, [claim], []], label);
 }
 const countReleases = (w) => { const saves = []; w.onPut = (_key, plan) => { if (plan.stage === 'denied-unsigned') saves.push(plan.planId); }; return saves; };
+
+function restoreIssued(db, id) {
+  db.prepare("DELETE FROM agreement_create_events WHERE delivery_id IN (SELECT delivery_id FROM agreement_create_deliveries WHERE operation_id = ?)").run(id);
+  db.prepare("UPDATE agreement_create_deliveries SET state = 'issued', claimed_at = NULL WHERE operation_id = ?").run(id);
+}
 
 test('a retired answer alone keeps the wallet of a prepared plan, and the next purchase is told what is missing', async (t) => {
   const s = await retiredRequest(t), { w, id } = s, next = w.purchase();
@@ -318,7 +325,7 @@ test('a prepared request checks the direct call before saving an unfetched outco
   const called = { stage: 'key-called', requestHash: claim.requestHash, requestId: 'original',
     hash: 'd'.repeat(64), nonce: plan.nonce, referenceBlock: CLOSING };
   await w.journal.put(direct, called);
-  w.db.prepare("UPDATE requests SET state = 'issued' WHERE id = ?").run(id);
+  restoreIssued(w.db, id);
   await assert.rejects(w.retire(id), { code: 'agreement_signed_record_present' });
   assert.deepEqual([await w.planOf(id), await w.journal.get(direct), w.events(id, RELEASE)], [plan, called, []]);
 });
@@ -329,7 +336,7 @@ test('a prepared request waits for readable signed history before accepting deli
   const bytes = Buffer.from(JSON.stringify({ content: { to: 'stor-' + '0'.repeat(40), nonce: plan.nonce + 1 } }));
   await createEffectHistory({ journal: w.journal }).append({ lane: nativeWalletLaneKey(w.source.pins, plan.owner),
     artifactHash: 'a'.repeat(64), passId: 'TEST-pass', state: 'signed', bytes: bytes.toString('base64') });
-  w.db.prepare("UPDATE requests SET state = 'issued' WHERE id = ?").run(id);
+  restoreIssued(w.db, id);
   const reads = host.reads;
   await assert.rejects(w.retire(id), { code: 'agreement_signed_record_present' });
   assert.deepEqual([await w.planOf(id), w.events(id, RELEASE), host.reads, w.wallet.requests, w.node.broadcasts], [plan, [], reads, 0, 0]);
@@ -340,7 +347,7 @@ test('a saved wallet decision and the delivery proof must agree on a prepared re
   const event = { logicalAddress: claim.logicalAddress, agreementHash: claim.agreementHash, reason: 'handoff-never-signed' };
   w.ops.transition(id, operation.status, operation.status, { state: { protocol: { ...operation.state.protocol, walletAnchor: null } },
     event: RELEASE, data: event });
-  w.db.prepare("UPDATE requests SET state = 'issued' WHERE id = ?").run(id);
+  restoreIssued(w.db, id);
   await assert.rejects(w.retire(id), { code: 'agreement_anchor_unproven' });
   assert.deepEqual([await w.planOf(id), w.events(id, RELEASE), w.wallet.requests, w.node.broadcasts], [plan, [event], 0, 0]);
 });

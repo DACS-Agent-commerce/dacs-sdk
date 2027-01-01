@@ -1,6 +1,8 @@
 // The seller.json refusal class, in a module that imports nothing, so the command line can recognise it without loading the
 // config parser and what it imports.
 
+export const PROFILE_FILE_HINT = 'This installation is damaged. Reinstall the same version of the package and keep the data folder. Orders that are already paid go on after that.';
+
 /**
  * A refused seller.json or Listing: `code` says why, `field` is the key path at
  * fault ('$' for the whole document), `cause` keeps the underlying error and

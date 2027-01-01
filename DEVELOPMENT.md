@@ -50,6 +50,7 @@ src/
   canonical/         JCS + sha256 content hashing, stor- addressing, raw JSON admission
   commerce/          fixed-price protocols (x402, pay-dem, offline), x402 coordinator
   crypto/            signing seam + domain separators
+  credentials/       own-party credential views, requirements, and proof readers
   discovery/         Listing binding resolution and indexes
   filesystem/        private-permission file store helper
   identity/          Demos CCI identity records and claims

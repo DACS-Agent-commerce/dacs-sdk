@@ -488,6 +488,67 @@ describe("strict DACS-2 composite verification closure", () => {
     });
   });
 
+  async function selectorReplay(source: "proof" | "presence") {
+    const f = await fixture();
+    const short = { ...f.expectedResult.requirement, maxAge: 1 };
+    const long = { ...short, maxAge: 2 };
+    const other = "lei:5493001KJTIIGC8Y1R12";
+    const selected: CompositeBundleRequirement = {
+      requirementVersion: "1",
+      primaryClaimSelector: "domain",
+      required: source === "presence" ? [{ scheme: "domain", verificationRequired: false }] : [],
+      oneOf: [[short, long, { scheme: "lei", verificationRequired: false }]],
+    };
+    const bundle: IdentityBundle = {
+      bundleVersion: "1",
+      presentedBy: PARTY,
+      presentedAt: NOW,
+      claims: [
+        source === "proof" ? { ref: PARTY, verifiedBy: f.ref } : { ref: PARTY },
+        { ref: other },
+      ],
+      presentation: {
+        kind: "per-claim",
+        signatures: [{ ref: VERIFIER, signature: "authenticated-in-test" }],
+      },
+    };
+    const bundleHash = identityBundleHash(bundle);
+    const record = await withRecord(f.record, {
+      bundleHash,
+      requirementHash: sha256Hex(canonicalize(selected)),
+      dealSpecific: source === "proof" ? [f.ref] : [],
+    });
+    const expected: CompositeVerificationExpectations = {
+      ...f.expected,
+      bundleHash,
+      requirement: selected,
+      dealSpecific: source === "proof" ? [{ ...f.expectedResult, requirement: short }] : [],
+      presence: { bundle, sessionRecipeRegistrySnapshotHash: sha256Hex(canonicalize([f.recipe])) },
+    };
+    return (ageMs: number) => verifyCompositeVerificationRecord(record, expected, {
+      ...f.deps,
+      nowMs: () => f.result.verifiedAt + ageMs,
+      isSessionRecipeRegistrySnapshotAuthenticated: () => true,
+      verifyIdentityPresentation: () => true,
+      isPresentedClaimControlled: ({ claim }) => claim.ref === PARTY,
+    });
+  }
+
+  test("a shared primary proof qualifies through the last applicable maxAge", async () => {
+    const replay = await selectorReplay("proof");
+    await expect(replay(2_000)).resolves.toMatchObject({ status: "valid", record: { overallDecision: "pass" } });
+    await expect(replay(2_001)).resolves.toMatchObject({
+      status: "invalid",
+      code: "aggregation-mismatch",
+      detail: "record=pass; recomputed=fail",
+    });
+  });
+
+  test("a controlled primary presence claim qualifies when another scheme passes the group by presence", async () => {
+    const replay = await selectorReplay("presence");
+    await expect(replay(2_001)).resolves.toMatchObject({ status: "valid", record: { overallDecision: "pass" } });
+  });
+
   test("snapshots the composite before any asynchronous verifier callback", async () => {
     const f = await fixture();
     const wrongJob = await withRecord(f.record, {
@@ -1479,28 +1540,16 @@ describe("strict DACS-2 composite verification closure", () => {
     const f = await fixture();
     const wide = { ...requirement.required[0]!, maxAge: 3_600 };
     const expired = { ...requirement.required[0]!, maxAge: 0 };
-    const dualRequirement: CompositeBundleRequirement = {
-      requirementVersion: "1",
-      required: [wide, expired],
-    };
+    const dualRequirement: CompositeBundleRequirement = { requirementVersion: "1", required: [wide, expired] };
     const record = await withRecord(f.record, {
       requirementHash: sha256Hex(canonicalize(dualRequirement)),
       overallDecision: "fail",
     });
-    await expect(
-      verifyCompositeVerificationRecord(
-        record,
-        {
-          ...f.expected,
-          requirement: dualRequirement,
-          dealSpecific: [{ ...f.expectedResult, requirement: wide }],
-        },
-        f.deps,
-      ),
-    ).resolves.toMatchObject({
-      status: "valid",
-      record: { overallDecision: "fail" },
-    });
+    const expected = {
+      ...f.expected, requirement: dualRequirement, dealSpecific: [{ ...f.expectedResult, requirement: wide }],
+    };
+    expect(await verifyCompositeVerificationRecord(record, expected, f.deps))
+      .toMatchObject({ status: "valid", record: { overallDecision: "fail" } });
 
     let acceptanceNow = NOW;
     await expect(
@@ -1564,6 +1613,72 @@ describe("strict DACS-2 composite verification closure", () => {
       status: "invalid",
       code: "aggregation-mismatch",
     });
+  });
+
+  test.each([
+    { check: "absent", matches: undefined },
+    { check: "refusing", matches: false },
+    { check: "permissive", matches: true },
+  ])("checks signed records at and beyond maxAge with the parameter check $check", async ({ matches }) => {
+    const f = await fixture();
+    const member = { ...requirement.required[0]!, maxAge: 1, parameters: { active: true } };
+    const timed = { ...requirement, required: [member] };
+    const expected = {
+      ...f.expected, acceptedAnchoring: "in-code" as const, requirement: timed,
+      dealSpecific: [{ ...f.expectedResult, requirement: member }],
+    };
+    const parameterError = matches === true ? null : {
+      status: matches === undefined ? "unresolved" : "invalid", code: "requirement-parameters",
+    };
+    for (const [overallDecision, age, answer] of [
+      ["pass", 1_000, parameterError ?? { status: "valid", record: { overallDecision: "pass" } }],
+      ["pass", 2_000, parameterError ?? { status: "invalid", code: "verify-result-stale" }],
+      ["fail", 1_000, parameterError ?? { status: "invalid", code: "aggregation-mismatch" }],
+      ["fail", 2_000, { status: "valid", record: { overallDecision: "fail" }, dealSpecific: [f.result] }],
+    ] as const) {
+      const generatedAt = f.result.verifiedAt + age;
+      const record = await withRecord(f.record, {
+        requirementHash: sha256Hex(canonicalize(timed)), overallDecision, generatedAt,
+      });
+      let calls = 0;
+      const actual = await verifyCompositeVerificationRecord(record, expected, {
+        ...f.deps,
+        nowMs: () => generatedAt + (overallDecision === "fail" ? 1_000 : 0),
+        ...(matches === undefined ? {} : {
+          verifyRequirementParameters: () => { calls += 1; return matches; },
+        }),
+      });
+      expect(actual).toMatchObject(answer);
+      const excluded = overallDecision === "fail" && age === 2_000;
+      expect(calls).toBe(matches === undefined || excluded ? 0 : 1);
+    }
+  });
+
+  test("checks parameters only for current members of a shared result in a failed record", async () => {
+    const f = await fixture();
+    const short = { ...requirement.required[0]!, maxAge: 1, parameters: { active: true } };
+    const long = { ...short, maxAge: 7_200 };
+    const timed = { ...requirement, required: [short, long] };
+    for (const [age, checked] of [[2_000, [long.maxAge]], [3_600_001, []]] as const) {
+      const generatedAt = f.result.verifiedAt + age;
+      const record = await withRecord(f.record, {
+        requirementHash: sha256Hex(canonicalize(timed)), overallDecision: "fail", generatedAt,
+      });
+      const calls: number[] = [];
+      const actual = await verifyCompositeVerificationRecord(record, {
+        ...f.expected, acceptedAnchoring: "in-code", requirement: timed,
+        dealSpecific: [{ ...f.expectedResult, requirement: short }],
+      }, {
+        ...f.deps,
+        nowMs: () => generatedAt,
+        verifyRequirementParameters: ({ expected }) => {
+          calls.push(expected.requirement.maxAge!);
+          return true;
+        },
+      });
+      expect(calls).toEqual(checked);
+      expect(actual).toMatchObject({ status: "valid", record: { overallDecision: "fail" } });
+    }
   });
 
   test("requires exact re-verification of ClaimRequirement parameters", async () => {
@@ -1730,14 +1845,7 @@ describe("strict DACS-2 composite verification closure", () => {
   test("supplementary signals and warnings are preserved but cannot elevate", async () => {
     const f = await fixture();
     const advisory = await withRecord(f.record, {
-      supplementary: [
-        {
-          source: "dacs-5",
-          signalType: "completion-rate",
-          value: 0,
-          observedAt: NOW,
-        },
-      ],
+      supplementary: [{ source: "dacs-5", signalType: "completion-rate", value: 0, observedAt: NOW }],
       warnings: [
         {
           claimRef: PARTY,
@@ -1746,9 +1854,13 @@ describe("strict DACS-2 composite verification closure", () => {
         },
       ],
     });
-    await expect(
-      verifyCompositeVerificationRecord(advisory, f.expected, f.deps),
-    ).resolves.toMatchObject({ status: "valid" });
+    expect(await verifyCompositeVerificationRecord(advisory, f.expected, f.deps)).toMatchObject({ status: "valid" });
+    const large = await withRecord(advisory, {
+      supplementary: [{ ...advisory.supplementary[0]!, value: "x".repeat(1_048_576) }],
+    });
+    expect(await verifyCompositeVerificationRecord(large, f.expected, f.deps)).toMatchObject({ status: "valid" });
+    expect(await verifyCompositeVerificationRecord(large, { ...f.expected, acceptedAnchoring: "in-code" }, f.deps))
+      .toMatchObject({ status: "invalid", code: "record-shape" });
 
     const failed = await withResult(f.result, { decision: "fail" });
     const failedRef = {
@@ -1936,7 +2048,7 @@ describe("implicit recipe selection policy", () => {
     const pin1 = f.expectedResult.requirement, pin2 = { ...pin1, recipeVersion: 2 };
     const implicit = { scheme: "domain", verificationRequired: true };
     const requirement: CompositeBundleRequirement = { requirementVersion: "1", required: [implicit], oneOf: [[pin1, pin2]] };
-    const result2 = await withResult(f.result, { recipeVersion: 2, decision: "error" });
+    const result2 = await withResult(f.result, { recipeVersion: 2, decision: "error", verifiedAt: NOW });
     const ref2: VerifyResultRef = { anchor: { kind: "storage-program", locator: "stor:current-error" }, recipeVersion: 2, contentHash: contentHash({ ...result2 }) };
     f.resolved.set(ref2.anchor.locator, { encoding: "canonical-json", value: { ...result2 } });
     const { signature, ...unsignedRecipe } = f.recipe;
@@ -1949,6 +2061,17 @@ describe("implicit recipe selection policy", () => {
     const record = await withRecord(f.record, { requirementHash: sha256Hex(canonicalize(requirement)), dealSpecific: [f.ref, ref2], overallDecision: "error" });
     expect(await verifyCompositeVerificationRecord(record, expected, deps)).toMatchObject({ status: "valid" });
     expect(await verifyCompositeVerificationRecord(await withRecord(record, { overallDecision: "fail" }), expected, deps)).toMatchObject({ status: "invalid", code: "aggregation-mismatch" });
+
+    // Both pins project onto the same member. Only the error is current.
+    const timed = { ...requirement, required: [{ ...implicit, maxAge: 0 }] };
+    const mixed = await withRecord(record, { requirementHash: sha256Hex(canonicalize(timed)) });
+    const check = { ...expected, requirement: timed };
+    const both = { ...deps, isImplicitRecipeVersionSelected: () => true };
+    expect(await verifyCompositeVerificationRecord(mixed, check, both)).toMatchObject({
+      status: "invalid", code: "aggregation-mismatch", detail: "record=error; recomputed=fail",
+    });
+    expect(await verifyCompositeVerificationRecord(mixed, { ...check, acceptedAnchoring: "in-code" }, both))
+      .toMatchObject({ status: "valid" });
   });
   for (const decision of ["error", "indeterminate"] as const) {
     test(`stale ${decision} is excluded from a required implicit member`, async () => {

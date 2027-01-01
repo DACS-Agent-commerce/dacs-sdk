@@ -28,6 +28,7 @@ export function walletLaneKey(lane) {
 }
 
 /** Returns whether `key` is the journal key of a wallet lane. */
+export const walletLaneTarget = key => isWalletLaneKey(key) ? JSON.parse(key.slice(WALLET_PREFIX.length))[3] : null;
 export const isWalletLaneKey = (key) => key.startsWith(WALLET_PREFIX);
 
 /**

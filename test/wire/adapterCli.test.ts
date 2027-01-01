@@ -1,3 +1,6 @@
+import { adapterPath, phaseOneWire } from "./revisionCases.js";
+import { TESTNET_PROFILE_TP1 } from "../../src/wire/index.js";
+import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,7 +16,8 @@ const dirs: string[] = [];
 const scratch = () => { const dir = mkdtempSync(join(tmpdir(), "wire-adapter-cli-")); dirs.push(dir); return dir; };
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 const run = (out: string, fixtures = fixtureDir) => spawnSync(process.execPath,
-  [resolve("scripts/wire/adapt-tp1-revision-fixture.mjs"), "--sdk-dist", resolve("dist"), "--fixtures", fixtures, "--out", out],
+  [...(phaseOneWire ? ["--import", new URL("./privateProfile.mjs", import.meta.url).href] : []),
+    fileURLToPath(adapterPath), "--sdk-dist", resolve("dist"), "--fixtures", fixtures, "--out", out],
   { encoding: "utf8", timeout: 30_000 });
 const read = (path: string): unknown => JSON.parse(readFileSync(path, "utf8"));
 const decode = (header: string) => captureRecord(JSON.parse(Buffer.from(header, "base64url").toString("utf8")) as unknown);
@@ -37,13 +41,14 @@ it("generates a signed revision adaptation and refuses a repeat without changing
   }
   const undo = (value: unknown): unknown => typeof value === "string" ? restore.get(value) ?? value
     : Array.isArray(value) ? value.map(undo) : value && typeof value === "object"
-      ? Object.fromEntries(Object.entries(value).filter(([key]) => key !== "revision").map(([key, v]) => [key, key === "requestHash" ? null : undo(v)])) : value;
+      ? Object.fromEntries(Object.entries(value).filter(([key]) => key !== "revision" && (!phaseOneWire || (key !== "modules" && key !== "recordWrites"))).map(([key, v]) => [key, key === "requestHash" ? null : undo(v)])) : value;
   const verify = (payload: unknown, signature: unknown, claim: string, domain: string, fixed = false) => {
     expect(verifyEd25519(Buffer.from(fixed ? "x" : domain + canonicalize(payload)), envelopeSignatureBytes(signature), claim.slice(-64))).toBe(true);
   };
   const header = (text: string, oldText: string, signer: string, fixed = false) => {
     const envelope = decode(text), old = decode(oldText), payload = captureRecord(envelope.payload);
-    expect(captureRecord(payload.profile).revision).toBe("TP-1");
+    if (phaseOneWire) expect(captureRecord(payload.profile)).toMatchObject({ revision: TESTNET_PROFILE_TP1.revision, modules: TESTNET_PROFILE_TP1.tuple, recordWrites: TESTNET_PROFILE_TP1.recordWrites });
+    else expect(captureRecord(payload.profile).revision).toBe("TP-1");
     expect(undo(payload)).toEqual(undo(old.payload));
     const domain = payload.kind === "response" ? domains.response : domains.request;
     verify(payload, envelope.signature, signer, domain, fixed);

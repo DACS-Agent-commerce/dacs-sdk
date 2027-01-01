@@ -10,7 +10,8 @@
 // readback-only answers are unavailable, with their class and cause kept.
 import { checkSellerAnswer, isPaymentOrLaterRoute } from './seller-answer-text.mjs';
 import { isIP } from 'node:net';
-import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_RESUME_HEADER, DACS_SELLER_SESSION_PATHS, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
+import { peerCode, peerRefusalText } from '@kynesyslabs/dacs/ingress/v1';
+import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_RESUME_HEADER, DACS_SELLER_SESSION_PATHS, TP1_PROFILE_REVISION, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { activeRig } from '../util/network-selection.mjs';
 import { settleOnAbort } from '../util/http.mjs';
 import { isDacsPublicAddressV1, RawJsonAdmissionError } from '@kynesyslabs/dacs';
@@ -92,7 +93,7 @@ const SESSION_REQUEST_ROW = Object.freeze({ durable: true, bootstrap: false, ret
 /**
  * Policy for the admitted seller routes, keyed by exact path: the ten signed routes, and the four session routes
  * (`POST`, durable, one request body limit). The table has no prototype, so only its own rows are found; unknown
- * routes have no durable identity.
+ * routes have no durable identity. The Phase 1 revision also lists the replies route.
  */
 export const SELLER_REQUEST_POLICY = Object.freeze(Object.assign(Object.create(null), Object.fromEntries([
   [DACS_SELLER_HTTP_PATHS.context, true, true, false, 240000],
@@ -106,7 +107,10 @@ export const SELLER_REQUEST_POLICY = Object.freeze(Object.assign(Object.create(n
   [DACS_SELLER_HTTP_PATHS.state, false, false, false, 15000],
   [DACS_SELLER_HTTP_PATHS.bundleBuyerCopy, false, false, false, 15000],
 ].map(([path, durable, bootstrap, retained, timeoutMs]) => [path, Object.freeze({ durable, bootstrap, retained, timeoutMs })])),
-Object.fromEntries(Object.values(DACS_SELLER_SESSION_PATHS).map((path) => [path, SESSION_REQUEST_ROW]))));
+Object.fromEntries(Object.values(DACS_SELLER_SESSION_PATHS).filter((path) => TP1_PROFILE_REVISION !== 'TP-1' || path !== DACS_SELLER_SESSION_PATHS.replies)
+  .map((path) => [path, SESSION_REQUEST_ROW]))));
+/** The policy row of a route, or undefined. Only a two-sided purchase asks the replies route, so its row is found here in every build. */
+export const sellerRequestPolicy = (path) => SELLER_REQUEST_POLICY[path] ?? (path === DACS_SELLER_SESSION_PATHS.replies ? SESSION_REQUEST_ROW : undefined);
 const SELLER_MAX_TIMEOUT_MS = 300000;
 const SELLER_CLOCK = Object.freeze({ now: () => performance.now() });
 // A refusal raised by the request records (stale row, purchase no longer authorizing): not a seller answer.
@@ -133,16 +137,19 @@ const KEPT_STOP_CAUSES = new Set([EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED]
 const stopCauses = new WeakMap();
 
 // Result and progress answers are returned; a definite answer is a refusal; every other class leaves the outcome unknown.
-function answerOrError(verdict, answer, status, path) {
-  const { answerClass, code } = verdict;
+function answerOrError(verdict, answer, status, path, partyCheck) {
+  const { answerClass } = verdict;
   if (answerClass === RESULT || answerClass === PROGRESS) return answer;
+  const code = partyCheck === 'two-sided' && verdict.code !== undefined ? peerCode(verdict.code) : verdict.code;
   if (answerClass === DEFINITE || answerClass === FAILED_BOOTSTRAP) {
     const refusalCode = code ?? (answerClass === FAILED_BOOTSTRAP && status === 429 ? 'seller_rate_limited' : `http_${status}`);
+    if (partyCheck === 'two-sided') throw new SellerRefusedError(refusalCode, peerRefusalText(refusalCode), status, answerClass);
+    // An ordinary order keeps the seller's own bounded message and cause, as in Phase 0.
     const refusal = new SellerRefusedError(refusalCode, typeof answer.message === 'string' ? answer.message.slice(0, 200) : refusalCode, status, answerClass);
     if (typeof answer.cause === 'string') refusal.cause = answer.cause.slice(0, 240);
     throw refusal;
   }
-  const unavailable = new SellerUnavailableError(code === SELLER_EFFECT_UNRESOLVED ? SELLER_OPERATOR_MESSAGE : UNAVAILABLE_ANSWER_MESSAGE, statusCause(status), verdict);
+  const unavailable = new SellerUnavailableError(code === SELLER_EFFECT_UNRESOLVED ? SELLER_OPERATOR_MESSAGE : UNAVAILABLE_ANSWER_MESSAGE, statusCause(status), partyCheck === 'two-sided' ? { answerClass, code } : verdict);
   const commitment = path === DACS_SELLER_HTTP_PATHS.commitments || path === DACS_SELLER_HTTP_PATHS.commitmentSignature;
   const cause = commitment ? verdict.cause : answer.cause;
   if (answerClass === SUSPENDED && code === 'seller_stopped' && KEPT_STOP_CAUSES.has(cause)) stopCauses.set(unavailable, cause);
@@ -376,7 +383,7 @@ export function createSellerHttpsClient(options) {
       phase = 'classified';
       // Provenance and request kind come only from the adapter's own record of this request, never from the answer or a caller.
       const verdict = classifySellerAnswer({ status: response.status, signed: true, body: answer }, { path, dispatched: true, continuation: attempt?.continuation ?? false, newPurchase: attempt?.newPurchase ?? false });
-      return { body: answerOrError(verdict, answer, response.status, path), answerClass: verdict.answerClass };
+      return { body: answerOrError(verdict, answer, response.status, path, attempt?.partyCheck), answerClass: verdict.answerClass };
     } catch (error) {
       try { endDispatch(dispatched ? DISPATCH_STATE.UNKNOWN : DISPATCH_STATE.WITHHELD); } catch { /* a failed end write leaves the start row: possibly dispatched */ }
       if (recordRefusals.has(error)) throw error;

@@ -4,7 +4,7 @@
 // keys, one-use challenges and approvals are enforced by UNIQUE constraints and
 // survive process restarts.
 import { DatabaseSync } from 'node:sqlite';
-import { PURCHASE_STATE_SCHEMA } from '../../src/purchase-state-schema.mjs';
+import { PURCHASE_STATE_SCHEMA, TWO_SIDED_PURCHASE_SCHEMA } from '../../src/purchase-state-schema.mjs';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { createSqlitePurchaseStore } from '../../src/seams/purchase-store-not-wired.mjs';
@@ -14,7 +14,6 @@ import { createSqlitePurchaseStore } from '../../src/seams/purchase-store-not-wi
 const SCHEMA_VERSION = 2;
 
 const MIGRATIONS = [
-  PURCHASE_STATE_SCHEMA,
   `CREATE TABLE IF NOT EXISTS meta (
      key TEXT PRIMARY KEY,
      value TEXT NOT NULL
@@ -65,13 +64,15 @@ const MIGRATIONS = [
    )`,
 ];
 
-export function openDatabase(path) {
+/** An ordinary buyer's database; with `twoSided` it holds the tables of the two-sided checks too. */
+export function openDatabase(path, { twoSided = false } = {}) {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(path);
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA synchronous = FULL');
   db.exec('PRAGMA foreign_keys = ON');
   db.exec('PRAGMA busy_timeout = 5000');
+  db.exec(twoSided ? TWO_SIDED_PURCHASE_SCHEMA : PURCHASE_STATE_SCHEMA);
   for (const statement of MIGRATIONS) db.exec(statement);
   const row = db.prepare('SELECT value FROM meta WHERE key = ?').get('schema_version');
   if (!row) {

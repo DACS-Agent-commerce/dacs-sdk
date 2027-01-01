@@ -24,13 +24,19 @@ const { createListingVerifier } = await import(OPEN_VERIFIER);
  */
 export function listingOnNode(seller, now, { listingId = 'TEST-listing' } = {}) {
   const listing = fixtureListing(seller, { listingId, now });
+  return { ...storedListingOnNode(listing, seller.address, now),
+    changedListing: fixtureListing(seller, { listingId, now, title: 'TEST changed' }) };
+}
+
+export function storedListingOnNode(listing, owner, now) {
+  const { listingId } = listing;
   const node = { answers: [], answer: null, reads: 0, listed: true, now };
   const summary = summaryFor(listing, fixtureLocator(listingId), { observedAt: now });
   const directory = createDirectoryClient({ origin: 'https://directory.example.test', fetchImpl: async (url) => Response.json(
     !new URL(url).pathname.endsWith('/listings') ? listing : node.listed ? { listings: [summary], total: 1 } : { listings: [], total: 0 }) });
-  const stored = (change = {}) => () => Response.json({ success: true, data: listing, owner: seller.address, programName: listingId, ...change });
+  const stored = (change = {}) => () => Response.json({ success: true, data: listing, owner, programName: listingId, ...change });
   const chain = createDemosChainReader({ rpcUrl: 'https://rpc.example.test', network: 'testnet',
     fetchImpl: async () => { node.reads += 1; return (node.answers.shift() ?? node.answer ?? stored())(); } });
-  return { node, stored, listing, contentHash: contentHash(listing), changedListing: fixtureListing(seller, { listingId, now, title: 'TEST changed' }),
+  return { node, stored, listing, contentHash: contentHash(listing),
     verify: createListingVerifier({ directory, chain, now: () => node.now }).verify };
 }

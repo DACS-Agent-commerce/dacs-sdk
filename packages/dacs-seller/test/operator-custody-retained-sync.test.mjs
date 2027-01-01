@@ -75,7 +75,7 @@ for (const role of ROLES) {
     await bootstrap();
     state.events.length = 0;
     assert.equal(await openRole(role), `addr-testmnemonic${role}`);
-    assert.ok(state.events.includes(`sync ${join(directory, walletName(role))}`));
+    for (const path of [join(directory, walletName(role)), directory]) assert.ok(state.events.includes(`sync ${path}`), path);
   });
 
   test(`opening a retained ${role} wallet refuses when its record cannot be synced`, async (t) => {
@@ -87,6 +87,18 @@ for (const role of ROLES) {
     state.filesystemError = failure;
     state.failSync = candidate => candidate === path;
     await assert.rejects(openRole(role), error => error.cause === failure);
+  });
+
+  test(`opening a retained ${role} wallet refuses when its directory cannot be synced`, async (t) => {
+    const { bootstrap, openRole, state, directory } = await fixture(t);
+    await writeLegacyPair(directory);
+    await bootstrap();
+    const failure = Object.assign(new Error('TEST directory sync refused'), { code: 'EIO' });
+    state.filesystemError = failure;
+    state.failSync = candidate => candidate === directory;
+    await assert.rejects(openRole(role), error => error === failure || error.cause === failure);
+    state.failSync = null;
+    assert.equal(await openRole(role), `addr-testmnemonic${role}`);
   });
 
   test(`publish-race winner ${role} wallet record is synced before bootstrap returns it`, async (t) => {
@@ -172,3 +184,18 @@ for (const [name, access] of [['wallets', run => run.custody.bootstrapTestWallet
     assert.ok(run.state.events.includes(`sync ${higher}`));
   });
 }
+
+test('an oversized operator secret is refused before it is read or synced', async (t) => {
+  const { secret, state, directory } = await fixture(t);
+  const path = join(directory, SECRET), limit = 64 * 1024;
+  await secret();
+  const record = await readFile(path, 'utf8');
+  await writeFile(path, record.padEnd(limit, ' '));
+  assert.equal(typeof await secret(), 'string', 'a record at the limit is accepted');
+  const content = record.padEnd(limit + 1, ' ');
+  await writeFile(path, content);
+  state.events.length = 0;
+  await assert.rejects(secret(), /operator secret record is larger than 65536 bytes/);
+  assert.equal(state.events.some((event) => event === `sync ${path}`), false);
+  assert.equal(await readFile(path, 'utf8'), content);
+});

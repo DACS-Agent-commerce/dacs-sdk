@@ -72,7 +72,10 @@
 //    before any signature. The receipt's writer is not compared with the
 //    record's signer: the Standard does not tie them (SR2-5 binds the writer
 //    the receipt names, not the record's verifier).
-import { ARTIFACT_SEPARATORS, admitRawJson, canonicalDemosAgentPublicKey, sameCanonicalClaimIdentity, canonicalize, checkListingRevocation, compositeVerificationAddress, contentHash, ed25519Verify, identityBundleHash, isAnchorReceipt, isCanonicalBase64Url, isCompositeVerificationRecord, isDurableSessionRecipeRegistrySnapshot, isIdentityBundle, publicKeyFromRaw, resolveRecipe as authenticatePinnedRecipe, SELLER_FULFILMENT_VET_MODES, selectDurableSessionRecipe, signedBytes, verifyCompositeVerificationRecord } from '@kynesyslabs/dacs';
+import { admitRawJson, canonicalDemosAgentPublicKey, sameCanonicalClaimIdentity, canonicalize, checkListingRevocation, compositeVerificationAddress, contentHash, ed25519Verify, identityBundleHash, isAnchorReceipt, isCanonicalBase64Url, isCompositeVerificationRecord, isDurableSessionRecipeRegistrySnapshot, isIdentityBundle, publicKeyFromRaw, resolveRecipe as authenticatePinnedRecipe, SELLER_FULFILMENT_VET_MODES, selectDurableSessionRecipe, verifyCompositeVerificationRecord } from '@kynesyslabs/dacs';
+import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
+import { activeRig } from '@kynesyslabs/dacs/rig';
+import { TESTNET_PROFILE_TP1, isTp1WireProfile, savedOrderKind } from '@kynesyslabs/dacs/wire';
 import { verifyComponent } from './listing.mjs';
 import { claimIdentityMatcher, isCanonicalEd25519Signature, isSmallOrderPublicKey } from './demos-claims.mjs';
 
@@ -80,8 +83,30 @@ import { claimIdentityMatcher, isCanonicalEd25519Signature, isSmallOrderPublicKe
 // Standard's JID-1 candidate tuple at standardRevision, spec/PROFILE.md).
 export const SELLER_PROFILE = Object.freeze({
   standardRevision: 'd45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20',
-  documentVersions: Object.freeze({ CORE: '0.3', 'DACS-1': '0.7', 'DACS-2': '0.6', 'DACS-3': '0.5', 'DACS-4': '0.8', 'DACS-5': '0.5' }),
+  documentVersions: TESTNET_PROFILE_TP1.tuple,
 });
+const OWN_PROFILE = Object.freeze({ id: TESTNET_PROFILE_TP1.id, revision: TESTNET_PROFILE_TP1.revision, base: TESTNET_PROFILE_TP1.base.commit, chainIdentity: TESTNET_PROFILE_TP1.network.identityRecord.chainIdentity, pinVersion: TESTNET_PROFILE_TP1.network.identityRecord.pinVersion, ...(TESTNET_PROFILE_TP1.revision === 'TP-1' ? {} : { modules: TESTNET_PROFILE_TP1.tuple, recordWrites: TESTNET_PROFILE_TP1.recordWrites }) });
+// The same profile on the network this process runs on: a private profile names its own chain and record, read at each use.
+function ownProfile() {
+  const record = activeRig()?.record;
+  return record ? { ...OWN_PROFILE, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion } : OWN_PROFILE;
+}
+
+// Select the additional checks from the stored tuple alone. A partial tuple
+// must never turn into an order without a profile. Authorization stays with the gate.
+export function twoSidedProfile(profile) {
+  if (profile === undefined) return false;
+  if (isTp1WireProfile(profile) && profile.id === OWN_PROFILE.id && Object.hasOwn(profile, 'modules')) return true;
+  if (savedOrderKind(profile, ownProfile()) !== 'ordinary') throw new TypeError('invalid saved purchase profile');
+  return false;
+}
+
+// Whether neither the seller's saved order nor its kept profile names a two-sided purchase. An unreadable profile is no such answer.
+export function ordinaryOrder(session, readProfile) {
+  if (!session || Object.hasOwn(session, 'twoSidedProfile') || Object.hasOwn(session, 'proofStart')) return false;
+  try { return !twoSidedProfile(readProfile()); } catch { return false; }
+}
+
 // The most revocation surfaces one reading may name.
 export const MAX_REVOCATION_SURFACES = 16;
 // CORE SN-4: how long an issued presentation challenge can be presented.
@@ -102,6 +127,7 @@ const ADMITTED_KEYS = ['disposition', 'jobId', 'buyer', 'buyerBundleHash', 'list
 // presentation is its challenger), so it is not compared with this session's.
 export function sellerSessionPresentationProblem(bundle, listingIdentity) {
   if (same(bundle, listingIdentity)) return null;
+  // Also checked inside identityPresentationValid; kept here to guard the comparison below and keep this message.
   if (!isIdentityBundle(bundle)) return 'the seller bundle is not an IdentityBundle';
   const fixed = ({ presentedAt: _at, sessionNonce: _nonce, presentation: _presentation, ...rest }) => rest;
   if (!same(fixed(bundle), fixed(listingIdentity))) return 'the seller bundle is not a presentation of the Listing identity';
@@ -127,11 +153,14 @@ export function sellerBundleProblem(bundle, listingIdentity, vetMode) {
 // DACS-1 BP-4 for a per-claim presentation: whether the presenter signed the
 // bundle's hash. Never throws on a bundle that has no such presentation.
 export function identityPresentationValid(bundle, bundleHash) {
-  const isPresenter = claimIdentityMatcher(bundle?.presentedBy);
+  const input = signingBytesFor(bundle, 'IdentityBundle', isIdentityBundle);
+  if (!input.ok || input.value.recordHash !== bundleHash) return false;
+  bundle = input.value.record;
+  const isPresenter = claimIdentityMatcher(bundle.presentedBy);
   const proof = bundle?.presentation?.kind === 'per-claim' && Array.isArray(bundle.presentation.signatures)
     && bundle.presentation.signatures.find((entry) => isPresenter(entry?.ref));
   return Boolean(proof && typeof proof.signature === 'string' && proof.signature.length === 86 && isCanonicalBase64Url(proof.signature) && verifyComponent({
-    signedBytes: Buffer.from(`dacs-bundle-presentation:v1:${bundleHash}`, 'utf8'),
+    signedBytes: input.value.bytes,
     signature: { algorithm: 'ed25519', signer: bundle.presentedBy, value: proof.signature },
   }));
 }
@@ -149,15 +178,17 @@ export function sessionAdmissionConfig(value) {
 }
 
 // The reason a session admission answer does not admit this exact session, or null.
-export function sessionAdmissionProblem(answer, { jobId, buyer, buyerBundleHash, seller, listingPin }) {
+export function sessionAdmissionProblem(answer, { jobId, buyer, buyerBundleHash, seller, listingPin, purchaseProfile }) {
   if (!exactKeys(answer, ADMITTED_KEYS) || answer.disposition !== 'admitted') return 'the session is not admitted';
   if (answer.jobId !== jobId || answer.buyer !== buyer || answer.buyerBundleHash !== buyerBundleHash || !same(answer.listingPin, listingPin)) return 'the admission names another job, buyer, bundle or Listing';
+  const expected = purchaseProfile === undefined ? SELLER_PROFILE : savedOrderKind(purchaseProfile, ownProfile()) !== 'unreadable' ? { standardRevision: purchaseProfile.base, documentVersions: purchaseProfile.modules ?? SELLER_PROFILE.documentVersions } : null;
+  if (!expected) return 'the purchase profile is not active or kept here';
   const participants = answer.participants;
   if (!Array.isArray(participants) || participants.length !== 2) return 'the profile admission does not name exactly the buyer and the seller';
   for (const [role, claim] of [['buyer', buyer], ['seller', seller]]) {
     const entries = participants.filter((entry) => entry?.role === role);
     if (entries.length !== 1 || !exactKeys(entries[0], ['role', 'claim', 'standardRevision', 'documentVersions']) || entries[0].claim !== claim) return `the profile admission does not name the ${role} once`;
-    if (entries[0].standardRevision !== SELLER_PROFILE.standardRevision || !same(entries[0].documentVersions, SELLER_PROFILE.documentVersions)) return `the ${role} is not configured for this exact profile`;
+    if (entries[0].standardRevision !== expected.standardRevision || !same(entries[0].documentVersions, expected.documentVersions)) return `the ${role} is not configured for this exact profile`;
   }
   return null;
 }
@@ -427,9 +458,9 @@ function vetEvidenceContent(reply, resultContent = false) {
       let decoded;
       try { decoded = boundedAdmissionValue(admitRawJson(value, { maxBytes: REVOCATION_READ_LIMITS.maxBytes }), REVOCATION_READ_LIMITS); }
       catch (error) {
-        // Only a byte bound says the evidence source could not answer; every
-        // other admission failure is a deterministic malformed document.
-        if (error instanceof RangeError || error?.code === 'BYTE-LIMIT-EXCEEDED') throw error;
+        // Only a reply limit says the evidence source could not answer; every other admission failure is a deterministic malformed
+        // document. The byte limit was already checked on the whole reply, which is longer than the bytes it encodes.
+        if (error instanceof RangeError) throw error;
         throw malformedEvidence(`the Vet evidence content reply is malformed: ${String(error?.message ?? error).slice(0, 120)}`);
       }
       if (object(decoded)) return { encoding: 'canonical-json', value: decoded };
@@ -508,14 +539,9 @@ const operatorRecipeJobs = new WeakSet();
 // later records must use that same authority. String pins cannot establish
 // durable snapshot authority. Recovered snapshots match by authenticated hash.
 export async function vetRecordProblem(record, { ref, jobId, role, party, bundleHash, verifier, vetMode, invocation, now, evidence, presence, sessionSnapshot, sessionRegistryPins }) {
-  if (!isCompositeVerificationRecord(record)) return 'the Vet reference names no CompositeVerificationRecord';
-  if (contentHash(record) !== ref?.contentHash) return 'the Vet record does not hash to its reference';
-  if (record.jobId !== jobId || record.evaluatedParty !== party || record.bundleHash !== bundleHash) return 'the Vet record evaluates another job, party or bundle';
-  if (!sameCanonicalClaimIdentity(record.signature.signer, verifier) || (ref.signer !== undefined && !sameCanonicalClaimIdentity(ref.signer, verifier)) || !isCanonicalBase64Url(record.signature.value)
-      || !verifyComponent({ signedBytes: signedBytes(ARTIFACT_SEPARATORS.CompositeVerificationRecord, contentHash(record)), signature: record.signature })) {
-    return isOrchestratorVetMode(vetMode) && role === 'seller' ? 'the Vet record is not signed by the seller as orchestrator verifier' : 'the Vet record is not signed by its counterparty verifier';
-  }
-  if (record.overallDecision !== 'pass') return `the Vet decision is ${record.overallDecision}`;
+  const checked = vetRecordBinding(record, { ref, jobId, role, party, bundleHash, verifier, vetMode });
+  if (typeof checked === 'string') return checked;
+  record = checked;
   if (!object(invocation)) return 'the Vet record has no requirement invocation';
   const presenceOnly = hasPresenceOnlyClaim(invocation.requirement);
   const pins = sessionRegistryPins ?? [];
@@ -581,4 +607,19 @@ export async function vetRecordProblem(record, { ref, jobId, role, party, bundle
     operatorRecipeJobs.add(pins);
   }
   return null;
+}
+
+/** Check the signed record before either registry's strict replay. */
+export function vetRecordBinding(record, { ref, jobId, role, party, bundleHash, verifier, vetMode }) {
+  const input = signingBytesFor(record, 'CompositeVerificationRecord', isCompositeVerificationRecord);
+  if (!input.ok) return 'the Vet reference names no CompositeVerificationRecord';
+  record = input.value.record;
+  if (contentHash(record) !== ref?.contentHash) return 'the Vet record does not hash to its reference';
+  if (record.jobId !== jobId || record.evaluatedParty !== party || record.bundleHash !== bundleHash) return 'the Vet record evaluates another job, party or bundle';
+  if (!sameCanonicalClaimIdentity(record.signature.signer, verifier) || (ref.signer !== undefined && !sameCanonicalClaimIdentity(ref.signer, verifier)) || !isCanonicalBase64Url(record.signature.value)
+      || !verifyComponent({ signedBytes: input.value.bytes, signature: record.signature })) {
+    return isOrchestratorVetMode(vetMode) && role === 'seller' ? 'the Vet record is not signed by the seller as orchestrator verifier' : 'the Vet record is not signed by its counterparty verifier';
+  }
+  if (record.overallDecision !== 'pass') return `the Vet decision is ${record.overallDecision}`;
+  return record;
 }

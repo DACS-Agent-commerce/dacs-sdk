@@ -77,7 +77,7 @@ describe("shell evidence validation", () => {
       expect(result.status, `${name}: ${JSON.stringify(text)}`).not.toBe(0);
       expect(result.stderr).toContain(name);
     }
-  });
+  }, 30_000); // Six compositions, each several processes: more than the 5 s default on a loaded machine.
   it("writes explicit completion only after composing all required evidence", () => {
     const result = compose(); expect(result.status, result.stderr).toBe(0); expect(result.summary.complete).toBe(true);
   });

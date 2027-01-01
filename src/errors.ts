@@ -63,6 +63,7 @@ const codeCategory = {
   "job.id_timestamp_invalid": "permanent",
   "key.public_key_length_invalid": "permanent",
   "key.seed_length_invalid": "permanent",
+  "listing.identity_session_nonce": "permanent",
   "payment.amount_nonpositive": "permanent",
   "payment.amount_precision_exceeded": "permanent",
   "rfq.transcript_invalid": "permanent",
@@ -82,6 +83,8 @@ const codeCategory = {
   "signature.signer_inputs_mutated": "permanent",
   "signature.signer_output_invalid": "permanent",
   "substrate.signature_domain_required": "substrate",
+  "vet.record_changed": "permanent",
+  "vet.signature_unresolved": "transient",
 } as const satisfies Record<string, FaultCategory>;
 
 /** A code from the catalog. */

@@ -25,6 +25,9 @@ import { hostBuyer } from './helpers/host-context-client.mjs';
 import * as core from '@kynesyslabs/dacs';
 import {sellerApi as seller}from './helpers/seller-internal-api.mjs';
 import { createDemDeliveryContext } from '../src/dacs/dem-delivery-context-consumer.mjs';
+import { journalStore, reserveEffect } from '../../../dist/wire/journal.js';
+import { completeWireEffect } from '@kynesyslabs/dacs/wire';
+import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { KIT_TP1_VET_MODE } from '../src/host.mjs';
 import { createNativeDemDeliveryCapability, deadRefusedCreate, isDeadRefusedCreate, provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
 import { createNativePaymentEvidenceConsumer, NATIVE_PAYMENT_EVIDENCE } from '../src/dacs/native-payment-evidence-consumer.mjs';
@@ -800,7 +803,7 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
   const overtakeWallet = () => node.create(sellerKey, { logicalAddress: 'dacs4:TEST-other-write', artifact: { TEST: 'another write of the seller wallet' }, artifactKind: 'TEST-other' });
   // The running host agent's own view of a job's session, read with the host still serving.
   const liveDurableSession = (jobId) => hostAgent.durableSessionOf(jobId);
-  return { node, effects, faults, hostFetch, purchase, restart, restartWallet, passConfirmationWait, replaceWallet, replaceDeliveryWallet, openDeliveryJournal, overtakeWallet, deliveryWallet: () => deliveryJournalWallet, retainedSession, liveDurableSession, crashMidClaim, cutClaim, endFinishCut, beforeRetry: retrySeam.beforeRetry, startShipped, evidenceConsumer, openJournal, walletJournal: () => journal,
+  return { wire: () => hostWire, node, effects, faults, hostFetch, purchase, restart, restartWallet, passConfirmationWait, replaceWallet, replaceDeliveryWallet, openDeliveryJournal, overtakeWallet, deliveryWallet: () => deliveryJournalWallet, retainedSession, liveDurableSession, crashMidClaim, cutClaim, endFinishCut, beforeRetry: retrySeam.beforeRetry, startShipped, evidenceConsumer, openJournal, walletJournal: () => journal,
     host: () => host, capabilities, dataDirectory, loseJobLock, contestSettlementOf, createsAt, signedCreate, writtenAt, sellerKey, buyerKey, listing, rails, otherRail: () => railSteward().railAuthority(), agentFor, signedClaim, refreshPayment, wireState, advance, editRetainedSession,
     unguardedCapability: () => deliveryCapability(false), useGuardedDelivery: (guarded) => { guardedStart = guarded; },
     useDeliveryJournal: (on) => { journalInUse = on; } };
@@ -809,7 +812,7 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
 const paymentAddress = (p) => core.paymentEvidenceAddress(p.jobId, p.payout.railId, p.payout.phaseIndex);
 const shown = (answer) => JSON.stringify(answer);
 
-hostJobCapacityTests(world);
+hostJobCapacityTests(world, { twoSided: false });
 
 // A host must refuse presence before any Agreement signature or payment effect.
 for (const placement of ['required', 'oneOf']) {
@@ -873,6 +876,7 @@ test('the host takes a native payment to anchored, read-back payment evidence an
   const answer = await p.claim(tx);
   assert.equal(answer.status, 'payment-evidenced', shown(answer));
   assert.equal(answer.evidenceAddress, address);
+  assert.deepEqual([answer.finality, Object.hasOwn(answer, 'anchorAttempt')], ['one-node-included-view-not-independent', false]);
   assertDeliveryStage(answer,w);
   // The evidence CREATE reads back as this payment's seller-signed SettlementEvidence.
   const read = await w.node.reader.read(address, { expectedWriter: w.sellerKey.claim, expectedArtifactKind: 'SettlementEvidence', signedProjection: answer.signedProjection });
@@ -1762,7 +1766,7 @@ for (const throws of [false, true]) test(`a claim on another job made after the 
     const waiting = new Promise((resolve) => {
       Map.prototype.get = function get(key) {
         const value = read.call(this, key);
-        if (value instanceof Promise && typeof key === 'string' && key.includes(tx)) {
+        if (value instanceof Promise && key === `demos:${tx}`) {
           return { then(onFulfilled, onRejected) {
             resolve('waiting');
             return value.then(onFulfilled, onRejected);
@@ -2775,7 +2779,7 @@ test('a replaced wallet-journal file never signs a second evidence CREATE for an
   for (const claim of [1, 2]) {
     const held = await p.claim(tx);
     assert.ok(['held','payment-evidenced'].includes(held.status),shown(held));
-    assert.equal((held.anchorError ?? held.reconcileError)?.code, 'wallet_journal_changed', shown(held));
+    assert.equal(held.anchorError?.code, 'wallet_journal_changed', shown(held));
   }
   // The original bytes can still land after the journal file was replaced.
   w.node.rebroadcast(w.signedCreate(address).hash);
@@ -3921,6 +3925,49 @@ test('an indeterminate delivery evidence verdict is reported as unavailable, not
   assert.equal(w.createsAt(address), 1);
 });
 
+test('retained delivery evidence that was changed, and a readback or receipt that differs, are each held with their own reason and send nothing', async (t) => {
+  const w = await world(t, { deliveryEvidenceEnabled: true }), p = await w.purchase(), tx = p.pay(), address = evidenceAddress(p);
+  assert.equal((await p.claim(tx)).delivery?.status, 'delivered');
+  const saved = clone(await w.retainedSession(p.jobId)), { evidence } = saved.deliveryReady;
+  // Evidence the seller itself signed, so that only the changed member is wrong; its hash is kept with it.
+  const signed = async (change) => {
+    const unsigned = { ...evidence };
+    delete unsigned.signature;
+    const changed = await core.signComponentArtifact({ ...unsigned, ...change }, core.ARTIFACT_SEPARATORS.SettlementEvidence, { signer: w.sellerKey.claim, algorithm: 'ed25519', sign: w.sellerKey.signBytes });
+    return (session) => { session.deliveryReady.evidence = changed; session.deliveryReady.evidenceHash = core.contentHash(changed); };
+  };
+  const otherJob = await signed({ jobId: '01ARZ3NDEKTSV4RRFFQ69G5FAV' }), otherReport = await signed({ deliverableContentHash: 'a'.repeat(64) });
+  const otherSignature = `${evidence.signature.value[0] === 'A' ? 'B' : 'A'}${evidence.signature.value.slice(1)}`;
+  const EVIDENCE = 'retained delivery evidence differs from the verified Deliverable', WORK = 'retained delivery evidence work differs from the verified Deliverable';
+  const READBACK = 'delivery evidence readback differs', RECEIPT = 'retained delivery evidence receipt differs';
+  // The evidence verifier's own refusal has no row: no edit found here passes the first check and fails that verifier.
+  const table = [
+    ['an extra field', EVIDENCE, (session) => { session.deliveryReady.evidence.note = 'TEST'; }],
+    ['evidence of another job', EVIDENCE, otherJob],
+    ['evidence of another report', EVIDENCE, otherReport],
+    ['a changed signature', EVIDENCE, (session) => { session.deliveryReady.evidence.signature.value = otherSignature; }],
+    ['another evidence hash', EVIDENCE, (session) => { session.deliveryReady.evidenceHash = 'a'.repeat(64); }],
+    ['another work address', WORK, (session) => { session.deliveryEvidenceWork.address = `${address}-other`; }],
+    ['another work hash', WORK, (session) => { session.deliveryEvidenceWork.evidenceHash = 'a'.repeat(64); }],
+    ['another kept receipt', RECEIPT, (session) => { session.deliveryEvidenceWork.receipt.transactionRef.value = 'a'.repeat(64); }],
+    ['a substituted readback artifact', READBACK, null, { evidenceRead: (read) => ({ ...read, artifact: { ...read.artifact, observedAt: read.artifact.observedAt + 1 } }) }],
+    ['an invalid receipt verdict', READBACK, null, { verifyReceipt: ({ artifactKind }) => (artifactKind === 'SettlementEvidence' ? 'invalid' : undefined) }],
+  ];
+  for (const [label, reason, edit, faults = {}] of table) {
+    if (edit) await w.editRetainedSession(p.jobId, edit);
+    Object.assign(w.faults, faults);
+    const held = await w.refreshPayment(p, tx);
+    assert.equal(held.delivery?.status, 'delivery-ready', `${label}: ${shown(held)}`);
+    assert.equal(held.delivery.evidencePublication, 'held-readback-only', label);
+    assert.equal(held.delivery.reason, reason, label);
+    Object.assign(w.faults, { evidenceRead: null, verifyReceipt: null });
+    if (edit) await w.editRetainedSession(p.jobId, (session) => { Object.assign(session, clone({ deliveryReady: saved.deliveryReady, deliveryEvidenceWork: saved.deliveryEvidenceWork })); });
+  }
+  assert.equal((await w.refreshPayment(p, tx)).delivery?.status, 'delivered');
+  assert.equal(w.createsAt(address), 1);
+  assert.equal(publishedEvidence(w), 1);
+});
+
 test('a delivery evidence capability that rejects without an Error leaves a held native refresh', async (t) => {
   const w = await world(t, { deliveryEvidenceEnabled: true }), p = await w.purchase(), tx = p.pay(), address = evidenceAddress(p);
   assert.equal((await p.claim(tx)).delivery?.status, 'delivered');
@@ -4371,6 +4418,23 @@ test('a default host frees the units of a purchase that stopped after its propos
   assert.equal(allocationOf(w, p.jobId), 'live', 'the buyer can still commit until the deadline');
   w.advance(2 * MARGIN_MS);
   await w.restart();
+  assert.equal(allocationOf(w, p.jobId), 'released');
+});
+
+// The two-sided rule, where a final payment answer alone ends nothing, is covered in abandoned-purchase.test.mjs.
+test('an older ordinary proposal with a stored final payment answer ends as it always did', async t => {
+  const w = await world(t, { contextSessionState: null }), p = await w.purchase({ commit: false });
+  // An older local snapshot only remembers the proposal. The wire journal still has the final payment.
+  const { journal, store } = w.wire();
+  const target = { jobId: p.jobId, seller: w.sellerKey.claim, path: DACS_SELLER_HTTP_PATHS.payments };
+  const effect = reserveEffect(journalStore(journal), { ...target, key: core.contentHash({ target }),
+    binding: core.contentHash(target), requestHash: core.contentHash({ jobId: p.jobId }) });
+  completeWireEffect(journal, effect, { status: 200, text: JSON.stringify({ status: 'delivered' }) });
+  assert.equal(w.wireState(p).state, 'completed');
+  w.advance(p.agreement.terms.deadline - NOW + ABANDONED_PURCHASE_MS);
+  const port = sellerStoreInternals(store);
+  assert.equal(port.orderKind(p.jobId), 'ordinary');
+  assert.deepEqual(port.terminalSession(p.jobId, DACS_SELLER_HTTP_PATHS.payments), { terminal: true, state: 'aborted-by-self' });
   assert.equal(allocationOf(w, p.jobId), 'released');
 });
 

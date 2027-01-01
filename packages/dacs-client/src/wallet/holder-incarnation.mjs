@@ -21,14 +21,17 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+
+// The client's root import reaches this file, so SQLite is loaded only when a lease file is opened.
+const openLease = (file, options = {}) => new (createRequire(import.meta.url)('node:sqlite').DatabaseSync)(file, options);
 
 const REALM_KEY = Symbol.for('dacs.walletJournal.process');
 const HOLDERS = 'holders';
 const TOOL_TIMEOUT_MS = 5000;
 const SQLITE_BUSY = 5;
-const UUID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
+export const UUID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const LEASE_ID = new RegExp(`^${UUID}$`);
 const LEGACY_INSTANCE = /^[0-9a-f]{32}$/;
 const INSTANCE = new RegExp(`^([0-9a-f]{32}):(\\d{1,15}):(${UUID})(?::(\\d{1,20})\\.(${UUID}|bt\\d{1,20})\\.(\\d{1,20}))?$`);
@@ -127,7 +130,7 @@ export function takeLease(dir) {
     fchmodSync(fd, 0o600);
     const created = fstatSync(fd), stat = lstatSync(file);
     if (!privateEntry(stat, 'isFile') || (stat.mode & 0o777) !== 0o600 || !sameInode(stat, created)) refuse('the lease file is not a private file made by this process');
-    lease = new DatabaseSync(file);
+    lease = openLease(file);
     try { lease.exec('PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE'); } catch (error) { refuse('the lease could not be locked', { cause: error }); }
     // Hold only the file this process created, still at its path.
     let locked = null;
@@ -145,13 +148,13 @@ const isBusy = (error) => (error?.errcode & 0xff) === SQLITE_BUSY || /database i
 // 'held' (a process holds lease `id`; always so for this process's own), 'free'
 // (it can be taken), or 'unchecked' (a malformed id; the file is missing, not a
 // private regular file, unreadable, or any other error).
-function leaseState(dir, id) {
+export function leaseState(dir, id) {
   if (id === PROCESS_LEASE_ID) return 'held';
   if (!LEASE_ID.test(id)) return 'unchecked';
   let probe;
   try {
     if (!privateEntry(lstatSync(leaseFile(dir, id)), 'isFile')) return 'unchecked';
-    probe = new DatabaseSync(leaseFile(dir, id), { readOnly: true });
+    probe = openLease(leaseFile(dir, id), { readOnly: true });
     probe.exec('PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY');
     probe.exec('BEGIN EXCLUSIVE');
     probe.exec('ROLLBACK');

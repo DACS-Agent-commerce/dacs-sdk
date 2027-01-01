@@ -246,11 +246,17 @@ handler, and a freshness-bounded readiness provider.
 Each service exposes the message endpoint plus `GET /health`, `GET /ready`, and
 `GET /status`. Liveness is process-local. Readiness fails closed until the host
 provider has latched all live dependencies. Status contains only role, installed
-SDK/Standard versions, queue state, a bounded runnable-session count, and worker
-state; it does not expose actor authorities, balances, nonces, secrets, raw
+SDK/Standard versions, queue state, a bounded runnable-session count, a seller
+delivery warning and worker state. It does not expose actor authorities, balances, nonces, secrets, raw
 authorization, or private provider URLs. Coordinator operation callbacks still
 own public-SDK validation and adapter reconciliation. The service does not turn
 an unsafe irreversible-effect adapter into an exactly-once adapter.
+
+The seller reports `sessions.reasonCode` as `delivery-reads-differ` when two
+reads disagree about the delivery block, time or content. Check the order
+progress events for details. The warning reflects the latest result per track
+in the bounded event history. It can disappear after a restart or eviction.
+Its absence does not prove delivery.
 
 `createDacsLiveRoleRuntimeV1()` is the higher-level actor boundary used by the
 generated live services. It opens one role-bound SQLite database, Demos wallet
@@ -260,6 +266,13 @@ private to the buyer process and is destroyed on shutdown; the seller runtime
 retains only its derived public EVM identity. Production operation and payload
 callbacks receive these already-admitted actor-local resources, so generated
 projects do not reopen stores or copy host implementation code.
+
+Use one Demos wallet with one write journal folder on one machine. The journal
+is what stops a second worker from sending a delivery or evidence record that
+the first worker has already sent. Two hosts, or two journal folders, with the
+same wallet do not share it and would send twice. The runtime does not detect
+such a setup.
+
 The admitted Demos runtime also exposes a role-bound component signer. It signs
 only `ed25519` contexts naming the runtime's exact canonical authority, so
 agreement, evidence, delivery and bundle builders can share the wallet without

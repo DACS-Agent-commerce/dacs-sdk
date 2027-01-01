@@ -84,6 +84,13 @@ export async function plannedPaidPurchase(b, { earlier } = {}) {
   return { p, signature: { agreementSignature: b.walletSign(request.agreementMessage) } };
 }
 
+/** Rechecks the submitted purchase `p` until the seller committed: on a loaded machine a step can outlast its real-time limit. */
+export async function untilCommitted(b, p) {
+  for (let turn = 0; turn < 10 && b.stored(p.id).status === 'agreement_pending'; turn++) { await new Promise((resolve) => { setTimeout(resolve, 1000); }); await p.call('protocolRecheck'); }
+  const { stage, attempts } = protocolOf(b, p);
+  assert.deepEqual([b.stored(p.id).status, stage], ['awaiting_approval', 'seller-committed'], `the seller committed (last result was ${attempts.at(-1)?.reason ?? stage})`);
+}
+
 /** A committed purchase the buyer approved: it waits for the wallet's payment. */
 export async function approvedPaidPurchase(b) {
   const { p, signature } = await plannedPaidPurchase(b);

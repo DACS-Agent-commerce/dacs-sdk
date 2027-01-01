@@ -8,9 +8,14 @@ async function paidElsewhere(unpaid, used) {
   return true;
 }
 
-// Whether a confirmed transaction of the buyer can't pay this order: a storage write, a send to someone else or another order's payment.
+// The read leaves the number unexplained. For an ordinary order a failed transaction does so too.
+const unexplained = (unpaid, used) => !used || (used.failed === true && unpaid.twoSided !== true);
+
+// Whether a transaction of the buyer can't pay this order: one that failed for good, a storage write, a send to someone else or another
+// order's payment.
 async function paysElsewhere(unpaid, used, normalize) {
   const { content } = used;
+  if (used.failed === true) return true;
   if (content.type === 'storageProgram' && content.data?.[0] === 'storageProgram') return true;
   const send = content.data?.[1];
   return content.type === 'native' && content.data?.[0] === 'native' && send?.nativeOperation === 'send'
@@ -38,7 +43,7 @@ export async function checkUnpaidHistory({ unpaid, closingBlock, head, first, la
     // Checked before the first checkpoint is saved, down to the buyer's last transaction before the commitment's time.
     for (let nonce = first - 1; nonce >= 1; nonce--) {
       const used = await read(nonce);
-      if (!used) return { historyMissing: true };
+      if (unexplained(unpaid, used)) return { historyMissing: true };
       if (used.blockNumber > ref.blockNumber) return {};
       if (used.blockNumber < ref.blockNumber && !inTime(used)) break;
       if (!await paysElsewhere(unpaid, used, normalize)) return { historyMissing: false };
@@ -51,7 +56,7 @@ export async function checkUnpaidHistory({ unpaid, closingBlock, head, first, la
   try {
     for (let nonce = through + 1; nonce <= last; nonce++) {
       const used = await read(nonce);
-      if (!used) return { historyMissing: true };
+      if (unexplained(unpaid, used)) return { historyMissing: true };
       if (used.blockNumber < ref.blockNumber || used.blockNumber > head) return {};
       if (!await paysElsewhere(unpaid, used, normalize)) return { historyMissing: false };
       if (!await confirm()) return {};

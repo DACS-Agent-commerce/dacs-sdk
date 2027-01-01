@@ -11,7 +11,9 @@
 // `revocation` object is present exactly when the row is revoked,
 // `transactionReadiness` is `{disposition: "unassessed", reason}` and
 // `catalogObservedAt` is an integer. A row that does not match is refused,
-// never repaired, and no legacy field is read in its place.
+// never repaired, and no legacy field is read in its place. For a two-sided buyer a
+// row or a page that names a source of trust is refused too: only the buyer's own
+// settings name one. No reader ever passes such a name on.
 import { isDeepStrictEqual } from 'node:util';
 import { encodeAddressSegment } from '@kynesyslabs/dacs/canonical';
 import * as listing from '@kynesyslabs/dacs/listing/read-only';
@@ -32,6 +34,12 @@ const MAX_PAGE_LIMIT = 50;
 // still present after the last one, the scan did not reach the end of the list.
 const MAX_SCAN_PAGES = 5;
 const MAX_MEMBER_NAME = 64;
+// What a refusal says in place of such a name, so that it never repeats the Directory's text.
+const AUTHORITY_MEMBER = 'authority-member';
+// For a two-sided buyer a price is an amount of at most this many characters. A longer one is left out, because a shortened
+// price is a different price, and the list says so in its place. Any other list keeps the first 64 characters, as in Phase 0.
+const MAX_PRICE_LENGTH = 78;
+const PRICE_LEFT_OUT = `not shown: the price is longer than ${MAX_PRICE_LENGTH} characters`;
 const REVOCATION_MEMBERS = ['sellerPrimaryClaim', 'listingId', 'listingVersion', 'listingContentHash', 'logicalAddress', 'markerAnchor', 'markerContentHash'];
 const MARKER_ANCHOR_MEMBERS = ['kind', 'locator'];
 
@@ -56,7 +64,32 @@ function str(value, max = 2000) {
   return typeof value === 'string' ? value.slice(0, max) : undefined;
 }
 
+function shownPrice(value) {
+  return typeof value === 'string' && value.length > MAX_PRICE_LENGTH ? PRICE_LEFT_OUT : str(value);
+}
+
 const matches = (pattern, value) => typeof value === 'string' && pattern.test(value);
+
+// The names of settings for a source of trust, compared without case, `-` and `_`.
+const plainName = (name) => name.replace(/[-_]/g, '').toLowerCase();
+const AUTHORITY_NAMES = new Set([
+  'trustedNode', 'trustedBlock', 'trustRoot', 'trustRoots', 'trustSource',
+].map(plainName));
+
+// Whether a member of `value`, at any depth, has such a name. Only member names count, never text.
+// The client and the seller package each hold this list and function; test/fixtures/directory-authority-names.json tests both.
+function namesAuthority(value) {
+  const open = [value];
+  while (open.length > 0) {
+    const next = open.pop();
+    if (next === null || typeof next !== 'object') continue;
+    for (const [name, member] of Object.entries(next)) {
+      if (AUTHORITY_NAMES.has(plainName(name))) return true;
+      open.push(member);
+    }
+  }
+  return false;
+}
 
 /**
  * Epoch milliseconds from a Directory observation time. This is the reader's
@@ -99,7 +132,8 @@ const readinessIsUnassessed = (readiness) => isRecord(readiness)
   && readiness.reason.length > 0;
 
 // The member of `raw` that breaks the row contract, or null.
-function rowProblem(raw) {
+function rowProblem(raw, twoSided) {
+  if (twoSided && namesAuthority(raw)) return AUTHORITY_MEMBER;
   if (!matches(LISTING_ID, raw.listingId)) return 'listingId';
   if (!Number.isSafeInteger(raw.version) || raw.version < 1) return 'version';
   if (!matches(HEX64, raw.contentHash)) return 'contentHash';
@@ -121,13 +155,14 @@ function rowProblem(raw) {
 
 /**
  * Whitelist projection: only these fields ever reach the model, with lengths
- * capped, so a hostile directory cannot inject arbitrary payloads. Returns
+ * capped, so a hostile directory cannot inject arbitrary payloads. With
+ * `twoSided`, a price over its limit is replaced by a note that it is not shown. Returns
  * exactly one of `{summary}` or `{problem}`, where `problem` names the member
  * of the row that breaks the contract.
  */
-function projectSummary(raw) {
+function projectSummary(raw, twoSided) {
   if (!isRecord(raw)) return { problem: 'row' };
-  const problem = rowProblem(raw);
+  const problem = rowProblem(raw, twoSided);
   if (problem !== null) return { problem };
   const { offering, pricing } = raw;
   return { summary: {
@@ -143,7 +178,7 @@ function projectSummary(raw) {
     rails: Array.isArray(offering.rails) ? offering.rails.filter((t) => typeof t === 'string').slice(0, 8) : [],
     pricingHint: {
       kind: str(pricing.kind, 32),
-      priceHint: str(pricing.priceHint, 64),
+      priceHint: twoSided ? shownPrice(pricing.priceHint) : str(pricing.priceHint, 64),
       currency: str(pricing.currency, 16),
       unit: str(pricing.unit, 32),
     },
@@ -169,8 +204,8 @@ function pageCursor(body) {
 }
 
 // The summary of a row a lookup matched, or a directory_row_malformed error naming the broken member.
-function summaryOf(raw) {
-  const { summary, problem } = projectSummary(raw);
+function summaryOf(raw, twoSided) {
+  const { summary, problem } = projectSummary(raw, twoSided);
   if (!summary) throw contractError('directory_row_malformed', `directory row is malformed at ${problem}`, problem);
   return summary;
 }
@@ -181,9 +216,11 @@ const sameCoordinates = (raw, { listingId, version, seller }) =>
 /**
  * A Directory client for `origin`. `maxBytes` bounds a listings page and
  * `detailMaxBytes` a Listing detail, both after decompression; `timeoutMs`
- * bounds each request.
+ * bounds each request. `twoSided: true` adds the row and price rules of a
+ * two-sided buyer; without it the client reads as in Phase 0. One client can
+ * serve both kinds of order: findSummary also takes `twoSided` for one lookup.
  */
-export function createDirectoryClient({ origin, timeoutMs = 8000, maxBytes = 1_000_000, detailMaxBytes = 64 * 1024, fetchImpl = globalThis.fetch }) {
+export function createDirectoryClient({ origin, timeoutMs = 8000, maxBytes = 1_000_000, detailMaxBytes = 64 * 1024, fetchImpl = globalThis.fetch, twoSided = false }) {
   let simulated = false;
   // The generic TP-1 client receives its origin from the caller. A rig client is
   // confined to the same selected profile at construction and at each read.
@@ -200,7 +237,7 @@ export function createDirectoryClient({ origin, timeoutMs = 8000, maxBytes = 1_0
 
   // One bounded page: its raw rows (never more than the limit sent), its
   // continuation cursor and its total.
-  async function readPage({ query, category, primaryClaim, limit, cursor }) {
+  async function readPage({ query, category, primaryClaim, limit, cursor }, strict = twoSided) {
     const sent = pageLimit(limit);
     const params = new URLSearchParams({ profile: 'dacs-v0.1', limit: String(sent) });
     if (query) params.set('q', query.slice(0, 200));
@@ -209,6 +246,7 @@ export function createDirectoryClient({ origin, timeoutMs = 8000, maxBytes = 1_0
     if (cursor) params.set('cursor', String(cursor).slice(0, 32));
     const body = await get(`/api/dacs/listings?${params}`);
     if (!body || !Array.isArray(body.listings)) throw new OutboundError('invalid', 'directory listings response is malformed');
+    if (strict && namesAuthority({ ...body, listings: null })) throw Object.assign(new OutboundError('invalid', 'directory listings response is malformed'), { member: AUTHORITY_MEMBER });
     if (body.listings.length > sent) throw contractError('directory_page_oversized', `directory page holds ${body.listings.length} rows, more than the ${sent} requested`);
     return { rows: body.listings, cursor: pageCursor(body), total: Number.isSafeInteger(body.total) ? body.total : undefined };
   }
@@ -223,7 +261,7 @@ export function createDirectoryClient({ origin, timeoutMs = 8000, maxBytes = 1_0
     const listings = [];
     let rejected = 0;
     for (const raw of page.rows) {
-      const { summary } = projectSummary(raw);
+      const { summary } = projectSummary(raw, twoSided);
       if (summary) listings.push(summary);
       else rejected += 1;
     }
@@ -244,19 +282,20 @@ export function createDirectoryClient({ origin, timeoutMs = 8000, maxBytes = 1_0
    * (directory_scan_incomplete).
    */
   async function findSummary(coordinates) {
+    const strict = twoSided || coordinates.twoSided === true;
     const cursors = new Set();
     let match = null, repeated = false;
     let cursor;
     for (let pages = 0; pages < MAX_SCAN_PAGES; pages += 1) {
-      const page = await readPage({ primaryClaim: coordinates.seller, limit: MAX_PAGE_LIMIT, cursor });
+      const page = await readPage({ primaryClaim: coordinates.seller, limit: MAX_PAGE_LIMIT, cursor }, strict);
       for (const raw of page.rows.filter((row) => sameCoordinates(row, coordinates))) {
         if (!match) { match = raw; continue; }
-        if (repeated || raw.status !== 'active' || rowProblem(raw) || !isDeepStrictEqual(match, raw)) {
+        if (repeated || raw.status !== 'active' || rowProblem(raw, strict) || !isDeepStrictEqual(match, raw)) {
           throw contractError('directory_row_ambiguous', 'more than one directory row matches the listing coordinates');
         }
         repeated = true;
       }
-      if (page.cursor === undefined) return match && summaryOf(match);
+      if (page.cursor === undefined) return match && summaryOf(match, strict);
       if (cursors.has(page.cursor)) throw contractError('directory_cursor_invalid', 'directory page cursor repeats an earlier cursor');
       cursors.add(page.cursor);
       cursor = page.cursor;

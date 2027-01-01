@@ -135,7 +135,7 @@ for (const [field, rule, accepted, rejected] of [
   ['includedAt', /integer epoch milliseconds.*8640000000000000/, [0, 8640000000000000], [8640000000000001, -1, 1.5, 'x', null]],
   ['txHash', /requested hash.*64 hex characters.*optional `0x`/, [HASH, '0x' + HASH.toUpperCase()], ['d'.repeat(64), 'x', 1, null]],
   ...['payer', 'payee'].map(field => [field, /readable Demos address.*66 characters/, [PAYER, PAYEE], ['TEST-buyer', 'b'.repeat(67), 1, null]]),
-  ['reason', /text.*240 characters/, ['', 'x'.repeat(240)], ['x'.repeat(241), 1, null]],
+  ['reason', /text, cut to its first 240 characters/, ['', 'x'.repeat(240)], [1, null]],
 ]) probe(`README observation bounds: ${field}`, [field, ...(field === 'txHash' ? ['0x'] : [])], async t => {
   assert.match(observationRows().find(row => row.field === field)?.rule ?? '', rule);
   const w = observationWorld(t);
@@ -170,11 +170,13 @@ probe('README observation status table drives included and non-included readback
       assert.equal(result.termsMatch, status === 'included' ? true : null);
     }
     for (const value of [null, [], 'included', 1, { status: 'confirmed' }, { status: 'pending', reason: 1 },
-      { status: 'pending', sourceDisposition: 'confirmed' }, { status: 'pending', reason: 'x'.repeat(241) }]) {
+      { status: 'pending', sourceDisposition: 'confirmed' }]) {
       const result = await readObservation(w, value);
       assert.equal(result.observation.status, 'malformed');
       assert.equal(result.termsMatch, null);
     }
+    const long = (await readObservation(w, { status: 'pending', reason: 'x'.repeat(241) })).observation;
+    assert.deepEqual([long.status, long.reason], ['pending', 'x'.repeat(240)]);
     // Unknown extensions are omitted, rather than traversed or returned.
     const result = await readObservation(w, { ...includedObservation(), extension: { nested: [] } });
     assert.equal(result.observation.status, 'included');
@@ -197,6 +199,7 @@ for (const native of [false, true]) probe(`README termsMatch result branches, na
 for (const native of [false, true]) for (const reader of ['present', 'absent', 'noncallable']) {
   probe(`README passive reader contract, native=${native}, reader=${reader}`, readers, async t => {
     assert.match(section('Chain reader'), /legacy and native/);
+    assert.match(section('Chain reader'), /unavailable readback before the network identity is read/);
     assert.doesNotMatch(section('Chain reader'), /fallback|observeTransfer/);
     const w = world(t, { native, reader }), before = w.snapshot();
     for (let repeat = 0; repeat < 2; repeat++) {
@@ -207,7 +210,7 @@ for (const native of [false, true]) for (const reader of ['present', 'absent', '
       assert.equal(w.activeCalls(), 0);
       assert.deepEqual(w.snapshot(), before);
     }
-    assert.deepEqual([...w.chainTouched].sort(), readers.slice().sort());
+    assert.deepEqual([...w.chainTouched].sort(), reader === 'present' ? readers.slice().sort() : ['observePassiveTransfer']);
   });
 }
 for (const expired of [false, true]) probe(`README diagnostics use only the closed ops list, expired=${expired}`,
@@ -360,6 +363,15 @@ probe('README shipped host adapters: required handoff options, the local account
   assert.equal(verify().challengeId, issued.challengeId);
   assert.throws(verify, { code: 'challenge_replayed' });
 });
+// continue-after-restart.test.mjs asks a service whose challenges have no `continuation`.
+probe('README request to go on after a restart: the same two calls under a purpose of its own that a host cannot take',
+  ['challenges', 'continuation', 'continue-purchase', 'purpose', 'continue_request_unavailable'], t => {
+  const { db } = database(t), store = client.createSqlitePurchaseStore();
+  const make = purpose => client.createPurchaseChallenges({ db, store, origin: 'https://portal.example.invalid', purpose, ttlMs: 60_000, now: () => NOW });
+  const challenges = make('approve-purchase');
+  assert.deepEqual(Object.keys(challenges.continuation), ['issue', 'verifyAndConsume']);
+  assert.throws(() => make('continue-purchase'), { name: 'TypeError', message: /challenge_purpose_invalid/ });
+});
 probe('README required schema table exactly matches the exported schema', [], t => {
   const { db } = database(t);
   const expected = db.prepare("SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all()
@@ -368,6 +380,22 @@ probe('README required schema table exactly matches the exported schema', [], t 
     .map(m => [m[1], m[2]]).sort((a, b) => a[1].localeCompare(b[1]));
   assert.deepEqual(documented, expected);
   for (const [, name] of expected) covered.add(name);
+});
+const VET_COLUMN_MIGRATION = 'ALTER TABLE operations ADD COLUMN vet_operation_id TEXT';
+probe('README two-sided column: only the two-sided schema holds it, and the documented command adds it to an existing table', ['vet_operation_id', VET_COLUMN_MIGRATION, 'TWO_SIDED_PURCHASE_SCHEMA'], t => {
+  const { db } = database(t);
+  const column = () => db.prepare('PRAGMA table_info(operations)').all().find(row => row.name === 'vet_operation_id');
+  assert.equal(column(), undefined);
+  db.exec(client.TWO_SIDED_PURCHASE_SCHEMA);
+  assert.equal(column(), undefined);
+  const names = db.prepare("SELECT name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").all().map(row => row.name);
+  for (const name of ['own_list', 'credential_ages', 'credential_passes', 'credential_reads', 'directed_vet_rows', 'identity_challenges', 'identity_refusals', 'checked_blocks', 'identity_challenges_one_answer', 'identity_refusals_source']) {
+    assert.ok(names.includes(name) && section('Schema').includes(`\`${name}\``), name);
+    covered.add(name);
+  }
+  assert.ok(section('Schema').includes(`\`${VET_COLUMN_MIGRATION}\``));
+  db.exec(VET_COLUMN_MIGRATION);
+  assert.equal(column().notnull, 0);
 });
 probe('README delegated approval reader: each answer over the saved row, the session\'s own binding, and the refusals of a wrong input and of a store without the column',
   ['createDelegatedPurchaseApprovalReader({db, accountId, purchaseId, binding})', '{readBeginState, read}', 'readBeginState', 'read', 'db', 'binding', '{current: true}', '{current: false, code}',
@@ -586,6 +614,9 @@ probe('README approval channel: one child at a time, only the answer true approv
   const refusing = await client.openHostApprovalChannel({ stopped: () => false });
   assert.deepEqual(JSON.parse(await run(refusing.attach(spawn))).slice(0, 2), [false, false], 'without answer every request is refused');
   await refusing.close();
+});
+test('README names no unpublished test helper, commit-pinned path or source-only service anywhere', () => {
+  assert.doesNotMatch(readme, /test\/helpers\/|\b[0-9a-f]{7,40}:[\w.-]+\/|\bsource service\b/i);
 });
 test('README public contract has no private or coverage claims and closes every inline identifier', () => {
   // The word, not a method name that contains it (readRetainedNativePaymentLane).

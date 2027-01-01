@@ -67,7 +67,8 @@ export function createSr2ProgramLookup({ signal, chainBinding, retained, nodeCal
       if (signal?.aborted) lookupFailure('source-read-timeout', 'SR-2 observation passed its deadline', error);
       throw error;
     }
-    if (outcome.status === 'present') return { program: outcome.program, lookup };
+    // The adapter needs completeness for peer-selected CREATEs. Keep it out of the ordinary result fields.
+    if (outcome.status === 'present') return Object.defineProperty({ program: outcome.program, lookup }, 'complete', { value: outcome.complete });
     if (outcome.status === 'absent') {
       if (saved) reject('indeterminate', 'retained handoff has no authenticated native readback');
       // `planWrite` plans a CREATE on this answer, so every listed address needs settled ownership.

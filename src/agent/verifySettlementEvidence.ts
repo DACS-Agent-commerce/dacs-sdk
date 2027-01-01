@@ -1,9 +1,7 @@
 import { types as nodeTypes } from "node:util";
 
 import {
-  canonicalize,
-  contentHash,
-  encodeAddressSegment,
+  canonicalize, contentHash, encodeAddressSegment,
   stripSignature,
 } from "../canonical/index.js";
 import { canonicalizeDecimal } from "../canonical/decimal.js";
@@ -12,8 +10,10 @@ import {
   snapshotCanonicalJsonConfig,
   snapshotCanonicalJsonRead,
 } from "../canonical/snapshot.js";
+import { phaseOneWire } from "../wire/revision.js";
 import { signedBytes } from "../crypto/index.js";
 import { ARTIFACT_SEPARATORS } from "../artifacts/registry.js";
+import { signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
 import type { AttestationRef, ChainTxRef } from "../artifacts/types.js";
 import { isComponentSignature } from "../artifacts/signatures.js";
 import {
@@ -837,7 +837,9 @@ async function evaluateSettlementEvidence(
   }
 
   // ── Attestation ref (§7.5.2 content addressing) ─────────────────────────
-  const scopeHash = contentHash(ev);
+  const signing = phaseOneWire ? signingBytesFor(record, "SettlementEvidence", isSettlementEvidence) : undefined;
+  const scopeHash = !signing ? contentHash(ev) : signing.ok ? signing.value.recordHash : null;
+  if (scopeHash === null) fail("evidence has no bytes that a signature could cover");
   if (
     ctx.paymentAddress && isObj(ctx.paymentAddress) &&
     isStr(ctx.paymentAddress.railId) && ctx.paymentAddress.railId.length > 0 &&
@@ -883,16 +885,13 @@ async function evaluateSettlementEvidence(
     if (!isAttestationRef(ctx.attestationRef)) {
       fail("attestationRef MUST use the exact DACS-2 §7.5.2 anchor shape");
     }
-    if (ctx.attestationRef.contentHash !== scopeHash) {
+    if (scopeHash !== null && ctx.attestationRef.contentHash !== scopeHash) {
       fail("attestationRef.contentHash does not match the evidence's signed-scope hash");
     }
   }
 
   // ── Signature (§9.7: signer is the phase orchestrator) ───────────────────
-  const hasPluralSignatures = Object.prototype.hasOwnProperty.call(
-    record,
-    "signatures",
-  );
+  const hasPluralSignatures = Object.prototype.hasOwnProperty.call(record, "signatures");
   const sig = record["signature"];
   if (hasPluralSignatures) {
     fail("evidence MUST NOT carry ambiguous singular and plural signature fields");
@@ -909,7 +908,7 @@ async function evaluateSettlementEvidence(
     if (ctx.orchestrator && !sameCanonicalClaimIdentity(signer, ctx.orchestrator)) {
       fail(`signer "${signer}" is not the phase orchestrator "${ctx.orchestrator}"`);
     }
-    if (resolvePublicKey && verify) {
+    if (scopeHash !== null && resolvePublicKey && verify) {
       if (sig.algorithm !== "ed25519") {
         sawError = true;
         reasons.push(
@@ -944,13 +943,8 @@ async function evaluateSettlementEvidence(
           sawError = true;
           reasons.push(`signer key for "${signer}" is malformed`);
         } else if (resolvedKey) {
-          const message = signedBytes(
-            ARTIFACT_SEPARATORS.SettlementEvidence,
-            scopeHash,
-          );
-          const sigBytes = Uint8Array.from(
-            Buffer.from(sig.value, "base64url"),
-          );
+          const message = signing?.ok ? signing.value.bytes : signedBytes(ARTIFACT_SEPARATORS.SettlementEvidence, scopeHash);
+          const sigBytes = Uint8Array.from(Buffer.from(sig.value, "base64url"));
           try {
             const verified: unknown = await verify(
               Uint8Array.from(message),

@@ -6,7 +6,7 @@ import { canonicalize, demosSignedTransactionProofHash, finalityCommitmentAddres
 import * as wire from '@kynesyslabs/dacs/wire';
 import { world as wireWorld, purchase, JOB, PUBLIC_ENDPOINT, T0, validReceipt } from './wire-client-fixture.mjs';
 import { committedPurchase } from './wire-committed-purchase.mjs';
-const { createProtocolPurchases } = await import('../../src/dacs/protocol-purchases.mjs?wallet-flow');
+const { createProtocolPurchases, unpaidProofOf } = await import('../../src/dacs/protocol-purchases.mjs?wallet-flow');
 const { createPurchaseService } = await import('../../src/purchases.mjs?wallet-flow');
 const { createCoordinateStore } = await import('../../src/dacs/wallet-transactions.mjs');
 const { createSqlitePurchaseStore } = await import('../../src/seams/purchase-store-not-wired.mjs');
@@ -43,11 +43,13 @@ export const osText = (value) => value.toString(10);
  * price plus the network fee, given to both factories. `receipt(agreementHash)` is the `sellerReceipt` member the seller signs into each
  * ordinary answer (return undefined to omit it). Returns the actions and the counted payment effects.
  */
-export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_OS, anchorFeeOs = ANCHOR_FEE_OS, capOs = MANDATE_CAP_OS,
+export async function receiptWorld(t, { bindPurchase = false, priceOs = PRICE_OS, payFeeOs = PAY_FEE_OS, anchorFeeOs = ANCHOR_FEE_OS, capOs = MANDATE_CAP_OS,
   feeCeilingOs = '50000000000', createFees = { network_fee: 1, rpc_fee: 1, additional_fee: 0 }, storage = 1, gas = 1,
   receipt = (agreementHash) => ({ agreementHash, reservedMaximumOs: osText(EXACT_SUM_OS) }) } = {}) {
   const made = await committedPurchase({ jobId: JOB, publicEndpoint: PUBLIC_ENDPOINT, price: demText(priceOs) });
   const w = await wireWorld(t, { pin: made.pin, agreementHash: made.agreementHash, readCommitmentReceipt: validReceipt });
+  const chainIdentity = bindPurchase ? w.binding.profile.chainIdentity : IDENTITY;
+  t.mock.method(Date, 'now', () => w.state.time);
   const payload = { ...w.delegation.payload, expiresAt: made.agreement.terms.deadline };
   const sessionDelegation = { payload, signature: w.buyer.sign(await wire.sellerSessionDelegationSigningBytes(payload, w.binding, w.local)).toString('base64url') };
   const anchorAddress = fixedPriceAgreementLogicalAddress(JOB);
@@ -56,14 +58,15 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
     terms.price = { amount: demText(priceOs), currency: 'DEM', amountOs: osText(priceOs) };
     terms.seller.payee = agreementTerms(made.agreement).payee;
     terms.network = 'testnet';
-    terms.domain = { network: 'testnet', rail: 'demos-native:DEM', mode: 'public-chain-read', chainIdentity: IDENTITY };
-  }, protocolPatch: { stage: 'agreement-signing', planned: { plan: { agreementHash: made.agreementHash }, draft: made.agreement, anchorAddress },
+    terms.domain = { network: 'testnet', rail: 'demos-native:DEM', mode: 'public-chain-read', chainIdentity };
+  }, protocolPatch: { paymentRequest: 'no payment request yet', stage: 'agreement-signing', planned: { plan: { agreementHash: made.agreementHash }, draft: made.agreement, anchorAddress },
     sessionDelegation, sessionCommandCapability: { token: 'TEST-session-capability', scope: {}, generation: 1, expiresAt: T0 + 1_800_000 },
     sessionBegin: { scope: { jobId: JOB, buyer: w.buyer.claim, seller: w.seller.claim, listingPin: w.pin, contextScopeHash: 'c'.repeat(64),
       agreementHash: null, route: '/dacs/v1/sessions/begin', expiresAt: T0 + 1_800_000 } },
     agreementBinding: { agreementHash: made.agreementHash },
     signatures: { agreement: 'TEST-retained-contribution' }, paymentEvidence: null } });
   // The approval window and the handoff link are also checked against the wall clock, so both outlive any test run.
+  if (bindPurchase) p.db.prepare('UPDATE operations SET job_id = ? WHERE id = ?').run(JOB, p.op.id);
   p.db.prepare('UPDATE operations SET expires_at = ?, handoff_expires_at = ? WHERE id = ?').run(WALL_CLOCK_EXPIRY, WALL_CLOCK_EXPIRY, p.op.id);
 
   // The buyer's verified Agreement CREATE as its wallet journal keeps it; the commit request carries these exact public bytes.
@@ -71,12 +74,12 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
   const createContent = { from: w.buyer.address, transaction_fee: createFees,
     gcr_edits: [remove(storage), { type: 'storageProgram' }, remove(gas), { type: 'nonce', operation: 'add', amount: 1 }], to: 'stor-agreement', data: ['storageProgram', { metadata: { logicalAddress: anchorAddress, artifactKind: 'Agreement' } }] };
   const agreementCreate = { hash: sha256Hex(JSON.stringify(createContent)), content: createContent, signature: { type: 'ed25519', data: '00' } };
-  const proof = { proofVersion: '1', chainIdentity: IDENTITY, writer: w.buyer.claim, operation: 'create', signedTransactionHash: demosSignedTransactionProofHash(agreementCreate),
+  const proof = { proofVersion: '1', chainIdentity, writer: w.buyer.claim, operation: 'create', signedTransactionHash: demosSignedTransactionProofHash(agreementCreate),
     finalityProofHash: IDENTITY, nativeRead: { programName: logicalToStorageProgramName(anchorAddress), valueHash: IDENTITY, observedAt: 1 } };
   const anchorReceipt = { receiptVersion: '1', substrate: 'demos', finalityProfile: 'demos-bft-confirmed-native-read', logicalAddress: anchorAddress, contentHash: made.agreementHash,
     nativeAddress: 'stor-agreement', transactionRef: { kind: 'demos-storage-program', value: agreementCreate.hash }, writer: w.buyer.claim, nonce: '1', state: 'finalized',
     observationDisposition: 'established', observedAt: 1, blockRef: { id: IDENTITY, height: '1', timestamp: 1 }, evidence: { kind: 'demos-bft-write-proof-v1', value: Buffer.from(canonicalize(proof)).toString('base64url') } };
-  const journal = { ...p.config.walletAgreement.journal, entries: async () => [['sr2/adapter/TEST-agreement', { stage: 'verified', authorizationProfile: 'embedded-storage-anchor-create',
+  const journal = { ...p.config.walletAgreement.journal, entries: async () => journal.entriesSync(), entriesSync: () => [['sr2/adapter/TEST-agreement', { stage: 'verified', authorizationProfile: 'embedded-storage-anchor-create',
     logicalAddress: anchorAddress, writer: w.buyer.claim, transactionHash: agreementCreate.hash, hash: made.agreementHash, authorizedTransaction: agreementCreate }]] };
   const dacsProtocol = { ...p.config, walletAgreement: { ...p.config.walletAgreement, journal, bridgeFor: () => hooks.bridge } };
 
@@ -96,7 +99,7 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
   const signedResponses = [];
   const state = {
     payment: { unresolved() {}, withWorkflow: (_operation, work) => work(), withPaymentLane: (_operation, work) => work(),
-      verifyAgreement: async () => {}, assertReady: async () => {}, readLane: async () => { effects.guards++; return GUARD; } },
+      verifyAgreement: async () => {}, assertReady: async () => {}, paymentTime: async () => () => {}, readLane: async () => { effects.guards++; return GUARD; } },
     evidence: { rpcOrigin: new URL(p.config.walletAgreement.rpcUrl).origin, readEvidence: async () => ({ disposition: 'indeterminate', reason: 'TEST-readback-pending' }) },
     // The chain authenticates only a signed CREATE it is given; without one it reports the missing pointer.
     chain: { readCommitment: async ({ signedProjection }) => (++readback.reads, signedProjection === undefined && !readback.verifiesWithoutAnswer
@@ -124,7 +127,7 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
   };
   // `networkFee` answers the chain's fee read: the OS a Pay debits beyond its price (gas and node fees).
   const hooks = { bridge: null, beforeNonce: () => {}, networkFee: async () => NETWORK_FEE_OS, payment: state.payment };
-  const chain = { network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }),
+  const chain = { network: 'testnet', pinnedIdentity: chainIdentity, networkIdentity: async () => ({ identity: chainIdentity, mode: 'public-chain-read' }),
     getAddressNonce: async () => { await hooks.beforeNonce(); return HANDOFF_NONCE_FENCE; }, getTransactionFees: () => hooks.networkFee() };
   const verifier = { verify: async () => ({ transactable: true, contentHash: made.pin.contentHash, price: { amountOs: osText(priceOs) },
     payee: agreementTerms(made.agreement).payee, checks: [], evidence: { chainMode: 'TEST' } }) };
@@ -142,7 +145,7 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
     const store = createSqlitePurchaseStore(), now = () => w.state.time;
     protocol = createProtocolPurchases({ db: p.db, ops: p.ops, coordinates: createCoordinateStore({ db: p.db, now }), dacsProtocol, admission: w.admission,
       buyerAccess: { assertWallet() {} }, store, now, chain, feeCeilingOs, ...receiptLimits, ...p.factory });
-    service = createPurchaseService({ db: p.db, ops: p.ops, coordinates: createCoordinateStore({ db: p.db, now }), store, chain, verifier, challenges, protocol,
+    service = createPurchaseService({ paymentInclusionMarginMs: 180_000, db: p.db, ops: p.ops, coordinates: createCoordinateStore({ db: p.db, now }), store, chain, verifier, challenges, protocol, purchaseChecks: { provenUnpaid: unpaidProofOf(protocol) },
       accounts: { listWallets: () => [{ address: w.buyer.address }] }, config: { demAmountEncoding: 'os-string' }, purposes: { APPROVE_PURCHASE: APPROVAL_PURPOSE }, now, feeCeilingOs });
   };
   build();

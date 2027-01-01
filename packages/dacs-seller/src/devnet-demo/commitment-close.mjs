@@ -387,7 +387,9 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
         }
       } catch { unread = true; }
     }
-    const rows = await journal.entries();
+    let rows;
+    try { rows = await journal.entries(); }
+    catch (error) { unpaid?.begin(null); throw error; }
     unpaid?.begin(rows);
     for (const [key, row] of rows) if (key.startsWith('demo/wallet/') && row?.included) included.add(row.hash);
     return rows.map(([key, row]) => [key, forReview(row)]);

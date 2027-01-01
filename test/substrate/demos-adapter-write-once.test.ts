@@ -1,5 +1,6 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { setTimeout as realDelay } from "node:timers/promises";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -242,6 +243,7 @@ async function writeOnceError(adapter: DemosAdapter, name: string) {
 }
 
 afterEach(async () => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   await Promise.all(
     servers.splice(0).map((server) =>
@@ -410,19 +412,30 @@ describe("DemosAdapter broadcasts that never reached the node", () => {
       adapter.raw.nodeCall = async (message, args) =>
         message === "getTransactionStatus" ? { state: "unknown" } : nodeCall(message, args);
 
-      expect(await write(adapter, "answered-400")).toMatchObject({
+      // The first writer keeps its lease and repeats the proof reads on a timer. The clock follows real time until its first
+      // check is over and then stands still, so only the next write can ask for another check.
+      vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
+      const first = write(adapter, "answered-400");
+      let ended = false;
+      void first.finally(() => { ended = true; });
+      while (!ended || !adapter["heldBroadcastError"]) {
+        await realDelay(1);
+        await vi.advanceTimersByTimeAsync(ended ? 0 : 1);
+      }
+      expect(await first).toMatchObject({
         code: "broadcast-failed", receipt: { txRef: hash },
       });
       expect(finalStages(puts)).toEqual(["broadcast-intent"]);
 
       // The next write reads the first one back and waits for its proof before it signs.
-      const buildReads = node.count("nodeCall:getNetworkInfo");
-      const proofReads = node.count("nodeCall:getLastBlockNumber");
+      const reads = () => [node.count("nodeCall:getNetworkInfo"), node.count("nodeCall:getLastBlockNumber")];
+      const [buildReads, proofReads] = reads() as [number, number];
       expect(await write(adapter, "after-answered-400")).toMatchObject({
         code: "demos-write-unresolved", receipt: { state: "broadcast-unknown", txRef: hash },
       });
-      expect(node.count("nodeCall:getNetworkInfo")).toBe(buildReads + 1);
-      expect(node.count("nodeCall:getLastBlockNumber")).toBe(proofReads + 1);
+      expect(reads()).toEqual([buildReads + 1, proofReads + 1]);
+      await realDelay(50);
+      expect(reads()).toEqual([buildReads + 1, proofReads + 1]);
       expect(adapter.raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
       expect(node.count("execute:confirmTx")).toBe(1);
       expect(node.count(BROADCAST)).toBe(1);

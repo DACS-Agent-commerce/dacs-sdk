@@ -83,7 +83,7 @@ async function authorityGroup(context) {
   const passive = { read: async () => ({}), verifyReceipt: async () => 'valid' };
   const issue = () => admitTp1Authority({ binding, currentLocal: () => LOCAL });
   const devnetCapability = (token, bound) => createDevnetDemoDeliveryCapability({ authority: token, binding: bound,
-    anchor: { authority: token.label, publish: write, readRetained: async () => ({}), ...passive } });
+    anchor: { authority: token.label, writer: `did:demos:agent:${'a'.repeat(64)}`, publish: write, readRetained: async () => ({}), ...passive } });
   const labelled = (token, capability) => ({ labelled: capability.authority === token.label });
   const entries = {
     createDemDeliveryContext: await target(context, counts, { issued: true, prepare: issue,

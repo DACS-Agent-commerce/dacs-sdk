@@ -22,10 +22,12 @@ import {
   preparePrivateStoreDirectory,
   readPrivateFile,
 } from "../filesystem/privateStore.js";
+import { phaseOneWire } from "../wire/revision.js";
 import {
   DURABLE_RFQ_LIFECYCLE_STORE_VERSION,
   durableRfqLifecycleRecordViolation,
   durableRfqLifecycleTransitionViolation,
+  readCurrentRfq,
   type DurableRfqLifecycleRecord,
   type DurableRfqLifecycleRole,
   type DurableRfqLifecycleStore,
@@ -213,6 +215,31 @@ function sameOwner(left: LockOwner, right: LockOwner | null): boolean {
 export async function createFsDurableRfqLifecycleStore<TSignature = unknown>(
   options: FsDurableRfqLifecycleStoreOptions,
 ): Promise<DurableRfqLifecycleStore<TSignature>> {
+  return (await openStore<TSignature>(options)).store;
+}
+
+/** Run at startup and periodically for one role. Only the successful writer counts an ending. */
+export async function sweepOverdueRfqTalks(options: FsDurableRfqLifecycleStoreOptions, nowMs = Date.now) {
+  const { recordsDir, readByHash, store, role } = await openStore(options);
+  let ended = 0, unreadable = 0;
+  for (const name of await readdir(recordsDir)) {
+    if (!/^[0-9a-f]{64}\.json$/.test(name)) continue;
+    try {
+      const result = await readCurrentRfq(
+        () => readByHash(role, name.slice(0, -5)),
+        (prior, next) => store.compareAndSwap(role, prior.jobId, prior.revision, next),
+        nowMs,
+      );
+      if (result.status !== "ok") unreadable++;
+      else if (result.ended) ended++;
+    } catch {
+      unreadable++;
+    }
+  }
+  return { ended, unreadable };
+}
+
+async function openStore<TSignature>(options: FsDurableRfqLifecycleStoreOptions) {
   const captured = captureOptions(options);
   const root = await preparePrivateStoreDirectory(
     captured.dir,
@@ -326,16 +353,21 @@ export async function createFsDurableRfqLifecycleStore<TSignature = unknown>(
     }
   }
 
-  async function readRecord(
+  function readRecord(role: DurableRfqLifecycleRole, jobId: string) {
+    return readByHash(role, jobKeyHash(role, jobId), jobId);
+  }
+
+  async function readByHash(
     role: DurableRfqLifecycleRole,
-    jobId: string,
+    hash: string,
+    jobId?: string,
   ): Promise<DurableRfqRecordLoad<TSignature>> {
     if (role !== captured.role) {
       return { status: "corrupt", reason: "RFQ store role isolation was violated" };
     }
     let text: "missing" | string;
     try {
-      text = await safeReadText(recordPath(role, jobId));
+      text = await safeReadText(join(recordsDir, `${hash}.json`));
     } catch (cause) {
       return {
         status: cause instanceof DacsError ? "corrupt" : "unavailable",
@@ -354,7 +386,7 @@ export async function createFsDurableRfqLifecycleStore<TSignature = unknown>(
       !exactKeys(parsed, ["envelopeVersion", "role", "jobKeyHash", "record", "mac"]) ||
       parsed.envelopeVersion !== ENVELOPE_VERSION ||
       parsed.role !== role ||
-      parsed.jobKeyHash !== jobKeyHash(role, jobId) ||
+      parsed.jobKeyHash !== hash ||
       typeof parsed.mac !== "string" ||
       !MAC.test(parsed.mac) ||
       !plainRecord(parsed.record)
@@ -381,7 +413,7 @@ export async function createFsDurableRfqLifecycleStore<TSignature = unknown>(
     const violation = durableRfqLifecycleRecordViolation<TSignature>(parsed.record);
     if (violation !== null) return { status: "corrupt", reason: violation };
     const record = parsed.record as unknown as DurableRfqLifecycleRecord<TSignature>;
-    if (record.role !== role || record.jobId !== jobId) {
+    if (record.role !== role || jobKeyHash(role, record.jobId) !== hash || (jobId !== undefined && record.jobId !== jobId)) {
       return { status: "corrupt", reason: "RFQ record path identity differs" };
     }
     return { status: "ok", record: structuredClone(record) };
@@ -453,11 +485,13 @@ export async function createFsDurableRfqLifecycleStore<TSignature = unknown>(
     return metadata;
   }
 
-  async function unlinkIfExists(path: string): Promise<void> {
+  async function unlinkIfExists(path: string): Promise<boolean> {
     try {
       await unlink(path);
+      return true;
     } catch (cause) {
       if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
+      return false;
     }
   }
 
@@ -575,43 +609,43 @@ export async function createFsDurableRfqLifecycleStore<TSignature = unknown>(
     return true;
   }
 
-  async function reclaimLockIfSafe(path: string): Promise<void> {
+  async function reclaimLockIfSafe(path: string): Promise<boolean> {
     let candidate;
     try {
       candidate = await lockMetadata(path);
     } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code === "ENOENT") return;
+      if ((cause as NodeJS.ErrnoException).code === "ENOENT") return false;
       throw cause;
     }
-    if (Date.now() - candidate.mtimeMs <= captured.lockStaleMs) return;
+    if (Date.now() - candidate.mtimeMs <= captured.lockStaleMs) return false;
     const candidateOwner = await readLockOwner(path);
     if (candidateOwner === null) {
       throw new DacsError("RFQ filesystem lock owner is malformed");
     }
-    if (processAlive(candidateOwner.pid)) return;
+    if (processAlive(candidateOwner.pid)) return false;
 
     const gateOwner = { pid: process.pid, token: randomUUID() };
-    if (!(await acquireReclaimGate(gateOwner))) return;
+    if (!(await acquireReclaimGate(gateOwner))) return false;
     try {
       let observed;
       try {
         observed = await lockMetadata(path);
       } catch (cause) {
-        if ((cause as NodeJS.ErrnoException).code === "ENOENT") return;
+        if ((cause as NodeJS.ErrnoException).code === "ENOENT") return false;
         throw cause;
       }
-      if (Date.now() - observed.mtimeMs <= captured.lockStaleMs) return;
+      if (Date.now() - observed.mtimeMs <= captured.lockStaleMs) return false;
       const observedOwner = await readLockOwner(path);
       if (observedOwner === null) {
         throw new DacsError("RFQ filesystem lock owner is malformed");
       }
-      if (processAlive(observedOwner.pid)) return;
+      if (processAlive(observedOwner.pid)) return false;
 
       const quarantine = `${path}.${randomUUID()}.stale`;
       try {
         await rename(path, quarantine);
       } catch (cause) {
-        if ((cause as NodeJS.ErrnoException).code === "ENOENT") return;
+        if ((cause as NodeJS.ErrnoException).code === "ENOENT") return false;
         throw cause;
       }
       const moved = await lockMetadata(quarantine);
@@ -626,8 +660,9 @@ export async function createFsDurableRfqLifecycleStore<TSignature = unknown>(
       ) {
         throw new DacsError("RFQ filesystem lock changed during stale recovery");
       }
-      await unlinkIfExists(quarantine);
+      const removed = await unlinkIfExists(quarantine);
       await syncDirectory(locksDir);
+      return removed;
     } finally {
       await releaseReclaimGate(gateOwner);
     }
@@ -641,15 +676,19 @@ export async function createFsDurableRfqLifecycleStore<TSignature = unknown>(
     const path = lockPath(role, jobId);
     const owner = { pid: process.pid, token: randomUUID() };
     const deadline = performance.now() + captured.lockTimeoutMs;
+    let retryAfterReclaim = false;
     for (;;) {
       try {
         await exclusiveWriteOwner(path, owner);
         break;
       } catch (cause) {
         if ((cause as NodeJS.ErrnoException).code !== "EEXIST") throw cause;
-        await reclaimLockIfSafe(path);
+        if (retryAfterReclaim) throw new DacsError("RFQ filesystem record lock timed out");
+        const reclaimed = await reclaimLockIfSafe(path);
         if (performance.now() >= deadline) {
-          throw new DacsError("RFQ filesystem record lock timed out");
+          if (!phaseOneWire || !reclaimed) throw new DacsError("RFQ filesystem record lock timed out");
+          retryAfterReclaim = true;
+          continue;
         }
         await sleep(captured.lockPollMs);
       }
@@ -661,10 +700,8 @@ export async function createFsDurableRfqLifecycleStore<TSignature = unknown>(
     }
   }
 
-  return {
-    load(role, jobId) {
-      return readRecord(role, jobId);
-    },
+  const store: DurableRfqLifecycleStore<TSignature> = {
+    load: readRecord,
     async create(candidate): Promise<DurableRfqRecordCreate<TSignature>> {
       let ownedCandidate: DurableRfqLifecycleRecord<TSignature>;
       try {
@@ -759,4 +796,5 @@ export async function createFsDurableRfqLifecycleStore<TSignature = unknown>(
       }
     },
   };
+  return { store, recordsDir, readByHash, role: captured.role };
 }

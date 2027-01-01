@@ -1,5 +1,6 @@
 // Earlier plans keep their decision in the plan itself. Check it at both wallet gates and on repeat retirement.
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
+import { BUYER_RECORD, signedBuyerCreate } from '../wallet/buyer-record-create.mjs';
 import { planRequestHash } from './agreement-create-delivery.mjs';
 import { matchesRequest, unsignedRequest } from './agreement-delivery-mark.mjs';
 import { closedCreate } from '../wallet/key-calls.mjs';
@@ -11,7 +12,10 @@ const planId = plan => sha256Hex(canonicalize([plan.scope, plan.writer, plan.log
 
 export async function releasedAgreementPlan(plan, journal, source) {
   const { pins } = source, { retirement, nonce, owner, payload } = plan;
-  if (plan.artifactKind !== 'Agreement' || plan.handoffMark !== 1 || plan.planId !== planId(plan)
+  if (plan.artifactKind === BUYER_RECORD) {
+    if (!['refused-before-signature', 'purchase-ended-before-handoff'].includes(retirement?.reason) || !signedBuyerCreate(payload.content)) return false;
+  } else if (plan.artifactKind !== 'Agreement') return false;
+  if (plan.handoffMark !== 1 || plan.planId !== planId(plan)
     || owner !== addressForClaim(plan.writer) || !Number.isSafeInteger(nonce) || nonce < 1
     || payload.content.nonce !== nonce || payload.content.from !== owner || payload.content.to !== plan.nativeAddress
     || plan.nativeAddress !== deriveStorageAddress(owner, plan.programName, nonce)

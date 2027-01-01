@@ -154,3 +154,9 @@ test("a type-only star re-export is refused rather than listed as values", () =>
     "index.ts": "export * from \"./a.js\";\n",
   })).toEqual(["value x"]);
 });
+
+test("the built package root exports keepCopy and otherSide", async () => {
+  const built = await import(new URL("../dist/index.js", import.meta.url).href) as Record<string, unknown>;
+  expect(typeof built.keepCopy).toBe("function");
+  expect(typeof built.otherSide).toBe("function");
+}, 30_000);

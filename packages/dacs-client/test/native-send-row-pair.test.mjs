@@ -157,7 +157,7 @@ test('a payment the chain ran all the same is read back as included, also when i
   const { w, tx } = await stoppedSend(t);
   w.chain.later(11);
   await w.read(tx);
-  w.chain.makeBlock([tx]);
+  w.chain.includeOnNewBranch(tx);
   assert.equal((await outcome(w.read(tx))).disposition, 'included');
 });
 
@@ -332,6 +332,30 @@ async function acceptedPayment(t, sign = w => w.payment(1)) {
   assert.deepEqual(await stages(w), ['broadcast-accepted', 'broadcast-accepted']);
   return { w, tx };
 }
+
+test('every closing save for an acknowledged broadcast compares and replaces both copies', async t => {
+  const { w, tx } = await acceptedPayment(t);
+  const journal = w.journal(), pair = journal.putPaymentPair, put = journal.put;
+  const marks = [];
+  journal.putPaymentPair = async (lane, key, value, expected) => {
+    const beforeLane = await journal.get(lane), beforeIntent = await journal.get(key);
+    assert.deepEqual(JSON.parse(expected), { lane: beforeLane, intent: beforeIntent });
+    await pair(lane, key, value, expected);
+    assert.deepEqual(await journal.get(lane), await journal.get(key));
+    marks.push(value.stage === 'failed' ? 'failed' : value.closing.block?.number ?? null);
+  };
+  journal.put = async (key, row) => {
+    if (row?.hash === tx.hash && row.closing) assert.fail('single closing save');
+    return put(key, row);
+  };
+  w.chain.later(11);
+  assert.deepEqual(await w.read(tx), PENDING(tx));
+  assert.deepEqual(marks, [null, 111]);
+  w.chain.later(16);
+  assert.deepEqual(await w.read(tx), RELEASED(tx));
+  assert.deepEqual(marks, [null, 111, 'failed']);
+  assert.deepEqual([w.chain.confirms.length, w.chain.broadcasts.length], [1, 1]);
+});
 
 test('an accepted payment needs its entire closing window even when another transaction uses the number', async t => {
   const { w, tx } = await acceptedPayment(t);

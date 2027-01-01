@@ -114,6 +114,7 @@ test('verifyReceipt answers invalid for a missing or non-object input', async ()
   const f = readbackFixture();
   assert.equal(await f.adapter.verifyReceipt(), 'invalid');
   for (const input of [null, 7, {}]) assert.equal(await f.adapter.verifyReceipt(input), 'invalid');
+  assert.equal(await f.adapter.verifyReceipt({}, null), 'invalid');
   assert.equal(f.calls.length, 0);
 });
 test('the signed delivery binding is valid', async () => {

@@ -19,9 +19,12 @@ export function selectedDirectoryPolicy(): Readonly<{
 }
 
 export { validateListingArtifact } from "../agent/listingValidation.js";
-export { isIdentityBundle, isListingDraft, isRevocationBinding } from "../artifacts/validators.js";
+export {
+  hasListingDraftShape, isIdentityBundle, isListingDraft, isRevocationBinding,
+  LISTING_SIZE_LIMIT_OCTETS, listingEnvelopeShapeRefusal, oversizedListingOctets,
+} from "../artifacts/validators.js";
 export { canonicalize, contentHash } from "../canonical/index.js";
 export { ed25519Verify, publicKeyFromRaw } from "../crypto/ed25519Verify.js";
-export { signedBytes } from "../crypto/signedBytes.js";
+export { signedBuffer as signedBytes } from "../crypto/signedBuffer.js";
 export { identityBundleHash } from "../identity/bundle.js";
 export { DACS_STANDARD_PIN, VERSION } from "../version.js";

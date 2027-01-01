@@ -9,6 +9,7 @@ import { droppedCreateRead, referenceBlock } from './helpers/dropped-create.mjs'
 
 // Loaded after the admission hook, so everything under test sees the admission double.
 const { OperationError } = await import('../src/client-errors.mjs');
+const { timeForPayment } = await import('./helpers/payment-time.mjs');
 const { loadNodeDemos } = await import('../src/wallet/node-demos-loading.mjs');
 const { causeChain } = await import('./helpers/node-wallet-signing-spy.mjs');
 const { assertFenceFree, defaultContext, FEE_CEILING_OS, gateWorld, microtaskMarker, openPass, sellerPublications } = await import('./helpers/effect-gate-world.mjs');
@@ -23,6 +24,11 @@ const causesOf = (w, result) => causeChain(w.session.internalCauseOf(result));
 const nativeRequest = (w, amountOs = '2500000000') => ({ method: 'sendTransaction', params: [buildNativeTransferPayload({
   from: w.session.wallet.getPublicAccount().address, to: '0x' + '2'.repeat(64), amountOs, nonce: 1, timestamp: T0, encoding: 'os-string' })] });
 const sendNative = (w, amountOs) => w.session.wallet.request(nativeRequest(w, amountOs));
+const sendTimedNative = async (w, amountOs) => {
+  const request = nativeRequest(w, amountOs);
+  await timeForPayment(w.journal(), request.params[0]);
+  return w.session.wallet.request(request);
+};
 const sendAnchor = async w => w.session.wallet.request(await agreementRequest(w));
 const RESEND_GAP_MS = 10 * 60_000;
 // Recover the seller's retained Listing while the node still accepts its signed height.
@@ -88,10 +94,12 @@ test("after SDK preparation one gate pass runs optional qualify, then its fresh 
 });
 
 test("a synchronous check is told the account number and the reference block of the transaction at its signature, and only the phase at each transmission", async t => {
-  const w = await gateWorld(t), told = [];
-  const pass = await openPass(w, { pass: { synchronousChecks: [step => { told.push(step); }] } });
+  const w = await gateWorld(t), told = [], answers = [];
+  const pass = await openPass(w, { pass: { synchronousChecks: [({ ...step }) => { if (step.phase === "sign") { answers.push(step.keyUnused); delete step.keyUnused; } told.push(step); }] } });
   const result = await pass.run(() => sendAnchor(w));
   assert.equal(result.success, true, JSON.stringify(result));
+  // The signature check also gets a function that says whether the key was left unused. The key signed here, so both answer false.
+  assert.deepEqual(answers.map(keyUnused => keyUnused()), [false, false]);
   const { nonce, reference_block: referenceBlock } = w.node.confirms[0].content;
   assert.ok(Number.isSafeInteger(nonce) && Number.isSafeInteger(referenceBlock), 'the signed content names both');
   const signing = { phase: 'sign', nonce, referenceBlock };
@@ -333,27 +341,29 @@ test("with the approval revision still current, a finalized debit that differs f
   refusedBeforeEffect(w, result, 'payload_mismatch');
 });
 
-test("through the real native session finalContent, an approved price of 50 DEM plus 1 DEM fees signs once; full debit is 51 DEM and fee debit is 1 DEM", async t => {
-  const w = await qualifiedWorld(t), debits = captureDebits(t, w);
-  answerNetworkFee(w, 0);
-  const result = await (await openPass(w)).run(() => sendNative(w, '50000000000'));
-  assert.equal(result.success, true, JSON.stringify(result));
-  assert.deepEqual(debits, [{ totalDebitOs: '51000000000', feeDebitOs: '1000000000' }]);
-  assert.equal(w.signsInsideSign, 1);
-});
+for (const send of [sendNative, sendTimedNative]) {
+  test(send.name + ": through the real native session finalContent, an approved price of 50 DEM plus 1 DEM fees signs once; full debit is 51 DEM and fee debit is 1 DEM", async t => {
+    const w = await qualifiedWorld(t), debits = captureDebits(t, w);
+    answerNetworkFee(w, 0);
+    const result = await (await openPass(w)).run(() => send(w, '50000000000'));
+    assert.equal(result.success, true, JSON.stringify(result));
+    assert.deepEqual(debits, [{ totalDebitOs: '51000000000', feeDebitOs: '1000000000' }]);
+    assert.equal(w.signsInsideSign, 1);
+  });
 
-test("with a nonzero separately approved native price, approved fees exactly 50 DEM sign and approved fees 50 DEM plus one OS refuse before the inner signature", async t => {
-  for (const [ceilingOs, signs] of [[FEE_CEILING_OS, 1], [String(BigInt(FEE_CEILING_OS) - 1n), 0]]) {
-    // The host ceiling covers the whole 52.5 DEM debit, so the pass's fee ceiling alone decides.
-    const w = await qualifiedWorld(t, undefined, { feeCeilingOs: '52500000000' }), debits = captureDebits(t, w);
-    answerNetworkFee(w, 49);
-    const result = await (await openPass(w, { pass: { feeCeilingOs: ceilingOs } })).run(() => sendNative(w));
-    if (signs) {
-      assert.equal(result.success, true, JSON.stringify(result));
-      assert.deepEqual(debits, [{ totalDebitOs: '52500000000', feeDebitOs: FEE_CEILING_OS }], 'the 2.5 DEM price is in the total, not in the compared fee');
-    } else refusedBeforeEffect(w, result, 'write-fee-cap');
-  }
-});
+  test(send.name + ": with a nonzero separately approved native price, approved fees exactly 50 DEM sign and approved fees 50 DEM plus one OS refuse before the inner signature", async t => {
+    for (const [ceilingOs, signs] of [[FEE_CEILING_OS, 1], [String(BigInt(FEE_CEILING_OS) - 1n), 0]]) {
+      // The host ceiling covers the whole 52.5 DEM debit, so the pass's fee ceiling alone decides.
+      const w = await qualifiedWorld(t, undefined, { feeCeilingOs: '52500000000' }), debits = captureDebits(t, w);
+      answerNetworkFee(w, 49);
+      const result = await (await openPass(w, { pass: { feeCeilingOs: ceilingOs } })).run(() => send(w));
+      if (signs) {
+        assert.equal(result.success, true, JSON.stringify(result));
+        assert.deepEqual(debits, [{ totalDebitOs: '52500000000', feeDebitOs: FEE_CEILING_OS }], 'the 2.5 DEM price is in the total, not in the compared fee');
+      } else refusedBeforeEffect(w, result, 'write-fee-cap');
+    }
+  });
+}
 
 test("a native seller amount changed after exact approval refuses before the inner signature even when fees remain below 50 DEM; malformed or inconsistent total and fee components also refuse", async t => {
   const { Demos } = await (await import('../src/wallet/node-demos-loading.mjs')).loadNodeDemos(), original = Demos.prototype.sign;
@@ -446,10 +456,11 @@ test("second job closes approval during final authority await and inner effect i
   }
 });
 
-test("serialized old pass cannot authorize a reopened composition", async t => {
+for (const timed of [false, true]) test(`serialized old pass cannot authorize a reopened composition (${timed ? 'timed' : 'untimed'})`, async t => {
   const w = await qualifiedWorld(t), old = await openPass(w);
   const serialized = JSON.parse(JSON.stringify(old.handle));
   await w.restart();
+  if (timed) await timeForPayment(w.journal(), w.request.params[0]);
   for (const handle of [old.handle, serialized]) {
     const result = await w.session.runInEffectPass(handle, () => w.send());
     assert.equal(result.error?.code, 'effect_pass_invalid', JSON.stringify(result));
@@ -499,7 +510,7 @@ test("after a broadcast refusal, a restart transmits nothing by itself and a lat
 });
 
 test("a pass that holds the exported owner's own fence completes native sends and session anchors: the transport's nested acquisitions inside the pass reuse that fence, and it is free once the pass ends", { timeout: 20_000 }, async t => {
-  for (const seller of [true, false]) for (const send of [sendNative, sendAnchor]) {
+  for (const seller of [true, false]) for (const send of [sendNative, sendTimedNative, sendAnchor]) {
     const w = await gateWorld(t, { seller, ...(seller ? { qualify: async () => w.currentOwner().local.connectionId } : {}) });
     const events = [], pass = await openPass(w, { events });
     const result = await pass.run(() => send(w));

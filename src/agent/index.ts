@@ -625,3 +625,18 @@ export {
   type VerifyDurableSellerTerminalResultInput,
   type VerifiedDurableSellerTerminalResult,
 } from "./runDurableFulfilmentCore.js";
+export {
+  decideAsk, decideAnswer, decideCheck, closeOpenChallenges, acceptedChallenge, nonceIsUsedUp,
+  type JobStanding,
+} from "./presentationChallenge.js";
+export {
+  checkedBy, CHECKED_WORDS, type Checked,
+} from "./directedVet/contract.js";
+export {
+  decidePair, type PairQuestion, type PairDecision, type OneSide, type FetchedRecords, type RecordCopy,
+} from "./directedVet/decide.js";
+export {
+  createOwnRecord, vetKey, isWritten, signedRecord,
+  type CopyQuestion, type FoundReceipt, type CopyList,
+} from "./directedVet/ownRecord.js";
+export { ownSide } from "./directedVet/recordCopies.js";

@@ -85,8 +85,8 @@ test("every member of the delegation payload and its signature is mutated once, 
   assert.equal(w.state.signs.length, 0);
 });
 test("a derived Agreement deadline earlier than the delegation's expiry is refused seller_delegation_invalid (K2-DEL-8)", async (t) => {
-  // The seller derives the Agreement deadline about 6 h after the bound time; a 12 h session outlives it, within the 24 h bound.
-  const w = await delegatedBuyerWorld(t, { resolvers: 'delegated-only', sessionLifetimeMs: 12 * 60 * 60 * 1000 }), { p, signature } = await contextAccepted(w);
+  // This seller's Agreement deadline is 1 h after the bound time; the session lasts 2 h, within the approval's 4 h.
+  const w = await delegatedBuyerWorld(t, { resolvers: 'delegated-only', paidHost: { deadlineSecAfterCommit: 3600 } }), { p, signature } = await contextAccepted(w);
   await assert.rejects(p.call('agreementPlan', { signature }), code('seller_delegation_invalid'));
   assert.equal(w.stored(p.id).state.protocol.planned, undefined);
 });

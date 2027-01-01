@@ -6,9 +6,11 @@
 // registered capability (helpers/context-wire-world.mjs).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { causeOf } from './helpers/refusal-body.mjs';
 import { canonicalize, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS, admitPreAgreementRequest, wireOperationId } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS, admitPreAgreementRequest, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { sellerContextChallengeScope, SellerTransportError, sellerContextScopeHash } from '../src/dacs/seller-transport-auth.mjs';
 import { AGREEMENT_CONTEXT_SOURCE } from '../src/dacs/agreement-context-consumer.mjs';
 import { createDemDeliveryContext, demDeliveryContextHost, resolveDemDeliverySellerContext } from '../src/dacs/dem-delivery-context-consumer.mjs';
@@ -24,6 +26,7 @@ import { watchSql } from './helpers/challenge-route-fixture.mjs';
 import { JOB as WIRE_JOB, JOB2 as WIRE_JOB2, T0, contextWireWorld } from './helpers/context-wire-world.mjs';
 import { NOW, buyer, seller, JOB as AGENT_JOB } from './helpers/protocol-fixture.mjs';
 import { proposalAdmissionFixture } from './helpers/proposal-admission-fixture.mjs';
+import { twoSidedTest } from './helpers/two-sided-cases.mjs';
 
 const [JOB] = JOBS;
 const LEASE_UNTIL = NOW + 300_000;
@@ -1578,6 +1581,44 @@ test('a job that keeps no purchase tuple because it is pending its hold, aborted
     await answeredWithoutWrite(t, w, request, [409, 'context_job_closed']);
   });
 });
+
+// Sends a code this seller never issued while the hold of the issued one is pending, from another buyer and from the job's own. It goes
+// over real HTTP, because only a sent status decides whether a refused message keeps its place.
+async function unknownCodeDuringHold(t, expected, places) {
+  const w = await contextWireWorld(t), request = await w.startContext(), entered = deferred(), release = deferred(), { db } = w.internals;
+  const server = createServer(w.handler).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const post = async ({ url, header, text }) => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}${url}`, { method: 'POST',
+      headers: { 'content-type': 'application/json', [DACS_SELLER_HTTP_HEADER]: header, connection: 'close' }, body: text });
+    const answer = { status: response.status, text: await response.text(), signature: response.headers.get(DACS_SELLER_HTTP_HEADER) };
+    return { ...answer, body: JSON.parse(answer.text) };
+  };
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT IN ('kit_refused_messages', 'sqlite_sequence')").all();
+  const rows = () => tables.map(({ name }) => [name, db.prepare(`SELECT * FROM ${name}`).all()]);
+  w.behaviour.policyReserve = async () => { entered.resolve(); await release.promise; return null; };
+  const first = post(request);
+  try {
+    await entered.promise;
+    assert.equal(w.rowOf().state, 'intent');
+    const before = rows();
+    for (const actor of [w.other, w.buyer]) {
+      const unknown = await w.startContext({ actor, nonce: '0'.repeat(64) }), answer = await post(unknown);
+      assert.deepEqual([answer.status, answer.body], expected);
+      await unknown.verify(answer);
+    }
+    assert.deepEqual(summary(await post(request)), [503, 'context_attempt_pending']);
+    assert.deepEqual(rows(), before);
+    assert.deepEqual(db.prepare('SELECT source, count(*) AS n FROM kit_refused_messages GROUP BY source ORDER BY source').all(), places);
+  } finally { release.resolve(); }
+  assert.equal((await first).status, 200);
+}
+twoSidedTest(import.meta.url)('a code never issued is refused context_challenge_mismatch 409 while the hold of a two-sided job is pending, and writes only its message place', (t) =>
+  unknownCodeDuringHold(t, [409, { error: 'context_challenge_mismatch', message: 'context_challenge_mismatch' }],
+    [{ source: 'connection 127.0.0.1', n: 2 }, { source: 'job ' + WIRE_JOB, n: 1 }]));
+test('a code never issued still gets context_attempt_pending 503 from an ordinary seller while the hold is pending', (t) =>
+  unknownCodeDuringHold(t, [503, { error: 'context_attempt_pending', message: 'context_attempt_pending' }], []));
 
 test('a first admission over the hourly start limit is refused unpaid_start_limit 429 and takes no hold', async (t) => {
   const w = await contextWireWorld(t, { storeOptions: { contextStartLimits: { maxStartsPerHour: 1, maxStartsPerBuyerPerHour: 1 } } });

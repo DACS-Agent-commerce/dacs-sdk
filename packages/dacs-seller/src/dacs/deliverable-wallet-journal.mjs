@@ -115,9 +115,9 @@ function createInput({ logicalAddress, report, writer, jobId, receiptContentHash
 /** Opens the seller's Deliverable journal (see above). Throws TypeError for an unusable option, path or file. */
 export function createDeliverableWalletJournal(options) {
   const core = createSignedCreateJournal({ ...options, table: DELIVERABLE_TABLE });
-  const guarded = (input, authorize, resume) => core.guardedCreate({ ...createInput(input), expectedJournalId: input.expectedJournalId, authorize }, { resume });
-  const submitAuthorized = async (input, authorize) => ({ status: 'accepted', reconciliationId: (await guarded(input, authorize, false)).txHash });
-  const resume = async (input, authorize) => guarded(input, authorize, true);
+  const guarded = (input, authorize, resume, recheck) => core.guardedCreate({ ...createInput(input), expectedJournalId: input.expectedJournalId, authorize, recheck }, { resume });
+  const submitAuthorized = async (input, authorize, recheck) => ({ status: 'accepted', reconciliationId: (await guarded(input, authorize, false, recheck)).txHash });
+  const resume = async (input, authorize, recheck) => guarded(input, authorize, true, recheck);
   const journal = Object.freeze({ submitAuthorized, resume, readSignedProjection: core.readSignedProjection, readWithheldCreateScope: core.readWithheldCreateScope,
     requireWithheldCreateScope: core.requireWithheldCreateScope, withheldMarkerOf: core.withheldMarkerOf, clearHeldWrite: core.clearHeldWrite, journalId: core.journalId, close: core.close });
   journals.set(submitAuthorized, journal);

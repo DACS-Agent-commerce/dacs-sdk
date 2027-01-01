@@ -327,6 +327,10 @@ const recorders = {
 
 /** The stand-in module source's entry: the recorder of `name` over the real export. */
 export const standIn = (name, real) => recorders[name](real);
+// Expose standIn through a shared global slot so redirected data: modules do not
+// statically import this preload module while it awaits vet-cleanup-read.mjs.
+const STAND_IN_SLOT = Symbol.for('dacs.seller.test.startChildStandIn');
+globalThis[STAND_IN_SLOT] = standIn;
 
 // [importing module, imported module, export] for each recorder; each imported module is the copy's own, but the client's durable
 // journal, which the copy imports from the client package.
@@ -352,8 +356,8 @@ const RECORDED = [
 ];
 for (const [from, target, name] of RECORDED) {
   const realUrl = JSON.stringify(target === CLIENT_JOURNAL ? import.meta.resolve('@kynesyslabs/dacs-client/wallet/durable-journal') : new URL(`.${target}`, kit).href);
-  const source = `import * as real from ${realUrl};\nexport * from ${realUrl};\nimport { standIn } from ${JSON.stringify(import.meta.url)};\n`
-    + `export const ${name} = standIn(${JSON.stringify(name)}, real.${name});\n`;
+  const source = `import * as real from ${realUrl};\nexport * from ${realUrl};\n`
+    + `export const ${name} = globalThis[Symbol.for('dacs.seller.test.startChildStandIn')](${JSON.stringify(name)}, real.${name});\n`;
   redirectImport({ target, from, replacement: `data:text/javascript,${encodeURIComponent(source)}` });
 }
 

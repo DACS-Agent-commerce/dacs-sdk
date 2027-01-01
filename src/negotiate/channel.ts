@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import { types as nodeTypes } from "node:util";
 
 import type { VerificationDecision } from "../artifacts/types.js";
@@ -141,7 +142,7 @@ function isNonEmptyString(value: unknown): value is string {
     typeof value === "string" &&
     value.length > 0 &&
     value.trim() === value &&
-    value.normalize("NFC") === value
+    isNfc(value)
   );
 }
 

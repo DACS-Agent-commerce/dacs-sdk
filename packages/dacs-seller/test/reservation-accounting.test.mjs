@@ -14,7 +14,7 @@ import { SESSION_CHALLENGE_LIFETIME_MS } from '../src/dacs/session-admission.mjs
 import { fixtureListing } from './fixtures/listings.mjs';
 import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 import { accountingFixture, T0, JOB, JOB2, BUYER, SELLER, OTHER, PIN, PAYMENTS, PAYMENT_TX, CONTEXT, nonceKey } from './helpers/reservation-accounting-fixture.mjs';
-import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
+import { PUBLIC_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
 const refused = (code, status) => ({ code, ...(status === undefined ? {} : { status }) });
 const cause = new Error('TEST interrupted process');
@@ -207,9 +207,9 @@ test('P11b1-T12 the ported job and nonce capacity cases pass at accounting level
 test('accounting admits a context retry for a job whose context record is already counted', async t => {
   const f = await accountingFixture(t, { maxContextRecords: 1 });
   admitContextRecord(f, JOB);
-  const { jobId, buyer, seller, listingPin, agreementHash } = f.payload();
+  const { jobId, buyer, seller, listingPin, agreementHash, profile } = f.payload();
   f.db.prepare('INSERT INTO peer_jobs VALUES (?, ?)').run(JOB, canonicalize({ jobId, buyer, seller, listingPin, agreementHash }));
-  f.db.prepare('INSERT INTO kit_purchase_profiles VALUES (?, ?, ?)').run(JOB, canonicalize(FIXTURE_PROFILE), T0);
+  f.db.prepare('INSERT INTO kit_purchase_profiles VALUES (?, ?, ?)').run(JOB, canonicalize(profile), T0);
   assert.equal((await f.reserve(f.args(contextPayload(f)))).state, 'new');
   assert.equal(f.rows().length, 1); assert.equal(f.tuples(), 1); assert.equal(f.jobRows().length, 1);
 });
@@ -363,7 +363,7 @@ test('P11b1-T14 with maxJobs full and ready true, fresh-job refusals at steps 1â
   f.setTime(T0 + 60000);
   await assert.rejects(f.reserve(f.args(f.payload({ jobId: JOB2 }))), refused('peer_job_capacity'));
   f.reopen(); assert.equal(f.tuples(), 1);
-  const changed = { ...FIXTURE_PROFILE, pinVersion: 'TEST-other-pin' };
+  const changed = { ...PUBLIC_PROFILE, pinVersion: 'TEST-other-pin' };
   await assert.rejects(f.reserve(f.args(undefined, { keepProfile: changed })), refused('tp1_purchase_profile_mismatch'));
   assert.equal(f.tuples(), 1); assert.equal(f.rows().length, 1);
   const context = await accountingFixture(t, { maxContextRecords: 1 });

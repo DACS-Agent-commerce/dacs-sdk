@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { describe, expect, test, vi } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 import type {
   AnchorReceipt,
   BundlePartyRole,
@@ -625,6 +625,14 @@ const terminalTamperCases: Array<{
   },
 ];
 
+const revision = vi.hoisted(() => ({ phaseOneWire: false }));
+vi.mock("../../src/wire/revision.js", () => revision);
+/** The rest of this test reads as Phase 1. */
+const phaseOne = () => {
+  revision.phaseOneWire = true;
+  onTestFinished(() => { revision.phaseOneWire = false; });
+};
+
 describe("runDurableFulfilmentCore on repaired #120", () => {
   test.each(["required", "oneOf"] as const)("requires explicit presence opt-in for durable %s delivery on retry", async (placement) => {
     const h = durableHarness();
@@ -729,6 +737,45 @@ describe("runDurableFulfilmentCore on repaired #120", () => {
     expect(replay).toEqual(completed);
     expect(h.counts).toEqual({ payload: 0, delivery: 1, evidence: 1, final: 1 });
   });
+
+  test.each([["ordinary", false], ["two-sided", true]] as const)(
+    "a failed delivery of an %s order publishes its evidence at the stage of its build",
+    async (_name, twoSided) => {
+      if (twoSided) phaseOne();
+      const h = durableHarness({
+        kind: "attested-payload",
+        payloadFormat: "application/json",
+        verificationMethod: { kind: "self-signed" },
+      });
+      h.deps.verifyPayloadAttestationSignature = async () => ({
+        disposition: "invalid" as const,
+        reason: "signature is invalid",
+      });
+      const first = await runDurableFulfilmentToDeliveryReady(h.fixture.request, h.deps, h.durability);
+      // The two-sided order ends here. The ordinary one publishes nothing on this path and has no handoff for a failure, as in Phase 0.
+      expect(h.counts).toEqual({ payload: 0, delivery: 0, evidence: twoSided ? 1 : 0, final: twoSided ? 1 : 0 });
+      if (twoSided) {
+        expect(first).toMatchObject({ result: { decision: "failed", evidence: { outcome: "failure" } } });
+        return;
+      }
+      expect(first).toMatchObject({
+        status: "not-ready",
+        result: { decision: "indeterminate", code: "durable-delivery-ready-projection-failed", safeToRetryDelivery: false },
+      });
+      // It ends once the host has looked and found nothing published.
+      const ended = await runDurableFulfilmentCore(
+        h.fixture.request,
+        h.deps,
+        {
+          ...h.durability,
+          workerId: "failed-delivery-finaliser",
+          reconcileEvidencePublication: async () => ({ status: "absent", reason: "nothing published" }),
+        },
+      );
+      expect(ended).toMatchObject({ decision: "failed", evidence: { outcome: "failure" } });
+      expect(h.counts).toEqual({ payload: 0, delivery: 0, evidence: 1, final: 1 });
+    },
+  );
 
   test("rejects rebound finalisation authority before publishing evidence", async () => {
     const h = durableHarness();
@@ -1753,6 +1800,135 @@ describe("runDurableFulfilmentCore on repaired #120", () => {
     expect(h.counts).toEqual({ payload: 0, delivery: 1, evidence: 1, final: 1 });
   });
 
+  test("refuses an expired access term of an ordinary order as in Phase 0", async () => {
+    const h = durableHarness({ kind: "entitlement", durationSec: 3_600, renewable: true });
+    h.deps.nowMs = () => NOW - 1_000 + 3_600_000;
+    h.deps.submitDelivery = vi.fn(h.deps.submitDelivery);
+    expect(await runDurableFulfilmentCore(h.fixture.request, h.deps, h.durability)).toMatchObject({
+      decision: "failed",
+      errorClass: "permanent",
+      evidence: { outcome: "failure", reason: "entitlement is not bound to its parties and DeliverableSpec" },
+    });
+    expect(h.deps.submitDelivery).not.toHaveBeenCalled();
+  });
+
+  test("saves reconciliation before returning failure when the clock steps back after term expiry", async () => {
+    phaseOne();
+    const spec: SellerDeliverableSpec = { kind: "entitlement", durationSec: 3_600, renewable: true };
+    const endsAt = NOW - 1_000 + 3_600_000;
+    const base = durableHarness(spec);
+    let stopOnce = true;
+    const origClaim = base.store.claimCheckpoint.bind(base.store);
+    const wrappedStore = {
+      ...base.store,
+      claimCheckpoint: async (input: Parameters<typeof base.store.claimCheckpoint>[0]) => {
+        if (input.key === sellerFulfilmentCheckpointKey.deliveryReconciliation(2) && stopOnce) {
+          stopOnce = false;
+          throw new Error("simulated stop before reconciliation checkpoint");
+        }
+        return origClaim(input);
+      },
+    };
+    const sharePermit = (h: ReturnType<typeof durableHarness>) => {
+      h.deps.receiptStore = base.deps.receiptStore;
+    };
+
+    // Consume the permit while the term is still active and stop before a submission is begun.
+    // A begun submission that was never made leaves the order open (durableFulfilmentAccessTerm.test.ts).
+    const first = durableHarness(spec, { store: wrappedStore });
+    const { receiptStore } = base.deps;
+    first.deps.receiptStore = {
+      ...receiptStore,
+      consumePermit: async (...input) => {
+        await receiptStore.consumePermit(...input);
+        throw new Error("simulated stop before sending");
+      },
+    };
+    first.deps.nowMs = () => NOW;
+    first.deps.reconcileDelivery = async () => ({ status: "absent", reason: "nothing sent" });
+    await runDurableFulfilmentCore(first.fixture.request, first.deps, first.durability);
+    // The permit is used and no delivery was begun: its session does not exist yet.
+    expect(base.fixture.store.consumed).toBe(true);
+    expect((await base.store.load(base.fixture.claim.jobId)).status).toBe("missing");
+
+    // Run after term end: step the clock back right after the end of the term was read,
+    // then simulate a stop right before saving the reconciliation checkpoint.
+    const second = durableHarness(spec, { store: wrappedStore, workerId: "worker-clock-step-back" });
+    sharePermit(second);
+    let readsAfterAbsence: number | undefined;
+    second.deps.reconcileDelivery = async () => {
+      readsAfterAbsence = 0;
+      return { status: "absent", reason: "nothing sent" };
+    };
+    second.deps.nowMs = () =>
+      readsAfterAbsence !== undefined && ++readsAfterAbsence === 2 ? endsAt - 1 : endsAt;
+    const stopped = await runDurableFulfilmentCore(second.fixture.request, second.deps, second.durability);
+    expect(stopped).toMatchObject({
+      decision: "indeterminate",
+      reasons: ["Error: simulated stop before reconciliation checkpoint"],
+      safeToRetryDelivery: false,
+    });
+    const afterStop = await base.store.load(base.fixture.claim.jobId);
+    if (afterStop.status !== "ok") throw new Error("session missing");
+    expect(afterStop.record.checkpoints.some(
+      (c) => c.key === sellerFulfilmentCheckpointKey.deliveryReconciliation(2),
+    )).toBe(false);
+
+    // Restart after the stop: saves the reconciliation checkpoint and ends with one failure.
+    const third = durableHarness(spec, { store: wrappedStore, workerId: "worker-clock-step-back-retry" });
+    sharePermit(third);
+    third.deps.nowMs = () => endsAt;
+    third.deps.reconcileDelivery = async () => ({ status: "absent", reason: "nothing sent" });
+    const result = await runDurableFulfilmentCore(third.fixture.request, third.deps, third.durability);
+    expect(result).toMatchObject({
+      decision: "failed",
+      evidence: { outcome: "failure", observedAt: endsAt },
+    });
+    const afterDone = await base.store.load(base.fixture.claim.jobId);
+    if (afterDone.status !== "ok") throw new Error("session missing");
+    expect(afterDone.record.checkpoints.some(
+      (c) => c.key === sellerFulfilmentCheckpointKey.deliveryReconciliation(2) && c.stage === "outcome",
+    )).toBe(true);
+  });
+
+  test("returns indeterminate when a failed reconciliation meets a backward clock", async () => {
+    phaseOne();
+    const h = durableHarness();
+    let reconcileCalls = 0;
+    let stepBackOnce = false;
+    h.deps.reconcileDelivery = vi.fn(async () => {
+      reconcileCalls += 1;
+      if (reconcileCalls === 1) return { status: "absent" as const, reason: "nothing sent" };
+      stepBackOnce = true;
+      return {
+        status: "failed" as const,
+        reason: "delivery permanently rejected",
+        observedAt: NOW,
+      };
+    });
+    h.deps.submitDelivery = async () => ({ status: "rejected" as const, reason: "temporary rejection" });
+    const origNow = h.deps.nowMs;
+    h.deps.nowMs = () => {
+      if (stepBackOnce) {
+        stepBackOnce = false;
+        return NOW - 1;
+      }
+      return origNow();
+    };
+    const first = await runDurableFulfilmentCore(h.fixture.request, h.deps, h.durability);
+    expect(first).toMatchObject({
+      decision: "indeterminate",
+      code: "delivery-reconciliation-pending",
+      reasons: ["delivery reconciliation clock failed"],
+    });
+    expect(reconcileCalls).toBe(2);
+    const after = await h.store.load(h.fixture.claim.jobId);
+    if (after.status !== "ok") throw new Error("session missing");
+    expect(after.record.checkpoints.some(
+      (c) => c.key === sellerFulfilmentCheckpointKey.deliveryReconciliation(2),
+    )).toBe(false);
+  });
+
   describe("a delivery that names its block", () => {
     const COMMITMENT_TIME = NOW - 3_000;
     const PAYMENT_TIME = NOW - 2_000;
@@ -2607,6 +2783,21 @@ describe("runDurableFulfilmentCore on repaired #120", () => {
       });
     },
   );
+
+  test("a paid delivery retains its audit signature and evidence when the publication answer is lost", async () => {
+    const h = durableHarness();
+    const audit = vi.spyOn(h.deps.auditSourceCommitmentSigner, "sign");
+    const evidence = vi.spyOn(h.deps.evidenceSigner, "sign");
+    h.loseAfter.add("evidence");
+    const run = (workerId: string) => runDurableFulfilmentCore(h.fixture.request, h.deps, { ...h.durability, workerId });
+    expect((await run("first")).decision).toBe("indeterminate");
+    const result = await run("second");
+    expect(result.decision).toBe("completed");
+    expect(await run("third")).toEqual(result);
+    expect(h.counts).toEqual({ payload: 0, delivery: 1, evidence: 1, final: 1 });
+    expect(audit).toHaveBeenCalledTimes(1);
+    expect(evidence).toHaveBeenCalledTimes(1);
+  });
 
   test("evidence response loss survives signer rotation and returns the original signature", async () => {
     const h = durableHarness();

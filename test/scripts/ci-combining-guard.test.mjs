@@ -7,6 +7,8 @@ import { assertNewText as buyer } from "../../packages/dacs-client/src/util/comb
 import { assertNewText as seller } from "../../packages/dacs-seller/src/util/combining.mjs";
 
 const read = file => readFileSync(new URL("../../" + file, import.meta.url), "utf8");
+// The copies carry the check, not the NFC helpers after it.
+const readCheck = () => read("src/canonical/combining.ts").split("export function normalizeNfc")[0];
 const stripForCheck = (tsSource, tableSource) => {
   const table = tableSource.replace("export const ranges: readonly [number, string][]", "const ranges");
   const body = tsSource
@@ -30,8 +32,7 @@ const stripForCheck = (tsSource, tableSource) => {
 };
 
 const loadSourceCheck = () => {
-  const code = stripForCheck(read("src/canonical/combining.ts"), read("src/canonical/combiningData.ts"))
-    .replace('import { types } from "node:util";', "")
+  const code = stripForCheck(readCheck(), read("src/canonical/combiningData.ts"))
     .replace("export function assertCombiningMarkLimit", "function assertCombiningMarkLimit")
     .replace("export function assertNewText", "function assertNewText");
   return new Function("types", `${code}\nreturn assertNewText;`)(types);
@@ -40,14 +41,30 @@ const loadSourceCheck = () => {
 test("the two packaged text checks carry the SDK's generated ranges and check logic", () => {
   const client = read("packages/dacs-client/src/util/combining.mjs");
   const sellerCode = read("packages/dacs-seller/src/util/combining.mjs");
-  assert.equal(client, sellerCode);
   const table = read("src/canonical/combiningData.ts").split("\n").slice(2, -2).join("\n");
-  assert.ok(table.length > 0 && client.includes(table));
+  assert.ok(table.length > 0 && client.includes(table) && sellerCode.includes(table));
   const normalizeCode = (text) => text
     .replace(/\/\/[^\n]*/g, "")
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/\s+/g, "");
-  assert.equal(normalizeCode(client), normalizeCode(stripForCheck(read("src/canonical/combining.ts"), read("src/canonical/combiningData.ts"))));
+  const full = normalizeCode(stripForCheck(readCheck(), read("src/canonical/combiningData.ts")));
+  // The seller's ordinary build keeps the Phase 0 guard: Node's own type checks, and no refusal of a value that is not a string.
+  const ordinary = [
+    ['if (typeof text !== "string") throw', 'if (TP1_PROFILE_REVISION !== "TP-1" && typeof text !== "string") throw'],
+    ["const types = globalThis.process", 'const types = TP1_PROFILE_REVISION === "TP-1" ? nodeTypes : globalThis.process'],
+  ].map((pair) => pair.map(normalizeCode));
+  for (const [line] of ordinary) assert.equal(full.split(line).length, 2, line);
+  assert.equal(normalizeCode(sellerCode), normalizeCode('import { types as nodeTypes } from "node:util"; import { TP1_PROFILE_REVISION } from "@kynesyslabs/dacs/wire";')
+    + ordinary.reduce((text, [from, to]) => text.replace(from, to), full));
+  // The buyer kit runs only in Node: it imports the proxy check and leaves out the lines for other hosts.
+  const nodeOnly = [
+    'if (typeof text !== "string") throw new TypeError("expected a primitive string");',
+    'if (typeof input === "string") return assertCombiningMarkLimit(input);',
+    'const types = globalThis.process?.getBuiltinModule?.("node:util")?.types;',
+    'if (!types) throw new TypeError("only strings can be checked without host proxy detection");',
+  ].map(normalizeCode);
+  for (const line of nodeOnly) assert.equal(full.split(line).length, 2, line);
+  assert.equal(normalizeCode(client), normalizeCode('import { types } from "node:util";') + nodeOnly.reduce((text, line) => text.replace(line, ""), full));
 });
 
 test("both kits match combining.ts across a fixed list of samples", () => {
@@ -106,7 +123,7 @@ test("both kits count the non-starters of a decomposition and restart at starter
 
 test("the Node host carries the SDK's generated ranges and text check", () => {
   const ranges = read("src/canonical/combiningData.ts").replace("export const ranges", "const ranges");
-  const check = read("src/canonical/combining.ts")
+  const check = readCheck()
     .replace('"../errors.js"', '"@kynesyslabs/dacs"')
     .replace('import { ranges } from "./combiningData.js";', ranges)
     .replace("export function assertCombiningMarkLimit", "function assertCombiningMarkLimit");

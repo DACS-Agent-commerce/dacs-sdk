@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import { types as nodeTypes } from "node:util";
 
 import type {
@@ -166,7 +167,7 @@ function isCanonicalJsonString(value: string): boolean {
       return false;
     }
   }
-  return value.normalize("NFC") === value;
+  return isNfc(value);
 }
 
 /** Reject every JavaScript view that exact JSON/JCS would omit or alias. */
@@ -480,17 +481,19 @@ function isSellerFulfilmentVetVerifierMismatch(
   claims: { buyerClaim: string; sellerClaim: string },
   vetMode: SellerFulfilmentVetMode,
 ): boolean {
-  const sellerVerifiesSellerRecord = vetMode === SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator;
+  const orchestrated = vetMode === SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator;
+  const sellerVerifiesOwnRecord = orchestrated;
+  const signerRequired = orchestrated;
   const expectedVerifier = binding?.roles.has("buyer") === true
     ? claims.sellerClaim
     : binding?.roles.has("seller") === true
-      ? (sellerVerifiesSellerRecord ? claims.sellerClaim : claims.buyerClaim)
+      ? (sellerVerifiesOwnRecord ? claims.sellerClaim : claims.buyerClaim)
       : undefined;
   const signer = invocation.vetRecordRef.signer;
   return expectedVerifier === undefined ||
     !sameCanonicalClaimIdentity(invocation.verifier, expectedVerifier) ||
     (signer === undefined
-      ? sellerVerifiesSellerRecord
+      ? signerRequired
       : !sameCanonicalClaimIdentity(signer, invocation.verifier));
 }
 

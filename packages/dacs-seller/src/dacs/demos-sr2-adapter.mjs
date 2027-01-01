@@ -9,13 +9,14 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { checkStorageText } from './storage-text.mjs';
 import {
   attestationBundleHash, canonicalize, contentHash, identityBundleHash,
+  canonicalDemosAgentPublicKey, compositeVerificationAddress, isCanonicalJobId, sameCanonicalClaimIdentity,
   isAnchorReceipt, logicalToStorageProgramName, sha256Hex,
   assertDemosWriteEvidence, decodeDemosAnchorReceiptProof, demosReceiptMatchesProjection,
   demosSignedTransactionProofHash, demosWriteEvidenceBindsReceiptContent,
   demosWriteEvidenceToAnchorReceipt,
 } from '@kynesyslabs/dacs';
 import { activeRig, networkIdentityDigests } from '@kynesyslabs/dacs/rig';
-import { rememberNetwork, selectedNodeEndpoint, selectedRig, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
+import { rememberNetwork, selectedNodeEndpoint, selectedRig, TP1_PROFILE_REVISION, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
 import { fetchBoundedJson, OutboundError } from '../util/http.mjs';
 import { addressForClaim, verifyDemosSignature } from './demos-claims.mjs';
 import { assertNoCallerSignatureDomain, BARE_HASH_DOMAIN, inSignatureDomainPoolGrace, signatureDomainFromNetworkInfo, transactionSignatureMessage } from './signature-domain.mjs';
@@ -30,6 +31,9 @@ import { deriveStorageAddress } from './wallet-transactions.mjs';
 import { decodeDemosCommittedInclusion, demosTransactionContentMatches, rebuildDemosSignedTransaction, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { resolveOwnedStorageProgram } from '@kynesyslabs/dacs/substrate';
 import { isDevnetAgreementTransport, readOwnerPrograms } from './devnet-source.mjs';
+
+// Internal to the two-sided seller. Ordinary reads supply no peer lookup.
+export const READ_PEER_CREATE = Symbol('readPeerCreate');
 
 export const DEMOS_SR2_EVIDENCE_MODE = 'simulated-fixture';
 /** Labels on every receipt a marked loopback fixture issues: simulated inclusion only, never Demos BFT finality. */
@@ -55,6 +59,16 @@ const LITERAL_LOOPBACK = new Set(['127.0.0.1', '[::1]']);
 const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const clone = (v) => structuredClone(v);
 const exactHash = (v) => sha256Hex(canonicalize(v));
+// Local consistency of a previously verified CREATE, for read-only startup.
+// As in receiptProof, decode only after checking the original labels.
+export function storedCreateMatches(receipt, writer, address, hash, artifact) {
+  if (!isAnchorReceipt(receipt) || receipt.writer !== writer || receipt.logicalAddress !== address || receipt.contentHash !== hash ||
+      !(hasReceiptLabels(receipt, DEMOS_FINALITY_RECEIPT) || hasReceiptLabels(receipt, DEMOS_SR2_FIXTURE_RECEIPT))) return false;
+  const proof = decodeDemosAnchorReceiptProof(labelReceipt(receipt, DEMOS_FINALITY_RECEIPT));
+  return proof.operation === 'create' && proof.nativeRead.valueHash === exactHash(artifact) &&
+    receipt.nativeAddress === deriveStorageAddress(addressForClaim(writer), logicalToStorageProgramName(address), Number(receipt.nonce), '');
+}
+
 // Payloads retain every member; signed artifacts use their normative scope.
 function artifactContentHash(artifact, kind) {
   if (kind === undefined || kind === 'Deliverable') return exactHash(artifact);
@@ -98,6 +112,14 @@ function creationProvenanceMatches(native, txHash, allowPairedAbsence) {
     && native.createdByTx === txHash
     && Array.isArray(native.interactionTxs)
     && native.interactionTxs.includes(txHash);
+}
+
+// receiptOf supplies the buyer from this job's admission and the address for this seller.
+// The record must match both before a live read can look for its CREATE in history.
+function matchesBuyerVerification(record, logicalAddress, buyer, seller) {
+  return canonicalDemosAgentPublicKey(seller) !== null && !sameCanonicalClaimIdentity(buyer, seller)
+    && record?.signature?.signer === buyer && record.evaluatedParty === seller
+    && isCanonicalJobId(record.jobId) && logicalAddress === compositeVerificationAddress(record.jobId, seller);
 }
 
 export class DemosSr2Error extends Error {
@@ -180,7 +202,8 @@ export function demosSr2TxRef(receipt) {
  * the identity the shared reader observes now, `undefined` for a connection it cannot authenticate, and rejects with its own error
  * when it cannot read. An observation is only compared with `binding`; it never authorizes a record. A record whose writer is
  * `ownWriter` must carry the source's own binding exactly; a record of any other writer needs the shared tuple only. Without
- * `ownWriter` every record is held to the exact binding.
+ * `ownWriter` every record is held to the exact binding. In the two-sided build a live read of the buyer's verification of this seller can also
+ * recover a missing CREATE from history as below. It returns the authenticated projection for the subsequent receipt check.
  *
  * With an `identityRecord` and no `sourceCapability` the adapter is passive: it reads a published record over a node it neither
  * writes to nor recovers through. `identityRecord` must be an SDK-approved TP-1 identity record. The canonical root `rpcUrl` can use HTTPS
@@ -461,7 +484,11 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     // independently and authenticated below.
     if ((Object.hasOwn(native, 'createdByTx') || Object.hasOwn(native, 'interactionTxs'))
       && !creationProvenanceMatches(native, txHash, false)) {
-      reject('invalid', 'native creation provenance names another transaction');
+      const createdByAnother = typeof native.createdByTx === 'string' && HASH.test(native.createdByTx) &&
+        creationProvenanceMatches(native, native.createdByTx, false);
+      if (TP1_PROFILE_REVISION !== 'TP-1' && !createdByAnother) reject('invalid', 'native creation provenance is incomplete');
+      // The released profile has one text for both. The mark tells a complete answer about another transaction from an incomplete one.
+      throw Object.assign(new DemosSr2Error('invalid', 'native creation provenance names another transaction'), { createdByAnother });
     }
     const tx = await nodeCall('getTxByHash', { hash: txHash });
     if (!object(tx) || tx.status !== 'confirmed' || !integer(tx.blockNumber) || tx.blockNumber < 1) reject('indeterminate', 'transaction inclusion is not established');
@@ -571,9 +598,10 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     return signed;
   }
 
-  async function readCurrent(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection, isKept, nativeAddress, savedAgreement } = {}) {
+  async function readCurrent(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection, isKept, nativeAddress, savedAgreement,
+    [READ_PEER_CREATE]: readPeerCreate } = {}) {
     network.assertSame();
-    let projection = signedProjection === undefined ? undefined : clone(signedProjection);
+    const projection = signedProjection === undefined ? undefined : clone(signedProjection);
     if (!expectedWriter) reject('writer-required', 'logical readback requires the independently expected writer');
     const finishOwn = async (native) => {
       if (expectedArtifactKind !== undefined && native.metadata.artifactKind !== expectedArtifactKind) reject('invalid', 'native readback binds another artifact kind');
@@ -582,17 +610,23 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
         if (canonicalize(native.metadata.deliveryBinding) !== canonicalize(expectedDeliveryBinding)) reject('invalid', 'native readback binds another delivery scope');
       }
       const saved = await retained(logicalAddress, expectedWriter);
-      let currentProjection = projection;
-      if (passive && currentProjection === undefined && !Object.hasOwn(native, 'createdByTx') && !Object.hasOwn(native, 'interactionTxs')) {
-        currentProjection = await signedCreateFromHistory(native);
-      }
+      // Never replace a wallet plan, supplied projection or receipt pointer with a live history search.
+      // A caller with its own peer lookup also decides there about a program that names no CREATE.
+      const peerLookup = sourceCapability && readPeerCreate && projection === undefined;
+      const fromHistory = !peerLookup && projection === undefined && !Object.hasOwn(native, 'createdByTx') && !Object.hasOwn(native, 'interactionTxs')
+        && (passive || (TP1_PROFILE_REVISION !== 'TP-1' && sourceCapability !== null && saved === undefined && nativeAddress === undefined && isKept === undefined
+          && expectedArtifactKind === 'CompositeVerificationRecord'
+          && matchesBuyerVerification(native.data, logicalAddress, expectedWriter, ownWriter)));
+      const currentProjection = peerLookup ? await readPeerCreate(native.createdByTx, native.storageAddress, readBudget.getStore().signal)
+        : fromHistory ? await signedCreateFromHistory(native) : projection;
       // An explicit projection never falls back to mutable public provenance. A
       // wallet-adopted record uses its exact retained authorization message.
       // Fixture/default reads keep their historical rich-projection path.
       const expectedHash = currentProjection !== undefined ? currentProjection?.hash
         : saved?.authorizationProfile === 'embedded-storage-anchor-create' ? saved.authorizationMessage
         : native.createdByTx;
-      return authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, currentProjection, isKept, savedAgreement);
+      const result = await authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, currentProjection, isKept, savedAgreement);
+      return fromHistory && !passive ? { ...result, signedProjection: clone(currentProjection) } : result;
     };
     let authenticated = null;
     const native = await resolve(logicalAddress, expectedWriter, [nativeAddress, projection?.content?.to], async (knownNative) => {
@@ -649,7 +683,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
    * or its answer does not prove the signed reference block; never throws.
    * `onIndeterminate(error)` (optional) is given the error behind an 'indeterminate' answer; it must not throw.
    */
-  async function verifyReceipt(input, { onIndeterminate } = {}) {
+  async function verifyReceipt(input, options) {
+    const onIndeterminate = options?.onIndeterminate;
     try {
       const { receipt, logicalAddress, artifact, expectedWriter, artifactKind, deliveryBinding, receiptContentHash, signedProjection, isKept } = input;
       return await boundedRead(async () => {

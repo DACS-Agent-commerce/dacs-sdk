@@ -1,4 +1,5 @@
-import { describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
+import { ascendingParameters, charactersNormalizedUntilSettled } from "../helpers/countReads.js";
 
 import {
   canonicalize,
@@ -41,7 +42,6 @@ import {
   type VerifyNativeCciTlsnInput,
   type VerifyResult,
 } from "../../src/index.js";
-import { charactersNormalizedUntilSettled } from "../helpers/countReads.js";
 import { buildAgent } from "../../src/agent/Agent.js";
 import {
   createPartyVetPinFixture,
@@ -1590,6 +1590,24 @@ describe("partyVetCore durable party-level producer", () => {
     expect(harness.effects).toEqual({ methods: 0, signs: 1, anchors: 1 });
   });
 
+  test("bounds presenter and attempt reads while refusing ambiguous provenance", async () => {
+    const harness = state(), jobId = "job-party-claim-reads";
+    const request = await singleClaimRequest(jobId);
+    const subject = `alpha:alice?${ascendingParameters(200)}`;
+    const refs = Array.from({ length: 400 }, (_, i) => `x:other${i}`);
+    const identityBundle = await bundle(subject, [...refs, "alpha:alice", subject]);
+    await activateEffectLease(harness, jobId);
+    const read = await charactersNormalizedUntilSettled(async () => {
+      await expect(partyVetCore({
+        ...request, identityBundle, evaluatedParty: subject,
+        requirement: { ...request.requirement, primaryClaimSelector: "alpha" },
+        attempts: request.attempts.map((entry) => ({ ...entry, claimSubject: subject })),
+      }, deps(harness))).rejects.toThrow(/ambiguous bundle provenance/);
+    });
+    expect(read).toBeLessThan(100 * subject.length);
+    expect(harness.effects).toEqual({ methods: 0, signs: 0, anchors: 0 });
+  });
+
   test("accepts an independently controlled non-key presence selector", async () => {
     const harness = state();
     const subject = "lei:5493001KJTIIGC8Y1R12";
@@ -2225,8 +2243,13 @@ describe("partyVetCore durable party-level producer", () => {
   );
 });
 
+const revision = vi.hoisted(() => ({ phaseOneWire: false }));
+vi.mock("../../src/wire/revision.js", () => revision);
+
 describe("partyVetWithNativeCciTlsnCore", () => {
-  test("qualifies native CCI as a mandatory gate and retains exact signed CVR provenance", async () => {
+  beforeEach(() => { revision.phaseOneWire = true; return () => { revision.phaseOneWire = false; }; });
+  test.each([false, true])("write, read and replay signed native evidence with phaseOneWire=%s", async (active) => {
+    revision.phaseOneWire = active;
     const harness = state();
     const request = await nativeCciPartyRequest();
     await activateEffectLease(harness, request.vet.jobId);
@@ -2248,11 +2271,7 @@ describe("partyVetWithNativeCciTlsnCore", () => {
       return nativeCciDisposition(input);
     };
 
-    const production = await partyVetWithNativeCciTlsnCore(
-      request,
-      deps(harness),
-      qualifier,
-    );
+    const production = await partyVetWithNativeCciTlsnCore(request, deps(harness), qualifier);
     expect(production.record.overallDecision).toBe("pass");
     expect(production.record.supplementary).toHaveLength(1);
     expect(production.record.supplementary[0]).toMatchObject({
@@ -2264,16 +2283,17 @@ describe("partyVetWithNativeCciTlsnCore", () => {
       production.record.supplementary[0],
     );
     expect(retained).toEqual(production.nativeCciTlsn[0]);
-    expect(retained).toMatchObject({
+    expect(retained).toEqual({
       evidenceVersion: "1",
       subject: request.vet.evaluatedParty,
       claimRef: `cci-tlsn:${NATIVE_CCI_PROOF_HASH}`,
       jobId: NATIVE_CCI_JOB_ID,
-      sessionNonce: NATIVE_CCI_SESSION_NONCE,
+      ...(active ? {} : { sessionNonce: NATIVE_CCI_SESSION_NONCE }),
       expectedServer: "github.com",
       bundleHash: identityBundleHash(request.vet.identityBundle),
       proofHash: NATIVE_CCI_PROOF_HASH,
       evaluatedAt: NOW,
+      bundlePresentedAt: NOW - 1_000,
       claimObservedAt: NOW - 3_000,
       resolutionObservedAt: NOW - 2_000,
       verifiedAt: NOW,
@@ -2285,20 +2305,17 @@ describe("partyVetWithNativeCciTlsnCore", () => {
     expect(harness.effects).toEqual({ methods: 1, signs: 2, anchors: 2 });
     expect(qualifierCalls).toBe(1);
 
-    const replay = await partyVetWithNativeCciTlsnCore(
-      request,
-      deps(harness),
-      () => {
-        qualifierCalls += 1;
-        throw new Error("durable replay must not invoke the qualifier");
-      },
-    );
+    const replay = await partyVetWithNativeCciTlsnCore(request, deps(harness), () => {
+      qualifierCalls += 1;
+      throw new Error("durable replay must not invoke the qualifier");
+    });
     expect(canonicalize(replay)).toBe(canonicalize(production));
     expect(harness.effects).toEqual({ methods: 1, signs: 2, anchors: 2 });
     expect(qualifierCalls).toBe(1);
   });
 
-  test("exercises the positive path through the public Agent API", async () => {
+  test.each([false, true])("exercises the positive path through the public Agent API with phaseOneWire=%s", async (active) => {
+    revision.phaseOneWire = active;
     const harness = state();
     const qualifiedSubject = `${DEMOS_CCI_SUBJECT}?network=testnet`;
     const request = await nativeCciPartyRequest(qualifiedSubject);
@@ -2370,16 +2387,178 @@ describe("partyVetWithNativeCciTlsnCore", () => {
     expect(production.nativeCciTlsn[0]).toMatchObject({
       subject: qualifiedSubject,
       jobId: NATIVE_CCI_JOB_ID,
-      sessionNonce: NATIVE_CCI_SESSION_NONCE,
+      ...(active ? {} : { sessionNonce: NATIVE_CCI_SESSION_NONCE }),
       evaluatedAt: NOW,
       authority: "native-tlsn:testnet",
     });
+    if (active) expect(Object.hasOwn(production.nativeCciTlsn[0]!, "sessionNonce")).toBe(false);
     expect(resolutions).toBe(1);
     expect(nativeVerifications).toBe(1);
 
     await agent.partyVetWithNativeCciTlsn(request, deps(harness));
     expect(resolutions).toBe(1);
     expect(nativeVerifications).toBe(1);
+  });
+
+  test("everything signed or anchored keeps to its listed fields", async () => {
+    const harness = state();
+    const request = await nativeCciPartyRequest();
+    await activateEffectLease(harness, request.vet.jobId);
+
+    const production = await partyVetWithNativeCciTlsnCore(
+      request,
+      deps(harness),
+      (input) => nativeCciDisposition(input),
+    );
+    const anchored = [...harness.artifacts.values()].map(({ artifact }) =>
+      canonicalize(artifact));
+    expect(anchored).toHaveLength(2);
+    expect(anchored.filter((text) =>
+      text.includes(PARTY_VET_NATIVE_CCI_TLSN_SIGNAL_TYPE))).toHaveLength(1);
+    for (const text of [canonicalize(production), ...anchored]) {
+      expect(text).not.toContain(NATIVE_CCI_SESSION_NONCE);
+    }
+  });
+
+  test("evidence with a field outside its fixed list is not read", async () => {
+    const harness = state();
+    const request = await nativeCciPartyRequest();
+    await activateEffectLease(harness, request.vet.jobId);
+
+    const production = await partyVetWithNativeCciTlsnCore(
+      request,
+      deps(harness),
+      (input) => nativeCciDisposition(input),
+    );
+    const signal = production.record.supplementary[0]!;
+    const evidence = production.nativeCciTlsn[0]!;
+    expect(readPartyVetNativeCciTlsnEvidence(signal)).toEqual(evidence);
+    expect(readPartyVetNativeCciTlsnEvidence({
+      ...signal,
+      value: canonicalize({ ...evidence, sessionNonce: NATIVE_CCI_SESSION_NONCE }),
+    })).toBeNull();
+  });
+
+  test("saved journal evidence from a bundle with another session nonce is refused", async () => {
+    const request = await nativeCciPartyRequest();
+    const saved = state();
+    await activateEffectLease(saved, request.vet.jobId);
+    await partyVetWithNativeCciTlsnCore(
+      request,
+      deps(saved),
+      (input) => nativeCciDisposition(input),
+    );
+    const [key, step] = [...saved.steps].find(([candidate]) =>
+      candidate.startsWith("dacs2:party-vet-native-cci:"))!;
+
+    const harness = state();
+    await activateEffectLease(harness, request.vet.jobId);
+    harness.steps.set(key, {
+      ...step,
+      value: {
+        ...step.value as object,
+        bundleHash: identityBundleHash({
+          ...request.vet.identityBundle,
+          sessionNonce: "party-vet-session-nonce-2",
+        }),
+      },
+    });
+    let qualifierCalls = 0;
+
+    await expect(partyVetWithNativeCciTlsnCore(
+      request,
+      deps(harness),
+      (input) => {
+        qualifierCalls += 1;
+        return nativeCciDisposition(input);
+      },
+    )).rejects.toThrow(
+      "party Vet native CCI TLSN journal returned conflicting evidence",
+    );
+    expect(qualifierCalls).toBe(0);
+    expect(harness.effects).toEqual({ methods: 0, signs: 0, anchors: 0 });
+  });
+
+  test.each([false, true])("refuse a conflicting saved nonce with phaseOneWire=%s", async (active) => {
+    revision.phaseOneWire = active;
+    const request = await nativeCciPartyRequest();
+    const first = state();
+    await activateEffectLease(first, request.vet.jobId);
+    await partyVetWithNativeCciTlsnCore(request, deps(first), (input) => nativeCciDisposition(input));
+    const [key, step] = [...first.steps].find(([name]) =>
+      name.startsWith("dacs2:party-vet-native-cci:"))!;
+    const old = {
+      ...step,
+      value: { ...step.value as object, sessionNonce: active ? NATIVE_CCI_SESSION_NONCE : "different" },
+    };
+
+    for (const reopened of [state(), state()]) {
+      await activateEffectLease(reopened, request.vet.jobId);
+      reopened.steps.set(key, structuredClone(old));
+      let calls = 0;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await expect(partyVetWithNativeCciTlsnCore(request, deps(reopened), (input) => {
+          calls++;
+          return nativeCciDisposition(input);
+        })).rejects.toThrow("party Vet native CCI TLSN journal returned conflicting evidence");
+      }
+      expect(calls).toBe(0);
+      expect(reopened.effects).toEqual({ methods: 0, signs: 0, anchors: 0 });
+      expect(reopened.steps.get(key)).toEqual(old);
+    }
+  });
+
+  test("a signed legacy record is valid but its evidence is unreadable and cannot be stripped", async () => {
+    const harness = state();
+    const request = await nativeCciPartyRequest();
+    const { jobId, evaluatedParty, identityBundle, requirement } = request.vet;
+    await activateEffectLease(harness, jobId);
+    const ports = deps(harness);
+    // The production is frozen. The old writer would sign its own writable JSON draft.
+    const { record, nativeCciTlsn } = structuredClone(await partyVetWithNativeCciTlsnCore(
+      request, ports, (input) => nativeCciDisposition(input),
+    ));
+    const legacy = {
+      ...record.supplementary[0]!,
+      value: canonicalize({ ...nativeCciTlsn[0], sessionNonce: NATIVE_CCI_SESSION_NONCE }),
+    };
+    const { signature: current, ...body } = record;
+    const old = await signComponentArtifact(
+      { ...body, supplementary: [legacy] }, "dacs-composite:v1:", ports.componentSigner,
+    );
+    expect(old.signature).not.toEqual(current);
+    expect(readPartyVetNativeCciTlsnEvidence(legacy)).toBeNull();
+
+    const check = (candidate: unknown) => verifyCompositeVerificationRecord(candidate, {
+      jobId, evaluatedParty, requirement, bundleHash: identityBundleHash(identityBundle),
+      verifier: VERIFIER, freshness: [],
+      dealSpecific: [{
+        ref: record.dealSpecific[0]!, scheme: "alpha", identifier: "alice",
+        method: "consensus-backed-proxy", requirement: requirement.required[0]!,
+      }],
+    }, {
+      nowMs: () => harness.now,
+      resolve: async (ref) => {
+        const entry = [...harness.artifacts.values()].find(
+          ({ ref: stored }) => stored.anchor.locator === ref.anchor.locator,
+        );
+        if (entry) return { encoding: "canonical-json", value: structuredClone(entry.artifact) };
+        if (ref.anchor.locator.startsWith("https://authority.example/evidence/")) {
+          return { encoding: "bytes", value: Uint8Array.from(Buffer.from(JSON.stringify({ ok: true }))) };
+        }
+        return null;
+      },
+      resolveRecipe: ({ scheme }) => recipe(scheme),
+      isRecipeSignerAuthorized: (_recipe, signature) => signature.signer === STEWARD,
+      isVerifyResultSignerAuthorized: (_result, signature) => signature.signer === VERIFIER,
+      resolvePublicKey: ({ signer }) => keyFromSigner(signer),
+      verify: ({ signedBytes: bytes, signature, publicKey }) =>
+        ed25519Verify(bytes, Uint8Array.from(Buffer.from(signature.value, "base64url")), publicKeyFromRaw(publicKey)),
+      verifyAuthorityAttestation: () => "valid",
+    });
+    expect(await check(old)).toMatchObject({ status: "valid" });
+    expect(await check({ ...old, supplementary: record.supplementary }))
+      .toMatchObject({ status: "invalid", code: "record-signature" });
   });
 
   test("recovers a committed native qualification after response loss without re-verifying", async () => {

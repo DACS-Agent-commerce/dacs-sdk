@@ -256,6 +256,8 @@ test('make-enrollment writes 0600 canonical enrollment, refuses overwrite, and l
         base: TP1_BASE_REVISION,
         chainIdentity: loadRigProfile(options.out).record.chainIdentity,
         pinVersion: 'rig/' + hash,
+        // The enrollment readers require this field with the new profile and refuse it with the ordinary one.
+        ...(TP1_PROFILE_REVISION === 'TP-1' ? {} : { recordWrites: 'before-agreement/v1' }),
       },
       modules: TESTNET_PROFILE_TP1.tuple,
       evidence: 'rig/' + hash,

@@ -5,10 +5,11 @@ import { createNativeDemDeliveryCapability, isDeadRefusedCreate, PASSIVE_RETAINE
 import { canContinueCreate } from './job-create-continuation.mjs';
 import { isDevnetPurchasedReport } from './deliverable.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { printable } from '../util/printable.mjs';
 import { cutText } from '../util/text.mjs';
 
 const purchasedReaders=new WeakMap(),evidenceReaders=new WeakMap();
-const DIGEST=/^[0-9a-f]{64}$/;
+const DIGEST=/^[0-9a-f]{64}$/,WRITER=/^did:demos:agent:[0-9a-f]{64}$/;
 const nonEmptyString=value=>typeof value==='string'&&value.length>0;
 const sameCanonical=(a,b)=>{try{return canonicalize(a)===canonicalize(b);}catch{return false;}};
 // The fulfilment binding must name exactly the report it travels with: its job,
@@ -50,6 +51,7 @@ export function createDevnetDemoDeliveryCapability({authority,binding,anchor,del
   if(isTp1AuthorityToken(authority))assertKitOperationAdmitted('createDevnetDemoDeliveryCapability');
   const refuse=()=>{throw new TypeError('the exact seller native artifact anchor is required');};
   const label=admitKitCapabilityAuthority(authority,{binding,refuse});
+  if(typeof anchor?.writer!=='string' || !WRITER.test(anchor.writer)) refuse();
   if(anchor?.authority!==label || typeof anchor.publish!=='function' || typeof anchor.read!=='function' || typeof anchor.readRetained!=='function' || typeof anchor.verifyReceipt!=='function') refuse();
   const expected=(input)=>input!==null&&typeof input==='object'&&isDevnetPurchasedReport(input.report,{jobId:input.jobId ?? input.report?.jobId,agreementHash:input.deliveryBinding?.agreementHash,producer:anchor.writer})
     && input.logicalAddress===`dacs4:deliverable:${input.report.jobId}` && input.receiptContentHash===contentHash(input.report)
@@ -89,11 +91,11 @@ export function createDevnetDemoDeliveryCapability({authority,binding,anchor,del
     if(!input || typeof input!=='object' || !input.deliveryBinding?.listing || !input.listing ||
         !isCanonicalJobId(input.jobId) || input.jobId!==input?.deliveryBinding?.jobId || input.logicalAddress!==`dacs4:deliverable:${input.jobId}` ||
         input.receiptContentHash!==input.deliveryBinding?.payloadHash || !DIGEST.test(input.agreementHash) || input.deliveryBinding?.agreementHash!==input.agreementHash ||
-        !sameCanonical(input.deliveryBinding.listing,input.listing) || !nonEmptyString(input.fulfilmentId) || input.deliveryBinding?.fulfilmentId!==input.fulfilmentId ||
+        !sameCanonical(input.deliveryBinding,input.deliveryBinding) || !sameCanonical(input.deliveryBinding.listing,input.listing) || !nonEmptyString(input.fulfilmentId) || input.deliveryBinding?.fulfilmentId!==input.fulfilmentId ||
         input.seller!==anchor.writer) return {status:'rejected',reason:'native purchased-report reader scope differs'};
     let value;
     try{value=await anchor.readRetained({logicalAddress:input.logicalAddress,artifactKind:'Deliverable'},PASSIVE_RETAINED_READ);}
-    catch(error){return {status:'indeterminate',reason:`native purchased-report read failed: ${cutText(error?.code??'unknown',64)}: ${cutText(error?.message??error,180)}`};}
+    catch(error){return {status:'indeterminate',reason:`native purchased-report read failed: ${cutText(printable(error?.code??'unknown'),64)}: ${cutText(printable(error?.message??error),180)}`};}
     if(value.status!=='present')return value;
     const retainedBinding=value.deliveryBinding??value.signedProjection?.content?.data?.[1]?.metadata?.deliveryBinding;
     if(!retainedBinding || !sameCanonical(retainedBinding,input.deliveryBinding)) return {status:'rejected',reason:'native purchased-report fulfilment binding differs'};

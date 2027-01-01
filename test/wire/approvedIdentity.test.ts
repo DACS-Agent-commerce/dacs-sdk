@@ -354,7 +354,7 @@ it("enforces every peer and retained purchase profile field", async () => {
   await fixtureWire.assertPurchaseProfile(binding.profile, binding);
   await expect(Promise.resolve().then(async () => await fixtureWire.assertPeerProfile(undefined, binding))).rejects.toThrow(/tp1_profile_missing/);
   const { revision: omitted, ...missingRevision } = binding.profile;
-  expect(omitted).toBe("TP-1");
+  expect(omitted).toBe(fixtureWire.TP1_PROFILE_REVISION);
   await expect(Promise.resolve().then(async () => await fixtureWire.assertPeerProfile(missingRevision, binding))).rejects.toThrow(/tp1_profile_revision_missing/);
   await expect(Promise.resolve().then(async () => await fixtureWire.assertPeerProfile({ ...binding.profile, revision: "TP-2" }, binding))).rejects.toThrow(/tp1_profile_revision_unknown/);
   for (const field of ["id", "base", "chainIdentity", "pinVersion"] as const) {
@@ -376,7 +376,7 @@ it("a profile shape does not imply the approved identity literals", async () => 
   expectTypeOf(candidate.revision).toEqualTypeOf<string>();
   expectTypeOf(candidate.base).toEqualTypeOf<string>();
   expect(candidate.revision).toBe("TP-2");
-  expectTypeOf(binding.profile.revision).toEqualTypeOf<"TP-1">();
+  expectTypeOf(binding.profile.revision).toEqualTypeOf<string>();
   await expect(fixtureWire.assertPeerProfile(candidate, binding)).rejects.toMatchObject({ code: "tp1_profile_revision_unknown" });
 });
 

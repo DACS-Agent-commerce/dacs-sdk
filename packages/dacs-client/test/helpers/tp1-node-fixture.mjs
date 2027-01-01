@@ -91,7 +91,7 @@ export function scriptedNode(own = null) {
     } else if (call.extra === 'confirmTx') {
       node.confirms.push(structuredClone(call.data));
       if (node.mode === 'confirm-lost') throw new Error('TEST-confirm-lost');
-      answer = ok({ data: { valid: node.mode !== 'confirm-refuse', message: 'TEST-insufficient-balance', gas_operation: null, transaction: call.data } });
+      answer = ok({ data: { valid: node.mode !== 'confirm-refuse', message: 'TEST-insufficient-balance', gas_operation: null, reference_block: call.data.content.reference_block, transaction: call.data } });
     } else {
       assert.equal(call.extra, 'broadcastTx');
       const tx = call.data.response.data.transaction;
@@ -115,7 +115,7 @@ export async function world(t, { own = null, held = false, journalWrap = x => x,
   const dir = mkdtempSync(join(tmpdir(), 'node-wallet-session-')), path = join(dir, 'journal.sqlite');
   const node = scriptedNode(own), authority = createAuthorityFixture(), key = mnemonicBytes();
   const network = own ? { endpoint: own.endpoint, chainIdentity: own.rig.chain.genesisHash } : { endpoint: 'https://rpc.example.invalid/' };
-  let journal, session;
+  let journal, session, sourceJournal;
   const owners = [], sessions = [];
   const clock = { now: () => T0 };
   async function start() {
@@ -127,7 +127,8 @@ export async function world(t, { own = null, held = false, journalWrap = x => x,
     // A seller composition requires the host's proof that it owns the state directory and its payment-evidence approval ledger.
     const sellerInputs = createSession === api.createNodeSellerComposition
       ? { stateOwnership: { directory: dir, held: () => true }, paymentEvidenceApproval: recordingApproval() } : {};
-    session = await createSession({ admission, owner, journal: journalWrap(journal), key: mnemonicBytes(), approve: async () => true, clock, ...finalization, ...sellerInputs, ...sessionOptions, ...await sessionOptionsFor(admission) });
+    sourceJournal = journalWrap(journal);
+    session = await createSession({ admission, owner, journal: sourceJournal, key: mnemonicBytes(), approve: async () => true, clock, ...finalization, ...sellerInputs, ...sessionOptions, ...await sessionOptionsFor(admission) });
     sessions.push(session);
     return { owner, admission };
   }

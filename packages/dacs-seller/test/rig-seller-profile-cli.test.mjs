@@ -51,6 +51,10 @@ test('parseSellerConfig enforces networkProfile scope matching in both direction
   });
   const rigBytes = Buffer.from(JSON.stringify(rigConfig));
   const publicBytes = Buffer.from(JSON.stringify(makeConfig(dir)));
+  for (const commitOnSignature of [true, null, 1, 'true']) {
+    assert.throws(() => parseSellerConfig(Buffer.from(JSON.stringify(makeConfig(dir, { commitOnSignature })))), { field: 'commitOnSignature' });
+  }
+  assert.equal(parseSellerConfig(Buffer.from(JSON.stringify(makeConfig(dir, { commitOnSignature: false })))).commitOnSignature, false);
 
   // Config with networkProfile read outside a rig scope is refused.
   assert.throws(() => parseSellerConfig(rigBytes), (err) => err.code === 'seller_config_invalid' && err.field === 'networkProfile');
@@ -71,6 +75,7 @@ test('parseSellerConfig enforces networkProfile scope matching in both direction
 
     // Matching rig config succeeds and fills chain identity and attestation pin.
     const parsed = parseSellerConfig(rigBytes);
+    assert.equal(parseSellerConfig(Buffer.from(JSON.stringify({ ...rigConfig, commitOnSignature: true }))).commitOnSignature, true);
     assert.equal(parsed.rpcChainIdentity, rig.chain.genesisHash);
     assert.equal(parsed.enrollmentAttestationKey, rig.enrollmentAttestationKey);
     assert.deepEqual(sellerEnrollmentTrustPin(parsed), { chainIdentity: rig.chain.genesisHash, publicKey: rig.enrollmentAttestationKey });

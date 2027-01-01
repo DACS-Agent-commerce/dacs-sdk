@@ -23,7 +23,8 @@ export const SELLER_STATE_LOCK_REFUSALS = Object.freeze({
   takeover: 'seller state directory\'s previous operator process has exited, but the takeover section (holders/takeover.sqlite) could not be entered: this error\'s cause says why (for example a damaged or unreadable file); fix that, then start again; seller-state.lock is not the problem and need not be removed',
 });
 
-const refuse = (reason, cause) => Object.assign(new Error(SELLER_STATE_LOCK_REFUSALS[reason], cause ? { cause } : undefined), { code: 'seller_state_locked', reason });
+// The message ends with the lock file's path: the ledger's writer lock has the same file name in another directory.
+const refuse = (reason, path, cause) => Object.assign(new Error(`${SELLER_STATE_LOCK_REFUSALS[reason]}; lock file: ${path}`, cause ? { cause } : undefined), { code: 'seller_state_locked', reason });
 const plainObject = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value)
   && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 const exactNamespace = (value) => value === null || (plainObject(value, Object.keys(NAMESPACE_FIELDS))
@@ -31,6 +32,13 @@ const exactNamespace = (value) => value === null || (plainObject(value, Object.k
 const exactRecord = (value) => plainObject(value, FIELDS) && value.format === FORMAT && typeof value.host === 'string'
   && typeof value.process === 'string' && Number.isSafeInteger(value.pid) && value.pid > 0
   && Number.isSafeInteger(value.acquiredAt) && value.acquiredAt >= 0 && exactNamespace(value.namespace);
+// A retained attempt records the text we published. Validate its shape without probing a past holder.
+export function isSellerLockText(text) {
+  if (typeof text !== 'string') return false;
+  const record = JSON.parse(text);
+  return exactRecord(record) && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(record.process)
+    && text === JSON.stringify(record) + '\n';
+}
 const lockRecord = (at) => ({ format: FORMAT, host: hostname(), process: PROCESS_LEASE_ID, pid: process.pid,
   namespace: PROCESS_NAMESPACE && { ns: PROCESS_NAMESPACE.ns, boot: PROCESS_NAMESPACE.boot, start: PROCESS_NAMESPACE.start }, acquiredAt: at });
 function acquiredAtOrThrow(at) {
@@ -92,7 +100,7 @@ export const sellerStateHolderState = (directory, text) => holderState(directory
 
 // The lock's text, or null when there is none.
 const readLock = (path) => { try { return readFileSync(path, 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
-const readLockOrRefuse = (path) => { try { return readLock(path); } catch (error) { throw refuse('doubt', error); } };
+const readLockOrRefuse = (path) => { try { return readLock(path); } catch (error) { throw refuse('doubt', path, error); } };
 const removeQuietly = (path) => { try { unlinkSync(path); } catch { /* already gone */ } };
 function syncDirectory(directory) {
   const fd = openSync(directory, 'r');
@@ -150,12 +158,12 @@ function takeOver(directory, path, text) {
     // Not EXCLUSIVE: two starters that both hold the shared lock it begins with would refuse each other.
     try { section.exec('PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN IMMEDIATE'); } catch (error) {
       const held = error?.code === 'SQLITE_BUSY' || error?.code === 'SQLITE_LOCKED';
-      throw refuse(held ? 'held' : 'takeover', error);
+      throw refuse(held ? 'held' : 'takeover', path, error);
     }
     const found = readLockOrRefuse(path);
     if (found === null) return false;
     const state = lockState(directory, found);
-    if (state !== 'exited') throw refuse(state);
+    if (state !== 'exited') throw refuse(state, path);
     return publish(directory, path, text, true);
   } finally {
     try { if (section.inTransaction) section.exec('ROLLBACK'); } finally { section.close(); }
@@ -163,12 +171,13 @@ function takeOver(directory, path, text) {
 }
 
 /**
- * Takes the lock on `directory`, or throws before anything else in it is read.
+ * Checks the lock, takes the process lease and publishes or takes over an exited lock,
+ * then checks the store once and releases the lock on failure.
  * Rejects with code seller_state_locked and `reason` 'held' while another live
  * process (or this one) holds it, 'doubt' when its holder can't be proven
  * gone, or 'takeover' when its holder is proven gone but the takeover section
  * can't be entered for a reason other than contention (the error's cause says
- * which). Returns `{ path, held(), release() }`; held() is true while the lock is
+ * which). The message names the lock file's path. Returns `{ path, held(), release() }`; held() is true while the lock is
  * not released and the lock file still holds this holder's record (a missing
  * file is false; any other read failure throws). release() is synchronous and idempotent,
  * removes the lock only while it is still this one, and throws if the lock
@@ -178,20 +187,37 @@ function takeOver(directory, path, text) {
  * return a non-negative safe integer (the lock's own check would not read it back).
  */
 export async function acquireSellerStateLock(directory, { now = Date.now } = {}) {
+  const { checkStoredOrders } = await import('../dacs/seller-start.mjs');
+  return acquireLock(directory, now, checkStoredOrders);
+}
+
+// Backup reads a consistent snapshot under the same exclusive lock. It opens no orders.
+export async function acquireSellerBackupLock(directory) {
+  return acquireLock(directory, Date.now, null);
+}
+
+function acquireLock(directory, now, checkStart) {
   const text = `${JSON.stringify(lockRecord(acquiredAtOrThrow(now())))}\n`;
-  takeLease(directory);
   const canonical = realpathSync(directory), path = join(canonical, SELLER_STATE_LOCK_FILE);
+  const existing = readLockOrRefuse(path);
+  if (existing !== null) { const state = lockState(canonical, existing); if (state !== 'exited') throw refuse(state, path); }
+  takeLease(canonical);
+  // One check, under the published lock: no other process can change the store after it.
+  const finish = lock => {
+    try { checkStart?.(canonical, undefined, { now }); return lock; }
+    catch (error) { lock.release(); throw error; }
+  };
   // A lock that vanishes between the failed link and its read was just
   // released: one fresh attempt follows.
   for (let attempt = 0; attempt < 2; attempt++) {
-    if (publish(canonical, path, text, false)) return lockHandle(canonical, path, text);
+    if (publish(canonical, path, text, false)) return finish(lockHandle(canonical, path, text));
     const found = readLockOrRefuse(path);
     if (found === null) continue;
     const state = lockState(canonical, found);
-    if (state !== 'exited') throw refuse(state);
-    if (takeOver(canonical, path, text)) return lockHandle(canonical, path, text);
+    if (state !== 'exited') throw refuse(state, path);
+    if (takeOver(canonical, path, text)) return finish(lockHandle(canonical, path, text));
   }
-  throw refuse('doubt');
+  throw refuse('doubt', path);
 }
 // A store opened under a state lock keeps that handle's proof, even across a later reopen of the directory.
 const currentLocks = new Map();

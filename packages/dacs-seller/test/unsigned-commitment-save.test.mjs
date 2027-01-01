@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readRetainedBounded } from '../src/dacs/bounded-reads.mjs';
 import { durableFixture } from './helpers/durable-state-fixture.mjs';
+import { PUBLIC_PROFILE } from './helpers/wire-authority-fixture.mjs';
 import { buyer, seller, JOB } from './helpers/protocol-fixture.mjs';
 import { deadRefusedCreate, provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
 
@@ -13,7 +14,7 @@ function readProof(proof, logicalAddress = 'dacs3:commit:' + JOB) {
 
 test('saving the unsigned session and releasing its early reservation commit together', async t => {
   let stopping = false;
-  const f = await durableFixture(t, { integritySigner: { claim: seller.claim, sign(bytes) {
+  const f = await durableFixture(t, { profileJob: JOB, profile: PUBLIC_PROFILE, integritySigner: { claim: seller.claim, sign(bytes) {
     if (stopping && Buffer.from(bytes).toString().includes('"kind":"session"')) throw new Error('TEST stop');
     return seller.signBytes(bytes);
   } } });

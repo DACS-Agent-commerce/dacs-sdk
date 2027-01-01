@@ -175,6 +175,22 @@ export function readDurableWalletJournalUsage({ path, describe }) {
 // holder has exited (OS_IDENTITY); it is an internal seam for tests.
 // `maxRecords` and `maxTotalBytes` apply per namespace: the eb/ history keys and
 // the native keys each get that budget for active rows. Archived rows remain in the journal.
+// Before the host opens either store for writing, inspect the same journal snapshot throughout the check.
+export async function assertBuyerStoreReady(path, wallet, refresh) {
+  const { checkBuyerFiles, refreshBuyerStart } = await import('../dacs/buyer-start.mjs');
+  const entries = db => {
+    const id = db.prepare("SELECT value FROM meta WHERE key = 'journal_id'").get()?.value;
+    if (!/^[a-f0-9]{32}$/.test(id)) fail('journal-integrity', 'journal identity is unavailable');
+    return readUsage(db, wallet, id, DEFAULT_LIMITS, (key, value) => [key, value]).rows.map(row => row.facts);
+  };
+  const recheck = () => checkBuyerFiles(path, wallet, DatabaseSync, entries, undefined, refresh?.now, refresh?.journal);
+  try { recheck(); return recheck; }
+  catch (error) {
+    if (!refresh?.transport || !refresh?.journal || !await refreshBuyerStart(error, refresh.transport, refresh.journal)) throw error;
+    recheck(); return recheck;
+  }
+}
+
 export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTimeoutMs = 2000, pollMs = 20, busyTimeoutMs = 1000,
   maxRecords = DEFAULT_LIMITS.maxRecords, maxKeyBytes = 512, maxValueBytes = DEFAULT_LIMITS.maxValueBytes, maxTotalBytes = DEFAULT_LIMITS.maxTotalBytes, identity = OS_IDENTITY } = {}) {
   if (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0') || path.startsWith('file:')) fail('journal-invalid', 'an explicit absolute caller-owned database path is required');
@@ -275,13 +291,15 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
     });
   }
 
-  async function entries() {
+  function readEntries() {
     guard.assertSame();
     return tx('BEGIN', () => {
       meta();
       return db.prepare('SELECT key, value, digest, bytes FROM records ORDER BY seq').all().map((row) => [row.key, decode(row)]);
     });
   }
+
+  async function entries() { return readEntries(); }
 
   // Every row's key and bytes, whether it is history, archived: true for rows outside the active budget, and `describe(key, value)` of it as `facts`, beside the limits each
   // namespace has: { maxRecords, maxValueBytes, maxTotalBytes, rows: [{ key, bytes, history, archived?, facts }] }, frozen and in the order
@@ -546,12 +564,12 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
     return ['other-boot', 'no-identity', 'lease-unproven'].includes(found) ? 'unproven' : 'refused';
   }
 
-  const journal = { journalId, instance, path, get, put, compareAndPut, putPaymentPair, entries, usage, withWalletLock, appendUnderLock, withOwnedOrAcquiredLane, inspectLocks, releaseAbandonedLock, close };
+  const journal = { journalId, instance, path, get, put, compareAndPut, putPaymentPair, entries, entriesSync: readEntries, usage, withWalletLock, appendUnderLock, withOwnedOrAcquiredLane, inspectLocks, releaseAbandonedLock, close };
   registerDurableJournal(journal, { maxKeyBytes, walletEntries });
   const holder = { instance, pid: process.pid, acquiredAt: new Date().toISOString(), file };
   const peers = OPEN_FILES.get(file) ?? new Set();
   peers.add(holder);
   OPEN_FILES.set(file, peers);
-  journalHolders.set(journal, { holder, holderState, peers });
+  journalHolders.set(journal, { holder, holderState, peers, usage });
   return journal;
 }

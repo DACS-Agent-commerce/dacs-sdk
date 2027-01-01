@@ -39,7 +39,7 @@ export async function signingWorld(t) {
 
 /**
  * A signing world over a delegated custody (custodyWorld) with its session and capability stores. `complete(path, requestId,
- * requestBytes)` runs completeSessionAnswer at the world's clock; `restart()` closes the host side and opens the same files anew,
+ * requestBytes, twoSided)` runs completeSessionAnswer at the world's clock, for a two-sided host when asked; `restart()` closes the host side and opens the same files anew,
  * keeping the key roles, binding and wire.
  */
 export async function sessionAnswerWorld(t, signing = null, dataDirectory = undefined) {
@@ -47,7 +47,7 @@ export async function sessionAnswerWorld(t, signing = null, dataDirectory = unde
   const custody = await custodyWorld(t, dataDirectory === undefined ? {} : { dataDirectory });
   const answers = sellerSessionStore(custody.custody.internals), capabilities = sellerCapabilityStore(custody.custody.internals);
   const lease = custody.custody.hostLease;
-  const complete = (path, requestId, requestBytes) => completeSessionAnswer({ internals: custody.custody.internals, store: answers, lease, wire: keys.wire,
+  const complete = (path, requestId, requestBytes, twoSided = false) => completeSessionAnswer({ twoSided, internals: custody.custody.internals, store: answers, lease, wire: keys.wire,
     publicEndpoint: ENDPOINT, path, requestId, requestBytes, now: () => custody.clock.time });
   const restart = async () => {
     custody.close();
@@ -82,9 +82,9 @@ const projection = (job, input, tail) => ({ requestId: input.requestId, method: 
   wireBodyHash: null, jobId: job.jobId, buyer: buyer.claim, seller: seller.claim, listingPin: PIN, contextScopeHash: job.scope.contextScopeHash,
   agreementHash: null, nonce: null, expiresAt: job.scope.expiresAt, generation: null, ...tail });
 // The buyer wallet's delegation of `job` to the session key of `claim`.
-function delegationFor(job, claim) {
+function delegationFor(job, claim, expiresAt) {
   const payload = { version: '1', kind: 'seller-session-delegation', buyer: buyer.claim, seller: seller.claim, sessionPublicKey: claim.split(':').at(-1),
-    listingPin: PIN, jobId: job.jobId, notBefore: NOW, expiresAt: DELEGATION_EXPIRES_AT, profile: 'TEST-profile' };
+    listingPin: PIN, jobId: job.jobId, notBefore: NOW, expiresAt, profile: 'TEST-profile' };
   return { payload, signature: buyer.signBytes(Buffer.from(DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(payload))).toString('base64url') };
 }
 
@@ -93,16 +93,17 @@ function delegationFor(job, claim) {
  * issue with the store's callback, the bootstrap answer completed by completeSessionAnswer, the bootstrap delegation read, the
  * identity reservation and the capability mint. Returns `{ jobId, requestId, requestBytes, minted }`, `minted` being mint's result.
  */
-export async function pendingIdentity(w, n = 1) {
+export async function pendingIdentity(w, n = 1, permissionEnd = DELEGATION_EXPIRES_AT) {
   const job = jobFor(n);
   const begin = reserve(w, job, `TEST-begin-${n}`, PATHS.begin, null);
   const { claim } = w.custody.sessions.begin({ jobId: job.jobId, buyer: buyer.claim, listingPin: PIN, expiresAt: job.scope.expiresAt });
   w.answers.stageBeginAnswer({ seller: seller.claim, requestId: begin.input.requestId, claim, request: projection(job, begin.input, {}), expectedRevision: 1,
     lease: w.lease });
-  const boot = reserve(w, job, `TEST-bootstrap-${n}`, PATHS.bootstrap, w.answers.delegationDigest(delegationFor(job, claim)));
+  const delegation = delegationFor(job, claim, permissionEnd);
+  const boot = reserve(w, job, `TEST-bootstrap-${n}`, PATHS.bootstrap, w.answers.delegationDigest(delegation));
   const requestBase = Object.fromEntries(Object.entries(projection(job, boot.input, {})).filter(([key]) => key !== 'nonce' && key !== 'expiresAt'));
   const { sessionNonce: nonce } = w.store.challenges.issue({ jobId: job.jobId, buyer: buyer.claim }, job.scope.contextScopeHash, { assertStillLive() {} },
-    w.answers.bootstrapAnswerOnIssue({ seller: seller.claim, requestId: boot.input.requestId, requestBase, delegationExpiresAt: DELEGATION_EXPIRES_AT,
+    w.answers.bootstrapAnswerOnIssue({ seller: seller.claim, requestId: boot.input.requestId, requestBase, delegationExpiresAt: permissionEnd,
       expectedRevision: 1, lease: w.lease }));
   await w.complete(PATHS.bootstrap, boot.input.requestId, boot.requestBytes);
   const { delegationHash, delegationExpiresAt } = w.capabilities.readBootstrapDelegation({ jobId: job.jobId, nonce, lease: w.lease });
@@ -114,5 +115,5 @@ export async function pendingIdentity(w, n = 1) {
       allowedRoutes: [...DELEGATED_COMMAND_ROUTES], expiresAt: job.scope.expiresAt },
     verifiedEndpoint: ENDPOINT, requestId: identity.input.requestId, request: projection(job, identity.input, { nonce, expiresAt: delegationExpiresAt }),
     expectedRevision: identity.row.revision, lease: w.lease });
-  return { jobId: job.jobId, requestId: identity.input.requestId, requestBytes: identity.requestBytes, minted };
+  return { jobId: job.jobId, requestId: identity.input.requestId, requestBytes: identity.requestBytes, minted, delegation };
 }

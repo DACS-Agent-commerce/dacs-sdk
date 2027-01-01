@@ -5,6 +5,8 @@ import { railAuthorityConfig, validateSellerListing, intakeRailDefinition } from
 import { proposalTimeProblem } from '../src/dacs/seller-proposal-time.mjs';
 import { SELLER_PROFILE, sessionAdmissionConfig, sessionAdmissionProblem, sellerSessionPresentationProblem, vetAnchorReceiptProblem, vetRecordProblem, listingRevocationProblem } from '../src/dacs/session-admission.mjs';
 import { verifyComponent } from '../src/dacs/listing.mjs';
+import { doubled, noVerification, signingRecords } from './helpers/signing-records.mjs';
+import { fetchBoundedJson } from '../src/util/http.mjs';
 import { railSteward } from './helpers/rail-authority-fixture.mjs';
 import { fixtureListing, fixtureIdentityBundle } from './fixtures/listings.mjs';
 import { buyer, seller, fixtureRecord, NOW, JOB } from './helpers/protocol-fixture.mjs';
@@ -120,6 +122,27 @@ test('a correctly signed Vet record does not require the optional reference sign
   assert.equal(await vetRecordProblem(f.record, f), null);
   assert.notEqual(await vetRecordProblem(f.record, { ...f, ref: { ...f.ref, signer: buyer.claim } }), null);
   assert.notEqual(await vetRecordProblem({ ...f.record, signature: { ...f.record.signature, value: Buffer.alloc(64).toString('base64url') } }, f), null);
+});
+
+test('a Vet reference requires a Vet record before signature verification', async t => {
+  const f = await vetFixture(), records = await signingRecords();
+  assert.equal(await vetRecordProblem(f.record, f), null);
+  noVerification(t);
+  for (const record of Object.values(records)) {
+    if (record !== records.CompositeVerificationRecord) assert.equal(await vetRecordProblem(record, f), 'the Vet reference names no CompositeVerificationRecord');
+  }
+});
+
+test('the record reader refuses duplicate members in Vet records and evidence', async () => {
+  const records = await signingRecords();
+  for (const record of [records.CompositeVerificationRecord, records.SettlementEvidence]) {
+    const fetchImpl = async () => Response.json(record);
+    const options = { timeoutMs: READ_MS, maxBytes: READ_BYTES, fetchImpl };
+    assert.deepEqual(await fetchBoundedJson('https://example.test/record', options), record);
+    await assert.rejects(fetchBoundedJson('https://example.test/record', {
+      ...options, fetchImpl: async () => new Response(doubled(record), { headers: { 'content-type': 'application/json' } }),
+    }), { kind: 'invalid' });
+  }
 });
 
 test('a Vet record evaluating a parameter variant of the party claim is refused unless the party is that exact string', async () => {

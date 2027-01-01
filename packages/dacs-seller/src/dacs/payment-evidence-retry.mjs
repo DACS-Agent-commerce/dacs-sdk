@@ -1,6 +1,8 @@
 import { paymentAnchorError } from './payment-evidence-refusal.mjs';
 
 // Eligibility to ask again. Payment, the original journal and every signing guard still have to agree.
+// PROFILE-ACT-NOT-ALLOWED is left out on purpose: the saved code does not say whether a payment read failed briefly
+// or the profile forbids the write. The operator reviews the payment evidence before a new attempt.
 const temporary = new Set([
   'operator_closing', 'approval_ask_expired', 'approval_required',
   'signer_lane_busy', 'journal-busy', 'wallet_journal_busy',

@@ -1,4 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+const revision = vi.hoisted(() => ({ phaseOneWire: false }));
+vi.mock("../../src/wire/revision.js", () => revision);
+import * as privateStore from "../../src/filesystem/privateStore.js";
+import { createFsX402PaywallSettlementStore } from "../../src/rails/x402PaywallSettlementFs.js";
+import { crashFulfilmentWorker } from "../helpers/fulfilmentCrash.js";
 
 import type {
   AnchorReceipt,
@@ -16,6 +25,7 @@ import type {
 } from "../../src/agent/runDurableFulfilmentCore.js";
 import { resumeDeliveryFinalisation } from "../../src/agent/runDurableFulfilmentCore.js";
 import type {
+  SellerDeliverableSpec,
   SellerDeliveredArtifact,
   SellerFulfilmentAgreement,
   SellerFulfilmentListing,
@@ -67,6 +77,7 @@ import {
   type X402SellerCommittedSessionScope,
   type X402SellerPaymentPermitAuthorization,
   type X402SellerSpine,
+  type X402SellerSpineOptions,
 } from "../../src/seller/x402Spine.js";
 
 const JOB_ID = "01J8ME0SXKQ4T9V2RC5HJ6WX7D";
@@ -217,6 +228,18 @@ function settlementStore(): TestSettlementStore {
   };
 }
 
+/** A host that sells an entitlement of one second. A test moves its clock and says what it hands in. */
+interface EntitlementHost {
+  now: number;
+  startsAt: number;
+  lastUpdatedAt?: number;
+  blockTime?: number;
+  /** Run when the verifier answers, when the permit was used, and when the delivery arrives. */
+  verified?: () => void;
+  permitUsed?: () => void;
+  arrived?: () => void;
+}
+
 interface Harness {
   spine: X402SellerSpine<{ delivered: boolean }>;
   preContext: X402PaywallPreSettlementContext;
@@ -229,15 +252,27 @@ interface Harness {
   resolvedScope: X402SellerCommittedSessionScope;
   installAuthorization(authorization: SellerPaymentAuthorization): void;
   retainSettlement(sessionAuthorization: unknown): void;
-  runThroughPaywallCore(): Promise<unknown>;
+  /** Sends one request to the paywall, with the order's payment unless another one, or null for none, is given. */
+  runThroughPaywallCore(payment?: X402PaywallPaymentPayload | null): Promise<unknown>;
   setObservation(observation: X402TransferObservation): void;
   resumeFinalisation(authorization: X402SellerPaymentPermitAuthorization): Promise<unknown>;
   counts: { delivery: number; evidence: number; final: number; render: number };
+  /** How often the payment server was asked for its answer to a request, and to settle a payment. */
+  asked: { request: number; settlement: number };
 }
 
 function makeHarness(
-  options: { deliveryReady?: boolean; sellerVerifiesOwnRecord?: true; vetMode?: SellerFulfilmentVetMode } = {},
+  options: {
+    deliveryReady?: boolean;
+    sellerVerifiesOwnRecord?: true;
+    vetMode?: SellerFulfilmentVetMode;
+    entitlement?: EntitlementHost;
+    settlementStore?: X402PaywallSettlementStore;
+    saveOpenOrderReason?: X402SellerSpineOptions["saveOpenOrderReason"];
+  } = {},
 ): Harness {
+  const { entitlement } = options;
+  const now = () => entitlement?.now ?? NOW;
   const buyerBundle = identity(BUYER, `cci-xm:evm:base:${PAYER}`);
   const sellerBundle = identity(SELLER);
   const railRef: PaymentRailRef = {
@@ -261,7 +296,9 @@ function makeHarness(
     parameters: { finalityBlocks: 3 },
     availability: "live",
   };
-  const deliverable = { kind: "storage-program", accessModel: "public" } as const;
+  const deliverable: SellerDeliverableSpec = entitlement
+    ? { kind: "entitlement", durationSec: 1, renewable: false }
+    : { kind: "storage-program", accessModel: "public" };
   const listing: Listing = {
     dacsVersion: "1",
     listingVersion: 4,
@@ -283,7 +320,7 @@ function makeHarness(
       { kind: "negotiate-fixed-price" },
       { kind: "commit-payee-bound-agreement" },
       { kind: "pay-x402", parameters: { rail: railRef.railId } },
-      { kind: "deliver-storage-program" },
+      { kind: entitlement ? "deliver-entitlement" : "deliver-storage-program" },
     ],
     pricing: { kind: "fixed", price: { amount: "2.5", currency: "USDC" } },
     acceptedRails: [railRef],
@@ -430,7 +467,15 @@ function makeHarness(
       railResolution: { disposition: "verified", reason: "verified" },
     },
   };
-  const receiptStore = createInMemorySellerReceiptStore();
+  const permits = createInMemorySellerReceiptStore();
+  const receiptStore: typeof permits = {
+    ...permits,
+    consumePermit: async (...input) => {
+      const used = await permits.consumePermit(...input);
+      entitlement?.permitUsed?.();
+      return used;
+    },
+  };
   const paymentIntakeDeps: Omit<SellerPaymentIntakeDeps, "receiptStore"> = {
     resolveCommittedAgreement: async () => committed,
     resolveListingAtCommit: async () => listingResolution,
@@ -492,18 +537,41 @@ function makeHarness(
       signer: SELLER,
     },
   };
-  const artifact: SellerDeliveredArtifact = {
-    kind: "deliver-storage-program",
-    cleartextPayload: { answer: 42 },
-    anchoredValue: { answer: 42 },
-    access: { model: "public" },
+  const handedIn = (): SellerDeliveredArtifact => {
+    if (!entitlement) {
+      return {
+        kind: "deliver-storage-program",
+        cleartextPayload: { answer: 42 },
+        anchoredValue: { answer: 42 },
+        access: { model: "public" },
+      };
+    }
+    const record = {
+      entitlementVersion: "1",
+      jobId: JOB_ID,
+      grantee: BUYER,
+      grantor: SELLER,
+      startsAt: entitlement.startsAt,
+      endsAt: entitlement.startsAt + 1_000,
+      scope: { service: "analysis" },
+      renewable: false,
+      renewalSeq: 0,
+      signature: { algorithm: "ed25519", signer: SELLER, value: "c2ln" },
+    };
+    return { kind: "deliver-entitlement", cleartextPayload: record, anchoredValue: structuredClone(record) };
   };
-  const logicalAddress = `dacs4:deliverable:${JOB_ID}`;
-  const deliveredHash = sha256Hex(canonicalize(artifact.anchoredValue));
+  const logicalAddress = entitlement
+    ? `dacs4:entitlement:${JOB_ID}:0`
+    : `dacs4:deliverable:${JOB_ID}`;
+  const deliveredHash = () => entitlement
+    ? contentHash(handedIn().anchoredValue as Record<string, unknown>)
+    : sha256Hex(canonicalize(handedIn().anchoredValue));
   let activeAuthorization: SellerPaymentAuthorization | undefined;
   let submitted = false;
+  let arrivedAt = NOW;
   let anchoredEvidence: SignedSellerDeliveryEvidence | undefined;
   const counts = { delivery: 0, evidence: 0, final: 0, render: 0 };
+  const asked = { request: 0, settlement: 0 };
 
   function sessionRecord(): SellerFulfilmentSessionRecord {
     const paymentTxRefs = activeAuthorization?.evidenceInput.paymentTxRefs ?? [{
@@ -633,7 +701,7 @@ function makeHarness(
         },
       ],
       startedAt: 100,
-      lastUpdatedAt: 5_500,
+      lastUpdatedAt: entitlement?.lastUpdatedAt ?? 5_500,
       recipeRegistryVersion: 3,
       railRegistryVersion: 7,
     };
@@ -685,29 +753,45 @@ function makeHarness(
     resolveAuditSource: async () => auditSource(),
     prepareDelivery: async () => ({
       status: "prepared" as const,
-      delivery: { artifact: structuredClone(artifact) },
+      delivery: { artifact: handedIn() },
     }),
     submitDelivery: async (
       _input: Parameters<DurableSellerFulfilmentDeps["submitDelivery"]>[0],
     ) => {
       counts.delivery += 1;
       submitted = true;
+      entitlement?.arrived?.();
+      arrivedAt = now();
       return { status: "accepted" as const, reconciliationId: `delivery:${JOB_ID}` };
     },
     reconcileDelivery: async () => submitted
-      ? { status: "complete" as const, reconciliationId: `delivery:${JOB_ID}`, observedAt: NOW }
+      ? {
+          status: "complete" as const, reconciliationId: `delivery:${JOB_ID}`,
+          observedAt: entitlement?.blockTime ?? arrivedAt,
+          ...(entitlement?.blockTime === undefined ? {} : { blockNumber: 101 }),
+        }
       : { status: "absent" as const, reason: "authoritative absence" },
-    resolveDelivery: async () => ({
-      status: "verified" as const,
-      value: {
-        artifact: structuredClone(artifact),
-        anchorReceipt: anchorReceipt(logicalAddress, deliveredHash),
-      },
-    }),
+    resolveDelivery: async () => {
+      const receipt = anchorReceipt(logicalAddress, deliveredHash());
+      const timestamp = entitlement?.blockTime;
+      return {
+        status: "verified" as const,
+        value: {
+          artifact: handedIn(),
+          // The second read names the block of the first one.
+          anchorReceipt: timestamp === undefined
+            ? receipt
+            : { ...receipt, blockRef: { ...receipt.blockRef!, height: "101", timestamp } },
+        },
+      };
+    },
     verifyAnchorReceipt: async () => ({ disposition: "valid" as const }),
     verifyDeliverySchema: async () => ({ disposition: "valid" as const }),
     verifyEncryptedDelivery: async () => ({ disposition: "valid" as const }),
-    verifyEntitlementSignature: async () => ({ disposition: "valid" as const }),
+    verifyEntitlementSignature: async () => {
+      entitlement?.verified?.();
+      return { disposition: "valid" as const };
+    },
     evidenceSigner: {
       algorithm: "ed25519" as const,
       signer: SELLER,
@@ -767,7 +851,7 @@ function makeHarness(
     resolveEvidence: async () => anchoredEvidence
       ? { status: "verified" as const, value: structuredClone(anchoredEvidence) }
       : { status: "indeterminate" as const, reason: "evidence unavailable" },
-    nowMs: () => NOW,
+    nowMs: now,
   } satisfies Omit<DurableSellerFulfilmentDeps, "receiptStore">;
 
   let durableDelivery: Awaited<ReturnType<DurableSellerFulfilmentDeps["submitDelivery"]>>;
@@ -777,7 +861,7 @@ function makeHarness(
     store: createInMemoryFencedSessionStore(),
     workerId: "seller-spine-worker",
     leaseTtlMs: 60_000,
-    leaseNowMs: () => NOW,
+    leaseNowMs: now,
     reconcilePayloadAttestation: async () => ({
       status: "absent",
       reason: "payload publication is not used",
@@ -835,7 +919,8 @@ function makeHarness(
   };
   const retainedSettlementStore = settlementStore();
   const spine = createX402SellerSpine({
-    settlementStore: retainedSettlementStore,
+    saveOpenOrderReason: options.saveOpenOrderReason,
+    settlementStore: options.settlementStore ?? retainedSettlementStore,
     reconcileSettlement: async () => ({ status: "pending", reason: "not used" }),
     receiptStore,
     resolveCommittedSession: async () => ({
@@ -940,8 +1025,8 @@ function makeHarness(
         settlement: structuredClone(settlement),
       });
     },
-    runThroughPaywallCore() {
-      const encodedPayload = Buffer.from(JSON.stringify(paymentPayload)).toString("base64");
+    runThroughPaywallCore(payment = paymentPayload) {
+      const encodedPayload = payment ? Buffer.from(JSON.stringify(payment)).toString("base64") : undefined;
       const request: X402PaywallHttpAdapter = Object.freeze({
         getHeader: (name: string) => name.toUpperCase() === "PAYMENT-SIGNATURE"
           ? encodedPayload
@@ -959,13 +1044,21 @@ function makeHarness(
       }, {
         server: {
           initialize: async () => undefined,
-          processHTTPRequest: async () => ({
-            type: "payment-verified" as const,
-            cancellationDispatcher: { cancel: async () => undefined },
-            paymentPayload: structuredClone(paymentPayload),
-            paymentRequirements: structuredClone(requirements),
-          }),
-          processSettlement: async () => structuredClone(settlement),
+          processHTTPRequest: async () => {
+            asked.request += 1;
+            return payment
+              ? {
+                  type: "payment-verified" as const,
+                  cancellationDispatcher: { cancel: async () => undefined },
+                  paymentPayload: structuredClone(payment),
+                  paymentRequirements: structuredClone(requirements),
+                }
+              : { type: "payment-error" as const, response: { status: 402, headers: {}, body: { error: "payment required" } } };
+          },
+          processSettlement: async () => {
+            asked.settlement += 1;
+            return structuredClone(settlement);
+          },
         },
         expected: structuredClone(expected),
         ...spine,
@@ -987,6 +1080,7 @@ function makeHarness(
       { ...durability, workerId: "seller-spine-finaliser" },
     ),
     counts,
+    asked,
   };
 }
 
@@ -1056,6 +1150,349 @@ describe("createX402SellerSpine", () => {
     expect(harness.counts.render).toBe(1);
   });
 
+  it.each([
+    ["stays open with its permit unused", "verified", 0],
+    ["ends as failed with its permit used and nothing sent", "permitUsed", 0],
+    ["ends as failed with a delivery that arrived at the end", "arrived", 1],
+  ] as const)("asks for no second payment when the access term of a paid order is over: it %s", async (_state, moment, delivery) => {
+    // Only the two-sided build asks the clock again before it uses the permit and before it sends.
+    revision.phaseOneWire = true;
+    onTestFinished(() => { revision.phaseOneWire = false; });
+    const host: EntitlementHost = { now: NOW, startsAt: 5_900 };
+    const harness = makeHarness({ entitlement: host });
+    // Before the payment, a request without one is asked to pay.
+    await expect(harness.runThroughPaywallCore(null)).resolves.toMatchObject({
+      disposition: "payment-required", response: { status: 402 },
+    });
+    host[moment] = () => { host.now = 6_900; };
+
+    const other = structuredClone(paymentPayload);
+    other.payload.authorization = { ...other.payload.authorization as object, validBefore: "9" };
+    const open = moment === "verified";
+    const reason = open ? "access-term-passed-while-waiting" : "seller-fulfilment-permanent";
+    for (let request = 0; request < 3; request += 1) {
+      await expect(harness.runThroughPaywallCore()).resolves.toMatchObject({
+        disposition: open ? "fulfilment-indeterminate" : "fulfilment-failed", settled: true, reason,
+        response: { status: open ? 503 : 500, body: { error: reason } },
+      });
+      for (const payment of [null, other]) {
+        await expect(harness.runThroughPaywallCore(payment)).resolves.toMatchObject({
+          disposition: "indeterminate", settled: "unknown", response: { status: 409 },
+        });
+      }
+    }
+    expect(harness.asked).toEqual({ request: 2, settlement: 1 });
+    expect(harness.counts).toEqual({ delivery, evidence: open ? 0 : 1, final: open ? 0 : 1, render: 0 });
+
+    if (!open) return;
+    delete host.verified;
+    host.startsAt = host.now;
+    await expect(harness.runThroughPaywallCore()).resolves.toMatchObject({
+      disposition: "settled", settled: true, response: { status: 200, body: { delivered: true } },
+    });
+    expect(harness.asked).toEqual({ request: 2, settlement: 1 });
+    expect(harness.counts).toEqual({ delivery: 1, evidence: 1, final: 1, render: 1 });
+  });
+
+});
+describe("createX402SellerSpine open order observations", () => {
+  beforeEach(() => { revision.phaseOneWire = true; return () => { revision.phaseOneWire = false; }; });
+  const reason = "access-term-passed-while-waiting";
+  const open = {
+    disposition: "fulfilment-indeterminate", settled: true, reason, response: { status: 503, body: { error: reason } },
+  };
+  const saved = { jobId: JOB_ID, code: reason, reasons: ["the access term passed while waiting"], observedAt: 6_900 };
+  for (const [code, words, times, delivery] of [
+    ["access-start-before-session-update", "the access term starts before the latest session update", { lastUpdatedAt: 5_901 }, 0],
+    ["access-start-in-future", "the access term starts after the current clock", { now: 5_899 }, 0],
+    ["delivery-block-before-access-start", "the delivery block precedes the access term", { blockTime: 5_899 }, 1],
+  ] as const) {
+    describe("open access term", () => {
+      const host: EntitlementHost = { now: NOW, startsAt: 5_900, ...times };
+      let dir: string;
+      beforeEach(async ({ task }) => {
+        dir = await crashFulfilmentWorker(import.meta.url, task.name, async (path, crash) => {
+          const harness = makeHarness({
+            entitlement: host,
+            async saveOpenOrderReason(entry) {
+              await writeFile(join(path, entry.jobId), JSON.stringify(entry));
+            },
+          });
+          for (let attempt = 0; attempt < 2; attempt++) {
+            await expect(harness.runThroughPaywallCore()).resolves.toMatchObject({
+              disposition: "fulfilment-indeterminate", settled: true, reason: code,
+              response: { status: 503, body: { error: code } },
+            });
+            await expect(harness.runThroughPaywallCore(null)).resolves.toMatchObject({ response: { status: 409 } });
+          }
+          expect(harness.asked.settlement).toBe(1);
+          expect(harness.counts).toEqual({ delivery, evidence: 0, final: 0, render: 0 });
+          crash();
+        });
+      });
+      it(`saves ${code} for the paid order before responding`, async () => {
+        expect(JSON.parse(await readFile(join(dir, JOB_ID), "utf8"))).toEqual({
+          jobId: JOB_ID, code, reasons: [words], observedAt: host.now,
+        });
+      });
+    });
+  }
+  const restart = { timeout: 65_000 };
+  it("keeps the open order reason across a restart without another request", restart, async ({ task }) => {
+    const dir = await crashFulfilmentWorker(import.meta.url, task.name, async (path, crash) => {
+      const host: EntitlementHost = { now: NOW, startsAt: 5_900 };
+      host.verified = () => { host.now = 6_900; };
+      let saves = 0;
+      let saving: Promise<void> | undefined;
+      const harness = makeHarness({
+        entitlement: host,
+        saveOpenOrderReason(entry) {
+          saving = writeFile(join(path, entry.jobId), JSON.stringify(entry)).then(() => { saves += 1; });
+          return saving;
+        },
+      });
+      for (let request = 1; request <= 3; request += 1) {
+        await expect(harness.runThroughPaywallCore()).resolves.toMatchObject(open);
+        await saving;
+        expect(saves).toBe(request);
+      }
+      expect(harness.asked.settlement).toBe(1);
+      expect(harness.counts).toEqual({ delivery: 0, evidence: 0, final: 0, render: 0 });
+      crash();
+    });
+    expect(JSON.parse(await readFile(join(dir, JOB_ID), "utf8"))).toEqual(saved);
+  });
+  it.for([1, 2, 3])("retains the open order observation at restart after request %i", restart, async (requests, { task }) => {
+    const dir = await crashFulfilmentWorker(import.meta.url, task.name, async (path, crash) => {
+      const store = await createFsX402PaywallSettlementStore({ dir: path });
+      const host: EntitlementHost = { now: NOW, startsAt: 5_900 };
+      host.verified = () => { host.now = Math.max(host.now, 6_900); };
+      const saves: Promise<void>[] = [];
+      const harness = makeHarness({
+        entitlement: host,
+        saveOpenOrderReason(entry) {
+          const saving = store.saveOpenOrderReason!(entry);
+          saves.push(saving);
+          return saving;
+        },
+      });
+      for (let i = 0; i < requests; i += 1) {
+        if (i > 0) host.now += 1;
+        await expect(harness.runThroughPaywallCore()).resolves.toMatchObject(open);
+      }
+      await Promise.all(saves);
+      expect(harness.asked.settlement).toBe(1);
+      expect(harness.counts).toEqual({ delivery: 0, evidence: 0, final: 0, render: 0 });
+      crash();
+    });
+    const text = readFileSync(join(dir, JOB_ID + "." + reason + ".json"), "utf8");
+    expect(JSON.parse(text)).toEqual({
+      jobId: JOB_ID, code: reason, reasons: saved.reasons,
+      firstObservedAt: 6_900, lastObservedAt: 6_900 + requests - 1,
+    });
+  });
+  it("joins a pending reason save across store handles and publishes the latest time once", restart, async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dacs-reason-"));
+    const publish = privateStore.atomicWritePrivateFile;
+    let started!: () => void;
+    let release!: () => void;
+    const writing = new Promise<void>(resolve => { started = resolve; });
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const writes = vi.spyOn(privateStore, "atomicWritePrivateFile").mockImplementationOnce(async (...args) => {
+      started();
+      await blocked;
+      await publish(...args);
+    });
+    try {
+      const first = await createFsX402PaywallSettlementStore({ dir });
+      const second = await createFsX402PaywallSettlementStore({ dir });
+      const initial = first.saveOpenOrderReason!(saved);
+      await writing;
+      const joined = [6_901, 6_903, 6_902, 6_899].map(observedAt =>
+        second.saveOpenOrderReason!({ ...saved, observedAt }));
+      release();
+      await Promise.all([initial, ...joined]);
+      expect(writes).toHaveBeenCalledTimes(2);
+      const path = join(dir, JOB_ID + "." + reason + ".json");
+      expect(JSON.parse(await readFile(path, "utf8"))).toEqual({
+        jobId: JOB_ID, code: reason, reasons: saved.reasons, firstObservedAt: 6_899, lastObservedAt: 6_903,
+      });
+      await first.saveOpenOrderReason!(saved);
+      expect(writes).toHaveBeenCalledTimes(2);
+      const error = new Error("publication unavailable");
+      writes.mockRejectedValueOnce(error);
+      const later = { ...saved, observedAt: 6_904 };
+      const attempts = [first, second].map(store => store.saveOpenOrderReason!(later));
+      expect(await Promise.allSettled(attempts)).toEqual([
+        { status: "rejected", reason: error }, { status: "rejected", reason: error },
+      ]);
+      await second.saveOpenOrderReason!(later);
+      expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({ firstObservedAt: 6_899, lastObservedAt: 6_904 });
+    } finally {
+      release();
+      writes.mockRestore();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  it("records the reason on the next paid request after a restart before publication", restart, async ({ task }) => {
+    const host: EntitlementHost = { now: NOW, startsAt: 5_900 };
+    host.verified = () => { host.now = 6_900; };
+    const file = JOB_ID + "." + reason + ".json";
+    const dir = await crashFulfilmentWorker(import.meta.url, task.name, async (path, crash) => {
+      const store = await createFsX402PaywallSettlementStore({ dir: path });
+      const publish = privateStore.atomicWritePrivateFile;
+      let started!: () => void;
+      const writing = new Promise<void>(resolve => { started = resolve; });
+      vi.spyOn(privateStore, "atomicWritePrivateFile").mockImplementation(async (...args) => {
+        if (args[0] !== join(path, file)) return publish(...args);
+        started();
+        await new Promise<void>(() => {});
+      });
+      const harness = makeHarness({ entitlement: host, settlementStore: store, saveOpenOrderReason: store.saveOpenOrderReason });
+      const response = harness.runThroughPaywallCore();
+      await writing;
+      await expect(response).resolves.toMatchObject(open);
+      expect(harness.asked.settlement).toBe(1);
+      expect(harness.counts).toEqual({ delivery: 0, evidence: 0, final: 0, render: 0 });
+      crash();
+    });
+    await expect(readFile(join(dir, file))).rejects.toMatchObject({ code: "ENOENT" });
+    const store = await createFsX402PaywallSettlementStore({ dir });
+    let saving: Promise<void> | undefined;
+    const harness = makeHarness({
+      entitlement: host, settlementStore: store,
+      saveOpenOrderReason(entry) {
+        saving = store.saveOpenOrderReason!(entry);
+        return saving;
+      },
+    });
+    await expect(harness.runThroughPaywallCore()).resolves.toMatchObject(open);
+    await saving;
+    expect(JSON.parse(await readFile(join(dir, file), "utf8"))).toEqual({
+      jobId: JOB_ID, code: reason, reasons: saved.reasons, firstObservedAt: 6_900, lastObservedAt: 6_900,
+    });
+    expect(harness.asked.settlement).toBe(0);
+    expect(harness.counts).toEqual({ delivery: 0, evidence: 0, final: 0, render: 0 });
+  });
+  it("saves the reason when clearing a dead writer's lock takes longer than one lock timeout", restart, async ({ task }) => {
+    const dir = await crashFulfilmentWorker(import.meta.url, task.name, async (path, crash) => {
+      const store = await createFsX402PaywallSettlementStore({ dir: path });
+      vi.spyOn(privateStore, "atomicWritePrivateFile").mockImplementationOnce(async () => crash());
+      await store.saveOpenOrderReason!(saved);
+    });
+    const store = await createFsX402PaywallSettlementStore({ dir, lockStaleMs: 10 });
+    let elapsed = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => elapsed += 5_001);
+    try {
+      await store.saveOpenOrderReason!(saved);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(JSON.parse(await readFile(join(dir, JOB_ID + "." + reason + ".json"), "utf8"))).toEqual({
+      jobId: JOB_ID, code: reason, reasons: saved.reasons, firstObservedAt: 6_900, lastObservedAt: 6_900,
+    });
+  });
+
+  // Phase 0 sends what was prepared and does not ask the clock again, so only Phase 1 stops here for the access term.
+  it.each([false, true])("delivery-ready reason save with Phase 1 = %s", async enabled => {
+    revision.phaseOneWire = enabled;
+    const host: EntitlementHost = { now: NOW, startsAt: 5_900 };
+    host.verified = () => { host.now = 6_900; };
+    const saveOpenOrderReason = vi.fn(async () => {});
+    const harness = makeHarness({ entitlement: host, deliveryReady: true, saveOpenOrderReason });
+    const code = "durable-delivery-ready-projection-failed";
+    await expect(harness.runThroughPaywallCore()).resolves.toMatchObject(enabled ? open
+      : { disposition: "fulfilment-indeterminate", settled: true, reason: code, response: { status: 503, body: { error: code } } });
+    expect(saveOpenOrderReason.mock.calls).toEqual(enabled ? [[saved]] : []);
+    expect(harness.counts).toEqual({ delivery: enabled ? 0 : 1, evidence: 0, final: 0, render: 0 });
+  });
+
+  // The permit is used and nothing was sent before the term ended. In Phase 1 the delivery has failed; Phase 0 still sends it once.
+  it.each([
+    ["defers the evidence as in Phase 0", false, "fulfilment-indeterminate", "durable-delivery-ready-projection-failed", 503, 0],
+    ["publishes the evidence at once in Phase 1", true, "fulfilment-failed", "seller-fulfilment-permanent", 500, 1],
+  ] as const)("a delivery after its term on the delivery-ready path %s", async (_rule, enabled, disposition, code, status, published) => {
+    revision.phaseOneWire = enabled;
+    const host: EntitlementHost = { now: NOW, startsAt: 5_900 };
+    host.permitUsed = () => { host.now = 6_900; };
+    const saveOpenOrderReason = vi.fn(async () => {});
+    const harness = makeHarness({ entitlement: host, deliveryReady: true, saveOpenOrderReason });
+    for (let request = 0; request < 2; request += 1) {
+      await expect(harness.runThroughPaywallCore()).resolves.toMatchObject({
+        disposition, settled: true, reason: code, response: { status, body: { error: code } },
+      });
+    }
+    expect(harness.asked.settlement).toBe(1);
+    expect(saveOpenOrderReason).not.toHaveBeenCalled();
+    expect(harness.counts).toEqual({ delivery: enabled ? 0 : 1, evidence: published, final: published, render: 0 });
+  });
+
+  it.each(["pending", "late", "rejects late", "throws", "twice"])("keeps one paid response for reason save mode %s", async (mode) => {
+    const host: EntitlementHost = { now: NOW, startsAt: 5_900 };
+    host.verified = () => { host.now = 6_900; };
+    let entered!: () => void;
+    let finish!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const saving = new Promise<void>((resolve, reject) => {
+      finish = mode === "rejects late" ? () => reject(new Error(JSON.stringify(paymentPayload))) : resolve;
+    });
+    const saveOpenOrderReason = vi.fn(() => {
+      entered();
+      if (mode === "throws") throw new Error(JSON.stringify(paymentPayload));
+      if (mode === "twice") {
+        finish();
+        finish();
+      }
+      return saving;
+    });
+    const harness = makeHarness({ entitlement: host, saveOpenOrderReason });
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const response = harness.runThroughPaywallCore();
+      await started;
+      if (mode === "pending" || mode.endsWith("late")) {
+        await vi.advanceTimersByTimeAsync(1_999);
+        expect(await Promise.race([response, Promise.resolve("still waiting")])).toBe("still waiting");
+        await vi.advanceTimersByTimeAsync(1);
+        await expect(Promise.race([response, Promise.resolve("still waiting")])).resolves.toMatchObject(open);
+        if (mode.endsWith("late")) finish();
+      }
+      await expect(response).resolves.toMatchObject(open);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(warning.mock.calls).toEqual(mode === "twice" ? [] : [["Open order reason save failed in saveOpenOrderReason"]]);
+      expect(saveOpenOrderReason.mock.calls).toEqual([[saved]]);
+      expect(harness.asked.settlement).toBe(1);
+      expect(harness.counts).toEqual({ delivery: 0, evidence: 0, final: 0, render: 0 });
+    } finally {
+      vi.useRealTimers();
+      warning.mockRestore();
+    }
+  });
+
+  it.each([
+    ["missing", "Open order reason unsaved because saveOpenOrderReason is missing"],
+    ["failed", "Open order reason save failed in saveOpenOrderReason"],
+  ])("logs only the operation when the reason save is %s", async (state, message) => {
+    const host: EntitlementHost = { now: NOW, startsAt: 5_900 };
+    host.verified = () => { host.now = 6_900; };
+    const harness = makeHarness({
+      entitlement: host,
+      saveOpenOrderReason: state === "missing" ? undefined : async () => { throw new Error(JSON.stringify(paymentPayload)); },
+    });
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await expect(harness.runThroughPaywallCore()).resolves.toMatchObject(open);
+      expect(warning.mock.calls).toEqual([[message]]);
+      expect(harness.asked.settlement).toBe(1);
+      expect(harness.counts).toEqual({ delivery: 0, evidence: 0, final: 0, render: 0 });
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+});
+describe("createX402SellerSpine settlement recovery", () => {
   it("recovers the exact post-settlement permit from the seller WAL without HTTP replay", async () => {
     const harness = makeHarness();
     const pre = await harness.spine.authorizeSettlement(harness.preContext);

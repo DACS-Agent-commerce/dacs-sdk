@@ -33,8 +33,8 @@ for (const jump of [-60_000, 60_000]) {
       { serviceEndpoint: () => 'http://localhost/', fetch: async () => { throw new Error('not ready'); } }, false],
     ['stopRecord', 'packages/create-dacs-agent/src/liveTemplates.ts', 15_000, 100, [{ pid: 1, role: 'buyer' }],
       { alive: () => true, ownedCommand: () => true, process: { kill() {} } }, 'local-runtime-process-stop-timeout'],
-    ['readRecordSettled', 'packages/dacs-seller/src/devnet-demo/agreement-context.mjs', 100, 25, [{}],
-      { COUNTERPARTY_TIMEOUT_MS: 100, READ_POLL_MS: 25, callCounterparty: async () => ({ status: 'indeterminate' }) }, { status: 'indeterminate' }],
+    ['readRecordSettled', 'packages/dacs-seller/src/devnet-demo/agreement-context.mjs', 100, 25, [{}, {}],
+      { COUNTERPARTY_TIMEOUT_MS: 100, READ_POLL_MS: 25, callCounterparty: async () => ({ status: 'indeterminate' }), guard: () => {} }, { status: 'indeterminate' }],
   ]) {
     test(`${name} keeps its budget after a ${jump} ms wall jump`, async () => {
       let elapsed = 0;
@@ -43,6 +43,7 @@ for (const jump of [-60_000, 60_000]) {
         Date: { now: () => 1_000_000 + elapsed + (elapsed > 0 && elapsed < budget * 3 ? jump : 0) },
         performance: { now: () => elapsed }, monotonicNow: () => elapsed,
         setTimeout: callback => { elapsed += poll; queueMicrotask(callback); },
+        sleep: async () => { elapsed += poll; },
       });
       let outcome;
       try { outcome = await operation(...args); } catch (error) { outcome = error.message; }
@@ -77,7 +78,7 @@ for (const jump of [-60_000, 60_000]) {
       Date: { now: () => 1_000_000 + elapsed + (elapsed > 0 ? jump : 0) }, performance: { now: () => elapsed },
       assertKitOperationAdmitted() {}, ROUTES: {}, SIGNATURE_ROUTES: {}, PAYMENT_PATH: '/dacs/v1/payments', createSellerEffectRoutes: () => ({}), loopbackSocket: () => true,
       DACS_SELLER_HTTP_LIMITS: { maxResponseBodyBytes: 10_000 }, SELLER_HTTP_MAX_CONCURRENT: 8, wireAuthenticator: () => ({}),
-      createPaymentAskTurns, ASK_PLACE_KEPT_MS: 300_000, createRequestPlaces,
+      createPaymentAskTurns, TP1_PROFILE_REVISION: 'TP-1', ASK_PLACE_KEPT_MS: 300_000, createRequestPlaces,
       createRefusalDiagnostics: () => () => null, DACS_SELLER_HTTP_PATHS: {}, DELEGATED_COMMANDS_PATH: '/commands',
       SINGLE_VALUE_HEADERS: [], SellerTransportError: class extends Error {}, WireError: class extends Error {}, DispatchedAnswer: class {},
     });

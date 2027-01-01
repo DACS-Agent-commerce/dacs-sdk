@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import {
   canonicalizeDecimal,
   encodeAddressSegment,
@@ -158,7 +159,7 @@ function isCanonicalString(value: unknown, allowEmpty = false): value is string 
     typeof value === "string" &&
     (allowEmpty || value.length > 0) &&
     value === value.trim() &&
-    value === value.normalize("NFC") &&
+    isNfc(value) &&
     !/[\u0000-\u001f\u007f]/.test(value)
   );
 }

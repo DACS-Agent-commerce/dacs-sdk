@@ -464,7 +464,7 @@ async function watchOrder(t, source) {
   const { commitmentKey } = await import('../src/devnet-demo/commitment-window.mjs');
   const { watchUnpaidCommitments } = await import('../src/devnet-demo/unpaid-commitment.mjs');
   const buyer = payer.claim, seller = shop.claim, profile = source ? FIXTURE_PROFILE : {}, deadline = 100_000;
-  const agreement = { jobId, parties: [{ role: 'buyer', primaryClaim: buyer }, { role: 'seller', primaryClaim: seller }],
+  const agreement = { jobId, listingRef: listingPin, parties: [{ role: 'buyer', primaryClaim: buyer }, { role: 'seller', primaryClaim: seller }],
     terms: { payoutBindings: [{ payeeAddress: shop.address }], price: { amount: '1', currency: 'DEM' }, deadline } };
   const agreementHash = contentHash(agreement), record = { jobId, agreementHash }, logicalAddress = 'TEST-commitment';
   const agreementAnchor = { nativeAddress: 'TEST-agreement', txRef: { kind: 'storage-program', address: 'TEST-agreement', writeTxHash: sha256Hex('agreement') } };
@@ -581,6 +581,19 @@ async function watchOrder(t, source) {
   assert.equal(watch.ended(jobId), true);
   assert.equal(watch.ended(otherJob), false);
   assert.equal(watch.lineFor(jobId).proven(), false);
+  // Only a two-sided order stays verified into the next sweep and ends a late report that the full proof does not find.
+  const twoSided = Boolean(source), lateTx = sha256Hex('never landed');
+  watch.begin([[key, structuredClone(row)]]);
+  assert.equal(watch.ended(jobId), twoSided);
+  db.prepare('INSERT INTO kit_payment_transactions VALUES (?, ?, ?)').run(lateTx, jobId, wireOperationId({ jobId, seller, path: paths.payments }));
+  db.prepare('INSERT INTO kit_late_payment_reports SELECT ?, ?, ?, NULL').run(jobId, lateTx, binding);
+  await check();
+  assert.equal(watch.ended(jobId), twoSided);
+  assert.equal(db.prepare('SELECT reason FROM kit_late_payment_reports').pluck().get(), twoSided ? 'payment-absent-in-window' : null);
+  db.exec('DELETE FROM kit_late_payment_reports');
+  db.prepare('DELETE FROM kit_payment_transactions WHERE tx = ?').run(lateTx);
+  await check();
+  assert.equal(watch.ended(jobId), true);
   retire();
   assert.deepEqual(state(), held);
   sellerStoreInternals(store).closeUnpaidOrder(watch.lineFor);

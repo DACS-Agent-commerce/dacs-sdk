@@ -75,7 +75,7 @@ if (second === null) {
 // Wallet-shaped keys: the wallet signs raw UTF-8 messages and answers 0x-hex.
 function key(tag){const seed=new Uint8Array(32).fill(tag),privateKey=core.privateKeyFromSeed(seed),publicKey=core.publicKeyFromSeed(seed),raw=core.rawPublicKey(publicKey);return{address:'0x'+Buffer.from(raw).toString('hex'),claim:'did:demos:agent:'+Buffer.from(raw).toString('hex'),privateKey,publicKey,sign:bytes=>sign(null,Buffer.from(bytes),privateKey),signWallet:message=>'0x'+sign(null,Buffer.from(message),privateKey).toString('hex')};}
 const identityFor = (party, presentedAt) => {
-  const unsigned = seller.buildUnsignedIdentityBundle({ address: party.address, presentedAt, sessionSeed: 'installed-package' });
+  const unsigned = seller.buildUnsignedIdentityBundle({ address: party.address, presentedAt });
   return seller.attachIdentityPresentation(unsigned, party.signWallet(unsigned.message));
 };
 
@@ -113,7 +113,7 @@ const refuse = (name) => async () => { reached.push(name); throw new Error(`${na
 const jobId = freshJob(), unvettedJobId = freshJob(), fabricatedJobId = freshJob(), replayedJobId = freshJob(), bareJobId = freshJob();
 const issuedNonces = new Map(), ownBundles = new Map();
 const presentFor = (id, presentedAt) => {
-  const unsigned = seller.buildUnsignedIdentityBundle({ address: buyerKey.address, presentedAt, ...(issuedNonces.has(id) ? { sessionNonce: issuedNonces.get(id) } : { sessionSeed: 'installed-package' }) });
+  const unsigned = seller.buildUnsignedIdentityBundle({ address: buyerKey.address, presentedAt, sessionNonce: issuedNonces.get(id) ?? core.sha256Hex('TEST a nonce the host never issued') });
   if (id !== bareJobId) return ownBundles.set(id, seller.attachIdentityPresentation(unsigned, buyerKey.signWallet(unsigned.message)));
   const { sessionNonce: _nonce, ...bundle } = unsigned.bundle, bundleHash = core.sha256Hex(core.canonicalize(bundle));
   ownBundles.set(id, seller.attachIdentityPresentation({ bundle, bundleHash }, buyerKey.signWallet(unsigned.message.replace(unsigned.bundleHash, bundleHash))));

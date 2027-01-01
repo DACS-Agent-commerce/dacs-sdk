@@ -48,10 +48,10 @@ const protocolSignatures = (f) => f.signed.filter((text) => !text.startsWith(SEL
  * given literally to the agent, the purchase capacity and the handler; `undefined` leaves it out of all three. The wire has its own
  * store, journal and answer signer; the agent keeps the fixture's challenge ledger. `reopen()` restarts both sides on their paths.
  */
-async function earlySeller(t, { commitOnSignature }) {
+async function earlySeller(t, { commitOnSignature, purchaseProfile }) {
   // The Listing names an origin endpoint: a signed discovery document carries no path.
   const f = await commitmentFixture(t, { early: commitOnSignature === true, publicEndpoint: FIXTURE_ENDPOINT });
-  const setting = commitOnSignature === undefined ? {} : { commitOnSignature };
+  const setting = { ...(commitOnSignature === undefined ? {} : { commitOnSignature }), ...(purchaseProfile && { purchaseProfile }) };
   if (commitOnSignature === undefined) delete f.config.commitOnSignature;
   const counts = { publishes: 0, anchorWrites: 0, agreementReads: 0 };
   const publish = f.native.publish, write = f.local.write;
@@ -200,6 +200,24 @@ test('Manual mode: an early commitment signs the retained exact baseline bytes a
   const protocolSigned = s.f.signed.slice(signedBefore).filter((text) => !text.startsWith(SELLER_STATE_SIGNING_DOMAIN));
   assert.deepEqual(protocolSigned, [`${core.FINALITY_COMMITMENT_SEPARATOR}${core.contentHash(unsigned)}`]);
   assert.equal(signature.value, seller.signBytes(Buffer.from(protocolSigned[0])).toString('base64url'));
+});
+
+test('Manual mode: a CREATE that names another network is taken only for an order saved as ordinary', async (t) => {
+  let saved;
+  const s = await earlySeller(t, { commitOnSignature: true, purchaseProfile: (jobId) => saved(jobId) });
+  const unreadable = () => { throw new Error('TEST the saved order cannot be read'); };
+  for (const [index, [label, state]] of [['not saved yet', () => undefined], ['unreadable', unreadable], ['of neither kind', () => ({ id: 'TEST' })]].entries()) {
+    saved = () => undefined;
+    const job = await propose(s, jobNumbered('BCD'[index])), before = s.effects();
+    saved = state;
+    const answer = await postEarly(s, job, earlyBody(job.agreement, agreementCreateProjection(job.agreement, { network: 'TEST-other' })));
+    assert.ok(answer.status >= 400, `${label}: ${answer.status}`);
+    assert.deepEqual(delta(s, before), NONE, label);
+  }
+  saved = (jobId) => s.store.purchaseProfile(jobId);
+  const job = await propose(s), before = s.effects();
+  assertAnswered(await postEarly(s, job, earlyBody(job.agreement, agreementCreateProjection(job.agreement, { network: 'TEST-other' }))), 'commitment-held');
+  assert.deepEqual(delta(s, before), ONE_EACH);
 });
 
 test('Manual mode: an unknown early commitment acknowledgement is reconciled by readback without another signature or CREATE', async (t) => {

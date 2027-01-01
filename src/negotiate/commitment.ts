@@ -17,6 +17,8 @@ import {
   TransientError,
 } from "../errors.js";
 import { sameCanonicalClaimIdentity } from "../identity/claimReference.js";
+import { phaseOneWire } from "../wire/revision.js";
+import { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
 import {
   COMPONENT_SIGNATURE_ALGORITHMS,
   signComponentArtifact,
@@ -705,7 +707,7 @@ function selectRfqArtifact(
   return selectAgreementArtifact(input, "rfq");
 }
 
-function validatePricingBinding(
+export function validatePricingBinding(
   listing: Listing,
   agreement: AgreementArtifact,
   pattern: SupportedCommitmentPattern,
@@ -1219,18 +1221,26 @@ async function requireSignature(
   );
 }
 
+function recordBytes(
+  record: unknown, kind: "PayeeBoundAgreementDocument" | "FinalityCommitmentRecord",
+  check: (value: unknown) => boolean,
+): Uint8Array {
+  if (!phaseOneWire) {
+    const domain = kind === "FinalityCommitmentRecord" ? FINALITY_COMMITMENT_SEPARATOR : "dacs-payee-bound-agreement:v1:";
+    return signedBytes(domain, contentHash(record as Record<string, unknown>));
+  }
+  const input = signingBytesFor(record, kind, check);
+  if (!input.ok) throw new DacsError(`${kind} has no bytes to sign or check (${input.error.code})`);
+  return input.value.bytes;
+}
+
 async function verifyAgreementSignatures(
   agreement: AgreementArtifact,
   verifier: CommitmentSignatureVerifier,
 ): Promise<void> {
-  const separator =
-    "agreementVersion" in agreement
-      ? "dacs-agreement:v1:"
-      : "dacs-payee-bound-agreement:v1:";
-  const bytes = signedBytes(
-    separator,
-    contentHash(agreement as unknown as Record<string, unknown>),
-  );
+  const bytes = "agreementVersion" in agreement
+    ? signedBytes("dacs-agreement:v1:", contentHash(agreement as unknown as Record<string, unknown>))
+    : recordBytes(agreement, "PayeeBoundAgreementDocument", isAgreementArtifact);
   // The captured Agreement has exactly two required signatures. Iterate this
   // owned fixed-length snapshot so a verifier cannot remove the second check.
   for (const signature of agreement.signatures) {
@@ -1282,10 +1292,7 @@ async function verifyCommitmentSignature(
 ): Promise<void> {
   await requireSignature(verifier, {
     purpose: "finality-commitment",
-    signedBytes: signedBytes(
-      FINALITY_COMMITMENT_SEPARATOR,
-      contentHash(record as unknown as Record<string, unknown>),
-    ),
+    signedBytes: recordBytes(record, "FinalityCommitmentRecord", isReadableFinalityCommitmentRecord),
     algorithm: record.signature.algorithm,
     signer: record.signature.signer,
     value: record.signature.value,
@@ -1622,16 +1629,13 @@ async function commitAgreementForPattern(
   const placeholder: ComponentSignature = {
     algorithm: input.commitmentSigner.algorithm,
     signer: input.commitmentSigner.signer,
-    value: Buffer.alloc(64).toString("base64url"),
+    value: PLACEHOLDER_SIGNATURE_VALUE,
   };
-  if (!isFinalityCommitmentRecord({ ...unsigned, signature: placeholder })) {
+  const normative = (value: unknown) => isRecord(value) && isFinalityCommitmentRecord({ ...value, signature: placeholder });
+  if (!(phaseOneWire ? signingBytesFor(unsigned, "FinalityCommitmentRecord", normative).ok : normative(unsigned))) {
     throw new DacsError("finality commitment draft is not normative");
   }
-  const record = await signComponentArtifact(
-    unsigned,
-    FINALITY_COMMITMENT_SEPARATOR,
-    input.commitmentSigner,
-  );
+  const record = await signComponentArtifact(unsigned, FINALITY_COMMITMENT_SEPARATOR, input.commitmentSigner);
   if (!isFinalityCommitmentRecord(record)) {
     throw new DacsError("signed finality commitment is not normative");
   }

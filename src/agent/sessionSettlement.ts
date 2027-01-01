@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import {
   canonicalize,
   contentHash,
@@ -282,7 +283,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const isNonEmpty = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0 && value.trim() === value;
 const isNfcNonEmpty = (value: unknown): value is string =>
-  isNonEmpty(value) && value.normalize("NFC") === value &&
+  isNonEmpty(value) && isNfc(value) &&
   !/[\u0000-\u001f\u007f]/.test(value);
 const isHash = (value: unknown): value is string =>
   typeof value === "string" && /^[0-9a-f]{64}$/.test(value);

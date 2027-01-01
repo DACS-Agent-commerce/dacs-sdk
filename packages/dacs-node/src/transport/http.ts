@@ -11,7 +11,8 @@ import {
 } from "node:https";
 import type { AddressInfo } from "node:net";
 
-import { canonicalize } from "@kynesyslabs/dacs/canonical";
+import { admitRawJson, canonicalize, RawJsonAdmissionError } from "@kynesyslabs/dacs/canonical";
+import { TP1_PROFILE_REVISION } from "@kynesyslabs/dacs/wire";
 import {
   parseCanonicalClaimReference,
   sameCanonicalClaimIdentity,
@@ -378,10 +379,7 @@ function headerValue(request: IncomingMessage, name: string): string | undefined
   return Array.isArray(value) ? undefined : value;
 }
 
-async function readRequestJson(
-  request: IncomingMessage,
-  maximumBytes: number,
-): Promise<unknown> {
+async function readRequestJson(request: IncomingMessage, maximumBytes: number): Promise<unknown> {
   const contentType = headerValue(request, "content-type");
   if (contentType === undefined ||
       contentType.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
@@ -417,8 +415,10 @@ async function readRequestJson(
     throw new HttpRequestFailure(400, "content-length-mismatch");
   }
   try {
-    return JSON.parse(Buffer.concat(chunks, length).toString("utf8"));
-  } catch {
+    const bytes = Buffer.concat(chunks, length);
+    return TP1_PROFILE_REVISION === "TP-1" ? JSON.parse(bytes.toString("utf8")) : admitRawJson(bytes, { maxBytes: maximumBytes });
+  } catch (error) {
+    if (TP1_PROFILE_REVISION !== "TP-1" && !(error instanceof RawJsonAdmissionError)) throw error;
     throw new HttpRequestFailure(400, "request-json-invalid");
   }
 }
@@ -925,7 +925,7 @@ export function createDacsHttpMessageClientV1(
           throw new DacsHttpTransportError("acknowledgement-content-type-invalid", true);
         }
         const bytes = await responseBytes(response, maxResponseBytes);
-        body = JSON.parse(bytes.toString("utf8"));
+        body = TP1_PROFILE_REVISION === "TP-1" ? JSON.parse(bytes.toString("utf8")) : admitRawJson(bytes, { maxBytes: maxResponseBytes });
       } catch {
         return markRetry(claimed.record, claimed.lease, "response-ambiguous");
       }

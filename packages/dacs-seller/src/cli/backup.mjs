@@ -10,7 +10,7 @@ import { constants, chmod, lstat, mkdir, open, opendir, realpath, rename } from 
 import { dirname, isAbsolute, join, sep } from 'node:path';
 import Database from 'better-sqlite3';
 import { MAX_RECORDS_PER_LANE, SUSPENSIONS_ROOT } from '../dacs/effect-history.mjs';
-import { acquireSellerStateLock } from '../devnet-demo/seller-state-lock.mjs';
+import { acquireSellerBackupLock } from '../devnet-demo/seller-state-lock.mjs';
 import { classifyDataDirectoryEntry } from './backup-allowlist.mjs';
 import { readBoundSellerConfig } from './config.mjs';
 import { filesystemCause } from './report-limits.mjs';
@@ -330,7 +330,7 @@ const writeLine = (stdout, line) => new Promise((resolve, reject) => {
 export async function runBackup({ dataDirectory, output, stdout }) {
   await readBoundSellerConfig(dataDirectory);
   await assertNewOutput(output, dataDirectory);
-  const lock = await acquireSellerStateLock(dataDirectory);
+  const lock = await acquireSellerBackupLock(dataDirectory);
   const run = { source: dataDirectory, output, files: [], directories: [], unclassified: 0, published: false, sourceCloseFailed: false };
   let summary;
   try {

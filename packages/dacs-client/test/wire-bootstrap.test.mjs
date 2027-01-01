@@ -1,8 +1,13 @@
 // The delegation-first bootstrap through the client's public purchase service against the real delegated seller host: the
 // wallet delegation is accepted first, the bootstrap command asks the seller for its challenge, and the wallet signs a
-// presentation carrying the seller's nonce. Every wallet message is saved before it is returned.
+// presentation carrying the seller's nonce. Every wallet message is saved before it is returned. These orders are ordinary: a repeat
+// returns the saved message. A two-sided order returns its identity message once: wire-bootstrap-two-sided.test.mjs.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
+import { once } from 'node:events';
+import { rmSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import * as wire from '@kynesyslabs/dacs/wire';
 
@@ -153,6 +158,22 @@ test("two page requests for one purchase's bootstrap share one challenge", async
   assert.equal(new Set(w.sent(BOOTSTRAP).map((request) => request.body.toString('utf8'))).size, 1, 'every send carried the one stored body');
   const [, record] = w.records(p.id).find(([key]) => key === `session:${protocolOf(w, p).sessionBegin.requestId}-bootstrap`);
   assert.equal(record.bodyB64, w.sent(BOOTSTRAP)[0].body.toString('base64url'));
+});
+
+test('a service killed after saving the identity message returns the same message on restart', async t => {
+  const child = fork(new URL('./helpers/identity-service-child.mjs', import.meta.url));
+  let saved;
+  child.once('message', data => {
+    saved = data;
+    for (const file of [data.path, data.journal]) t.after(() => rmSync(dirname(file), { recursive: true, force: true }));
+  });
+  assert.deepEqual(await once(child, 'exit'), [null, 'SIGKILL']);
+  const fixture = await import('./helpers/wire-client-fixture.mjs');
+  const w = await fixture.world(t), p = await fixture.delegatedPurchase(t, w, { resume: saved });
+  const first = p.get().state.protocol.identity.message;
+  assert.match(first, /^dacs-bundle-presentation:v1:/);
+  assert.equal((await p.service.agreementDelegation(p.get(), saved.signature)).message, first);
+  assert.equal(p.get().state.protocol.identity.message, first);
 });
 
 test('each wallet message is durable, with its exact bytes, before it is returned, and a repeated call returns the same bytes', async (t) => {

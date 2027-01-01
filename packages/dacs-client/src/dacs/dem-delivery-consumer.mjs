@@ -1,8 +1,8 @@
 // Buyer-side readback for the SDK delivery-ready boundary.  The authenticated
 // seller HTTP response is only a pointer: the report is read independently
 // from its canonical SR-2 address and its seller-written receipt is verified.
-import { canonicalize, contentHash, sha256Hex, verifySettlementEvidence } from '@kynesyslabs/dacs';
-import { agreementTerms, deliveryEvidenceAddress, ed25519Deps, deliverableAddress, listingPin, protocolSupport } from './purchase-protocol.mjs';
+import { canonicalSellerSettlementId, canonicalize, contentHash, sha256Hex, verifySettlementEvidence } from '@kynesyslabs/dacs';
+import { agreementTerms, paymentEvidenceAddress, deliveryEvidenceAddress, ed25519Deps, deliverableAddress, listingPin, protocolSupport } from './purchase-protocol.mjs';
 import { nativeDemDeliveryConfig, readNativeDemDelivery } from './native-dem-delivery-consumer.mjs';
 import { isDevnetPurchasedReport } from '../devnet-demo/deliverable.mjs';
 import { isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
@@ -13,6 +13,12 @@ import { FIXTURE_DELIVERY_SUBSTRATE, RECEIPT_LABEL_KEYS, fixtureReceiptLabels, r
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const same = (left, right) => { try { return canonicalize(left) === canonicalize(right); } catch { return false; } };
 // skip: keys left out of the comparison.
+// Ordinary orders read the chain even when the seller reports a hold.
+export function heldPaymentEvidence(operation, answer) {
+  return operation.terms.protocol?.partyCheck === 'two-sided' && !operation.state.protocol.paymentEvidence &&
+    answer?.status === 'held' && (answer.reason === 'payment_evidence_pending' || answer.reason === 'payment_evidence_differs');
+}
+
 const sameNativeReceipt = (left, right, skip = []) => object(left) && object(right) &&
   ['receiptVersion','substrate','finalityProfile','logicalAddress','nativeAddress','contentHash','writer','nonce','state','observationDisposition']
     .filter((key)=>!skip.includes(key)).every((key)=>same(left[key],right[key])) && same(left.transactionRef,right.transactionRef) && same(left.blockRef,right.blockRef);
@@ -110,4 +116,31 @@ export async function readDemDeliveryReady({ anchors, nativeDemDelivery = null, 
     ...(evidenceAuthenticated ? { evidenceAuthenticated } : {}),
     ...(evidenceCode ? { evidenceCode } : {}),
   };
+}
+
+// The payment pointer is only an announcement. Authenticate the Deliverable independently, including its link to our transfer.
+export async function readPendingDelivery({ txHash, answer, agreement, ...readers }) {
+  const pointer = answer?.deliveredEvidencePending;
+  if (answer?.status !== 'held' || answer.reason !== 'payment_evidence_pending' || pointer?.delivery?.status !== 'delivery-ready' ||
+      ['delivery', 'signedProjection', 'anchorReceipt'].some((key) => Object.hasOwn(answer, key)) ||
+      typeof answer.evidenceHash !== 'string' || !/^[0-9a-f]{64}$/.test(answer.evidenceHash)) return null;
+  const { jobId, rail, paymentPhaseIndex } = agreementTerms(agreement);
+  const settlementId = canonicalSellerSettlementId({ kind: 'demos', txHash });
+  const evidenceAddress = paymentEvidenceAddress(jobId, rail, paymentPhaseIndex), address = deliverableAddress(jobId);
+  if (settlementId !== pointer.settlementId || evidenceAddress !== answer.evidenceAddress || !signedCreateFor(address, { answer })) return null;
+  const found = await readDemDeliveryReady({ ...readers, agreement, answer: { ...pointer, publicSignedCreates: answer.publicSignedCreates } });
+  if (found.disposition !== 'present' || found.delivery.report.settlementId !== settlementId || !found.chainSignedCreates?.[address]) return null;
+  return { settlementId, evidenceAddress, evidenceHash: answer.evidenceHash, delivery: found.delivery,
+    signedCreateText: JSON.stringify(found.chainSignedCreates[address]) };
+}
+
+// The two reads can have different observer times. Their block, transaction and authenticated content must agree.
+export function matchesPendingDelivery(pending, answer, evidence, delivery) {
+  const saved = pending.delivery;
+  return answer.status === 'payment-evidenced' && answer.settlementId === pending.settlementId &&
+    answer.evidenceAddress === pending.evidenceAddress && answer.evidenceHash === pending.evidenceHash &&
+    evidence.ref?.anchor?.locator === pending.evidenceAddress && evidence.ref?.contentHash === pending.evidenceHash &&
+    delivery?.fulfilmentId === saved.fulfilmentId && delivery.payloadHash === saved.payloadHash &&
+    delivery.evidenceHash === saved.evidenceHash && same(delivery.report, saved.report) &&
+    same(delivery.deliverableRef, saved.deliverableRef) && sameNativeReceipt(delivery.anchorReceipt, saved.anchorReceipt);
 }

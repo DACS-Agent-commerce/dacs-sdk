@@ -57,6 +57,13 @@ for (const [spelling, hash] of [['prefix', `0x${HASH}`], ['uppercase', HASH.toUp
   });
 }
 
+test('passive readback treats null options as none given', async t => {
+  const w = await memoryWorld(t); w.transaction.content.nonce = 8;
+  const outcome = async options => { try { return await passive(w, HASH, options); } catch (error) { return { code: error.code, message: error.message }; } };
+  assert.deepEqual(await outcome(null), await outcome(undefined));
+  await assert.rejects(() => passive(w, 'TEST-hash', null), { code: 'invalid_params' });
+});
+
 // Included facts need this hash's own retained native intent.
 test('passive included readback without an intent row is unverified', async t => {
   const w = await memoryWorld(t, {}, { seed: false });

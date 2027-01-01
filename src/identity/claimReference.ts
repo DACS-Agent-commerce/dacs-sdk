@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import { DacsError } from "../errors.js";
 import { isCanonicalDomainHostname } from "./domainHost.js";
 
@@ -212,7 +213,7 @@ export function parseCanonicalClaimReference(
   if (
     typeof value !== "string" ||
     value.length === 0 ||
-    value.normalize("NFC") !== value ||
+    !isNfc(value) ||
     /[\s\u0000-\u001f\u007f]/.test(value)
   ) {
     return null;

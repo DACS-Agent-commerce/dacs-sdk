@@ -861,14 +861,18 @@ test('a handed-over payment whose saved coordinates are missing stays held, and 
   }
 });
 
-test('without its saved coordinates a purchase that was never handed over is cancelled over a close too, and a handed-over one is without a close, as before', async (t) => {
+test('without its saved coordinates a purchase that was never handed over is cancelled over a close too, and a handed-over one is held without a close', async (t) => {
   for (const [options, status] of [[{}, 'awaiting_approval'], [{ closePayment: undefined }, 'payment_handoff']]) {
     const { w, p } = await begun(t, { fileBacked: false, ...options });
     cell('operations', 'status', () => status)({ w, p });
     sql(w, 'DELETE FROM write_coordinates WHERE operation_id = ?', p.operationId);
     if ('closePayment' in options) await w.handOff('TEST-meanwhile', { createNonce: p.createNonce, listingId: 'TEST-meanwhile' });
-    assert.equal((await cancel(w, p)).cancelled, true, status);
-    if (!('closePayment' in options)) await w.handOff('TEST-next', { createNonce: p.createNonce }, p);
+    // Phase 0 cancelled the handed-over one. It stays held because the buyer could then confirm a second payment while the first may still land.
+    const held = 'closePayment' in options, answer = await cancel(w, p);
+    assert.equal(answer.cancelled, !held, status);
+    if (held) assert.match(answer.message, /handed to your wallet and its saved details are missing.*Do not pay again.*until it is proven that the payment was never signed/);
+    assert.equal(w.operation(p).status, held ? status : 'cancelled');
+    if (!held) await w.handOff('TEST-next', { createNonce: p.createNonce }, p);
   }
 });
 

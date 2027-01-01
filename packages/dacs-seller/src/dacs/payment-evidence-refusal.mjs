@@ -28,9 +28,9 @@ export function heldNativeEvidence(work, read) {
   // Payment is verified and saved. A contradictory read blocks delivery while the buyer can still ask again.
   return { status: 'held', reason: read.reason ?? 'native-evidence-readback-incomplete',
     ...(work.anchorError ? { anchorError: buyerError(work.anchorRetryError ?? work.anchorError) } : {}),
-    ...(work.anchorRetryError ? { anchorRefusal: buyerError(work.anchorError) } : {}), ...(work.reconcileError ? { reconcileError: buyerError(work.reconcileError) } : {}),
+    ...(work.anchorRetryError ? { anchorRefusal: buyerError(work.anchorError) } : {}),
     evidenceAddress: work.address, evidenceHash: work.intake.evidenceHash, intake: 'pinned-SDK-verified-on-owned-fixture', readback: read.disposition,
-    ...(read.nativeReadStatus ? { nativeReadStatus:read.nativeReadStatus } : {}), ...(read.code ? { nativeReadCode:read.code } : {}), anchorAttempt: work.anchorAttempt, anchorAttempts: work.anchorAttempts,
+    ...(read.nativeReadStatus ? { nativeReadStatus:read.nativeReadStatus } : {}), ...(read.code ? { nativeReadCode:read.code } : {}), anchorAttempts: work.anchorAttempts,
     anchorOutcome: work.anchorOutcome ?? 'unknown',
     limits: 'fixture Listing admission/rail/commitment; SDK one-node included view, not independent finality; delivery/Vet/ST11/completion held' };
 }

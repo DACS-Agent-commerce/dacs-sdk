@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { serviceProgress } from "../src/serviceProgress.js";
 
 import {
   createDacsRoleServiceDoctorProbesV1,
@@ -230,6 +231,34 @@ describe("role service status projection", () => {
         { role: "seller", commerce: { status: "configured" }, queues: { outboxPending: true }, sessions: { runnable: 2 } },
       ],
     });
+  });
+
+  it("reports a delivery disagreement only on the seller and discards private details", async () => {
+    const progress = serviceProgress(2);
+    const held = { track: "delivery", reasonCode: "delivery-reads-differ" };
+    expect(progress.changed("first:delivery", held)).toBe(true);
+    expect(progress.changed("first:delivery", held)).toBe(false);
+    progress.changed("second:delivery", { track: "delivery", reasonCode: "private" });
+    const report = await readDacsRoleServiceStatusesV1({
+      targets: TARGETS, sdkVersion: "sdk-v1", standardRevision: "standard-v1", profile: "profile-v1",
+      fetch: async input => {
+        const value = status(new URL(String(input)).port === "3101" ? "buyer" : "seller");
+        return response({ ...value, sessions: { ...value.sessions, ...progress.deliveryStatus(), jobId: "private" } });
+      },
+      now: () => 100,
+    });
+    expect(report).toMatchObject({ roles: [
+      { role: "buyer", sessions: { runnable: 2 } },
+      { role: "seller", sessions: { reasonCode: "delivery-reads-differ" } },
+    ] });
+    expect(JSON.stringify(report)).not.toContain("private");
+    expect(JSON.stringify(report).match(/delivery-reads-differ/g)).toHaveLength(1);
+    progress.changed("first:delivery", { track: "delivery" });
+    expect(progress.deliveryStatus()).toEqual({});
+    progress.changed("first:delivery", held);
+    progress.changed("third:delivery", { track: "delivery" });
+    progress.changed("fourth:delivery", { track: "delivery" });
+    expect(progress.deliveryStatus()).toEqual({});
   });
 
   it("blocks version drift, malformed bodies, and unavailable roles", async () => {

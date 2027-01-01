@@ -16,6 +16,46 @@ export {
  */
 
 export { VERSION, DACS_MVP_TARGET, DACS_STANDARD_PIN } from "./version.js";
+export { ageLimits, ageWords, readAgeSetting } from "./credentials/ages.js";
+export { BASE_REQUIREMENT, NO_CHOICE, describeRequirement, requiredStanding, requirementFor, requirementHash } from "./credentials/requirement.js";
+export { DEFAULT_AGES, type AgeSetting } from "./credentials/ages.js";
+export {
+  RELEASE_RECIPES,
+  REQUIREMENT_REFUSALS,
+  offeredChoices,
+  possibleRequirements,
+  unmetByOwnClaims,
+  type CheckableNow,
+  type CredentialChoice,
+} from "./credentials/requirement.js";
+export { keepCopy, otherSide } from "./agent/directedVet/recordCopies.js";
+export {
+  readListedSocialLinks,
+  unprovenDomainLink,
+} from "./credentials/identityRecord.js";
+export { domainLinkNotices, ownCredentialClaims } from "./credentials/ownClaims.js";
+export {
+  MAX_DOMAINS,
+  indeterminateCredentials,
+  readCredentials,
+  runOut,
+  type CredentialAnswer,
+  type CredentialReadDeps,
+  type CredentialReadInput,
+} from "./credentials/read.js";
+export {
+  IN_CODE_RECIPES,
+  inCodeDomainRecipe,
+  recipePhaseSentence,
+  type DomainRecipe,
+  type DomainRecipeDescriptor,
+  type RecipeSigner,
+} from "./credentials/recipes.js";
+export { verifyResultOf } from "./credentials/result.js";
+export { credentialAt, usablePass } from "./credentials/saved.js";
+export { CREDENTIAL_REASONS, type AgeLimits, type CheckedCredential, type ClaimedCredential, type Credential,
+  type CredentialRead, type CredentialReason, type NodeNote, type SavedPass } from "./credentials/types.js";
+export { NOT_GIVEN, credentialWords } from "./credentials/words.js";
 export * from "./commerce/index.js";
 export {
   admitChannelMessage,
@@ -33,8 +73,6 @@ export {
 export {
   deriveRfqPriceBand,
   validateRfqProposal,
-  openRfqSession,
-  advanceRfqSession,
   rfqSessionCheckpointHash,
   type RfqPriceBand,
   type RfqPricing,
@@ -51,9 +89,11 @@ export {
   type OpenRfqSessionInput,
   type RfqChannelReservationInput,
   type RfqChannelReservation,
-  type OpenRfqSessionResult,
-  type AdvanceRfqSessionResult,
 } from "./negotiate/rfq.js";
+export {
+  openRfqSession, advanceRfqSession,
+  type OpenRfqSessionResult, type AdvanceRfqSessionResult,
+} from "./negotiate/rfqSession.js";
 export {
   deriveRfqAgreement,
   signRfqAgreement,
@@ -110,6 +150,7 @@ export {
 } from "./negotiate/durableRfqLifecycle.js";
 export {
   createFsDurableRfqLifecycleStore,
+  sweepOverdueRfqTalks,
   type FsDurableRfqLifecycleStoreOptions,
 } from "./negotiate/durableRfqLifecycleStoreFs.js";
 export {
@@ -357,36 +398,22 @@ export {
 // Identity (DACS-1): cross-context identity resolution + claim helpers. Pure —
 // no substrate import — so verifiers can parse/inspect CCI records too.
 export {
-  DEMOS_CCI_RESPONSE_LIMITS,
-  assertDemosCciResponseBounds,
-  parseCciRecord,
-  parseClaimRef,
-  cciClaimRefs,
-  cciHasClaim,
-  cciClaimProof,
-  cciClaimHasProof,
-  authenticateDemosCciRecord,
-  canonicalDemosAgentPublicKey,
-  classifyCciTlsnProof,
-  demosAgentClaimRef,
-  demosAgentPublicKey,
-  getAuthenticatedCciProvenance,
-  isAuthenticatedCciRecord,
-  projectCciSupplementarySignals,
-  identityBundleHash,
-  siwdBundleResource,
-  siwdResourcesBindBundleHash,
-  isCanonicalClaimReference,
-  isRegisteredClaimReferenceScheme,
-  isDemosAgentClaimRef,
-  parseCanonicalClaimReference,
-  parseDemosAgentClaimReference,
-  requireCanonicalClaimReference,
-  sameCanonicalClaimIdentity,
-  canonicalizeNativeDomainHostname,
-  domainClaimReferenceFromNativeHostname,
-  isCanonicalDomainHostname,
-  readAuthenticatedDomainClaims,
+  CONTROL_PROVED, challengeDigest, expectedEvaluations, isInTime, isSupportedKind, isUsedUp, hasPassed, newChallengeRefusal,
+  presentedRefusal, evaluationDigest, type BothDirections, type Direction, type PresentationSession,
+  type Evaluation, type Challenge, type Presented, type TimeReading,
+} from "./identity/presentationContract.js";
+export {
+  checkPresentation, presentationSignedBytes, type PresentationCheck, type JudgedClaim,
+} from "./identity/presentationControl.js";
+export {
+  DEMOS_CCI_RESPONSE_LIMITS, assertDemosCciResponseBounds, parseCciRecord, parseClaimRef, cciClaimRefs,
+  cciHasClaim, cciClaimProof, cciClaimHasProof, authenticateDemosCciRecord, canonicalDemosAgentPublicKey,
+  classifyCciTlsnProof, demosAgentClaimRef, demosAgentPublicKey, getAuthenticatedCciProvenance,
+  isAuthenticatedCciRecord, projectCciSupplementarySignals, identityBundleHash, siwdBundleResource,
+  siwdResourcesBindBundleHash, isCanonicalClaimReference, isRegisteredClaimReferenceScheme,
+  isDemosAgentClaimRef, parseCanonicalClaimReference, parseDemosAgentClaimReference,
+  requireCanonicalClaimReference, sameCanonicalClaimIdentity, canonicalizeNativeDomainHostname,
+  domainClaimReferenceFromNativeHostname, isCanonicalDomainHostname, readAuthenticatedDomainClaims,
   verifyDemosGcrDomainClaims,
   type AuthenticatedDomainArtifactDeps,
   type AuthenticatedDomainClaimRead,
@@ -722,6 +749,10 @@ export {
   type ListingReachabilityDeps,
   type ListingReachabilityResult,
   type ReachabilityProbeResult,
+  decideAsk, decideAnswer, decideCheck, closeOpenChallenges, acceptedChallenge, nonceIsUsedUp,
+  type JobStanding, checkedBy, CHECKED_WORDS, type Checked, decidePair, type PairQuestion, type PairDecision,
+  type OneSide, type FetchedRecords, type RecordCopy, createOwnRecord, vetKey, isWritten, signedRecord,
+  ownSide, type CopyQuestion, type FoundReceipt, type CopyList,
   vetCore,
   partyVetCore,
   partyVetWithNativeCciTlsnCore,
@@ -1646,6 +1677,7 @@ export {
   resolveRecipe,
   RECIPE_REGISTRY_INDEX_ADDRESS,
   authenticateRecipeRegistrySnapshot,
+  authenticateInCodeRecipeSnapshot,
   selectLatestRecipeAtSessionStart,
   resolveHistoricalRecipeFromSnapshot,
   isAuthenticatedRecipeRegistrySnapshot,

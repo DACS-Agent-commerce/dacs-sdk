@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import { types as nodeTypes } from "node:util";
 
 import { canonicalize, sha256Hex } from "../canonical/index.js";
@@ -253,7 +254,7 @@ function exactTopic(value: unknown): string | null {
 }
 
 function captureReason(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 && value.normalize("NFC") === value &&
+  return typeof value === "string" && value.length > 0 && isNfc(value) &&
     !/[\u0000-\u001f\u007f]/.test(value) ? value : null;
 }
 

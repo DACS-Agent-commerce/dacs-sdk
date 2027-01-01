@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { canonicalize, contentHash, sha256Hex, logicalToStorageProgramName, createFixedPriceAgreementSigningPlan, createFixedPriceAgreementSignatureContribution, signComponentArtifact, ARTIFACT_SEPARATORS } from '@kynesyslabs/dacs';
 import { createDevnetPurchasedReportProducer, isDevnetPurchasedReport } from '../src/devnet-demo/deliverable.mjs';
 import { createDevnetDemoDeliveryCapability, hasDevnetDeliveryEvidenceReader, readDevnetDeliveryEvidence, readDevnetPurchasedReport } from '../src/devnet-demo/native-delivery.mjs';
+import { createDevnetDemoDeliveryCapability as clientDeliveryCapability } from '../../dacs-client/src/devnet-demo/native-delivery.mjs';
 import { submitNativeDemDelivery, reconcileNativeDemDelivery, readNativeDemDelivery, verifyNativeDemDeliveryReceipt } from '../src/dacs/native-dem-delivery-consumer.mjs';
 import { verifyAgreementCreateAuthorization, verifySignatureAgreement, signatureCommitmentAnchor } from '../src/dacs/commit-on-signature.mjs';
 import { BARE_HASH_DOMAIN } from '../src/dacs/signature-domain.mjs';
@@ -178,6 +179,19 @@ for (const [label, change] of [
 ]) test(`Agreement CREATE authorization is refused when ${label}`, async () => {
   const f = await protocolFixture(), changed = signedCreate(f.agreement, change);
   assert.throws(() => verifyAgreementCreateAuthorization(changed.signed, f.agreement, changed.logicalAddress, buyer.claim, { domain: BARE_HASH_DOMAIN }), NOT_AUTHORIZED);
+});
+
+test('a CREATE may name the network of its own session only when the order is known to be ordinary', async () => {
+  const f = await protocolFixture();
+  const authorized = (change, options) => {
+    const { signed, logicalAddress } = signedCreate(f.agreement, change);
+    return () => verifyAgreementCreateAuthorization(signed, f.agreement, logicalAddress, buyer.claim, { domain: BARE_HASH_DOMAIN, ...options });
+  };
+  for (const change of [c => { c.network = 'TEST-other-network'; }, c => { c.chainIdentity = 'a'.repeat(64); }]) {
+    assert.doesNotThrow(authorized(change, { ordinary: true }));
+    for (const options of [{}, { ordinary: false }, { ordinary: undefined }]) assert.throws(authorized(change, options), NOT_AUTHORIZED);
+  }
+  assert.doesNotThrow(authorized(() => {}, {}));
 });
 
 for (const [label, arrange] of [
@@ -360,8 +374,8 @@ test('purchased-report reader answers a malformed Listing or binding and a faile
   assert.equal((await read({ listing })).status, 'rejected');
   assert.equal((await read({ deliveryBinding: { ...deliveryBinding, listing } })).status, 'rejected');
   assert.equal((await read({ listing, deliveryBinding: { ...deliveryBinding, listing } })).status, 'rejected');
-  assert.equal(reads, 0);
   assert.equal((await read({ deliveryBinding: { ...deliveryBinding, extra: '\ud800' } })).status, 'rejected');
+  assert.equal(reads, 0);
   readRetained = async () => ({ ...present, deliveryBinding: { ...deliveryBinding, extra: '\ud800' } });
   assert.equal((await read({})).status, 'rejected');
   readRetained = async () => { throw Object.assign(new Error(`TEST read failed ${'x'.repeat(500)}`), { code: 'TEST_TIMEOUT' }); };
@@ -369,6 +383,8 @@ test('purchased-report reader answers a malformed Listing or binding and a faile
   assert.equal(failed.status, 'indeterminate');
   assert.match(failed.reason, /^native purchased-report read failed: TEST_TIMEOUT: TEST read failed x+$/);
   assert.ok(failed.reason.length < 300);
+  readRetained = async () => { throw { code: { toString: null }, message: { toString: null } }; };
+  assert.deepEqual(await read({}), { status: 'indeterminate', reason: 'native purchased-report read failed: unprintable value: unprintable value' });
 });
 
 test('native delivery refuses a null or non-object input before reaching the anchor', async () => {
@@ -526,6 +542,14 @@ for (const [label, writer] of [['the buyer', buyer.claim], ['no seller', undefin
   assert.deepEqual(reads, []);
   assert.deepEqual(await readDevnetDeliveryEvidence(capability, { jobId: JOB, seller: seller.claim }), { status: 'absent' });
   assert.deepEqual(reads, [EVIDENCE_ADDRESS]);
+});
+
+for (const [owner, build] of [['seller', createDevnetDemoDeliveryCapability], ['client', clientDeliveryCapability]]) test(`the ${owner} delivery capability requires an anchor writer that is an exact agent claim`, () => {
+  const anchor = { authority: 'TEST-native', writer: seller.claim, publish() {}, read() {}, readRetained() {}, verifyReceipt() {} };
+  assert.doesNotThrow(() => build({ authority: anchor.authority, anchor }));
+  for (const writer of [undefined, null, '', 'TEST-writer', seller.claim.toUpperCase(), `${seller.claim}0`, `${seller.claim}\n`, [seller.claim], {}]) {
+    assert.throws(() => build({ authority: anchor.authority, anchor: { ...anchor, writer } }), /native artifact anchor/, String(writer));
+  }
 });
 
 for (const deliveryEvidenceEnabled of [false, true]) {

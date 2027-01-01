@@ -2,6 +2,7 @@
 // the wire journal by the same world the other wire tests use. Nothing prefills a payment: grants, signatures, CREATEs and deliveries come from
 // the agent's own run and are counted here.
 import assert from 'node:assert/strict';
+import { dirname, join } from 'node:path';
 import { ARTIFACT_SEPARATORS, paymentEvidenceAddress } from '@kynesyslabs/dacs';
 import { agentFixture, fixtureProposal, firstPayment, secondPayment, fixtureTransfer } from './seller-agent-isolated-fixture.mjs';
 import { JOBS } from './bilateral-vet-fixture.mjs';
@@ -43,7 +44,7 @@ const wireCommitmentText = (text) => {
  * wire reopen over the same directories), `script` (`observe(txHash)` answers the transfer reads when set; `signFault` makes the signer throw
  * once for a message that includes it) and the counters of what the agent really did.
  *
- * A world for a real process kill takes `directories` (`{ agent, wire }`, made by the caller, who removes them) and `onEvent(name, detail)`,
+ * A world for a real process kill takes `directories` (`{ wire }`, the caller's seller root) and `onEvent(name, detail)`,
  * which the world calls as the seller reaches each step: `bindingWrite` (the row that binds the transfer to the job is about to be
  * written), `receiptGranted` (the permit is granted and the work save is about to be signed),
  * `workSaved` (the work is saved and evidence signing starts), `evidenceSigned` (the evidence is signed and its CREATE is about to be
@@ -51,7 +52,8 @@ const wireCommitmentText = (text) => {
  * passes `retained`, the `retain()` of that process: the fixture anchor's rows, which the new process rebuilds its local source from.
  */
 export async function fixturePaymentWorld(t, { leaseMs = PAYMENT_LEASE_MS, directories = null, retained = null, onEvent = () => {}, ...worldOptions } = {}) {
-  const f = await agentFixture({ publicEndpoint: SELLER_ENDPOINT, directory: directories?.agent ?? null, anchorRows: retained?.anchorRows ?? null });
+  const f = await agentFixture({ publicEndpoint: SELLER_ENDPOINT, realStoreLayout: true,
+    directory: directories ? join(directories.wire, 'seller') : null, anchorRows: retained?.anchorRows ?? null });
   t.after(() => f.close());
   const [jobId, otherJobId] = JOBS;
   const script = { observe: null, signFault: null };
@@ -82,7 +84,7 @@ export async function fixturePaymentWorld(t, { leaseMs = PAYMENT_LEASE_MS, direc
   const continuationEvidenceOf = (id) => { const texts = real().continuationEvidenceOf(id); return texts && { ...texts, commitmentText: wireCommitmentText(texts.commitmentText) }; };
   // The host holds a job from the proposal its wire route admitted, which is when the transport store keeps the job's tuple.
   const transportAgreementOf = (id) => (admitted.has(id) ? real().transportAgreementOf(id) : null);
-  const w = await world(t, { fixture: { listing: f.listing, agent: () => ({ transportAgreementOf, continuationEvidenceOf }) }, leaseMs, existingDirectory: directories?.wire ?? null, ...worldOptions });
+  const w = await world(t, { fixture: { listing: f.listing, agent: () => ({ transportAgreementOf, continuationEvidenceOf }) }, leaseMs, existingDirectory: dirname(f.dir), ...worldOptions });
   Object.assign(w.agent, {
     claim: seller.claim,
     transportAgreementOf,

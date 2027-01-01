@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import { randomUUID } from "node:crypto";
 import { types as nodeTypes } from "node:util";
 
@@ -277,7 +278,7 @@ function frozenClone<T>(value: T, label: string): Readonly<T> {
 
 function nonEmptyNfc(value: unknown, label: string): string {
   if (typeof value !== "string" || value.length === 0 ||
-      value.trim() !== value || value.normalize("NFC") !== value) {
+      value.trim() !== value || !isNfc(value)) {
     throw new DacsError(`${label} must be a non-empty exact NFC string`);
   }
   return value;
@@ -688,8 +689,8 @@ export function createInMemorySettlementLog(): SettlementLog {
 
 /** Deterministic settlement idempotency key: `railId:jobId:phaseIndex`. */
 export function settlementKey(railId: string, jobId: string, phaseIndex: number): string {
-  if (typeof railId !== "string" || railId.length === 0 || railId.normalize("NFC") !== railId ||
-      typeof jobId !== "string" || jobId.length === 0 || jobId.normalize("NFC") !== jobId ||
+  if (typeof railId !== "string" || railId.length === 0 || !isNfc(railId) ||
+      typeof jobId !== "string" || jobId.length === 0 || !isNfc(jobId) ||
       jobId.includes(":") || !Number.isSafeInteger(phaseIndex) || phaseIndex < 0 ||
       Object.is(phaseIndex, -0)) {
     throw new DacsError(

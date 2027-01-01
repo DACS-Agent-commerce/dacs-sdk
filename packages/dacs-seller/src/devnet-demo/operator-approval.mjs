@@ -1,5 +1,10 @@
+import { beforePaymentLimits, hourlyShare, sellerApprovalSettings, sellerPurchaseSource, SELLER_POLICY_MAX_WRITES } from './approval-settings.mjs';
+export { hourlyShare, sellerApprovalSettings, sellerPurchaseSource, sellerStartsPerHour, SELLER_POLICY_DEFAULTS, SELLER_POLICY_MAX_WRITES } from './approval-settings.mjs';
 import { activeRig, readEvidence } from '@kynesyslabs/dacs/rig';
-import { rememberNetwork } from '@kynesyslabs/dacs/wire';
+import { rememberNetwork, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
+import { PHASE1_PROFILE_REVISION } from '@kynesyslabs/dacs/ingress/v1';
+import { twoSidedProfile } from '../dacs/session-admission.mjs';
+import { endedVetWrite } from '../dacs/closed-vet-write.mjs';
 import { vetDecisionHistory } from './unsigned-vet.mjs';
 import { addressHistory } from './approval-history.mjs';
 import { appendApprovalLedgerLine, assertApprovalLedgerDirectoryCreatable, syncApprovalLedger as syncContextLedger } from './approval-ledger-append.mjs';
@@ -28,7 +33,6 @@ const SIGN_FORMAT='dacs-node2-seller-policy-sign-authorization/v1';
 const CONTEXT_FORMAT='dacs-node2-seller-context-admission/v1';
 const ASKED_FORMAT='dacs-node2-seller-policy-wallet-asked/v1';
 const CLOSED_FORMAT='dacs-node2-seller-policy-wallet-closed/v1';
-export const SELLER_POLICY_MAX_WRITES=6;
 export const SELLER_POLICY_WINDOW_MS=3_600_000;
 
 // Decision windows belong to live requests. Recorded expiry belongs to the matching ledger entry.
@@ -44,16 +48,8 @@ function decisionWindow(clock,start,recordExpiry){
 // Each payment phase has a rolling hour across all jobs. The fee cap covers
 // the larger of the declared debit and confirmed sender removals.
 const CONTEXT_START_PLACES=10;
-// Preserve the before-payment ceilings when the CLI passes validated settings to the policy.
-const beforeLimits=new WeakMap();
-export const SELLER_POLICY_DEFAULTS=Object.freeze({maxWriteTotalOs:'50000000000',maxWritesPerHour:24,maxTotalOsPerHour:'1200000000000'});
 const count=(value)=>Number.isSafeInteger(value)&&value>=0;
 const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&&canonicalize(Object.keys(value).sort())===canonicalize([...keys].sort());
-// The seller kit has one purchase source. Reject stale app configuration.
-export function sellerPurchaseSource(value){
-  if(value!==undefined&&value!=='seller')throw new TypeError('sellerApproval.purchaseSource must be "seller"');
-  return 'seller';
-}
 // With seller records, an otherwise approvable write before payment is held
 // for exact manual approval: the seller has no record of the job before the
 // proposal reaches it, and is never told of a buyer-side cancellation.
@@ -75,31 +71,6 @@ const FINAL_VET_REFUSALS=new Set([
   'operator-fee-budget','request-shape','debit','write-fee-cap','artifact','artifact-structure','logical-address',
   'purchase-closed','evaluated-party','job-write-limit','request-changed',
 ]);
-// Validates the optional operator config field. Absent, it is seller policy
-// with the limits above. Manual stays exactly {mode:'manual'}; policy may set
-// its limits, each defaulting as above. purchaseSource is validated on its own
-// and is not part of the settings.
-export function sellerApprovalSettings(value){
-  if(value===undefined)value={mode:'policy'};
-  if(beforeLimits.has(value))return value;
-  if(value&&typeof value==='object'&&!Array.isArray(value)&&Object.hasOwn(value,'purchaseSource')){const{purchaseSource,...rest}=value;sellerPurchaseSource(purchaseSource);value=rest;}
-  if(!value||typeof value!=='object'||Array.isArray(value)||!['manual','policy'].includes(value.mode)||(value.mode==='manual'&&!exact(value,['mode'])))throw new TypeError('sellerApproval must name exact manual or policy mode');
-  if(value.mode==='manual')return Object.freeze({mode:'manual'});
-  if(Object.keys(value).some(key=>key!=='mode'&&!Object.hasOwn(SELLER_POLICY_DEFAULTS,key)))throw new TypeError('sellerApproval policy accepts only maxWriteTotalOs, maxWritesPerHour and maxTotalOsPerHour');
-  const limits={mode:'policy',...SELLER_POLICY_DEFAULTS,...value};
-  if(typeof limits.maxWriteTotalOs!=='string'||!POSITIVE_OS.test(limits.maxWriteTotalOs))throw new TypeError('sellerApproval.maxWriteTotalOs must be a positive canonical OS string');
-  if(!Number.isSafeInteger(limits.maxWritesPerHour)||limits.maxWritesPerHour<1||limits.maxWritesPerHour>1000)throw new TypeError('sellerApproval.maxWritesPerHour must be an integer from 1 to 1000');
-  if(typeof limits.maxTotalOsPerHour!=='string'||!POSITIVE_OS.test(limits.maxTotalOsPerHour)||BigInt(limits.maxTotalOsPerHour)<BigInt(limits.maxWriteTotalOs))throw new TypeError('sellerApproval.maxTotalOsPerHour must be a positive canonical OS string of at least maxWriteTotalOs');
-  const cap=BigInt(limits.maxWriteTotalOs),total=BigInt(limits.maxTotalOsPerHour);
-  const configured=Object.keys(SELLER_POLICY_DEFAULTS).some(key=>Object.hasOwn(value,key));
-  beforeLimits.set(limits,{
-    limitStarts:!Object.hasOwn(value,'maxWritesPerHour'),
-    maxWritesPerHour:configured&&limits.maxWritesPerHour>=SELLER_POLICY_MAX_WRITES?limits.maxWritesPerHour-3:limits.maxWritesPerHour,
-    maxTotalOsPerHour:configured&&total>=cap*BigInt(SELLER_POLICY_MAX_WRITES)?total-3n*cap:total,
-  });
-  return Object.freeze(limits);
-}
-
 // A held write is one attempt with one durable attemptId: its hold line (a
 // refused policy line with a hold reason) opens it, and its manual line and
 // its confirmation (a policy reservation with policyHold) carry the same id.
@@ -403,8 +374,14 @@ export function heldPolicyBudget(ledger,at,phase){
   return {writes:held.length,totalOs:held.reduce((sum,row)=>sum+BigInt(row.totalOs),0n)};
 }
 
+// A null lookup uses the smaller share. Phase 0 can run without a reader.
+function budgetProfile(policy,jobId,mode){
+  const profile=policy.purchaseProfile?.(jobId);
+  return profile===undefined&&mode==='counterparty'?null:profile;
+}
+
 // A manual yes waives one limit. All other job and phase limits apply.
-function budgetRefusal({jobId,totalOs,at,limits,writes,snapshot,converting=null,waived=null}){
+function budgetRefusal({jobId,totalOs,at,limits,writes,snapshot,converting=null,waived=null,profile}){
   const{rows:ledger,attempts}=snapshot;
   // A released attempt counts towards neither limit, nor does the operator's answer to a retained waiver, the manual
   // line that names its refusal (its write is the retained sign line, counted by its own outcome).
@@ -418,8 +395,18 @@ function budgetRefusal({jobId,totalOs,at,limits,writes,snapshot,converting=null,
   if(waived!=='job-write-limit'&&jobRows.filter(row=>!row.attemptId).length+new Set(jobRows.map(row=>row.attemptId).filter(Boolean)).size+writes>SELLER_POLICY_MAX_WRITES)return 'job-write-limit';
   const phase=converting===null?'before':paymentPhase(converting.artifactKind);
   const recent=heldPolicyBudget(live,at,phase);
+  // The split is an additional ceiling for this saved order. A manual
+  // exception cannot spend the other half. Count the same ledger snapshot.
+  if(profile===null||twoSidedProfile(profile)){
+    const share=hourlyShare(limits,phase==='after');
+    if(recent.writes+writes>share.writes)return 'hourly-write-limit';
+    if(recent.totalOs+BigInt(totalOs)>share.totalOs)return 'hourly-dem-limit';
+  }
   // A converted Vet replaces a counted slot at its actual debit.
-  const {maxWritesPerHour,maxTotalOsPerHour,limitStarts}=phase==='before'&&!converted?beforeLimits.get(limits):limits;
+  // Phase 1 splits each hourly limit between the two phases, as its start pace assumes. TP-1 keeps a full limit for each.
+  const share=TP1_PROFILE_REVISION===PHASE1_PROFILE_REVISION?hourlyShare(limits,phase==='after'):null;
+  const {maxWritesPerHour,maxTotalOsPerHour,limitStarts}=share?{maxWritesPerHour:share.writes,maxTotalOsPerHour:share.totalOs}
+    :phase==='before'&&!converted?beforePaymentLimits(limits):limits;
   if(waived!=='hourly-write-limit'&&recent.writes+writes>maxWritesPerHour)return 'hourly-write-limit';
   if(waived!=='hourly-dem-limit'&&recent.totalOs+BigInt(totalOs)>BigInt(maxTotalOsPerHour))return 'hourly-dem-limit';
   if(converting===null&&writes===2&&limitStarts){
@@ -453,7 +440,9 @@ const withinConfirmationBound=(validity)=>{try{return Buffer.byteLength(JSON.str
  * approval_refused with reason sign-authorization-open (contention the caller may ask again, after the policy's
  * refusal line). A write after payment whose yes comes after its wallet nonce was taken or a limit was reached, or that
  * waits for a limit manual could not waive, ends undecided: it rejects operator_closing with that reason as its detail, the
- * caller asks again with a new request, and the earlier yes is never used for it. Every other refusal is final (false),
+ * caller asks again with a new request, and the earlier yes is never used for it. A held write whose sign line cannot be
+ * saved is asked about again after a pause, three times in all, then ends undecided the same way with the detail
+ * sign_line_not_saved. Every other refusal is final (false),
  * manual's own no included. Manual is shown the held request's own bytes
  * (decision.requestBytes); a request that no longer matches them is not asked about and its attempt is released
  * (policy.releaseHeld), as is a hold outside the table. Policy errors reject; a manual answer or sign gate that
@@ -487,7 +476,9 @@ const withinConfirmationBound=(validity)=>{try{return Buffer.byteLength(JSON.str
  * so a holder can see synchronously that nothing was withdrawn since it last read; it never throws. */
 export function composeSellerApproval({mode,policy,manual}){
   let prepared=null;
-  const approve=async(request)=>{
+  const approve=(request)=>decideWrite(request,1);
+  // `tries` counts how often this write's sign line was attempted: a held write whose line cannot be saved is asked about again.
+  const decideWrite=async(request,tries)=>{
     const previous=prepared;prepared=null;
     if(previous)await policy.settle(previous,'released','replaced');
     const kind=request?.content?.artifactKind,requestBytes=JSON.stringify(request);
@@ -520,14 +511,16 @@ export function composeSellerApproval({mode,policy,manual}){
         throw error;
       }
     }
-    // The sign line could not be retained: nothing was signed and the attempt is released, so the write is
-    // decided again after a pause (before payment a refusal would be final for its artifact).
+    // The sign line could not be retained: nothing was signed and the attempt is released, so the write is decided
+    // again after a pause, at most SIGN_LINE_TRIES times in all. Then it ends undecided and the caller may ask again
+    // later (before payment a refusal would be final for its artifact).
     if(answer==='unsigned'){
       process.stderr.write(`seller-policy-sign-authorization failed: ${JSON.stringify(sellerDiagnostic('seller_policy_sign_authorization_failed',{jobId:held.content.jobId}))}\n`);
+      if(tries>=SIGN_LINE_TRIES)throw Object.assign(operatorClosingError('sign_line_not_saved'),{message:`the approval ledger could not save this write's sign line in ${SIGN_LINE_TRIES} tries: this seller approval was not decided and nothing was signed; check the ledger's disk and permissions`});
       await policy.pause();
       // A write whose operation closed during the pause (cancelled, compensated, or its revision moved) is not asked again.
       if(currentCreateOperation()?.isOpen()===false)throw operatorClosingError('operation_closed');
-      return approve(request);
+      return decideWrite(request,tries+1);
     }
     if(answer==='signed'){
       if(decisions.has(held))decisions.set(request,decisions.get(held));
@@ -569,6 +562,8 @@ export function composeSellerApproval({mode,policy,manual}){
   if(signing?.filingApprovals)approve.filingApprovals=signing.filingApprovals;
   if(typeof signing?.releaseUnsent==='function')approve.releaseUnsent=signing.releaseUnsent;
   if(mode==='policy'&&typeof policy?.reconcile==='function')approve.reconcile=policy.reconcile;
+  const ledger=mode==='policy'?policy:manual;
+  if(typeof ledger?.proveUnanswered==='function')approve.proveUnanswered=ledger.proveUnanswered;
   return approve;
 }
 
@@ -657,6 +652,8 @@ function composeRetainedApproval({mode,policy,manual}){
 
 // How long a policy decision waits between reads of an approval ledger that cannot be read.
 const SELLER_LEDGER_RETRY_MS=5_000;
+// How often one approval tries to save a sign line, asking the operator each time, before it ends undecided.
+const SIGN_LINE_TRIES=3;
 const LEDGER_STOPPED='seller policy stopped while its approval ledger could not be read; nothing was decided, written or signed';
 const APPROVAL_STOPPED='seller approval stopped (operator close): this write is not approved, and nothing more is written for it';
 const stoppedError=(message)=>Object.assign(new Error(message),{code:'seller_approval_stopped'});
@@ -793,7 +790,8 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(await numberTaken(snapshot,c))return 'sign-authorization-open';
     return limitRefusal(copy,snapshot,waiver)??reason;
   };
-  const budgetLimit=(copy,snapshot,waived)=>budgetRefusal({jobId:copy.content.jobId,totalOs:declaredOs(copy),at:clock(),limits:settings,writes:1,snapshot,converting:copy.content,waived});
+  const budgetLimit=(copy,snapshot,waived)=>budgetRefusal({jobId:copy.content.jobId,totalOs:declaredOs(copy),at:clock(),limits:settings,writes:1,snapshot,
+    converting:copy.content,waived,profile:budgetProfile(policy,copy.content.jobId,policy.vetMode)});
   // Only the limit named by the waiver is set aside.
   const limitRefusal=(copy,snapshot,waived)=>waived!=='write-fee-cap'&&declaredOs(copy)>BigInt(settings.maxWriteTotalOs)?'write-fee-cap':budgetLimit(copy,snapshot,waived);
   // What each paid write that is not signed for now waits for (by job and kind): waitsTold has the last reason, until the write no longer
@@ -955,7 +953,10 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   const decide=(request,{attempt=true}={})=>locked(async()=>{
     const previous=records.get(request);
     if(previous&&!previous.reservation&&(previous.attemptId||previous.signIds))throw pendingError();
-    const bytes=JSON.stringify(request),copy=JSON.parse(bytes),snapshot=await readableLedger(copy);
+    // Nothing to hash or log: undefined, a function and a symbol have no JSON text.
+    const bytes=JSON.stringify(request);
+    if(bytes===undefined)return{outcome:'refused',reason:'request-shape',attemptId:null};
+    const copy=JSON.parse(bytes),snapshot=await readableLedger(copy);
     const record={bytes,attemptId:null,reason:null,reservation:null},line=resumeLine(request,snapshot);
     const reason=await testnetWaiver(copy,bytes,await signRefusal(copy,snapshot),'sign-refusal')
       ??await testnetWaiver(copy,bytes,await reread(request,record),'sign-reread');
@@ -1327,6 +1328,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   // The anchor's reader proves inclusion of this request's retained CREATE. Uncertain reads keep its approval held.
   // A fresh ledger read and completion under one lock make repeated recovery idempotent; it never resends. It releases
   // only an open session line that `proof` shows was never signed or can never run, and keeps `proof` for the later sign gates.
+  approve.proveUnanswered=(line,proof)=>locked(async()=>proof(line,evidencePath,(await readPolicyLedger(evidencePath)).rows));
   approve.reconcile=(included,proof=null,operationId)=>locked(async()=>{
     if(!policyMode)return{released:[],held:[]};
     neverSigned=proof??neverSigned;
@@ -1379,8 +1381,8 @@ function freezeRequest(value){
 // another job, effect, write count or fee cap), 'hold-released', or a limit
 // (budgetRefusal). Refusals append nothing; an exact retry syncs the retained
 // line and resolves null. Reserve and release first cut a context line a crash
-// tore (cutTornContextLine). Rejects with seller_context_ledger_unreadable, with
-// its cause, for a ledger it cannot read, and a RangeError for an invalid clock.
+// tore (cutTornContextLine). Both, and ready, reject with seller_context_ledger_unreadable,
+// with its cause, for a ledger that cannot be read or its torn line cut, and a RangeError for an invalid clock.
 // release: ends what is unused of the step's hold (all of the job's open holds
 // when hold is absent) once the step has ended, definite or uncertain
 // (releaseSellerContextHolds). A step a shutdown cut runs again only under a
@@ -1405,24 +1407,21 @@ export function createSellerContextAdmission({evidencePath,sellerApproval,transp
     ready,
     reserve:({jobId,effect,writes,hold})=>afterStartup(()=>!policyMode?Promise.resolve(null):serializedPolicy(evidencePath,async()=>{
       if(!isCanonicalJobId(jobId)||typeof effect!=='string'||!HASH.test(effect)||!Number.isSafeInteger(writes)||writes<1||writes>SELLER_POLICY_MAX_WRITES||typeof hold!=='string'||!hold)return 'request-shape';
-      await cutTornContextLine(evidencePath,{atAnyLength:true});
-      let snapshot;
-      try{snapshot=await readPolicyLedger(evidencePath);}
-      catch(cause){throw Object.assign(new Error('seller context approval ledger cannot be read',{cause}),{code:'seller_context_ledger_unreadable'});}
+      const snapshot=await readContextLedger(evidencePath);
       const retained=snapshot.rows.find(row=>row.contextHold===hold);
+      const at=now();
+      if(!Number.isSafeInteger(at)||at<0)throw new RangeError('context hold time must be a nonnegative safe integer');
       if(retained){
         if(retained.jobId!==jobId||retained.effect!==effect||retained.writes!==writes||retained.totalOs!==settings.maxWriteTotalOs)return 'hold-conflict';
         if(retained.released)return 'hold-released';
         syncContextLedger(evidencePath);return null;
       }
-      const at=now();
-      if(!Number.isSafeInteger(at)||at<0)throw new RangeError('context hold time must be a nonnegative safe integer');
       const refusal=budgetRefusal({jobId,totalOs:BigInt(settings.maxWriteTotalOs)*BigInt(writes),at,limits:settings,writes,snapshot});
       if(refusal)return refusal;
       await append({event:'hold',holdId:hold,jobId,effect,writes,totalOs:settings.maxWriteTotalOs,recordedAt:at});
       return null;
     })),
-    release:({jobId,hold})=>afterStartup(()=>!policyMode?Promise.resolve():releaseSellerContextHolds({evidencePath,jobId,holdId:hold,now}).then(()=>{})),
+    release:({jobId,hold})=>afterStartup(()=>releaseSellerContextHolds({evidencePath,sellerApproval:settings,jobId,holdId:hold,now}).then(()=>{})),
   });
 }
 
@@ -1459,15 +1458,23 @@ export async function cutTornContextLine(evidencePath,{atAnyLength=false}={}){
   syncContextLedger(evidencePath);
 }
 
+// The ledger as a context transaction reads it, under its policy lock: the torn context line is cut first.
+async function readContextLedger(evidencePath){
+  try{await cutTornContextLine(evidencePath,{atAnyLength:true});return await readPolicyLedger(evidencePath);}
+  catch(cause){throw Object.assign(new Error('seller context approval ledger cannot be read',{cause}),{code:'seller_context_ledger_unreadable'});}
+}
+
 // Ends a job's open context holds (only holdId, or the holds of the effect holdId names, when given) with one synced
 // release line each, under the policy lock, and resolves the released hold
 // ids. A ledger it cannot read, or a clock before a hold it would end, is
 // refused before anything is written. With nothing open it syncs the job's
-// retained lines and resolves [].
-export function releaseSellerContextHolds({evidencePath,jobId,holdId,now=()=>Date.now()}){
+// retained lines and resolves []. Manual mode holds nothing: it resolves [] without
+// touching the ledger. sellerApproval must be named; without it, throws a TypeError.
+export function releaseSellerContextHolds({evidencePath,sellerApproval,jobId,holdId,now=()=>Date.now()}){
+  if(sellerApproval===undefined)throw new TypeError('sellerApproval is required');
+  if(sellerApprovalSettings(sellerApproval).mode!=='policy')return Promise.resolve([]);
   return serializedPolicy(evidencePath,async()=>{
-    await cutTornContextLine(evidencePath,{atAnyLength:true});
-    const rows=(await readPolicyLedger(evidencePath)).rows;
+    const {rows}=await readContextLedger(evidencePath);
     const openHolds=rows.filter(row=>row.contextHold&&!row.released&&row.jobId===jobId&&(holdId===undefined||row.contextHold===holdId||row.effect===holdId));
     return releaseContextRows({evidencePath,rows:rows.filter(row=>row.jobId===jobId),openHolds,now});
   });
@@ -1475,8 +1482,7 @@ export function releaseSellerContextHolds({evidencePath,jobId,holdId,now=()=>Dat
 
 function reconcileContextHolds({evidencePath,store,now}){
   return serializedPolicy(evidencePath,async()=>{
-    await cutTornContextLine(evidencePath,{atAnyLength:true});
-    const rows=(await readPolicyLedger(evidencePath)).rows,openHolds=[];
+    const {rows}=await readContextLedger(evidencePath),openHolds=[];
     for(const row of rows.filter(row=>row.contextHold&&!row.released)){
       const state=store.contextHoldState({jobId:row.jobId,effect:row.effect});
       if(!['absent','complete','pending','uncertain','retry'].includes(state))throw new Error('unknown context hold state');
@@ -1518,6 +1524,8 @@ const isPaymentEvidence=(request)=>{
   return (adapter||c?.kind===SETTLEMENT_EVIDENCE_KIND)&&c.artifactKind==='SettlementEvidence'&&exact(request,REQUEST_KEYS)
     &&exact(c,[...(adapter?PAYMENT_EVIDENCE_CONTENT_KEYS:REQUEST_CONTENT_KEYS),...(hasRigReference(c)?['referenceBlock']:[])])&&(!adapter||exact(c.debit,PAYMENT_EVIDENCE_DEBIT_KEYS));
 };
+// isSettlementEvidence takes any finite number; the packaged wallet signs only a whole nonnegative time.
+const isEvidenceTime=(at)=>Number.isSafeInteger(at)&&at>=0;
 const WRITE_KINDS=new Map([
   ['CompositeVerificationRecord',{kind:DEVNET_DEMO_ARTIFACT_KIND,
     artifact:(a,c,policy)=>isCompositeVerificationRecord(a)&&a.signature.signer===policy.seller,
@@ -1533,11 +1541,11 @@ const WRITE_KINDS=new Map([
     address:c=>`dacs4:deliverable:${c.jobId}`}],
   ['SettlementEvidence:pay-dem',{kind:SETTLEMENT_EVIDENCE_KIND,
     artifact:(a,c,policy)=>exact(a,PAYMENT_EVIDENCE_KEYS)&&isSettlementEvidence(a)&&a.outcome==='success'&&a.paymentTxRefs.length===1&&exact(a.paymentTxRefs[0],['kind','txHash','blockNumber'])&&a.paymentTxRefs[0].kind==='demos'
-      &&a.settlementFinality.model==='bft-final'&&a.settlementFinality.finalityObservedAt===a.observedAt&&a.signature.signer===policy.seller,
+      &&a.settlementFinality.model==='bft-final'&&isEvidenceTime(a.observedAt)&&a.settlementFinality.finalityObservedAt===a.observedAt&&a.signature.signer===policy.seller,
     bound:(a,p)=>!same(a.paymentAmount,{amount:demString(BigInt(p.amountOs)),currency:'DEM'})?'payment-amount':same(a.paymentTxRefs[0],p.paymentTxRef)?null:'payment-tx',
     address:(c,a,policy)=>{const index=listingPhaseIndex(policy.paymentPhaseIndex);return index===null?null:paymentEvidenceAddress(c.jobId,'demos-native:DEM',index);}}],
   ['SettlementEvidence:deliver-storage-program',{kind:DEVNET_DEMO_ARTIFACT_KIND,
-    artifact:(a,c,policy)=>exact(a,DELIVERY_EVIDENCE_KEYS)&&isSettlementEvidence(a)&&a.outcome==='success'&&HASH.test(a.dacsSdkAuditSourceHash)&&HASH.test(a.deliverableContentHash)
+    artifact:(a,c,policy)=>exact(a,DELIVERY_EVIDENCE_KEYS)&&isSettlementEvidence(a)&&isEvidenceTime(a.observedAt)&&a.outcome==='success'&&HASH.test(a.dacsSdkAuditSourceHash)&&HASH.test(a.deliverableContentHash)
       &&same(a.deliverableAnchor,{kind:'storage-program',locator:`dacs4:deliverable:${c.jobId}`})&&a.signature.signer===policy.seller,
     bound:(a,p,c,policy)=>deliveredHash(policy,c.jobId)===a.deliverableContentHash?null:'deliverable',
     address:c=>`dacs4:evidence:${c.jobId}`}],
@@ -1718,6 +1726,10 @@ function stateRefusal(state,p,c,held){
 // when every other check passes.
 async function purchaseRefusal(row,c,artifact,policy,held){
   const p=await policy.resolvePurchase(c.jobId),state=purchaseState(p,policy,c.jobId,c),reason=stateRefusal(state,p,c,held);
+  if((state==='none'||state==='closed')&&c.artifactKind==='CompositeVerificationRecord'
+    &&artifact.signature?.signer===policy.seller&&endedVetWrite(artifact)){
+    return BigInt(c.debit.totalOs)<=50n*OS_PER_DEM?null:'write-fee-cap';
+  }
   if(reason&&!HOLD_REASONS.has(reason))return reason;
   return (state==='none'?null:row.bound(artifact,p,c,policy))??reason;
 }

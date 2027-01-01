@@ -6,17 +6,33 @@ import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createPublicKey, randomUUID, verify } from 'node:crypto';
 import { closeSync, constants, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, unlinkSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import DatabaseSync from 'better-sqlite3';
 import { isMainThread } from 'node:worker_threads';
-import { admitRawJson, canonicalize, contentHash, createFsFencedSessionStore, createFsSellerReceiptStore, finalityCommitmentAddress, isCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
+import { sellerFulfilmentVetModeOf, admitRawJson, canonicalize, contentHash, createFsFencedSessionStore, createFsSellerReceiptStore, finalityCommitmentAddress, isCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
 import { readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
 import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { anchorWriteMessage, canonicalSignature, verifyFixtureRecord } from './fixture-anchors.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from './seller-capacity-defaults.mjs';
-import { cutText } from '../util/text.mjs';
-import { leaseFile, leaseHolderState, PROCESS_LEASE_ID as PROCESS, PROCESS_NAMESPACE as NAMESPACE, ProcessLeaseError, takeLease as takeProcessLease } from './process-lease.mjs';
+import { leaseFile, PROCESS_LEASE_ID as PROCESS, PROCESS_NAMESPACE as NAMESPACE } from './process-lease.mjs';
+import { takeLease, fail, releaseRefusal, PROVEN_LIVE, holderState } from './seller-state-holder.mjs';
+import { checkStateFileAfterRefusal, namedEntries } from './seller-state-file.mjs';
+export { SellerRecoveryError } from './seller-state-holder.mjs';
 
+const publicKey = sellerClaim => createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(sellerClaim.slice(16), 'hex')]), format: 'der', type: 'spki' });
+export function sellerRecordReader(sellerClaim, pin, network = rememberNetwork(), key = publicKey(sellerClaim)) {
+  return function verified(value, kind, id) {
+    network.assertSame();
+    try {
+      const envelope = JSON.parse(value);
+      const { payload: p, signature } = envelope;
+      if (Object.keys(envelope).sort().join(',') !== 'payload,signature' || Object.keys(readEvidence(p)).sort().join(',') !== 'body,id,kind,listingPin,seller,version' || p.version !== '1' || p.kind !== kind || p.id !== id || p.seller !== sellerClaim || !same(p.listingPin, pin) || typeof signature !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(signature)) fail('seller_state_corrupt');
+      const sig = Buffer.from(signature, 'base64url');
+      if (sig.toString('base64url') !== signature || !verify(null, Buffer.from(`${SELLER_STATE_SIGNING_DOMAIN}${canonicalize(p)}`), key, sig)) fail('seller_state_corrupt');
+      return clone(p.body);
+    } catch { fail('seller_state_corrupt'); }
+  };
+}
 // The transport store's job reader identifies this open host. Only its wallet's
 // completed proof can end a pending early commitment without an inclusion.
 const commitmentExpiry = new WeakMap();
@@ -29,7 +45,6 @@ export const SELLER_STATE_SIGNING_DOMAIN = 'dacs-chatgpt-plugin:offline-seller-s
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const same = (a, b) => canonicalize(a) === canonicalize(b);
 const droppedByJson = (v) => v === undefined || typeof v === 'function' || typeof v === 'symbol';
-const fail = (code, cause, detail) => { throw new SellerRecoveryError(code, { cause, detail }); };
 // A job lock row's owner is `<pid>:<process>:<acquired ms>:<acquisition>`,
 // then `:<namespace>` where this host names this process's boot and start.
 // `<process>` is made once per realm and shared by every copy of this module
@@ -52,7 +67,6 @@ const fail = (code, cause, detail) => { throw new SellerRecoveryError(code, { ca
 // exact-row release. The acquisition time is shown to the operator only;
 // nothing is reclaimed by age.
 const OWNER = /^(\d+):([0-9a-f-]{36}):(\d{1,15}):[0-9a-f-]{36}(?::(\d{1,20})\.([0-9a-f-]{36}|bt\d{1,20})\.(\d{1,20}))?$/;
-const LEGACY_OWNER = /^\d+:[0-9a-f-]{36}$/;
 function lockHolder(row) {
   const match = OWNER.exec(row.owner);
   if (!match || Number(match[1]) !== row.pid) return null;
@@ -63,33 +77,6 @@ const sameBoot = (holder) => Boolean(NAMESPACE && holder.namespace && holder.nam
 const sameNamespace = (holder) => sameBoot(holder) && holder.namespace.ns === NAMESPACE.ns;
 const holderFile = leaseFile;
 const privateEntry = (stat, kind) => stat[kind]() && !stat.isSymbolicLink() && stat.uid === process.getuid?.() && !(stat.mode & 0o077);
-// Takes this process's lifetime lease on `dir` (process-lease.mjs), refusing as
-// a recovery error when it can't be taken.
-function takeLease(dir) {
-  try { takeProcessLease(dir); } catch (error) { if (error instanceof ProcessLeaseError) fail(error.code, error); throw error; }
-}
-// Why a row is, or is not, reclaimable. Only 'exited' is: its holder ran on
-// this boot of this kernel, so its lease is in this kernel's lock table, that
-// lease can be taken, and it does not still run in this PID namespace.
-// - 'this-process', 'live': its holder runs (its lease is held, or its PID here
-//   still runs it);
-// - 'other-boot': it names another boot (or another kernel sharing the
-//   directory), whose holder no free lease here can prove gone;
-// - 'no-identity': it, or this process, has no boot and start identity;
-// - 'lease-unproven': it names this boot, and its lease can't be checked;
-// - 'legacy-format' (`<pid>:<uuid>`) or 'unrecognised': it names no process.
-function holderState(dir, row, holder) {
-  if (!holder) return LEGACY_OWNER.test(row.owner) ? 'legacy-format' : 'unrecognised';
-  return leaseHolderState(dir, { process: holder.process, pid: row.pid, namespace: holder.namespace });
-}
-const PROVEN_LIVE = new Set(['this-process', 'live']);
-// Rows the operator can release: an exited holder, or one nothing here can
-// check (another boot or kernel, no identity, no process), on the operator's
-// word that every process that could hold it has stopped. A live holder, and a
-// holder on this boot whose lease can't be checked, are refused.
-const RELEASABLE = new Set(['exited', 'other-boot', 'no-identity', 'legacy-format', 'unrecognised']);
-// The refusal code for a row in `state`, or null when it may be released.
-const releaseRefusal = (state) => PROVEN_LIVE.has(state) ? 'seller_state_lock_live' : RELEASABLE.has(state) ? null : 'seller_state_lock_unproven';
 // A busy answer on a row nothing proves alive or gone is reported once per row
 // in this interval, so a held job is never silent.
 const NOTICE_INTERVAL_MS = 10 * 60 * 1000;
@@ -102,15 +89,6 @@ let identityWarned = false;
 // The acquisition running in this async context: { api, jobId, owner }.
 const running = new AsyncLocalStorage();
 
-/** A refused seller store: `code` names the refusal, and the message is that code, then any `detail` for the operator. */
-export class SellerRecoveryError extends Error {
-  constructor(code, { cause, detail } = {}) { super(detail ? `${code}: ${detail}` : code, { cause }); this.code = code; this.status = 503; }
-}
-
-// Names the first few entries of a directory that holds no seller database, each quoted and cut.
-const MAX_NAMED_ENTRIES = 3, MAX_ENTRY_NAME = 64;
-const namedEntries = (names) => names.slice(0, MAX_NAMED_ENTRIES).map(name => JSON.stringify(cutText(name, MAX_ENTRY_NAME))).join(', ')
-  + (names.length > MAX_NAMED_ENTRIES ? ` and ${names.length - MAX_NAMED_ENTRIES} more` : '');
 // The Listing pin every record is signed with: a JSON object with canonical bytes.
 function pinCopy(listingPin) {
   try {
@@ -135,17 +113,26 @@ const MAX_ANCHOR_ADDRESS_LENGTH = 512, MAX_BUYER_LENGTH = 512;
 // `integritySigner.sign(bytes)` must be synchronous and return the 64 signature bytes. A Promise, or anything else
 // that is not a valid signature, is refused as seller_state_signer_invalid at the first record it signs. That is
 // after `dir` exists; every other configuration error is refused before the filesystem is touched.
-export async function createSellerDurableState({ dir, integritySigner, listingPin, maxJobs = DEFAULT_SELLER_MAX_JOBS, jobSlotReleased = () => false }) {
+export async function createSellerDurableState({ dir, twoSided = false, signaturesNameJob = twoSided, integritySigner, listingPin, maxJobs = DEFAULT_SELLER_MAX_JOBS, jobSlotReleased = () => false }) {
   if (typeof dir !== 'string' || !isAbsolute(dir) || !/^did:demos:agent:[0-9a-f]{64}$/.test(integritySigner?.claim) || typeof integritySigner.sign !== 'function' || !Number.isSafeInteger(maxJobs) || maxJobs < 1) fail('seller_state_configuration_invalid');
   const sellerClaim = integritySigner.claim, pin = pinCopy(listingPin);
   // A worker shares the process's leases but not its realm: keep seller state on the main thread.
   if (!isMainThread) fail('seller_state_main_thread_required');
+  const path = join(dir, 'seller-state.sqlite');
+  if (twoSided) {
+    const { checkSellerStart } = await import('./seller-start.mjs');
+    try { checkSellerStart(dirname(dir), undefined, { statePath: path }); }
+    catch (error) {
+      if (error.code === 'previous_purchase_open') checkStateFileAfterRefusal(dir, path);
+      throw error;
+    }
+  }
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const network = rememberNetwork();
   if (realpathSync(dir) !== dir) fail('seller_state_directory_unsafe', undefined, 'dir must be the real path, without symbolic links, `.` or `..` parts or a trailing slash');
   const stat = lstatSync(dir);
   if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) fail('seller_state_directory_unsafe');
-  const key = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(sellerClaim.slice(16), 'hex')]), format: 'der', type: 'spki' });
+  const key = publicKey(sellerClaim);
   // A store with only the session tables is upgraded once on open (below). The
   // upgrade is one way: an earlier build refuses the upgraded store as corrupt.
   const effectsSchema = [
@@ -160,7 +147,6 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
     'CREATE TABLE seller_locks (job TEXT PRIMARY KEY, owner TEXT NOT NULL, pid INTEGER NOT NULL)',
   ];
   const schema = [...sessionSchema, ...effectsSchema];
-  const path = join(dir, 'seller-state.sqlite');
   try {
     lstatSync(path);
   } catch (error) {
@@ -228,25 +214,15 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
     const payload = stampEvidence({ version: '1', kind, id, seller: sellerClaim, listingPin: pin, body: clone(body) });
     const bytes = Buffer.from(`${SELLER_STATE_SIGNING_DOMAIN}${canonicalize(payload)}`);
     const signed = integritySigner.sign(bytes);
-    if (!ArrayBuffer.isView(signed)) {
+    if (!ArrayBuffer.isView(signed) && !(signed instanceof ArrayBuffer)) {
       if (typeof signed?.then === 'function') Promise.resolve(signed).catch(() => {}); // Refused here, so its own rejection must not end the process.
-      fail('seller_state_signer_invalid', undefined, 'integritySigner.sign must return the signature bytes synchronously');
+      fail('seller_state_signer_invalid', undefined, 'integritySigner.sign must return the signature bytes synchronously, as an ArrayBuffer or a view of one');
     }
     const signature = Buffer.from(signed);
     if (signature.length !== 64 || !verify(null, bytes, key, signature)) fail('seller_state_signer_invalid');
     return JSON.stringify({ payload, signature: signature.toString('base64url') });
   }
-  function verified(value, kind, id) {
-    network.assertSame();
-    try {
-      const envelope = JSON.parse(value);
-      const { payload: p, signature } = envelope;
-      if (Object.keys(envelope).sort().join(',') !== 'payload,signature' || Object.keys(readEvidence(p)).sort().join(',') !== 'body,id,kind,listingPin,seller,version' || p.version !== '1' || p.kind !== kind || p.id !== id || p.seller !== sellerClaim || !same(p.listingPin, pin) || typeof signature !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(signature)) fail('seller_state_corrupt');
-      const sig = Buffer.from(signature, 'base64url');
-      if (sig.toString('base64url') !== signature || !verify(null, Buffer.from(`${SELLER_STATE_SIGNING_DOMAIN}${canonicalize(p)}`), key, sig)) fail('seller_state_corrupt');
-      return clone(p.body);
-    } catch { fail('seller_state_corrupt'); }
-  }
+  const verified = sellerRecordReader(sellerClaim, pin, network, key);
   try {
     const config = get('SELECT value FROM seller_meta WHERE key=?', 'context');
     if (!config) fail('seller_state_corrupt');
@@ -375,6 +351,8 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
       try { bytes = canonicalize(artifact); snapshot = JSON.parse(bytes); hash = contentHash(snapshot); } catch (error) { fail('seller_anchor_artifact_invalid', error); }
       if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) fail('seller_anchor_artifact_invalid');
       if (Buffer.byteLength(bytes) > SELLER_ANCHOR_ARTIFACT_BYTES) fail('seller_anchor_artifact_too_large');
+      // The saved record holds the artifact two levels deeper (`payload.body.artifact`), which the canonical depth limit counts.
+      try { canonicalize({ body: { artifact: snapshot } }); } catch (error) { fail('seller_anchor_artifact_invalid', error); }
       return { snapshot, hash };
     }
     // The writer authorization, checked before anything is kept: a throw, a
@@ -408,6 +386,17 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
     }
     function releasePending() {
       for (const [jobId, owner] of pendingReleases) release(jobId, owner);
+    }
+    // The slot and the signed job advance in the same SQLite transaction.
+    function saveSignaturePlace(session) {
+      const { jobId, signatureCommitmentClosed, commitment } = session;
+      const id = buyerCommitment(session.buyerBundle.presentedBy), prior = effect(id);
+      if (signatureCommitmentClosed || commitment) {
+        if (prior?.pending && prior.jobId === jobId) putEffect(id, { ...prior, pending: false });
+      } else if (session.signatureCommitmentAttempt) {
+        if (prior?.pending && prior.jobId !== jobId && commitmentExpiry.get(jobSlotReleased)?.(prior.jobId) !== true) fail('seller_signature_buyer_unresolved');
+        if (!prior?.pending || prior.jobId !== jobId) putEffect(id, { kind: 'signature-buyer', pending: true, jobId });
+      }
     }
     // Only unsaved receipts need memory. Keep the fixed reasons together for at most maxJobs orders.
     const unsavedNotices = new Map();
@@ -447,8 +436,10 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
         return row ? verified(row.value, 'context', 'context') : null;
       },
       retainContext(context) {
-        // The stored form is the JSON copy, so the comparison uses that copy too.
-        const snapshot = clone(context);
+        // The stored form is the JSON copy, so the comparison uses that copy too. A stored null means no context yet.
+        let snapshot;
+        try { snapshot = clone(context); } catch (error) { fail('seller_state_context_invalid', error); }
+        if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) fail('seller_state_context_invalid');
         transaction(() => {
           const row = get('SELECT value FROM seller_meta WHERE key=?', 'context');
           if (!row) fail('seller_state_corrupt');
@@ -476,7 +467,12 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
         }
       },
       loadSession: (jobId) => load(jobId)?.session ?? null,
-      saveSession(session, publicationProof) {
+      pendingSignatureCommitment(buyer) {
+        const prior = effect(buyerCommitment(buyer));
+        return prior?.pending && commitmentExpiry.get(jobSlotReleased)?.(prior.jobId) !== true ? prior.jobId : null;
+      },
+      // `directed`: whether this order is two-sided. An ordinary order takes and gives back its signature place by its own calls only.
+      saveSession(session, publicationProof, releaseSignaturePlace = false, directed = twoSided) {
         const jobId = session.jobId;
         // The row is keyed by `jobId` but signed over this copy: they must agree.
         const snapshot = clone(session);
@@ -489,6 +485,19 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
           if (publicationProof !== undefined) {
             if (!mayPublishAgain(publicationProof, finalityCommitmentAddress(jobId)) || !previous || previous.session.commitment || previous.session.signatureCommitmentHeld) fail('seller_state_binding_invalid');
             releaseBuyer(buyerCommitment(previous.session.buyerBundle.presentedBy), jobId);
+          }
+          if ((snapshot.signatureCommitmentAttempt || releaseSignaturePlace) && [previous?.session, snapshot].some(row =>
+            row && (Object.hasOwn(row, 'twoSidedProfile') || Object.hasOwn(row, 'proofStart') || (directed && row.demDeliveryContext?.vetMode === 'counterparty')))) {
+            const retained = (previous?.session ?? snapshot).demDeliveryContext;
+            const incoming = snapshot.demDeliveryContext;
+            for (const context of [retained, incoming]) {
+              if (context !== undefined && (!context || typeof context !== 'object' || Array.isArray(context))) fail('seller_state_binding_invalid');
+            }
+            const mode = sellerFulfilmentVetModeOf(retained?.vetMode);
+            if (!mode || mode !== sellerFulfilmentVetModeOf(incoming?.vetMode)) fail('seller_state_binding_invalid');
+            // An existing two-sided context must keep its exact stamp.
+            if (retained && (!incoming || retained.vetMode !== incoming.vetMode)) fail('seller_state_binding_invalid');
+            if (mode === 'counterparty') saveSignaturePlace(snapshot);
           }
           const revision = held.revision + 1;
           const value = authenticated('session', jobId, { revision, session: snapshot });
@@ -643,6 +652,18 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
       },
       // The receipt claim that bound the settlement first, whose job keeps the payment, or null.
       keptSettlementClaim: (settlementId) => settlement(settlementId)?.claims[0].claim ?? null,
+      // Diagnostic only. Verify the signed settlement before naming its transfer
+      // when the session containing the payment was lost.
+      recordedTransfer(jobId) {
+        const rows = db.prepare('SELECT id FROM seller_settlements WHERE job=? LIMIT 2').all(jobId);
+        if (rows.length !== 1) return null;
+        const kept = settlement(rows[0].id);
+        if (!kept || kept.contested === true || kept.claims?.length !== 1) return null;
+        const [entry] = kept.claims;
+        if (entry?.jobId !== jobId || !Number.isSafeInteger(entry.phaseIndex)) return null;
+        const claim = entry.claim;
+        return claim?.jobId === jobId ? claim.authorization?.settlementIdentity?.txHash : null;
+      },
       // Whether a verified payment was first claimed for this job, credited or contested.
       settlementBoundTo: (jobId) => Boolean(get('SELECT 1 FROM seller_settlements WHERE job=?', jobId)),
       // A signature leaves signOnce only after its completion record, written
@@ -653,10 +674,11 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
       // these bytes for good, a paid order's evidence included.
       // A fresh signature comes only from `passSigner`, the synchronous inner
       // signer of the current effect boundary pass; without one nothing is kept.
-      signOnce(id, bytes, passSigner) {
+      // `namesJob` false saves the signature without its job, as an ordinary order always did. The default is the store's own form.
+      signOnce(id, bytes, passSigner, namesJob = signaturesNameJob) {
         assertKitOperationAdmitted('signOnce');
         if (typeof passSigner !== 'function') fail('seller_effect_signer_required');
-        const bytesHash = sha256Hex(bytes), jobId = scopedJob();
+        const bytesHash = sha256Hex(bytes), jobId = scopedJob(), record = { kind: 'signature', ...(namesJob ? { jobId } : {}), bytesHash };
         return transaction(() => {
           fence(jobId);
           const prior = effect(id);
@@ -675,7 +697,7 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
             fence(jobId);
             const prior = effect(id);
             if (prior && !(prior.kind === 'signature' && prior.bytesHash === bytesHash && prior.state === 'intent')) fail('seller_state_busy');
-            if (!prior) putEffect(id, { kind: 'signature', bytesHash, state: 'intent' });
+            if (!prior) putEffect(id, { ...record, state: 'intent' });
           });
           const signature = Buffer.from(passSigner(Buffer.from(bytes)));
           if (signature.length !== 64 || !verify(null, Buffer.from(bytes), key, signature)) fail('seller_state_signer_invalid');
@@ -684,7 +706,7 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
           // its retained intent leaves the outcome to the next holder's readback.
           transaction(() => {
             fence(jobId);
-            putEffect(id, { kind: 'signature', bytesHash, state: 'complete', signature: signature.toString('base64url') });
+            putEffect(id, { ...record, state: 'complete', signature: signature.toString('base64url') });
           });
           return signature;
         })();
@@ -696,13 +718,14 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
         return { disposition: 'present', value: prior.signature };
       },
       // Every check comes before anything is kept or sent: the job fence, the
-      // address, the artifact size and the writer authorization. A kept intent
+      // address, the anchors adapter, the artifact and the writer authorization. A kept intent
       // is never sent again: after it, any failure (a write refused before it
       // left this process included) holds the anchor, and recovery only reads.
       async anchor(request) {
         assertKitOperationAdmitted('anchor');
         const { jobId, logicalAddress, artifact, anchors, authorize } = request;
         if (!isCanonicalJobId(jobId) || typeof logicalAddress !== 'string' || logicalAddress.length < 1 || logicalAddress.length > MAX_ANCHOR_ADDRESS_LENGTH) fail('seller_state_binding_invalid');
+        if (typeof anchors?.write !== 'function' || typeof anchors.read !== 'function') fail('seller_anchor_adapter_invalid');
         const id = `anchor:${logicalAddress}`;
         const prior = transaction(() => { fence(jobId); return anchorRow(logicalAddress); });
         const { snapshot, hash } = anchorArtifact(artifact);

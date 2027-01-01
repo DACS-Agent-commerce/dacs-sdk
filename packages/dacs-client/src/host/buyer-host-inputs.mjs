@@ -7,6 +7,7 @@ import { LISTING_ID } from '../dacs/directory.mjs';
 import { createHostStop, stopRefuses } from '../host-stop.mjs';
 import { POSITIVE_OS_AMOUNT } from '../public-admission.mjs';
 import { deepFreeze } from '../util/deep-freeze.mjs';
+import { publicPurchase } from '../util/public-purchase.mjs';
 
 /** The transport label of the buyer host's node connection, for both the wallet's transport owner and the enrollment opener. */
 export const BUYER_HOST_TRANSPORT_AUTHORITY = 'dacs-client-buyer-host';
@@ -73,7 +74,7 @@ export function createBuyerHostInputs(options) {
       findByJobId(jobId) {
         if (!isReaderKey(jobId)) return null;
         const row = operationByJob.get(jobId);
-        return row === undefined ? null : ops.get(row.account_id, row.id);
+        return row === undefined ? null : publicPurchase(ops.get(row.account_id, row.id));
       },
     },
     participantImplementations: {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDirectoryClient } from '../src/dacs/directory.mjs';
+import { AUTHORITY_MEMBER_NAMES } from '../../../dist/ingress/v1/contract/types.js';
 
 const DIRECTORY_LIMIT = 10_000_000;
 const origin = 'https://directory.invalid';
@@ -23,11 +24,11 @@ function listingBytes(length) {
   assert.equal(bytes.length, length);
   return bytes;
 }
-function directory(t, bytes, maxBytes, declaredLength = false) {
+function directory(t, bytes, maxBytes, declaredLength = false, twoSided = false) {
   let calls = 0;
   t.after(() => assert.equal(calls, 1));
   return createDirectoryClient({
-    origin, maxBytes,
+    origin, maxBytes, twoSided,
     fetchImpl: async (input, init) => {
       calls += 1;
       const url = new URL(input);
@@ -43,6 +44,26 @@ function directory(t, bytes, maxBytes, declaredLength = false) {
     },
   });
 }
+
+test('Directory pages reject nested trust settings and preserve rows with similar names', async t => {
+  for (let page = 0; page < 40; page++) {
+    const listings = Array.from({ length: 50 }, (_, index) => {
+      const id = page * 50 + index;
+      const name = AUTHORITY_MEMBER_NAMES[id % AUTHORITY_MEMBER_NAMES.length];
+      const variant = [...name].map((letter, bit) => (id >> bit) & 1 ? letter.toUpperCase() : letter.toLowerCase())
+        .join(['-', '_', '-_'][page % 3]);
+      const key = index % 2 ? variant : variant + 'Hint';
+      return { ...summary, listingId: String(id), extra: [{ [key]: null, text: name }] };
+    });
+    const bytes = Buffer.from(JSON.stringify({ listings }));
+    // Only a two-sided lookup applies this rule. An ordinary one shows every row, as in Phase 0.
+    const ordinary = await directory(t, bytes).search({ limit: 50 });
+    assert.deepEqual([ordinary.rejected, ordinary.listings.length], [0, 50]);
+    const result = await directory(t, bytes, undefined, false, true).search({ limit: 50 });
+    assert.equal(result.rejected, 25);
+    assert.deepEqual(result.listings.map(row => row.listingId), listings.filter((_, i) => i % 2 === 0).map(row => row.listingId));
+  }
+});
 
 for (const [length, maxBytes] of [[1_000_000, undefined], [5_024_765, DIRECTORY_LIMIT], [DIRECTORY_LIMIT, DIRECTORY_LIMIT]]) {
   test(`Directory search admits ${length} exact bytes within its budget`, async t => {

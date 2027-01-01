@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir,mkdtemp,readFile,rm,writeFile } from 'node:fs/promises';
+import { mkdirSync,rmSync } from 'node:fs';
+import { mkdir,mkdtemp,readFile,rm,stat,writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openSellerIssuanceJournals } from '../src/devnet-demo/seller-issuance.mjs';
-import { parsePolicyLedger,SELLER_LEDGER_HEADER_FORMAT } from '../src/devnet-demo/operator-approval.mjs';
+import { parsePolicyLedger,SELLER_ISSUANCE_JOURNALS,SELLER_LEDGER_HEADER_FORMAT } from '../src/devnet-demo/operator-approval.mjs';
 import { acquireSellerStateLock } from '../src/devnet-demo/seller-state-lock.mjs';
 import { T0 } from './helpers/d5-policy-fixtures.mjs';
 import { JOB } from './helpers/protocol-fixture.mjs';
@@ -84,6 +85,60 @@ test('a torn header cut from a bound ledger is written whole before its rows and
  assert.equal((await start(directory,openJournal)).length,3);
 });
 
+for(const ending of ['\n',''])test(`a whole header appended after other rows ${ending?'with':'without'} its newline is moved to the top and starts again`,async t=>{
+ const directory=await stateDirectory(t),openJournal=journalOpener();
+ await start(directory,openJournal);
+ const header=(await readFile(ledgerPath(directory),'utf8')).split('\n')[0];
+ await writeFile(ledgerPath(directory),`${legacyRow}\n${header}${ending}`);
+ await start(directory,openJournal);
+ assert.equal(await readFile(ledgerPath(directory),'utf8'),`${header}\n${legacyRow}\n`);
+ assert.equal((await start(directory,openJournal)).length,3);
+});
+
+test('a header after other rows is not moved when it names other journals, is repeated or is not the last line',async t=>{
+ const directory=await stateDirectory(t),openJournal=journalOpener();
+ await start(directory,openJournal);
+ const header=(await readFile(ledgerPath(directory),'utf8')).split('\n')[0],other=JSON.parse(header);
+ other.journals=Object.fromEntries(Object.keys(other.journals).map(name=>[name,'f'.repeat(32)]));
+ for(const [ledger,refusal] of [
+  [`${legacyRow}\n${JSON.stringify(other)}\n`,/names other issuance journals/],
+  [`${header}\n${legacyRow}\n${header}\n`,/malformed or repeated/],
+  [`${legacyRow}\n${header}\n${legacyRow}\n`,/cannot be read/],
+  // The last line only starts like a header; the valid one is the first line.
+  [`${header}\n${legacyRow}\n${header.slice(0,-1)}\n`,/cannot be read/],
+  [`${header}\n${header.slice(0,-1)}\n`,/cannot be read/],
+ ]){
+  await writeFile(ledgerPath(directory),ledger);
+  await assert.rejects(start(directory,openJournal),refusal);
+  assert.equal(await readFile(ledgerPath(directory),'utf8'),ledger);
+ }
+});
+
+// A first start stopped between creating a journal's file and writing to it.
+test('an empty journal file is created again while no binding exists, by the shipped journal opener too',async t=>{
+ const {openDurableWalletJournal}=await import('@kynesyslabs/dacs-client/wallet/durable-journal');
+ for(const openJournal of [journalOpener(),openDurableWalletJournal])for(const name of SELLER_ISSUANCE_JOURNALS){
+  const directory=await stateDirectory(t);
+  await writeFile(join(directory,name),'',{mode:0o600});
+  assert.equal((await start(directory,openJournal)).length,3);
+  assert.equal((await start(directory,openJournal)).length,3);
+ }
+});
+
+test('an empty journal file is kept and refused once a binding exists, whole or cut short, and a written one always',async t=>{
+ const {openDurableWalletJournal}=await import('@kynesyslabs/dacs-client/wallet/durable-journal'),[name]=SELLER_ISSUANCE_JOURNALS;
+ for(const state of ['bound','binding cut short','written']){
+  const directory=await stateDirectory(t),path=join(directory,name),binding=join(directory,'evidence','seller-issuance-journals.json');
+  if(state!=='written')await start(directory,openDurableWalletJournal);
+  // The binding is written before the ledger, so a cut binding has no ledger yet.
+  if(state==='binding cut short'){await writeFile(binding,'');await rm(ledgerPath(directory));}
+  await writeFile(path,state==='written'?'TEST':'');await rm(`${path}-wal`,{force:true});
+  const {ino}=await stat(path);
+  await assert.rejects(start(directory,openDurableWalletJournal),new RegExp(`seller issuance journal ${name} refused`),state);
+  assert.equal((await stat(path)).ino,ino,`${state}: the file is not replaced`);
+ }
+});
+
 // A power loss mid-append leaves the ledger's last context line unterminated and not complete JSON.
 const contextHold=JSON.stringify({format:'dacs-node2-seller-context-admission/v1',event:'hold',holdId:'TEST hold',jobId:JOB,effect:'a'.repeat(64),writes:1,totalOs:'4',recordedAt:300});
 const tornContextHold=contextHold.slice(0,contextHold.length-12);
@@ -153,4 +208,11 @@ test('an opener that ignores expectedJournalId and returns another journal refus
  await assert.rejects(start(directory,swapping),/does not match the bound journal/);
  assert.equal(closed.length,1);
  assert.equal((await start(directory,openJournal)).length,3);
+});
+
+test('a start that fails throws its own error when its state lock cannot be released either',async t=>{
+ const directory=await stateDirectory(t),openJournal=journalOpener();await start(directory,openJournal);
+ // The journal opener fails after replacing the lock file with a directory, which the release cannot read.
+ const failing=()=>{rmSync(join(directory,'seller-state.lock'));mkdirSync(join(directory,'seller-state.lock'));throw new Error('TEST journal opener failed');};
+ await assert.rejects(openSellerIssuanceJournals({directory,openJournal:failing,opened:[],now:()=>T0}),/TEST journal opener failed/);
 });

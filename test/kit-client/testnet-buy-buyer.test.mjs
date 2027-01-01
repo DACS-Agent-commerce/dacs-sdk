@@ -10,9 +10,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PassThrough } from 'node:stream';
+import { DACS_STANDARD_PIN, contentHash } from '@kynesyslabs/dacs';
+import { PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION } from '@kynesyslabs/dacs/ingress/v1';
 import * as wire from '@kynesyslabs/dacs/wire';
-import { OFFLINE_AGREEMENT_MODE, PAID_WRITE_FEE_CEILING_OS, canonicalize, createAuthorityReader, createCoordinateStore, createDevnetNativeCommitmentCapability,
-  createNativePaymentEvidenceConsumer, createPurchaseService, createSourceDemoSellerTransport } from '@kynesyslabs/dacs-client';
+import { OFFLINE_AGREEMENT_MODE, PAID_WRITE_FEE_CEILING_OS, TWO_SIDED_PURCHASE_SCHEMA, canonicalize, createAuthorityReader, createCoordinateStore, createDevnetNativeCommitmentCapability,
+  createNativePaymentEvidenceConsumer, createProtocolPurchases, createPurchaseService, createSourceDemoSellerTransport } from '@kynesyslabs/dacs-client';
 import { DEVNET_DELIVERY_POLICY, DEVNET_SETTLEMENT_POLICY } from '@kynesyslabs/dacs-client/node-wallet';
 import { TP1_DELIVERY_SOURCE_OPTIONS, createDevnetDeliveryTransport } from '@kynesyslabs/dacs-client/wallet/devnet-delivery-transport';
 import { createAuthenticatedReceiptReader } from '@kynesyslabs/dacs-client/dacs/sr2-receipts';
@@ -23,6 +25,10 @@ import { createTerminalApproval } from '../../scripts/testnet-buy/approval.mjs';
 import { READBACK_DEADLINE_MS, READBACK_PASSIVE_METHODS, readbackPurchase } from '../../scripts/testnet-buy/steps.mjs';
 import { BUYER, SELLER, SESSION, bindWireProfile } from './fixtures.mjs';
 import { protocolSupport } from '../../packages/dacs-client/src/dacs/purchase-protocol.mjs';
+import { buildNativeTransferPayload, payloadHash } from '../../packages/dacs-client/src/dacs/wallet-transactions.mjs';
+import { journalOf } from '../../packages/dacs-client/src/dacs/protocol-purchases.mjs';
+import { createTwoSidedVet } from '../../packages/dacs-client/src/dacs/two-sided-vet.mjs';
+import { timeForPayment } from '../../packages/dacs-client/test/helpers/payment-time.mjs';
 import { fixtureListing } from '../../packages/dacs-client/test/fixtures/listings.mjs';
 import { LOCAL } from '../../packages/dacs-client/test/fixtures/tp1-authority-reader.mjs';
 import { api, scriptedNode, T0 } from '../../packages/dacs-client/test/helpers/tp1-node-fixture.mjs';
@@ -304,16 +310,43 @@ test('a real passive-only purchase service built through the client entry is acc
   assert.deepEqual(chain.reads, [PAYMENT_HASH]);
 });
 
-test('the readback method list equals the own function members of a real passive-only service built through the client entry, includes nativePaymentLaneRead and holds none of the active-only members', async (t) => {
+test('the readback method list equals the union of real ordinary and two-sided passive-only services, includes nativePaymentLaneRead and holds none of the active-only members', async (t) => {
   const state = await openState(t, await stateRoot(t), 'buy');
-  const passive = await purchaseService(state, passiveChain(null), { passiveOnly: true });
-  const active = await purchaseService(state, passiveChain(null), { feeCeilingOs: PAID_WRITE_FEE_CEILING_OS });
+  const twoSidedState = await openState(t, await stateRoot(t), 'buy');
+  twoSidedState.db.exec('ALTER TABLE operations ADD COLUMN vet_operation_id TEXT');
+  twoSidedState.db.exec(TWO_SIDED_PURCHASE_SCHEMA);
+  const chain = passiveChain(null);
+  const binding = await bindWireProfile();
+  const unused = () => { throw new Error('unexpected passive call'); };
+  const twoSidedVet = createTwoSidedVet({
+    accountId: `local:${BUYER.address}`, ownList: { read: unused }, registry: unused, credentials: { read: unused },
+    requirementFor: unused, write: unused, signatures: { verify: unused, resolvePublicKey: unused },
+    replies: unused, records: { fetch: unused }, clock: () => ({ now: EPOCH, uncertainty: 0 }),
+    currentProfile: { base: DACS_STANDARD_PIN, revision: PHASE1_PROFILE_REVISION, modules: PHASE1_MODULE_VERSIONS },
+  });
+  const twoSidedProtocol = createProtocolPurchases({
+    db: twoSidedState.db, ops: twoSidedState.ops, coordinates: createCoordinateStore({ db: twoSidedState.db, now: () => EPOCH }),
+    store: twoSidedState.store, chain, admission: { binding, currentLocal: () => ({ ...LOCAL }) },
+    passiveOnly: true, dacsProtocol: { twoSidedVet }, now: () => EPOCH,
+  });
+  const passive = await purchaseService(state, chain, { passiveOnly: true });
+  const twoSidedPassive = await purchaseService(twoSidedState, chain, { passiveOnly: true, protocol: twoSidedProtocol });
+  const active = await purchaseService(state, chain, { feeCeilingOs: PAID_WRITE_FEE_CEILING_OS });
+  const ordinaryMembers = ownFunctionMembers(passive);
+  const twoSidedMembers = ownFunctionMembers(twoSidedPassive);
+  const union = [...new Set([...ordinaryMembers, ...twoSidedMembers])].sort();
   assert.ok(Object.isFrozen(READBACK_PASSIVE_METHODS));
-  assert.deepEqual([...READBACK_PASSIVE_METHODS].sort(), ownFunctionMembers(passive));
+  assert.deepEqual([...READBACK_PASSIVE_METHODS].sort(), union);
   assert.ok(READBACK_PASSIVE_METHODS.includes('nativePaymentLaneRead'));
-  const activeOnly = ownFunctionMembers(active).filter((name) => !ownFunctionMembers(passive).includes(name));
-  assert.ok(activeOnly.includes('prepare') && activeOnly.includes('reportWalletResult'));
-  assert.deepEqual(READBACK_PASSIVE_METHODS.filter((name) => activeOnly.includes(name)), []);
+  assert.ok(twoSidedMembers.includes('readApprovalPrompt') && twoSidedMembers.includes('readSavedDelivery'));
+  assert.ok(!ordinaryMembers.includes('readApprovalPrompt') && !ordinaryMembers.includes('readSavedDelivery'));
+  const ordinaryActiveOnly = ownFunctionMembers(active).filter((name) => !ordinaryMembers.includes(name));
+  const twoSidedActiveOnly = ownFunctionMembers(active).filter((name) => !twoSidedMembers.includes(name));
+  assert.ok(ordinaryActiveOnly.includes('prepare') && ordinaryActiveOnly.includes('reportWalletResult'));
+  assert.ok(twoSidedActiveOnly.includes('prepare') && twoSidedActiveOnly.includes('reportWalletResult'));
+  assert.deepEqual(ordinaryMembers.filter((name) => ordinaryActiveOnly.includes(name)), []);
+  assert.deepEqual(twoSidedMembers.filter((name) => twoSidedActiveOnly.includes(name)), []);
+  assert.deepEqual(READBACK_PASSIVE_METHODS.filter((name) => ownFunctionMembers(active).filter((m) => !union.includes(m)).includes(name)), []);
 });
 
 test('regression coverage: a wrong token, account or operation refuses before a passive read, and the original tuple reaches the injected reader', async (t) => {
@@ -613,7 +646,7 @@ async function composedBuyer(t, { stateDir, overrides = {}, now = () => T0, cloc
   const latch = createRunLatch(), terminal = answeringTerminal();
   const approval = createTerminalApproval({ input: terminal.input, output: terminal.output, latch });
   const buyer = await composeTestnetBuyer({ stateDir: dir, mode: 'buy', rpcUrl: OWNER_ENDPOINT, transportAuthority: OWNER_AUTHORITY,
-    keystorePath: keystore, passphrase: PASSPHRASE, buyerAddress, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, latch, approval, clock, now,
+    keystorePath: keystore, passphrase: PASSPHRASE, buyerAddress, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, paymentInclusionMarginMs: 180_000, latch, approval, clock, now,
     fetchImpl: node.fetch, directoryOrigin: DIRECTORY_ORIGIN, purchasePolicy: policy, sellerEnrollmentFile: enrollmentFile,
     selection: SELECTION, ...overrides });
   t.after(() => buyer.close());
@@ -622,8 +655,14 @@ async function composedBuyer(t, { stateDir, overrides = {}, now = () => T0, cloc
 
 function openReadbackFor(world, { keystore = world.keystore, clock = manualClock(1_000), now = () => READBACK_NOW } = {}) {
   return openBuyerReadback({ stateDir: world.dir, validatedPolicy: world.policy, keystorePath: keystore, passphrase: PASSPHRASE,
-    buyerAddress: world.buyerAddress, rpcUrl: OWNER_ENDPOINT, transportAuthority: OWNER_AUTHORITY, sellerEnrollmentFile: world.enrollmentFile,
+    buyerAddress: world.buyerAddress, rpcUrl: OWNER_ENDPOINT, transportAuthority: OWNER_AUTHORITY,
     fetchImpl: world.node.fetch, clock, now });
+}
+
+function savedTerms(world, preparedAt, payee = SELLER.address) {
+  const protocol = { jobId: '01' + 'A'.repeat(24), wireProfile: { ...PROFILE } };
+  return { network: DOMAIN.network, protocol, domain: { ...DOMAIN }, buyer: { accountId: world.buyer.accountId, wallet: world.buyerAddress },
+    seller: { claim: SELLER.claim, payee }, price: { amountOs: PRICE_OS }, preparedAt };
 }
 
 // One prepared-only purchase row in the state directory the composed buyer wrote, authenticated by its persisted secret.
@@ -634,14 +673,13 @@ async function seedPreparedPurchase(world, { preparedAt = new Date(READBACK_NOW)
   const token = createHmac('sha256', secret).update(`dacs-handoff:${SEED_OPERATION_ID}`).digest('base64url');
   const tokenHash = createHash('sha256').update(`dacs-handoff-hash:${token}`).digest('hex');
   const accountId = `local:${world.buyerAddress}`, at = new Date(READBACK_NOW).toISOString();
-  const terms = { domain: { ...DOMAIN }, buyer: { accountId, wallet: world.buyerAddress }, seller: { claim: SELLER.claim, payee: SELLER.address },
-    price: { amountOs: PRICE_OS }, ...(preparedAt === undefined ? {} : { preparedAt }) };
+  const terms = savedTerms(world, preparedAt), { jobId } = terms.protocol;
   db.prepare('INSERT OR IGNORE INTO accounts (id, auth_issuer, auth_subject, created_at) VALUES (?, ?, ?, ?)')
     .run(accountId, 'local-wallet', world.buyerAddress, at);
   db.prepare(`INSERT INTO operations (id, account_id, kind, idempotency_key, request_hash, status, subject_id, terms, terms_hash, state,
       handoff_token_hash, expires_at, created_at, updated_at, handoff_expires_at, job_id)
-    VALUES (?, ?, 'purchase', 'TEST-seed-key', 'TEST-request-hash', 'agreement_pending', NULL, ?, 'TEST-terms-hash', '{}', ?, ?, ?, ?, ?, NULL)`)
-    .run(SEED_OPERATION_ID, accountId, JSON.stringify(terms), tokenHash, new Date(READBACK_NOW + 3_600_000).toISOString(), at, at, new Date(READBACK_NOW + 900_000).toISOString());
+    VALUES (?, ?, 'purchase', 'TEST-seed-key', 'TEST-request-hash', 'agreement_pending', NULL, ?, ?, '{"protocol":{"stage":"identity"}}', ?, ?, ?, ?, ?, ?)`)
+    .run(SEED_OPERATION_ID, accountId, JSON.stringify(terms), contentHash(terms), tokenHash, new Date(READBACK_NOW + 3_600_000).toISOString(), at, at, new Date(READBACK_NOW + 900_000).toISOString(), jobId);
   db.close();
   return { accountId, operationId: SEED_OPERATION_ID, token };
 }
@@ -651,7 +689,7 @@ async function setPreparedAt(world, value) {
   const row = db.prepare('SELECT terms FROM operations WHERE id = ?').get(SEED_OPERATION_ID);
   const terms = JSON.parse(row.terms);
   if (value === undefined) delete terms.preparedAt; else terms.preparedAt = value;
-  db.prepare('UPDATE operations SET terms = ? WHERE id = ?').run(JSON.stringify(terms), SEED_OPERATION_ID);
+  db.prepare('UPDATE operations SET terms = ?, terms_hash = ? WHERE id = ?').run(JSON.stringify(terms), contentHash(terms), SEED_OPERATION_ID);
   db.close();
 }
 
@@ -757,6 +795,17 @@ test('a fractional run clock stays out of the epoch stamps while a fractional ep
   for (const [name, now] of [['fractional', () => 5_000.5], ['zero', () => 0], ['negative', () => -1]]) {
     const dir = await stateRoot(t);
     await assert.rejects(composedBuyer(t, { stateDir: dir, overrides: { now } }), withCode('invalid_clock'), name);
+    await assert.rejects(fs.stat(join(dir, 'handoff-secret')), /ENOENT/, `${name}: no secret`);
+    await assert.rejects(fs.stat(join(dir, 'purchases.sqlite')), /ENOENT/, `${name}: no database`);
+    await assert.rejects(fs.stat(join(dir, 'wallet-journal.sqlite')), /ENOENT/, `${name}: no journal`);
+  }
+});
+
+test('an out-of-range paymentInclusionMarginMs refuses with payment_margin_unmeasured before any state opens', async (t) => {
+  for (const [name, paymentInclusionMarginMs] of [['zero', 0], ['upper bound', 420_000], ['fractional', 180_000.5], ['string', '180000']]) {
+    const dir = await stateRoot(t);
+    await assert.rejects(composedBuyer(t, { stateDir: dir, overrides: { paymentInclusionMarginMs } }),
+      (error) => error?.code === 'payment_margin_unmeasured' && /measured.*composeTestnetBuyer/i.test(error.message), name);
     await assert.rejects(fs.stat(join(dir, 'handoff-secret')), /ENOENT/, `${name}: no secret`);
     await assert.rejects(fs.stat(join(dir, 'purchases.sqlite')), /ENOENT/, `${name}: no database`);
     await assert.rejects(fs.stat(join(dir, 'wallet-journal.sqlite')), /ENOENT/, `${name}: no journal`);
@@ -903,28 +952,34 @@ test('a prepared-only purchase reads back through the real passive service with 
   assert.equal(JSON.stringify(answer).includes('buyer_access_closed'), false);
 });
 
+function paidTransfer(world) {
+  const payload = buildNativeTransferPayload({ from: world.buyer.walletAddress, to: PAYEE, amountOs: PRICE_OS,
+    nonce: world.node.nonce + 1, timestamp: T0, encoding: 'os-string' });
+  return { method: 'sendTransaction', params: [payload] };
+}
+
 test('the composed buyer paid wallet signs and sends one exactly agreed native transfer', async (t) => {
-  const { buildNativeTransferPayload, payloadHash } = await import('../../packages/dacs-client/src/dacs/wallet-transactions.mjs');
   const world = await composedBuyer(t);
-  const transfer = () => ({ method: 'sendTransaction', params: [buildNativeTransferPayload({ from: world.buyer.walletAddress, to: PAYEE, amountOs: PRICE_OS,
-    nonce: world.node.nonce + 1, timestamp: T0, encoding: 'os-string' })] });
-  assert.equal((await world.buyer.wallet.request(transfer())).error.code, 'paid_amount_mismatch');
-  assert.equal((await world.buyer.wallet.request(transfer(), { agreedAmountOs: '1' })).error.code, 'paid_amount_mismatch');
+  assert.equal((await world.buyer.wallet.request(paidTransfer(world))).error.code, 'paid_amount_mismatch');
+  assert.equal((await world.buyer.wallet.request(paidTransfer(world), { agreedAmountOs: '1' })).error.code, 'paid_amount_mismatch');
   assert.equal(world.terminal.prompts.length, 0, 'a mismatched amount prompts for nothing');
   const before = signedOrSent(world.node);
-  const missing = await world.buyer.wallet.request(transfer(), { agreedAmountOs: PRICE_OS });
+  const request = paidTransfer(world), payload = request.params[0];
+  await timeForPayment(journalOf(world.buyer.protocol), payload);
+  const missing = await world.buyer.wallet.request(request, { agreedAmountOs: PRICE_OS });
   assert.equal(missing.success, false, JSON.stringify(missing));
   assert.equal(missing.error.code, 'approval_unreadable');
   assert.deepEqual(signedOrSent(world.node), before);
-  const request = transfer(), payload = request.params[0], expiresAt = new Date(T0 + 3_600_000).toISOString(), at = new Date(T0).toISOString();
+  const expiresAt = new Date(T0 + 3_600_000).toISOString(), at = new Date(T0).toISOString();
+  const terms = { ...savedTerms(world, at, PAYEE), approvalExpiresAt: expiresAt };
   const db = new DatabaseSync(join(world.dir, 'purchases.sqlite'));
   db.exec('PRAGMA synchronous = EXTRA');
   db.prepare('INSERT OR IGNORE INTO accounts (id, auth_issuer, auth_subject, created_at) VALUES (?, ?, ?, ?)')
     .run(world.buyer.accountId, 'local-wallet', world.buyer.walletAddress, at);
   db.prepare(`INSERT INTO operations (id, account_id, kind, idempotency_key, request_hash, status, subject_id, terms, terms_hash, state,
       handoff_token_hash, expires_at, created_at, updated_at, handoff_expires_at, job_id)
-    VALUES (?, ?, 'purchase', 'TEST-pay-key', 'TEST-pay-req', 'payment_handoff', NULL, ?, 'TEST-pay-terms', '{}', 'TEST-pay-tok', ?, ?, ?, ?, NULL)`)
-    .run(SEED_OPERATION_ID, world.buyer.accountId, JSON.stringify({ approvalExpiresAt: expiresAt }), expiresAt, at, at, expiresAt);
+    VALUES (?, ?, 'purchase', 'TEST-pay-key', 'TEST-pay-req', 'payment_handoff', NULL, ?, ?, '{"protocol":{"stage":"seller-committed"}}', 'TEST-pay-tok', ?, ?, ?, ?, ?)`)
+    .run(SEED_OPERATION_ID, world.buyer.accountId, JSON.stringify(terms), contentHash(terms), expiresAt, at, at, expiresAt, terms.protocol.jobId);
   db.prepare(`INSERT INTO write_coordinates (operation_id, kind, network, from_address, nonce_fence, expected_nonce, target, amount_os, payload, payload_hash, saved_at)
     VALUES (?, 'dem-transfer', 'testnet', ?, ?, ?, ?, ?, ?, ?, ?)`)
     .run(SEED_OPERATION_ID, world.buyer.walletAddress, world.node.nonce, world.node.nonce + 1, PAYEE, PRICE_OS, JSON.stringify(payload), payloadHash(payload), at);
@@ -980,8 +1035,9 @@ test('the buyer passive service exposes only the passive readers and opens witho
   await fs.rename(world.keystore, moved);
   try {
     const passive = world.buyer.openPassiveService();
-    assert.deepEqual(ownFunctionMembers(passive).sort(), [...READBACK_PASSIVE_METHODS].sort());
-    assert.ok(READBACK_PASSIVE_METHODS.every((name) => typeof passive[name] === 'function'));
+    const ordinary = ['nativePaymentLaneRead', 'planRunning', 'portalEvidence', 'portalOperation', 'status', 'verifyDeal', 'verifyDealPassive'];
+    assert.deepEqual(ownFunctionMembers(passive), ordinary);
+    assert.ok(ordinary.every((name) => typeof passive[name] === 'function'));
   } finally {
     await fs.rename(moved, world.keystore);
   }
@@ -1014,6 +1070,7 @@ test('closing the composed buyer locks its wallet, stops every member and a late
   assert.equal(world.node.calls.length, calls);
   assert.throws(() => world.buyer.openPassiveService(), withCode('buyer_passive_closed'));
   await world.buyer.close();
+  await fs.rm(world.enrollmentFile);
 
   const seeded = await seedPreparedPurchase(world);
   const opened = await openReadbackFor(world);
@@ -1076,7 +1133,7 @@ test('a state directory with a tableless or empty purchase database opens for a 
   const enrollmentFile = await writeEnrollment(await stateRoot(t), { entries: [] });
   const buyer = await composeTestnetBuyer({ stateDir: tablelessDir, mode: 'resume', rpcUrl: OWNER_ENDPOINT, transportAuthority: OWNER_AUTHORITY,
     keystorePath: keystoreDir(t).file(), passphrase: PASSPHRASE, buyerAddress: await addressOfFixture(t),
-    feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, latch: createRunLatch(), approval: { approve: async () => false },
+    feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, paymentInclusionMarginMs: 180_000, latch: createRunLatch(), approval: { approve: async () => false },
     clock: manualClock(10_000), now: () => T0, fetchImpl: scriptedNode().fetch, directoryOrigin: DIRECTORY_ORIGIN,
     purchasePolicy: policy, sellerEnrollmentFile: enrollmentFile, selection: SELECTION });
   await buyer.close();
@@ -1092,9 +1149,13 @@ test('a state directory with a tableless or empty purchase database opens for a 
 });
 
 test('resume initializes purchase schema after zero or any partial subset of schema statements and refuses unknown, non-prefix or corrupt stores', async (t) => {
-  const { PURCHASE_STATE_SCHEMA } = await import('@kynesyslabs/dacs-client');
-  const statements = PURCHASE_STATE_SCHEMA.split(';').map((s) => s.trim()).filter(Boolean);
-  assert.equal(statements.length, 12);
+  const { PURCHASE_STATE_SCHEMA, TWO_SIDED_PURCHASE_SCHEMA } = await import('@kynesyslabs/dacs-client');
+  const split = (sql) => sql.split(';').map((s) => s.trim()).filter(Boolean);
+  assert.equal(split(PURCHASE_STATE_SCHEMA).length, 12);
+  // The first twelve statements of a two-sided store are the ordinary ones, so each prefix of either kind is opened here.
+  const statements = split(TWO_SIDED_PURCHASE_SCHEMA);
+  assert.equal(statements.findIndex(sql => sql.includes('CREATE TABLE IF NOT EXISTS directed_vet_rows')), 12);
+  assert.equal(statements.length, 22);
   const policy = validatePurchasePolicy({ ...POLICY_CONFIG });
   for (let count = 0; count <= statements.length; count += 1) {
     const dir = await stateRoot(t);
@@ -1111,7 +1172,11 @@ test('resume initializes purchase schema after zero or any partial subset of sch
         assert.ok(tables.includes(required), `prefix ${count} created ${required}`);
       }
       const indexes = state.db.prepare("SELECT name FROM main.sqlite_schema WHERE type = 'index' AND name NOT LIKE 'sqlite_%'").all().map((row) => row.name);
-      assert.equal(indexes.length, 5, `prefix ${count} created all schema indexes`);
+      assert.equal(indexes.filter(name => !name.startsWith('identity_')).length, 5);
+      if (count <= 12) {
+        assert.equal(tables.length, 7, `prefix ${count} created only the ordinary tables`);
+        assert.equal(indexes.length, 5, `prefix ${count} created only the ordinary indexes`);
+      }
     } finally {
       state.close();
     }
@@ -1199,4 +1264,26 @@ test('an empty purchase store is refused without modifying the wallet journal wh
   const cleanState = await openBuyerState({ stateDir: cleanDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH });
   assert.equal(cleanState.emptyPurchase, true);
   cleanState.close();
+});
+
+test('the composed buyer refuses a transfer without handoff time before reading the approval', async (t) => {
+  const world = await composedBuyer(t), before = signedOrSent(world.node), request = paidTransfer(world);
+  const refused = async () => {
+    const result = await world.buyer.wallet.request(request, { agreedAmountOs: PRICE_OS });
+    assert.equal(result.success, false);
+    assert.deepEqual(signedOrSent(world.node), before);
+    return result.error.code;
+  };
+  // The payment clock belongs to two-sided orders. Without one the wallet answers as in Phase 0.
+  assert.equal(await refused(), 'approval_unreadable');
+  await seedPreparedPurchase(world);
+  const db = new DatabaseSync(join(world.dir, 'purchases.sqlite'));
+  try {
+    const { terms: text } = db.prepare('SELECT terms FROM operations WHERE id = ?').get(SEED_OPERATION_ID), terms = JSON.parse(text);
+    terms.protocol.partyCheck = 'two-sided';
+    db.prepare("UPDATE operations SET status = 'payment_handoff', terms = ?, terms_hash = ? WHERE id = ?").run(JSON.stringify(terms), contentHash(terms), SEED_OPERATION_ID);
+    createCoordinateStore({ db }).save({ operationId: SEED_OPERATION_ID, kind: 'dem-transfer', network: DOMAIN.network, from: world.buyer.walletAddress,
+      nonceFence: world.node.nonce, expectedNonce: world.node.nonce + 1, target: PAYEE, amountOs: PRICE_OS, payload: request.params[0] });
+  } finally { db.close(); }
+  assert.equal(await refused(), 'pay_time_over');
 });

@@ -19,6 +19,7 @@ import {
   isComponentSignature,
   isDeliverableSpec,
   isPhaseStep,
+  isSettlementEvidence,
   signComponentArtifact,
   type BuildComponentSignatureOptions,
 } from "../artifacts/index.js";
@@ -28,6 +29,8 @@ import {
   sha256Hex,
 } from "../canonical/index.js";
 import { signedBytes, type DomainSeparator } from "../crypto/index.js";
+import { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
+import { phaseOneWire } from "../wire/revision.js";
 import { finalityCommitmentAddress } from "../negotiate/commitment.js";
 import { deliveryBlockIsInOrder, deliveryReadsAgree, paymentTimeIsInOrder } from "./deliveryBlockOrder.js";
 import {
@@ -764,6 +767,33 @@ const indeterminate = (
   reasons: string[],
   options: Omit<Extract<SellerFulfilmentInternalResult, { decision: "indeterminate" }>, "decision" | "code" | "reasons">,
 ): SellerFulfilmentInternalResult => ({ decision: "indeterminate", code, reasons, ...options });
+
+/** Why a paid order with an unused permit stays open when its entitlement is over: a fresh one completes it. */
+const ACCESS_TERM_PASSED = "the access term passed while waiting";
+const ACCESS_TERM_PASSED_CODE = "access-term-passed-while-waiting";
+const ACCESS_START_IN_FUTURE = {
+  status: "indeterminate",
+  code: "access-start-in-future",
+  reason: "the access term starts after the current clock",
+} as const;
+/** The signed reason when the kept entitlement is over and the reconciler proved that nothing was sent. */
+export const ACCESS_TERM_UNSENT = "the access term ended before anything was sent";
+
+/** When the term of an entitlement ends; undefined for every other delivery and for a term that can't be read. */
+export function accessTermEnd(artifact: unknown): number | undefined {
+  if (!isRecord(artifact) || artifact.kind !== "deliver-entitlement" ||
+      !isRecord(artifact.cleartextPayload)) return undefined;
+  const { endsAt } = artifact.cleartextPayload;
+  return isSafeUint(endsAt) ? endsAt : undefined;
+}
+
+/** The code of an undecided delivery check. Some callers keep only the code, so it names the case. */
+const undecidedCode = (reason: string, otherwise: string): string =>
+  reason === ACCESS_TERM_PASSED
+    ? ACCESS_TERM_PASSED_CODE
+    : reason.includes("confidentiality downgrade")
+      ? "delivery-confidentiality-downgrade"
+      : otherwise;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
@@ -1851,6 +1881,11 @@ async function verifyReceipt(
   };
 }
 
+type DeliveryCheckProblem = { status: "invalid" | "indeterminate"; reason: string; code?: string };
+const ENTITLEMENT_MISMATCH = {
+  status: "invalid", reason: "entitlement is not bound to its parties and DeliverableSpec",
+} as const;
+
 async function validateEntitlement(
   payload: unknown,
   agreement: SellerFulfilmentAgreement,
@@ -1858,7 +1893,9 @@ async function validateEntitlement(
   observedAt: number,
   minimumStartsAt: number,
   deps: SellerFulfilmentDeps,
-): Promise<{ status: "ok"; hash: string } | { status: "invalid" | "indeterminate"; reason: string }> {
+  mode: "prepared" | "resolved",
+  paymentObservedAt?: number,
+): Promise<{ status: "ok"; hash: string } | DeliveryCheckProblem> {
   if (!isRecord(payload)) return { status: "invalid", reason: "entitlement payload must be an object" };
   const startsAt = payload.startsAt;
   const endsAt = payload.endsAt;
@@ -1872,9 +1909,13 @@ async function validateEntitlement(
       payload.grantee !== agreement.buyer.primaryClaim ||
       payload.grantor !== agreement.seller.primaryClaim ||
       !isSafeUint(startsAt) || !isSafeUint(endsAt) ||
-      endsAt - startsAt !== spec.durationSec * 1_000 || startsAt < minimumStartsAt ||
-      startsAt > observedAt ||
-      endsAt <= observedAt || payload.renewable !== spec.renewable ||
+      endsAt - startsAt !== spec.durationSec * 1_000 ||
+      // TP-1 refuses every term that is not running. Phase 1 names the case below and keeps the order open.
+      (phaseOneWire
+        ? startsAt < (paymentObservedAt ?? minimumStartsAt) ||
+          (mode === "prepared" && paymentObservedAt === undefined && startsAt > observedAt)
+        : startsAt < minimumStartsAt || startsAt > observedAt || endsAt <= observedAt) ||
+      payload.renewable !== spec.renewable ||
       payload.renewalSeq !== 0 || !isComponentSignature(payload.signature) ||
       payload.signature.signer !== agreement.seller.primaryClaim ||
       !isRecord(payload.scope) ||
@@ -1885,9 +1926,11 @@ async function validateEntitlement(
           !Object.values(payload.scope.quotas).every((quota) =>
             typeof quota === "number" && Number.isFinite(quota)))) ||
       (payload.serviceEndpoint !== undefined && !isAbsoluteUrl(payload.serviceEndpoint))) {
-    return { status: "invalid", reason: "entitlement is not bound to its parties and DeliverableSpec" };
+    return ENTITLEMENT_MISMATCH;
   }
+  const outsideBounds = startsAt < minimumStartsAt || startsAt > observedAt;
   if (!deps.verifyEntitlementSignature) {
+    if (outsideBounds && !hasExactJcsView(payload)) return ENTITLEMENT_MISMATCH;
     return { status: "indeterminate", reason: "entitlement signature verifier is unavailable" };
   }
   let hash: string;
@@ -1895,6 +1938,7 @@ async function validateEntitlement(
     // CORE SIG-5: hash the complete raw record, including inert unknown fields.
     hash = singularSignatureContentHash(payload);
   } catch (error) {
+    if (outsideBounds) return ENTITLEMENT_MISMATCH;
     return { status: "invalid", reason: `entitlement signed scope is invalid: ${String(error)}` };
   }
   let verification: unknown;
@@ -1909,7 +1953,7 @@ async function validateEntitlement(
     verifierBytes = signedBytes(ENTITLEMENT_SEPARATOR, hash);
     verifierRecordBefore = canonicalize(verifierRecord);
     verifierSignatureBefore = canonicalize(verifierSignature);
-    const expectedBytes = verifierBytes.slice();
+    const expectedBytes = Uint8Array.from(verifierBytes);
     verification = structuredClone(await deps.verifyEntitlementSignature({
       record: verifierRecord,
       signedBytes: verifierBytes,
@@ -1926,10 +1970,26 @@ async function validateEntitlement(
   if (!validVerification(verification)) {
     return { status: "indeterminate", reason: "entitlement signature verifier returned a malformed disposition" };
   }
+  // Keep the signed failure reason stable when two checks disagree with the grant.
+  if (outsideBounds && verification.disposition === "invalid") return ENTITLEMENT_MISMATCH;
   if (verification.disposition !== "valid") {
     return {
       status: verification.disposition === "invalid" ? "invalid" : "indeterminate",
       reason: verification.reason,
+    };
+  }
+  // A fresh session can advance independently of the proven payment. A consumed permit retains both bounds.
+  if (startsAt < minimumStartsAt) {
+    return {
+      status: "indeterminate", code: "access-start-before-session-update",
+      reason: "the access term starts before the latest session update",
+    };
+  }
+  if (startsAt > observedAt) {
+    if (mode === "prepared") return ACCESS_START_IN_FUTURE;
+    return {
+      status: "indeterminate", code: "delivery-block-before-access-start",
+      reason: "the delivery block precedes the access term",
     };
   }
   return { status: "ok", hash };
@@ -2042,7 +2102,7 @@ async function validatePayloadAttestationRecord(
     signatureBytesInput = signedBytes(PAYLOAD_ATTESTATION_SEPARATOR, recordHash);
     signatureRecordBefore = canonicalize(signatureRecordInput);
     signatureEnvelopeBefore = canonicalize(signatureEnvelopeInput);
-    const expectedBytes = signatureBytesInput.slice();
+    const expectedBytes = Uint8Array.from(signatureBytesInput);
     signatureResult = structuredClone(await deps.verifyPayloadAttestationSignature({
       record: signatureRecordInput,
       signedBytes: signatureBytesInput,
@@ -2290,6 +2350,7 @@ async function validatePreparedArtifact(
   observedAt: number,
   minimumVerifiedAt: number,
   deps: SellerFulfilmentDeps,
+  paymentObservedAt?: number,
 ): Promise<
   | {
       status: "ok";
@@ -2299,7 +2360,7 @@ async function validatePreparedArtifact(
       payloadRecord?: SellerPayloadAttestationRecord;
       payloadRecordHash?: string;
     }
-  | { status: "invalid" | "indeterminate"; reason: string }
+  | DeliveryCheckProblem
 > {
   if (!isRecord(artifactValue) || artifactValue.kind !== phase) {
     return { status: "invalid", reason: "delivery candidate has a different phase kind" };
@@ -2415,8 +2476,15 @@ async function validatePreparedArtifact(
       observedAt,
       minimumVerifiedAt,
       deps,
+      mode,
+      paymentObservedAt,
     );
     if (entitlement.status !== "ok") return entitlement;
+    // Only an order with a permit gets here, so its payment is proven: a term that is over is no failure yet.
+    const endsAt = accessTermEnd(artifact);
+    if (mode === "prepared" && endsAt !== undefined && endsAt <= observedAt) {
+      return { status: "indeterminate", reason: ACCESS_TERM_PASSED };
+    }
     deliverableContentHash = entitlement.hash;
     anchoredHash = entitlement.hash;
   } else {
@@ -2487,7 +2555,7 @@ async function validateDeliveredArtifact(
   expectedArtifact?: SellerDeliveredArtifact,
 ): Promise<
   | { status: "ok"; deliverableContentHash: string; attestationRef?: SellerAttestationRef }
-  | { status: "invalid" | "indeterminate"; reason: string }
+  | DeliveryCheckProblem
 > {
   if (!isRecord(resolved) || !hasOnlyKeys(resolved, ["artifact", "anchorReceipt"]) ||
       !isRecord(resolved.artifact)) {
@@ -2528,6 +2596,15 @@ async function validateDeliveredArtifact(
     deps,
   );
   if (receipt.status !== "ok") return receipt;
+  const endsAt = accessTermEnd(resolved.artifact);
+  if (endsAt !== undefined && endsAt <= observedAt) {
+    // The exact entitlement did arrive, but too late to be used. The evidence's `observedAt` is its time.
+    return {
+      status: "invalid",
+      reason: "the delivery arrived late, at or after the end of its access term; " +
+        `its content hash is ${validated.deliverableContentHash}`,
+    };
+  }
   return {
     status: "ok",
     deliverableContentHash: validated.deliverableContentHash,
@@ -2542,16 +2619,20 @@ async function verifySignedEvidence(
   deps: SellerFulfilmentDeps,
 ): Promise<{ status: "ok" } | { status: "invalid" | "indeterminate"; reason: string }> {
   let input: Parameters<SellerFulfilmentDeps["verifyEvidenceSignature"]>[0];
+  const signing = phaseOneWire ? signingBytesFor(evidence, "SettlementEvidence", isSettlementEvidence) : undefined;
+  if (signing?.ok === false) {
+    return { status: "indeterminate", reason: `SettlementEvidence cannot be checked (${signing.error.code})` };
+  }
+  if (signing && signing.value.recordHash !== evidenceHash) {
+    return { status: "indeterminate", reason: "SettlementEvidence does not match its signed scope" };
+  }
   let evidenceBefore: string;
   let signatureBefore: string;
   let bytesBefore: string;
   try {
     input = {
       evidence: structuredClone(evidence),
-      signedBytes: signedBytes(
-        ARTIFACT_SEPARATORS.SettlementEvidence,
-        evidenceHash,
-      ),
+      signedBytes: signing?.value.bytes ?? signedBytes(ARTIFACT_SEPARATORS.SettlementEvidence, evidenceHash),
       signature: structuredClone(evidence.signature),
       expectedSigner,
     };
@@ -2699,7 +2780,7 @@ async function signAuditSourceCommitment(
       SELLER_FULFILMENT_AUDIT_SOURCE_COMMITMENT_SEPARATOR,
       auditSourceCommitmentHash(unsigned),
     );
-    expectedBytes = bytes.slice();
+    expectedBytes = Uint8Array.from(bytes);
     contextBefore = canonicalize(context);
   } catch (error) {
     return {
@@ -2775,6 +2856,12 @@ async function publishEvidence(
   let signedScopeCanonical: string;
   let evidenceHash: string;
   try {
+    if (phaseOneWire) {
+      const signature = { algorithm: evidenceSigner.algorithm, signer: evidenceSigner.signer, value: PLACEHOLDER_SIGNATURE_VALUE };
+      const input = signingBytesFor(evidence, "SettlementEvidence", (value) =>
+        isRecord(value) && isSettlementEvidence({ ...value, signature }));
+      if (!input.ok) throw new TypeError(`SettlementEvidence cannot be signed (${input.error.code})`);
+    }
     signed = await signComponentArtifact(
       evidence,
       ARTIFACT_SEPARATORS.SettlementEvidence,
@@ -3557,6 +3644,34 @@ async function runFulfilmentCoreInner(
   const retainedValidationFloor = retainedHandoff?.validationFloorAt ??
     minimumDeliveryTime;
 
+  /**
+   * The answer for an entitlement whose term has not begun or is over by now, asked right before a step that can't be undone.
+   * `endsAt` is there only when the clock says that the term is over. TP-1 doesn't ask the clock again here.
+   */
+  const accessTermStop = (
+    safeToRetryDelivery: boolean,
+  ): { stop: SellerFulfilmentInternalResult; endsAt?: number } | undefined => {
+    const endsAt = phaseOneWire ? accessTermEnd(preparedArtifact) : undefined;
+    if (preparedArtifact?.kind !== "deliver-entitlement" || endsAt === undefined) return undefined;
+    const { startsAt } = preparedArtifact.cleartextPayload as { startsAt: number };
+    const facts = { fulfilmentId: id, safeToRetryDelivery };
+    let now: number;
+    try {
+      now = deps.nowMs();
+    } catch (error) {
+      return { stop: indeterminate("clock-failed", [String(error)], facts) };
+    }
+    if (!isSafeUint(now)) {
+      return { stop: indeterminate("clock-invalid", ["clock must return non-negative unix milliseconds"], facts) };
+    }
+    if (now < startsAt) {
+      return { stop: indeterminate(ACCESS_START_IN_FUTURE.code, [ACCESS_START_IN_FUTURE.reason], facts) };
+    }
+    return endsAt <= now
+      ? { stop: indeterminate(ACCESS_TERM_PASSED_CODE, [ACCESS_TERM_PASSED], facts), endsAt }
+      : undefined;
+  };
+
   // Reconcile a consumed permit before re-running success-path candidate
   // verifiers. An exact durable failure must not be demoted by a later schema,
   // proof, or key-service outage. Complete/absent paths still revalidate every
@@ -3613,7 +3728,7 @@ async function runFulfilmentCoreInner(
         return indeterminate(
           validation.status === "invalid"
             ? "payment-permit-store-invalid"
-            : "delivery-preparation-indeterminate",
+            : validation.code ?? "delivery-preparation-indeterminate",
           [`retained fulfilment candidate is not valid: ${validation.reason}`],
           { fulfilmentId: id, safeToRetryDelivery: false },
         );
@@ -3776,6 +3891,7 @@ async function runFulfilmentCoreInner(
           preparationObservedAt,
           minimumDeliveryTime,
           deps,
+          authorization.evidenceInput.observedAt,
         );
         if (validation.status === "ok") {
           preparedArtifact = preparedDelivery.artifact as SellerDeliveredArtifact;
@@ -3789,9 +3905,7 @@ async function runFulfilmentCoreInner(
           }
         } else if (validation.status === "indeterminate") {
           return indeterminate(
-            validation.reason.includes("confidentiality downgrade")
-              ? "delivery-confidentiality-downgrade"
-              : "delivery-preparation-indeterminate",
+            validation.code ?? undecidedCode(validation.reason, "delivery-preparation-indeterminate"),
             [validation.reason],
             { fulfilmentId: id, safeToRetryDelivery: true },
           );
@@ -3914,6 +4028,9 @@ async function runFulfilmentCoreInner(
         "permit consumption requires an exact durable handoff",
       ], { fulfilmentId: id, safeToRetryDelivery: true });
     }
+    // A verifier or signer may have taken long. An unused permit still takes a fresh entitlement.
+    const ended = accessTermStop(true);
+    if (ended) return ended.stop;
     let consumed: Awaited<ReturnType<SellerFulfilmentReceiptStore["consumePermit"]>>;
     try {
       consumed = await deps.receiptStore.consumePermit(
@@ -4117,8 +4234,29 @@ async function runFulfilmentCoreInner(
         }
       }
     }
+    // The reconciler proved that nothing was sent yet, so this touches no delivery that is on its way.
+    const ended = reconciliation.status === "absent" ? accessTermStop(false) : undefined;
+    if (ended) {
+      if (ended.endsAt === undefined) return ended.stop;
+      // Only a proof that is asked for after the end closes the order. The end itself is the time of the
+      // failure, so that every later run gives the same evidence.
+      const afterEnd = await reconcile(deps, {
+        fulfilmentId: id,
+        jobId: agreement.jobId,
+        phaseIndex: request.deliveryPhaseIndex,
+        phase,
+      });
+      if (afterEnd.status !== "absent" && afterEnd.status !== "failed") {
+        return indeterminate("delivery-reconciliation-pending", [
+          afterEnd.status === "complete" ? "a delivery appeared after its access term ended" : afterEnd.reason,
+        ], { fulfilmentId: id, safeToRetryDelivery: false, recovery: { action: "reconcile-delivery" } });
+      }
+      reconciliation = afterEnd.status === "failed"
+        ? afterEnd
+        : { status: "failed", reason: ACCESS_TERM_UNSENT, observedAt: ended.endsAt };
+    }
     if (reconciliation.status === "failed") {
-      // Preparation/record publication failed conclusively; no deliverable was submitted.
+      // Preparation/record publication failed conclusively, or the access term ended; no deliverable was submitted.
     } else {
     let submission: SellerDeliverySubmission;
     const submissionInput = {
@@ -4426,9 +4564,7 @@ async function runFulfilmentCoreInner(
         };
       } else if (validated.status === "indeterminate") {
         return indeterminate(
-          validated.reason.includes("confidentiality downgrade")
-            ? "delivery-confidentiality-downgrade"
-            : "delivery-verification-indeterminate",
+          validated.code ?? undecidedCode(validated.reason, "delivery-verification-indeterminate"),
           [validated.reason],
           {
             fulfilmentId: id,

@@ -3,8 +3,8 @@
 // transport store, under its state lock. Only the key's claim leaves this module; no seed, key or signer does.
 // Every write and every signature runs under the host's lease: the host holds its state lock, has not begun to close and sees no
 // KILL or stop request. Reads stay available under KILL and refuse only once the host begins to close or the lock is lost.
-// Nothing here retires or deletes a key: with no authenticated proof that a purchase is over, the sweep keeps every key and
-// records one report per job saying so.
+// The sweep keeps every key and records one report per job. Reservations reclaim expired two-sided sessions only when their begin
+// is at least three hours old and the job has never had a challenge.
 // Over that custody's handle, `sellerSessionStore` keeps the session routes' request-ID answer rows, the begin row that holds a
 // job, the single use of each bootstrap challenge nonce, and a bounded number of short-lived refusal rows. `sellerCapabilityStore`
 // (in seller-delegated-capabilities.mjs) mints the identity route's capability over the same rows.
@@ -13,6 +13,8 @@ import { canonicalize, isCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_LIMITS, isWirePayload, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { addressForClaim, claimForAddress, decodeSignature } from './demos-claims.mjs';
+import { twoSidedChallenge } from './seller-challenge-ledger.mjs';
+import { twoSidedProfile } from './session-admission.mjs';
 import { deepFreeze } from '../util/plain-values.mjs';
 import { SELLER_CONTEXT_SCOPE_KEYS, SellerTransportError, sellerContextScopeHash, sellerStoreInternals } from './seller-transport-auth.mjs';
 
@@ -321,11 +323,14 @@ const REFUSAL_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 const MAX_REFUSAL_MESSAGE_BYTES = 512;
 // How long a refusal row replays by its request ID, and how old a reserved row that was never staged gets before it is deleted.
 const REFUSAL_RETENTION_MS = 600_000;
+const UNSTARTED_RETENTION_MS = 10_800_000;
+const UNSTARTED_PER_PASS = 20;
 // Unexpired refusal rows allowed per job (the rows with no job count as one job) and per seller.
 const REFUSALS_PER_JOB = 16;
 const REFUSALS_PER_SELLER = 4096;
 // The fixed, nonsecret text stored with each code a session route may stage as a refusal; no other code or text is stored.
 const REFUSAL_MESSAGES = Object.freeze({
+  unsupported: 'This kind of identity presentation is not supported. The supported kind is per-claim.',
   context_scope_invalid: 'The context scope is not acceptable.',
   context_generated_at: 'The context scope time is outside the allowed window.',
   peer_context_mismatch: 'The identity was not presented by the session buyer.',
@@ -351,12 +356,23 @@ const SESSION_STORE_TABLES = `CREATE TABLE IF NOT EXISTS seller_delegated_answer
   CREATE TABLE IF NOT EXISTS seller_delegated_challenge_use (jobId TEXT NOT NULL, nonce TEXT NOT NULL, seller TEXT NOT NULL, buyer TEXT NOT NULL, claim TEXT NOT NULL,
     contextScopeHash TEXT NOT NULL, nonceExpiresAt INTEGER NOT NULL, bootstrapRequestId TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('issued', 'consumed')),
     consumedBy TEXT, revision INTEGER NOT NULL CHECK (revision >= 1), PRIMARY KEY (jobId, nonce));
+  CREATE TABLE IF NOT EXISTS seller_replies (jobId TEXT PRIMARY KEY, requestId TEXT NOT NULL, requestHash TEXT NOT NULL, status INTEGER NOT NULL, body TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS seller_delegated_capabilities (capabilityDigest TEXT PRIMARY KEY, jobId TEXT NOT NULL, nonce TEXT NOT NULL,
     generation INTEGER NOT NULL CHECK (generation >= 1), expiresAt INTEGER NOT NULL, endpoint TEXT NOT NULL, agreementHash TEXT, presentationBytes BLOB NOT NULL,
     sealedCiphertext BLOB NOT NULL, sealedNonce BLOB NOT NULL, delegationHash TEXT NOT NULL, delegation_expires_at INTEGER NOT NULL, scope TEXT NOT NULL,
     revision INTEGER NOT NULL CHECK (revision >= 1), UNIQUE (jobId, nonce));`;
 // An answer row; an identity row also carries its capability's generation, expiry and sealed answer.
-const ANSWER_ROW_SQL = `SELECT a.*, c.generation AS capability_generation, c.expiresAt AS capability_expires_at, c.sealedCiphertext, c.sealedNonce
+// The buyer's begin proof lasts to the scope end. Each bootstrap for that claim also bounds a repeat.
+const ANSWER_ROW_SQL = `SELECT a.*, c.generation AS capability_generation, c.expiresAt AS capability_expires_at, c.sealedCiphertext, c.sealedNonce,
+    CASE WHEN a.route = '${ROUTES.begin}' THEN (
+      SELECT CASE WHEN count(*) = 0 THEN a.scope_expires_at ELSE min(CASE WHEN b.route = '${ROUTES.bootstrap}' AND b.scopeHash = a.scopeHash
+        AND b.claim = a.claim AND b.jobId = a.jobId AND b.buyer = a.buyer AND b.outcome = 'success'
+        AND b.nonce = u.nonce AND r.scopeHash = b.scopeHash AND r.buyer = b.buyer AND r.outcome = 'success'
+        AND typeof(r.delegation_expires_at) = 'integer' THEN r.delegation_expires_at ELSE 0 END) END
+      FROM seller_delegated_challenge_use u LEFT JOIN seller_delegated_answers b ON b.seller = u.seller AND b.requestId = u.bootstrapRequestId
+      LEFT JOIN seller_delegated_answers r ON r.seller = b.seller AND r.jobId = b.jobId AND r.claim = b.claim AND r.route = b.route AND r.nonce = b.nonce
+      WHERE u.jobId = a.jobId AND u.seller = a.seller AND u.claim = a.claim
+    ) ELSE a.delegation_expires_at END AS permission_end
   FROM seller_delegated_answers a LEFT JOIN seller_delegated_capabilities c ON a.route = '${ROUTES.identity}' AND c.jobId = a.jobId AND c.nonce = a.nonce
   WHERE a.seller = ? AND a.requestId = ?`;
 const HOLDING_BEGIN_SQL = `SELECT * FROM seller_delegated_answers WHERE seller = ? AND jobId = ? AND route = '${ROUTES.begin}' AND job_hold = 1`;
@@ -421,7 +437,9 @@ function answerView(row) {
   const staged = row.state !== 'reserved', request = staged ? storedJson(row.request) : null;
   if (!ANSWER_STATES.includes(row.state) || (row.state === 'completed') !== (row.proofHeader !== null) || (staged && (!(row.bodyBytes instanceof Uint8Array)
     || row.bodyBytes.byteLength > DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes || !uint(row.status) || projectionProblem(row, row.route, request)))) rowInvalid();
+  if (row.scope !== null && (storedJson(row.scope).expiresAt !== row.scope_expires_at || sha256Hex(row.scope) !== row.scopeHash)) rowInvalid();
   return Object.freeze({ requestId: row.requestId, route: row.route, bodyHash: row.bodyHash, state: row.state, outcome: row.outcome, status: row.status,
+    scopeExpiresAt: row.scope === null ? null : row.scope_expires_at, permissionExpiresAt: row.permission_end,
     bodyBytes: staged ? Buffer.from(row.bodyBytes) : null, request: request === null ? null : deepFreeze(request), revision: row.revision, proofHeader: row.proofHeader });
 }
 
@@ -449,8 +467,11 @@ function sealedAnswerView(open, row) {
  *   reserves a session request ID, or returns its existing row; the answer is the `readAnswerRow` view, whose `state` says which.
  *   A different begin ID for a job whose begin row holds it is refused; a held begin is released once its `scope.expiresAt` passes.
  *   Like `stageBeginAnswer`, it first deletes the seller's expired refusal rows and its reserved rows older than 600 s.
+ *   Each pass also removes up to 20 successful two-sided begins at least three hours old, with their keys and retirement reports.
+ *   The scope must have expired, the job must have no challenge use, and the live generation-zero key must match the
+ *   job, seller, buyer, claim and scope expiry.
  * - `readAnswerRow({ seller, requestId, lease })`: null or the frozen
- *   `{ requestId, route, bodyHash, state, outcome, status, bodyBytes, request, revision, proofHeader }`. An identity answer is held
+ *   `{ requestId, route, bodyHash, state, outcome, status, bodyBytes, request, revision, proofHeader, scopeExpiresAt, permissionExpiresAt }`. An identity answer is held
  *   sealed with its capability; this read and `completeAnswerRow` return an opened copy, and a sealed answer that does not open
  *   throws `seller_session_row_invalid`.
  * - `completeAnswerRow({ tx, seller, requestId, expectedRevision, proofHeader, lease })`, inside the handle's transaction: completes an
@@ -462,9 +483,9 @@ function sealedAnswerView(open, row) {
  *   `{ sessionNonce, expiresAt, request }` with the earlier of the nonce and delegation expiries.
  * - `readFrozenBegin({ seller, jobId, claim, scope?, challengeScope?, lease })`: null or the holding begin row's frozen
  *   `{ requestId, route, bodyHash, scope, scopeHash, challengeScope, expiresAt, revision }`; a supplied scope must equal the stored one.
- * - `stageRefusalAnswer({ seller, requestId, route, bodyHash, jobId, buyer, request, status, code, message, expectedRevision, lease })`:
+ * - `stageRefusalAnswer({ seller, requestId, route, bodyHash, jobId, buyer, request, status, code, message, expectedRevision, lease, delegationExpiresAt? })`:
  *   stages the canonical body `{ error: code, message }` with an HTTP status of 400 to 599 as a refusal row that holds no job and
- *   replays for 600 s. It inserts one with `expectedRevision` null, stages a reserved row at that revision, and returns any staged
+ *   is retained for 600 s. It inserts one with `expectedRevision` null, stages a reserved row at that revision, and returns any staged
  *   row with the same route, body hash, job and buyer unchanged; returns `{ status, bodyBytes, revision }`. `jobId` and `buyer`
  *   are both null or the admitted ones. `request` is the fifteen-member request with `wireBodyHash`, `agreementHash`, `nonce`,
  *   `expiresAt` and `generation` null, and its job, buyer, seller, Listing pin and context hash those of the begin row holding the
@@ -495,16 +516,24 @@ export function sellerSessionStore(internals) {
   const insertUse = db.prepare('INSERT INTO seller_delegated_challenge_use VALUES (?, ?, ?, ?, ?, ?, ?, ?, \'issued\', NULL, 1)');
   const consumeUse = db.prepare(`UPDATE seller_delegated_challenge_use SET state = 'consumed', consumedBy = ?, revision = revision + 1
     WHERE jobId = ? AND nonce = ? AND state = 'issued' AND revision = ?`);
-  const ledgerNonce = db.prepare('SELECT jobId, buyer, challengeScopeHash FROM kit_challenges WHERE nonce = ?');
+  const ledgerNonce = db.prepare('SELECT state, jobId, buyer, challengeScopeHash FROM kit_challenges WHERE nonce = ?');
   const insertRefusal = db.prepare(`INSERT INTO seller_delegated_answers (seller, requestId, jobId, buyer, route, bodyHash, reserved_at, state, outcome, status,
-    bodyBytes, request, refusal_expires_at, revision) VALUES (?, ?, ?, ?, ?, ?, ?, 'answer-pending', 'refusal', ?, ?, ?, ?, 1)`);
+    bodyBytes, request, refusal_expires_at, delegation_expires_at, revision) VALUES (?, ?, ?, ?, ?, ?, ?, 'answer-pending', 'refusal', ?, ?, ?, ?, ?, 1)`);
   const stageRefusal = db.prepare(`UPDATE seller_delegated_answers SET state = 'answer-pending', outcome = 'refusal', status = ?, bodyBytes = ?, request = ?,
-    refusal_expires_at = ?, revision = revision + 1 WHERE seller = ? AND requestId = ? AND state = 'reserved' AND revision = ?`);
+    refusal_expires_at = ?, delegation_expires_at = ?, revision = revision + 1 WHERE seller = ? AND requestId = ? AND state = 'reserved' AND revision = ?`);
   const jobRefusals = db.prepare(`SELECT count(*) AS count FROM seller_delegated_answers
     WHERE seller = ? AND jobId IS ? AND outcome = 'refusal' AND refusal_expires_at > ?`);
   const sellerRefusals = db.prepare('SELECT count(*) AS count FROM seller_delegated_answers WHERE seller = ? AND outcome = \'refusal\' AND refusal_expires_at > ?');
   const deleteExpiredRefusals = db.prepare('DELETE FROM seller_delegated_answers WHERE seller = ? AND outcome = \'refusal\' AND refusal_expires_at <= ?');
   const deleteStaleReserved = db.prepare('DELETE FROM seller_delegated_answers WHERE seller = ? AND state = \'reserved\' AND reserved_at <= ?');
+  const unstarted = db.prepare(`SELECT a.requestId, a.jobId, p.profile FROM seller_delegated_answers a
+    JOIN seller_delegated_keys k USING (jobId, seller, buyer, claim)
+    JOIN kit_purchase_profiles p ON p.job = a.jobId
+    WHERE a.seller = ? AND a.route = '${ROUTES.begin}' AND a.outcome = 'success' AND a.reserved_at <= ? AND a.scope_expires_at <= ? AND k.expiresAt = a.scope_expires_at
+    AND k.status = 'live' AND k.generation = 0 AND NOT EXISTS (SELECT 1 FROM seller_delegated_challenge_use u WHERE u.jobId = a.jobId)`);
+  const deleteAnswer = db.prepare('DELETE FROM seller_delegated_answers WHERE seller = ? AND requestId = ?');
+  const deleteKey = db.prepare('DELETE FROM seller_delegated_keys WHERE jobId = ?');
+  const deleteReport = db.prepare('DELETE FROM seller_delegated_retirement_reports WHERE jobId = ?');
   const isOpenTransaction = (tx) => exactKeys(tx, ['db', 'readSession', 'assertLease']) && tx.db === db && db.inTransaction;
   const view = (row) => sealedAnswerView(open, row);
 
@@ -521,6 +550,22 @@ export function sellerSessionStore(internals) {
   const releasePass = (seller, jobId, time) => {
     deleteExpiredRefusals.run(seller, time);
     deleteStaleReserved.run(seller, time - REFUSAL_RETENTION_MS);
+    // Count only eligible begins and finish reading before deleting from the same tables.
+    const eligible = [];
+    for (const { requestId, jobId: begun, profile } of unstarted.iterate(seller, time - UNSTARTED_RETENTION_MS, time)) {
+      // A damaged or unrecognized tuple gives no permission to erase this job.
+      try {
+        const saved = JSON.parse(profile);
+        if (canonicalize(saved) !== profile || !twoSidedProfile(saved)) continue;
+      } catch { continue; }
+      eligible.push({ requestId, begun });
+      if (eligible.length === UNSTARTED_PER_PASS) break;
+    }
+    for (const { requestId, begun } of eligible) {
+      deleteAnswer.run(seller, requestId);
+      deleteKey.run(begun);
+      deleteReport.run(begun);
+    }
     if (jobId !== null) releaseHold.run(seller, jobId, time);
   };
 
@@ -639,6 +684,7 @@ export function sellerSessionStore(internals) {
       const session = tx.readSession(jobId), row = holdingBegin.get(seller, jobId);
       if (!liveClaim(session, claim) || row?.claim !== claim) return null;
       const storedScope = storedJson(row.scope), storedChallenge = storedJson(row.challengeScope);
+      if (!uint(row.scope_expires_at) || storedScope.expiresAt !== row.scope_expires_at) rowInvalid();
       if (storedChallenge.jobId !== row.jobId || sha256Hex(row.scope) !== row.scopeHash || sellerContextScopeHash(storedChallenge) !== storedScope.contextScopeHash) rowInvalid();
       if (row.buyer !== session.scope.buyer || row.seller !== session.scope.seller || canonicalize(storedChallenge.listingPin) !== canonicalize(session.scope.listingPin)) return null;
       if (scope !== undefined && !exactKeys(scope, Object.keys(storedScope))) requestInvalid();
@@ -659,9 +705,11 @@ export function sellerSessionStore(internals) {
 
   // The lease is asserted before anything else, and the handle's transaction checks the host again; a staged row is returned before
   // the identity and capacity checks, which run only for a write.
-  const stageRefusalAnswer = (input) => {
+  const refusalWithin = (input) => {
     assertLease(input?.lease);
-    if (!exactKeys(input, REFUSAL_KEYS)) requestInvalid();
+    const delegationEnd = input?.delegationExpiresAt;
+    if (!exactKeys(input, delegationEnd === undefined ? REFUSAL_KEYS : [...REFUSAL_KEYS, 'delegationExpiresAt'])
+      || (delegationEnd !== undefined && (!uint(delegationEnd) || delegationEnd === 0 || input.route === ROUTES.begin))) requestInvalid();
     const { seller, requestId, route, bodyHash, jobId, buyer, request, status, code, message, expectedRevision } = input;
     if (!isClaim(seller) || !isRequestId(requestId) || !Object.values(ROUTES).includes(route) || !isHash(bodyHash)
       || !((jobId === null && buyer === null) || (isCanonicalJobId(jobId) && isClaim(buyer))) || !Number.isInteger(status) || status < 400 || status > 599
@@ -670,7 +718,7 @@ export function sellerSessionStore(internals) {
     const requestText = canonicalText(request);
     if (!Object.hasOwn(REFUSAL_MESSAGES, code) || REFUSAL_MESSAGES[code] !== message) refuse('seller_session_refusal_message', 400);
     const bodyBytes = Buffer.from(canonicalize({ error: code, message }), 'utf8');
-    return transaction(() => {
+    return () => {
       const row = answerRow.get(seller, requestId), time = now();
       if (row !== undefined && (row.route !== route || row.bodyHash !== bodyHash || row.jobId !== jobId || row.buyer !== buyer)) conflict();
       if (row !== undefined && row.state !== 'reserved') return stagedAnswer(row);
@@ -679,10 +727,22 @@ export function sellerSessionStore(internals) {
         refuse('seller_session_refusal_capacity', 429);
       }
       const expiresAt = time + REFUSAL_RETENTION_MS;
-      if (row === undefined) insertRefusal.run(seller, requestId, jobId, buyer, route, bodyHash, time, status, bodyBytes, requestText, expiresAt);
-      else if (stageRefusal.run(status, bodyBytes, requestText, expiresAt, seller, requestId, expectedRevision).changes !== 1) conflict();
+      if (row === undefined) insertRefusal.run(seller, requestId, jobId, buyer, route, bodyHash, time, status, bodyBytes, requestText, expiresAt, delegationEnd ?? null);
+      else if (stageRefusal.run(status, bodyBytes, requestText, expiresAt, delegationEnd ?? null, seller, requestId, expectedRevision).changes !== 1) conflict();
       return Object.freeze({ status, bodyBytes: Buffer.from(bodyBytes), revision: row === undefined ? 1 : expectedRevision + 1 });
-    });
+    };
+  };
+
+  const stageRefusalAnswer = (input) => transaction(refusalWithin(input));
+
+  // The attempt holds the write lock. A conflict or a refusal that cannot be staged rolls back both marks.
+  const consumeUseOnAttempt = ({ jobId, nonce, consumedBy, refusal, lease }) => (_answer, attemptDb) => {
+    if (attemptDb !== db || !db.inTransaction) requestInvalid();
+    assertLease(lease);
+    if (refusal.jobId !== jobId || refusal.requestId !== consumedBy || refusal.route !== ROUTES.identity) requestInvalid();
+    const use = useRow.get(jobId, nonce);
+    if (use === undefined || consumeUse.run(consumedBy, jobId, nonce, use.revision).changes !== 1) conflict();
+    refusalWithin(refusal)();
   };
 
   // Reads the use row, then the live session, then the clock; only the update's own state and revision condition decides the race.
@@ -692,13 +752,19 @@ export function sellerSessionStore(internals) {
     if (!isOpenTransaction(tx) || !isCanonicalJobId(jobId) || !isHash(nonce) || !isClaim(seller) || !isClaim(buyer) || !isHash(contextScopeHash)
       || !isRequestId(consumedBy)) requestInvalid();
     const use = useRow.get(jobId, nonce);
+    // The ledger's own state and a readable clock are asked for a two-sided start alone.
+    const twoSided = twoSidedChallenge(db, jobId), issued = ledgerNonce.get(nonce);
+    if (twoSided && (issued?.state !== 'issued' || issued.jobId !== jobId || issued.buyer !== buyer || issued.challengeScopeHash !== contextScopeHash)) conflict();
     if (use?.state !== 'issued' || use.seller !== seller || use.buyer !== buyer || use.contextScopeHash !== contextScopeHash) conflict();
-    if (!liveClaim(tx.readSession(jobId), use.claim) || use.nonceExpiresAt <= now() || consumeUse.run(consumedBy, jobId, nonce, use.revision).changes !== 1) conflict();
+    if (!liveClaim(tx.readSession(jobId), use.claim)) conflict();
+    const time = now();
+    if (twoSided && !uint(time)) refuse('peer_clock_invalid', 503);
+    if (use.nonceExpiresAt <= time || consumeUse.run(consumedBy, jobId, nonce, use.revision).changes !== 1) conflict();
     return Object.freeze({ nonceExpiresAt: use.nonceExpiresAt, bootstrapRequestId: use.bootstrapRequestId });
   };
 
   return Object.freeze({ reservePreCapability, readAnswerRow, completeAnswerRow, stageBeginAnswer, bootstrapAnswerOnIssue, readFrozenBegin, stageRefusalAnswer,
-    consumeChallengeUse, REFUSAL_MESSAGES, delegatedDigest, delegationDigest });
+    consumeChallengeUse, consumeUseOnAttempt, REFUSAL_MESSAGES, delegatedDigest, delegationDigest });
 }
 
 /**

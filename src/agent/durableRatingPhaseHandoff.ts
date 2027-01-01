@@ -6,6 +6,7 @@
  * `rate-pending` to `audit-pending`. No signing or publication authority lives
  * in this coordinator.
  */
+import { isNfc } from "../canonical/combining.js";
 import {
   canonicalize,
 } from "../canonical/index.js";
@@ -204,7 +205,7 @@ function capturePersistDeps(
     typeof workerId !== "string" ||
     workerId.length === 0 ||
     workerId.trim() !== workerId ||
-    workerId.normalize("NFC") !== workerId ||
+    !isNfc(workerId) ||
     /[\u0000-\u001f\u007f]/.test(workerId)
   ) {
     throw new DacsError("rating handoff workerId must be canonical and non-empty");

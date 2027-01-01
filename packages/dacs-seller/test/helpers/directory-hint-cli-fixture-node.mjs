@@ -24,7 +24,6 @@ const { railSteward } = await import('./rail-authority-fixture.mjs');
 
 const RECORD = TP1_APPROVED_IDENTITY_RECORD;
 const NODE_HOST = 'rpc.example.test';
-const SESSION_NONCE = 'ab'.repeat(16);
 const PUBLISHED_STAGE = 5;
 
 const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
@@ -64,7 +63,7 @@ const httpsFetch = (ca) => (url, init = {}) => new Promise((resolve, reject) => 
  * reader reads back for it.
  */
 export async function makeSignedDirectoryHintListing({ identity, listing }) {
-  const unsigned = buildUnsignedIdentityBundle({ address: identity.address, presentedAt: NOW - 1000, sessionNonce: SESSION_NONCE });
+  const unsigned = buildUnsignedIdentityBundle({ address: identity.address, presentedAt: NOW - 1000 });
   const identityBundle = attachIdentityPresentation(unsigned, identity.signBytes(Buffer.from(unsigned.message)).toString('base64url'));
   const draft = buildListingDraft({ ...listingTermsFromConfig(listing, identity.claim), identityBundle, listingVersion: 1, notBefore: NOW - 60_000,
     notAfter: NOW + 7 * 24 * 3600_000 });
@@ -78,8 +77,8 @@ export async function makeSignedDirectoryHintListing({ identity, listing }) {
 
 // Stores stages 1 to 4 of `listing` (as `identity` made it) in `directory`: the steps a new publication stores before stage 5.
 async function publishLocalStages(directory, listing, identity) {
-  const { listingId } = listing, { presentedAt, sessionNonce, presentation } = listing.seller.identity;
-  const unsigned = buildUnsignedIdentityBundle({ address: identity.address, presentedAt, sessionNonce });
+  const { listingId } = listing, { presentedAt, presentation } = listing.seller.identity;
+  const unsigned = buildUnsignedIdentityBundle({ address: identity.address, presentedAt });
   const { signature, ...draft } = listing;
   await publishListingStage(directory, listingId, 1, { listingVersion: listing.listingVersion, terms: listingTermsFromListing(listing), presentedAt,
     notBefore: listing.validity.notBefore, notAfter: listing.validity.notAfter, unsignedIdentityBundle: unsigned.bundle, bundleHash: unsigned.bundleHash,

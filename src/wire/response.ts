@@ -30,8 +30,8 @@ import {
 /**
  * The seller signs its answer bound to the request hash, status and exact body
  * text. Nothing is signed unless `purchaseProfile`, the tuple the seller kept
- * for the job, is exactly the binding's, or `null` when it keeps none (a new
- * purchase); it is checked before anything else is read. The answer expires
+ * for the job, is known on the bound chain, or `null` when it keeps none (a new
+ * purchase). It is checked before anything else is read. The answer expires
  * `lifetimeMs` (default and most 30 s) after the seller's clock, inside the
  * buyer's 60 s window even when the seller's clock runs up to 30 s ahead.
  * `maxLifetimeMs` (checkWireRequest's window) is refused here. The request is copied
@@ -48,7 +48,7 @@ export async function signWireResponse(supplied: WireRequestPayload, status: num
   if (window !== undefined) fail("seller_configuration_invalid", 500);
   const lifetimeMs = messageLifetime(override, "seller_configuration_invalid", DACS_SELLER_HTTP_LIMITS.maxSignedLifetimeMs);
   if (Buffer.byteLength(text) > DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes) fail("peer_response_too_large", 500);
-  const bytes = admitOutgoingBody(text, DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes);
+  const bytes = admitOutgoingBody(text, DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes, "reply");
   const payload: WireResponsePayload = {
     ...request, kind: "response", bodyHash: sha256Hex(bytes), expiresAt: (now as number) + lifetimeMs,
     requestHash, status,
@@ -62,7 +62,7 @@ export interface WireJobContext {
   listingPin: ListingPin;
   agreementHash: string;
   deadline?: number;
-  /** The tuple the buyer selected and kept for this purchase; it must be its binding's profile exactly. */
+  /** The known profile the buyer kept for this purchase. */
   profile: Tp1WireProfile;
 }
 
@@ -137,7 +137,7 @@ async function ownDelegation<T>(verify: () => Promise<T>): Promise<T> {
  * and delegation copied once: the delegation copy is verified, bounds the
  * expiry and is embedded in the header, and the job copy scopes both the
  * delegation check and the request. Nothing is signed unless the job's kept
- * tuple is exactly the binding's.
+ * profile is known on this chain.
  */
 export async function signWireRequest(supplied: WireRequestInput): Promise<{ payload: WireRequestPayload; header: string }> {
   const input = ownedFields(supplied, REQUEST_INPUT_FIELDS) as unknown as WireRequestInput;
@@ -158,7 +158,7 @@ export async function signWireRequest(supplied: WireRequestInput): Promise<{ pay
   let buyer = claim;
   let delegatedUntil: number | null = null;
   if (delegation) {
-    const d = await ownDelegation(() => verifySellerSessionDelegation(Buffer.from(JSON.stringify(delegation)), { binding, local, seller: input.seller, listingPin: job.listingPin, jobId: input.jobId, time: now, allowExpired: true, ...(job.deadline === undefined ? {} : { deadline: job.deadline }) }));
+    const d = await ownDelegation(() => verifySellerSessionDelegation(Buffer.from(JSON.stringify(delegation)), { binding, local, profile: job.profile, seller: input.seller, listingPin: job.listingPin, jobId: input.jobId, time: now, allowExpired: true, ...(job.deadline === undefined ? {} : { deadline: job.deadline }) }));
     if (claim !== `did:demos:agent:${d.sessionPublicKey}`) throw new TypeError("session signing key differs from the buyer delegation");
     buyer = d.buyer;
     delegatedUntil = d.expiresAt;
@@ -170,7 +170,7 @@ export async function signWireRequest(supplied: WireRequestInput): Promise<{ pay
     buyer, seller: input.seller, listingPin: job.listingPin, agreementHash: job.agreementHash,
     nonce: input.nonce ?? randomBytes(24).toString("base64url"),
     expiresAt: live ? Math.min(now + lifetimeMs, delegatedUntil ?? Number.MAX_SAFE_INTEGER) : now + lifetimeMs,
-    profile: { ...binding.profile },
+    profile: { ...job.profile },
   };
   // Validate the complete payload before checking the purchase effect gate.
   wireRequestHash(payload);

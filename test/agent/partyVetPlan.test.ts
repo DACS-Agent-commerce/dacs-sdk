@@ -1,4 +1,5 @@
 import { describe, expect, test } from "vitest";
+import { aggregatePresenceAwareCompositeVerification, classifyPresenceClaimRequirement } from "../../src/agent/compositeVerification.js";
 
 import {
   canonicalize,
@@ -269,6 +270,22 @@ describe("claims read by party Vet planning", () => {
     expect(plan!.pinScopeHash).toBe(hash);
     expect(scopeRead).toBeLessThan(others.length * claimSubject.length);
     expect(planRead - scopeRead).toBeLessThan(others.length * claimSubject.length);
+  });
+
+  test("bounds exact selector reads across claims with the same scheme", () => {
+    const subject = `did:example:alice?${ascendingParameters(200)}`;
+    const refs = Array.from({ length: 400 }, (_, i) => `did:example:other${i}`);
+    const identity = bundle(subject, [...refs, "did:example:alice"]);
+    const member = { scheme: "did", verificationRequired: false } as const;
+    const read = charactersNormalized(() => {
+      expect(classifyPresenceClaimRequirement(identity, member, NOW, subject)).toBe("pass");
+      expect(aggregatePresenceAwareCompositeVerification({
+        bundle: identity, evaluatedAt: NOW, verified: [], presentedClaimControlled: true,
+        requirement: { requirementVersion: "1", required: [member], primaryClaimSelector: "did" },
+      })).toBe("pass");
+    });
+    expect(read).toBeLessThan(50 * subject.length);
+    expect(classifyPresenceClaimRequirement(identity, member, NOW, "invalid")).toBe("fail");
   });
 
   test("reads the carried identities once across the pin and plan attempts", async () => {

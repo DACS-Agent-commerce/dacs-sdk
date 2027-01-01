@@ -69,6 +69,21 @@ export function countKeySignatures(t, onSign = () => {}) {
 /** The test context a child process gives the world: nothing runs after it, and a mocked method is replaced for good. */
 export const childContext = Object.freeze({ after() {}, mock: Object.freeze({ method(object, name, implementation) { object[name] = implementation; } }) });
 
+/**
+ * Makes `node` answer the seller's account record with the domain links in `links`, or not at all while they are null. Returns
+ * `{ links, reads }`: the links may be changed, and `reads` counts the reads of the record.
+ */
+export function serveDomainLinks(node, links) {
+  const served = { links, reads: 0 }, fetch = node.fetch;
+  node.fetch = async (url, init) => {
+    if (typeof init?.body !== 'string' || JSON.parse(init.body).params?.[0]?.method !== 'getIdentities') return fetch(url, init);
+    served.reads += 1;
+    if (served.links === null) throw new Error('TEST-no-account-record');
+    return Response.json({ result: 200, response: { web2: { domain: served.links } } });
+  };
+  return served;
+}
+
 /** The file the world's node keeps its chain in, beside the data directory, so a later process sees what an earlier one sent. */
 export const chainFile = (dataDirectory) => join(dirname(dataDirectory), 'chain.json');
 

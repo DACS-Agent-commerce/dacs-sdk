@@ -109,6 +109,8 @@ export function bindingId(expected) {
     DEMOS_NETWORK_BINDING_VERSION, ...EXPECTED_KEYS.map((key) => expected[key]),
   ])).digest('hex');
 }
+export const hasBoundPinVersion = saved => saved?.bindingVersion === DEMOS_NETWORK_BINDING_VERSION
+  && exactMatch(IDENTIFIER, saved.pinVersion) && saved.bindingId === bindingId(saved);
 
 function sdkValue(value) {
   if (value === 'error') return value;

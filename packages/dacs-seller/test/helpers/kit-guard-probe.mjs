@@ -166,16 +166,20 @@ async function effectEntries() {
   const admissionStore = createAdmissionStore({ path: join(privateTemporaryDirectory(), 'transport.sqlite') });
   const { createPurchaseCapacity } = await import('../../src/dacs/seller-purchase-capacity.mjs');
   const capacity = createPurchaseCapacity({ store: admissionStore, now: never('the clock'), sessionState: sellerStoreInternals(admissionStore).sessionState });
-  const admission = createContextAdmissionTransaction({ store: admissionStore, capacity, policy: { reserve: never('the policy'), release: never('the policy') },
+  const admission = createContextAdmissionTransaction({ store: admissionStore, capacity, buyerCredentials: {}, policy: { reserve: never('the policy'), release: never('the policy') },
     effectEvidence: never('evidence'), inspectContextOutcome: never('the outcome inspection'), completeWire: never('the wire completion'),
     now: never('the clock'), ready: never('readiness'), stopped: never('the stop check'), deadlines: { policyMs: 10000 } });
   await attempt('begin', () => admission.begin());
   await attempt('runningCheck', () => admission.runningCheck());
   await attempt('reserveContext', () => admission.reserveContext());
   await attempt('compensate', () => admission.compensate());
+  await attempt('recheckBuyer', () => admission.recheckBuyer());
   admissionStore.close();
   await attempt('createSellerHttpHandler', () => createSellerHttpHandler({}));
   await attempt('createSellerAgentClient', () => createSellerAgentClient({}));
+  refusedWithoutInput.createSellerAgent = await refusalOf(() => createSellerAgent());
+  refusedWithoutInput.createSellerHttpHandler = await refusalOf(() => createSellerHttpHandler({}, null));
+  refusedWithoutInput.createSellerAgentClient = await refusalOf(() => createSellerAgentClient());
   await attempt('reserveAccounted', () => accounting.reserveAccounted({}));
   await attempt('reserveCoordinated', () => coordinator.reserveCoordinated({}));
   await attempt('createNativePaymentEvidenceConsumer', () => createNativePaymentEvidenceConsumer({ anchorEvidence: async () => { effects.sends++; } }));

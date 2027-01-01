@@ -1,6 +1,7 @@
 // What frees a buyer's wallet once a native payment was handed to it, and what keeps the purchase open: through the real
 // purchase service, protocol, stores, wallet journal, native transport and effect boundary. Keys, funds, the seller, the listing
 // and the node are synthetic, and nothing leaves this process or the child processes it starts.
+import { createReferenceBlockNode } from '../../../test/helpers/reference-block-node.mjs';
 import { BOUND_PIN_VERSION, NOW, confirmPayment, leasePayment, openPaymentRelay, releasePayment, sendPayment, signPayment } from './helpers/native-payment-relay.mjs'; // first: it installs the purchase-admission hook
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -169,6 +170,7 @@ for (const confirm of ['silent', 'refuse']) {
     assert.equal((await w.reportWalletError(p)).operation.status, 'payment_uncertain');
     await staysOpen(w, p);
     await w.restart();
+    assert.equal(w.operation(p).status, 'payment_uncertain');
     assert.equal(await recheck(w, p), 'payment_recovery_uncertain');
     await staysOpen(w, p);
   });
@@ -225,10 +227,59 @@ test('a wallet process killed while the node was confirming its payment leaves t
   const { signal, stderr } = await relayChild({ journalPath: w.journalPath, clock, request, killAt: 'confirm-started' });
   assert.equal(signal, 'SIGKILL', stderr);
   await w.restart();
+  assert.equal(w.operation(p).status, 'payment_handoff');
   w.node.set(p, { hash: request.hash, mode: 'not-found' });
   assert.equal(await recheck(w, p), 'payment_recovery_uncertain');
   await staysOpen(w, p);
 });
+
+// The cases above lack a signed reference height. With one, only a missing reply can enter the proof.
+for (const confirm of ['silent', 'refuse', 'stopped']) {
+  test(`a signed payment at height 100 after the confirmation was ${confirm}: exact restart, cancel and proof results`, async t => {
+    const { w, p } = await issued(t), clock = NOW - LEASE_AGE_MS;
+    const request = await signPayment(w, p, { clock, change: { reference_block: 100 } });
+    if (confirm === 'stopped') {
+      const { signal, stderr } = await relayChild({ journalPath: w.journalPath, clock, request, killAt: 'confirm-started' });
+      assert.equal(signal, 'SIGKILL', stderr);
+    } else {
+      const relay = openPaymentRelay(w.durable, { confirm, now: () => clock, nonce: () => 1 });
+      try { await assert.rejects(sendPayment(relay, request)); } finally { await relay.transport.close(); }
+      assert.deepEqual([relay.confirms, relay.broadcasts], [[request.hash], []]);
+      assert.equal((await w.reportWalletError(p)).operation.status, 'payment_uncertain');
+      await staysOpen(w, p);
+    }
+    await w.restart();
+    assert.equal(w.operation(p).status, confirm === 'stopped' ? 'payment_handoff' : 'payment_uncertain');
+    const chain = createReferenceBlockNode({ address: request.address, signHex: w.wallet.signHex, notFoundMode: '404', head: 111 });
+    chain.number = 1;
+    w.readNode = async (message, data) => {
+      if (message === 'getBlockByNumber' && data.blockNumber === 0) return;
+      const answer = await chain.handle({ method: 'nodeCall', params: [{ message, data }] });
+      if (message === 'getBlockByNumber' && answer.response) answer.response.content.timestamp = NOW / 1000 + data.blockNumber;
+      return Response.json(answer);
+    };
+    for (const advance of [0, 0, 15, 1]) {
+      chain.later(advance);
+      if (confirm === 'refuse') {
+        assert.equal(await recheck(w, p), 'payment_recovery_uncertain');
+        await staysOpen(w, p);
+        assert.equal(await w.durable.get(`devnet/native-transfer/${request.hash}`), undefined);
+      } else if (advance === 1) {
+        assert.equal(await recheck(w, p), 'never_executed');
+        assert.equal(w.operation(p).status, 'payment_uncertain');
+        await assert.rejects(w.handOff(nextKey(), { createNonce: w.chainNonce }), code('unresolved_payment'));
+        const ended = await cancel(w, p);
+        assert.deepEqual([ended.cancelled, ended.operation.status], [true, 'cancelled']);
+      } else {
+        assert.equal(await recheck(w, p), 'awaiting_inclusion');
+        assert.equal(w.operation(p).status, 'broadcast_reported');
+        await assert.rejects(cancel(w, p), code('invalid_state'));
+        await assert.rejects(w.handOff(nextKey(), { createNonce: w.chainNonce }), code('unresolved_payment'));
+      }
+      assert.equal(w.sends(), 0);
+    }
+  });
+}
 
 // ---- one doubt at a time about bytes that were only signed ----
 
@@ -732,4 +783,74 @@ test('signed-only release reads the current unknown status with its checked heig
   };
   await assert.rejects(check(-1), uncertain);
   assert.deepEqual(await check(7), { proof: 'signed-never-released', hash: (await signPayment(w, p)).hash });
+});
+
+const acceptedPayment = tx => ({ result: 200, response: { data: { valid: true, gas_operation: null, transaction: tx } } });
+
+// An ordinary order follows its dispatch history alone, as in Phase 0: a payment that was never sent may be reopened, and a reopen that is not
+// used changes nothing about its cancellation. A two-sided order needs its two wallet rows: wallet-release-two-sided.test.mjs runs these cases.
+for (const [stop, history, retained = false] of [
+  ['signed', () => SIGNED],
+  ['confirm-withheld', () => [...CONFIRMING, ['p1', 'confirm-withheld']]],
+  ['confirm-withheld then confirmed', tx => [...CONFIRMING, ['p1', 'confirm-withheld'], ['p2', 'signed'],
+    ['p2', 'confirm-started'], ['p2', 'confirm-acknowledged', acceptedPayment(tx)]]],
+  ['confirm-acknowledged', tx => [...CONFIRMING, ['p1', 'confirm-acknowledged', acceptedPayment(tx)]]],
+  ['dispatch-withheld', () => [...SENDING, ['p2', 'dispatch-withheld']]],
+  ['another envelope', () => [...SIGNED, ['p1', 'dispatch-started'], ['p1', 'dispatch-withheld']], true],
+  ['missing fee view', tx => [...CONFIRMING, ['p1', 'confirm-acknowledged', acceptedPayment(tx)]], true],
+]) {
+  test('a payment reopen that is not used needs independent proof to end the hold after ' + stop, async t => {
+    const { w, p } = await issued(t);
+    const { tx, hash } = await signPayment(w, p);
+    const lane = laneOf(w), operationId = 'TEST-lease', grants = createReopenGrants();
+    const intent = `devnet/native-transfer/${hash}`;
+    await w.recordPasses(tx, history(tx), { operationId });
+    if (retained) {
+      const row = { stage: 'broadcast-started', hash, nonce: tx.content.nonce, signedTransaction: tx, networkBinding: await w.native.source.observeBinding() };
+      await w.durable.put(lane, row);
+      await w.durable.put(intent, row);
+      if (stop === 'another envelope') await w.recordPasses({ ...tx, extra: true }, SENDING, { operationId: 'other' });
+    } else {
+      assert.equal(await w.durable.get(intent), undefined);
+      assert.notEqual((await w.durable.get(lane))?.hash, hash);
+    }
+    const relay = openPaymentRelay(w.durable, { nonce: () => w.chainNonce, reopenGrants: { consume: grants.consume } });
+    t.after(() => relay.transport.close());
+    const scope = { operationId, lane, hash };
+    assert.equal((await relay.transport.reopenEligibility(scope)).status, 'never-transmitted');
+    w.node.set(p, { hash, mode: 'not-found' });
+    const result = await cancel(w, p);
+    if (stop === 'signed') {
+      assert.deepEqual([result.cancelled, w.operation(p).status], [true, 'cancelled']);
+    } else {
+      assert.deepEqual([result.cancelled, w.operation(p).status], [false, 'payment_uncertain']);
+      // Only a separate, verified receipt can establish inclusion. Waiting creates no receipt.
+      w.node.set(p, { ...tx, mode: 'executed' });
+      w.chainNonce = p.expectedNonce;
+      assert.equal((await verifyDeal(w, p, hash)).verification.outcome, 'verified');
+      assert.equal(w.operation(p).status, 'settled_verified');
+      assert.equal(w.coordinates.get(p.operationId).reportedTxHash, hash);
+    }
+    assert.deepEqual([relay.confirms, relay.broadcasts, w.sends()], [[], [], 0]);
+  });
+}
+
+test('a proven cancellation still refuses the reopen as cancelled when both payment rows are missing', async t => {
+  const { w, p } = await issued(t);
+  const { hash, tx } = await signPayment(w, p);
+  const lane = laneOf(w), grants = createReopenGrants();
+  await w.recordPasses(tx, SIGNED);
+  w.node.set(p, { hash, mode: 'not-found' });
+  assert.equal((await cancel(w, p)).cancelled, true);
+  const view = { ...w.durable, get: key => key === lane ? undefined : w.durable.get(key) };
+  assert.equal(await view.get(`devnet/native-transfer/${hash}`), undefined);
+  const relay = openPaymentRelay(view, { reopenGrants: { consume: grants.consume } });
+  t.after(() => relay.transport.close());
+  const scope = { operationId: 'TEST-lease', lane, hash };
+  assert.equal((await relay.transport.reopenEligibility(scope)).status, 'never-transmitted');
+  // An ordinary reopen signs its login to the node before the cancellation is read, as in Phase 0. The node still receives nothing.
+  await assert.rejects(relay.transport.reopenWithheldBroadcast({
+    capability: grants.register(scope), signRpc: async message => w.wallet.signHex(message),
+  }), { code: 'payment_cancelled' });
+  assert.deepEqual([relay.confirms, relay.broadcasts, w.operation(p).status], [[], [], 'cancelled']);
 });

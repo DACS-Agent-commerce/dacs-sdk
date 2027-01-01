@@ -11,7 +11,7 @@ import { finalizeFixedPriceAgreementContributions, fixedPriceAgreementLogicalAdd
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 
 const { commitmentFixture, paymentEvidenceFor, withoutPaymentEvidence } = await import('./commitment-fixture.mjs');
-const { ORCHESTRATOR_MODE } = await import('./proposal-admission-fixture.mjs');
+const { KIT_TP1_VET_MODE } = await import('./seller-vet-mode.mjs');
 const { NOW, buyer, fixtureRecord, seller } = await import('./protocol-fixture.mjs');
 const { enrollment, scriptedNode, testWalletSession } = await import('./kit-wallet-session.mjs');
 const { FIXTURE_ENDPOINT, wireBuyer } = await import('./wire-buyer.mjs');
@@ -40,7 +40,7 @@ function countedRoles(counts) {
  * node's confirmTx and broadcastTx calls. Every host is closed and the data directory removed when the test ends.
  */
 export async function switchHost(t) {
-  const f = await commitmentFixture(t, { vetMode: ORCHESTRATOR_MODE, publicEndpoint: FIXTURE_ENDPOINT });
+  const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT });
   const dataDirectory = realpathSync(await mkdtemp(join(tmpdir(), 'TEST-switch-host-')));
   const { nativeArtifactAnchor, ...config } = f.config;
   for (const name of ['challengeLedger', 'durableDirectory', 'commitOnSignature', 'vetMode']) delete config[name];

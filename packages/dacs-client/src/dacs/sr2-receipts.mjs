@@ -66,7 +66,8 @@ function withOperationDeadline(work) {
  * adapter; `fetchImpl` never replaces the source.
  *
  * Returns a frozen `{read, verifyReceipt}`. `read(logicalAddress, {expectedWriter, expectedArtifactKind,
- * expectedDeliveryBinding, signedProjection})` resolves the adapter's `present` or `absent` result. It rejects with
+ * expectedDeliveryBinding, signedProjection, signedCreateOf})` resolves the adapter's `present` or `absent` result. Instead of a
+ * `signedProjection`, `signedCreateOf(createdByTx, signal)` supplies one for the program found. It rejects with
  * `DemosSr2Error`: `source-read-over-limit` for a program name over 256 characters, a native artifact over 64 KiB, a reply
  * over 1 MiB, an exhausted name index or retained records over their bound; `source-read-timeout` at a deadline, unless only other
  * programs of the name were still being read beside the authenticated one that `signedProjection` names; otherwise the adapter's code

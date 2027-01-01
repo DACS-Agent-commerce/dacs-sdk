@@ -3,10 +3,12 @@
 // signature); stage 5 keeps the published Listing's exact signed bytes, its logical address, its signed CREATE and that CREATE's reference.
 import { dirname, join } from 'node:path';
 import { admitRawJson, canonicalize, contentHash, isListingDraft } from '@kynesyslabs/dacs';
+import { hasListingDraftShape } from '@kynesyslabs/dacs/listing/read-only';
 import { assertRigWrite, readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
 import { initHistory } from '../dacs/effect-history.mjs';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
-import { attachIdentityPresentation, buildUnsignedIdentityBundle, logicalListingAddress } from '../dacs/listing.mjs';
+import { attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle,
+  identityBundleAtSignedSize, isOversizedListingDraft, logicalListingAddress, draftFromTerms } from '../dacs/listing.mjs';
 import { publishFileExclusive, readFileUpTo, syncDirectory } from '../devnet-demo/durable-file.mjs';
 import { OperationError } from '../operations.mjs';
 import { listingTermsFromListing } from './config.mjs';
@@ -16,8 +18,8 @@ const STAGE_FORMAT = 'dacs-seller-listing-stage/v1';
 const STAGE_FILES = Object.freeze({ 1: '1-intent.json', 2: '2-presentation.json', 3: '3-draft.json', 4: '4-listing-signature.json', 5: '5-published.json' });
 const STAGES = [1, 2, 3, 4, 5];
 const PUBLISHED_STAGE = 5;
-// The keys of listingTermsFromConfig's terms.
-const TERMS_KEYS = ['category', 'deadlineSecAfterCommit', 'description', 'displayName', 'listingId', 'priceDem', 'publicEndpoint', 'seller', 'tags', 'title'];
+// Required terms shared by fixed and range Listings, excluding priceDem and band.
+const TERMS_KEYS = ['category', 'deadlineSecAfterCommit', 'description', 'displayName', 'listingId', 'publicEndpoint', 'seller', 'tags', 'title'];
 const HASH = /^[0-9a-f]{64}$/;
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
@@ -45,16 +47,32 @@ const withoutSignature = (listing) => Object.fromEntries(Object.entries(listing)
  * True when `value` is a plain record that is a Listing draft once its `signature` is removed. The signature itself is left
  * to the readback, so a Listing with a missing or bad component signature still reaches it and is refused there.
  */
-export const isListingBody = (value) => isPlainRecord(value) && isListingDraft(withoutSignature(value));
+export const isListingBody = (value) => isPlainRecord(value) && hasListingDraftShape(withoutSignature(value));
 
-// Stage 1's message must be the presentation message the kit builds for its bundle; a bundle the kit would not build throws.
+// With no optional credential required, credentialAges does not affect the draft.
+// A requirement that uses ages needs them in stage 1 and in this rebuild.
+function rangeDraft({ terms, listingVersion, notBefore, notAfter }, identityBundle) {
+  return buildListingDraft({ ...terms, identityBundle, listingVersion, notBefore, notAfter });
+}
+
+// Stage 1's message must be the presentation message the kit builds for its bundle.
 function intentValid(record) {
+  if (!isPlainRecord(record.terms)) return false;
   const bundle = record.unsignedIdentityBundle;
-  const knownTerms = hasKeys(record.terms, TERMS_KEYS)
-    || (hasKeys(record.terms, [...TERMS_KEYS, 'expectedSizeBytes']) && Number.isSafeInteger(record.terms.expectedSizeBytes) && record.terms.expectedSizeBytes > 0);
+  const range = Object.hasOwn(record.terms, 'band');
+  const keys = [...TERMS_KEYS, range ? 'band' : 'priceDem'];
+  const knownTerms = hasKeys(record.terms, keys)
+    || (hasKeys(record.terms, [...keys, 'expectedSizeBytes']) && Number.isSafeInteger(record.terms.expectedSizeBytes) && record.terms.expectedSizeBytes > 0);
   if (!Number.isSafeInteger(record.listingVersion) || record.listingVersion < 1 || !knownTerms || !isPlainRecord(bundle) || !HASH.test(record.bundleHash)
       || ![record.presentedAt, record.notBefore, record.notAfter].every(Number.isSafeInteger) || bundle.presentedAt !== record.presentedAt) return false;
-  const rebuilt = buildUnsignedIdentityBundle({ address: addressForClaim(bundle.presentedBy), presentedAt: bundle.presentedAt, sessionNonce: bundle.sessionNonce });
+  const rebuilt = buildUnsignedIdentityBundle({ address: addressForClaim(bundle.presentedBy), presentedAt: bundle.presentedAt,
+    sessionNonce: bundle.sessionNonce, claims: bundle.claims.slice(1) });
+  if (range) {
+    const { seller, listingId, band } = record.terms;
+    if (seller !== bundle.presentedBy || listingId !== record.listingId || !isPlainRecord(band)
+        || !Object.hasOwn(band, 'timeoutSec') || !Object.hasOwn(band, 'rfqInitiator')) return false;
+    rangeDraft(record, identityBundleAtSignedSize(bundle));
+  }
   return canonicalize(rebuilt.bundle) === canonicalize(bundle) && rebuilt.bundleHash === record.bundleHash && rebuilt.message === record.message;
 }
 
@@ -63,7 +81,8 @@ const referenceValid = (reference) => hasKeys(reference, ['nativeAddress', 'tran
 
 // Stage 5 is not checked with isListing: a missing or bad component signature is kept as untrusted expected bytes, which the
 // readback refuses before any chain answer counts.
-const publishedValid = (record) => ['adopted', 'local-stages'].includes(record.origin) && isListingBody(record.listing)
+const publishedValid = (record) => ['adopted', 'local-stages'].includes(record.origin) && isPlainRecord(record.listing)
+  && isListingDraft(withoutSignature(record.listing))
   && record.logicalAddress === logicalListingAddress(record.listing) && record.listingVersion === record.listing.listingVersion
   && referenceValid(record.reference) && isPlainRecord(record.signedProjection)
   && record.contentHash === contentHash(record.listing) && Number.isSafeInteger(record.observedAt) && record.observedAt >= 0;
@@ -71,7 +90,8 @@ const publishedValid = (record) => ['adopted', 'local-stages'].includes(record.o
 const STAGE_CHECKS = Object.freeze({
   1: { fields: ['listingVersion', 'terms', 'presentedAt', 'notBefore', 'notAfter', 'unsignedIdentityBundle', 'bundleHash', 'message'], valid: intentValid },
   2: { fields: ['presentationSignature'], valid: (record) => typeof record.presentationSignature === 'string' && BASE64URL.test(record.presentationSignature) },
-  3: { fields: ['draft'], valid: (record) => isListingDraft(record.draft) },
+  // A draft over the storage limit still reads, so that its publication can refuse it for its size and other Listings can publish.
+  3: { fields: ['draft'], valid: (record) => isListingDraft(record.draft) || isOversizedListingDraft(record.draft) },
   4: { fields: ['signature'], valid: ({ signature }) => hasKeys(signature, ['algorithm', 'signer', 'value']) && signature.algorithm === 'ed25519'
     && typeof signature.signer === 'string' && typeof signature.value === 'string' },
   5: { fields: ['origin', 'listing', 'logicalAddress', 'listingVersion', 'reference', 'signedProjection', 'contentHash', 'observedAt'], valid: publishedValid },
@@ -110,24 +130,41 @@ async function readStage(dataDirectory, listingId, stage) {
   } catch (cause) { throw disagree(cause); }
 }
 
-// Stages 1 to 4 must be the very steps that produced stage 5's Listing.
+// A price range Listing also needs its saved signature to verify for the draft that its intent produces.
+function rangeSignatureAgrees([intent, , draft, signature]) {
+  if (!Object.hasOwn(intent.terms, 'band') || !signature) return true;
+  return canonicalize(attachListingSignature(draft.draft, signature.signature.value).signature) === canonicalize(signature.signature);
+}
+
+// Check each available stage before a restart can sign the next one.
 function localStagesAgree([intent, presentation, draft, signature, published]) {
-  const identity = attachIdentityPresentation({ bundle: intent.unsignedIdentityBundle, bundleHash: intent.bundleHash }, presentation.presentationSignature);
-  return intent.listingVersion === published.listingVersion && canonicalize(intent.terms) === canonicalize(listingTermsFromListing(published.listing))
-    && canonicalize(identity) === canonicalize(draft.draft.seller.identity)
+  const { terms, listingId, listingVersion, notBefore, notAfter, unsignedIdentityBundle: bundle, bundleHash } = intent;
+  if (terms.listingId !== listingId || terms.seller !== bundle.presentedBy) return false;
+  if (!presentation) return true;
+  const identityBundle = attachIdentityPresentation({ bundle, bundleHash }, presentation.presentationSignature);
+  // A price range Listing keeps its presentation signature in the very text the Listing carries.
+  if (Object.hasOwn(terms, 'band') && identityBundle.presentation.signatures[0].signature !== presentation.presentationSignature) return false;
+  if (!draft) return true;
+  // A stored draft over the size limit must still match. The publication then refuses it by its size.
+  const expected = draftFromTerms({ ...terms, identityBundle, listingVersion, notBefore, notAfter });
+  if (canonicalize(expected) !== canonicalize(draft.draft)) return false;
+  if (!published) return true;
+  return listingVersion === published.listingVersion && canonicalize(terms) === canonicalize(listingTermsFromListing(published.listing))
     && canonicalize({ ...draft.draft, signature: signature.signature }) === canonicalize(published.listing);
 }
 
-function assertCombination(stages) {
+function assertCombination(stages, expectedSeller) {
   const numbers = stages.map((record) => record.stage), published = stages.at(-1);
-  if (numbers.every((stage, index) => stage === index + 1) && !numbers.includes(PUBLISHED_STAGE)) return;
   if (numbers.length === 1 && published.stage === PUBLISHED_STAGE && published.origin === 'adopted') return;
-  if (numbers.length !== STAGES.length || !numbers.every((stage, index) => stage === index + 1) || published.origin !== 'local-stages') {
+  if (!numbers.every((stage, index) => stage === index + 1)
+      || (published.stage === PUBLISHED_STAGE && published.origin !== 'local-stages')) {
     throw disagree(new TypeError(`Listing stages ${numbers.join(', ')} are not a publication`));
   }
+  // The operator must learn that the key is another one before the steps of that attempt are compared.
+  if (expectedSeller !== undefined && published.stage !== PUBLISHED_STAGE && stages[0].terms.seller !== expectedSeller) throw listingRefusal('seller_key_claim_mismatch');
   let agree;
-  try { agree = localStagesAgree(stages); } catch (cause) { throw disagree(cause); }
-  if (!agree) throw disagree(new TypeError('Listing stages 1 to 4 did not produce stage 5\'s Listing'));
+  try { agree = localStagesAgree(stages) && rangeSignatureAgrees(stages); } catch (cause) { throw disagree(cause); }
+  if (!agree) throw disagree(new TypeError('saved Listing stages disagree'));
 }
 
 /**
@@ -135,15 +172,16 @@ function assertCombination(stages) {
  * (empty when there is no stage). Accepted: none; stages 1 to k (k at most 4); stage 5 alone with origin `adopted`; stages 1
  * to 5 with origin `local-stages` whose first four produced stage 5's Listing. Throws `listing_records_disagree` (with the
  * cause) for anything else, a link, a non-regular file or an invalid record, and `seller_data_directory_unavailable` (with
- * the cause) for any other filesystem failure. It creates, syncs and repairs nothing.
+ * the cause) for any other filesystem failure. With `expectedSeller`, an unfinished attempt of another seller is refused
+ * `seller_key_claim_mismatch` before its steps are compared. It creates, syncs and repairs nothing.
  */
-export async function readListingPublication(dataDirectory, listingId) {
+export async function readListingPublication(dataDirectory, listingId, { expectedSeller } = {}) {
   const stages = [];
   for (const stage of STAGES) {
     const record = await readStage(dataDirectory, listingId, stage);
     if (record !== null) stages.push(record);
   }
-  if (stages.length > 0) assertCombination(stages);
+  if (stages.length > 0) assertCombination(stages, expectedSeller);
   return Object.freeze(stages);
 }
 

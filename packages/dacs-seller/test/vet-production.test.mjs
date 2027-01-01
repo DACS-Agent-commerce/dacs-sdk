@@ -279,6 +279,25 @@ test('a losing evaluate race waits for the winner to retain its record',async()=
   assert.equal(f.seen.length,1,'the one-use challenge was consumed once');assert.equal(f.local.writes.length,2);assert.equal(presentationSigns,1,'the completed presentation is replayed, never signed twice');
  }finally{buyer.signBytes=buyerSign;f.base.close();}
 });
+test('polling an unsettled buyer ledger follows the given clock and stops when the purchase closes',async()=>{
+ for(const closes of [true,false]){
+  const f=productionFixture();let at=0,open=true,reads=0;const sleeps=[];
+  f.config.monotonicNow=()=>at;f.config.sleep=async ms=>{sleeps.push(ms);at+=ms;if(closes&&sleeps.length===3)open=false;};
+  f.counterparty.readRecord=async()=>{reads++;return{status:'indeterminate'};};
+  const run=(await f.provider()).jobVet(f.input().scope,f.input().buyerIdentityBundle,()=>open);
+  if(closes){await assert.rejects(run,{code:'not-pending'});assert.deepEqual([reads,sleeps],[3,[25,25,25]]);}
+  // 10 seconds at 25 ms each, then one last read at the deadline.
+  else{await assert.rejects(run,{code:'seller_vet_reconciliation_required'});assert.deepEqual([reads,sleeps.length,at],[401,400,10_000]);}
+  assert.equal(f.seen.length,0);f.base.close();
+ }
+});
+test('a purchase that closed during an unsettled Vet record read is refused at once, without another wait',async()=>{
+ const f=productionFixture();let open=true,reads=0;const sleeps=[];
+ f.config.sleep=async ms=>{sleeps.push(ms);};
+ f.counterparty.readRecord=async()=>{reads++;open=false;return{status:'indeterminate'};};
+ await assert.rejects((await f.provider()).jobVet(f.input().scope,f.input().buyerIdentityBundle,()=>open),{code:'not-pending'});
+ assert.deepEqual([reads,sleeps],[1,[]]);f.base.close();
+});
 test('a losing evaluate race waits through the whole permitted evaluation interval',async()=>{
  const f=productionFixture(),input=f.input(),{generatedAt:_generatedAt,...terms}=input.scope;
  const binding={scope:terms,buyerIdentityBundle:input.buyerIdentityBundle,sellerRequirement:SELLER_REQUIREMENT};

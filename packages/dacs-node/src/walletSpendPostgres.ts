@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID, type KeyObject } from "node:crypto";
-
+import { TP1_PROFILE_REVISION } from "@kynesyslabs/dacs/wire";
+import { isNfc } from "./nfc.js";
 import {
   WALLET_SPEND_STATE_VERSION,
   canonicalWalletSpendWalletV1,
@@ -232,7 +233,7 @@ function rawPublicKey(key: KeyObject): Uint8Array {
 }
 
 function continuityIdentity(value: string, label: string): string {
-  if (value.length === 0 || value.trim() !== value || value.normalize("NFC") !== value) {
+  if (value.length === 0 || value.trim() !== value || (TP1_PROFILE_REVISION === "TP-1" ? value.normalize("NFC") !== value : !isNfc(value))) {
     throw new Error(`wallet-spend-continuity-${label}-invalid`);
   }
   return value;
@@ -1959,7 +1960,7 @@ export function createDacsPostgresWalletSpendStateStoreV1(input: Readonly<{
     const context = input.operation?.();
     if (context === undefined) return undefined;
     if (typeof context.roleId !== "string" || context.roleId.length === 0 ||
-        context.roleId.trim() !== context.roleId || context.roleId.normalize("NFC") !== context.roleId ||
+        context.roleId.trim() !== context.roleId || (TP1_PROFILE_REVISION === "TP-1" ? context.roleId.normalize("NFC") !== context.roleId : !isNfc(context.roleId)) ||
         !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
           .test(context.operationId) || !/^[0-9a-f]{64}$/.test(context.requestHash) ||
         (context.mutationIndex !== undefined &&

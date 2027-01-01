@@ -12,12 +12,14 @@ import { types } from "node:util";
 import { snapshotWireJsonRead } from "../canonical/snapshot.js";
 import { isCanonicalJobId } from "../negotiate/jobId.js";
 import { canonicalize } from "../canonical/jcs.js";
+import { PLACEHOLDER_SIGNATURE_VALUE } from "../ingress/v1/signing/record-signing-bytes.js";
 import { commitmentReceiptTime, MAX_WIRE_ARTIFACT_BYTES, TP1_COMMIT_PHASE, type CommitmentReceiptReader } from "./commitment.js";
-import { assertPeerProfile, assertTp1Binding, assertTp1Authority, isTp1WireProfile, TP1_CAPABILITIES, type Tp1Binding, type Tp1WireProfile } from "./profile.js";
+import { assertPeerProfile, assertTp1Binding, assertTp1Authority, isTp1WireProfile, TP1_CAPABILITIES, TP1_RFQ_CAPABILITIES, type Tp1Binding, type Tp1WireProfile } from "./profile.js";
+import { phaseOneWire } from "./revision.js";
 import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_V1, isReadRoute } from "./routes.js";
 import {
-  admitWireJson, claimKey, cloneJson, envelopeSignatureBytes, fail, hasKeys, isClaim, isHash, isListingPin, isRecord, isUint,
-  lacksProfile, ownedArtifact, ownedBytes, ownedConfig, ownedFields, uncurry, sameCanonical, verifyEd25519, withCanonicalClaims, type JsonRecord, type ListingPin, type WireSigner,
+  admitWireJson, readOrderJson, claimKey, cloneJson, envelopeSignatureBytes, fail, hasKeys, isClaim, isHash, isListingPin, isRecord, isUint,
+  lacksProfile, ownedArtifact, ownedBytes, ownedConfig, ownedFields, uncurry, sameCanonical, verifyEd25519, WireError, withCanonicalClaims, type JsonRecord, type ListingPin, type WireSigner,
 } from "./validate.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
 
@@ -30,7 +32,7 @@ export interface DiscoveryPayload {
   publicEndpoint: string;
   transport: [typeof DACS_SELLER_HTTP_V1];
   listings: ListingPin[];
-  capabilities: typeof TP1_CAPABILITIES;
+  capabilities: typeof TP1_CAPABILITIES | typeof TP1_RFQ_CAPABILITIES;
   ready: boolean;
   issuedAt: number;
   expiresAt: number;
@@ -81,6 +83,37 @@ function payloadValid(p: unknown): p is DiscoveryPayload {
     p.expiresAt - p.issuedAt <= DACS_SELLER_HTTP_LIMITS.maxDiscoveryLifetimeMs;
 }
 
+// Price ranges and the sentences for people belong to the Phase 1 revision. TP-1 names a refusal by its code alone.
+type ListingPair =
+  | { pricingKind: "fixed"; negotiation: "negotiate-fixed-price" }
+  | { pricingKind: "negotiable"; negotiation: "negotiate-rfq" };
+
+// Price ranges and the two sentences below belong to the Phase 1 revision. Without it only the fixed price is known.
+function unsupportedListing(error = new WireError("listing_unsupported", 500)): never {
+  if (phaseOneWire) error.message = "This Listing cannot be used for this purchase.";
+  throw error;
+}
+
+function unsupportedCapabilities(status: number): never {
+  const error = new WireError("discovery_capabilities_unsupported", status);
+  if (phaseOneWire) error.message = "The seller does not support this purchase.";
+  throw error;
+}
+
+function advertisedPricing(capabilities: unknown, status: number): ListingPair["pricingKind"] {
+  if (isRecord(capabilities)) {
+    if (sameCanonical(capabilities, TP1_CAPABILITIES)) return "fixed";
+    if (phaseOneWire && sameCanonical(capabilities, TP1_RFQ_CAPABILITIES)) return "negotiable";
+  }
+  return unsupportedCapabilities(status);
+}
+
+function listingPair(pricingKind: unknown, negotiation: unknown): ListingPair {
+  if (pricingKind === "fixed" && negotiation === "negotiate-fixed-price") return { pricingKind, negotiation };
+  if (phaseOneWire && pricingKind === "negotiable" && negotiation === "negotiate-rfq") return { pricingKind, negotiation };
+  return unsupportedListing();
+}
+
 /** The bytes a discovery signature covers, from one owned copy of the payload. */
 export function discoverySigningBytes(supplied: DiscoveryPayload): Buffer {
   const payload = ownedArtifact(supplied, "discovery_invalid", 502);
@@ -91,20 +124,30 @@ export function discoverySigningBytes(supplied: DiscoveryPayload): Buffer {
 /**
  * Seller side: the exact bytes to serve. Signed only under a current TP-1
  * binding. The payload is copied once: the checks, the signed bytes and the
- * served document all come from that copy.
+ * served document all come from that copy. For each advertised range pin,
+ * the seller reads the retained signed Listing, even after expiry or
+ * revocation, so committed purchases can still obtain discovery.
  */
-export async function signDiscoveryDocument(supplied: DiscoveryPayload, signer: WireSigner, binding: Tp1Binding, local: unknown): Promise<Uint8Array> {
+export async function signDiscoveryDocument(supplied: DiscoveryPayload, signer: WireSigner, binding: Tp1Binding, local: unknown, readListingEligibility?: ListingEligibilityReader): Promise<Uint8Array> {
   const payload = ownedArtifact(supplied, "discovery_invalid", 500) as DiscoveryPayload;
   await assertTp1Binding(binding, local);
   await assertPeerProfile((payload as unknown as JsonRecord | null)?.profile, binding, 500);
-  if (!sameCanonical(payload.capabilities, TP1_CAPABILITIES)) fail("discovery_capabilities_unsupported", 500);
+  const pricing = advertisedPricing(payload.capabilities, 500);
   if (signer.claim !== payload.seller) fail("discovery_signer_wrong", 500);
   // A document this signer built is its own fault (500); a received one is the seller's (502).
   if (!payloadValid(payload)) fail("discovery_invalid", 500);
+  if (phaseOneWire && (pricing === "negotiable" || readListingEligibility !== undefined)) {
+    for (const listingPin of payload.listings) {
+      const listing = { seller: payload.seller, publicEndpoint: payload.publicEndpoint, listingPin };
+      const decision = await readListingDecision(readListingEligibility, listing, payload.issuedAt, pricing);
+      if (decision.pricingKind !== pricing) unsupportedCapabilities(500);
+      if (pricing === "fixed") assertListingWindow(decision, payload.issuedAt);
+    }
+  }
   const signingBytes = discoverySigningBytes(payload);
   // Defence in depth: the field bounds keep the largest valid document under 16 KiB (test/wire/admission.test.ts),
   // so this refuses only if those bounds are widened without the buyer's limit.
-  if (Buffer.byteLength(canonicalize({ payload, signature: "A".repeat(86) })) > DACS_SELLER_HTTP_LIMITS.maxDiscoveryBytes) fail("discovery_too_large", 500);
+  if (Buffer.byteLength(canonicalize({ payload, signature: PLACEHOLDER_SIGNATURE_VALUE })) > DACS_SELLER_HTTP_LIMITS.maxDiscoveryBytes) fail("discovery_too_large", 500);
   await assertTp1Authority(binding, local, [payload.seller], DACS_SELLER_DISCOVERY_FORMAT);
   const signature = envelopeSignatureBytes(await signer.sign(signingBytes), "discovery_signature_invalid").toString("base64url");
   await assertTp1Authority(binding, local, [payload.seller], DACS_SELLER_DISCOVERY_FORMAT);
@@ -128,15 +171,13 @@ export interface EndpointProof {
  * The reader must derive this from the verified full Listing and locally
  * configured service, including pipeline/accepted-rail resolution. Never
  * populate it from discovery or other unverified seller assertions. Return
- * it only for a TP-1 Listing: fixed DEM pricing, exactly one `pay-dem` phase,
+ * it only for a TP-1 Listing with fixed or negotiable DEM pricing, one `pay-dem` phase,
  * and exactly one `deliver-storage-program` phase with a `storage-program`
  * `offering.deliverable` (DACS-4 §9.6.1 step 1). A continuation checks the
  * same from the Listing's own bytes (commitment.ts), so no payment follows a
  * purchase whose Listing is not one.
  */
-export interface VerifiedListingEligibility extends VerifiedListingEndpoint {
-  pricingKind: "fixed";
-  negotiation: "negotiate-fixed-price";
+export type VerifiedListingEligibility = VerifiedListingEndpoint & ListingPair & {
   /**
    * The commit phase kind of the Listing's pipeline. It selects the Agreement
    * type a continuation must carry (DACS-3 §8.5.2 check 9, CA-7); TP-1
@@ -152,18 +193,18 @@ export interface VerifiedListingEligibility extends VerifiedListingEndpoint {
   buyerRequestInput: false;
   notBefore: number;
   expiresAt: number;
-}
+};
 
 /**
- * Trusted buyer integration, not a peer-supplied callback. Authenticate the
- * Listing and its content hash before returning its selected terms. A missing,
- * revoked or unavailable Listing must throw its real error or return no
- * decision; an ended window is returned as it is, and the wire compares it.
- * It may return the decision or a promise of it; the wire awaits it, and a
- * rejection keeps its cause. The buyer's checks do no I/O of their own.
- * Called at proof creation and assertion for new purchases, so a cached
- * success is never authoritative. A verified continuation uses its pinned
- * signed Listing instead; later revocation cannot cancel fulfillment.
+ * Trusted local integration, not a peer-supplied callback. Authenticate the
+ * Listing and its content hash before returning its selected terms. The wire
+ * awaits the decision and preserves reader errors. For range discovery the
+ * seller reads the retained signed Listing for each pin.
+ *
+ * For new purchases the buyer must refuse missing, revoked or unavailable
+ * Listings and return the actual window for the wire to check at proof
+ * creation and reuse. A verified continuation uses its pinned signed Listing
+ * instead. Later revocation cannot cancel fulfillment.
  */
 export type ListingEligibilityReader = (scope: Readonly<VerifiedListingEndpoint & { now: number }>) => unknown;
 
@@ -250,35 +291,43 @@ function assertContinuation(continuation: unknown, scope: { binding: Tp1Binding;
  * commitment is refused. At signing, a request on any other route is a new
  * purchase: undefined.
  */
-async function commitmentTime(commitment: unknown, agreement: unknown, listing: unknown, reader: unknown, scope: { seller: string; listingPin: ListingPin; publicEndpoint: string; now: number; binding: Tp1Binding; request?: ContinuedRequest }): Promise<number | undefined> {
+async function commitmentTime(commitment: unknown, agreement: unknown, listing: unknown, reader: unknown, scope: { seller: string; listingPin: ListingPin; publicEndpoint: string; now: number; binding: Tp1Binding; request?: ContinuedRequest }): Promise<({ committedAt: number } & ListingPair) | undefined> {
   const { request } = scope;
   if (commitment === undefined && request && isCommittedRoute(request.path)) fail("continuation_commitment_invalid", 500, "CONTINUATION-EVIDENCE-REQUIRED");
   if (commitment === undefined || (request && !isContinuingRoute(request.path) && !isReadRoute(request.path))) return undefined;
   if (!request) fail("continuation_commitment_invalid", 500, "CONTINUATION-REQUEST-REQUIRED");
   // Verify and compare the endpoint from the same admitted, frozen Listing.
-  const signedListing = types.isUint8Array(listing) ? admitWireJson(ownedBytes(listing, "continuation_listing_invalid", 500,
-    { maxBytes: MAX_WIRE_ARTIFACT_BYTES, code: "continuation_listing_invalid", status: 500 }), MAX_WIRE_ARTIFACT_BYTES, "continuation_listing_invalid", 500) : listing;
+  const signedListing = types.isUint8Array(listing) ? readOrderJson(ownedBytes(listing, "continuation_listing_invalid", 500,
+    { maxBytes: MAX_WIRE_ARTIFACT_BYTES, code: "continuation_listing_invalid", status: 500 }), MAX_WIRE_ARTIFACT_BYTES, "continuation_listing_invalid", 500, "artifact") : listing;
   const committedAt = await commitmentReceiptTime(commitment, agreement, signedListing, reader, { binding: scope.binding, seller: scope.seller, listingPin: scope.listingPin,
     request: { jobId: request.jobId, agreementHash: request.agreementHash, buyer: request.buyer } });
   if (!isRecord(signedListing) || !isRecord(signedListing.seller) || signedListing.seller.publicEndpoint !== scope.publicEndpoint) {
     fail("continuation_listing_invalid", 500, "ENDPOINT");
   }
-  return committedAt;
+  // The commitment check above already held a TP-1 Listing to its fixed-price phases.
+  if (!phaseOneWire) return { committedAt, pricingKind: "fixed", negotiation: "negotiate-fixed-price" };
+  const { pricing, pipeline } = signedListing;
+  if (!isRecord(pricing) || !Array.isArray(pipeline) || !isRecord(pipeline[0])) unsupportedListing();
+  return { committedAt, ...listingPair(pricing.kind, pipeline[0].kind) };
 }
 
 /**
- * The authenticated reader's decision for a new purchase, its terms checked;
- * its current window is checked by assertListingWindow.
- * Its commit phase gates a new purchase; a continuation reads the phase from
- * the Listing it is given (commitment.ts), never from this decision.
+ * Check the authenticated reader's terms for discovery or a new purchase.
+ * Callers check the window when a current Listing is required.
  */
-async function readListingDecision(reader: unknown, listing: VerifiedListingEndpoint, now: number): Promise<VerifiedListingEligibility> {
+async function readListingDecision(reader: unknown, listing: VerifiedListingEndpoint, now: number, pricing: ListingPair["pricingKind"]): Promise<VerifiedListingEligibility> {
   if (typeof reader !== "function") fail("listing_eligibility_required", 500);
   const scope = deepFreeze({ ...cloneJson(listing), now });
   // Reader failures retain their cause (for example timeout, not-found or
   // revocation). Only malformed or unsupported decisions get a wire error.
-  const decision = ownedArtifact(await (reader as ListingEligibilityReader)(scope), "listing_unsupported", 500) as unknown as VerifiedListingEligibility;
-  if (!hasKeys(decision, ["seller", "publicEndpoint", "listingPin", "pricingKind", "negotiation", "commitPhase", "rail", "delivery", "service", "output", "buyerRequestInput", "notBefore", "expiresAt"])) fail("listing_unsupported", 500);
+  const value = await (reader as ListingEligibilityReader)(scope);
+  let decision: VerifiedListingEligibility;
+  try { decision = ownedArtifact(value, "listing_unsupported", 500) as VerifiedListingEligibility; }
+  catch (error) {
+    if (pricing === "negotiable" && error instanceof WireError) unsupportedListing(error);
+    throw error;
+  }
+  if (!hasKeys(decision, ["seller", "publicEndpoint", "listingPin", "pricingKind", "negotiation", "commitPhase", "rail", "delivery", "service", "output", "buyerRequestInput", "notBefore", "expiresAt"])) unsupportedListing();
   if (decision.seller !== listing.seller || decision.publicEndpoint !== listing.publicEndpoint ||
       !sameCanonical(decision.listingPin, listing.listingPin)) fail("listing_eligibility_mismatch", 500);
   const service = decision.service;
@@ -286,10 +335,15 @@ async function readListingDecision(reader: unknown, listing: VerifiedListingEndp
   const module = hasKeys(service, ["kind", "configured", "pure", "deterministic", "synchronous"]) &&
     service.kind === "pure-synchronous-text-module" && service.configured === true && service.pure === true &&
     service.deterministic === true && service.synchronous === true;
-  if (decision.pricingKind !== "fixed" || decision.negotiation !== "negotiate-fixed-price" || decision.commitPhase !== TP1_COMMIT_PHASE ||
+  listingPair(decision.pricingKind, decision.negotiation);
+  if (decision.commitPhase !== TP1_COMMIT_PHASE ||
       decision.rail !== "pay-dem" || !sameCanonical(decision.delivery, TP1_CAPABILITIES.delivery) || (!fixedText && !module) ||
-      !sameCanonical(decision.output, TP1_CAPABILITIES.output) || decision.buyerRequestInput !== false) fail("listing_unsupported", 500);
+      !sameCanonical(decision.output, TP1_CAPABILITIES.output) || decision.buyerRequestInput !== false) unsupportedListing();
   return decision;
+}
+
+function hasListingWindow(decision: VerifiedListingEligibility | (ListingPair & { committedAt: number })): decision is VerifiedListingEligibility {
+  return Object.hasOwn(decision, "notBefore");
 }
 
 /**
@@ -298,7 +352,10 @@ async function readListingDecision(reader: unknown, listing: VerifiedListingEndp
  */
 function assertListingWindow(decision: VerifiedListingEligibility, now: number): void {
   if (!isUint(decision.notBefore) || !isUint(decision.expiresAt) || !isUint(now) ||
-      decision.notBefore > now || decision.expiresAt < now) fail("listing_unsupported", 500);
+      decision.notBefore > now || decision.expiresAt < now) {
+    if (decision.pricingKind === "negotiable") unsupportedListing();
+    fail("listing_unsupported", 500);
+  }
 }
 
 /**
@@ -318,9 +375,11 @@ export async function assertEndpointProof(proof: unknown, scope: { binding: Tp1B
   // The buyer's own kept proof has lapsed: fetching discovery again clears it (transient), not the seller's fault.
   if (!isUint(scope.now) || p.payload.issuedAt > scope.now + ISSUED_SKEW_MS || p.payload.expiresAt <= scope.now) fail("discovery_expired", 503);
   if (scope.continuation !== undefined) assertContinuation(scope.continuation, scope);
-  const committedAt = await commitmentTime(scope.commitment, scope.agreement, scope.signedListing, kept.readCommitmentReceipt, scope);
-  if (committedAt === undefined) {
-    const decision = await readListingDecision(kept.readListingEligibility, kept.listing, scope.now);
+  const pricing = advertisedPricing(p.payload.capabilities, 502);
+  const decision = await commitmentTime(scope.commitment, scope.agreement, scope.signedListing, kept.readCommitmentReceipt, scope)
+    ?? await readListingDecision(kept.readListingEligibility, kept.listing, scope.now, pricing);
+  if (decision.pricingKind !== pricing) unsupportedCapabilities(502);
+  if (hasListingWindow(decision)) {
     if (!p.ready && scope.continuation === undefined && !isReadRoute(scope.request.path)) fail("seller_not_ready", 503);
     assertListingWindow(decision, scope.now);
   }
@@ -331,7 +390,9 @@ export async function assertEndpointProof(proof: unknown, scope: { binding: Tp1B
  * Buyer side. `bytes` are the exact received document bytes. Refuses before
  * any request is prepared or signed: a wrong profile, signer, signature,
  * endpoint, Listing, capability set, authenticated eligibility or validity
- * window. The Listing reader is retained and rechecked for new purchases. Before all of these:
+ * window. On receipt and reuse the advertised capabilities must match the
+ * pricing and negotiation pair from the fresh reader for a new purchase or
+ * the pinned signed Listing for a committed purchase. First the wire checks
  * the buyer's own binding from bindTp1Profile and its current connection
  * (`local`). The options are read once (ownedFields) and the Listing copied.
  * `commitment` (a job's finalized commitment, as signing for that job takes
@@ -372,11 +433,13 @@ export async function verifyEndpointProof(bytes: Uint8Array, options: {
   await assertTp1Authority(binding as Tp1Binding, local, [p.seller], DACS_SELLER_DISCOVERY_FORMAT);
   if (p.publicEndpoint !== listing.publicEndpoint) fail("discovery_endpoint_mismatch", 502);
   if (!p.listings.some((pin) => sameCanonical(pin, listing.listingPin))) fail("discovery_listing_missing", 502);
-  if (!sameCanonical(p.capabilities, TP1_CAPABILITIES)) fail("discovery_capabilities_unsupported", 502);
+  const pricing = advertisedPricing(p.capabilities, 502);
   if (!isUint(now) || p.issuedAt > now + ISSUED_SKEW_MS || p.expiresAt <= now) fail("discovery_expired", 502);
-  const committedAt = await commitmentTime(commitment, agreement, signedListing, readCommitmentReceipt,
-    { binding: binding as Tp1Binding, request, ...listing, now: now as number });
-  if (committedAt === undefined) assertListingWindow(await readListingDecision(readListingEligibility, listing, now as number), now as number);
+  const decision = await commitmentTime(commitment, agreement, signedListing, readCommitmentReceipt,
+    { binding: binding as Tp1Binding, request, ...listing, now: now as number })
+    ?? await readListingDecision(readListingEligibility, listing, now as number, pricing);
+  if (decision.pricingKind !== pricing) unsupportedCapabilities(502);
+  if (hasListingWindow(decision)) assertListingWindow(decision, now as number);
   await assertTp1Authority(binding as Tp1Binding, local, [p.seller], DACS_SELLER_DISCOVERY_FORMAT);
   const proof = deepFreeze({ payload: cloneJson(p), ready: p.ready });
   proofSet(proofs, proof, { binding: binding as Tp1Binding, listing: deepFreeze(listing), readListingEligibility: readListingEligibility as ListingEligibilityReader, readCommitmentReceipt });

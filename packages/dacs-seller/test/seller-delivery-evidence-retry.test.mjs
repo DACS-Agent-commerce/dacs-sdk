@@ -12,6 +12,7 @@ import { deadRefusedCreate, mayPublishAgain, provenUnsignedAbsence } from '../sr
 import { testRunCreate } from './helpers/agent-signing.mjs';
 import { createOperationSuspensions, suspensionState } from '../src/dacs/operation-suspension.mjs';
 import { lateSellerCreatePass } from '../src/devnet-demo/create-pass.mjs';
+import { requireReplacementNumber } from '../src/devnet-demo/artifact-create-release.mjs';
 import { deliverySweep } from '../src/devnet-demo/delivery-sweep.mjs';
 import { createExactOperatorApproval } from '../src/devnet-demo/operator-approval.mjs';
 import { address, agreementHash, artifactAuthority, buyer, deliveredHashFor, JOBS, PAYMENT_TX_REF, pin, requestFor, seller, sourceBinding, T0 } from './helpers/d5-policy-fixtures.mjs';
@@ -205,11 +206,9 @@ for (const kind of ['Deliverable', 'SettlementEvidence']) {
     assert.deepEqual([writes, approvals], [[number], [number]]);
     controls.proofRead = message => message === 'getAddressNonce'
       ? { result: 200, response: number, extra: null, require_reply: false } : undefined;
-    controls.usedBy.set(number, 'e'.repeat(64));
     await pass();
-    assert.deepEqual([writes, approvals, room()], [[number], [number], 'live']);
+    assert.deepEqual([writes, approvals, room()], [[number], [number], 'live'], 'a used number without its transaction proves nothing');
     controls.proofRead = undefined;
-    controls.usedBy.clear();
     assert.equal(await w.agent().openDeliveryProblem(w.s.jobId), null);
     await pass();
     assert.deepEqual([writes, approvals], [[number, number], [number, number]]);
@@ -220,6 +219,23 @@ for (const kind of ['Deliverable', 'SettlementEvidence']) {
     assert.equal(room(), 'released');
     assert.deepEqual(w.effects(), ONE_OF_EACH);
     assert.deepEqual([w.counts.evidenceSignatures, w.native.counts.resends], [2, 0]);
+  });
+}
+
+for (const kind of ['Deliverable', 'SettlementEvidence']) {
+  test(`the ordinary pass holds a proven lost ${kind} after its number was used`, HELD, async t => {
+    const { w, writes, approvals, room, pass, controls, over } = await pendingDelivery(t, kind);
+    const [number] = writes;
+    controls.usedBy.set(number, 'e'.repeat(64));
+    controls.proofRead = message => message === 'getAddressNonce'
+      ? { result: 200, response: number + writes.length - 1, extra: null, require_reply: false } : undefined;
+    w.advance(3_600_001);
+    await pass();
+    assert.deepEqual([writes, approvals, room()], [[number], [number], 'live'], 'the used number alone frees nothing');
+    await over();
+    for (let turn = 0; turn < 2; turn++) await pass();
+    assert.deepEqual([writes, approvals, room()], [[number], [number], 'live']);
+    assert.notEqual(w.agent().stageOf(w.s.jobId), 'delivered');
   });
 }
 
@@ -423,7 +439,7 @@ test('a submitted Deliverable waits for readback before the automatic pass takes
   assert.deepEqual(w.effects(), { ...ONE_OF_EACH, deliverable: 0, deliveryEvidence: 0 });
 });
 
-test('the delivery review requires the original number even after the history check returns', async () => {
+test('the ordinary delivery review requires the original number even after the number check returns', async () => {
   const jobId = JOBS[0], logicalAddress = `dacs4:deliverable:${jobId}`, artifact = { jobId };
   const input = { logicalAddress, artifactKind: 'Deliverable', artifact };
   const session = { jobId, stage: 'native-payment-evidenced', nativeEvidenceWork: { nativeReceipt: {} } };
@@ -431,16 +447,73 @@ test('the delivery review requires the original number even after the history ch
   const retained = { input, inputHash: sha256Hex(canonicalize(input)), transaction };
   const anchor = { retainedHash: async () => 'a'.repeat(64) };
   await deliverySweep.run(session, () => false, async () => {
-    const review = number => deliverySweep.review(anchor, retained, deadRefusedCreate('window closed'), async () => number);
-    const held = await review(6);
+    const review = nextNumber => deliverySweep.review(anchor, retained, deadRefusedCreate('window closed'), nextNumber);
+    const held = await review(async () => { throw new Error('the released account number is no longer next'); });
     assert.equal(held.status, 'indeterminate');
-    assert.match(held.reason, /original account number/);
+    assert.match(held.reason, /no longer next/);
     assert.equal(deliverySweep.proven(held, logicalAddress, contentHash(artifact)), false);
-    assert.equal(deliverySweep.proven(await review(5), logicalAddress, contentHash(artifact)), true);
+    const changed = await review(async () => 6);
+    assert.deepEqual(changed, { status: 'indeterminate', reason: 'the delivery write needs its original account number', noResend: true });
+    assert.equal(deliverySweep.proven(changed, logicalAddress, contentHash(artifact)), false);
+    assert.equal(deliverySweep.proven(await review(async () => 5), logicalAddress, contentHash(artifact)), true);
   });
 });
 
-test('the automatic pass checks signed delivery content and waits before consulting account history', HELD, async t => {
+test('the two-sided delivery review requires proof from requireReplacementNumber when the original number was used', async () => {
+  const jobId = JOBS[0], logicalAddress = `dacs4:deliverable:${jobId}`, artifact = { jobId };
+  const input = { logicalAddress, artifactKind: 'Deliverable', artifact };
+  const session = { jobId, stage: 'native-payment-evidenced', nativeEvidenceWork: { nativeReceipt: {} } };
+  const hash = 'a'.repeat(64), earlier = 'b'.repeat(64), other = 'c'.repeat(64);
+  const transaction = { content: { nonce: 5, data: [null, { data: artifact }] } };
+  const retained = { input, inputHash: sha256Hex(canonicalize(input)), transaction, supersedes: { hash: earlier, earlier: [], transaction } };
+  let signed = 0, sent = 0;
+  const anchor = {
+    retainedHash: async () => hash,
+    sign: () => { signed++; assert.fail('must not sign'); },
+    send: () => { sent++; assert.fail('must not send'); },
+  };
+  await deliverySweep.run(session, () => false, async () => {
+    const review = async (current, transactionAt) => {
+      let assigned = null;
+      const answer = await deliverySweep.review(anchor, retained, deadRefusedCreate('window closed'), async prior => {
+        await requireReplacementNumber(prior, current, transactionAt);
+        assigned = current + 1;
+        return assigned;
+      });
+      return { answer, assigned };
+    };
+    const refusals = [
+      ['no transaction named', 5, async () => ({ status: 'unknown' }), /no longer next/],
+      ['null history answer', 5, async () => null, /no longer next/],
+      ['account number behind prior', 3, async () => { assert.fail('must not read history below the prior nonce'); }, /no longer next/],
+      ['history read fails', 5, async () => { throw new Error('history unavailable'); }, /does not show which transaction used the released account number/],
+      ['current ended write used the number', 5, async () => ({ status: 'found', hash }), /no longer next/],
+      ['earlier ended write used the number', 5, async () => ({ status: 'found', hash: earlier }), /no longer next/],
+    ];
+    for (const [label, current, transactionAt, reason] of refusals) {
+      const { answer, assigned } = await review(current, transactionAt);
+      assert.equal(answer.status, 'indeterminate', label);
+      assert.equal(answer.noResend, true, label);
+      assert.match(answer.reason, reason, label);
+      assert.equal(assigned, null, label);
+      assert.equal(deliverySweep.proven(answer, logicalAddress, contentHash(artifact)), false, label);
+      assert.equal(mayPublishAgain(answer), false, label);
+    }
+    assert.deepEqual([signed, sent], [0, 0]);
+    const original = await review(4, async () => { assert.fail('original number needs no history read'); });
+    assert.deepEqual([original.answer.status, original.answer.noResend, original.assigned], ['rejected', true, 5]);
+    assert.equal(deliverySweep.proven(original.answer, logicalAddress, contentHash(artifact)), true);
+    const accepted = await review(5, async nonce => {
+      assert.equal(nonce, 5);
+      return { status: 'found', hash: other };
+    });
+    assert.deepEqual([accepted.answer.status, accepted.answer.noResend, accepted.assigned], ['rejected', true, 6]);
+    assert.equal(deliverySweep.proven(accepted.answer, logicalAddress, contentHash(artifact)), true);
+    assert.equal(mayPublishAgain(accepted.answer, logicalAddress), true);
+  }, () => true);
+});
+
+test('the ordinary pass checks signed delivery content and refuses a used number before account history', HELD, async t => {
   const { w, writes, approvals, controls, over } = await pendingDelivery(t, 'Deliverable');
   await over();
   const { journal } = w.native.anchors;
@@ -450,14 +523,15 @@ test('the automatic pass checks signed delivery content and waits before consult
   const changed = structuredClone(kept);
   changed.transaction.content.data[1].metadata.contentHash = 'f'.repeat(64);
   await journal.put(key, changed);
-  assert.match((await read()).reason, /same account number and content/);
+  const history = t.mock.method(controls.usedBy, 'has');
+  assert.equal((await read()).reason, 'the saved delivery writes need the same account number and content');
+  assert.equal(history.mock.callCount(), 0);
   await journal.put(key, kept);
   const [number] = writes;
-  const history = t.mock.method(controls.usedBy, 'has');
   controls.usedBy.set(number, 'e'.repeat(64));
   controls.proofRead = message => message === 'getAddressNonce'
     ? { result: 200, response: number, extra: null, require_reply: false } : undefined;
-  assert.match((await read()).reason, /original account number/);
+  assert.deepEqual(await read(), { status: 'indeterminate', reason: 'the delivery write needs its original account number', noResend: true });
   assert.equal(history.mock.callCount(), 0);
   assert.deepEqual([writes, approvals], [[number], [number]]);
 });
@@ -467,17 +541,25 @@ test('each signed delivery predecessor authenticates for this job, number and co
   const content = { nonce: 3, data: [null, { data: { jobId }, metadata: { logicalAddress, artifactKind: 'Deliverable' } }] };
   const prior = { transaction: { content } };
   const anchor = { projectionAuthentic: (signed, receipt) => signed.hash === receipt.transactionRef.value };
-  await deliverySweep.run({ jobId }, () => false, () => {
+  for (const twoSided of [false, true]) await deliverySweep.run({ jobId }, () => false, () => {
     const check = (signed, history = prior) => deliverySweep.checkSigned(anchor, history, hash, signed);
     check({ hash, content });
-    const waiting = /same account number and content/;
+    const waiting = twoSided ? /account number and content of their order/ : /same account number and content/;
     assert.throws(() => check({ hash: 'b'.repeat(64), content }), waiting);
     assert.throws(() => check({ hash, content: { ...content, nonce: 4 } }), waiting);
+    // An earlier write can have a lower number, and with it another storage address. The last one can't.
+    const at = (nonce, storageAddress) => ({ nonce, data: [null, { ...content.data[1], storageAddress }] });
+    const last = { hash: 'c'.repeat(64), transaction: { content: at(3, 'stor-3') } };
+    const earlier = () => check({ hash, content: at(2, 'stor-2') }, last);
+    if (twoSided) earlier();
+    else assert.throws(earlier, waiting);
+    assert.throws(() => check({ hash, content: at(2, 'stor-2') }, { ...last, hash }), waiting);
+    assert.throws(() => check({ hash, content: at(3, 'stor-2') }, last), waiting);
     const other = structuredClone(content);
     other.data[1].metadata.logicalAddress = `dacs4:deliverable:${JOBS[1]}`;
     assert.throws(() => check({ hash, content: other }, { transaction: { content: other } }), waiting);
     const changed = structuredClone(content);
     changed.data[1].data.jobId = JOBS[1];
     assert.throws(() => check({ hash, content: changed }), waiting);
-  });
+  }, () => twoSided);
 });

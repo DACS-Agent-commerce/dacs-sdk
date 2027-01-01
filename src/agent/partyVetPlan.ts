@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import { types as nodeTypes } from "node:util";
 
 import type {
@@ -30,6 +31,8 @@ import {
 } from "../identity/index.js";
 import {
   isDurableSessionRecipeRegistrySnapshot,
+  isDurableInCodeRecipeSnapshot,
+  type DurableInCodeRecipeSnapshot,
   isDurableSessionRecipePin,
   type DurableSessionRecipeRegistrySnapshot,
   type DurableSessionRecipePin,
@@ -37,6 +40,9 @@ import {
 import type { VerificationMethod } from "../registry/types.js";
 import {
   createPresenceClassifier,
+  emptyRequirementFails,
+  hasValidResultTimeOrder,
+  usesPhaseOneVet,
   isCompositeBundleRequirement,
   presenceRequirementPreflight,
   type CompositeBundleRequirement,
@@ -122,7 +128,9 @@ export interface PartyVetPlanInput {
   verifier: Pick<ComponentSignature, "algorithm" | "signer">;
   attempts: PartyVetAttemptInput[];
   /** Required for PCR-6 even when presence mode creates no recipe pins. */
-  sessionRecipeRegistrySnapshot?: DurableSessionRecipeRegistrySnapshot;
+  sessionRecipeRegistrySnapshot?: DurableSessionRecipeRegistrySnapshot | DurableInCodeRecipeSnapshot;
+  /** Explicitly select PA-1 instead of the chain registry. */
+  acceptedAnchoring?: "in-code";
   /** Independently authenticated control of the exact non-key presented claim. */
   presentedClaimControlled?: boolean;
   supplementary?: SupplementarySignal[];
@@ -174,6 +182,7 @@ export interface PartyVetPlan {
   pinScopeHash: string;
   /** Exact job-wide registry snapshot shared by every attempt pin. */
   sessionRecipeRegistrySnapshotHash?: string;
+  acceptedAnchoring?: "in-code";
   /** Durable PCR-2 clock fixed by the authenticated session snapshot. */
   presenceEvaluatedAt?: number;
   /** Captured DACS-1 step (6) result for a non-key primary selector. */
@@ -347,7 +356,7 @@ function claimParts(claim: string, label: string): {
   if (
     typeof claim !== "string" ||
     claim.length === 0 ||
-    claim.normalize("NFC") !== claim ||
+    !isNfc(claim) ||
     /[\u0000-\u001f\u007f\s]/.test(claim)
   ) {
     throw new DacsError(`${label} must be a canonical ClaimReference`);
@@ -368,7 +377,7 @@ function nonEmptyNfc(value: unknown, label: string): string {
   if (
     typeof value !== "string" ||
     value.length === 0 ||
-    value.normalize("NFC") !== value ||
+    !isNfc(value) ||
     /[\u0000-\u001f\u007f]/.test(value)
   ) {
     throw new DacsError(`${label} must be a non-empty NFC string`);
@@ -887,6 +896,7 @@ export function createPartyVetPlan(source: PartyVetPlanInput): PartyVetPlan {
       ],
       [
         "sessionRecipeRegistrySnapshot",
+        "acceptedAnchoring",
         "presentedClaimControlled",
         "supplementary",
         "warnings",
@@ -940,14 +950,18 @@ export function createPartyVetPlan(source: PartyVetPlanInput): PartyVetPlan {
     throw new DacsError("party Vet presented-claim control result must be boolean");
   }
   const sessionSnapshot = source.sessionRecipeRegistrySnapshot;
-  if (
-    sessionSnapshot !== undefined &&
-    (!isDurableSessionRecipeRegistrySnapshot(sessionSnapshot) ||
-      sessionSnapshot.jobId !== jobId)
-  ) {
+  const inCode = source.acceptedAnchoring === "in-code";
+  if (source.acceptedAnchoring !== undefined && !inCode) {
+    throw new DacsError("unsupported party Vet registry anchoring");
+  }
+  const authenticated = inCode ? isDurableInCodeRecipeSnapshot : isDurableSessionRecipeRegistrySnapshot;
+  if (sessionSnapshot !== undefined && (!authenticated(sessionSnapshot) || sessionSnapshot.jobId !== jobId)) {
     throw new DacsError(
       "party Vet registry snapshot must be runtime-authenticated and job-bound",
     );
+  }
+  if (inCode && sessionSnapshot === undefined) {
+    throw new DacsError("party Vet requires the authenticated session registry snapshot");
   }
   if (presenceMembers.length > 0 && sessionSnapshot === undefined) {
     throw new DacsError(
@@ -1276,6 +1290,7 @@ export function createPartyVetPlan(source: PartyVetPlanInput): PartyVetPlan {
   const planPayload = deepFreeze({
     planVersion: "1" as const,
     pinScopeHash,
+    ...(inCode ? { acceptedAnchoring: "in-code" as const } : {}),
     ...(sessionRecipeRegistrySnapshotHash !== undefined
       ? { sessionRecipeRegistrySnapshotHash }
       : {}),
@@ -1332,24 +1347,23 @@ function validateOutcome(
     result.method !== attempt.method.kind ||
     result.signature.algorithm !== plan.verifier.algorithm ||
     result.signature.signer !== plan.verifier.signer ||
-    result.verifiedAt < result.fetchedAt ||
+    !hasValidResultTimeOrder(result, usesPhaseOneVet(plan)) ||
     (result.validUntil !== undefined && result.validUntil < result.verifiedAt)
   ) {
     throw new DacsError(`party Vet outcome ${index} result bindings are invalid`);
   }
-  return deepFreeze({
-    attemptId: attempt.attemptId,
-    result,
-  });
+  return deepFreeze({ attemptId: attempt.attemptId, result });
 }
 
 type PartyVetQualificationDecisions = ReadonlyMap<string, VerificationDecision>;
 
 function effectiveAttemptDecision(
+  plan: Readonly<PartyVetPlan>,
   attempt: Readonly<PartyVetRequirementAttempt>,
   outcome: Readonly<PartyVetAttemptOutcome> | undefined,
   evaluatedAt?: number,
   qualifications?: PartyVetQualificationDecisions,
+  purpose: "aggregate" | "schedule" = "aggregate",
 ): VerificationDecision | undefined {
   if (!outcome) return undefined;
   if (attempt.recipe.availability === "mocked" ||
@@ -1357,18 +1371,16 @@ function effectiveAttemptDecision(
     attempt.recipe.availability === "disabled") {
     return "error";
   }
-  if (
-    attempt.sharedResultGroup !== undefined &&
-    evaluatedAt !== undefined &&
-    attempt.requirement.maxAge !== undefined
-  ) {
+  // An unshared pass closes its execution prefix even if it ages out of
+  // aggregation. Replay must not authorize another attempt.
+  const phaseOne = usesPhaseOneVet(plan);
+  const checkAge = phaseOne ? purpose === "aggregate" || attempt.sharedResultGroup !== undefined
+    : attempt.sharedResultGroup !== undefined && evaluatedAt !== undefined;
+  if (checkAge && attempt.requirement.maxAge !== undefined) {
+    if (evaluatedAt === undefined) throw new DacsError("party Vet maxAge requires an evaluation time");
     const freshnessWindow = attempt.requirement.maxAge * 1_000;
     const expiresAt = outcome.result.verifiedAt + freshnessWindow;
-    if (
-      !Number.isSafeInteger(freshnessWindow) ||
-      !Number.isSafeInteger(expiresAt) ||
-      evaluatedAt > expiresAt
-    ) {
+    if (!Number.isSafeInteger(freshnessWindow) || !Number.isSafeInteger(expiresAt) || evaluatedAt > expiresAt) {
       return "fail";
     }
   }
@@ -1421,10 +1433,11 @@ function nextAttempt(
       if (!outcome) return attempt;
       if (
         effectiveAttemptDecision(
-          attempt,
+          plan, attempt,
           outcome,
           evaluatedAt,
           qualifications,
+          "schedule",
         ) === "pass"
       ) break;
     }
@@ -1471,10 +1484,11 @@ function skippedAttemptIds(
         if (
           attempt &&
           effectiveAttemptDecision(
-            attempt,
+            plan, attempt,
             completed.get(attempt.attemptId),
             evaluatedAt,
             qualifications,
+            "schedule",
           ) === "pass"
         ) {
           satisfied = true;
@@ -1501,7 +1515,7 @@ function plannedEntryDecision(
   );
   return attempt
     ? effectiveAttemptDecision(
-        attempt,
+        plan, attempt,
         completed.get(attempt.attemptId),
         evaluatedAt,
         qualifications,
@@ -1515,6 +1529,7 @@ function planSelectorAuthorized(
   evaluatedAt?: number,
   qualifications?: PartyVetQualificationDecisions,
 ): boolean {
+  if (emptyRequirementFails(plan, plan.identityBundle.presentedBy)) return false;
   const selector = plan.requirement.primaryClaimSelector;
   if (selector === undefined) return true;
   const presented = parseCanonicalClaimReference(plan.identityBundle.presentedBy);
@@ -1529,7 +1544,7 @@ function planSelectorAuthorized(
   const verifiedSelector = plan.attempts.some((attempt) => {
     const outcome = completed.get(attempt.attemptId);
     return claimIdentityKey(attempt.claimSubject) === presentedKey && effectiveAttemptDecision(
-      attempt,
+      plan, attempt,
       outcome,
       evaluatedAt,
       qualifications,
@@ -1604,7 +1619,7 @@ function aggregateComplete(
       ? entry.presenceDecision
       : attempt
         ? effectiveAttemptDecision(
-            attempt,
+            plan, attempt,
             completed.get(attempt.attemptId),
             evaluatedAt,
             qualifications,
@@ -1637,7 +1652,7 @@ function aggregateComplete(
         );
         return attempt
           ? effectiveAttemptDecision(
-              attempt,
+              plan, attempt,
               completed.get(attempt.attemptId),
               evaluatedAt,
               qualifications,

@@ -2,12 +2,13 @@
 // the wire verifies and uses up the proof inside the request's owned execution, and only then is it an action the anchor accepts.
 // A delegated buyer holds no session key to sign that proof: its payment command names the withheld CREATE with the unsigned
 // `x-dacs-explicit-resume-scope` pointer instead, on the command path only.
+import { capture } from '@kynesyslabs/dacs/ingress/v1';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { assertNewText } from '../util/combining.mjs';
-import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_RESUME_HEADER, verifyExplicitCreateResume, WireError } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_RESUME_HEADER, TP1_PROFILE_REVISION, verifyExplicitCreateResume, WireError } from '@kynesyslabs/dacs/wire';
 import { refusedBeforeRegister } from '../devnet-demo/retained-resume.mjs';
 import { PAYMENT_SUSPENSION } from './payment-suspension.mjs';
-import { SellerTransportError } from './seller-transport-auth.mjs';
+import { SellerTransportError } from './seller-transport-body.mjs';
 
 const HEADER_TEXT = /^[A-Za-z0-9_-]+$/;
 const REFUSAL_DETAIL_MAX = 240;
@@ -32,16 +33,24 @@ export const EXPLICIT_RESUME_SCOPE_HEADER = 'x-dacs-explicit-resume-scope';
 const SCOPE_KEYS = ['hash', 'lane', 'operationId'];
 const HASH_TEXT = /^[0-9a-f]{64}$/;
 const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-// The scope `{ operationId, lane, hash }` a pointer's text names, or null when it is not exactly that object as canonical JSON.
-function scopeOf(text) {
+// The scope `{ operationId, lane, hash }` a pointer's bytes name, or null when they are not exactly that object as canonical JSON.
+function scopeOf(bytes) {
   let scope;
-  try { scope = JSON.parse(text); } catch { return null; }
+  // Check the combining-mark limit before anything normalizes untrusted header text.
+  try { scope = JSON.parse(STRICT_UTF8.decode(bytes)); assertNewText(scope); } catch { return null; }
+  if (TP1_PROFILE_REVISION !== 'TP-1') {
+    const taken = capture(bytes);
+    if (!taken.ok || taken.value.originalHash !== taken.value.canonicalHash) return null;
+    scope = taken.value.value;
+  }
   if (scope === null || typeof scope !== 'object' || Array.isArray(scope) || JSON.stringify(Object.keys(scope).sort()) !== JSON.stringify(SCOPE_KEYS)) return null;
   const { operationId, lane, hash } = scope;
   if (typeof operationId !== 'string' || operationId === '' || typeof lane !== 'string' || lane === '' || typeof hash !== 'string' || !HASH_TEXT.test(hash)) return null;
-  // A lone surrogate is valid JSON text but has no canonical form: canonicalize throws for it.
-  // Check the combining-mark limit before canonicalize normalizes untrusted header strings.
-  try { assertNewText(scope); return canonicalize({ operationId, lane, hash }) === text ? Object.freeze({ operationId, lane, hash }) : null; } catch { return null; }
+  try {
+    assertNewText(scope);
+    if (canonicalize(scope) !== Buffer.from(bytes).toString('utf8')) return null;
+    return Object.freeze({ operationId, lane, hash });
+  } catch { return null; }
 }
 /**
  * Node `headers`' explicit resume scope pointer as the frozen `{ operationId, lane, hash }` it names, or null without one. The value
@@ -52,9 +61,7 @@ export function carryResumeScope(headers) {
   const value = headers[EXPLICIT_RESUME_SCOPE_HEADER];
   if (value === undefined) return null;
   const bytes = typeof value === 'string' && value.length <= DACS_SELLER_HTTP_LIMITS.maxHeaderLength && HEADER_TEXT.test(value) ? Buffer.from(value, 'base64url') : null;
-  let text = null;
-  try { if (bytes !== null && bytes.toString('base64url') === value) text = STRICT_UTF8.decode(bytes); } catch { /* not UTF-8: refused below */ }
-  const scope = text === null ? null : scopeOf(text);
+  const scope = bytes !== null && bytes.toString('base64url') === value ? scopeOf(bytes) : null;
   if (scope === null) throw new SellerTransportError('bad_request', 400);
   return scope;
 }

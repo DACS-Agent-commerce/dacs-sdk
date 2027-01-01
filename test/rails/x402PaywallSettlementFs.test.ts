@@ -13,8 +13,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
+const revision = vi.hoisted(() => ({ phaseOneWire: false }));
+vi.mock("../../src/wire/revision.js", () => revision);
 
+import { crashFulfilmentWorker } from "../helpers/fulfilmentCrash.js";
 import { canonicalize, sha256Hex } from "../../src/canonical/index.js";
 import {
   createFsX402PaywallSettlementStore as createRootFsStore,
@@ -148,6 +151,52 @@ function lockDirectory(directory: string, settlementKey: string): string {
 }
 
 describe("filesystem x402 paywall settlement store", () => {
+  afterEach(() => { revision.phaseOneWire = false; });
+  test.each([false, true])("store methods and lock errors with Phase 1 = %s", async enabled => {
+    revision.phaseOneWire = enabled;
+    const dir = await temporaryStoreDirectory();
+    const store = await createFsX402PaywallSettlementStore({ dir, lockTimeoutMs: 10 });
+    expect(Object.hasOwn(store, "saveOpenOrderReason")).toBe(enabled);
+    const intent = intentFor();
+    const lock = lockDirectory(dir, intent.settlementKey);
+    await mkdir(lock, { mode: 0o700 });
+    await writeFile(join(lock, "owner.json"), JSON.stringify({ pid: process.pid, token: "held" }), { mode: 0o600 });
+    const error = await store.claim(intent).catch(reason => reason);
+    expect(error.message).toBe("timed out acquiring x402 paywall settlement lock");
+    expect(error.constructor.name).toBe(enabled ? "LockTimeout" : "DacsError");
+  });
+
+  test.for([
+    ["access-start-before-session-update", "the access term starts before the latest session update"],
+    ["access-start-in-future", "the access term starts after the current clock"],
+    ["delivery-block-before-access-start", "the delivery block precedes the access term"],
+  ] as const)("retains %s across a restart", { timeout: 65_000 }, async ([code, reason], { task }) => {
+    revision.phaseOneWire = true;
+    const jobId = "0".repeat(26);
+    const dir = await crashFulfilmentWorker(import.meta.url, task.name, async (path, crash) => {
+      const store = await createFsX402PaywallSettlementStore({ dir: path });
+      await store.saveOpenOrderReason!({ jobId, code, observedAt: 200 });
+      crash();
+    });
+    const file = join(dir, `${jobId}.${code}.json`);
+    const saved = { jobId, code, reasons: [reason], firstObservedAt: 200, lastObservedAt: 200 };
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual(saved);
+    const reopened = await createFsX402PaywallSettlementStore({ dir });
+    await reopened.saveOpenOrderReason!({ jobId, code, observedAt: 100 });
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ ...saved, firstObservedAt: 100 });
+  });
+
+  test("requires a known access reason and a valid observation time", async () => {
+    revision.phaseOneWire = true;
+    const dir = await temporaryStoreDirectory();
+    const store = await createFsX402PaywallSettlementStore({ dir });
+    const jobId = "0".repeat(26);
+    await expect(store.saveOpenOrderReason!({ jobId, code: "unknown", observedAt: 100 }))
+      .rejects.toThrow("invalid open order observation");
+    await expect(store.saveOpenOrderReason!({ jobId, code: "access-start-in-future", observedAt: -1 }))
+      .rejects.toThrow("invalid open order observation");
+  });
+
   test("is exported from the public root and rails entrypoints", () => {
     expect(createRootFsStore).toBe(createFsX402PaywallSettlementStore);
     expect(createRailsFsStore).toBe(createFsX402PaywallSettlementStore);

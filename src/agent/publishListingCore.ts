@@ -2,10 +2,14 @@ import { types as nodeTypes } from "node:util";
 
 import { ARTIFACT_SEPARATORS } from "../artifacts/registry.js";
 import { signComponentArtifact } from "../artifacts/signatures.js";
-import type { ListingDraft, ListingPin } from "../artifacts/types.js";
+import type { ListingDraft, ListingEnvelope, ListingPin } from "../artifacts/types.js";
 import {
+  hasListingDraftShape,
   isListing,
   isListingDraft,
+  LISTING_SIZE_LIMIT_OCTETS,
+  listingEnvelopeShapeRefusal,
+  oversizedListingOctets,
   readListingArtifact,
 } from "../artifacts/validators.js";
 import {
@@ -20,6 +24,8 @@ import {
   snapshotCanonicalJsonRead,
 } from "../canonical/snapshot.js";
 import { DacsError, SubstrateError } from "../errors.js";
+import { signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
+import { phaseOneWire } from "../wire/revision.js";
 import type { OwnedAnchorScan } from "../substrate/anchorResolution.js";
 import type { AnchorWriteOnceOptions } from "../substrate/SubstrateAdapter.js";
 import type { Signer } from "../crypto/byteSignerTypes.js";
@@ -345,19 +351,23 @@ function assertContiguousHistory(
       );
     }
 
-    const stored = readListingArtifact(anchor.value);
-    if (stored?.compatibility !== "normative") {
-      throw new DacsError(
-        `listing history anchor ${anchor.address} is not a readable signed Listing`,
-      );
+    // In Phase 1 an oversized predecessor occupies its version. The target still requires a readable envelope.
+    let stored: ListingDraft | ListingEnvelope | undefined = readListingArtifact(anchor.value)?.listing;
+    if (!stored) {
+      const body = { ...anchor.value };
+      delete body.signature;
+      if (!phaseOneWire || version >= listing.listingVersion || !hasListingDraftShape(body) || oversizedListingOctets(body) === null ||
+          listingEnvelopeShapeRefusal(anchor.value) !== null) {
+        throw new DacsError(
+          `listing history anchor ${anchor.address} is not a readable signed Listing`,
+        );
+      }
+      stored = body;
     }
-    const storedPublisher = stored.listing.seller.identity.presentedBy;
-    const storedId = stored.listing.listingId;
-    const storedVersion = stored.listing.listingVersion;
     if (
-      storedPublisher !== listing.seller.identity.presentedBy ||
-      storedId !== listing.listingId ||
-      storedVersion !== version
+      stored.seller.identity.presentedBy !== listing.seller.identity.presentedBy ||
+      stored.listingId !== listing.listingId ||
+      stored.listingVersion !== version
     ) {
       throw new DacsError(
         `listing history anchor ${anchor.address} does not match its owner-bound ` +
@@ -402,9 +412,23 @@ export async function publishListingCore(
     );
   }
   // DACS-1 §6.3.4 LP-2 and CORE §11.1.2: new writes are normative only.
-  if (!isListingDraft(listing)) {
+  if (!hasListingDraftShape(listing)) {
     throw new DacsError(
       "publishListing requires a normative unsigned DACS-1 §6.3.4 Listing",
+    );
+  }
+  // DACS-1 §6.3.2: a session nonce belongs to a session, and a Listing to none. Phase 0 Listings have one.
+  if (phaseOneWire && listing.seller.identity.sessionNonce !== undefined) {
+    throw new DacsError("A Listing's identity must not carry a session nonce.", {
+      code: "listing.identity_session_nonce",
+    });
+  }
+  const oversized = phaseOneWire ? oversizedListingOctets(listing) : null;
+  if (oversized !== null) {
+    throw new DacsError(
+      `the Listing draft has ${oversized} canonical bytes without its signature, over the ` +
+        `${LISTING_SIZE_LIMIT_OCTETS} bytes of DACS-1 §6.3.4; shorten its text, or publish the long text ` +
+        "elsewhere and name it in offering.extendedDescriptionUrl with offering.extendedDescriptionHash",
     );
   }
   const payloadCapability = await resolveListingPayloadVerificationCapability(
@@ -534,6 +558,9 @@ export async function publishListingCore(
     }
   }
 
+  if (phaseOneWire && !signingBytesFor(listing, "Listing", isListingDraft).ok) {
+    throw new DacsError("Listing draft cannot be signed");
+  }
   const signed = await signComponentArtifact(
     listing,
     ARTIFACT_SEPARATORS.Listing,

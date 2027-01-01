@@ -13,6 +13,18 @@ export default class SellerDatabase extends DatabaseSync {
 
   get inTransaction() { return this.isTransaction; }
 
+  pragma(source, { simple = false } = {}) {
+    const statement = this.prepare("PRAGMA " + source);
+    return simple ? statement.pluck().get() : statement.all();
+  }
+
+  prepare(sql) {
+    const statement = super.prepare(sql);
+    const first = row => row && Object.values(row)[0];
+    statement.pluck = () => ({ get: (...args) => first(statement.get(...args)), all: (...args) => statement.all(...args).map(first) });
+    return statement;
+  }
+
   transaction(write) {
     return { immediate: () => {
       this.exec("BEGIN IMMEDIATE");

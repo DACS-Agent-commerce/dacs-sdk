@@ -8,7 +8,7 @@ negotiation (DACS-3), the finalized commitment, `pay-dem` payment intake and
 delivery through the core SDK (`@kynesyslabs/dacs`), with the operator's Vet
 context, native payment evidence and native DEM delivery capabilities, which the
 host requires. The `dacs-seller` command line has eight commands: `init`,
-`session-key`, `doctor`, `listing publish`, `start`, `status`, `approvals` and `backup`. The package also
+`doctor`, `listing publish`, `start`, `session-key`, `status`, `approvals` and `backup`. The package also
 ships a Caddyfile and a systemd unit in `templates/`; "Install a testnet seller"
 below uses both. The kit is ported from the plugin seller kit (see
 [SOURCES.md](SOURCES.md)). It builds its Node wallet through the client's Node
@@ -167,6 +167,21 @@ the price for the payment receipt and for the anchor receipt. There is no defaul
 `start` refuses a missing one (`seller_config_incomplete`) before it takes the data
 directory's lock, opens the key or listens.
 
+Only a two-sided seller build requires two more top-level fields in `seller.json`.
+Both are operator choices in milliseconds. Use JSON numbers from 0 through
+9007199254740991, whole numbers only. Neither has a default.
+
+- `clockUncertaintyMs` bounds the error of the seller's local clock. A missing or
+  invalid value refuses startup with `two_sided_clock_bound_missing`.
+- `maxFutureSkewMs` sets how far ahead of that clock a block timestamp may be,
+  in addition to the clock uncertainty. A missing or invalid value refuses
+  startup with `two_sided_future_skew_missing`.
+
+Set the bounds from your time service and your policy for future timestamps.
+Correct the named field and restart. Each start reads both values before taking
+the data directory lock or opening the wallet. A change affects subsequent
+proof checks and leaves open orders in place. Omit both for ordinary operation.
+
 For `fixed-text`, `listing publish` computes `offering.deliverable.expectedSizeBytes`
 from the complete canonical UTF-8 report, including JSON escaping, the Listing ID,
 version, title and fixed-width purchase identifiers. The entire report must fit in
@@ -272,8 +287,124 @@ uses it again. When the seller keeps failing (5 starts within 600 seconds),
 systemd stops restarting it and marks the unit failed; once the cause is fixed, run
 `sudo systemctl reset-failed dacs-seller` before you start it again.
 
+## Prepare a testnet relay for price talks
+
+Fixed purchases need no relay. Leave `negotiation` out of `seller.json` in this
+release. The package has no installed relay and the CLI has no `relay-check`
+command. The following procedure is for an approved private testnet deployment
+with both features. Keep the pins and test results private. Stop at any failed check.
+
+1. Obtain operator approval and a successful private network probe. Confirm both
+   fork schedules, startup data and support for unstaked batches. Record the original
+   node's start time. Use a separate machine with enough disk space, a synchronized
+   clock, direct DNS, a TLS certificate and Docker Compose. Obtain the approved
+   testnet release, pinned image, network files, hashes, chain ID and peers.
+   Give the relay a fresh identity. Never enroll it as a validator or give it stake.
+2. In a separate node checkout copy `.env.example` to `.env` with mode 0600. Set a
+   fresh database password, leave Compose profiles off and set the following values.
+
+   ```text
+   INSTANCE_SUFFIX=_p2relay
+   COMPOSE_PROJECT_NAME=demos-p2relay
+   TLSNOTARY_ENABLED=false
+   RPC_PORT=54550
+   OMNI_PORT=54551
+   GOSSIP_PORT=9195
+   RPC_SIGNALING_PORT=3105
+   METRICS_HOST_PORT=9190
+   TLSNOTARY_PORT=7247
+   TLSNOTARY_PROXY_PORT=55788
+   L2PS_MESSAGING_ENABLED=true
+   L2PS_MESSAGING_PORT=3106
+   L2PS_MESSAGING_BIND=127.0.0.1
+   L2PS_MESSAGING_TRUST_PROXY=true
+   ```
+
+   Set the TLSNotary proxy MIN/MAX port range to 55100–55163 and `EXPOSED_URL` to
+   the peer-reachable HTTP origin on 54550. Set `TRUSTED_PROXIES` to the proxy
+   address as seen by the node. An empty list trusts other local addresses too.
+3. Before launch, restrict RPC to loopback and approved peers and peer ports to
+   approved peers. Reject other connections at both network and Docker ingress,
+   including IPv6. Allow public WSS only on 443. Only the proxy may reach 3106.
+   Check `ss -ltn` and `docker compose config` locally for free ports and fresh,
+   suffixed containers, networks and volumes. Check the URL, port, mappings and
+   forwarding at every DNS address. The sole published RPC port must be 54550
+   (the default is 53550). Avoid `./run --docker` because it clears the suffix.
+4. Verify the file checksums. Mount genesis and the extracted snapshot read-only.
+   Set `EXPECTED_GENESIS_HASH` and `EXPECTED_GENESIS_BLOCK_HASH`. Pull the pinned
+   image and run `genesis-hash`. Compare both hashes, schedules, chain ID and
+   manifest. Before boot, seed `demos_peerlist.json` in `demos_node_state_p2relay`
+   with approved peer public keys mapped to their exact announced URLs. Exclude
+   the relay itself. An empty list leaves the node dormant.
+5. Wait for each command to succeed, including migration before boot.
+
+   ```sh
+   docker compose up -d --wait postgres
+   docker compose run --rm --no-deps --name demos-migrate_p2relay node bun run migration:run
+   docker compose up -d --no-build
+   curl -fsS http://127.0.0.1:54550/health
+   curl -fsS http://127.0.0.1:54550/publickey
+   ```
+
+6. Wait for `ready: true`, connected peers and an advancing height caught up with
+   the trusted node. Record the fresh bare public key. At the independent trusted
+   RPC root require `getNetworkInfo` to show the expected chain and matching fork
+   heights, an inactive `l2psGate` and a readable `l2psSettlement`. For the relay
+   key require `getValidatorInfo` to return `null` and `getStakedAmount` to return `"0"`.
+7. Run `./scripts/l2ps-create-subnet.sh dacs-p2-testnet --container demos-node_p2relay --rpc http://127.0.0.1:54550`.
+   It writes the subnet files and restarts the node. Leave the keys there. Recheck
+   health, identity and sync. Confirm port 3106 in the messaging logs. Locally POST
+   a `nodeCall` for `getL2PSParticipationById` with data `{"l2psUid":"dacs-p2-testnet"}`.
+   Require `participating: true` and matching `l2psUid` and `nodeIdentity`.
+8. Terminate TLS on the dedicated host. Verify only the proxy can reach loopback
+   port 3106. Forward only WebSocket upgrades at `/` there, preserving the hello
+   query. Replace client-supplied `X-Forwarded-For` with the actual client socket
+   address so clients have separate rate limits. Never proxy RPC.
+
+   Install the same approved genesis identity, numeric chain ID and relay in both
+   products. Keep `rpcUrl` on the independent trusted node. Only in a build that
+   accepts the complete group, replace both placeholders and merge this object
+   into `seller.json`. Use a lowercase DNS name with no path or trailing slash
+   and the bare public key as 64 lowercase hexadecimal digits.
+
+   ```json
+   {
+     "negotiation": {
+       "relay": { "origin": "wss://<relay-host>", "nodeKey": "<bare-public-key>", "l2psUid": "dacs-p2-testnet" },
+       "maxOpenTalks": 1, "maxOpenPerBuyer": 1, "settings": { "answerMode": "ask" }
+     }
+   }
+   ```
+
+9. Verify the sole published RPC port again. From outside the permitted network
+   require `dacs-seller relay-check --data-dir /var/lib/dacs-seller` to pass,
+   including the signed hello and explicit refusal on 54550 at every address.
+   A timeout is inconclusive. The result covers one outside view at one time and
+   cannot predict later stake. Repeat after any restart or deployment change.
+   Before any talk, save the results of a private relay trial without a wallet
+   or payment. Verify the approved node passes, a validator, wrong key and stopped
+   relay are refused, and stopping the relay closes an open connection. Then have
+   a second operator verify a test talk across machines with matching pins and
+   both signed openings. Compare the original node's start time.
+   If uncertain, disable talks and close the proxy. Use `docker compose stop`
+   only in the verified project and retain its volumes.
+
 ## The seller host
 
+Before taking the directory lock, the host checks for unresolved purchases under retired profiles.
+If startup stops with `previous_purchase_open`, finish the purchase with the previous version and start again. The check leaves the store unchanged.
+
+The optional synchronous `contextSessionState({ jobId })` capability returns a DACS-5 state name or `null` (unknown).
+A terminal state closes the job to new work. Unspent units require proof of delivery or nonpayment for release. The order still counts toward `maxJobs` until
+its retention windows pass, its work finishes and the seller can prove that it was delivered and its session is finalised, or prove
+that it was unpaid and can no longer be paid. A commitment can still have a payment that was included in time. Keep the order even
+when the deadline has passed and no payment has been reported.
+Delivery requires both a completed payment answer and the seller's verified delivery record. When the seller publishes delivery
+evidence, its own record must include the receipt. This covers late reports and orders from earlier versions.
+A completed commitment, commitment signature or payment in the wire journal prevents a finding of nonpayment.
+A completed proposal also prevents it when the order record is missing. So does a legacy effect in `peer_effect_jobs` other than the context
+admission's own effect. A pending commitment signature or an unreadable step keeps the place.
+Completed answers and admission proofs remain available for retries.
 ### When a job closes
 
 A terminal session closes the job to new work. Start a new purchase with a new job ID.
@@ -357,13 +488,17 @@ that already hold an allocation go on. Terminal allocation cleanup
 runs at startup and when a store reader observes a terminal session through
 `contextSessionState`, and the host's 60-second sweep repeats it while the host
 runs. With no `contextSessionState` the units a purchase keeps after its context
-step are given back once it reads as abandoned (above; one that retains commitment work or holds a payment stays allocated); with an operator's
-`contextSessionState` they stay allocated until that reader names a terminal state. A late payment
-report that ends with a final answer gives the order's unspent units back either way. A terminal name closes a job to new work, but
+step are given back once it reads as abandoned (above; one that retains commitment work or holds a payment stays allocated) or once its paid order is finished:
+the Deliverable, the payment evidence and, when the order asks for it, the delivery evidence are read back, and the final
+payment answer is stored. The cleanup closes such an order as `finalised`. Until then its units stay allocated. With
+`deliveryEvidenceEnabled: false` an order asks for no delivery evidence and is finished as `delivery-ready`. With an operator's
+`contextSessionState` release also requires a terminal state from that reader. Once that state is saved, an unpaid ordinary
+order with no commitment work gives back its place even if the reader later answers `null`. A paid order needs finalisation,
+recorded delivery and a saved payment answer. A terminal name closes a job to new work, but
 not a committed order to its own payment: the cleanup keeps the order's purchase details, and a payment made
 inside the approval is still taken when the buyer reports it late (see "Late payment reports").
 
-The first terminal DACS-5 name any reader sees (challenge issuance and reclamation,
+The first proven terminal DACS-5 name a reader sees (challenge issuance and reclamation,
 the store's reservation accounting, startup cleanup and the coordinator) is kept as
 a durable, insert-only terminal closure for the job, together with the release of
 its open slots. It commits with the work that saw it or, when that work is refused,
@@ -378,7 +513,8 @@ checks the parties, Listing pin, payer and inclusion by the Agreement deadline a
 An order retired by an earlier version can take this report after restart if the closed owner, Agreement binding
 and purchase profile remain and the job has no active place. The report uses reservation capacity without
 reopening the job or taking another place. A completed payment only replays.
-The coordinator runs the synchronous, read-only gates registered with `addPreAccountingGate` in registration order.
+A host without `contextSessionState` continues to answer Agreement and bundle reads for a finished order
+while its purchase profile remains. The coordinator runs the synchronous, read-only gates registered with `addPreAccountingGate` in registration order.
 Completed operations skip the gates. First payment reports and retries still pass through them. The host registers a gate that refuses a request with a fresh
 nonce under the binding of an operation whose unfinished attempt is still inside
 its lease `seller_effect_pending` (503), so that retry is not charged and its
@@ -432,6 +568,7 @@ const capabilities = ({ lease, journal, deliveryJournal, artifactAnchor, walletS
   maxJobs: 10000,        // shared agent/store active job cap; checked before challenge consumption
   maxRecords: 10000,     // optional limit on the store's challenge and context records and retained accounting rows
   maxReservationUnits: 10000, // optional reservation budget, default maxRecords; a purchase allocation is 68 units, or 85 with commitOnSignature
+  // maxStartsPerHour: optional positive whole number; how many purchases may start per hour
   deliveryEvidenceEnabled, // optional boolean (default false): publish settlement evidence with delivery
   listener,              // required: { mode: 'proxy', host: '127.0.0.1' | '::1', port, publicOrigin } or
                          // { mode: 'tls', host: <IP address>, port, publicOrigin, tls: { cert, key } };
@@ -657,6 +794,7 @@ A store that already exists is checked against the journal on every start,
 before the host listens. Each nonce key must match an accounting row or a saved
 request on a retired order's indexed line. The seller reconciles charges left
 in progress and returns each completed operation's outstanding slot once.
+Folders of earlier trial builds must be finished or emptied first.
 
 If stderr says `Seller order` followed by the job ID and `held`, keep the order's
 records and follow the message.
@@ -744,7 +882,10 @@ not asked.
 build the signed Listing; a wallet signs the returned messages. A buyer
 builds its presentation with `buildUnsignedIdentityBundle({ address,
 presentedAt, sessionNonce })`, where `sessionNonce` is the challenge the
-seller issued. `createPaymentEvidenceWalletJournal` composes the payment
+seller issued. For a Listing pass `sessionSeed` instead: the nonce is then
+derived from it. Only under the private two-sided profile has a Listing's identity
+no `sessionNonce`; there the three Listing functions refuse a draft that has one
+with `listing_identity_session_nonce`. `createPaymentEvidenceWalletJournal` composes the payment
 evidence anchor and `reconcilePaymentEvidence` from the operator's wallet
 (below), or, with the production wallet session, from the session.
 `validateListing` reads a Listing through the core SDK and resolves its rail
@@ -1007,24 +1148,36 @@ equal the seller's.
 
 ### Early commitment
 
-With `commitOnSignature: true` in the factory's result, the host mounts
+On an own-network profile (`networkProfile.kind` set to `rig`), set
+`"commitOnSignature": true` in the seller configuration or return
+`commitOnSignature: true` from the capability factory. The host mounts
 `/dacs/v1/commitments/signature`. There the seller signs and publishes its
 commitment CREATE as soon as it holds the buyer's exact signed Agreement
 CREATE, before that CREATE is included. Any buyer the host admits can use the
-route. The agent keeps at most one unresolved early commitment per buyer. With
-the setting off (the default) the route answers an unsigned 404. The signature
-is checked in the form the node's network answer names, or as the bare hash when
-the agent has no reader for that answer; an answer that names no form refuses
-with `substrate_unavailable`. The setting is
-not stored, so start one data directory with the same value every time.
+route. The agent keeps at most one unresolved early commitment per buyer. A
+new request can release that place when both records are final or the chain
+proves that the signed Agreement cannot land. In the latter case the job
+closes. The seller may still spend a write fee for each such buyer. Allow
+85 reservation units per purchase. With the setting off (the default) the
+route answers an unsigned 404 and a purchase uses 68 units. The marker in the
+data directory records whether early commitment is on; the switch goes one way
+only:
+
+- New directory, setting unset or `false`: saved as off (route unmounted, 68 units).
+- New directory, setting `true` (own-network profile required): saved as on (route mounted, 85 units).
+- Existing directory saved as off (no early commitment in its format marker): unset or `false` keeps it off; `true` (own-network profile required) switches the marker atomically to on once, under the host lock. Old open orders keep their four slots and use the ordinary commitment (early commitment returns `signature_commitment_disabled`), while new orders get five slots and 85 units. The marker is switched before the later start steps, so if a later step fails on that start the folder is already marked on.
+- Existing directory saved as on: unset or `true` keeps it on (removing the setting does not turn it off); `false` is refused with `commit_on_signature_invalid`.
 
 The HTTP handler defaults to 120 general requests per minute and eight concurrent general requests, public status checks included.
 Its limit options are `maxRequestsPerWindow`, `rateWindowMs`, `maxConcurrent` and `bodyTimeoutMs`.
 
 Use a front end with a per-client limiter for a public host.
 
-On a delegated host, each order with a signed Agreement has its own request allowance. After approval expires, its buyer
-can still report a payment, look up the report's answer and retrieve the delivery.
+On a delegated host, a request with a live claim or purchase code uses the allowance of its own order.
+The seller serves `/dacs/v1/sessions/replies` only for an order with a saved two-sided profile.
+For these polls a live capability for that same job selects its refusal counter. Guessed codes count against the connection.
+Each counter allows 20 refusals per minute. After
+approval expires, the buyer of a signed Agreement can still report a payment, look up the report's answer and retrieve the delivery.
 The seller checks the purchase and the request, including after a restart.
 
 ## Listener modes
@@ -1309,9 +1462,12 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   is released. For delivery evidence, any failed read (past a limit or not) holds
   the delivery as `evidencePublication: 'held-readback-only'` with the failure
   in `reason`, and the next claim reads it back again. A replay
-  admitted only by an expired delegation also signs nothing and saves no
-  session or anchor state: it answers for a commitment the seller already retained and holds
-  (`commitment_readback_required`) rather than adopting one.
+  on any route but payments is read-only once its delegation or the request itself has
+  expired, also when that happens while it waits for the job. It signs only its answer, sends no
+  CREATE and saves no session state: it answers for a commitment the seller already retained and holds
+  (`commitment_readback_required`) rather than adopting one. The readback can still save in the
+  seller's wallet journal what the chain shows of a CREATE signed earlier: that it was
+  included, and its verified receipt.
   Agreement state reads use isolated retained snapshots. A signed 200 on these
   routes is sent only after it is signed and the agent's settlement-credit
   check has passed (10 s deadline); otherwise the answer is `503
@@ -1731,7 +1887,7 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   evidence readback with it. The file has its own `journalId`: the agent keeps
   it with each anchor attempt and never asks another journal (a lost or
   replaced file) about that attempt, so such a file holds the claim (`held`,
-  `reconcileError.code: "wallet_journal_changed"`) instead of signing a second
+  `anchorError.code: "wallet_journal_changed"`) instead of signing a second
   CREATE; restore the file to resolve it. The journal also refuses
   (`wallet_journal_unknown_attempt`) an attempt whose `txHash` it never kept. While that CREATE can still be executed, the journal
   broadcasts the same signed bytes again (`rebroadcast`, or `pending` when the
@@ -1803,36 +1959,39 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
     challenge ledger the host's transport store keeps (the same ledger the
     context route consumes it from) before it answers `{ sessionNonce, expiresAt }`.
     The buyer's bundle carries it
-    as `sessionNonce` (CORE SN-1..SN-3). An open challenge for the same job and buyer is
-    returned again; the ledger's hourly limits apply (five per buyer, twelve
-    overall), and a job whose challenge was consumed takes no new one
-    (`context_job_closed`).
+    as `sessionNonce` (CORE SN-1..SN-3). An open challenge for the same job, buyer and terms is
+    returned again; any other request for the job is refused while it is open
+    (`context_challenge_mismatch`), and after it expired only the same buyer
+    with new terms gets a new one. The ledger's hourly limits apply (five per
+    buyer, twelve overall by default),
+    and a job whose newest challenge was consumed takes
+    no new one (`context_job_closed`).
+    A host with delegated sessions also spaces starts according to its hourly
+    budget. With four starts per hour, one is available immediately and the
+    next after 18.75 minutes. A wallet must hold the price and win the draw
+    among buyers asking for a start. An unsigned `context_challenge_limit`
+    response (HTTP 429) lets the buyer retry with the same request bytes.
   - **Generation.** Only the seller generates the nonce, using its own CSPRNG.
     The buyer copies the
     returned value into its bundle and signs afterward (CORE SN-1..SN-3).
-  - **Consumption.** A presentation attempt for a new session consumes the
-    nonce its bundle carries, durably and before the attempt is validated:
-    before its signature, its buyer and job binding, the revocation check and
-    `admit` (CORE SN-4, IBH-4). A refused attempt consumes it too, a `503`
-    included, and closes the job to new challenges, so after a refused attempt
-    the buyer starts again with a new job. After an admitted one, the buyer
-    sends the admitted presentation again (a new challenge would be another
-    bundle, refused as `session_not_admitted`). The ledger's own code stays in
-    the refusal's message (`context_challenge_consumed`, `_failed`, `_expired`,
-    `_mismatch`); a presentation under validation answers
-    `session_admission_unavailable` (`503`). Configuration, Listing validity
-    and rail selection gates come first, as does a presentation with no
-    session nonce (`session_not_admitted`, DACS-1 §6.3.2); those refusals
-    consume nothing.
-    Buyer-access and malformed-bundle refusals consume a recognized challenge.
-  - **Later presentations.** Any later presentation that carries the nonce is
-    refused (`session_not_admitted`): another one, a re-signed one, or one
-    for another job. The presentation that was admitted is the one exception:
-    sent again (a retry after a lost answer), it continues its own session,
-    including after the challenge lifetime. Expiry bounds first admission.
-  - **Refused before `admit`.** On first admission, a nonce the seller did
-    not issue, one issued for another job or buyer, or an expired one is
-    refused before `admit` is asked.
+  - **Consumption.** On the context route, the job and bundle nonce identify
+    the challenge. The ledger records the attempt before checking the presentation
+    (CORE SN-4, IBH-4). A missing or foreign job nonce consumes nothing. If the
+    saved evaluation is unavailable, the attempt rolls back and the buyer can
+    retry after `session_admission_unavailable` (503). A refusal on the newest
+    challenge closes the job to new challenges. A replaced one answers
+    `context_challenge_expired` without closing the newer challenge.
+  - **Repeats.** While validation runs, the same answer gets `context_attempt_pending`
+    (503). An admitted presentation continues its own session even after expiry.
+    The same refused presentation gets `context_challenge_failed` with its cause,
+    except that `context_challenge_mismatch` and `unsupported` repeat unchanged.
+    Different presentation bytes for a used nonce get `context_challenge_consumed`.
+    Only `per-claim` presentations are supported. A new challenge that would
+    outlast the job is refused with `context_challenge_ends_after_job`.
+  - **Refused messages.** Context and delegated identity requests are limited
+    to 20 client errors in 60 seconds per connection address. An open code
+    for the named job uses that job's own limit instead. A full counter
+    answers `refused_message_limit` (503) without consuming the challenge.
 
   **Revocation.** The agent decides whether its Listing is revoked itself,
   with the core SDK's DACS-1 RB-4..RB-6 check (`checkListingRevocation`), for
@@ -1854,11 +2013,14 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   profile (the Standard commit and the complete document tuple in
   PROFILE.json; CORE §11.1.2). It carries nothing else: an answer with a
   revocation reading or a challenge is refused.
-
   Anything missing, malformed, duplicated or different is refused
   (`session_not_admitted`), and an `admit` that throws is refused too
-  (`session_admission_unavailable`). Neither refusal keeps an effect. Each Vet
-  reference the context gives is relied on only through the record
+  (`session_admission_unavailable`). Neither refusal keeps an effect.
+
+  The Vet reference rules in this paragraph are those of the `counterparty`
+  Vet mode. `startSellerHost` does not run that mode: it runs the orchestrator
+  mode, whose own rules are under **TP-1 G3 orchestrator mode (W)** below.
+  Each Vet reference the context gives is relied on only through the record
   `resolveVetRecord` returns, and only with the SR-2 receipt
   `readVetAnchorReceipt` returns for it (DACS-2 VPC-3: a signed record is not
   thereby admitted). The receipt must be a CORE §5.1 receipt for the
@@ -2130,9 +2292,11 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   scope against the Listing (`context_scope_invalid`, `context_generated_at`), buyer access
   and the known job (ten seconds each, `session_admission_unavailable` with its cause);
   then the wire's pre-Agreement admission again, so that authority, delegation or readiness
-  that closed during those callbacks refuses before anything is written; then the ledger's
+  that closed during those callbacks refuses before anything is written; then the Listing's
+  validity interval (`context_generated_at` before `notBefore` or after `notAfter`); then the ledger's
   limits and capacity and a last check of the request's and delegation's expiry
-  (`peer_expired`, `peer_delegation_expired`) before the insert. Every refusal after
+  (`peer_expired`, `peer_delegation_expired`) and Listing validity (`context_generated_at`)
+  using the same clock reading inside the transaction, before the insert. Every refusal after
   the envelope is signed. The answer is `{ sessionNonce, expiresAt }`, signed; the same job,
   buyer and scope get the same nonce back, also after a restart. The context step, and the
   challenge of a handler composed without `wire`, stay on the old auth.
@@ -2254,7 +2418,9 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
 - One storage CREATE carries the signed Listing in at most 16,384 canonical
   bytes, and the signature takes 225 of them. `createDevnetDemoListingPublisher`
   refuses a larger Listing with `listing_too_large` before it reads the history,
-  signs or asks for approval. The error's `details` are `{ unsignedBytes,
+  signs or asks for approval; `buildListingDraft`, `listingSigningMessage` and
+  `attachListingSignature` refuse it in the same way, so a wallet is given no
+  message to sign for it. The error's `details` are `{ unsignedBytes,
   signedBytes, limitBytes }`. Shorten the Listing's text, or publish the long
   text elsewhere and name it in `offering.extendedDescriptionUrl` with
   `offering.extendedDescriptionHash`.
@@ -2324,8 +2490,10 @@ before it uses it: the intent (version, terms and times), the identity
 presentation signature, the draft, the Listing signature and, only after an
 authenticated finalized readback of the signed Listing, the published record.
 It asks for manual approval of the Listing CREATE on the TTY, also when
-`sellerApproval.mode` is `policy`. It reports `listing` and `version` only once
-the Listing reads back. SIGINT or SIGTERM stops it before its next signature or
+`sellerApproval.mode` is `policy`. It reports `listing` and `version` only once the Listing reads back, followed
+by a line stating that this Listing asks buyers for no credential when its
+`buyerRequirement.required` list is empty. It then prints the credential check
+age report, naming the 90-day default when `seller.json` sets no `all` age. SIGINT or SIGTERM stops it before its next signature or
 send (`seller_stopped`, detail `listing-command-stopped`; while the wallet checks
 the stop it may be `stop_check_failed` with that refusal as its cause). Such a stop
 suspends no operation: run the command again in a new process to resume from the
@@ -2350,6 +2518,19 @@ each node call and sends those bytes at most once. A presentation or Listing
 signature held back right after it was made is reused, with no new signature,
 only while no CREATE is stored for the Listing.
 
+The credentials that `ownCredentials` chooses are read from the seller's account
+record only for a new attempt. An unfinished attempt and a published Listing keep
+the claims they were stored with: linking a domain again, removing a link or an
+account record that can't be read changes nothing for them. To show a newer link,
+publish with a new `listingId`. Choosing other credentials in `seller.json` is
+refused like any other changed term.
+
+`dacs-seller status` lists the domain links of the published Listing with their
+dates, from the claims stored with it, and `start` warns about old ones. If the
+stored Listing can't be read, `status` shows `domain-links: unreadable{…}` and
+`start` prints a warning. `none` means that nothing is published or that the
+Listing shows no domain.
+
 It refuses, among others: `listing_terms_differ_from_attempt` (seller.json changed
 during an unfinished attempt, or the attempt was started by an earlier kit version that
 saved no report size, even though seller.json is unchanged; the attempt is kept and
@@ -2362,8 +2543,12 @@ naming both `declaredBytes` and `measuredBytes`), `service_report_invalid` (the
 `text-module` returned a report that cannot be published, for example one that is too
 large), `listing_pin_capacity` (32 published Listings),
 `listing_too_large{unsignedBytes, signedBytes, limitBytes}` (the signed Listing
-would not fit one storage CREATE; nothing was stored, signed or sent, so shorten
-the Listing's text in seller.json and run the command again),
+would not fit one storage CREATE. Shorten the text in seller.json and retry.
+With the hint `publish-with-new-listing-id`, also set a new `listingId`.
+A saved Listing signature alone cannot establish whether a CREATE was sent.
+This run will not sign the stored Listing or send its CREATE again),
+`listing_identity_session_nonce` (only under the private two-sided profile: the
+unfinished attempt's identity carries a session nonce. This run keeps the attempt and signs, stores and sends nothing),
 `listing_publication_held{cause}`, `listing_publication_unresolved` (with no
 detail, `broadcast-not-accepted`, `not-sent`, `history-unavailable`, `confirmation-unknown`
 or `confirmation-not-usable`), `listing_evidence_unavailable`,
@@ -2400,6 +2585,44 @@ A Listing never takes the room kept for open orders (see [Room in the wallet jou
 for the Listing and a resend of it beside theirs, the command refuses `seller_wallet_journal_full` before it asks for approval of the
 CREATE; nothing of the CREATE is signed or sent, so run it again once there is room. It refuses `seller_not_ready` when the open
 orders stored in the data directory cannot be read; `doctor` names the cause.
+
+### Private price talk settings and recovery
+
+Leave `negotiation` out of `seller.json` to keep talks off. This kit has
+no installed relay and refuses the group. Adding a relay address to the
+file cannot enable talks. Fixed prices and write approvals work independently.
+
+On an installation with seller relay support, the optional `negotiation`
+group has exactly four fields. Keep the file owner-only. Keep the relay pin,
+limits and private prices out of Listings, logs and support reports.
+
+- `relay` must match the installed `origin`, `nodeKey` and `l2psUid` exactly.
+  Use the lowercase `wss` origin without a path, the bare node public key
+  and the subnet `dacs-p2-testnet`. Keep `rpcUrl` pointed at the approved
+  chain root.
+- `maxOpenTalks` sets the total number of open talks. `maxOpenPerBuyer`
+  limits each buyer across jobs and cannot exceed the total. Both are
+  required positive safe integers. Pending checks and held talks take places.
+- `settings` requires `answerMode` (`ask` or `rules`). Only `lowestPrice`
+  and `aimPrice` are optional. Use positive DEM strings such as `"2.3"`,
+  with up to 18 whole digits and nine decimal places, without redundant
+  zeros. The higher of the listing minimum and the private minimum applies.
+  In `ask` mode, or if either price is missing, review the offer and the
+  exact Agreement yourself. Rules use the aim for counteroffers.
+
+For a seller with talk commands enabled, restart with the same private
+data directory. Check `dacs-seller status` and `dacs-seller approvals list`
+for saved jobs, deadlines and open decisions. A restart preserves the
+deadline and any Stop. Review the current offer and settings again after
+a change. Use `dacs-seller approvals talk <decisionId>` followed by
+`accept`, `counter <amount>`, `decline [reason]` or, after checking the
+exact Agreement, `approveAgreement <hash>`. To stop a job use
+`dacs-seller approvals talk <jobId> stop`. A Stop cannot undo a payment.
+
+Keep the original job and its records if a send or payment is uncertain.
+Reconcile possible payment first. A signature alone does not close a talk,
+and an Agreement does not prove payment. Leave incomplete restores on hold.
+Do not delete records to free places or start a second purchase to recover one.
 
 ### Seller approval
 
@@ -2720,7 +2943,10 @@ If the buyer sent another amount to this seller after the commitment, the histor
 open even when the transfer is listed. The only exception is a verified payment for another order.
 The other transfer refusals keep the order open until a person settles it.
 
-`delivery-record-missing` is a startup warning only. Do not ask for another payment. Restoring the whole
+`delivery-record-missing` is a startup warning only. Do not ask for another payment. When the completed
+answer identifies the DEM transfer, the warning covers only that transfer. An earlier refusal keeps
+its own reason. A late report without a completed payment operation is outside this startup check.
+Restoring the whole
 `seller/` directory from the good copy also restores its review list, removing the warning added after that copy.
 If the list was kept, starting again and replaying the completed answer leave the row in place. After checking
 the delivery, remove just that transfer from the order's file with the seller stopped, or remove the file if
@@ -3036,8 +3262,10 @@ The answer to a late payment report carries the same proof, signed by
 `signSessionAnswer` on every ask and stored nowhere. The proof is canonical JSON of `version`, `seller`,
 `endpoint`, `path`, `requestId`, `requestHash`, `status`, `bodyHash`, `issuedAt` and `expiresAt`, plus `signature`: the seller
 key's base64url Ed25519 signature over `dacs-session-answer:v1:` and the canonical JSON of those ten members. The two hashes are
-SHA-256 of the exact request and answer bytes, and the proof lasts 30 seconds. The answer of a session request is signed once and its proof stored in
-its row; a repeat of the request ID gets the same status, body and proof bytes without a new signature. The seller key signs a
+SHA-256 of the exact request and answer bytes, and the proof lasts 30 seconds. The answer row stores the first proof.
+An ordinary repeat returns that proof, status and body byte for byte. This also applies before a purchase profile is saved.
+For an order with a saved two-sided profile, each repeat gets a new proof over the same request, status and body
+while the begin scope and buyer permission both last. The first stored proof stays unchanged. The seller key signs a
 session success only while the kit operation guard admits, and may sign a refusal under a hold. Begin and identity precede
 job admission: their signatures recheck the seller's discovery authority after the routes authenticate the buyer's request.
 Bootstrap signatures also check the participants through the request's verified delegation scope. The buyer's
@@ -3052,6 +3280,124 @@ The rail availability checks implement DACS-4 RAV-R1 through RAV-R3 and
 RAV-R5. The seller does not emit the RAV-R4 `errorClass: substrate` field.
 The SR-2 fixture's genesis response (numeric block zero and a `confirmed`
 status) is a simulation contract, not the pinned node's genesis RPC shape.
+
+## Two-sided purchases
+
+**Two-sided purchases are switched off in this release.** In a two-sided purchase the
+seller and the buyer check each other before anything is paid. Today the seller signs both
+check records, and no option, environment variable, Listing member or request selects
+another mode. Setting `profile.enabled` to `true` in `seller.json` is refused with
+`profile_candidate_not_enabled`. Only a new release can switch the two-sided mode on. Until
+then an ordinary fixed-price purchase works as described above.
+
+The rest of this section describes what the code does in the two-sided mode.
+
+### What the seller and the buyer check
+
+The seller checks this about the buyer:
+
+- The buyer is on the seller's own list, for exactly the version that the seller runs.
+- The buyer signed the answer to the seller's question for this purchase.
+- The buyer's record about the seller is on the chain, was written by this buyer and is proven.
+- A required credential, if the Listing asks for one, is still in time. The Listings that
+  this kit builds ask for none.
+
+The seller reads the list and the time limit again before it signs its commitment.
+
+The buyer checks that the seller is on its own list, that the seller signed the answer to
+its question, and that both check records are a pass. The buyer can pay only after both
+records are proven.
+
+### Set up a two-sided seller
+
+1. Add your buyers to your own list, as described in the next part.
+2. Set `clockUncertaintyMs` and `maxFutureSkewMs` in `seller.json`. "Install a testnet
+   seller" explains both. Without them a two-sided seller doesn't start.
+3. If you use your own `sellerApproval` limits in `policy` mode, the hourly ones must be
+   enough for one whole purchase. Otherwise the start is refused with `seller_config_invalid`, and the
+   refusal names the field.
+4. If you set `profile.policyDigest`, it must be the digest that the release names.
+   Otherwise the start is refused with `profile_policy_mismatch`.
+5. Choose which of your linked accounts and domains the Listing shows, with
+   `ownCredentials`. It takes at most 8 entries, and at most 4 of them can be domains.
+   While two-sided orders are switched off, a `seller.json` with this field is refused.
+6. Choose how old a credential check may be, with `credentialAges`.
+
+The release itself must name the start block, the signing rules and the policy digest of
+the network. This release names none, so a two-sided seller would stop with
+`two_sided_release_missing`.
+
+### Your own list of buyers
+
+```sh
+dacs-seller buyers list --data-dir <dir>
+dacs-seller buyers add <account claim> --data-dir <dir>
+dacs-seller buyers remove <account claim> --data-dir <dir>
+```
+
+In the two-sided mode only a buyer on your list can buy from you. `add` needs a terminal.
+It shows the version that you run and asks you to type `yes`. Add a buyer only if you know
+that it runs the same version. What the buyer says about itself isn't enough. After an
+update to another version, `list` marks an old entry with "made for another version: add it
+again". For an empty list this release prints "Your list is empty. Ordinary purchases do not use
+this list."
+
+After `remove`, an unpaid purchase of this buyer ends at its next step. A paid one goes on.
+
+| Code | Meaning |
+| --- | --- |
+| `terminal_required` | `add` was not run in a terminal. |
+| `buyer_not_confirmed` | The answer was not `yes`. Nothing was added. |
+| `buyer_already_listed` | The buyer is on the list for this version already. |
+| `buyer_claim_invalid` | The account claim is not in the exact form. |
+| `seller_store_busy` | Another process is using the store. Run the command again. |
+
+### How old a credential check may be
+
+`credentialAges` in `seller.json` sets how old a credential check may be, in days: 1, 7, 30,
+90, 180 or 365. Without it the age is 90 days, about three months. `all` counts for every
+check. `domain` and `lei` can have their own age:
+
+```json
+{ "credentialAges": { "all": 90, "domain": 30 } }
+```
+
+Another value is refused with `credential_age_not_offered`. `start` prints the setting. A
+shorter age is safer. A credential that was withdrawn or sold within this time can still
+show as proven. For now the setting can't stop a purchase.
+
+### What becomes public
+
+Everything that a purchase writes to Demos storage is public. The seller writes its Listing,
+its check record about the buyer, its commitment, the payment evidence and the delivered
+text. The buyer writes its check record about the seller and the Agreement. So don't sell a
+text that has to stay secret.
+
+A check record names the purchase, the checked party, the result and the time. It also has a
+hash of the identity answer and a hash of the requirement. The identity answer itself is not
+in it. A check that failed or could not be finished is written too, not only a pass. The
+credentials in `ownCredentials` are public as well, because the Listing shows them.
+
+### When a purchase stops
+
+- `buyer_access_closed`: the buyer is not on your list, or its entry is for another version.
+  The seller signs no commitment. Check the buyer and add it again if you want to sell to it.
+- `PROFILE-JOB-HELD`: the seller can't read or confirm something that it saved. For example,
+  the list can't be read, or the buyer is on it twice. This is not a decision about the buyer,
+  and the seller signs no commitment while it lasts. For a double entry, remove the buyer and
+  add it once.
+- "Your check expired. Start a new purchase so the seller can read your credentials again.":
+  the buyer sees this when the time limit of a required credential ran out. The buyer has to
+  start a new purchase.
+
+### Limits, and what is not possible yet
+
+- Both sides must run exactly the same version.
+- One stored record, with the delivered text in it, can have at most 16384 bytes.
+- A Listing can't ask for a proven web domain, a company number (LEI) or a linked account yet.
+- A web domain can't be proven yet, because Demos nodes can't prove the account record behind it.
+- A company number is not looked up yet.
+- A linked social account is only claimed. There is no check for it yet.
 
 ## Package checks
 

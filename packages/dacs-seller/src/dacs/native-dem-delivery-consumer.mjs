@@ -144,12 +144,12 @@ const indeterminateVerdict = () => 'indeterminate';
  * A submit has no deadline: it waits for the operator's approval and signs and sends the CREATE, and the
  * seller keeps its settlement gate until the call returns. Only the reply is checked, and an oversized one answers indeterminate.
  */
-export async function submitNativeDemDelivery(capability, input, authorize) {
+export async function submitNativeDemDelivery(capability, input, authorize, recheck) {
   assertKitOperationAdmitted('submitNativeDemDelivery');
   const { submit, submitAuthorized } = operations(capability);
   if (authorize !== undefined && (typeof authorize !== 'function' || typeof submitAuthorized !== 'function')) return { status: 'indeterminate', reason: 'native delivery requires guarded submission' };
   const operation = authorize === undefined ? submit : submitAuthorized;
-  return boundedReply(await operation(structuredClone(input), authorize), indeterminateStatus);
+  return boundedReply(await operation(structuredClone(input), authorize, recheck), indeterminateStatus);
 }
 /** Reconcile an isolated input copy; rejects without registered native authority. A missed deadline or an oversized reply answers indeterminate. */
 export async function reconcileNativeDemDelivery(capability, input) {

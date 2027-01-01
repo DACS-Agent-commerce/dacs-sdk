@@ -4,8 +4,8 @@
 // entry (`issued`) is set up while the fixture setter admits, and the guard is set off before the target call; the other
 // entries are set up and called off. Every module is imported inside a run, so the module itself links no hook-installing
 // fixture. `signs` and `sends` count the world's own signer and its broadcast, publish or write doubles across the target call.
-// The groups of kit-guard-admitted-worlds-capabilities.mjs, then those of kit-guard-admitted-worlds-payments.mjs, then those of
-// kit-guard-admitted-worlds-start-resume.mjs, then those of kit-guard-admitted-worlds-withheld-recorded.mjs, follow these ten in
+// The group of kit-guard-admitted-worlds-vet-pair.mjs, the groups of kit-guard-admitted-worlds-capabilities.mjs, then those of kit-guard-admitted-worlds-payments.mjs, then those of
+// kit-guard-admitted-worlds-start-resume.mjs, then those of kit-guard-admitted-worlds-withheld-recorded.mjs, follow this file's own in
 // ADMITTED_GROUPS.
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -13,6 +13,7 @@ import { CAPABILITY_AND_COMMAND_GROUPS } from './kit-guard-admitted-worlds-capab
 import { PAYMENT_EVIDENCE_GROUPS } from './kit-guard-admitted-worlds-payments.mjs';
 import { START_AND_RESUME_GROUPS } from './kit-guard-admitted-worlds-start-resume.mjs';
 import { WITHHELD_AND_RECORDED_GROUPS } from './kit-guard-admitted-worlds-withheld-recorded.mjs';
+import { VET_PAIR_GROUPS } from './kit-guard-admitted-worlds-vet-pair.mjs';
 import { privateDirectory, target } from './kit-guard-world-target.mjs';
 
 const ARTIFACT_JOB = '01ARZ3NDEKTSV4RRFFQ69G5FAW';
@@ -73,7 +74,7 @@ async function hostGroup(context) {
 // journal (helpers/reservation-accounting-fixture.mjs), with the policy and wire-completion doubles of
 // context-admission-transaction.test.mjs. Each issued target prepares its own job, the same way admitted and held.
 async function admissionGroup(context) {
-  const { canonicalize, generateCanonicalJobId, identityBundleHash, sha256Hex } = await import('@kynesyslabs/dacs');
+  const { BASE_REQUIREMENT, canonicalize, generateCanonicalJobId, identityBundleHash, sha256Hex } = await import('@kynesyslabs/dacs');
   const { inspectWireOperation } = await import('@kynesyslabs/dacs/wire');
   const fixture = await import('./reservation-accounting-fixture.mjs');
   const { FIXTURE_PROFILE } = await import('./wire-authority-fixture.mjs');
@@ -88,7 +89,7 @@ async function admissionGroup(context) {
     contextSessionState: ({ jobId }) => (jobId === terminalJob ? 'finalised' : null) });
   const store = f.store(), internals = sellerStoreInternals(store), counts = { signs: 0, sends: 0 };
   const capacity = createPurchaseCapacity({ store, now: f.now, sessionState: internals.sessionState });
-  const admission = createContextAdmissionTransaction({ store, policy: { reserve: async () => null, release: async () => {} }, capacity,
+  const admission = createContextAdmissionTransaction({ store, buyerCredentials: {}, policy: { reserve: async () => null, release: async () => {} }, capacity,
     effectEvidence: async (row) => [row.vetAddresses.buyer, row.vetAddresses.seller].map((address) => ({ address, kind: 'no-intent' })),
     inspectContextOutcome: () => ({ state: 'none' }), completeWire: () => {}, now: f.now, ready: () => true, stopped: () => false, deadlines: { policyMs: 10000 } });
   const coordinator = createReservationCoordinator({ accounting: store.reservationAccounting, capacity, inspectOperation: (operation) => inspectWireOperation(f.journal, operation) });
@@ -121,6 +122,26 @@ async function admissionGroup(context) {
     call: async ({ input, capability }) => { await capability.complete({ status: 200, text: '{"disposition":"present"}' }); return { state: stateOf(input.jobId) }; } });
   entries.compensate = await target(context, counts, { issued: true, prepare: () => begun(0x55),
     call: async (input) => { await admission.compensate(input.jobId, 'd'); return { state: stateOf(input.jobId) }; } });
+  entries.recheckBuyer = await target(context, counts, { issued: true, prepare: () => begun(0x56),
+    call: async input => { await admission.recheckBuyer(input.jobId, input.accepted.buyerBundleHash); return { state: stateOf(input.jobId) }; } });
+  const { createSellerDirectedVet } = await import('../../src/dacs/seller-directed-vet.mjs');
+  const { createOwnRecord } = await import('../../../../dist/agent/directedVet/ownRecord.js');
+  const { expectedEvaluations } = await import('../../../../dist/identity/presentationContract.js');
+  const { createInMemoryPartyVetStore } = await import('../../src/devnet-demo/party-vet-store.mjs');
+  const { inCodeSessionRegistry } = await import('./session-registry-fixture.mjs');
+  // The check needs the job's own recipe snapshot, which the host reads before it decides.
+  const vetReady = async () => { const { input } = await running(0x66); return { input, registry: await inCodeSessionRegistry(input.jobId) }; };
+  entries.sellerDirectedVet = await target(context, counts, { issued: true, prepare: vetReady, call: async ({ input, registry }) => {
+    const session = { job: input.jobId, parties: { buyer, seller }, profile: sha256Hex('profile'), chain: sha256Hex('chain') };
+    // As a real two-sided Listing asks: a DID does not meet an empty requirement.
+    const requirements = { sellerAboutBuyer: BASE_REQUIREMENT, buyerAboutSeller: BASE_REQUIREMENT };
+    const evaluation = expectedEvaluations(session, requirements).evaluations.sellerAboutBuyer;
+    const vet = createSellerDirectedVet({ createOwnRecord, store: createInMemoryPartyVetStore(), admission, purchaseOpen() {}, buyerListed() {}, now: f.now });
+    const bundle = { bundleVersion: '1', presentedBy: buyer, presentedAt: f.now(), sessionNonce: input.nonce, claims: [{ ref: buyer }],
+      presentation: { kind: 'per-claim', signatures: [{ ref: buyer, signature: 'A'.repeat(86) }] } };
+    const result = await vet.decide({ session, requirements, registry, presented: { for: evaluation, challenge: sha256Hex('challenge'), bundle } });
+    return { decision: result.row.body.overallDecision };
+  } });
   entries.reserveAccounted = await target(context, counts, { call: async () => ({ state: (await f.reserve(f.args())).state }) });
   entries.reserveCoordinated = await target(context, counts, { prepare: async () => ({ ...(await f.admit(f.payload({ jobId: fixture.JOB2 }))), newJob: true, contextStart: false,
     paymentTx: null, retainedWork: false }), call: async (request) => ({ state: (await coordinator.reserveCoordinated(request)).state }) });
@@ -435,7 +456,7 @@ async function delegatedKeyGroup(context) {
 /** The guard's valid worlds by group, each `{ entries, run }`; `run(context)` resolves `{ <entry>: { refusal, outcome, signs, sends } }`. */
 export const ADMITTED_GROUPS = Object.freeze({
   host: { entries: ['startSellerHost', 'createSellerAgent', 'createSellerHttpHandler', 'createSellerAgentClient'], run: hostGroup },
-  admission: { entries: ['issue', 'begin', 'runningCheck', 'reserveContext', 'complete', 'compensate', 'reserveAccounted', 'reserveCoordinated', 'terminalSession'], run: admissionGroup },
+  admission: { entries: ['issue', 'begin', 'runningCheck', 'reserveContext', 'complete', 'compensate', 'recheckBuyer', 'sellerDirectedVet', 'reserveAccounted', 'reserveCoordinated', 'terminalSession'], run: admissionGroup },
   state: { entries: ['signOnce', 'anchor'], run: stateGroup },
   journal: { entries: ['anchorEvidence', 'reconcilePaymentEvidence', 'ensureEvidence', 'guardedCreate'], run: journalGroup },
   evidence: { entries: ['createNativePaymentEvidenceConsumer', 'submitNativeDemDelivery', 'createDevnetDemoDeliveryCapability.submit', 'signatureCommitmentAnchor', 'signAnchorWrite'],
@@ -446,6 +467,7 @@ export const ADMITTED_GROUPS = Object.freeze({
   wallet: { entries: ['createSellerNodeWallet', 'createSellerWalletSession', 'sellerWalletSession.finalize'], run: walletGroup },
   key: { entries: ['sellerKey.sign', 'sellerKey.readOnlyAnswerSigner'], run: keyGroup },
   'delegated-key': { entries: ['sellerDelegatedKey.sign'], run: delegatedKeyGroup },
+  ...VET_PAIR_GROUPS,
   ...CAPABILITY_AND_COMMAND_GROUPS,
   ...PAYMENT_EVIDENCE_GROUPS,
   ...START_AND_RESUME_GROUPS,

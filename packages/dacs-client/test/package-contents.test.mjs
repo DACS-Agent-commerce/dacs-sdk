@@ -30,6 +30,7 @@ test('npm pack ships every package entry point, their reviewed import closure an
   assert.ok(files.includes('src/drive-completed-public-purchase.mjs'));
   for (const path of files) {
     if (path === 'src/public/portal/embedded-wallet/sdk-provider.mjs') continue; // the session's one reviewed portal module
+    if (['src/public/ingress/check.mjs', 'src/public/ingress/network.mjs'].includes(path)) continue; // the reviewed checks of a peer's answers
     assert.doesNotMatch(path, /(?:^|\/)(?:public|portal|portal-intent|config|seller-agent|seller-durable-state|switch-files|FIX-REPORT|\.fix-tmp|\.rr-tmp|\.stack)(?:[/.]|$)/, path);
   }
   assert.deepEqual(files, [...entryPointClosure(), ...LOADING_MODULES, 'package.json', 'README.md', 'LICENSE'].sort());
@@ -41,6 +42,12 @@ test('npm pack ships every package entry point, their reviewed import closure an
     'src/host/purchase-ops.mjs', 'src/host/purchase-challenges.mjs', 'src/host/local-account.mjs', 'src/host/buyer-host-inputs.mjs', 'src/host/buyer-protocol-inputs.mjs', 'src/host/child-approval-step.mjs',
     'src/host/approval-channel.mjs', 'src/host/paid-send-authorizer.mjs', 'src/host/buyer-enrollment.mjs']) assert.ok(files.includes(path), `${path} ships`);
   assert.ok(!files.some(path => path.endsWith('scripted-approval-channel.mjs')), 'the scripted approval channel stays in the checkout');
+});
+
+test('the client packs the buyer record writer and the lazily required seller replies with their dependencies', () => {
+  const { files } = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  const required = closureOf(['src/wallet/buyer-record-create.mjs', 'src/dacs/seller-replies.mjs']);
+  assert.deepEqual(required.filter(path => !files.includes(path)), []);
 });
 
 test('the packed client ships the purchase wallet bridge entry and its reviewed closure', () => {

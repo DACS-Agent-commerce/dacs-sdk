@@ -14,6 +14,9 @@ import Database from 'better-sqlite3';
 import { canonicalize, generateCanonicalJobId, identityBundleHash, sameCanonicalClaimIdentity, sha256Hex } from '@kynesyslabs/dacs';
 import { CHALLENGE_LIMIT_DEFAULTS, createSellerChallengeLedger } from '../src/dacs/seller-challenge-ledger.mjs';
 import { SELLER_PROFILE } from '../src/dacs/session-admission.mjs';
+import { newChallengeRefusal } from '../../../dist/identity/presentationContract.js';
+import { privateModule } from './helpers/private-module.mjs';
+import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
 import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const TITLES = {
@@ -26,7 +29,7 @@ const TITLES = {
   T07: 'full start counts refuse issuance with `unpaid_start_limit`, then `buyer_unpaid_start_limit`',
   T08: 'table: candidate row state (`issued`, `attempted`, `accepted`, `failed`) × expiry (before, exactly at, after now) × issued age (just under, exactly, over one hour) × normalized `sessionState` (terminal, nonterminal, unknown, throws). At `maxChallenges`, issue for a different open job with other limits nonbinding: reclaim the candidate exactly when `expiresAt ≤ now`, `issuedAt ≤ now − 3600000` and terminal, regardless of row state; delete once and insert the new row. Every other cell retains the candidate and refuses `context_challenge_capacity` with zero writes at this PR. A throwing source is normalized to unknown (SA-18); after P11b2c, count closure/eligible cleanup metadata separately from challenge/new-work mutations',
   T09: 'a full context-record count refuses with `peer_context_capacity` and zero challenge/new-work writes; after P11b2c installs the observer, count terminal-observation metadata separately (SA-18)',
-  T10: 'an unsafe clock or an unsafe expiry sum refuses with `peer_clock_invalid` before any ledger access',
+  T10: 'an unsafe clock or an unsafe expiry sum refuses an issuance with `peer_clock_invalid` before any ledger access',
   T11: 'stop requested or guard off at step 16 refuses with zero writes',
   T12: 'the first attempt records `attempted` with its owner in the same transaction before it returns `validate`',
   T13: 'table: entry (`issue`, first `attempt`, accepted continuation, caller use of `retained(nonce)`) × party/input (same buyer, other buyer, canonical-equivalent buyer with advisory parameters, other complete bundle/presentation hash, other job or scope) × live/reopened store. Same or canonical-equivalent buyer reuses an issued nonce and can first-attempt; accepted continuation requires the exact complete bundle and original admission, remains valid after expiry, and writes nothing. On a first attempt a different job, buyer or scope fails once as `context_challenge_mismatch`; the identical retry is `context_challenge_failed` with that cause. Another bundle on an accepted nonce is `context_challenge_consumed`. For an accepted job with a nonterminal session, new issuance for the same, equivalent or another buyer is always `context_job_closed` with zero writes, also after reopening; a terminal session answers `context_session_terminal` first (K1 step 7). `retained` itself is nonce-only and read-only; its caller applies the shared buyer comparison and exact retained-bundle check, accepting equivalent buyer arguments but refusing another buyer/job/bundle. Preserve the complete retained bytes across restart',
@@ -67,10 +70,10 @@ const LIVE = { assertStillLive() {} };
 const MUTATION = /^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i;
 const guard = await import('../src/kit-operation-guard.mjs');
 
-function world(t, { limits = {} } = {}) {
+function world(t, { limits = {}, makeLedger = createSellerChallengeLedger, authorize = () => LIVE } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'challenge-ledger-'));
   const path = join(directory, 'store.sqlite');
-  const control = { now: T0, fault: null, sessionState: () => null, ready: true, stopped: false, ports: 0, countReads: 0, counts: { contextRecords: 0, starts: 0, buyerStarts: 0 } };
+  const control = { now: T0, fault: null, sessionState: () => null, sessionFault: null, ready: true, stopped: false, ports: 0, countReads: 0, counts: { contextRecords: 0, starts: 0, buyerStarts: 0 } };
   const statements = [];
   const handles = [];
   let current;
@@ -95,12 +98,13 @@ function world(t, { limits = {} } = {}) {
         throw error;
       }
     };
-    const ledger = createSellerChallengeLedger({
+    const ledger = makeLedger({
       db, transaction, generation, limits, now: () => control.now,
       // The ledger is handed the store's observation adapter, which has already read a throw, a Promise or a non-string as unknown
       // (the adapter itself is tested in purchase-capacity.test.mjs), so this double answers a string or null.
       sessionState: ({ jobId }) => {
         control.ports++;
+        if (control.sessionFault !== null) throw control.sessionFault;
         try {
           const state = control.sessionState(jobId);
           if (typeof state === 'string') return state;
@@ -129,7 +133,10 @@ function world(t, { limits = {} } = {}) {
     get db() { return current.db; },
     mutations: () => statements.filter((sql) => MUTATION.test(sql)),
     rows: () => current.db.prepare('SELECT * FROM kit_challenges ORDER BY nonce').all(),
-    issue: (label = 'one', buyer = BUYER, scope = SCOPE) => current.ledger.issue({ jobId: job(label), buyer }, scope, LIVE),
+    issue(label = 'one', buyer = BUYER, scope = SCOPE, deadline) {
+      const request = { jobId: job(label), buyer };
+      return current.ledger.issue(request, scope, authorize(request, scope), undefined, deadline);
+    },
     input,
     attempt: (nonce, overrides) => current.ledger.attempt(input(nonce, overrides)),
     // The accepted record of the presentation `bundle` (default: the one `input` attempts with), shaped as a caller stores it.
@@ -189,20 +196,20 @@ cardTest('T03', (t) => {
   const nonces = new Set();
   for (let i = 0; i < 16; i++) {
     w.control.now = T0 + i * LIFETIME;
-    nonces.add(w.issue().sessionNonce);
+    nonces.add(w.issue('one', BUYER, hash(`scope ${i}`)).sessionNonce);
   }
   assert.equal(nonces.size, 16);
   assert.equal(w.rows().length, 16);
   w.control.now = T0 + 16 * LIFETIME;
-  quietRefusal(w, () => w.issue(), 'context_challenge_capacity', 503);
+  quietRefusal(w, () => w.issue('one', BUYER, hash('scope 16')), 'context_challenge_capacity', 503);
   assert.equal(w.rows().length, 16);
 
   const hourly = world(t, { limits: { maxPerBuyerPerHour: 2 } });
   hourly.issue();
   hourly.control.now = T0 + LIFETIME;
-  hourly.issue();
+  hourly.issue('one', BUYER, SECOND_SCOPE);
   hourly.control.now = T0 + 2 * LIFETIME;
-  quietRefusal(hourly, () => hourly.issue(), 'buyer_context_challenge_limit', 429);
+  quietRefusal(hourly, () => hourly.issue('one', BUYER, hash('third scope')), 'buyer_context_challenge_limit', 429);
 });
 
 cardTest('T04', (t) => {
@@ -230,7 +237,7 @@ cardTest('T06', (t) => {
     [8, {}, (w) => w.accepted(), 'context_job_closed', 409],
     [10, { maxPerHour: 1 }, (w) => w.issue('earlier'), 'context_challenge_limit', 429],
     [11, { maxPerBuyerPerHour: 1 }, (w) => w.issue('earlier'), 'buyer_context_challenge_limit', 429],
-    [12, { maxPerJob: 1 }, (w) => { w.issue(); w.control.now = T0 + LIFETIME; }, 'context_challenge_capacity', 503],
+    [12, { maxPerJob: 1 }, (w) => { w.issue('one', BUYER, SECOND_SCOPE); w.control.now = T0 + LIFETIME; }, 'context_challenge_capacity', 503],
     [13, { maxChallenges: 1 }, (w) => { w.issue('earlier'); w.control.now = T0 + HOUR; }, 'context_challenge_capacity', 503],
     [14, { maxContextRecords: 1 }, (w) => { w.control.counts.contextRecords = 1; }, 'peer_context_capacity', 503],
     [15, {}, (w) => { w.control.counts.starts = CHALLENGE_LIMIT_DEFAULTS.maxStartsPerHour; }, 'unpaid_start_limit', 429],
@@ -311,14 +318,22 @@ cardTest('T10', (t) => {
   }
   for (const time of [-1, NaN, MAX_SAFE + 1]) {
     w.control.now = time;
-    w.statements.length = 0;
-    refusal(() => w.attempt(hash('unknown')), 'peer_clock_invalid', 503);
-    assert.deepEqual(w.statements, []);
+    // The ledger reads kit_challenges to distinguish ordinary from two-sided jobs; nothing is written.
+    w.quiet(() => refusal(() => w.attempt(hash('unknown')), 'peer_clock_invalid', 503));
   }
   assert.equal(w.control.ports, 0);
   w.control.now = MAX_SAFE - LIFETIME;
   assert.equal(w.issue().expiresAt, MAX_SAFE);
   assert.equal(w.rows().length, 1);
+});
+
+test('two-sided attempt with an invalid clock and unknown nonce refuses context_challenge_mismatch with no write', (t) => {
+  const w = world(t, { makeLedger: (ports) => createSellerChallengeLedger({ ...ports, purchaseProfile: () => FIXTURE_PROFILE }) });
+  for (const time of [-1, NaN, MAX_SAFE + 1]) {
+    w.control.now = time;
+    assert.deepEqual(w.quiet(() => w.attempt(hash('unknown'))), refused('context_challenge_mismatch'));
+  }
+  assert.equal(w.control.ports, 0);
 });
 
 cardTest('T11', (t) => {
@@ -414,6 +429,9 @@ cardTest('T13', (t) => {
     assert.deepEqual(w.quiet(() => w.attempt(sessionNonce, change)), refused('context_challenge_consumed'), `stranger ${Object.keys(change)}`);
     assert.deepEqual(w.quiet(() => w.attempt(sessionNonce)), refused('context_challenge_failed', 409, 'context_challenge_mismatch'));
   }
+  const w = world(t, twoSided), { sessionNonce } = w.issue();
+  assert.deepEqual(w.quiet(() => w.attempt(sessionNonce, { jobId: job('other') })), refused('context_challenge_mismatch'));
+  assert.equal(w.attempt(sessionNonce).kind, 'validate');
 });
 
 // Field × bad value cells. Entries accept only the fields listed for them; every other pair is N/A.
@@ -457,6 +475,13 @@ cardTest('T15', (t) => {
     w.statements.length = 0;
     assert.deepEqual(w.attempt(value), refused('context_challenge_mismatch'), `nonce ${name}`);
     assert.deepEqual(w.mutations(), []);
+  }
+  // attempt: a live issued nonce with a bad job is a mismatch with no write.
+  for (const [name, value] of BAD_JOB) {
+    const fresh = world(t, twoSided);
+    const { sessionNonce } = fresh.issue();
+    assert.deepEqual(fresh.quiet(() => fresh.attempt(sessionNonce, { jobId: value })), refused('context_challenge_mismatch'), `jobId ${name}`);
+    assert.equal(fresh.ledger.retained(sessionNonce).state, 'issued');
   }
   // attempt: a live issued nonce with a bad job, buyer or scope fails once as a mismatch.
   const fields = [['jobId', BAD_JOB], ['buyer', BAD_BUYER], ['challengeScopeHash', BAD_HASH]];
@@ -729,11 +754,18 @@ test('challenge-issuance-commit-answer-cuts', async (t) => {
   const killed = world(t);
   killed.db.close();
   const buyer = claim('killed');
-  const worker = await startWorker(killed.path, 'issue-then-die', { request: { jobId: job('one'), buyer }, scope: SCOPE });
+  const request = { jobId: job('one'), buyer };
+  const evaluationInputs = canonicalize({ ...request, challengeScopeHash: SCOPE, seller: SELLER, profile: PROFILE, buyerRequirement: { required: [] } });
+  const worker = await startWorker(killed.path, 'issue-then-die', { request, scope: SCOPE, evaluationInputs });
   worker.release();
   assert.deepEqual(await worker.finish(), { code: null, signal: 'SIGKILL', answer: undefined });
   killed.reopen('generation-two');
   const [survivor] = killed.rows();
+  const { evaluationInputs: saved, ...evidence } = survivor;
+  assert.equal(saved, evaluationInputs);
+  const retained = killed.ledger.retained(survivor.nonce);
+  assert.equal(Object.hasOwn(retained, 'evaluationInputs'), false);
+  assert.deepEqual(retained, evidence);
   assert.deepEqual(killed.quiet(() => killed.issue('one', buyer)), { sessionNonce: survivor.nonce, expiresAt: survivor.expiresAt });
   assert.equal(killed.rows().length, 1);
 });
@@ -1007,7 +1039,7 @@ test('challenge-issue-reads-the-clock-once-the-lock-is-held', (t) => {
   assert.deepEqual(w.quiet(() => waiting.issue({ jobId: job('one'), buyer: BUYER }, SCOPE, LIVE)), first);
   // A nonce that expires while the transaction waits is not reused, and the new row is stamped with the time it was written.
   w.control.now = first.expiresAt - 10;
-  const second = waiting.issue({ jobId: job('one'), buyer: BUYER }, SCOPE, LIVE);
+  const second = waiting.issue({ jobId: job('one'), buyer: BUYER }, SECOND_SCOPE, LIVE);
   assert.notEqual(second.sessionNonce, first.sessionNonce);
   assert.equal(second.expiresAt, first.expiresAt + 10 + LIFETIME);
   assert.equal(waiting.retained(second.sessionNonce).issuedAt, first.expiresAt + 10);
@@ -1030,9 +1062,9 @@ test('challenge-startup-stamps-the-closure-once-the-lock-is-held', (t) => {
   assert.equal(w.ledger.retained(lost.nonce).failure.at, T0 + 25);
 });
 
-test('challenge-unusable-clock-once-the-lock-is-held-writes-nothing', (t) => {
+test('challenge-unusable-clock-once-the-lock-is-held-writes-nothing-at-issue-and-startup', (t) => {
   const w = world(t);
-  const { sessionNonce } = w.issue();
+  w.issue();
   w.attempted('lost');
   // The clock passes the read before the lock and fails the read once it is held.
   const broken = (clock) => createSellerChallengeLedger({
@@ -1043,7 +1075,6 @@ test('challenge-unusable-clock-once-the-lock-is-held-writes-nothing', (t) => {
   const before = w.rows();
   const entries = {
     issue: () => broken(MAX_SAFE).issue({ jobId: job('two'), buyer: BUYER }, SCOPE, LIVE),
-    attempt: () => broken(-1).attempt(w.input(sessionNonce)),
     closeLostValidations: () => broken(1.5).closeLostValidations(),
   };
   for (const [name, run] of Object.entries(entries)) w.quiet(() => assert.throws(run, { code: 'peer_clock_invalid', status: 503 }, name));
@@ -1094,10 +1125,18 @@ test('ledger-accept-job-binding-atomic-cut', (t) => {
     buyerBundleHash: record.buyerBundleHash, admittedAt: record.admittedAt });
 });
 
+// Inserts an open challenge of job one beside those it has: `issue` opens one at a time.
+function insertOpen(w, buyer = BUYER, scope = SECOND_SCOPE) {
+  const sessionNonce = hash(`inserted ${buyer} ${scope}`);
+  w.db.prepare("INSERT INTO kit_challenges (nonce, jobId, buyer, challengeScopeHash, issuedAt, expiresAt, state) VALUES (?, ?, ?, ?, ?, ?, 'issued')")
+    .run(sessionNonce, job('one'), buyer, scope, w.control.now, w.control.now + LIFETIME);
+  return { sessionNonce };
+}
+
 test('a job already bound to one accepted presentation refuses a second acceptance and keeps the binding', (t) => {
   const w = world(t), first = w.issue();
   w.control.now += 1;
-  const second = w.ledger.issue({ jobId: job('one'), buyer: BUYER }, SECOND_SCOPE, LIVE);
+  const second = insertOpen(w);
   const firstOwner = w.attempt(first.sessionNonce).owner;
   const secondOwner = w.attempt(second.sessionNonce, { challengeScopeHash: SECOND_SCOPE }).owner;
   assert.equal(w.ledger.accept(firstOwner, first.sessionNonce, w.record(first.sessionNonce)), true);
@@ -1111,16 +1150,15 @@ test('a job already bound to one accepted presentation refuses a second acceptan
 
 // A store written before `kit_job_bindings` existed: its accepted rows carry no binding until the ledger opens.
 const priorStore = (w, generation = 'generation-two') => { w.db.exec('DROP TABLE kit_job_bindings'); w.reopen(generation); };
-const jobRequest = { jobId: job('one'), buyer: BUYER };
 
 for (const [label, sibling] of Object.entries({
   'a route row of the same buyer under another scope': {
-    issue: (w) => w.ledger.issue(jobRequest, SECOND_SCOPE, LIVE).sessionNonce,
+    issue: (w) => insertOpen(w).sessionNonce,
     attempt: (w, nonce) => w.attempt(nonce, { challengeScopeHash: SECOND_SCOPE }),
     record: (w, nonce) => w.record(nonce),
   },
   'a route row of another buyer': {
-    issue: (w) => w.issue('one', OTHER).sessionNonce,
+    issue: (w) => insertOpen(w, OTHER, SCOPE).sessionNonce,
     attempt: (w, nonce) => w.attempt(nonce, { buyer: OTHER, presentationHash: presentationOf(nonce, OTHER) }),
     record: (w, nonce) => w.record(nonce, 'one', OTHER),
   },
@@ -1148,7 +1186,7 @@ for (const [label, sibling] of Object.entries({
 test('challenge-prior-store-binding-outlives-the-reclaimed-accepted-row', (t) => {
   const w = world(t, { limits: { maxChallenges: 2 } }), first = w.issue();
   w.control.now += 1_000;
-  const nonce = w.ledger.issue(jobRequest, SECOND_SCOPE, LIVE).sessionNonce;
+  const nonce = insertOpen(w).sessionNonce;
   const { owner } = w.attempt(first.sessionNonce);
   assert.equal(w.ledger.accept(owner, first.sessionNonce, w.record(first.sessionNonce)), true);
   const written = w.ledger.jobBinding(job('one'));
@@ -1164,7 +1202,7 @@ test('challenge-prior-store-binding-outlives-the-reclaimed-accepted-row', (t) =>
 });
 
 test('challenge-prior-store-with-two-accepted-rows-binds-the-earliest-attempt', (t) => {
-  const w = world(t), route = w.issue(), sibling = w.ledger.issue(jobRequest, SECOND_SCOPE, LIVE), third = w.issue('one', OTHER);
+  const w = world(t), route = w.issue(), sibling = insertOpen(w), third = insertOpen(w, OTHER, SCOPE);
   const { owner } = w.attempt(route.sessionNonce);
   assert.equal(w.ledger.accept(owner, route.sessionNonce, w.record(route.sessionNonce)), true);
   // The part 02 ledger let a second row of the job be accepted: copy the first's acceptance onto it.
@@ -1283,4 +1321,386 @@ test('challenge-issuance-still-permits-a-null-or-nonterminal-session-state', (t)
   }
   w.control.sessionState = () => 'finalised';
   quietRefusal(w, () => w.issue('three'), 'context_session_terminal', 409);
+});
+
+// ---- The life of a job's challenges ----
+
+const THIRD_SCOPE = hash('third scope');
+const mismatch = refused('context_challenge_mismatch');
+const expired = refused('context_challenge_expired');
+const strangerWith = (nonce) => ({ buyer: OTHER, presentationHash: presentationOf(nonce, OTHER) });
+
+// Match the context route's canonical inputs for each issue, including retries with a different buyer or scope.
+const twoSided = {
+  authorize(request, challengeScopeHash) {
+    return { ...LIVE, evaluationInputs: canonicalize({ ...request, challengeScopeHash, seller: SELLER,
+      listingPin: PIN, profile: FIXTURE_PROFILE, buyerRequirement: { required: [] } }) };
+  },
+};
+
+// A job whose first challenge expired unanswered and was replaced under the second scope; the clock stands where the second was issued.
+function replacedWorld(t, options) {
+  const w = world(t, options), first = w.issue();
+  w.control.now = first.expiresAt;
+  const second = w.issue('one', BUYER, SECOND_SCOPE);
+  const [old, next] = [first.sessionNonce, second.sessionNonce];
+  const answerNext = (overrides) => w.attempt(next, { challengeScopeHash: SECOND_SCOPE, ...overrides });
+  const codes = () => [old, next].map((nonce) => { const row = w.ledger.retained(nonce); return row.failure?.code ?? row.state; });
+  return { w, old, next, nextEnd: second.expiresAt, answerNext, codes, stranger: () => w.attempt(old, strangerWith(old)), late: () => w.attempt(old) };
+}
+
+test('an answer that names another job changes nothing in either job', (t) => {
+  const w = world(t, twoSided), one = w.issue('one').sessionNonce, two = w.issue('two').sessionNonce;
+  const before = w.rows();
+  for (const [nonce, other] of [[one, 'two'], [two, 'one']]) for (const party of [{}, strangerWith(nonce)]) for (const path of ['context', 'proposal']) {
+    assert.deepEqual(w.quiet(() => w.attempt(nonce, { jobId: job(other), ...party, path })), mismatch);
+  }
+  assert.deepEqual(w.rows(), before);
+  assert.equal(w.attempt(one).kind, 'validate');
+  assert.equal(w.attempt(two, { jobId: job('two') }).kind, 'validate');
+  assert.deepEqual(w.quiet(() => w.attempt(one, { jobId: job('two') })), mismatch, 'also once the challenge is used up');
+});
+
+test('a first answer the seller cannot take uses the challenge up and closes the job', (t) => {
+  const cases = {
+    'not ready': [{ ready: false }, {}, refused('seller_not_ready', 503)],
+    stopped: [{ stopped: true }, {}, refused('seller_stopped', 503)],
+    'without a usable clock': [{ now: -1 }, {}, refused('peer_clock_invalid', 503)],
+    'on the proposal path': [{}, { path: 'proposal' }, mismatch],
+  };
+  for (const [name, [state, change, answer]] of Object.entries(cases)) {
+    const w = world(t, twoSided), { sessionNonce } = w.issue(), at = Object.hasOwn(state, 'now') ? null : T0;
+    Object.assign(w.control, state);
+    assert.deepEqual(w.attempt(sessionNonce, change), answer, name);
+    const { state: stored, owner, attemptedAt, failure } = w.ledger.retained(sessionNonce);
+    assert.deepEqual({ stored, owner, attemptedAt, failure }, { stored: 'failed', owner: null, attemptedAt: at, failure: { code: answer.code, status: answer.status, at } }, name);
+    Object.assign(w.control, { ready: true, stopped: false, now: T0 });
+    w.reopen('generation-two');
+    assert.deepEqual(w.quiet(() => w.attempt(sessionNonce, change)), change.path ? mismatch : refused('context_challenge_failed', 409, answer.code), `${name}, again`);
+    for (const scope of [SCOPE, SECOND_SCOPE]) quietRefusal(w, () => w.issue('one', BUYER, scope), 'context_job_closed');
+  }
+});
+
+test('an expired challenge that is known is refused, may be asked again and leaves the job open', async (t) => {
+  const { sdk, createSellerChallengeLedger: makeLedger } = await privateModule(new URL('../src/dacs/seller-challenge-ledger.mjs', import.meta.url),
+    ['sdk'], (source) => source.replace("import * as sdk from '@kynesyslabs/dacs';", 'const sdk = {};'));
+  const w = world(t, { makeLedger, ...twoSided }), first = w.issue();
+  w.control.now = first.expiresAt;
+  const until = first.expiresAt + LIFETIME;
+  const issue = (deadline) => w.issue('one', BUYER, SECOND_SCOPE, deadline);
+  quietRefusal(w, () => w.issue(), 'context_challenge_expired');
+  quietRefusal(w, () => issue(until), 'session_admission_unavailable', 503);
+  sdk.newChallengeRefusal = (next, time, deadline) => {
+    assert.deepEqual([next, time, deadline], [{ until }, { now: first.expiresAt, uncertainty: 0 }, until]);
+    return 'already-ended';
+  };
+  quietRefusal(w, () => issue(until), 'context_challenge_already_ended', 503);
+  w.reopen();
+  quietRefusal(w, () => issue(until), 'context_challenge_already_ended', 503);
+  assert.deepEqual(w.rows().map((row) => row.state), ['issued']);
+  sdk.newChallengeRefusal = newChallengeRefusal;
+  quietRefusal(w, () => issue(until - 1), 'context_challenge_ends_after_job');
+  const next = issue(until);
+  assert.equal(next.expiresAt, until);
+  assert.notEqual(next.sessionNonce, first.sessionNonce);
+  assert.deepEqual(w.quiet(() => issue(until)), next);
+  assert.equal(w.rows().length, 2);
+});
+
+test('an open challenge is not replaced, and an expired one only by its own buyer with a new scope', (t) => {
+  const w = world(t, twoSided), first = w.issue();
+  w.control.now = first.expiresAt - 1;
+  assert.deepEqual(w.quiet(() => w.issue()), first);
+  for (const [buyer, scope] of [[BUYER, SECOND_SCOPE], [OTHER, SCOPE], [OTHER, SECOND_SCOPE]]) quietRefusal(w, () => w.issue('one', buyer, scope), 'context_challenge_mismatch');
+  w.control.now = first.expiresAt;
+  quietRefusal(w, () => w.issue(), 'context_challenge_expired');
+  for (const scope of [SCOPE, SECOND_SCOPE]) quietRefusal(w, () => w.issue('one', OTHER, scope), 'context_challenge_mismatch');
+  const second = w.issue('one', EQUIVALENT, SECOND_SCOPE);
+  assert.notEqual(second.sessionNonce, first.sessionNonce);
+  assert.equal(second.expiresAt, first.expiresAt + LIFETIME);
+  assert.deepEqual(w.quiet(() => w.issue('one', BUYER, SECOND_SCOPE)), second, 'the open one is returned again');
+  w.control.now = second.expiresAt;
+  for (const scope of [SCOPE, SECOND_SCOPE]) quietRefusal(w, () => w.issue('one', BUYER, scope), 'context_challenge_expired');
+  assert.equal(w.rows().length, 2);
+});
+
+test('an answer to a replaced challenge is late even when the clock is set back', (t) => {
+  const { w, late, answerNext, codes } = replacedWorld(t, twoSided);
+  w.control.now = T0 + 1;
+  quietRefusal(w, () => w.issue(), 'context_challenge_expired');
+  assert.deepEqual(late(), expired);
+  assert.deepEqual(codes(), ['context_challenge_expired', 'issued']);
+  assert.equal(answerNext().kind, 'validate');
+  // With a third challenge, an answer to the second closes the second alone.
+  const three = replacedWorld(t, twoSided);
+  three.w.control.now = three.nextEnd;
+  const third = three.w.issue('one', BUYER, THIRD_SCOPE).sessionNonce;
+  assert.deepEqual(three.answerNext(), expired);
+  assert.deepEqual([...three.codes(), three.w.ledger.retained(third).state], ['issued', 'context_challenge_expired', 'issued']);
+});
+
+test('an answer after the job ended is refused and closes its challenges', (t) => {
+  const end = (w) => { w.control.sessionState = () => 'finalised'; };
+  const closed = ['context_job_closed', 'context_job_closed'];
+  for (const answered of ['late', 'answerNext']) {
+    const x = replacedWorld(t, twoSided);
+    end(x.w);
+    assert.deepEqual(x[answered](), refused('context_job_closed'), answered);
+    assert.deepEqual(x.codes(), closed, answered);
+    assert.deepEqual(x.w.quiet(() => x[answered]()), refused('context_challenge_failed', 409, 'context_job_closed'), `${answered}, again`);
+  }
+  // A stranger is told nothing about the job.
+  const foreign = replacedWorld(t, twoSided);
+  end(foreign.w);
+  assert.deepEqual(foreign.answerNext(strangerWith(foreign.next)), mismatch);
+  // A validation still running in the ended job loses its owner and can record nothing; an accepted presentation stays.
+  const running = replacedWorld(t, twoSided), { owner } = running.answerNext(), record = running.w.record(running.next);
+  end(running.w);
+  assert.deepEqual(running.late(), refused('context_job_closed'));
+  assert.deepEqual(running.codes(), closed);
+  assert.deepEqual(running.w.quiet(() => [running.w.ledger.accept(owner, running.next, record), running.w.ledger.recordFailed(owner, running.next, 'session_not_admitted')]), [false, false]);
+  const settled = replacedWorld(t, twoSided);
+  assert.equal(settled.w.ledger.accept(settled.answerNext().owner, settled.next, settled.w.record(settled.next)), true);
+  // Accepting already closed the older challenge, as a failed check does, so its answer finds it consumed.
+  assert.deepEqual(settled.codes(), ['context_job_closed', 'accepted']);
+  end(settled.w);
+  assert.deepEqual(settled.w.quiet(settled.late), refused('context_challenge_consumed'));
+  assert.deepEqual(settled.codes(), ['context_job_closed', 'accepted']);
+});
+
+test('an answer is still checked while the job state cannot be read', (t) => {
+  const w = world(t, twoSided), { sessionNonce } = w.issue();
+  w.control.sessionFault = new Error('observer failed');
+  w.quiet(() => assert.throws(() => w.attempt(sessionNonce), /observer failed/));
+  assert.equal(w.ledger.retained(sessionNonce).state, 'issued');
+  w.control.sessionFault = Object.assign(new Error('session_admission_unavailable'), { code: 'session_admission_unavailable', status: 503 });
+  assert.equal(w.attempt(sessionNonce).kind, 'validate');
+});
+
+test('a failed check closes the older unanswered challenge of the job', (t) => {
+  const { w, next, late, answerNext, codes } = replacedWorld(t, twoSided);
+  assert.equal(w.ledger.recordFailed(answerNext().owner, next, 'session_not_admitted'), true);
+  assert.deepEqual(codes(), ['context_job_closed', 'session_not_admitted']);
+  w.control.now += LIFETIME;
+  quietRefusal(w, () => w.issue('one', BUYER, THIRD_SCOPE), 'context_job_closed');
+  assert.deepEqual(w.quiet(late), refused('context_challenge_consumed'));
+});
+
+test('after a stranger used the old nonce the new challenge is still answered and accepted', (t) => {
+  for (const [message, answer] of [['stranger', mismatch], ['late', expired]]) for (const moment of ['open', 'in validation', 'accepted']) {
+    const x = replacedWorld(t), { w, next } = x, label = `${message}, ${moment}`;
+    const use = (at) => { if (at === moment) { assert.deepEqual(x[message](), answer, label); w.reopen(); } };
+    use('open');
+    const { owner } = x.answerNext();
+    use('in validation');
+    const record = w.record(next);
+    assert.equal(w.ledger.accept(owner, next, record), true, label);
+    use('accepted');
+    assert.deepEqual(x.codes(), [answer.code, 'accepted'], label);
+    assert.equal(w.ledger.jobBinding(job('one')).nonce, next, label);
+    assert.deepEqual(w.quiet(() => x.answerNext()), { kind: 'continuation', accepted: record }, label);
+  }
+});
+
+test('a stranger with the old nonce leaves the job and the new challenge as they were', (t) => {
+  const { w, next, nextEnd, stranger } = replacedWorld(t, twoSided), before = w.ledger.retained(next);
+  assert.deepEqual(stranger(), mismatch);
+  assert.deepEqual(w.ledger.retained(next), before);
+  assert.deepEqual(w.quiet(() => w.issue('one', BUYER, SECOND_SCOPE)), { sessionNonce: next, expiresAt: nextEnd });
+  w.control.now = nextEnd;
+  assert.deepEqual(w.quiet(stranger), mismatch);
+  assert.deepEqual(w.ledger.retained(next), before);
+  assert.equal(w.issue('one', BUYER, THIRD_SCOPE).expiresAt, nextEnd + LIFETIME);
+});
+
+test('many answers of a stranger with the old nonce use up nothing of the right party', (t) => {
+  const { w, next, nextEnd, stranger, answerNext } = replacedWorld(t, twoSided);
+  w.statements.length = 0;
+  for (let i = 0; i < 25; i++) assert.deepEqual(stranger(), mismatch);
+  assert.equal(w.mutations().length, 1);
+  w.control.now = nextEnd - 1;
+  const { owner } = answerNext();
+  assert.equal(w.ledger.accept(owner, next, w.record(next)), true);
+});
+
+test('the same message again gets the same refusal, also after a restart, and starts no check', (t) => {
+  for (const change of [{ buyer: OTHER }, { challengeScopeHash: THIRD_SCOPE }, { path: 'proposal' }]) {
+    const { w, old, answerNext } = replacedWorld(t, twoSided), label = Object.keys(change).join();
+    const send = (overrides) => w.attempt(old, { ...change, ...overrides });
+    assert.deepEqual(send(), mismatch, label);
+    assert.deepEqual(w.quiet(send), mismatch, `${label}, again`);
+    w.reopen('generation-two');
+    assert.deepEqual(w.quiet(send), mismatch, `${label}, after a restart`);
+    assert.deepEqual(w.quiet(() => send({ presentationHash: hash('other bytes') })), refused('context_challenge_consumed'), `${label}, other bytes`);
+    assert.equal(answerNext().kind, 'validate', label);
+  }
+});
+
+test('the nonce of the newest challenge from a stranger still ends the unpaid job after a replacement', (t) => {
+  const { w, next, nextEnd, answerNext, codes } = replacedWorld(t, twoSided);
+  assert.deepEqual(answerNext(strangerWith(next)), mismatch);
+  assert.deepEqual(codes(), ['context_job_closed', 'context_challenge_mismatch']);
+  assert.deepEqual(w.quiet(() => answerNext()), refused('context_challenge_consumed'));
+  w.control.now = nextEnd;
+  quietRefusal(w, () => w.issue('one', BUYER, THIRD_SCOPE), 'context_job_closed');
+});
+
+test('without evaluation inputs the same issues and answers follow the phase 0 ledger', (t) => {
+  // Expiry permits another issue even for the same scope. A replacement deadline does not shorten it.
+  const w = world(t), first = w.issue();
+  w.control.now = first.expiresAt;
+  const until = first.expiresAt + LIFETIME;
+  const renewed = w.issue();
+  assert.notEqual(renewed.sessionNonce, first.sessionNonce);
+  assert.equal(renewed.expiresAt, until);
+  const scoped = w.issue('one', BUYER, SECOND_SCOPE, until - 1);
+  assert.equal(scoped.expiresAt, until);
+  assert.ok(w.rows().every(row => row.evaluationInputs === null));
+  w.reopen();
+  assert.deepEqual(w.quiet(() => w.issue('one', BUYER, SECOND_SCOPE, until)), scoped);
+
+  // The four buyer/scope pairs can coexist, and each can be issued again at expiry.
+  const open = world(t);
+  const pairs = [[BUYER, SCOPE], [BUYER, SECOND_SCOPE], [OTHER, SCOPE], [OTHER, SECOND_SCOPE]];
+  const issueAll = () => pairs.map(([buyer, scope]) => open.issue('one', buyer, scope).sessionNonce);
+  const initial = issueAll();
+  open.control.now += LIFETIME;
+  assert.equal(new Set([...initial, ...issueAll()]).size, 8);
+  assert.equal(open.rows().length, 8);
+
+  const rollback = replacedWorld(t);
+  rollback.w.control.now = T0 + 1;
+  assert.deepEqual(rollback.w.quiet(() => rollback.w.issue()), { sessionNonce: rollback.old, expiresAt: T0 + LIFETIME });
+  assert.equal(rollback.late().kind, 'validate');
+  assert.equal(rollback.answerNext().kind, 'validate');
+
+  const failed = replacedWorld(t);
+  assert.equal(failed.w.ledger.recordFailed(failed.answerNext().owner, failed.next, 'session_not_admitted'), true);
+  assert.deepEqual(failed.codes(), ['issued', 'session_not_admitted']);
+  failed.w.control.now = failed.nextEnd;
+  quietRefusal(failed.w, () => failed.w.issue('one', BUYER, THIRD_SCOPE), 'context_job_closed');
+  failed.w.reopen('generation-two');
+  assert.deepEqual(failed.late(), expired);
+  assert.deepEqual(failed.codes(), ['context_challenge_expired', 'session_not_admitted']);
+
+  const old = replacedWorld(t);
+  assert.deepEqual(old.stranger(), mismatch);
+  assert.deepEqual(old.codes(), ['context_challenge_mismatch', 'issued']);
+  quietRefusal(old.w, () => old.w.issue('one', BUYER, SECOND_SCOPE), 'context_job_closed');
+  old.w.control.now = old.nextEnd;
+  old.w.reopen('generation-two');
+  assert.deepEqual(old.w.quiet(old.stranger), refused('context_challenge_consumed'));
+  quietRefusal(old.w, () => old.w.issue('one', BUYER, THIRD_SCOPE), 'context_job_closed');
+  assert.equal(old.w.issue('two').expiresAt, old.nextEnd + LIFETIME);
+
+  const newest = replacedWorld(t);
+  assert.deepEqual(newest.answerNext(strangerWith(newest.next)), mismatch);
+  assert.deepEqual(newest.codes(), ['issued', 'context_challenge_mismatch']);
+  assert.deepEqual(newest.w.quiet(() => newest.answerNext()), refused('context_challenge_consumed'));
+  newest.w.control.now = newest.nextEnd;
+  quietRefusal(newest.w, () => newest.w.issue('one', BUYER, THIRD_SCOPE), 'context_job_closed');
+});
+
+test('challenges of one job that are open side by side are answered each on its own', (t) => {
+  const open = () => {
+    const w = world(t), { sessionNonce: first } = w.issue();
+    w.control.now += 1;
+    const { sessionNonce: second } = insertOpen(w, OTHER);
+    return { w, first, second, answerSecond: () => w.attempt(second, { ...strangerWith(second), challengeScopeHash: SECOND_SCOPE }) };
+  };
+  // Neither replaced the other: the first is returned again, checked in time and accepted, and the job then takes no challenge.
+  const x = open();
+  assert.equal(x.w.quiet(() => x.w.issue()).sessionNonce, x.first);
+  const { owner } = x.w.attempt(x.first);
+  quietRefusal(x.w, () => x.w.issue('one', OTHER, SECOND_SCOPE), 'context_job_closed');
+  assert.equal(x.w.ledger.accept(owner, x.first, x.w.record(x.first)), true);
+  quietRefusal(x.w, () => x.w.issue('one', OTHER, SECOND_SCOPE), 'context_job_closed');
+  assert.equal(x.w.ledger.recordFailed(x.answerSecond().owner, x.second, 'seller_job_bound'), true);
+  assert.equal(x.w.ledger.retained(x.first).state, 'accepted');
+  // A failed check of the second leaves the first open.
+  const y = open();
+  assert.equal(y.w.ledger.recordFailed(y.answerSecond().owner, y.second, 'session_not_admitted'), true);
+  assert.equal(y.w.attempt(y.first).kind, 'validate');
+});
+
+test('only the first buyer answer continues after a second copy and a changed presentation', (t) => {
+  const { w, next, answerNext, late } = replacedWorld(t);
+  const first = answerNext();
+  assert.equal(first.kind, 'validate');
+  const changed = { presentationHash: presentationOf(next, BUYER, 'other') };
+  assert.deepEqual(w.quiet(() => answerNext(changed)), refused('context_challenge_consumed'));
+  assert.deepEqual(w.quiet(() => answerNext()), refused('context_attempt_pending', 503));
+  const record = w.record(next);
+  assert.equal(w.ledger.accept(first.owner, next, record), true);
+  assert.deepEqual(late(), expired);
+  const saved = w.rows();
+  for (const reopen of [false, true]) {
+    if (reopen) w.reopen();
+    assert.deepEqual(w.quiet(() => answerNext(changed)), refused('context_challenge_consumed'));
+    assert.deepEqual(w.quiet(() => answerNext()), { kind: 'continuation', accepted: record });
+    assert.deepEqual(w.rows(), saved);
+    assert.equal(w.ledger.jobBinding(job('one')).nonce, next);
+  }
+});
+
+test('two processes that get the same answer check it once', async (t) => {
+  const { w, old, next } = replacedWorld(t), now = w.control.now;
+  w.db.close();
+  const answer = w.input(next, { challengeScopeHash: SECOND_SCOPE });
+  const race = async (requests) => {
+    const workers = await Promise.all(requests.map((request, index) => startWorker(w.path, 'attempt', { now, generation: `racer ${index}`, request })));
+    for (const worker of workers) worker.release();
+    return (await Promise.all(workers.map((worker) => worker.finish()))).map((ended) => ended.answer);
+  };
+  const [stranger, ...same] = await race([w.input(old, strangerWith(old)), answer, answer]);
+  assert.deepEqual(stranger, mismatch, 'a stranger with the old nonce in the same moment takes nothing');
+  assert.deepEqual(same.map(({ kind }) => kind).sort(), ['refused', 'validate']);
+  assert.deepEqual(same.find(({ kind }) => kind === 'refused'), refused('context_attempt_pending', 503));
+  w.reopen();
+  assert.deepEqual(w.ledger.retained(next).owner, same.find(({ kind }) => kind === 'validate').owner);
+});
+
+test('a process killed right after it took an answer leaves the challenge used up', async (t) => {
+  const lost = refused('context_challenge_failed', 409, 'validator_lost');
+  // [the settling step, the killed transaction, before or after its commit, the row at start-up, the same answer again]
+  const cuts = [
+    [{}, 1, 'before', 'issued', null],
+    [{}, 1, 'after', 'attempted', lost],
+    [{ record: true }, 2, 'before', 'attempted', lost],
+    [{ record: true }, 2, 'after', 'accepted', 'continuation'],
+    [{ code: 'session_not_admitted' }, 2, 'before', 'attempted', lost],
+    [{ code: 'session_not_admitted' }, 2, 'after', 'failed', refused('context_challenge_failed', 409, 'session_not_admitted')],
+  ];
+  for (const [settle, step, point, state, again] of cuts) {
+    const { w, old, next, late, answerNext } = replacedWorld(t), label = `${JSON.stringify(settle)} ${step} ${point}`;
+    const record = w.record(next), now = w.control.now;
+    w.db.close();
+    const worker = await startWorker(w.path, 'attempt-then-die', { now, request: w.input(next, { challengeScopeHash: SECOND_SCOPE }), cut: { step, point }, ...settle, ...(settle.record ? { record } : {}) });
+    worker.release();
+    assert.deepEqual(await worker.finish(), { code: null, signal: 'SIGKILL', answer: undefined }, label);
+    w.reopen('generation-two');
+    assert.equal(w.ledger.retained(next).state, state, label);
+    assert.equal(w.ledger.closeLostValidations(), Number(state === 'attempted'), label);
+    if (again === null) assert.equal(answerNext().kind, 'validate', `${label}: nothing was saved, so the answer is taken`);
+    else assert.deepEqual(w.quiet(() => answerNext()), again === 'continuation' ? { kind: 'continuation', accepted: record } : again, label);
+    quietRefusal(w, () => w.issue('one', BUYER, THIRD_SCOPE), 'context_job_closed');
+    // The replaced challenge is late in any case, and changes nothing of the newer one.
+    const kept = w.ledger.retained(next);
+    if (w.ledger.retained(old).state === 'issued') assert.deepEqual(late(), expired, label);
+    assert.deepEqual(w.ledger.retained(next), kept, label);
+  }
+});
+
+test('an answer that finds the store busy is not checked, and is taken when it comes again', async (t) => {
+  const w = world(t), { sessionNonce } = w.issue();
+  const holder = await startWorker(w.path, 'hold-store', { request: { jobId: job('one') } });
+  w.db.pragma('busy_timeout = 0');
+  w.control.ports = 0;
+  const errors = [];
+  try { w.attempt(sessionNonce); } catch (error) { errors.push(error.message); }
+  const { ports } = w.control, { state } = w.ledger.retained(sessionNonce);
+  holder.release();
+  assert.deepEqual(await holder.finish(), { code: 0, signal: null, answer: 'released' });
+  assert.deepEqual({ errors, ports, state }, { errors: ['database is locked'], ports: 0, state: 'issued' }, 'nothing is read before the lock is held');
+  assert.equal(w.attempt(sessionNonce).kind, 'validate');
 });

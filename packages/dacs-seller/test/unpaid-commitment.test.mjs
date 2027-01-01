@@ -689,6 +689,39 @@ for (const [label, offset, payment, missing = false] of [
   });
 }
 
+// A failed transaction leaves its number unexplained for these ordinary orders, whatever the node says about it.
+for (const [label, forks, change, held] of [
+  ['keeps the place of an ordinary order where the node says that it used its number', ['nonceEnforcement', 'nonceIntegrity'], {}, true],
+  ['keeps the place where the node does not say that it used its number', ['nonceEnforcement'], {}, true],
+  ['keeps the place where the node may still apply it', ['nonceIntegrity'], {}, true],
+  ['keeps the place while its result is not final', ['nonceEnforcement', 'nonceIntegrity'], { resultCommittedInBlock: null }, true],
+]) {
+  test(`a failed payment of the buyer ${label}`, async t => {
+    const f = await shop(t), { r } = f, job = resumeJob(215);
+    await f.begin(job);
+    const payee = r.world.driver.state(job).agreement.terms.payoutBindings[0].payeeAddress;
+    f.reads();
+    f.transfer(payee);
+    Object.assign(f.wallet.at(-1), { status: 'failed', blockNumber: MARK - 1 });
+    const { hash } = f.wallet.at(-1);
+    f.override = (message, data) => {
+      if (message === 'getNetworkInfo') return jsonResponse(networkInfo({ version: '1.0.0-rc.33', room10: true, reportedHeight: r.node.head },
+        Object.fromEntries(forks.map(name => [name, { activated: true, activationHeight: 0 }]))));
+      if (message === 'getTransactionStatus' && data.hash === hash) return response({ state: 'failed', blockNumber: MARK - 1, checkedThroughBlock: MARK,
+        resultCommittedInBlock: MARK, code: 'TEST', message: 'TEST failed', ...change });
+      return undefined;
+    };
+    await f.mark(job);
+    assert.equal((await f.proof(job)).closingBlock.account, 2);
+    r.node.head = MARK + 16;
+    await f.sweep();
+    assert.equal(Boolean((await f.proof(job)).digest), !held);
+    f.advanceTo(f.admitted(job) + HOUR);
+    await f.refresh();
+    assert.equal(f.places(), held ? 1 : 0);
+  });
+}
+
 // With commit-on-signature one block can hold the Agreement and its commitment, and a payment with a lower number than the Agreement.
 for (const [label, payment, block, unreadable, earlier] of [
   ['a payment in it holds the place', true, COMMITTED, false],

@@ -38,9 +38,16 @@ async function withRetainedCreate(anchor, answer, logicalAddress, artifactKind) 
 export function publicSignedCreatesFor(anchor) {
   return async (jobId, answer, path) => {
     if (path === DACS_SELLER_HTTP_PATHS.commitments) return withRetainedCreate(anchor, answer, finalityCommitmentAddress(jobId), COMMITMENT_KIND);
-    if (path !== DACS_SELLER_HTTP_PATHS.payments || !DELIVERY_READY.has(answer?.delivery?.status)) return answer;
+    if (path !== DACS_SELLER_HTTP_PATHS.payments) return answer;
+    const pending = answer?.status === 'held' && answer.reason === 'payment_evidence_pending';
+    const delivery = pending ? answer.deliveredEvidencePending?.delivery : answer?.delivery;
+    if (!DELIVERY_READY.has(delivery?.status)) return answer;
     const logicalAddress = deliverableAddress(jobId);
-    if (answer.delivery.logicalAddress !== logicalAddress) return answer;
+    if (delivery.logicalAddress !== logicalAddress) return answer;
+    if (pending) {
+      try { return await withRetainedCreate(anchor, answer, logicalAddress, DELIVERABLE_KIND); }
+      catch { return answer; }
+    }
     const withDeliverable = await withRetainedCreate(anchor, answer, logicalAddress, DELIVERABLE_KIND);
     return withRetainedCreate(anchor, withDeliverable, deliveryEvidenceAddress(jobId), EVIDENCE_KIND);
   };

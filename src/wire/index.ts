@@ -19,6 +19,7 @@ export {
   type DacsSellerHttpRoute,
   type DacsSellerSessionPath,
 } from "./routes.js";
+export { type ModuleVersions } from "../ingress/v1/profile/policy.js";
 export {
   TP1_PROFILE_ID,
   TP1_PROFILE_REVISION,
@@ -26,6 +27,7 @@ export {
   TP1_BASE_REVISION,
   TP1_DECLARATION,
   TP1_CAPABILITIES,
+  TP1_RFQ_CAPABILITIES,
   TP1_IDENTITY_RECORD_FORMAT,
   TP1_APPROVED_IDENTITY_RECORD,
   TP1_APPROVED_IDENTITY_RECORD_DIGESTS,
@@ -39,6 +41,9 @@ export {
   assertPeerProfile,
   assertPurchaseProfile,
   isTp1WireProfile,
+  isKnownProfile,
+  savedOrderKind,
+  type SavedOrderKind,
   type BindTp1Options,
   type LocalNetworkBinding,
   type TestnetIdentityRecord,
@@ -51,6 +56,7 @@ export {
 } from "./profile.js";
 export { rememberNetwork, selectedRig, type NetworkGuard } from "../internal/rig-context.js";
 export { canonicalNodeEndpoint } from "./node-endpoint.js";
+export { wireOperationBinding, wireOperationId } from "./operation.js";
 export {
   isWirePayload,
   wireEnvelopeSigningBytes,
@@ -60,8 +66,6 @@ export {
   checkWireRequest,
   admitPreAgreementRequest,
   authorizeWireRequest,
-  wireOperationId,
-  wireOperationBinding,
   admitWireRequestBody,
   admitWireResponseBody,
   type CheckedWireRequest,
@@ -150,3 +154,14 @@ export {
   type ListingPin,
   type WireSigner,
 } from "./validate.js";
+export {
+  installedRelays, parseRelay, relayRuntime, checkRelay, connectRelay,
+  type RelayConnection, type RelayAction, type RelayResult, type RelayCode,
+  type Relay, type InstalledRelay, type RelayConfig, type RelayResponse, type RelayReport,
+} from "./talkRelay.js";
+export {
+  classifyPurchase,
+  inspectListingTerms,
+  listingExplanation,
+} from "./negotiatedListing.js";
+export { purchaseDeal } from "./purchaseDeal.js";

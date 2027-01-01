@@ -28,9 +28,11 @@ export function confirmedWireAmountOs(value: unknown, postFork: boolean): bigint
  * is not what executes: a node2 record declares `network_fee` + `rpc_fee`
  * (2 DEM) while its edits remove the amount and a 1 DEM gas burn
  * (test/fixtures/demos-node2-records.json). An edit other than a balance or
- * nonce edit, a rollback, a credit to the payer, a malformed account or
- * amount, or edits without at least one removal of exactly the amount from the payer
- * and one credit of exactly the amount to the payee give null.
+ * nonce edit, a rollback, a nonce edit for another account, a balance edit for
+ * any third-party account, a credit to the payer, a payee balance edit other
+ * than the single exact amount credit, a malformed account or amount, or edits
+ * without at least one removal of exactly the amount from the payer and one
+ * credit of exactly the amount to the payee give null.
  */
 export function confirmedEditDebitOs(
   transaction: Record<string, unknown>,
@@ -49,7 +51,10 @@ export function confirmedEditDebitOs(
   for (const edit of edits) {
     if (edit === null || typeof edit !== "object" || Array.isArray(edit)) return null;
     const entry = edit as Record<string, unknown>;
-    if (entry.type === "nonce") continue;
+    if (entry.type === "nonce") {
+      if (normalizedDemosAccount(entry.account) !== payer) return null;
+      continue;
+    }
     if (entry.type !== "balance" || entry.isRollback !== false) return null;
     const account = normalizedDemosAccount(entry.account);
     const amountOs = confirmedWireAmountOs(entry.amount, input.postFork);
@@ -60,7 +65,7 @@ export function confirmedEditDebitOs(
       if (amountOs === input.amountOs) amountRemoved += 1;
     } else if (entry.operation === "add" && account === payee && amountOs === input.amountOs) {
       amountCredited += 1;
-    } else if (entry.operation !== "add" && entry.operation !== "remove") {
+    } else {
       return null;
     }
   }

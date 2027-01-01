@@ -1,6 +1,6 @@
 import { assertRigWrite, readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
 import { randomBytes } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import { link, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { canonicalize } from '@kynesyslabs/dacs';
@@ -51,6 +51,14 @@ async function publishFile(path,text,{replace=false}={}){
   catch(error){await unlink(temporary).catch(()=>{});throw error;}
   await syncDirectory(dirname(path));
 }
+// Removes the empty file a first start leaves when it stops between creating a journal's file and writing to it, so
+// that the journal is created again. Only for a state with no binding: a bound journal is never recreated.
+async function removeUnwrittenJournal(path){
+  const file=lstatSync(path,{throwIfNoEntry:false});
+  if(!file?.isFile()||file.size!==0||existsSync(`${path}-wal`))return;
+  assertRigWrite();
+  await unlink(path);await syncDirectory(dirname(path));
+}
 // Why an opener's result is not a usable journal, or null when it is: a plain object (a promise
 // from an async opener is not one) whose journalId is one the binding can hold (the binding reader's own
 // check) and equals expectedJournalId when one was passed.
@@ -87,7 +95,7 @@ export async function openSellerIssuanceJournals({directory,openJournal,opened=[
   // Binding reads the ledger and may rewrite it, so it holds the ledger's writer lock (which every ledger writer
   // takes) from that read to the rewrite: a writer in another process mid-transaction refuses this start.
   try{return Object.assign(await serializedPolicy(ledgerPath,()=>bindSellerIssuanceJournals({directory,names,evidenceDirectory,bindingPath,ledgerPath,openJournals,now})),{stateLock:lock});}
-  catch(error){for(const close of opened.splice(mark).reverse()){try{close();}catch{}}lock.release();throw error;}
+  catch(error){for(const close of opened.splice(mark).reverse()){try{close();}catch{}}try{lock.release();}catch{/* the start's own error is thrown */}throw error;}
 }
 async function bindSellerIssuanceJournals({directory,names,evidenceDirectory,bindingPath,ledgerPath,openJournals,now}){
   // An empty binding is a first start's write that never completed.
@@ -127,15 +135,22 @@ async function bindSellerIssuanceJournals({directory,names,evidenceDirectory,bin
   }
   // The header is found line by line, so that the header faults below are
   // named as such; a ledger with a matching header must then read whole.
-  const headers=[];
-  for(const line of (ledger??'').split('\n')){
+  const headers=[],lines=(ledger??'').split('\n');
+  let headerAt=-1;
+  for(const [index,line] of lines.entries()){
     let row;try{row=JSON.parse(line);}catch{continue;}
     if(row?.format!==SELLER_LEDGER_HEADER_FORMAT)continue;
     row=readEvidence(row);
     if(!exact(row,['format','journals','recordedAt'])||!sellerIssuanceJournalIds(row.journals)||!Number.isSafeInteger(row.recordedAt)||row.recordedAt<0)throw new Error(SELLER_JOURNAL_REFUSALS.headerMalformed);
-    headers.push(row);
+    headers.push(row);headerAt=index;
   }
   if(headers.length>1)throw new Error(SELLER_JOURNAL_REFUSALS.headerMalformed);
+  // The same append may have been written whole after other rows: the ledger's only header, naming this binding's
+  // journals, as its last line. It is cut off like a torn one, and the header written at the top below.
+  const last=lines.findLastIndex(line=>line!=='');
+  if(headers.length===1&&binding&&headerAt===last&&last>0&&last>=lines.length-2&&canonicalize(headers[0].journals)===canonicalize(binding.journals)){
+    kept=kept.subarray(0,kept.lastIndexOf(0x0a,kept.length-2)+1);ledger=kept.toString('utf8');headers.pop();
+  }
   if(headers.length===1){
     if(!binding)throw new Error(SELLER_JOURNAL_REFUSALS.headerWithoutBinding);
     if(canonicalize(headers[0].journals)!==canonicalize(binding.journals))throw new Error(SELLER_JOURNAL_REFUSALS.headerMismatch);
@@ -159,7 +174,10 @@ async function bindSellerIssuanceJournals({directory,names,evidenceDirectory,bin
   // Bind: the current journals (main's semantics: existing ones are opened,
   // absent ones created), then the binding, then the header. Each is synced
   // before the next, and all before any approval.
-  journals??=openJournals(null);
+  if(!journals){
+    if(!torn)for(const name of names)await removeUnwrittenJournal(join(directory,name));
+    journals=openJournals(null);
+  }
   const ids=Object.fromEntries(names.map((name,i)=>[name,journals[i].journalId]));
   assertRigWrite();
   await mkdir(evidenceDirectory,{recursive:true,mode:0o700});await syncDirectory(directory);

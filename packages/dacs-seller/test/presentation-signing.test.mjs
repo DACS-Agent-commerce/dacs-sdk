@@ -13,6 +13,8 @@ const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});retur
 const reply=value=>Buffer.from(JSON.stringify(value));
 const message=bundle=>Buffer.from(`dacs-bundle-presentation:v1:${identityBundleHash(bundle)}`);
 const indeterminate=error=>error.code==='seller_presentation_indeterminate';
+// An answered lookup without a matching receipt is no failed lookup: it carries its own message and no cause.
+const noReceipt=error=>indeterminate(error)&&/^the wallet has no matching seller presentation receipt/.test(error.message)&&error.cause===undefined;
 // A directly driven seller session needs the same durable lifecycle membership
 // jobVet's admission records, or authorizeEffect refuses the fixture job.
 const INCARNATION='TEST-incarnation';
@@ -149,12 +151,12 @@ for(const field of ['binding','reservation','bundle'])test(`a slow signature can
 for(const status of ['absent','unknown','unattempted'])test(`a ${status} wallet lookup never authorizes another signature`,async t=>{
  const f=await sessionFixture(t);retainSignerOutcome(f,{reject:true});await assert.rejects(f.run(),/reply lost/);
  f.config.wallet.reconcilePresentationSignature=async()=>reply({status});
- await assert.rejects(f.run(),indeterminate);assert.equal(f.controls.signs,1);
+ await assert.rejects(f.run(),noReceipt);assert.equal(f.controls.signs,1);
 });
 for(const field of ['jobId','signer','reservation','signedBytes','signature'])test(`reconciliation rejects a mismatched ${field}`,async t=>{
  const f=await sessionFixture(t),outcome=retainSignerOutcome(f,{reject:true});await assert.rejects(f.run(),/reply lost/);
  f.config.wallet.reconcilePresentationSignature=async()=>reply({...outcome(),[field]:field==='signature'?seller.signBytes(Buffer.from('TEST other bytes')).toString('base64url'):'TEST mismatch'});
- await assert.rejects(f.run(),indeterminate);assert.equal(f.controls.signs,1);
+ await assert.rejects(f.run(),field==='signature'?indeterminate:noReceipt);assert.equal(f.controls.signs,1);
 });
 for(const kind of ['object','oversized','malformed'])test(`wallet lookup refuses ${kind} replies before signature use`,async t=>{
  const f=await sessionFixture(t),outcome=retainSignerOutcome(f,{reject:true});await assert.rejects(f.run(),/reply lost/);

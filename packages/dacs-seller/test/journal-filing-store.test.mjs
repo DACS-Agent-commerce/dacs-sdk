@@ -18,7 +18,7 @@ import { checkFiledRows, orderRows } from './helpers/filed-order-rows.mjs';
 
 const TABLES = `CREATE TABLE kit_slot_retirements(job, job_retired, context_retired); CREATE TABLE kit_terminal_closures(jobId, state);
   CREATE TABLE kit_job_owners(job, seller, closed, agreement_hash); CREATE TABLE kit_allocations(jobId, state, record);
-  CREATE TABLE kit_payment_transactions(tx, jobId); CREATE TABLE peer_jobs(job); CREATE TABLE kit_unpaid_order_lines(jobId);
+  CREATE TABLE kit_payment_transactions(tx, jobId); CREATE TABLE peer_jobs(job); CREATE TABLE kit_unpaid_order_lines(jobId, proof);
   CREATE TABLE kit_job_holds(jobId, seller); CREATE TABLE kit_reservation_results(key, result);
   CREATE TABLE kit_reservations(jobId, state, key, rev, route, operationId, requestHash)`;
 
@@ -103,7 +103,7 @@ test('a journal full of one filed order takes the writes of the next one', async
 for (const [name, change] of Object.entries({
   'an active reservation': w => w.add('kit_reservations', w.f.jobId, 'reserving', hash, 1, paths.commitmentSignature, null, null),
   'an unresolved approval': w => w.f.approvals.push({ ...w.f.approvals[0], signAuthorized: true, outcome: null }),
-  'an unpaid proof': w => w.add('kit_unpaid_order_lines', w.f.jobId),
+  'an unpaid proof': w => w.add('kit_unpaid_order_lines', w.f.jobId, hash),
   'a second reported payment': w => w.add('kit_payment_transactions', hash, w.f.jobId),
   'an open place': w => w.db.exec("UPDATE kit_allocations SET state = 'live'"),
   'an open order row': w => w.db.exec('UPDATE kit_job_owners SET closed = 0'),
@@ -167,7 +167,7 @@ for (const [name, change] of Object.entries({
   'delivery evidence': s => { delete s.deliveryEvidenceWork.receipt; },
   'the delivery view': (_, w) => { delete w.records.views[paths.payments].delivered; },
   'complete history': (_, w) => { w.f.approvals.length = 0; },
-  'a paid closure': (_, w) => w.add('kit_unpaid_order_lines', w.f.jobId),
+  'a paid closure': (_, w) => w.add('kit_unpaid_order_lines', w.f.jobId, hash),
 })) test('a late report without ' + name + ' stays charged', async t => {
   const w = await world(t), before = w.rows();
   firstLateReport(w);

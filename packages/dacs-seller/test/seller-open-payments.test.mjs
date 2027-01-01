@@ -16,8 +16,8 @@ import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { createDevnetPurchasedReportProducer } from '../src/devnet-demo/deliverable.mjs';
 import { SELLER_STATE_SIGNING_DOMAIN } from '../src/dacs/seller-durable-state.mjs';
 import { ARTIFACT_SEPARATORS, canonicalize, createFsSellerReceiptStore, sha256Hex } from '@kynesyslabs/dacs';
-import { assertInProgress, assertReceipt, atRead, attempts, crashHere, expiryWorld, fencedWorld, HOLDS, lookUp, ONE_OF_EACH, PAST_LEASE_MS,
-  PAYMENT_ANSWER_WAIT_MS, POINTS, SESSION_MS } from './helpers/payment-expiry-world.mjs';
+import { assertInProgress, assertReceipt, atRead, attempts, crashHere, expiryWorld, fencedWorld, lookUp, ONE_OF_EACH, PAST_LEASE_MS,
+  PAYMENT_ANSWER_WAIT_MS, SESSION_MS } from './helpers/payment-expiry-world.mjs';
 import { transportPath } from './helpers/delegated-custody-fixture.mjs';
 
 const { KitOperationGuardError, setKitOperationGuardForTest: setGuard } = await import('../src/kit-operation-guard.mjs');
@@ -194,7 +194,8 @@ test('a sweep while a question finishes the payment starts nothing, and one sign
 
 test('a sweep delivers once when the seller stops between payment evidence and delivery', LONG, async (t) => {
   const { seen, onAgent } = watched(), world = await expiryWorld(t, { onAgent }), w = { ...world, seen };
-  const held = HOLDS['between the evidence and the delivery'](w), first = w.pay('first');
+  // This ordinary seller writes payment evidence first. Stop the next wallet send.
+  const held = w.holdSend(), first = w.pay('first');
   await held.reached;
   const back = crashHere(w);
   held.release();
@@ -231,7 +232,7 @@ test('a seller that dies right after it signed the delivery evidence signs no ot
 test('delivery evidence that was sent before the stop is only read back', LONG, async (t) => {
   const { seen, onAgent } = watched(), world = await expiryWorld(t, { onAgent }), w = { ...world, seen };
   let back = null;
-  atRead(w, POINTS['after the delivery and before the answer'](w), () => { back = crashHere(w); });
+  atRead(w, () => w.effects().deliveryEvidence === 1, () => { back = crashHere(w); });
   await w.pay('first').catch(() => {});
   back();
   assert.deepEqual(w.effects(), ONE_OF_EACH);
@@ -374,7 +375,7 @@ for (const [label, answer] of Object.entries({
 // The points at which the seller dies before its wallet was asked to sign the open step.
 const CUTS = {
   'payment evidence': (w) => () => w.native.counts.walletSignatures === 0 && w.agent().durableSessionOf(w.s.jobId)?.nativeEvidenceWork !== undefined,
-  'Deliverable': (w) => POINTS['between the evidence and the delivery'](w),
+  'Deliverable': (w) => () => w.effects().evidence === 1 && w.effects().deliverable === 0,
 };
 // What is there of a paid order before each of those steps.
 const BEFORE = {

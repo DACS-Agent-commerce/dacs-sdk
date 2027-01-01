@@ -11,7 +11,9 @@ import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 
 const { delegatedBuyerWorld } = await import('./delegated-buyer-world.mjs');
+const { workEnded } = await import('../../../dacs-seller/test/helpers/payment-expiry-world.mjs');
 const { acknowledgeOpenOrder, effectsOf, observationHold, ONE_OF_EACH, plannedPaidPurchase, protocolOf } = await import('./paid-receipt-steps.mjs');
+
 const { REASK_GAP_MS } = await import('../../src/dacs/delegated-commands.mjs');
 const { protocolView } = await import('../../src/dacs/protocol-purchases.mjs');
 const { transportPath } = await import('../../../dacs-seller/test/helpers/delegated-custody-fixture.mjs');
@@ -34,11 +36,12 @@ export const outcomeOf = async (act) => { try { await act(); return 'answered'; 
  * moves both clocks to that minute, `cleanUp` runs the host's own timer once to its end, and `purchaseAgain` commits one more purchase,
  * after the buyer acknowledged its open order `earlier` if there is one.
  */
-export async function committedPurchase(t, { world = {}, ownReader = false, maxJobs, hold = false, beginAfterMs = 0 } = {}) {
+export async function committedPurchase(t, { world = {}, agreementContext, ownReader = false, maxJobs, hold = false, beginAfterMs = 0 } = {}) {
   const ended = new Set(), observation = observationHold(), cleanUps = [], { setInterval } = globalThis;
   t.mock.method(globalThis, 'setInterval', (callback, ms, ...rest) => { if (ms === CLEAN_UP_MS) cleanUps.push(callback); return setInterval(callback, ms, ...rest); });
-  const paidHost = { deadlineSecAfterCommit: 3600, ...(ownReader || maxJobs !== undefined || hold ? { capabilities: (built) => ({ ...(hold ? observation.capabilities(built) : built),
-    ...(ownReader ? { contextSessionState: ({ jobId }) => (ended.has(jobId) ? 'finalised' : null) } : {}), ...(maxJobs === undefined ? {} : { maxJobs }) }) } : {}) };
+  // Two purchases can start together. The initial allowance is a quarter of the hourly limit.
+  const paidHost = { deadlineSecAfterCommit: 3600, capabilities: (built) => ({ ...(hold ? observation.capabilities(built) : built),
+    maxStartsPerHour: 8, ...(ownReader ? { contextSessionState: ({ jobId }) => (ended.has(jobId) ? 'finalised' : null) } : {}), ...(maxJobs === undefined ? {} : { maxJobs }) }) };
   const b = await delegatedBuyerWorld(t, { paid: true, sessionLifetimeMs: APPROVAL_MS, ...world, paidHost: { ...paidHost, ...world.paidHost } });
   // Issue the TLS certificate on real time, then align purchase expiry and the two order clocks.
   t.mock.method(Date, 'now', () => DEPLOYMENT_OBSERVED_AT);
@@ -46,7 +49,7 @@ export async function committedPurchase(t, { world = {}, ownReader = false, maxJ
   const start = b.now();
   // The world approves for four hours; the row gets the 30 minutes that `prepare` writes.
   const limited = Object.create(b, { purchase: { value: (options) => {
-    const p = b.purchase(options), approvalExpiresAt = new Date(b.now() + APPROVAL_MS).toISOString(), terms = { ...b.stored(p.id).terms, approvalExpiresAt };
+    const p = b.purchase(agreementContext ? { ...options, agreementContext } : options), approvalExpiresAt = new Date(b.now() + APPROVAL_MS).toISOString(), terms = { ...b.stored(p.id).terms, approvalExpiresAt };
     b.writeStore('UPDATE operations SET terms = ?, terms_hash = ?, expires_at = ? WHERE id = ?', JSON.stringify(terms), contentHash(terms), approvalExpiresAt, p.id);
     if (beginAfterMs) b.advanceBoth(beginAfterMs);
     return p;
@@ -56,7 +59,9 @@ export async function committedPurchase(t, { world = {}, ownReader = false, maxJ
     await p.call('agreementSubmit', signature);
     // A step can outlast its real-time limit on a loaded machine; the buyer then checks again.
     for (let turn = 0; turn < 10 && b.stored(p.id).status === 'agreement_pending'; turn++) { await pause(); await p.call('protocolRecheck'); }
-    assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage], ['awaiting_approval', 'seller-committed'], 'the seller committed');
+    const { stage, attempts } = protocolOf(b, p);
+    assert.deepEqual([b.stored(p.id).status, stage], ['awaiting_approval', 'seller-committed'],
+      `the seller committed (last result was ${attempts.at(-1)?.reason ?? stage})`);
     return p;
   };
   const p = await purchaseAgain();
@@ -84,8 +89,8 @@ export async function loseReport({ b, minute }, p, { approved, paid, earlier }) 
 }
 
 /**
- * Paid and reported at minute `at`; the seller recorded the payment, but the node hides its payment evidence, so it answered without a
- * delivery. `nodeAnswers()` lets the node show the evidence again.
+ * Paid and reported at minute `at`, while the node hides the payment evidence. The seller of a two-sided order delivers before it; the
+ * seller of an ordinary order recorded the payment and answered without a delivery. `nodeAnswers()` lets the node show the evidence again.
  */
 export const paidAndRecorded = async (t, { at, ...options } = {}) => recordPayment(await committedPurchase(t, options), at);
 export async function recordPayment(world, at = 3) {
@@ -95,8 +100,10 @@ export async function recordPayment(world, at = 3) {
   script.programRead = (record) => { if (record?.metadata.logicalAddress.startsWith('dacs4:payment:')) throw new Error('TEST the node does not answer'); return record; };
   const txHash = b.buyerPays(p);
   await p.call('reportWalletResult', { txHash });
-  assert.deepEqual([b.stored(p.id).status, b.host.agent().retainsPaymentClaim(p.jobId, { txHash, payerPayingKey: payloadOf(savedReport(b)).payerPayingKey }), effectsOf(b, p).deliverable], ['settled_verified', true, 0],
-    'recorded and not delivered');
+  await paymentEnded(b, p);
+  const twoSided = b.stored(p.id).terms.protocol?.partyCheck === 'two-sided';
+  assert.deepEqual([b.stored(p.id).status, b.host.agent().retainsPaymentClaim(p.jobId, { txHash, payerPayingKey: payloadOf(savedReport(b)).payerPayingKey }), effectsOf(b, p).deliverable], ['settled_verified', true, twoSided ? 1 : 0],
+    twoSided ? 'delivered before payment evidence' : 'recorded and not delivered');
   return { ...world, txHash, nodeAnswers: () => { script.programRead = null; } };
 }
 
@@ -120,11 +127,36 @@ export const IN_PROGRESS = Object.freeze({ status: 'held', reason: 'payment_in_p
 const isInProgress = (answer) => isDeepStrictEqual(answer, IN_PROGRESS);
 // A second, so that a buyer asking again on a slow machine stays under the seller's request limit.
 const pause = () => new Promise((resolve) => { setTimeout(resolve, 1000); });
+// Delivery before evidence leaves the wire attempt open for recovery. The job lock
+// still tells us when the seller has finished working on this report.
+export async function paymentEnded(b, p) {
+  if (b.stored(p.id).terms.protocol.partyCheck === 'two-sided') return waitForJob(b, p);
+  return workEnded({ native: b.native, s: { jobId: p.jobId } });
+}
+async function waitForJob(b, p) {
+  // A late report runs under the job lock without opening a wire attempt.
+  for (let turn = 0; b.native.lockedJobs().includes(p.jobId); turn++) {
+    assert.ok(turn < 120, 'the seller finished the late report');
+    await pause();
+  }
+}
+
+export function assertLatePending(answer, jobId) {
+  assert.deepEqual([answer.status, answer.peer, typeof answer.proof], [200, null, 'string']);
+  const paid = answerOf(answer), delivery = paid.deliveredEvidencePending?.delivery;
+  assert.deepEqual([paid.status, paid.reason, delivery?.status, delivery?.logicalAddress],
+    ['held', 'payment_evidence_pending', 'delivery-ready', `dacs4:deliverable:${jobId}`]);
+  assert.deepEqual(Object.keys(paid.publicSignedCreates), [delivery.logicalAddress]);
+}
+
 /** `ask`, again while the work is in progress: the work can outlast the one wait of a command, which is real time. */
 export async function askToEnd(b, text) {
   for (;;) {
     const answer = await ask(b, text);
-    if (answer.status !== 200 || !isInProgress(answerOf(answer))) return answer;
+    if (answer.status !== 200) return answer;
+    const paid = answerOf(answer);
+    if (paid?.reason === 'payment_evidence_pending') assertLatePending(answer, payloadOf(text).jobId);
+    else if (!isInProgress(paid)) return answer;
     await pause();
   }
 }
@@ -133,12 +165,34 @@ export async function askToEnd(b, text) {
  * of a late payment left its report to the next recheck.
  */
 export async function recheck(b, p) {
-  for (;;) {
+  for (let turn = 0; turn < 20; turn++) {
     await p.call('protocolRecheck');
-    if (protocolOf(b, p).paymentProgress?.lateAfterLookup) { b.advanceBoth(REASK_GAP_MS); continue; }
-    if (protocolOf(b, p).attempts.at(-1).reason !== IN_PROGRESS.reason) return;
-    await pause();
+    const protocol = protocolOf(b, p), reason = protocol.attempts.at(-1).reason;
+    if (protocol.paymentProgress?.lateAfterLookup) { b.advanceBoth(REASK_GAP_MS); continue; }
+    if (reason === IN_PROGRESS.reason) { await pause(); continue; }
+    if (protocol.stage === 'delivered-evidence-pending' || reason === 'payment_evidence_pending') {
+      if (b.stored(p.id).terms.protocol.partyCheck === 'two-sided') await waitForJob(b, p);
+      else await paymentEnded(b, p).catch(() => {});
+      const retryAt = protocol.deliveredPending?.retryAt;
+      if (retryAt && retryAt > b.now()) b.advanceBoth(retryAt - b.now());
+      const until = performance.now() + 15_000;
+      while (performance.now() < until && effectsOf(b, p).deliveryEvidence === 0) await new Promise((resolve) => { setTimeout(resolve, 25); });
+      if (effectsOf(b, p).deliveryEvidence === 0) await pause();
+      continue;
+    }
+    return;
   }
+}
+/** A buyer that received the delivery first asks for the receipt at the saved time. */
+export async function recheckForReceipt(b, p) {
+  await recheck(b, p);
+  const { stage, deliveredPending } = protocolOf(b, p);
+  if (stage !== 'delivered-evidence-pending') return;
+  assert.equal(deliveredPending.evidenceDiffers, false);
+  if (b.stored(p.id).terms.protocol.partyCheck !== 'two-sided') await paymentEnded(b, p);
+  await waitForJob(b, p);
+  b.advanceBoth(Math.max(0, deliveredPending.retryAt - b.now()));
+  await recheck(b, p);
 }
 /** Asserts that `answer` is the finished payment with its delivery, under the seller's session proof and no in-time signature. */
 export function assertLateDelivery(answer, label = '') {

@@ -145,6 +145,18 @@ test('a Vet uses its held slot and the before-payment limits independently of pa
   assert.deepEqual(heldPolicyBudget(rows, T0, 'after'), { writes: 3, totalOs: 150n * DEM });
 });
 
+test('a twelve-write unpaid share fits six two-Vet holds and a 96 DEM share refuses one', async (t) => {
+  const narrow = createSellerContextAdmission({ evidencePath: await ledgerPath(t), sellerApproval: { mode: 'policy', maxTotalOsPerHour: '96000000000' }, now: () => T0 });
+  assert.equal(await startOf(narrow, 0), 'hourly-dem-limit', 'a 96 DEM share cannot hold 100 DEM');
+  const evidencePath = await ledgerPath(t);
+  const admission = createSellerContextAdmission({ evidencePath, sellerApproval: { mode: 'policy', maxWritesPerHour: 15 }, now: () => T0 });
+  assert.equal(await startOf(admission, 0), null, 'the configured hour holds 100 DEM');
+  assert.equal((await heldAfterRestart(evidencePath)).totalOs, 100n * DEM);
+  for (let index = 1; index < 6; index++) assert.equal(await startOf(admission, index), null, `start ${index + 1} fits`);
+  assert.deepEqual(await heldAfterRestart(evidencePath), { writes: 12, totalOs: 600n * DEM }, 'six holds fill the unpaid share');
+  assert.match(await startOf(admission, 6), /^hourly-/, 'the seventh hold exceeds the unpaid share');
+});
+
 test('ADMISSION.md states the 50 DEM and 1,200 DEM defaults', async () => {
   const text = await readFile(new URL('../ADMISSION.md', import.meta.url), 'utf8');
   const dem = (os) => (BigInt(os) / DEM).toLocaleString('en-US');
@@ -169,6 +181,24 @@ test('a restart between the two-Vet hold and either write keeps the outstanding 
   let admitted = 0;
   while (await startOf(admission, admitted + 1) === null) admitted++;
   assert.equal(admitted, 9, 'nine more starts fit beside the first and the unknown write keeps its place');
+});
+
+test('with twelve writes before payment a restart between the two-Vet hold and either write keeps the outstanding debit charged at the fee cap; an unknown write frees no budget and admits no second hold', async (t) => {
+  const evidencePath = await ledgerPath(t);
+  assert.equal(await startOf(createSellerContextAdmission({ evidencePath, sellerApproval: { mode: 'policy', maxWritesPerHour: 15 }, now: () => T0 }), 0), null);
+  assert.deepEqual(await heldAfterRestart(evidencePath), { writes: 2, totalOs: 100n * DEM }, 'the restart still charges both writes at the new per-write limit');
+  const vetRequest = requestFor({ artifactKind: 'CompositeVerificationRecord', job: jobNumber(0) });
+  const reopened = createExactOperatorApproval({ maxTotalOs: '10000000000', evidencePath, now: () => T0, sellerApproval: { mode: 'policy', maxWritesPerHour: 15 },
+    policy: policyInputs(() => ({ ...paidJob(), jobId: jobNumber(0), paymentObserved: false, paymentTxRef: null, prePaymentOpen: true })) });
+  const approval = composeSellerApproval({ mode: 'policy', policy: reopened, manual: async () => true });
+  assert.equal(await approval(vetRequest), true);
+  assert.equal(await approval.confirm(confirmationFor(vetRequest)), true);
+  await approval.settle(vetRequest, 'unknown');
+  assert.equal((await heldAfterRestart(evidencePath)).writes, 2, 'after a restart the unknown write and the unused slot are both still counted');
+  const admission = createSellerContextAdmission({ evidencePath, sellerApproval: { mode: 'policy', maxWritesPerHour: 15 }, now: () => T0 });
+  let admitted = 0;
+  while (await startOf(admission, admitted + 1) === null) admitted++;
+  assert.equal(admitted, 5, 'five more holds fit alongside the unknown write and unused slot');
 });
 
 test('a sign authorization ends a commitment wait so a later full hour records its own notice', async t => {

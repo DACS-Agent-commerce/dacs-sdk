@@ -34,14 +34,14 @@ export const effectsOf = (w, s) => {
 };
 // A paid host world whose payment observation, the wait before the payment evidence is signed, a test may hold. `beforeTransfer(world)`
 // runs after the commitment and before the buyer's transfer; `capabilities(built)` returns the capabilities each host start takes.
-export async function expiryWorld(t, { onAgent, beforeTransfer, nativeOptions, capabilities = (built) => built } = {}) {
+export async function expiryWorld(t, { onAgent, hostSource, beforePurchase, beforeTransfer, nativeOptions, capabilities = (built) => built } = {}) {
   const sweeps = [], { setInterval } = globalThis;
   t.mock.method(globalThis, 'setInterval', (callback, ms, ...rest) => { if (ms === SWEEP_INTERVAL_MS) sweeps.push(callback); return setInterval(callback, ms, ...rest); });
   let observing = null;
   // Registered before the world, so a failed test lets the held payment finish before the world closes its host.
   const holds = [];
   t.after(() => { for (const held of holds) held.release(); });
-  const w = await paidDelegatedHostWorld(t, { onAgent, nativeOptions: { walletTimeoutMs: HELD.timeout, ...nativeOptions }, capabilities: (built) => ({ ...capabilities(built), afterPaymentObservation: async () => {
+  const w = await paidDelegatedHostWorld(t, { onAgent, hostSource, nativeOptions: { walletTimeoutMs: HELD.timeout, ...nativeOptions }, capabilities: (built) => ({ ...capabilities(built), afterPaymentObservation: async () => {
     const held = observing;
     observing = null;
     held?.reach();
@@ -60,6 +60,7 @@ export async function expiryWorld(t, { onAgent, beforeTransfer, nativeOptions, c
   const holdSend = () => { const held = w.native.hold('walletBroadcast'); holds.push(held); return held; };
   // One periodic sweep of the running host, which ends sessions past their life and returns what ended purchases hold.
   const sweep = async () => { sweeps.at(-1)(); for (let turn = 0; turn < 50; turn++) await new Promise(setImmediate); };
+  if (beforePurchase) await beforePurchase(w);
   const s = await w.session();
   for (const route of [PROPOSALS, COMMITMENTS]) {
     const answer = await w.command(s, { route, requestId: `TEST-${route.split('/').pop()}-${s.jobId}`, payload: await w.payload(s, route) });
@@ -76,11 +77,16 @@ export async function expiryWorld(t, { onAgent, beforeTransfer, nativeOptions, c
 // A paid host world that uses the host's own boundary for the fixture anchor, just as a wallet session does, with the next Deliverable
 // held in its block: `held` is `{ reached, release }`. `beforeCreate(act)` runs `act()` once, after the next CREATE's approval and right
 // before its pass opens, whose last checks come before the signature and the send.
-export async function fencedWorld(t, { onAgent, ...options } = {}) {
+export async function fencedWorld(t, { onAgent, nativeOptions, ...options } = {}) {
   let runCreate, before = null;
   const opening = () => { const act = before; before = null; act?.(); return runCreate; };
-  const w = await expiryWorld(t, { onAgent: (agent, effectBoundary) => { ({ runCreate } = testRunCreate({ effectBoundary })); onAgent?.(agent, effectBoundary); },
-    nativeOptions: { runCreate: lateSellerCreatePass(opening) }, ...options });
+  const w = await expiryWorld(t, {
+    onAgent: (agent, effectBoundary, handlerOptions) => {
+      ({ runCreate } = testRunCreate({ effectBoundary }));
+      onAgent?.(agent, effectBoundary, handlerOptions);
+    },
+    nativeOptions: { ...nativeOptions, runCreate: lateSellerCreatePass(opening) }, ...options,
+  });
   return { ...w, held: w.native.hold('deliverableBlock'), beforeCreate: (act) => { before = act; } };
 }
 // Runs `act()` once, at the seller's first transaction read for which `when(read)` holds: the payment work is then in the middle of a step.
@@ -88,16 +94,27 @@ export function atRead(w, when, act) {
   const { script } = w.native.node, prior = script.onRead;
   script.onRead = (read) => { prior?.(read); if (when(read)) { script.onRead = prior; act(); } };
 }
-// The points of the payment work a test cuts at.
+// The points of an ordinary order's payment work a test cuts at: the payment evidence is recorded first, then the delivery is made.
 export const POINTS = Object.freeze({
   'before the evidence is signed': (w) => ({ hash }) => hash === w.s.txHash && w.counts.evidenceSignatures === 0,
   'between the evidence and the delivery': (w) => () => w.effects().evidence === 1 && w.effects().deliverable === 0,
   'after the delivery and before the answer': (w) => () => w.effects().deliveryEvidence === 1,
 });
-// The two asynchronous holds of the unfinished work: each returns `{ reached, release }`.
+// The same for a two-sided order, which delivers before it records the payment evidence.
+export const TWO_SIDED_POINTS = Object.freeze({
+  'before the evidence is signed': POINTS['before the evidence is signed'],
+  'before the delivery is submitted': (w) => () => w.counts.evidenceSignatures === 1 && w.effects().deliverable === 0,
+  'after the delivery and before the answer': (w) => () => w.effects().deliverable === 1,
+});
+// The two asynchronous holds of the unfinished work of an ordinary order: each returns `{ reached, release }`.
 export const HOLDS = Object.freeze({
   'before the evidence is signed': (w) => w.holdObservation(),
   'between the evidence and the delivery': (w) => w.holdSend(),
+});
+// The same for a two-sided order.
+export const TWO_SIDED_HOLDS = Object.freeze({
+  'before the evidence is signed': HOLDS['before the evidence is signed'],
+  'before the delivery is submitted': (w) => w.native.hold('deliverableApproval'),
 });
 // The limit of each test that holds a payment: a command that waits for the held payment fails the test instead of hanging it.
 export const HELD = Object.freeze({ timeout: 300_000 });
@@ -150,11 +167,22 @@ export async function workEnded(w, timeoutMs = 120_000) {
     await new Promise((resolve) => { setTimeout(resolve, 25); });
   }
 }
+// A command answered at delivery can read the final receipt under the same request ID.
+export async function receiptAnswer(w, name, response = w.pay(name)) {
+  const first = await response;
+  if (first.json.result?.answer?.reason !== 'payment_evidence_pending') return first;
+  assert.equal(first.status, 200);
+  assert.equal(first.json.result.answer.deliveredEvidencePending.delivery.status, 'delivery-ready');
+  await w.verifyPeer(first.text, first.peerHeader);
+  await workEnded(w);
+  return w.pay(name);
+}
 // A process that dies here writes nothing more: the transport store and the wire journal refuse every later write until the returned
 // function makes them writable for the restarted host.
 export function crashHere(w) {
+  const resume = w.native.stopWrites?.();
   const directories = [join(w.native.dataDirectory, 'transport'), join(w.native.dataDirectory, 'wire-journal'), join(w.native.dataDirectory, 'seller')];
   const modes = (mode, fileMode) => { for (const directory of directories) { for (const { name, ...entry } of readdirSync(directory, { withFileTypes: true }).map((e) => ({ name: e.name, file: e.isFile() }))) if (entry.file) chmodSync(join(directory, name), fileMode); chmodSync(directory, mode); } };
   modes(0o500, 0o400);
-  return () => modes(0o700, 0o600);
+  return () => { modes(0o700, 0o600); resume?.(); };
 }

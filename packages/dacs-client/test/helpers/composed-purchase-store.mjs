@@ -8,7 +8,7 @@
 // entry, so a suite that substitutes package modules after its own imports
 // still loads them through its loader.
 import { DatabaseSync } from 'node:sqlite';
-import { PURCHASE_STATE_SCHEMA } from '../../src/purchase-state-schema.mjs';
+import { PURCHASE_STATE_SCHEMA, TWO_SIDED_PURCHASE_SCHEMA } from '../../src/purchase-state-schema.mjs';
 import { createSqlitePurchaseStore } from '../../src/seams/purchase-store-not-wired.mjs';
 import { createPurchaseOperations } from '../../src/host/purchase-ops.mjs';
 
@@ -23,14 +23,14 @@ export const { transaction, isUniqueViolation } = store;
 /**
  * Open (or reopen) the state file at `path` as a deployed buyer does: WAL with
  * synchronous FULL, foreign keys and a bounded busy timeout, then the package
- * schema. Every package transaction checks these settings again.
+ * schema, or with `twoSided` the schema of a two-sided buyer. Every package transaction checks these settings again.
  * @throws {TypeError} for an in-memory path; SQLite errors pass through.
  */
-export function openDatabase(path) {
+export function openDatabase(path, { twoSided = false } = {}) {
   if (typeof path !== 'string' || path === '' || path === ':memory:') throw new TypeError('the composed purchase store needs a state file path');
   const db = new DatabaseSync(path);
   db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
-  db.exec(PURCHASE_STATE_SCHEMA);
+  db.exec(twoSided ? TWO_SIDED_PURCHASE_SCHEMA : PURCHASE_STATE_SCHEMA);
   return db;
 }
 

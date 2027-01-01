@@ -3,7 +3,7 @@
 // and a stand-in provider behind the real registered capability. Requests are signed through the wire's buyer; `startContext`
 // issues a challenge over HTTP and builds the matching presentation.
 import { createHash } from 'node:crypto';
-import { canonicalize, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, identityBundleHash, indeterminateCredentials, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS, completeWireEffect, inspectWireOperation, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { createClosedBootstrapGate } from '../../src/dacs/closed-bootstrap-gate.mjs';
 import { createDemDeliveryContext, demDeliveryContextHost } from '../../src/dacs/dem-delivery-context-consumer.mjs';
@@ -34,11 +34,12 @@ export function presentationFor(presenter, nonce, at) {
 }
 
 // `admissionStopped` is the stop check of the world's admission transaction (never stopped by default); the route's own is `state.stop`.
-export async function contextWireWorld(t, { requireDelegation = false, storeOptions = {}, resume = null, sellerRoles = null, expectedSizeBytes = 1024, admissionStopped = () => false } = {}) {
+export async function contextWireWorld(t, { requireDelegation = false, storeOptions = {}, wireOptions = {}, resume = null, sellerRoles = null, expectedSizeBytes = 1024, admissionStopped = () => false } = {}) {
   // `expectedSizeBytes: null` makes a Listing without a size.
-  // This context-only seller has no recorded payment. Its wire journal still decides whether a payment was attempted.
-  const store = { holdsPayment: () => false, wireOperationView: target => target.path === DACS_SELLER_HTTP_PATHS.payments
-    ? inspectWireOperation(journal, target) : null, ...storeOptions };
+  // This context-only seller has no commitment work and no recorded payment, and says so as the host's own readers do.
+  // Its wire journal still decides whether a payment was attempted.
+  const store = { readPaymentState: () => ({ started: false, paid: false }), retainsCommitmentWork: () => false, holdsPayment: () => false,
+    wireOperationView: target => inspectWireOperation(journal, target), ...storeOptions };
   const w = await challengeWorld(t, { requireDelegation, store, resume, sellerRoles, expectedSizeBytes: expectedSizeBytes ?? undefined });
   const { state, calls, agent, buyer, seller, other } = w;
   const now = () => state.time;
@@ -50,7 +51,8 @@ export async function contextWireWorld(t, { requireDelegation = false, storeOpti
   };
   // What a test can bend: the presentation admission, the policy hold, the provider's steps, answer and Vet readback, the reservation (`recover` answers a recovery
   // effect the journal never issued), the wire completion (`nullEndFails`, `cutAfterPublish`, and `afterPublish`, run right after an outcome is published), the acceptance (`failAcceptance`) and the kind of effect evidence compensation reads (`evidenceKind`).
-  const behaviour = { admit: null, policyReserve: null, provider: null, answer: null, source: null, readback: null, afterFirstWrite: null, beforeReserve: null, afterReserve: null, beforeWork: null, beforeAnswer: null, records: null, nonPass: null, unknownIntent: false, refusedIntent: false, recover: false, nullEndFails: false, cutAfterPublish: false, afterPublish: null, failAcceptance: false, evidenceKind: 'no-intent' };
+  const behaviour = { savedEvaluation: (job) => ({ session: { job, parties: { buyer: buyer.claim, seller: seller.claim }, profile: w.wire.binding.profile },
+    evaluator: seller.claim, subject: buyer.claim, requirement: hash('TEST-buyer-requirement') }), admit: null, policyReserve: null, provider: null, answer: null, source: null, readback: null, afterFirstWrite: null, beforeReserve: null, afterReserve: null, beforeWork: null, beforeAnswer: null, records: null, nonPass: null, unknownIntent: false, recover: false, nullEndFails: false, cutAfterPublish: false, afterPublish: null, failAcceptance: false, evidenceKind: 'no-intent' };
   const fakeEffects = new Set(), completions = [];
   // A presentation's profile admission: the agent's own, here a counting stand-in that grants unless a test says otherwise.
   agent.admitSessionPresentation = async ({ jobId, bundle, nonce }) => {
@@ -156,10 +158,10 @@ export async function contextWireWorld(t, { requireDelegation = false, storeOpti
     return task;
   };
   const drain = async () => { while (tracked.size > 0) await Promise.allSettled([...tracked]); };
-  const wire = w.makeWire({ capacity, reservations: coordinator });
+  const wire = w.makeWire({ ...wireOptions, capacity, reservations: coordinator });
   const closedBootstrapGate = createClosedBootstrapGate({ admission: admission.admissionRecord, purchaseProfile: (jobId) => w.store.purchaseProfile(jobId), profile: wire.binding.profile });
   coordinator.addPreAccountingGate(closedBootstrapGate);
-  const routeOptions = { listing: w.listing, wire, store: w.store, ledger: w.store.challenges, admissionTransaction: countingAdmission, coordinator, capacity, provider,
+  const routeOptions = { savedEvaluation: (jobId) => behaviour.savedEvaluation(jobId), listing: w.listing, wire, store: w.store, ledger: w.store.challenges, admissionTransaction: countingAdmission, coordinator, capacity, provider,
     assertBuyerAccess: async (claim) => { calls.access++; return w.policy.access(claim); }, knownJob: async (...input) => { calls.known++; return w.policy.known(...input); },
     ready: () => state.ready(), stopped: () => state.stop(), now, monotonicNow: () => state.mono, trackContextWork };
   const route = createWireSellerContextRoute(routeOptions);
@@ -218,11 +220,30 @@ export async function contextWireWorld(t, { requireDelegation = false, storeOpti
   const restartHost = async ({ admissionStopped: nextStopped, expectedSizeBytes: nextSize = expectedSizeBytes } = {}) => {
     w.store.close();
     journal.close?.();
-    const next = await contextWireWorld(t, { requireDelegation, storeOptions, resume: { directory: w.directory, generation: state.generation }, expectedSizeBytes: nextSize, admissionStopped: nextStopped });
+    const next = await contextWireWorld(t, { requireDelegation, storeOptions, wireOptions, resume: { directory: w.directory, generation: state.generation }, expectedSizeBytes: nextSize, admissionStopped: nextStopped });
     next.state.time = state.time;
     return next;
   };
   return { ...w, restartHost, challenges: () => w.store.challenges, handler, route, admission, countingAdmission, coordinator, capacity, counts, behaviour, provider, post, issue, startContext, rowOf, privateRow, challengeOf, openHolds, internals,
     operationOf, drain, settleJob, acquisitions, reserved, completions, presentAnswer, routeOptions, other, wire, handlerOver, closedBootstrapGate,
     tick: (ms) => { state.mono += ms; } };
+}
+
+export function directed(w, decide, onSave = () => {}) {
+  const wire = w.makeWire({ capacity: w.capacity, reservations: w.coordinator });
+  const requirement = w.listing.buyerRequirement;
+  let saved = null;
+  const route = createWireSellerContextRoute({ ...w.routeOptions, wire, BASE_REQUIREMENT: requirement,
+    credentials: { read: input => indeterminateCredentials(input), save: onSave },
+    directedVet: {
+      saved: () => saved,
+      async decide(answer, save) {
+        await decide(answer);
+        save({ jobId: answer.session.job, bundleHash: identityBundleHash(answer.presented.bundle),
+          requirementHash: sha256Hex(canonicalize(requirement)) });
+        saved = { body: { overallDecision: 'pass' } };
+        return { ok: true, row: saved };
+      },
+    } });
+  return ({ text, header, url }) => route.handleContext({ rawBody: Buffer.from(text), header, method: 'POST', path: url });
 }

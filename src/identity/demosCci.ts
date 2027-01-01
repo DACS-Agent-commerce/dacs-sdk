@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import { types as nodeTypes } from "node:util";
 
 import type {
@@ -5,7 +6,7 @@ import type {
   SupplementarySignal,
 } from "../artifacts/types.js";
 import { isIdentityBundle } from "../artifacts/validators.js";
-import { signedBytes } from "../crypto/signedBytes.js";
+import { signedBuffer as signedBytes } from "../crypto/signedBuffer.js";
 import { snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
 import { DacsError } from "../errors.js";
 import { requireCanonicalJobId } from "../negotiate/jobId.js";
@@ -188,7 +189,7 @@ export async function authenticateDemosCciRecord(
     typeof subject !== "string" ||
     subject === "" ||
     subject.trim() !== subject ||
-    subject.normalize("NFC") !== subject ||
+    !isNfc(subject) ||
     !isCanonicalClaimReference(subject)
   ) {
     return malformedAuthentication("CCI subject is malformed");

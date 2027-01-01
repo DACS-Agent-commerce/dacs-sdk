@@ -231,7 +231,7 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
     const seller = await mnemonicSigner();
     Object.assign(seller, { integritySigner: integrityRoleOf(seller), readOnlyAnswerSigner: readOnlyRoleOf(seller) });
     const deliverableProducer = createDevnetPurchasedReportProducer({ producer: seller.claim, produce: () => REPORT_TEXT });
-    const listing = await oneSellerListing(seller, deliverableProducer, listingNotAfter);
+    const listing = hostChanges.listing ?? await oneSellerListing(seller, deliverableProducer, listingNotAfter);
     const buyerAccess = hostChanges.buyerAccess ?? createOperatorBuyerAccess({ openBuyerAccess: true, buyerForJob: (jobId) => buyerJobs.get(jobId) ?? null });
     const sellerPort = createSellerWalletSession({ endpoint: ENDPOINT, transportAuthority: NODE_AUTHORITY, fetchImpl: node.fetch, signer: seller, loadKeyRecord: async () => keyRecordBytes(),
       approve: sellerApproval(), approvalMode: 'policy', journalMode, publications: publicationsOf(sellerAuthority), clock,

@@ -1,0 +1,72 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { commitmentFixture } from './helpers/commitment-fixture.mjs';
+import { JOB, NOW, seller } from './helpers/protocol-fixture.mjs';
+
+import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
+
+import { SELLER_STATE_SIGNING_DOMAIN } from '../src/dacs/seller-durable-state.mjs';
+
+const signatures = (f) => f.signed.filter((text) => !text.startsWith(SELLER_STATE_SIGNING_DOMAIN)).length;
+const untilDeadline = (agreement) => agreement.terms.deadline - NOW;
+
+test('the signing margin excludes its boundary before and after restart', async (t) => {
+  const f = await commitmentFixture(t, { realStoreLayout: true }), { agent, agreement } = await f.prepare();
+  f.advance(untilDeadline(agreement) - 60_000);
+  for (const current of [agent, null]) {
+    const seller = current ?? await f.open(), before = signatures(f);
+    await assert.rejects(seller.commit({ jobId: JOB }), { code: 'agreement_deadline_passed', status: 409 });
+    assert.equal(seller.retainsCommitmentWork(JOB), false);
+    assert.equal(signatures(f), before);
+    assert.equal(f.local.writes.length, 0);
+    seller.close();
+  }
+});
+
+test('an unsigned CREATE is refused at the margin after restart', async (t) => {
+  const f = await commitmentFixture(t, { realStoreLayout: true }), { agent, agreement } = await f.prepare();
+  let asked = 0;
+  f.native.readRetained = async () => provenUnsignedAbsence('no CREATE intent');
+  f.native.publish = async () => { asked++; throw new Error('operator_closing'); };
+  await assert.rejects(agent.commit({ jobId: JOB }), { code: 'commitment_failed' });
+  agent.close();
+  f.advance(untilDeadline(agreement) - 60_000);
+  const fresh = await f.open(), before = signatures(f);
+  await assert.rejects(fresh.commit({ jobId: JOB }), { code: 'agreement_deadline_passed', status: 409 });
+  assert.equal(signatures(f), before);
+  assert.equal(asked, 1);
+  assert.equal(f.local.writes.length, 0);
+});
+
+test('a marked commitment needs unsigned proof at the margin before publication', async t => {
+  let afterSignature, outcome, publications = 0;
+  const wallet = { ...seller, signBytes(bytes) {
+    const signature = seller.signBytes(bytes);
+    if (!Buffer.from(bytes).toString().startsWith(SELLER_STATE_SIGNING_DOMAIN)) afterSignature?.();
+    return signature;
+  } };
+  const f = await commitmentFixture(t, { seller: wallet, realStoreLayout: true }), { agent, agreement } = await f.prepare();
+  const before = signatures(f);
+  f.native.readRetained = async () => {
+    afterSignature = () => {
+      afterSignature = null;
+      f.advance(untilDeadline(agreement) - 60_000);
+    };
+    return { ...provenUnsignedAbsence('no CREATE intent') };
+  };
+  f.native.publish = async () => { publications++; assert.fail('the margin excludes publication'); };
+  const transport = { path: DACS_SELLER_HTTP_PATHS.commitments, check() {}, settle(value) { outcome = value; } };
+  await assert.rejects(agent.commit({ jobId: JOB }, { transport }), { code: 'agreement_deadline_passed' });
+  assert.equal(signatures(f), before + 1);
+  assert.equal(publications, 0);
+  assert.equal(agent.retainsCommitmentWork(JOB), true);
+  assert.equal(outcome.status, 503);
+  assert.equal(outcome.noEffect, false);
+  assert.equal(outcome.value.error, 'operation_uncertain');
+  assert.match(outcome.value.message, /readback for the same job before paying/);
+  agent.close();
+  assert.equal((await f.open()).retainsCommitmentWork(JOB), true);
+});
+
+

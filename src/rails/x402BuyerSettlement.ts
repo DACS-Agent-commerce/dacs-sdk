@@ -1,3 +1,4 @@
+import { isNfc, normalizeNfc } from "../canonical/combining.js";
 import { types as nodeTypes } from "node:util";
 
 import { canonicalize, sha256Hex } from "../canonical/index.js";
@@ -499,7 +500,7 @@ function snapshotRecord(
 
 function nfcString(value: unknown, label: string): string {
   if (typeof value !== "string" || value.length === 0 ||
-      value.normalize("NFC") !== value || /[\u0000-\u001f\u007f]/.test(value)) {
+      !isNfc(value) || /[\u0000-\u001f\u007f]/.test(value)) {
     throw new DacsError(`${label} must be a non-empty NFC string without controls`);
   }
   return value;
@@ -598,7 +599,7 @@ function sameAddress(left: string, right: string): boolean {
 }
 
 function expectedNonce(jobId: string, phaseIndex: number): `0x${string}` {
-  return `0x${sha256Hex(`dacs-sb3:v1:${jobId.normalize("NFC")}:${phaseIndex}`)}`;
+  return `0x${sha256Hex(`dacs-sb3:v1:${normalizeNfc(jobId)}:${phaseIndex}`)}`;
 }
 
 /** Stable exact-byte key encoding of (railId, jobId, phaseIndex). */

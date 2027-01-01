@@ -45,7 +45,7 @@ for (const startup of [false, true]) test(`ready admission preserves reserve-bef
   const f = await fixture(t), policy = startup ? f.restart() : f.policy;
   await policy.ready;
   const reserved = policy.reserve(f.hold);
-  const released = releaseSellerContextHolds({ evidencePath: f.config.evidencePath, jobId: f.hold.jobId, now: f.now });
+  const released = releaseSellerContextHolds({ evidencePath: f.config.evidencePath, sellerApproval: f.config.sellerApproval, jobId: f.hold.jobId, now: f.now });
   assert.equal(await reserved, null);
   assert.deepEqual(await released, [f.hold.hold]);
   assert.equal((await f.rows())[0].released, true);
@@ -53,8 +53,8 @@ for (const startup of [false, true]) test(`ready admission preserves reserve-bef
 
 test('startup releases orphan holds across jobs and exact arbitrary hold identities', async t => {
   const f = await fixture(t);
-  f.config.sellerApproval.maxWritesPerHour = 10;
-  f.config.sellerApproval.maxTotalOsPerHour = '40';
+  f.config.sellerApproval.maxWritesPerHour = 20;
+  f.config.sellerApproval.maxTotalOsPerHour = '80';
   const policy = createSellerContextAdmission(f.config), other = nextHold(f);
   await policy.reserve(f.hold); await policy.reserve(other);
   assert.deepEqual(await f.restart().ready, [f.hold.hold, other.hold]);
@@ -103,7 +103,7 @@ test('startup refuses a malformed ledger without changing its bytes', async t =>
   const f = await fixture(t); await f.policy.reserve(f.hold);
   await appendFile(f.config.evidencePath, 'TEST invalid ledger\n');
   const before = await readFile(f.config.evidencePath, 'utf8');
-  await assert.rejects(f.restart().ready, SyntaxError);
+  await assert.rejects(f.restart().ready, error => error.code === 'seller_context_ledger_unreadable' && error.cause instanceof SyntaxError);
   assert.equal(await readFile(f.config.evidencePath, 'utf8'), before);
 });
 

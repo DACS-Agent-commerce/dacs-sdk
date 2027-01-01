@@ -17,6 +17,7 @@ export const { setPurchaseAdmission } = await loadAdmissionDouble();
 const { requestBoundary } = await import('./request-boundary.mjs');
 const { openDatabase } = await import('./purchase-integrity-database.mjs');
 const { createOperationStore } = await import('./purchase-integrity-operations.mjs');
+const { NO_PAYMENT_REQUEST } = await import('../../src/dacs/unpaid-closing.mjs');
 const { createSqlitePurchaseStore } = await import('../../src/seams/purchase-store-not-wired.mjs');
 export const T0 = 1793102400000;
 export const JOB = generateCanonicalJobId({ timestamp: T0, entropy: Buffer.alloc(10, 0x11) });
@@ -122,7 +123,7 @@ export async function startWorld(t, { listing = {}, effectClock } = {}) {
 // seller: answers the service's seller requests as `seller(url, init)` (default: no seller is reachable).
 // delegatedCommandsFor, when given, is the transport's delegated resolver: the purchase then sends seller commands through it.
 // walletJournal: the paid purchase's wallet journal (default: an empty one that refuses every write).
-export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000 }), declaration, protocolPatch = {}, status = 'agreement_pending', paid = false, signedListing, configureTerms = () => {}, seller = unreachableSeller, delegatedCommandsFor, walletJournal } = {}) {
+export async function purchase(t, w, { twoSided = false, policy = () => ({ expiresAt: T0 + 1800000 }), declaration, protocolPatch = {}, status = 'agreement_pending', paid = false, signedListing, configureTerms = () => {}, seller = unreachableSeller, delegatedCommandsFor, walletJournal, resume } = {}) {
   const { createSourceDemoSellerTransport } = await import('../../src/dacs/source-demo-seller-transport.mjs');
   const { createProtocolPurchases } = await import('../../src/index.mjs');
   let policies = 0;
@@ -134,7 +135,7 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
   });
   const listing = signedListing ?? fixtureListing(w.seller, { now: T0 });
   const terms = { approvalExpiresAt: new Date(T0 + 3600000).toISOString(),
-    buyer: { wallet: w.buyer.address }, seller: { claim: w.seller.claim, payee: w.seller.address }, listing: { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) }, price: { amount: '2.5', currency: 'DEM', amountOs: '2500000000' }, rail: 'demos-native:DEM', protocol: {
+    buyer: { accountId: 'TEST-buyer', wallet: w.buyer.address }, seller: { claim: w.seller.claim, payee: w.seller.address }, listing: { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) }, price: { amount: '2.5', currency: 'DEM', amountOs: '2500000000' }, rail: 'demos-native:DEM', protocol: {
       jobId: JOB, profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', sellerAgent: w.publicEndpoint, sellerTransport: declaration ?? transport.declaration, wireProfile: w.binding.profile
     }
   };
@@ -149,7 +150,7 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
     const { NATIVE_AGREEMENT_PAYMENT } = await import('../../src/dacs/native-agreement-payment-consumer.mjs');
     const { createNativePaymentEvidenceConsumer, NATIVE_PAYMENT_EVIDENCE } = await import('../../src/dacs/native-payment-evidence-consumer.mjs');
     const journal = walletJournal ?? {
-      get: async () => null, put: async () => {
+      entriesSync: () => [], get: async () => null, put: async () => {
         throw Error('unexpected wallet write');
       }, entries: async () => {
         journalReads++;
@@ -179,33 +180,51 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
       sellerAgreementProjection: 'public-signed-create', nativePayment: NATIVE_AGREEMENT_PAYMENT, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE, sellerCommitment: DEVNET_NATIVE_COMMITMENT_MARKER, transportBinding: sourceCapability.transportBinding
     });
   }
-  const dir = mkdtempSync(join(tmpdir(), 'wire-purchase-')), path = join(dir, 'state.sqlite');
+  const dir = resume ? null : mkdtempSync(join(tmpdir(), 'wire-purchase-')), path = resume?.path ?? join(dir, 'state.sqlite');
+  const now = () => w.state.time;
+  const store = createSqlitePurchaseStore();
+  const chain = { getTransactionFees: async () => 1n };
+  const check = twoSided && (await import('./two-sided-buyer.mjs')).twoSidedBuyer({
+    accountId: 'TEST-buyer', seller: w.seller.claim, profile: w.binding.profile, now });
+  const parts = () => ({ db, ops, store, chain, journal: config.walletAgreement?.journal ?? { entriesSync: () => [] },
+    claimsKey: () => 'TEST-claims' });
   let db, ops, service, reader;
-  const reopen = () => {
+  const reopen = (file = path) => {
     if (db)
       db.close();
-    db = openDatabase(path);
+    db = openDatabase(file, { twoSided });
     if (delegatedCommandsFor) reader = fixtureApproval({ db, binding: w.binding, approvedAt: paid ? T0 : null });
-    ops = createOperationStore({ db, handoffSecret: 'TEST-wire-fixture-'.repeat(3), now: () => w.state.time });
+    ops = check ? check.orders({ db, store, handoffSecret: 'TEST-wire-fixture-'.repeat(3), handoffTtlMs: 1_800_000 })
+      : createOperationStore({ db, handoffSecret: 'TEST-wire-fixture-'.repeat(3), now });
+    if (check) config.twoSidedVet = check.join(parts()).twoSidedVet;
     service = withSeller(seller, () => createProtocolPurchases({
-      db, ops, admission: w.admission, now: () => w.state.time, store: createSqlitePurchaseStore(), coordinates: { unresolvedForSender: () => [] }, buyerAccess: { assertWallet() {
+      db, ops, admission: w.admission, now: () => w.state.time, store: createSqlitePurchaseStore(), coordinates: { get: () => null, unresolvedForSender: () => [] }, buyerAccess: { assertWallet() {
         } }, dacsProtocol: config, feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS, ...factory
     }));
+    if (check) Promise.resolve(service.usePaymentClock(now)).catch(() => {}); // As the purchase service calls it.
   };
   reopen();
   t.after(() => {
     db.close();
-    rmSync(dir, { recursive: true, force: true });
+    if (dir) rmSync(dir, { recursive: true, force: true });
   });
-  db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer', 'TEST', 'TEST-buyer', new Date(T0).toISOString());
+  if (!resume) db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer', 'TEST', 'TEST-buyer', new Date(T0).toISOString());
+  if (check && !resume) {
+    const order = (await check.prepare(parts(), listing))(JOB);
+    Object.assign(terms.protocol, order.terms);
+    terms.network = 'testnet';
+    terms.domain = { network: terms.network, chainIdentity: w.binding.profile.chainIdentity, mode: 'public-chain-read' };
+    terms.buyer.accountId = 'TEST-buyer';
+    protocolPatch = { ...order.state, ...protocolPatch };
+  }
   configureTerms(terms, listing);
   // `w.state.discoveryReady`, `discoveryAge` (how long ago each answer was issued) and `discoveryGate(request)` steer the seller's discovery answers.
   const discovery = answerDiscovery(t, { binding: w.sellerBinding ?? w.binding, local: w.local, signer: w.seller, listingPin: terms.listing, publicEndpoint: listing.seller.publicEndpoint,
     now: () => w.state.time - (w.state.discoveryAge ?? 0), ready: () => w.state.discoveryReady ?? true, gate: async (request) => w.state.discoveryGate?.(request) });
-  const op = ops.createIdempotent({
-    accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST-wire', request: {}, status, terms, termsHash: contentHash(terms), state: { protocol: { stage: 'identity', listing, ...protocolPatch } }, expiresAt: terms.approvalExpiresAt
+  const op = resume ? ops.get('TEST-buyer', resume.id) : ops.createIdempotent({
+    accountId: 'TEST-buyer', kind: 'purchase', ...(check && { jobId: JOB }), idempotencyKey: 'TEST-wire', request: {}, status, terms, termsHash: contentHash(terms), state: { protocol: { stage: 'identity', ...(check && { paymentRequest: NO_PAYMENT_REQUEST }), listing, ...protocolPatch } }, expiresAt: terms.approvalExpiresAt
   }).operation;
-  if (delegatedCommandsFor) seedApproval(db, op, w.binding, paid ? T0 : null);
+  if (!resume && delegatedCommandsFor) seedApproval(db, op, w.binding, paid ? T0 : null);
   return {
     get service() {
       return service;
@@ -237,3 +256,8 @@ export function savedBegin(w) {
 // A purchase whose transport resolves delegated commands to the fixture's unreachable endpoint; unless `begun` is false, its begin is saved.
 export const delegatedPurchase = (t, w, { begun = true, ...options } = {}) => purchase(t, w, { delegatedCommandsFor: (operation, approval) => ({ endpoint: w.publicEndpoint, approval }),
   ...(begun ? { protocolPatch: { sessionBegin: savedBegin(w) } } : {}), ...options });
+
+// A purchase with a payment lane, before the first payment request or journal entry.
+export async function waitingPurchase(t, w, seller, { twoSided = false } = {}) {
+  return delegatedPurchase(t, w, { twoSided, paid: true, seller });
+}

@@ -27,6 +27,8 @@ import {
 } from "@kynesyslabs/dacs/identity";
 
 import type { DacsLiveDoctorProbeResultV1 } from "./doctor.js";
+import { listingDraftRefusal } from "./listingDraftRefusal.js";
+import { TWO_SIDED_BUILD } from "./twoSidedBuild.js";
 
 const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 
@@ -747,9 +749,11 @@ export function inspectDacsX402ListingDraftV1(
   } catch {
     return Object.freeze({ status: "fail", reasonCode: "listing-candidate-not-canonical" });
   }
-  if (!isListingDraft(draft)) {
-    return Object.freeze({ status: "fail", reasonCode: "listing-candidate-schema-invalid" });
+  // Only a two-sided Listing may not carry the session nonce; an ordinary one is judged by its schema.
+  if (TWO_SIDED_BUILD && (draft as ListingDraft | null)?.seller?.identity?.sessionNonce !== undefined) {
+    return Object.freeze({ status: "fail", reasonCode: "listing-candidate-session-nonce" });
   }
+  if (!isListingDraft(draft)) return listingDraftRefusal(draft);
   if (!primaryIdentityValid(draft, options.sellerAuthority, options.sellerPublicKey)) {
     return Object.freeze({ status: "fail", reasonCode: "listing-candidate-identity-invalid" });
   }
@@ -784,7 +788,6 @@ export function inspectDacsX402ListingDraftV1(
   });
 }
 
-
 /** Validate the exact one-rail native DEM Listing admitted by live setup. */
 export function inspectDacsPayDemListingDraftV1(
   options: Readonly<DacsPayDemListingDraftInspectionOptionsV1>,
@@ -812,9 +815,11 @@ export function inspectDacsPayDemListingDraftV1(
   } catch {
     return Object.freeze({ status: "fail", reasonCode: "listing-candidate-not-canonical" });
   }
-  if (!isListingDraft(draft)) {
-    return Object.freeze({ status: "fail", reasonCode: "listing-candidate-schema-invalid" });
+  // Only a two-sided Listing may not carry the session nonce; an ordinary one is judged by its schema.
+  if (TWO_SIDED_BUILD && (draft as ListingDraft | null)?.seller?.identity?.sessionNonce !== undefined) {
+    return Object.freeze({ status: "fail", reasonCode: "listing-candidate-session-nonce" });
   }
+  if (!isListingDraft(draft)) return listingDraftRefusal(draft);
   if (!primaryIdentityValid(draft, options.sellerAuthority, options.sellerPublicKey)) {
     return Object.freeze({ status: "fail", reasonCode: "listing-candidate-identity-invalid" });
   }

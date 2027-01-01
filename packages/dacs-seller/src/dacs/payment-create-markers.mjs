@@ -48,6 +48,9 @@ const PAYMENT_MODES = new Set(['direct', 'delegated']);
 const markerText = (jobId, hash, disposition) => JSON.stringify({ jobId, hash, disposition });
 const sameScope = (a, b) => a !== null && b !== null && a.operationId === b.operationId && a.lane === b.lane && a.hash === b.hash;
 const resumeRequired = (txHash) => Object.assign(new Error(`CREATE ${txHash} awaits approval with an explicit resume or a verified late payment report`), { code: 'explicit_resume_required' });
+// A caller's check that refused before the journal recorded `sending`: this call sent nothing.
+const refusedChecks = new WeakSet();
+export const refusedBeforeSend = (error) => refusedChecks.has(error);
 /** A CREATE without a usable send decision stays on readback (payment_create_unresolved). */
 export const unresolvedSend = (txHash) => Object.assign(new Error(`the signed CREATE ${txHash} is held for readback. Check the seller node and original journal before resuming`), { code: 'payment_create_unresolved' });
 /** The explicit resume scope of a Deliverable call naming payment admission `mode` for `jobId`: null for a fresh call. Throws
@@ -131,7 +134,8 @@ export function createPaymentCreateMarkers({ db, table, journalId }) {
       let sending = false;
       const sendNow = async (extra) => {
         if (activeRig()) await readSignatureDomain();
-        await beforeSend?.();
+        try { await beforeSend?.(); }
+        catch (error) { if (error !== null && typeof error === 'object') refusedChecks.add(error); throw error; }
         network.assertWrite();
         const deadline = performance.now() + readTimeoutMs;
         let broadcastStarted = false;

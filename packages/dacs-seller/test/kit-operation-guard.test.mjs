@@ -95,7 +95,8 @@ test('while the guard is off, every directly reachable effect entry of the packe
   assert.deepEqual(answer.effects, { signs: 0, sends: 0 });
   assert.deepEqual(answer.directoryHintNetwork, { lookups: 0, connects: 0, requests: 0, socketWrites: 0 }, 'the refused Directory hint looked up, connected, requested and wrote nothing');
   assert.equal(answer.readable.anchorIntentKept, false, 'the refused durable-state anchor kept no intent');
-  assert.equal(answer.refusedWithoutInput.anchor?.code, GUARD_CODE, 'the durable-state anchor refuses with no request too');
+  assert.deepEqual(Object.fromEntries(Object.entries(answer.refusedWithoutInput).map(([entry, refusal]) => [entry, refusal?.code])),
+    Object.fromEntries(['anchor', 'createSellerAgent', 'createSellerAgentClient', 'createSellerHttpHandler'].map((entry) => [entry, GUARD_CODE])), 'the guard refuses without a request or options too');
   assert.equal(answer.signsBeforeStore, 0, 'the entries refused before the store opened signed nothing');
   assert.ok(answer.storeSignaturesAtOpen.length >= 1 && answer.storeSignaturesAfterWrite.length > answer.storeSignaturesAtOpen.length, 'the store keeps signing its own local records while off: when it creates a new store and when it updates an authenticated record');
   assert.ok(answer.storeSignaturesAfterWrite.every(Boolean), 'every store signature carries the local-record domain prefix');

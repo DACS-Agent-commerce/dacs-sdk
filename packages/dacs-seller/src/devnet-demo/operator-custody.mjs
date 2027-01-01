@@ -4,8 +4,8 @@ import { lstat, mkdir, readFile, realpath, rmdir, unlink } from 'node:fs/promise
 import { dirname, join, resolve } from 'node:path';
 import { publishFileExclusive, syncDirectory, syncFile } from './durable-file.mjs';
 import { acquireSellerStateLock } from './seller-state-lock.mjs';
-import { createSdkWalletSession, createDevnetAgreementWalletTransport } from '../../public/portal/embedded-wallet/sdk-provider.mjs';
-import { claimForAddress } from '../wallet/demos-signature.mjs';
+import { createSdkWalletSession, createDevnetAgreementWalletTransport } from '../../../dacs-client/src/public/portal/embedded-wallet/sdk-provider.mjs';
+import { claimForAddress } from '../dacs/demos-claims.mjs';
 import { OPERATOR_CLOSING } from './operator-approval.mjs';
 
 const FORMAT='dacs-node2-test-wallet/v1';
@@ -256,7 +256,7 @@ export async function bootstrapTestWalletCustody({directory,publicOrigin}){
 
 // inProcessRelay(address), optional, returns {run(work)}: every request of
 // this wallet runs inside it (the operator seller's in-process source relay).
-// The role's record is synced before a signer is returned; a failed sync throws.
+// The role's record and the directory that holds it are synced before a signer is returned; a failed sync throws.
 // stopped(), required with a transactionTransport, is the host's stop check (createStopCheck): the wallet reads it before each
 // confirm and broadcast. Without it a transport is a TypeError (stop_seam_invalid), before any file is read.
 export async function openTestWalletCustody({directory,role,publicOrigin,transactionTransport,anchorJournal,approve,inProcessRelay=null,stopped}){
@@ -265,6 +265,7 @@ export async function openTestWalletCustody({directory,role,publicOrigin,transac
   const walletRuntime=await runtime(publicOrigin);
   const record=await readWalletRecord(path,role,walletRuntime);
   if(record===null)throw new Error(`the ${role} custody record is missing`);
+  await syncDirectory(directory);
   const {Demos,Identities,validateMnemonic}=walletRuntime;
   let mnemonic=record.mnemonic;const probe=new Demos();await probe.connectWallet(mnemonic,{algorithm:'ed25519'});const address=String(probe.getAddress()).toLowerCase();
   const privateBytes=Buffer.from(probe.keypair.privateKey);probe.disconnect();
@@ -311,8 +312,11 @@ export async function openTestWalletCustody({directory,role,publicOrigin,transac
 // Returns the stored cookie key once its file is synced, or null when there is no secret file yet.
 async function readOperatorSecret(path){
   let cookieKey;
-  try{await exactPrivateFile(path);const value=JSON.parse(await readFile(path,'utf8'));if(value?.format!==SECRET_FORMAT||typeof value.cookieKey!=='string'||value.cookieKey.length<43)throw new Error('operator secret record is malformed');cookieKey=value.cookieKey;}
-  catch(error){if(error.code!=='ENOENT')throw error;return null;}
+  try{
+    const info=await exactPrivateFile(path);
+    if(info.size>MAX_CUSTODY_RECORD_BYTES)throw new Error(`the operator secret record is larger than ${MAX_CUSTODY_RECORD_BYTES} bytes`);
+    const value=JSON.parse(await readFile(path,'utf8'));if(value?.format!==SECRET_FORMAT||typeof value.cookieKey!=='string'||value.cookieKey.length<43)throw new Error('operator secret record is malformed');cookieKey=value.cookieKey;
+  }catch(error){if(error.code!=='ENOENT')throw error;return null;}
   await syncFile(path);
   return cookieKey;
 }
@@ -324,7 +328,7 @@ async function readOperatorSecret(path){
  * containing-parent opens and syncs must also succeed before credential access.
  * A stored file, including one another writer published first, is validated and
  * then synced before its key is returned; a failed sync throws.
- * Throws when the stored record is not private or is malformed.
+ * Throws when the stored record is not private, is larger than a custody record may be, or is malformed.
  */
 export async function ensureOperatorSecret({directory}){
   directory=await privateDirectory(directory);const path=join(directory,'app-secret.json');

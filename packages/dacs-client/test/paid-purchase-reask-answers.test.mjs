@@ -771,13 +771,15 @@ async function conflictingEvidence(b, p, txHash) {
 for (const persistent of [false, true]) {
   test(`a paid buyer keeps asking after ${persistent ? 'repeated conflicting evidence reads' : 'one conflicting evidence read and receives one delivery'}`, async t => {
     const { createNativePaymentEvidenceConsumer } = await import('../../dacs-seller/src/dacs/native-payment-evidence-consumer.mjs');
+    const { DEMOS_SR2_FIXTURE_CHAIN_IDENTITY } = await import('../../dacs-seller/src/dacs/demos-sr2-adapter.mjs');
     let conflict, b;
     const capabilities = built => ({ ...built, nativePaymentEvidence: createNativePaymentEvidenceConsumer({
       rpcUrl: built.nativePaymentEvidence.rpcOrigin, anchorEvidence: built.nativePaymentEvidence.anchorEvidence,
       now: () => b.native.clock(), fetchImpl: (...args) => (conflict?.node ?? b.native.node).fetchImpl(...args),
       readSignedProjection: async () => conflict?.signed,
     }) });
-    b = await delegatedBuyerWorld(t, { paid: true, paidHost: { capabilities } });
+    // The conflicting record comes from the loopback node, which the seller's evidence reader takes only on the fixture's own chain. Phase 0's paid world runs there.
+    b = await delegatedBuyerWorld(t, { paid: true, chainIdentity: DEMOS_SR2_FIXTURE_CHAIN_IDENTITY, paidHost: { capabilities } });
     const p = await approvedPaidPurchase(b), txHash = b.buyerPays(p);
     conflict = await conflictingEvidence(b, p, txHash);
     const signatures = b.signatures();

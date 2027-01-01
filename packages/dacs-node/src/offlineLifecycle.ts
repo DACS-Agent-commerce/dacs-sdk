@@ -63,6 +63,7 @@ import {
 } from "@kynesyslabs/dacs";
 
 import { createDacsNodeOfflineProtocolBinding } from "./offline.js";
+import { TWO_SIDED_BUILD } from "./twoSidedBuild.js";
 
 const PAYMENT_PHASE_INDEX = 2;
 const DELIVERY_PHASE_INDEX = 3;
@@ -335,7 +336,7 @@ async function withExclusiveSimulationOutput<T>(
 
 function roleIdentity(
   seed: Uint8Array,
-  sessionNonce: string,
+  sessionNonce: string | undefined,
   nowMs: number,
 ): RoleIdentity {
   const claim = claimFor(seed);
@@ -346,7 +347,7 @@ function roleIdentity(
     bundleVersion: "1",
     presentedBy: claim,
     presentedAt: nowMs - 10_000,
-    sessionNonce,
+    ...(sessionNonce === undefined ? {} : { sessionNonce }),
     claims: [{ ref: claim }, { ref: keyClaim }],
     presentation: {
       kind: "per-claim",
@@ -522,6 +523,7 @@ function railAuthority() {
   };
 }
 
+
 function listingDraft(
   seller: RoleIdentity,
   context: Readonly<OfflineSimulationContext>,
@@ -531,7 +533,8 @@ function listingDraft(
     listingVersion: 1,
     listingId: context.listingId,
     seller: {
-      identity: structuredClone(seller.bundle),
+      // A two-sided Listing belongs to no session. Otherwise it keeps the seller's own bundle.
+      identity: TWO_SIDED_BUILD ? roleIdentity(seller.seed, undefined, context.nowMs).bundle : structuredClone(seller.bundle),
       displayName: "DACS verifier simulation seller fixture",
       publicEndpoint: "https://simulation.invalid/not-a-live-endpoint",
     },
@@ -607,7 +610,7 @@ function listingValidationDeps(
     verifySellerControl: ({ bundle, signer }) =>
       signer === seller.claim &&
       bundle.presentedBy === seller.claim &&
-      identityBundleHash(bundle) === identityBundleHash(seller.bundle),
+      identityBundleHash(bundle) === identityBundleHash(listingDraft(seller, context).seller.identity),
   };
 }
 

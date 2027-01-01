@@ -123,15 +123,17 @@ function budgetedFetch(fetchImpl, budget, deadline) {
  * `{listingId, version, seller, listing, contentHash, anchor, checkedAt,
  * disposition: 'verified'}`, where `listing` is the chain readback. It says
  * nothing about whether the Listing can be purchased. `fresh: false` is
- * refused: every answer is read afresh.
+ * refused: every answer is read afresh. `twoSided: true` reads the Directory
+ * by the rules of a two-sided buyer; without it the rules are those of Phase 0.
  *
  * The factory throws, and `verify` rejects with, ReadOnlyListingError.
  */
 export function createReadOnlyListingVerifier(options = {}) {
   if (options === null || typeof options !== 'object' || Array.isArray(options)) refuse('listing_input_invalid');
-  const { directoryFetchImpl = globalThis.fetch, chainFetchImpl = globalThis.fetch, now = () => Date.now(), ...endpoints } = options;
+  const { directoryFetchImpl = globalThis.fetch, chainFetchImpl = globalThis.fetch, now = () => Date.now(), twoSided = false, ...endpoints } = options;
   const { directoryOrigin, rpcUrl, pinnedIdentity } = endpoints;
   assertOptions({ ...endpoints, directoryFetchImpl, chainFetchImpl, now });
+  if (typeof twoSided !== 'boolean') refuse('listing_input_invalid');
 
   async function lookup(coordinates, call) {
     const { listingId, version, seller } = coordinates;
@@ -143,7 +145,7 @@ export function createReadOnlyListingVerifier(options = {}) {
         refuse('listing_chain_identity_mismatch');
       }
     }
-    const directory = createDirectoryClient({ origin: directoryOrigin, timeoutMs: LISTING_DIRECTORY_TIMEOUT_MS, maxBytes: LISTING_DIRECTORY_PAGE_MAX_BYTES,
+    const directory = createDirectoryClient({ origin: directoryOrigin, twoSided, timeoutMs: LISTING_DIRECTORY_TIMEOUT_MS, maxBytes: LISTING_DIRECTORY_PAGE_MAX_BYTES,
       detailMaxBytes: LISTING_DIRECTORY_DETAIL_MAX_BYTES, fetchImpl: budgetedFetch(directoryFetchImpl, call.budget, call.deadline) });
     const chain = createDemosPublicChainReader({ rpcUrl, network: TESTNET, pinnedIdentity, timeoutMs: LISTING_CHAIN_TIMEOUT_MS,
       identityMaxBytes: LISTING_CHAIN_IDENTITY_MAX_BYTES, storageMaxBytes: LISTING_STORAGE_MAX_BYTES, fetchImpl: budgetedFetch(chainFetchImpl, call.budget, call.deadline) });

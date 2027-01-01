@@ -11,6 +11,14 @@ export const AMOUNT_MISMATCH = 'payment-amount-mismatch';
 // The closed list of reasons that prove, from a confirmed block, that the transfer can't be this order's payment. A late, early, unread,
 // unknown or contradicted transfer, another payer's and every local reason keep the order, also in an answer saved by an earlier version.
 const PROVES_OTHER = new Set(['demos-transfer-payee-mismatch', AMOUNT_MISMATCH, 'payment_belongs_to_another_order']);
+/** A reported late hash absent from the buyer's confirmed history through the closing block past the deadline. */
+export const ABSENT_IN_WINDOW = 'payment-absent-in-window';
+const PROVES_UNPAID = new Set([...PROVES_OTHER, ABSENT_IN_WINDOW]);
+/** Whether the saved profile of `jobId` names a two-sided order. A missing, older or unreadable profile counts as ordinary. */
+export function savedTwoSided(db, jobId) {
+  const saved = db.prepare('SELECT profile FROM kit_purchase_profiles WHERE job = ?').get(jobId);
+  try { return Object.hasOwn(JSON.parse(saved.profile), 'modules'); } catch { return false; }
+}
 const rejected = answer => answer?.status === 'rejected' && PROVES_OTHER.has(answer.reason);
 const path = paths.payments;
 
@@ -27,6 +35,22 @@ export function startLateReport(db, { jobId, txHash }, binding) {
 export function recordLateRefusal(db, { jobId, txHash }, answer) {
   if (rejected(answer)) db.prepare('UPDATE kit_late_payment_reports SET reason = ? WHERE jobId = ? AND tx = ? AND reason IS NULL')
     .run(answer.reason, jobId, txHash);
+}
+
+/** Open late report hashes for `jobId` under `binding` (reason IS NULL). */
+export function openLateReports(db, jobId, binding) {
+  return db.prepare('SELECT tx FROM kit_late_payment_reports WHERE jobId = ? AND binding = ? AND reason IS NULL ORDER BY tx')
+    .all(jobId, binding).map(row => row.tx);
+}
+
+/** Ends open late reports for `jobId` under `binding` after the full time proof confirms no payment landed in the window. */
+export function recordLateAbsence(db, jobId, binding, txHashes) {
+  const update = db.prepare('UPDATE kit_late_payment_reports SET reason = ? WHERE jobId = ? AND tx = ? AND binding = ? AND reason IS NULL');
+  let count = 0;
+  for (const tx of txHashes) {
+    if (typeof tx === 'string' && /^[0-9a-f]{64}$/.test(tx)) count += update.run(ABSENT_IN_WINDOW, jobId, tx, binding).changes;
+  }
+  return count;
 }
 
 export function recordPaymentRefusal(db, request, attempt, txHash, text) {
@@ -52,7 +76,36 @@ function commandRefusal(row, binding, seller) {
 
 // null means there are no reports, false means keep the order. The returned
 // records are compared again inside the transaction that retires the place.
-export function paymentReports(db, { jobId, seller, binding, view }) {
+// A compacted wire attempt keeps its refusal instead of the reservation and
+// attempt rows. Match the complete set of indexed requests, late reports and
+// transaction claims. A missing or unrelated rejection cannot release a job.
+export function archivedReports(db, jobId, seller, requests, ordinarySlot = false) {
+  const operationId = wireOperationId({ jobId, seller, path });
+  const expected = new Map(requests.filter(r => r.operationId === operationId).map(r => [r.key, r]));
+  const late = db.prepare('SELECT * FROM kit_late_payment_reports WHERE jobId = ?').all(jobId);
+  for (const row of late) expected.set(sha256Hex(canonicalize({ jobId, binding: row.binding, tx: row.tx })), row);
+  const claims = new Set(db.prepare('SELECT tx FROM kit_payment_transactions WHERE jobId = ?').all(jobId).map(r => r.tx));
+  const rows = db.prepare('SELECT * FROM kit_unpaid_reports WHERE jobId = ?').all(jobId);
+  if (!expected.size && !claims.size && !rows.length) return null;
+  if (rows.length !== expected.size || !rows.length) return false;
+  const reports = [];
+  for (const { key, tx, reason } of rows) {
+    const saved = expected.get(key), claim = db.prepare('SELECT * FROM kit_payment_transactions WHERE tx = ?').get(tx);
+    if (!saved || !claim || !PROVES_UNPAID.has(reason) || !/^[0-9a-f]{64}$/.test(tx)
+      || claim.operationId !== wireOperationId({ jobId: claim.jobId, seller, path })
+      || (saved.operationId ? !['new', 'recover'].includes(saved.state) : saved.tx !== tx || saved.reason !== reason)) return false;
+    claims.delete(tx);
+    reports.push({ saved: { key }, claim, reason });
+  }
+  if (claims.size) {
+    // Phase 0 keeps an already retired place free through a later attempt. It supplies no refusal proof.
+    return ordinarySlot && db.prepare(`SELECT 1 FROM kit_reservations
+      WHERE jobId = ? AND route = ? AND operationId = ? AND state IN ('new','recover')`).get(jobId, path, operationId) ? null : false;
+  }
+  return { reports };
+}
+
+export function paymentReports(db, { jobId, seller, binding, view, allowOpenLate = false }) {
   const claims = db.prepare('SELECT * FROM kit_payment_transactions WHERE jobId = ?').all(jobId);
   const commands = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'delegated_command_requests'").get()
     ? db.prepare('SELECT * FROM delegated_command_requests WHERE jobId = ? AND route = ? ORDER BY rowid').all(jobId, path) : [];
@@ -74,9 +127,11 @@ export function paymentReports(db, { jobId, seller, binding, view }) {
   const reports = [];
   for (const { tx, reason, binding: held } of late) {
     const claim = claimOf.get(tx);
-    if (held !== binding || !PROVES_OTHER.has(reason) || !/^[0-9a-f]{64}$/.test(tx)
+    // Only a two-sided order can end over a late hash that never landed. An ordinary order stays held by it, as in Phase 0.
+    const absent = (reason === ABSENT_IN_WINDOW || (allowOpenLate && reason === null)) && savedTwoSided(db, jobId);
+    if (held !== binding || (!absent && !PROVES_OTHER.has(reason)) || !/^[0-9a-f]{64}$/.test(tx)
       || !claim || claim.operationId !== wireOperationId({ jobId: claim.jobId, seller, path })) return false;
-    reports.push({ saved: { key: sha256Hex(canonicalize({ jobId, binding, tx })) }, claim, reason });
+    reports.push({ saved: { key: sha256Hex(canonicalize({ jobId, binding, tx })) }, claim, reason: reason ?? ABSENT_IN_WINDOW });
     hashes.add(tx);
   }
   for (const row of rows) {

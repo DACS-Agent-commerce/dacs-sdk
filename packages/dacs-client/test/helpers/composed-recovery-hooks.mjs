@@ -11,7 +11,7 @@ const CONTINUATION = '/src/dacs/retained-seller-continuation.mjs';
 const RIG = '/test/helpers/seller-https-rig.mjs';
 const HOST = '/dacs-seller/src/host.mjs';
 const CONTINUATION_IMPORTS = [['retainedPurchaseContinuation', '@kynesyslabs/dacs/wire'], ['readBackDemDeliveryContext', './dem-delivery-context-consumer.mjs']];
-const SELLER_HTTP = '/dacs-seller/src/dacs/seller-http.mjs';
+const SELLER_HTTP = '/dacs-seller/src/dacs/seller-http-routes.mjs';
 const COORDINATOR_CALL = 'createReservationCoordinator({ accounting: store.reservationAccounting';
 const STATE_HANDLER = "'/dacs/v1/agreements/state': async (agent, { transportIdentity }) => {";
 /** The route caller's authority; only its readback is answered by the stand-in. */

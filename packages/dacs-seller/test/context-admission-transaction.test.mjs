@@ -94,10 +94,12 @@ function world(t, config = {}) {
     // The host's journal says the same of the four purchase steps: none has stored an answer.
     store = createSellerTransportStore({ path, generation: `test-generation-${++control.generation}`, now: () => control.clock, ready: () => control.ready,
       retainsCommitmentWork: () => false, holdsPayment: options.holdsPayment ?? (() => false), retainsOrder: () => true,
-      maxContextRecords: options.maxContextRecords, maxJobs: options.maxJobs, contextRecords: options.contextRecords, contextSessionState: options.contextSessionState, wireOperationView: 'wireOperationView' in options ? options.wireOperationView : noPurchaseSteps, contextStartLimits: options.contextStartLimits });
+      maxContextRecords: options.maxContextRecords, maxJobs: options.maxJobs, contextRecords: options.contextRecords, contextSessionState: options.contextSessionState,
+      operatorEndsSessions: options.contextSessionState !== undefined, // The host says the same of its operator's reader (host.mjs).
+      wireOperationView: 'wireOperationView' in options ? options.wireOperationView : noPurchaseSteps, contextStartLimits: options.contextStartLimits });
     internals = sellerStoreInternals(store);
     capacity = createPurchaseCapacity({ store, now: () => control.clock, maxRecords: options.maxRecords ?? 10000, sessionState: internals.sessionState });
-    admission = createContextAdmissionTransaction({ store, policy: options.policy ?? defaultPolicy, capacity,
+    admission = createContextAdmissionTransaction({ store, buyerCredentials: options.buyerCredentials, policy: options.policy ?? defaultPolicy, capacity,
       effectEvidence: async record => { calls.evidence.push(record.vetAddresses); return control.evidence ? control.evidence(record) : evidenceOf(record, 'no-intent'); },
       inspectContextOutcome: jobId => (control.inspect ? control.inspect(jobId) : publishedView(jobId)), completeWire: options.completeWire ?? doubleCompleteWire,
       now: () => control.clock, ready: () => options.ready?.() ?? control.ready, stopped: () => control.stopped, deadlines: { policyMs: POLICY_MS } });
@@ -286,7 +288,7 @@ test('P09b-T28 on the real policy ledger, the job mutex makes release-then-reser
   assert.equal(await edge.reserve(request), 'hold-released');
   clock = Number.MAX_SAFE_INTEGER + 1; await assert.rejects(edge.reserve({ ...request, hold: 'unsafe-time' }), RangeError);
   const order = createSellerContextAdmission({ evidencePath: join(w.directory, 'order.jsonl'), sellerApproval: { mode: 'policy' }, now: () => T0 });
-  const lateRelease = releaseSellerContextHolds({ evidencePath: join(w.directory, 'order.jsonl'), jobId: p.input.jobId, holdId: 'release-first', now: () => T0 });
+  const lateRelease = releaseSellerContextHolds({ evidencePath: join(w.directory, 'order.jsonl'), sellerApproval: { mode: 'policy' }, jobId: p.input.jobId, holdId: 'release-first', now: () => T0 });
   const lateReserve = order.reserve({ ...request, hold: 'release-first' });
   assert.deepEqual(await Promise.all([lateRelease, lateReserve]), [[], null]);
 });
@@ -484,7 +486,8 @@ test('admission-hook-thenable-and-store-fault', async t => {
 
 test('admission-capability-identity', async t => {
   const w = world(t), p = w.prepare(); const a = await running(w, p);
-  assert.deepEqual(Object.keys(w.admission).sort(), ['addAcceptanceHook', 'admissionRecord', 'begin', 'cleanupPending', 'compensate', 'fitsNewPurchase', 'jobEffectMutex', 'readinessCleanupPending', 'reserveContext', 'runningCheck', 'sweep']);
+  // `keepVetOperation` and `vetOperation` belong to the two-sided Vet. The object is the seller's own and always has them; no buyer sees it.
+  assert.deepEqual(Object.keys(w.admission).sort(), ['addAcceptanceHook', 'admissionRecord', 'begin', 'cleanupPending', 'compensate', 'fitsNewPurchase', 'jobEffectMutex', 'keepVetOperation', 'readinessCleanupPending', 'reserveContext', 'runningCheck', 'sweep', 'vetOperation']);
   assert.ok(Object.isFrozen(a)); assert.ok(Object.isFrozen(w.admission));
   const b = await w.admission.reserveContext(p.input.jobId, w.reserveWire), copied = a.complete;
   await reject(copied(outcome), 'context_admission_closed', 409);
@@ -1806,6 +1809,31 @@ test('R02 aborted K1 releases context after restart', async t => {
   w.control.beforeReserve = null;
   await w.admission.begin(w.prepare(0x22).input);
 });
+test('an ordinary aborted context returns both places after restart without a live session', async t => {
+  let session = null, paymentHeld = false;
+  const w = world(t, { maxJobs: 1, maxContextRecords: 1, contextSessionState: () => session, holdsPayment: () => paymentHeld });
+  const first = w.prepare(), { jobId } = first.input;
+  w.admission.addAcceptanceHook(({ jobId, purchaseProfile }) => w.internals.keepPurchaseProfileWithin(jobId, purchaseProfile));
+  await (await running(w, first)).complete(presented(jobId));
+  session = 'aborted-by-self';
+  assert.equal(w.store.sessionTerminal(jobId), true);
+  w.options.contextSessionState = undefined;
+  w.reopen();
+  const places = () => [w.store.jobSlotReleased(jobId), w.internals.admissionCounts().contextRecords];
+  w.control.clock += HOUR - 1;
+  await w.admission.sweep({ startup: true });
+  assert.deepEqual(places(), [false, 1]);
+  w.control.clock++;
+  paymentHeld = true;
+  await w.admission.sweep({ startup: false });
+  assert.deepEqual(places(), [false, 1]);
+  paymentHeld = false;
+  await w.admission.sweep({ startup: false });
+  assert.deepEqual(places(), [true, 0]);
+  assert.equal(w.store.purchaseProfile(jobId), null);
+  await w.admission.begin(w.prepare(0x22).input);
+});
+
 
 for (const [name, terminal, elapsed] of [
   ['R06 settled nonterminal retains both slots', false, HOUR + 1],
@@ -2286,4 +2314,15 @@ test('the readiness cleanup read leaves out a running step under its held job le
   const r = world(t), s = r.prepare(); await r.admission.begin(s.input); r.control.unavailable = new Error('TEST policy ledger unavailable');
   await r.admission.compensate(s.input.jobId, 'd');
   assert.equal(r.row(s.input.jobId).cleanup.releasePending, true); assert.equal(r.admission.readinessCleanupPending(), true, 'a pending release holds readiness');
+});
+
+test('counterparty admission exposes the read but refuses a recheck while the guard is off', async t => {
+  const w = world(t, { buyerCredentials: {} }), p = w.prepare();
+  await w.admission.begin(p.input);
+  const before = w.changes();
+  t.after(() => guard.setKitOperationGuardForTest('testnet-tp1'));
+  guard.setKitOperationGuardForTest('off');
+  assert.equal(w.admission.credentialRead(p.input.jobId), null);
+  await guardOff(w.admission.recheckBuyer(p.input.jobId, p.input.accepted.buyerBundleHash), 'recheckBuyer');
+  assert.equal(w.changes(), before);
 });

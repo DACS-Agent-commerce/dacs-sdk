@@ -6,11 +6,12 @@ import assert from 'node:assert/strict';
 import { contentHash, fixedPriceAgreementLogicalAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { demosNetworkBindingId, DEVNET_DELIVERY_POLICY, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES } from '@kynesyslabs/dacs-client/node-wallet';
 import { commitmentFixture } from './helpers/commitment-fixture.mjs';
-import { buyer, JOB, NOW } from './helpers/protocol-fixture.mjs';
+import { buyer, JOB, NOW, seller } from './helpers/protocol-fixture.mjs';
 import { fixtureRef, fixtureTxRef } from './helpers/local-anchor-fixture.mjs';
 import { address, artifactAuthority, deliveredHashFor, requestFor, sourceBinding } from './helpers/d5-policy-fixtures.mjs';
 
 const { sellerRecordsPurchaseResolver } = await import('../src/devnet-demo/seller-purchase-source.mjs');
+const { createOperatorBuyerAccess, keepPaidJobs } = await import('../src/devnet-demo/buyer-access.mjs');
 const { policyRefusal, SELLER_POLICY_DEFAULTS } = await import('../src/devnet-demo/operator-approval.mjs');
 
 const SETTLEMENT_PUBLICATION = Object.freeze({ policy: 'dacs-native-settlement-publication/v1', artifactKind: 'SettlementEvidence', phase: 'pay-dem',
@@ -167,6 +168,28 @@ test('the shipped seller purchase resolver validates each independently mutated 
 });
 
 // The agent accepts a payment only once its commitment is finalized, so before then the absence of a payment is authoritative.
+// The resolver over a buyer outside closed access: `paid` is what the seller's saved records say, `disposition` what the chain reading says.
+function outsideResolver(sessionOf, paid, disposition) {
+  const access = createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: seller.claim, buyerForJob: () => buyer.address });
+  keepPaidJobs(access, () => paid);
+  const reads = { count: 0 }, paymentTxRef = { kind: 'demos', txHash: 'a'.repeat(64), blockNumber: 7 };
+  const resolve = sellerRecordsPurchaseResolver({ sessionOf, buyerAccess: () => access, now: () => NOW, observePayment: (query) => {
+    reads.count += 1;
+    return { disposition, jobId: query.jobId, agreementHash: query.agreementHash, observedAt: query.observedAt, ...(disposition === 'verified' ? { paymentTxRef } : {}) };
+  } });
+  return { resolve, reads, paymentTxRef };
+}
+
+test('a purchase of a buyer outside closed access is read only once paid, and stays closed unless the chain verifies the payment again', async (t) => {
+  const w = await retainedWorld(t, BUYER_BINDING), sessionOf = (jobId) => w.agent.durableSessionOf(jobId);
+  const unpaid = outsideResolver(sessionOf, false, 'verified');
+  assert.deepEqual([await unpaid.resolve(JOB), unpaid.reads.count], [false, 0]);
+  assert.equal(await outsideResolver(sessionOf, true, 'absent').resolve(JOB), false);
+  assert.equal((await outsideResolver(sessionOf, true, 'indeterminate').resolve(JOB)).paymentObserved, null);
+  const paid = outsideResolver(sessionOf, true, 'verified'), projection = await paid.resolve(JOB);
+  assert.deepEqual([projection.paymentObserved, projection.paymentTxRef, paid.reads.count], [true, paid.paymentTxRef, 1]);
+});
+
 test('before the commitment, a session with a verified signed Agreement CREATE and no stored Agreement reads payment not observed without calling the observer', async (t) => {
   const session = await heldCommitmentSession(t, BUYER_BINDING);
   for (const agreement of [undefined, null]) {

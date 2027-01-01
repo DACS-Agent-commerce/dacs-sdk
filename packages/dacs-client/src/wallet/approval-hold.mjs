@@ -4,13 +4,13 @@
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { createHostStop } from '../host-stop.mjs';
+import { PAYMENT_SIGN_MIN_LEFT_MS } from '../public/ingress/check.mjs';
 import { PURCHASE_STATUS_HELP } from '../purchase-status.mjs';
 
 /** The buyer's text of a refusal by the purchase approval. */
 export const NOT_AUTHORIZED = 'the current purchase approval does not authorize this seller request';
 
-/** Minimum time left before the earliest payment deadline to issue or sign a first payment. */
-export const PAYMENT_SIGN_MIN_LEFT_MS = 2 * 60 * 1000;
+export { PAYMENT_SIGN_MIN_LEFT_MS };
 
 /** Buyer-facing refusal text when less than PAYMENT_SIGN_MIN_LEFT_MS remains for a first payment. */
 export function paymentSignTooShortMessage() {
@@ -47,7 +47,8 @@ const CREATE_STATUS = 'agreement_pending', PAYMENT_STATUS = 'payment_handoff';
  */
 export function assertSigningStatus(status, payment) {
   if (status === (payment ? PAYMENT_STATUS : CREATE_STATUS)) return;
-  throw new OperationError(Object.hasOwn(PURCHASE_STATUS_HELP, status) ? 'approval_scope_changed' : 'approval_unreadable', NOT_AUTHORIZED);
+  const known = typeof status === 'string' && Object.hasOwn(PURCHASE_STATUS_HELP, status);
+  throw new OperationError(known ? 'approval_scope_changed' : 'approval_unreadable', NOT_AUTHORIZED);
 }
 
 // The ledger's revocation count, or null when it throws or answers anything but a non-negative safe integer.

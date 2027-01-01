@@ -35,6 +35,7 @@ import {
   createDacsX402ApplicationRequestHandlerV1,
   type DacsX402HttpHandlerOptionsV1,
 } from "./x402Http.js";
+import { TWO_SIDED_BUILD } from "./twoSidedBuild.js";
 
 const AUTHORIZATION_BINDING_VERSION = "1" as const;
 const DELIVERY_BINDING_VERSION = "1" as const;
@@ -514,6 +515,10 @@ export async function createDacsSellerX402RuntimeV1<T = unknown>(
 
   const spine = createX402SellerSpine<T>({
     ...options.spine,
+    // Only a two-sided build keeps the reason of an open order by default. Otherwise nothing is saved or logged, as in Phase 0.
+    saveOpenOrderReason: options.spine.saveOpenOrderReason ??
+      (!TWO_SIDED_BUILD ? () => undefined
+        : typeof settlementStore.saveOpenOrderReason === "function" ? settlementStore.saveOpenOrderReason.bind(settlementStore) : undefined),
     settlementStore,
     receiptStore,
     fulfilmentDurability,

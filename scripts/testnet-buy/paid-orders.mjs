@@ -9,17 +9,24 @@ import { purchaseShowsPayment } from '../../packages/dacs-client/src/devnet-demo
 import { cancelledPaymentsKey, nativeTransferTerms, retainedCancellations } from '../../packages/dacs-client/src/wallet/devnet-native-transport.mjs';
 import { nativePayloadDigest } from '../../packages/dacs-client/src/wallet/payload-helpers.mjs';
 
+// Agreement between copies cannot establish that the saved nonce fence is a valid number.
+export function matchesHandoffNonce(coords, handoff, end) {
+  const { nonceFence, expectedNonce } = coords;
+  return Number.isSafeInteger(nonceFence) && nonceFence >= 0
+    && Number.isSafeInteger(expectedNonce) && expectedNonce === nonceFence + 1
+    && end.nonceFence === nonceFence && handoff.nonceFence === nonceFence && handoff.expectedNonce === expectedNonce;
+}
+
 // The open order list conservatively includes a cancelled handoff. For an unissued transfer the source also
 // keeps its refusal of that exact payload. Neither a status, a reason nor an unused nonce suffices.
 async function cancelledBeforeIssue(db, dir, id, events) {
   const end = events.findLast(event => event.type === 'cancelled')?.data;
   const coords = createCoordinateStore({ db }).get(id);
-  if (!end || coords?.kind !== 'dem-transfer' || coords.verifiedAt || end.nonceFence !== coords.nonceFence
+  if (!end || coords?.kind !== 'dem-transfer' || coords.verifiedAt
     || end.consumedBy || end.confirmedConsumption || purchaseShowsPayment(coords, events)) return false;
   const [handoff, ...more] = events.filter(event => event.type === 'payment_handoff');
   if (!handoff || more.length || handoff.data.payloadHash !== coords.payloadHash || payloadHash(coords.payload) !== coords.payloadHash
-    || handoff.data.nonceFence !== coords.nonceFence || handoff.data.expectedNonce !== coords.expectedNonce
-    || coords.expectedNonce !== coords.nonceFence + 1 || events.some(event => event.data?.usedNonce > coords.nonceFence)) return false;
+    || !matchesHandoffNonce(coords, handoff.data, end) || events.some(event => event.data?.usedNonce > coords.nonceFence)) return false;
   const terms = JSON.parse(db.prepare('SELECT terms FROM operations WHERE id = ?').get(id).terms);
   const payment = nativeTransferTerms(coords.payload.content);
   if (!payment || coords.network !== terms.network || coords.from !== terms.buyer.wallet || coords.payload.content.from !== coords.from

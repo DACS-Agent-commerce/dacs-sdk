@@ -1,4 +1,5 @@
 import { paymentTimeIsInOrder } from "../agent/deliveryBlockOrder.js";
+import { normalizeNfc } from "../canonical/combining.js";
 import { randomBytes } from "node:crypto";
 
 import type {
@@ -7,6 +8,7 @@ import type {
   Listing,
   ListingRef,
   PaymentRailRef,
+  PayeeBoundAgreementDocument,
   ComponentSignature,
   VerificationMethod,
 } from "../artifacts/types.js";
@@ -18,7 +20,13 @@ import {
   contentHash,
   sha256Hex,
 } from "../canonical/index.js";
-import { finalityCommitmentAddress } from "../negotiate/commitment.js";
+import {
+  finalityCommitmentAddress,
+  validateFixedPriceAgreementBinding,
+  validateRfqAgreementBinding,
+} from "../negotiate/commitment.js";
+import { deriveRfqPriceBand } from "../negotiate/rfq.js";
+import { isRfqAmount } from "../negotiate/rfqAmount.js";
 import {
   demosAddressFromClaim,
   normalizeDemosNativeAddress,
@@ -35,7 +43,6 @@ import {
 } from "../artifacts/validators.js";
 import { identityBundleHash } from "../identity/bundle.js";
 import { carriesClaim, sameCanonicalClaimIdentity } from "../identity/claimReference.js";
-import { validateFixedPriceAgreementBinding } from "../negotiate/commitment.js";
 import {
   verifyX402ReceiptClaim,
   type X402ResponseHeader,
@@ -140,7 +147,9 @@ export interface SellerPaymentIntakeInput {
  * resolver MUST verify the actual `FinalityCommitmentRecord` and both required
  * Agreement party signatures, including signer/party binding, as required by
  * DACS-3 CA-7. Structural Agreement validation or hash matching alone is not
- * sufficient. The resolver then returns the fields the intake gate consumes.
+ * sufficient. The resolver MUST compare the record's `pattern` with the
+ * Agreement's `derivedFromPattern` and return `indeterminate` if the tag is
+ * missing or the patterns differ.
  */
 export type CommittedAgreementResolution =
   | {
@@ -313,6 +322,8 @@ export type X402TransferObservation =
     };
 
 export interface SellerReceiptClaim {
+  /** RFQ transfers stay with the first verified claim, including while pending. */
+  derivedFromPattern?: "rfq";
   settlementId: string;
   jobId: string;
   phaseIndex: number;
@@ -642,30 +653,16 @@ export interface SellerPaymentIntakeResult {
   permitId?: string;
 }
 
-interface AgreementPartyView {
-  role: "buyer" | "seller";
-  bundleHash: string;
-  primaryClaim: string;
-}
-
-interface PayoutBindingView {
-  railId: string;
-  phaseIndex: number;
-  payeeAddress: string;
-}
-
 interface AgreementView {
   jobId: string;
   listingRef: ListingRef;
-  buyer: AgreementPartyView;
-  seller: AgreementPartyView;
-  derivedFromPattern: "fixed-price" | "rfq" | "sealed-envelope";
+  buyer: { bundleHash: string; primaryClaim: string };
+  seller: { bundleHash: string; primaryClaim: string };
   terms: {
     price: { amount: string; currency: string; unit?: string };
     rail: PaymentRailRef;
     deadline: number;
-    deliverable: { deliverableType: string; hash: string; schemaUrl?: string };
-    payoutBindings: PayoutBindingView[];
+    payoutBindings: PayeeBoundAgreementDocument["terms"]["payoutBindings"];
   };
 }
 
@@ -701,7 +698,7 @@ function hasOnlyKeys(
 }
 
 function hasExactKeys(
-  value: Record<string, unknown>,
+  value: object,
   expected: readonly string[],
 ): boolean {
   return Object.keys(value).length === expected.length &&
@@ -1231,6 +1228,9 @@ function sameClaimAuthorizationScope(
   left: SellerReceiptClaim,
   right: SellerReceiptClaim,
 ): boolean {
+  if (left.derivedFromPattern === "rfq" || right.derivedFromPattern === "rfq") {
+    return exactSellerReceiptClaim(left, right);
+  }
   if (left.settlementId !== right.settlementId ||
       left.jobId !== right.jobId || left.phaseIndex !== right.phaseIndex) return false;
   const replayInvariant = (
@@ -1510,9 +1510,11 @@ function isSellerReceiptClaimResultValue(
 }
 
 export function isValidSellerReceiptClaim(value: unknown): value is SellerReceiptClaim {
+  if (!isRecord(value)) return false;
+  const pattern = value.derivedFromPattern;
   if (
-    !isRecord(value) ||
     !hasExactKeys(value, [
+      ...(pattern === "rfq" ? ["derivedFromPattern"] : []),
       "settlementId",
       "jobId",
       "phaseIndex",
@@ -1534,37 +1536,14 @@ export function isValidSellerReceiptClaim(value: unknown): value is SellerReceip
   const authorization = value.authorization;
   if (!hasExactJcsView(authorization)) return false;
   const evidenceInput = authorization.evidenceInput;
+  const required = [
+    "jobId", "phaseIndex", "agreementHash", "listingRef", "railId", "railRegistryVersion",
+    "commitment", "settlementIdentity", "settlementId", "evidenceHash", "evidenceInput",
+    "payoutBindingTier",
+  ];
   if (
-    !hasOnlyKeys(authorization, [
-      "jobId",
-      "phaseIndex",
-      "agreementHash",
-      "listingRef",
-      "railId",
-      "railRegistryVersion",
-      "commitment",
-      "settlementIdentity",
-      "settlementId",
-      "evidenceHash",
-      "evidenceInput",
-      "payoutBindingTier",
-      "sessionBinding",
-      "payloadVerificationProducerAdmission",
-    ]) ||
-    ![
-      "jobId",
-      "phaseIndex",
-      "agreementHash",
-      "listingRef",
-      "railId",
-      "railRegistryVersion",
-      "commitment",
-      "settlementIdentity",
-      "settlementId",
-      "evidenceHash",
-      "evidenceInput",
-      "payoutBindingTier",
-    ].every((key) => Object.prototype.hasOwnProperty.call(authorization, key)) ||
+    !hasOnlyKeys(authorization, [...required, "sessionBinding", "payloadVerificationProducerAdmission"]) ||
+    !required.every((key) => Object.prototype.hasOwnProperty.call(authorization, key)) ||
     authorization.jobId !== value.jobId ||
     authorization.phaseIndex !== value.phaseIndex ||
     authorization.settlementId !== value.settlementId ||
@@ -1601,6 +1580,8 @@ export function isValidSellerReceiptClaim(value: unknown): value is SellerReceip
       authorization.payloadVerificationProducerAdmission,
     ) === null) ||
     !isValidPaymentEvidenceInput(evidenceInput) ||
+    (pattern === "rfq" && (evidenceInput.phase !== "pay-dem" ||
+      value.phaseIndex !== 2 || authorization.railId !== "demos-native:DEM")) ||
     evidenceInput.jobId !== value.jobId ||
     evidenceInput.observedAt !== value.observedAt
   ) return false;
@@ -1724,120 +1705,75 @@ function isCanonicalReplayWinner(
   }
 }
 
-function parseParty(value: unknown): AgreementPartyView | null {
-  if (
-    !isRecord(value) ||
-    (value.role !== "buyer" && value.role !== "seller") ||
-    typeof value.bundleHash !== "string" ||
-    !HASH_RE.test(value.bundleHash) ||
-    typeof value.primaryClaim !== "string" ||
-    value.primaryClaim.length === 0 ||
-    !isRecord(value.vetRecordRef)
-  ) return null;
-  return {
-    role: value.role,
-    bundleHash: value.bundleHash,
-    primaryClaim: value.primaryClaim,
-  };
-}
-
-function parseRailRef(value: unknown): PaymentRailRef | null {
-  if (
-    !isRecord(value) ||
-    typeof value.railId !== "string" ||
-    value.railId.length === 0 ||
-    (value.railVersion !== undefined && (!isSafeUint(value.railVersion) || value.railVersion === 0)) ||
-    (value.parameters !== undefined && !isRecord(value.parameters))
-  ) return null;
-  return {
-    railId: value.railId,
-    ...(value.railVersion === undefined ? {} : { railVersion: value.railVersion }),
-    ...(value.parameters === undefined ? {} : { parameters: value.parameters }),
-  };
-}
-
-function parseAgreement(raw: Record<string, unknown>): AgreementView | null {
-  // DACS-3 §8.5: select the PB schema before interpreting action fields.
-  if (
-    raw.payeeBoundAgreementVersion !== "1" ||
-    raw.agreementVersion !== undefined ||
-    typeof raw.jobId !== "string" ||
-    raw.jobId.length === 0 ||
-    !Array.isArray(raw.parties) ||
-    !isRecord(raw.terms)
-  ) return null;
-
+// The PB document guard checks the signed shape. Project only intake fields
+// and retain the narrower receipt constraints on parties, indexes and time.
+function parseAgreement(raw: PayeeBoundAgreementDocument): AgreementView | null {
   const listingRef = parseListingRef(raw.listingRef);
-  if (!listingRef) return null;
-  const parties = raw.parties.map(parseParty);
-  const buyer = parties.find((party) => party?.role === "buyer") ?? null;
-  const seller = parties.find((party) => party?.role === "seller") ?? null;
-  if (
-    !buyer || !seller ||
-    parties.filter((party) => party?.role === "buyer").length !== 1 ||
-    parties.filter((party) => party?.role === "seller").length !== 1
-  ) return null;
-
-  const terms = raw.terms;
-  if (
-    !isRecord(terms.price) ||
-    typeof terms.price.amount !== "string" ||
-    typeof terms.price.currency !== "string" ||
-    (terms.price.unit !== undefined && typeof terms.price.unit !== "string") ||
-    !isSafeUint(terms.deadline) ||
-    !isRecord(terms.deliverable) ||
-    typeof terms.deliverable.deliverableType !== "string" ||
-    typeof terms.deliverable.hash !== "string" ||
-    !HASH_RE.test(terms.deliverable.hash) ||
-    (terms.deliverable.schemaUrl !== undefined && typeof terms.deliverable.schemaUrl !== "string") ||
-    !Array.isArray(terms.payoutBindings)
-  ) return null;
-  const rail = parseRailRef(terms.rail);
-  if (!rail) return null;
-  try {
-    if (assertPositiveAmount(terms.price.amount) !== terms.price.amount) return null;
-  } catch {
-    return null;
-  }
-  const payoutBindings: PayoutBindingView[] = [];
-  for (const binding of terms.payoutBindings) {
-    if (
-      !isRecord(binding) ||
-      typeof binding.railId !== "string" ||
-      !isSafeUint(binding.phaseIndex) ||
-      typeof binding.payeeAddress !== "string" ||
-      binding.payeeAddress.length === 0
-    ) return null;
-    payoutBindings.push({
-      railId: binding.railId,
-      phaseIndex: binding.phaseIndex,
-      payeeAddress: binding.payeeAddress,
-    });
-  }
+  const buyer = raw.parties.find((party) => party.role === "buyer");
+  const seller = raw.parties.find((party) => party.role === "seller");
+  const { price, rail, deadline, payoutBindings } = raw.terms;
+  if (!listingRef || !buyer || !seller ||
+      !HASH_RE.test(buyer.bundleHash) || !HASH_RE.test(seller.bundleHash) ||
+      !rail || !isSafeUint(deadline) ||
+      payoutBindings.some((binding) => !isSafeUint(binding.phaseIndex))) return null;
   return {
     jobId: raw.jobId,
     listingRef,
     buyer,
     seller,
-    derivedFromPattern: raw.derivedFromPattern as AgreementView["derivedFromPattern"],
     terms: {
       price: {
-        amount: terms.price.amount,
-        currency: terms.price.currency,
-        ...(terms.price.unit === undefined ? {} : { unit: terms.price.unit }),
+        amount: price.amount,
+        currency: price.currency,
+        ...(price.unit === undefined ? {} : { unit: price.unit }),
       },
-      rail,
-      deadline: terms.deadline,
-      deliverable: {
-        deliverableType: terms.deliverable.deliverableType,
-        hash: terms.deliverable.hash,
-        ...(terms.deliverable.schemaUrl === undefined
-          ? {}
-          : { schemaUrl: terms.deliverable.schemaUrl }),
+      rail: {
+        railId: rail.railId,
+        ...(rail.railVersion === undefined ? {} : { railVersion: rail.railVersion }),
+        ...(rail.parameters === undefined ? {} : { parameters: rail.parameters }),
       },
+      deadline,
       payoutBindings,
     },
   };
+}
+
+function supportsRfqPayment(listing: Listing, agreement: PayeeBoundAgreementDocument): boolean {
+  const [talk, commit, pay, delivery] = listing.pipeline;
+  const parameters = talk?.parameters;
+  const { pricing, acceptedRails, terms } = listing;
+  const rail = acceptedRails?.[0];
+  const deliverable = listing.offering.deliverable;
+  if (agreement.derivedFromPattern !== "rfq" || pricing.kind !== "negotiable" ||
+      !isRfqAmount(pricing.bandCenter.amount) || !isRfqAmount(agreement.terms.price.amount)) return false;
+  const { minimum, maximum } = deriveRfqPriceBand(pricing);
+  return isRfqAmount(minimum.amount) && isRfqAmount(maximum.amount) &&
+    BigInt(baseUnits(agreement.terms.price.amount, DEM_DECIMALS)) <= BigInt(Number.MAX_SAFE_INTEGER) &&
+    agreement.parties.length === 2 &&
+    agreement.parties[0]?.role === "buyer" && hasExactKeys(agreement.terms.price, ["amount", "currency"]) &&
+    hasExactKeys(pricing, ["kind", "bandCenter", "minPct", "maxPct"]) &&
+    pricing.bandCenter.currency === DEM_CURRENCY && hasExactKeys(pricing.bandCenter, ["amount", "currency"]) &&
+    listing.pipeline.length === 4 && talk?.kind === "negotiate-rfq" &&
+    hasExactKeys(talk, ["kind", "parameters"]) && parameters !== undefined &&
+    hasOnlyKeys(parameters, [
+      "maxTurns", "timeoutSec", "rfqInitiator", "fixedPriceFallback",
+    ]) && parameters.rfqInitiator !== "seller" && parameters.fixedPriceFallback !== true &&
+    isSafeUint(parameters.maxTurns) && parameters.maxTurns <= 4 &&
+    isSafeUint(parameters.timeoutSec) &&
+    parameters.timeoutSec >= 60 && parameters.timeoutSec <= 14_400 &&
+    commit?.kind === "commit-payee-bound-agreement" && hasExactKeys(commit, ["kind"]) &&
+    pay?.kind === "pay-dem" && pay.parameters?.rail === "demos-native:DEM" &&
+    hasExactKeys(pay, ["kind", "parameters"]) && hasExactKeys(pay.parameters, ["rail"]) &&
+    acceptedRails?.length === 1 && rail?.railId === "demos-native:DEM" &&
+    rail.railVersion === 1 && hasExactKeys(rail, ["railId", "railVersion"]) &&
+    delivery?.kind === "deliver-storage-program" && hasExactKeys(delivery, ["kind"]) &&
+    deliverable.kind === "storage-program" && deliverable.accessModel === "public" &&
+    terms.transcriptDisclosurePolicy !== "encrypted-anchored-required" &&
+    (terms.cancellationPolicy === undefined || terms.cancellationPolicy === "pre-commit") &&
+    Object.keys(terms).every((key) => [
+      "deadlineSecAfterCommit", "cancellationPolicy", "transcriptDisclosurePolicy",
+    ].includes(key)) &&
+    hasExactKeys(agreement.terms, ["price", "rail", "deadline", "deliverable", "payoutBindings"]);
 }
 
 function canonicalTxHash(txHash: string): string | null {
@@ -1866,7 +1802,7 @@ export function x402Eip3009Nonce(jobId: string, phaseIndex: number): string {
     throw new TypeError("jobId must be a non-empty string");
   }
   if (!isSafeUint(phaseIndex)) throw new TypeError("phaseIndex must be a safe unsigned integer");
-  return `0x${sha256Hex(`dacs-sb3:v1:${jobId.normalize("NFC")}:${phaseIndex}`)}`;
+  return `0x${sha256Hex(`dacs-sb3:v1:${normalizeNfc(jobId)}:${phaseIndex}`)}`;
 }
 
 function exactSellerReceiptClaim(
@@ -1880,6 +1816,10 @@ function sellerReceiptWinnerOrder(
   left: SellerReceiptClaim,
   right: SellerReceiptClaim,
 ): number {
+  // An RFQ transfer has no replacement winner. Scope checks require an exact replay.
+  if (left.derivedFromPattern === "rfq" || right.derivedFromPattern === "rfq") {
+    return 0;
+  }
   if (left.observedAt !== right.observedAt) {
     return left.observedAt < right.observedAt ? -1 : 1;
   }
@@ -1898,6 +1838,9 @@ function sameSelectedAuthorizationScope(
   left: SellerReceiptClaim,
   right: SellerReceiptClaim,
 ): boolean {
+  if (left.derivedFromPattern === "rfq" || right.derivedFromPattern === "rfq") {
+    return exactSellerReceiptClaim(left, right);
+  }
   return left.authorization.agreementHash === right.authorization.agreementHash &&
     sameListingRef(left.authorization.listingRef, right.authorization.listingRef) &&
     left.authorization.railId === right.authorization.railId &&
@@ -2216,6 +2159,7 @@ async function settleReplay(
   },
   input: SellerPaymentIntakeInput,
   claimReceipt: SellerReceiptStore["claim"],
+  pattern?: PayeeBoundAgreementDocument["derivedFromPattern"],
 ): Promise<SellerPaymentIntakeResult> {
   const evidenceHash = sha256Hex(canonicalize(base.evidenceInput));
   const authorization: SellerPaymentAuthorization = {
@@ -2225,6 +2169,7 @@ async function settleReplay(
     evidenceHash,
   };
   const candidate: SellerReceiptClaim = {
+    ...(pattern === "rfq" ? { derivedFromPattern: pattern } : {}),
     settlementId: base.settlementId,
     jobId: input.jobId,
     phaseIndex: input.phaseIndex,
@@ -2356,6 +2301,11 @@ export async function verifySellerPaymentIntake(
       : reject(`agreement-${committed.reason}`);
   }
   if (!isPayeeBoundAgreementDocument(committed.agreement)) {
+    const { derivedFromPattern, terms } = committed.agreement;
+    if (derivedFromPattern === "rfq" && isRecord(terms) && isRecord(terms.price) &&
+        typeof terms.price.amount === "string" && !isRfqAmount(terms.price.amount)) {
+      return reject("agreement-listing-conformance-failed");
+    }
     return reject("unsupported-or-malformed-agreement");
   }
   const agreementArtifact = committed.agreement;
@@ -2409,6 +2359,11 @@ export async function verifySellerPaymentIntake(
   }
   if (!isVerifiedListingAdmission(listingAtCommit.rawListing, listingResult) ||
       listingResult.listingContentHash !== agreement.listingRef.contentHash) {
+    const pricing = listingResult.listing?.pricing;
+    if (agreementArtifact.derivedFromPattern === "rfq" && pricing?.kind === "negotiable" &&
+        typeof pricing.bandCenter?.amount === "string" && !isRfqAmount(pricing.bandCenter.amount)) {
+      return reject("agreement-listing-conformance-failed");
+    }
     return reject("listing-at-commit-admission-mismatch");
   }
 
@@ -2446,8 +2401,14 @@ export async function verifySellerPaymentIntake(
       return reject("payload-verification-producer-admission-mismatch");
     }
   }
+  const rfq = agreementArtifact.derivedFromPattern === "rfq";
   try {
-    validateFixedPriceAgreementBinding({
+    if ((rfq || listing.pipeline[0]?.kind === "negotiate-rfq") &&
+        !supportsRfqPayment(listing, agreementArtifact)) {
+      return reject("agreement-listing-conformance-failed");
+    }
+    const validate = rfq ? validateRfqAgreementBinding : validateFixedPriceAgreementBinding;
+    validate({
       agreement: agreementArtifact,
       verifiedListing: {
         disposition: "verified",
@@ -2666,7 +2627,7 @@ export async function verifySellerPaymentIntake(
       },
       evidenceInput,
       payoutBindingTier: 1,
-    }, request, claimReceipt);
+    }, request, claimReceipt, agreementArtifact.derivedFromPattern);
   }
 
   if (rail.railType !== "x402" || request.receipt.kind !== "pay-x402") {

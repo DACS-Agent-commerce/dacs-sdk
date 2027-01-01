@@ -3,6 +3,7 @@
 // no caller of `issue` can choose what the wallet signs under.
 import { randomBytes } from 'node:crypto';
 import { OperationError } from '../client-errors.mjs';
+import { CONTINUE_PURPOSE, continueRequestText } from '../dacs/continue-request.mjs';
 import { purchaseStore } from '../seams/purchase-store-not-wired.mjs';
 import { normalizeDemosAddress, verifyDemosSignature } from '../signatures.mjs';
 import { newId } from '../util/ids.mjs';
@@ -14,6 +15,10 @@ const RESERVED_HOST_PREFIXES = ['dacs-', 'demos-web2:', 'l2ps-im:', 'l2ps-settle
 const iso = (time) => new Date(time).toISOString();
 const isSingleLine = (value) => typeof value === 'string' && !/[\r\n]/.test(value);
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+function requesterOf(origin) {
+  const host = new URL(origin).host;
+  return RESERVED_HOST_PREFIXES.some(prefix => host.startsWith(prefix)) ? origin : host;
+}
 const invalidBinding = () => new OperationError('challenge_binding_invalid', 'every binding key and value must be a single line of text');
 
 function bindingLines(binding) {
@@ -32,10 +37,8 @@ function bindingLines(binding) {
  * @throws {TypeError} when origin is not a URL.
  */
 export function purchaseApprovalChallengeText({ origin, purpose, address, binding, nonce, issuedAt, expiresAt }) {
-  const host = new URL(origin).host;
-  const requester = RESERVED_HOST_PREFIXES.some(prefix => host.startsWith(prefix)) ? origin : host;
   return [
-    `${requester} requests a DACS wallet signature`, '', APPROVAL_STATEMENT, '',
+    `${requesterOf(origin)} requests a DACS wallet signature`, '', APPROVAL_STATEMENT, '',
     `origin: ${origin}`, `purpose: ${purpose}`, `address: ${address}`,
     ...bindingLines(binding),
     `nonce: ${nonce}`, `issued-at: ${issuedAt}`, `expires-at: ${expiresAt}`,
@@ -48,7 +51,7 @@ function isOwnOrigin(origin) {
 }
 function checkOptions(origin, purpose, ttlMs) {
   if (!isOwnOrigin(origin)) throw new TypeError('challenge_origin_invalid');
-  if (!isSingleLine(purpose) || !purpose) throw new TypeError('challenge_purpose_invalid');
+  if (!isSingleLine(purpose) || !purpose || purpose === CONTINUE_PURPOSE) throw new TypeError('challenge_purpose_invalid');
   if (!Number.isSafeInteger(ttlMs) || ttlMs < 1) throw new TypeError('challenge_ttl_invalid');
 }
 // Every expected member must be present in the stored binding with the same value.
@@ -68,6 +71,9 @@ function bindingMatches(stored, expected) {
  * @throws {OperationError} issue: challenge_origin_not_accepted, invalid_purpose, challenge_account_required, challenge_binding_invalid;
  * verifyAndConsume: unknown_challenge, purpose_mismatch, challenge_replayed, challenge_expired, binding_mismatch, bad_signature.
  * A malformed address throws WalletFormatError. A refusal stores and consumes nothing.
+ * The frozen `continuation` {issue, verifyAndConsume} serves the request to go on with a two-sided purchase after a restart
+ * (dacs/continue-request.mjs) under the same origin and its own fixed purpose. Its issue({address,accountId,binding,until}) takes only
+ * that request's members and ends it at `until` at the latest. Neither pair consumes a challenge of the other.
  */
 export function createPurchaseChallenges({ db, store, origin, purpose, ttlMs, now = () => Date.now() }) {
   checkOptions(origin, purpose, ttlMs);
@@ -94,13 +100,26 @@ export function createPurchaseChallenges({ db, store, origin, purpose, ttlMs, no
     return { challengeId, message, address: signer, nonce, issuedAt, expiresAt, binding: signed };
   }
 
+  // The request to go on after a restart. Its text takes only its own members, so no amount and no payee can enter it.
+  function issueContinuation({ address, accountId, binding, until }) {
+    if (typeof accountId !== 'string' || !accountId) throw new OperationError('challenge_account_required', 'a challenge needs the account it is issued for');
+    const signer = normalizeDemosAddress(address), time = now(), end = Math.min(time + ttlMs, until);
+    if (!Number.isSafeInteger(end) || end <= time) throw new OperationError('challenge_expired', 'the time of this purchase is over');
+    const nonce = randomBytes(NONCE_BYTES).toString('base64url'), issuedAt = iso(time), expiresAt = iso(end);
+    const message = continueRequestText({ requester: requesterOf(origin), origin, address: signer, binding, nonce, issuedAt, expiresAt });
+    const challengeId = newId('chl');
+    transaction(db, () => insert.run(challengeId, nonce, CONTINUE_PURPOSE, accountId, JSON.stringify({ address: signer, ...binding }), message, issuedAt, expiresAt));
+    return { challengeId, message, address: signer, nonce, issuedAt, expiresAt, binding: { ...binding } };
+  }
+
+  const verifyAndConsume = request => consumeFor(purpose, request);
   // The read, the checks and the consumption run in one store transaction,
   // whose root holds SQLite's write lock, so two verifications consume once.
-  function verifyAndConsume({ challengeId, purpose: requested, expectedBinding, signature, consumedBy }) {
+  function consumeFor(own, { challengeId, purpose: requested, expectedBinding, signature, consumedBy }) {
     return transaction(db, () => {
       const row = typeof challengeId === 'string' ? byId.get(challengeId) : undefined;
       if (!row) throw new OperationError('unknown_challenge', 'unknown challenge');
-      if (requested !== purpose || row.purpose !== purpose) throw new OperationError('purpose_mismatch', 'the challenge was issued for another purpose');
+      if (requested !== own || row.purpose !== own) throw new OperationError('purpose_mismatch', 'the challenge was issued for another purpose');
       if (row.consumed_at !== null) throw new OperationError('challenge_replayed', 'the challenge was already used');
       const time = now();
       if (!(time < Date.parse(row.expires_at))) throw new OperationError('challenge_expired', 'the challenge expired');
@@ -112,5 +131,6 @@ export function createPurchaseChallenges({ db, store, origin, purpose, ttlMs, no
     });
   }
 
-  return Object.freeze({ issue, verifyAndConsume });
+  return Object.freeze({ issue, verifyAndConsume,
+    continuation: Object.freeze({ issue: issueContinuation, verifyAndConsume: request => consumeFor(CONTINUE_PURPOSE, request) }) });
 }

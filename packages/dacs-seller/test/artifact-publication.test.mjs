@@ -10,6 +10,7 @@ import { readbackFixture } from './helpers/sr2-readback-fixture.mjs';
 import { seller, buyer, JOB, protocolFixture } from './helpers/protocol-fixture.mjs';
 import { fixtureListing } from './fixtures/listings.mjs';
 import { createDevnetPurchasedReportProducer } from '../src/devnet-demo/deliverable.mjs';
+import { deliveryBindingValid } from '../src/devnet-demo/artifact-publication-input.mjs';
 
 for (const allowed of [true, false]) test(`fresh publication awaits durable authorization ${allowed}`, async () => {
   const f = await anchorFixture(), anchor = f.open();
@@ -292,4 +293,21 @@ test('a verified active Listing still has to save its fresh receipt after the by
   await assert.rejects(anchor.read(input),{code:'journal-capacity'});
   assert.deepEqual(await journal.entries(),saved);
   assert.equal(next.captured.length,0);
+});
+
+test('a delivery binding has exactly the known members and a canonical DEM amount',()=>{
+  const h=c=>c.repeat(64),listing={listingId:'TEST-listing',version:1,contentHash:h('b')},artifact={jobId:JOB,listing,agreementHash:h('c')},address=`dacs4:deliverable:${JOB}`;
+  const binding={version:'1',profile:'dacs-native-delivery-publication/v1',jobId:JOB,phase:'deliver-storage-program',phaseIndex:3,listing,agreementHash:h('c'),
+    fulfilmentId:'TEST-fulfilment',purchaseAmount:{amount:'1',currency:'DEM'},payloadHash:h('d')};
+  const valid=value=>deliveryBindingValid(value,artifact,address,h('d'));
+  const amount=value=>({...binding,purchaseAmount:{...binding.purchaseAmount,amount:value}});
+  for(const value of ['1','10','0.5','0.000000001','12.25'])assert.equal(valid(amount(value)),true,value);
+  for(const value of ['','0','0.0','01','1.0','1.','.5','-1','+1','1e3',' 1','1\n','0x1','0.0000000001',1,null,['1']])assert.equal(valid(amount(value)),false,JSON.stringify(value));
+  for(const key of Object.keys(binding)){const rest={...binding};delete rest[key];assert.equal(valid(rest),false,`without ${key}`);}
+  assert.equal(valid({...binding,extra:1}),false);
+  for(const nested of ['listing','purchaseAmount']){
+    assert.equal(valid({...binding,[nested]:{...binding[nested],extra:1}}),false,`${nested} with an extra member`);
+    for(const key of Object.keys(binding[nested])){const rest={...binding[nested]};delete rest[key];assert.equal(valid({...binding,[nested]:rest}),false,`${nested} without ${key}`);}
+  }
+  for(const value of [null,undefined,'binding',[]])assert.equal(valid(value),false);
 });

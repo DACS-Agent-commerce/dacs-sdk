@@ -56,6 +56,10 @@ mock.module(buyerUrl, { namedExports: { ...real,
       status(account, id, token) { observe('status', token); return opened.service.status(account, id, token); },
       verifyDeal(input) { observe('verifyDeal', input.token); return opened.service.verifyDeal(input); },
     }, async close() {
+      if (mode === 'cut') {
+        assert.deepEqual(calls, ['status', 'verifyDeal', 'status']);
+        process.kill(process.pid, 'SIGKILL');
+      }
       await opened.close();
       assert.deepEqual(calls, mode === 'expired' ? [] : ['status', 'verifyDeal', 'status']);
       process.stdout.write('passive readback checked\n');

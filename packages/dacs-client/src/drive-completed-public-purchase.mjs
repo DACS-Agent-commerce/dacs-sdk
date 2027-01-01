@@ -2,7 +2,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { OperationError } from './client-errors.mjs';
-import { refusedWithoutResult, routeEntries } from './dacs/delegated-commands.mjs';
+import { refusedWithoutResult, routeEntries, savedRefusalError } from './dacs/delegated-commands.mjs';
+import { decodeSignature } from './signatures.mjs';
 import { walletLane } from './wallet/wallet-lane.mjs';
 import { deepFreeze } from './util/deep-freeze.mjs';
 import { usesAgreementContext, OFFLINE_AGREEMENT_MODE, paymentPossibleUntil, sellerSessionEnd } from './dacs/protocol-purchases.mjs';
@@ -50,7 +51,12 @@ function checkInputs(input) {
   for (const key of ['handoffTokenFor', 'authorizePaidSend']) if (typeof input[key] !== 'function') invalid(key);
   if (exact(input, [...INPUTS, 'listingId'])) refuse('listing_unverified', 'a verified Listing is required');
   const keys = [...INPUTS, 'listing'];
+  const numbered = Object.hasOwn(input, 'purchaseNumber');
+  if (numbered) keys.push('purchaseNumber');
+  const purchaseNumber = numbered ? input.purchaseNumber : 1;
+  if (!Number.isSafeInteger(purchaseNumber) || purchaseNumber <= 0) invalid('purchaseNumber');
   if (!exact(input, keys)) invalid(Reflect.ownKeys(input).find(key => !keys.includes(key))?.toString() ?? 'listing');
+  return purchaseNumber;
 }
 
 function checkListing({ listing, sellerOrigin, protocolPurchases }) {
@@ -75,13 +81,14 @@ function checkTerms({ listing, chain, accountId }, operation, address) {
 }
 
 async function start(input) {
-  checkInputs(input);
+  const purchaseNumber = checkInputs(input);
   let address;
   try { address = normalizeDemosAddress((await input.wallet.getPublicAccount())?.address); }
   catch (error) { refuse('wallet_account_unavailable', 'the wallet has no public account', error); }
   checkListing(input);
   const { listing: { listingId, version, seller }, accountId, purchaseService: service } = input;
-  const idempotencyKey = sha256Hex(canonicalize(['dacs-completed-public-purchase/v1', accountId, address, listingId, version, seller]));
+  const idempotencyKey = sha256Hex(canonicalize(['dacs-completed-public-purchase/v1', accountId, address, listingId, version, seller,
+    ...(purchaseNumber === 1 ? [] : [purchaseNumber])]));
   const { operation, openPaidOrders } = await service.prepare({ accountId, listingId, version, seller, idempotencyKey,
     walletAddress: address, protocol: OFFLINE_AGREEMENT_MODE });
   checkTerms(input, operation, address);
@@ -99,7 +106,7 @@ async function start(input) {
   return { input, service, address, auth, current };
 }
 
-async function sign({ input }, message) {
+export async function sign({ input }, message) {
   if (!text(message)) refuse('bad_signature', 'the purchase has no message to sign');
   const answer = await input.wallet.request({ method: 'sign', params: [message] });
   const signature = answer?.data?.signature;
@@ -137,11 +144,13 @@ function receipt(protocol) {
   return value;
 }
 
+const twoSided = operation => operation.terms.protocol.partyCheck === 'two-sided';
+
 // A saved signature goes back through the same public step. The service owns the request bytes,
 // authenticated refusals and replay of an unfinished exchange.
 async function plan(session) {
   const { service, auth, address, current } = session;
-  let p = current.state.protocol;
+  let p = current.state.protocol, identityMessage = null;
   if (!p.sessionBegin?.claim || p.sessionBegin.refusal) {
     if (p.sessionDelegation || p.buyerBundle || p.planned) refuse('invalid_state', 'missing retained session claim');
     const begin = await service.agreementBeginRequest({ ...auth, address });
@@ -149,13 +158,17 @@ async function plan(session) {
     const buyerProofSignature = saved.body?.buyerProof.signature ?? await sign(session, begin.message);
     p = (await service.agreementBeginAccept({ ...auth, buyerProofSignature })).operation.state.protocol;
   }
-  if (!p.sessionDelegation?.signature) {
+  let delegationSignature = p.sessionDelegation?.signature;
+  if (!delegationSignature) {
     if (p.identity || p.challenge || p.buyerBundle) refuse('invalid_state', 'missing retained delegation');
     const { delegation } = await service.agreementIdentity({ ...auth, address });
-    const delegationSignature = await sign(session, delegation.message);
-    p = (await service.agreementDelegation({ ...auth, delegationSignature })).operation.state.protocol;
-  } else if (!p.identity || !p.challenge || p.sessionDelegation.bootstrapRefusal) {
-    p = (await service.agreementDelegation({ ...auth, delegationSignature: p.sessionDelegation.signature })).operation.state.protocol;
+    delegationSignature = await sign(session, delegation.message);
+  }
+  // An ordinary order may ask the wallet again for an unanswered identity signature; a two-sided order may not.
+  if (!p.identity || !p.challenge || p.sessionDelegation?.bootstrapRefusal) {
+    const given = await service.agreementDelegation({ ...auth, delegationSignature });
+    p = given.operation.state.protocol;
+    identityMessage = given.message;
   }
   const nonce = challengeOf(p);
   if (p.buyerBundle && p.buyerBundle.sessionNonce !== nonce) {
@@ -168,13 +181,26 @@ async function plan(session) {
   if (!text(saved) && (p.buyerBundle || p.sessionCommandCapability || p.contextChallenge || p.planned)) {
     refuse('bad_signature', 'missing retained identity presentation');
   }
-  const signature = saved ?? await sign(session, p.identity?.message);
+  if (!twoSided(current)) identityMessage = p.identity?.message;
+  else if (!text(saved) && !text(identityMessage)) refuse('identity_signature_unknown', 'the wallet was already asked for this identity signature and no answer was saved; cancel this purchase and start a new one');
+  const signature = saved ?? await sign(session, identityMessage);
   const refused = record => p.delegatedCommandHandoffs?.[record?.requestId]?.refusal;
   if (!p.contextChallenge?.answer || p.sessionDelegation.identityRefusal || refused(p.contextChallenge)) {
     p = (await service.agreementIdentityAccept({ ...auth, presentationSignature: signature })).operation.state.protocol;
   }
   if (!p.contextAcceptance?.resolved || refused(p.contextAcceptance)) {
     p = (await service.agreementContextAccept(auth)).operation.state.protocol;
+  }
+  if (twoSided(current)) {
+    if (typeof service.vetStep !== 'function') refuse('two_sided_check_off', 'The two-sided check is switched off.');
+    let result = await service.vetStep(auth);
+    if (result.message !== null) {
+      const answer = await sign(session, result.message);
+      result = await service.vetStep({ ...auth, signature: decodeSignature(answer) });
+    }
+    if (result.operation.status !== 'agreement_pending') refuse('purchase_not_open', 'The purchase has ended.');
+    p = result.operation.state.protocol;
+    if (!p.contextAcceptance?.resolved) p = (await service.agreementContextAccept(auth)).operation.state.protocol;
   }
   if (!p.contextAcceptance?.resolved) refuse('agreement_context_missing', 'the seller context is unresolved');
   return service.agreementPlan({ ...auth, signature });
@@ -198,9 +224,9 @@ async function submit(session) {
   return { operation: answer.operation, refs };
 }
 
-const ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 const lastAttempt = ({ state: { protocol: { attempts = [] } } }) => canonicalize([attempts.length, attempts.at(-1) ?? null]);
 
+const ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 // How long the seller may hold a request it did not finish.
 const SELLER_HOLD_MS = 5 * 60 * 1000;
 
@@ -224,10 +250,14 @@ function commitmentMissing(before, operation) {
   const [latest] = last?.step === 'commitment' ? routeEntries(protocol, DACS_SELLER_HTTP_PATHS.commitments) : [];
   const answer = latest?.[1].refusal;
   if (answer) {
-    const told = purchase + ' still has no seller commitment; the seller last answered ' + answer.status + (ERROR_CODE.test(answer.error) ? ' ' + answer.error : '');
-    if (!refusedWithoutResult(DACS_SELLER_HTTP_PATHS.commitments, answer)) refuse('commitment_required', told + ', which is final', last);
+    const error = twoSided(operation) ? savedRefusalError(answer) : null;
+    const attempt = error ? { ...last, code: error.code, reason: error.message } : last;
+    const status = error ? (error.details.status ?? 'with unknown status') : answer.status;
+    const showCode = error ? error.code === answer.error : ERROR_CODE.test(answer.error);
+    const told = purchase + ' still has no seller commitment; the seller last answered ' + status + (showCode ? ' ' + answer.error : '');
+    if (!refusedWithoutResult(DACS_SELLER_HTTP_PATHS.commitments, answer)) refuse('commitment_required', told + ', which is final', attempt);
     // An expired request is asked under a new ID at once; for a request the seller still holds, five minutes have to pass.
-    refuse('commitment_required', told + again(answer.status === 408 ? 'now' : 'after five minutes'), last);
+    refuse('commitment_required', told + again(answer.status === 408 ? 'now' : 'after five minutes'), attempt);
   }
   refuse('commitment_unverified', 'the seller commitment of ' + purchase + ' could not be read: the answer is missing or unclear, which is not a refusal by the seller' + again('after five minutes'), last);
 }
@@ -255,9 +285,13 @@ async function offer({ service, auth, address, input }, operation) {
   return service.approve({ ...auth, challengeId, signature });
 }
 
-async function requestPayment({ input, service, auth, current }, { payload, paymentFeeCeilingOs }) {
+export async function requestPayment({ input, service, auth, current }, { payload, paymentFeeCeilingOs }, reviewed) {
   if (typeof paymentFeeCeilingOs !== 'string' || !POSITIVE_OS_AMOUNT.test(paymentFeeCeilingOs)) {
     refuse('paid_send_not_authorized', 'the payment has no fee limit; this call sent no payment');
+  }
+  if (reviewed && (typeof reviewed.feeCapOs !== 'string' || !POSITIVE_OS_AMOUNT.test(reviewed.feeCapOs)
+    || BigInt(paymentFeeCeilingOs) > BigInt(reviewed.feeCapOs))) {
+    refuse('review_changed', 'Review changed. Check status.');
   }
   const request = deepFreeze({ method: 'sendTransaction', params: [payload] });
   bindRequestFeeCeiling(request, paymentFeeCeilingOs);
@@ -276,25 +310,60 @@ async function requestPayment({ input, service, auth, current }, { payload, paym
 async function send(session, handoff) {
   const { service, auth } = session;
   const answer = await requestPayment(session, handoff);
+  const deadline = performance.now() + PAYMENT_BUDGET_MS;
   const txHash = answer?.success === true && answer.data?.hash;
-  if (hash(txHash)) return { txHash, report: await service.reportWalletResult({ ...auth, txHash }) };
+  if (hash(txHash)) return { deadline, txHash, report: await service.reportWalletResult({ ...auth, txHash }) };
   const cause = answer?.error ?? new Error('the wallet returned no payment hash');
-  return { cause, report: await service.reportWalletResult({ ...auth, walletError: cause.message, walletErrorCode: cause.code }) };
+  return { deadline, cause, report: await service.reportWalletResult({ ...auth, walletError: cause.message, walletErrorCode: cause.code }) };
 }
 
 // A payment held back because a node gave no clear answer. The purchase stays approved and the next call goes on with it.
 const HELD_HANDOFF = ['listing_recheck_unavailable', 'network_identity_unverified'];
 
+const PAYMENT_BUDGET_MS = 240_000;
+const pendingEvidence = operation => operation?.state?.protocol?.stage === 'delivered-evidence-pending';
+
+async function recheckDelivery({ service, auth }, operation, deadline = performance.now() + PAYMENT_BUDGET_MS) {
+  let previous;
+  for (;;) {
+    if (pendingEvidence(operation)) {
+      const retryAt = operation.state.protocol.deliveredPending?.retryAt;
+      if (!Number.isSafeInteger(retryAt) || retryAt === previous) refuse('deliverable_unverified', 'delivery is pending verification');
+      previous = retryAt;
+      for (let wait = retryAt - Date.now(); wait > 0; wait = retryAt - Date.now()) {
+        if (wait >= deadline - performance.now()) refuse('deliverable_unverified', 'delivery is pending verification');
+        await new Promise(resolve => { setTimeout(resolve, wait); });
+      }
+      if (performance.now() >= deadline) refuse('deliverable_unverified', 'delivery is pending verification');
+    }
+    const result = await service.protocolRecheck(auth);
+    if (!pendingEvidence(result.operation)) return result;
+    operation = result.operation;
+  }
+}
+
 async function settle(session, operation) {
   const { input, service, auth } = session;
   const verify = () => service.verifyDeal({ accountId: input.accountId, ...auth });
-  if (operation.status === 'settled_verified') return { result: await verify() };
+  const paired = twoSided(operation);
+  if (operation.status === 'settled_verified') {
+    if (!paired) return { result: await verify() };
+    if (pendingEvidence(operation)) await recheckDelivery(session, operation);
+    let result = await verify();
+    // This check can be the first to take a saved payment to the seller. Wait for the payment record as after a new payment.
+    if (pendingEvidence(result.operation)) {
+      await recheckDelivery(session, result.operation);
+      result = await verify();
+    }
+    return { result };
+  }
   const handoff = await offer(session, operation);
   if (HELD_HANDOFF.includes(handoff?.refused)) refuse(handoff.refused, 'the node gave no clear answer, so no payment was handed out; call again to go on with this purchase');
   if (handoff?.refused === 'payment_time_too_short') refuse(handoff.refused, 'too little time is left for a payment of purchase ' + operation.id + ', so no payment was handed out and nothing was paid; cancel this purchase, then prepare a new one');
-  if (handoff?.refused === 'approval_scope_changed') refuse(handoff.refused, handoff.refusal);
+  if ((paired && handoff?.refused === 'pay_time_over') || handoff?.refused === 'approval_scope_changed') refuse(handoff.refused, handoff.refusal);
   const sent = handoff?.payload ? await send(session, handoff) : null;
-  const result = await service.protocolRecheck(auth);
+  const result = paired ? await recheckDelivery(session, sent?.report.operation ?? operation, sent?.deadline)
+    : await service.protocolRecheck(auth);
   const verification = result.verification ?? sent?.report.verification;
   if (!verification && result.operation.status === 'settled_verified') return { result: await verify(), sent };
   if (verification?.outcome !== 'verified' && READBACK.includes(result.operation.status)) {

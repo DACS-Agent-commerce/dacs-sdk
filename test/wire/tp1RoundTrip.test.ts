@@ -1,3 +1,4 @@
+import { expectedRevision, phaseOneWire } from "./revisionCases.js";
 import * as fixtureWire from "../../src/wire/index.js";
 import { fixtureBinder } from "./authorityFixture.js";
 import { journalFixture } from "./requestJournalFixture.js";
@@ -146,7 +147,7 @@ describe("TP-1 round trips (fresh keys, both directions)", () => {
     const answer = '{"status":"committed"}';
     const job = { listingPin: PIN, agreementHash: w.agreementHash, profile: w.buyerBinding.profile };
     const { payload, header } = await signWireRequest({ signer: w.buyer, binding: w.buyerBinding, local: RPC_A, path: "/dacs/v1/commitments", jobId: JOB, text, seller: w.seller.claim, job, now: NOW });
-    expect(payload.profile).toMatchObject({ id: "dacs-testnet-tp1", revision: "TP-1", base: "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20" });
+    expect(payload.profile).toMatchObject({ id: "dacs-testnet-tp1", revision: expectedRevision, ...(phaseOneWire ? { modules: fixtureWire.TESTNET_PROFILE_TP1.tuple } : {}), base: "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20" });
     const raw = (p: object, domain: string, signer: WireSigner) => Buffer.from(canonicalize({ payload: p, signature: Buffer.from(signer.sign(Buffer.from(`${domain}${canonicalize(p)}`)) as Uint8Array).toString("base64url") })).toString("base64url");
     const { revision: _r, ...preRevision } = payload.profile;
     const cases: Array<[string, object, string]> = [

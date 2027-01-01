@@ -14,7 +14,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSyn
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { canonicalize, contentHash, createFixedPriceAgreementSignatureContribution, createFixedPriceAgreementSigningPlan, deriveFixedPriceAgreement, ed25519Sign,
-  finalityCommitmentAddress, finalizeFixedPriceAgreementContributions, listingAddress, logicalToStorageProgramName, privateKeyFromSeed, sha256Hex } from '@kynesyslabs/dacs';
+  finalityCommitmentAddress, finalizeFixedPriceAgreementContributions, listingAddress, logicalToStorageProgramName, privateKeyFromSeed, sha256Hex, signedBytes } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS, TP1_APPROVED_IDENTITY_RECORD as RECORD } from '@kynesyslabs/dacs/wire';
 import { ENDPOINT, FIXTURE_MNEMONIC, T0, blockAfterPayments, jsonResponse, ok, setPurchaseAdmission, spyTransactionSignatures } from './seller-node-wallet-world.mjs';
 import { nativeSendEdits, nodeSearchRow, nodeStorageAnswer, nodeTransactionAnswer, signedCreateContent } from '../../../../test/helpers/node-transaction-answer.mjs';
@@ -41,7 +41,7 @@ const { deriveWalletIdentity } = await import('../../src/cli/node-identity.mjs')
 const { publishListingStage, readListingPublication } = await import('../../src/cli/listing-publication-record.mjs');
 const { createSellerCapabilityFactory } = await import('../../src/cli/seller-composition.mjs');
 const { createSellerEnrollmentSource } = await import('../../src/cli/seller-enrollment-source.mjs');
-const { attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle, listingSigningMessage } = await import('../../src/dacs/listing.mjs');
+const { attachIdentityPresentation, buildUnsignedIdentityBundle, rebuildListingDraft } = await import('../../src/dacs/listing.mjs');
 const { NATIVE_PAYMENT_EVIDENCE } = await import('../../src/dacs/native-payment-evidence-consumer.mjs');
 const { contributionVerifier } = await import('../../src/dacs/purchase-protocol.mjs');
 const { buildStorageProgramCreatePayload, deriveStorageAddress } = await import('../../src/dacs/wallet-transactions.mjs');
@@ -93,13 +93,13 @@ async function fixtureSigner() {
   return { claim: identity.claim, address: identity.address, signBytes: (bytes) => Buffer.from(ed25519Sign(bytes, privateKey)) };
 }
 
-// The seller's signed Listing for seller.json's terms, valid around T0.
-function purchaseListing(config, signer) {
-  const unsigned = buildUnsignedIdentityBundle({ address: signer.address, presentedAt: T0 - PRESENTATION_LEAD_MS, sessionSeed: `dacs-seller-listing:${LISTING_ID}:1` });
+// The seller's signed Listing for seller.json's terms, valid around T0; with `sessionNonce` its identity carries it, which a start accepts.
+function purchaseListing(config, signer, { claims, sessionNonce }) {
+  const unsigned = buildUnsignedIdentityBundle({ address: signer.address, claims, presentedAt: T0 - PRESENTATION_LEAD_MS, sessionNonce });
   const identityBundle = attachIdentityPresentation(unsigned, signer.signBytes(Buffer.from(unsigned.message)).toString('base64url'));
   const terms = listingTermsFromConfig(config, signer.claim, 1);
-  const draft = buildListingDraft({ ...terms, identityBundle, listingVersion: 1, notBefore: T0 - LISTING_LEAD_MS, notAfter: T0 + LISTING_LIFETIME_MS });
-  return attachListingSignature(draft, signer.signBytes(Buffer.from(listingSigningMessage(draft))).toString('base64url'));
+  const draft = rebuildListingDraft({ ...terms, identityBundle, listingVersion: 1, notBefore: T0 - LISTING_LEAD_MS, notAfter: T0 + LISTING_LIFETIME_MS });
+  return { ...structuredClone(draft), signature: { algorithm: 'ed25519', signer: signer.claim, value: signer.signBytes(signedBytes('dacs-listing:v1:', contentHash(draft))).toString('base64url') } };
 }
 
 // Puts `listing`'s CREATE, signed by `signer` and recording `binding`, on `node` as a TP-1 node holds it once confirmed in block 1.
@@ -303,11 +303,13 @@ function answerAsks(world) {
  * The Listing's CREATE records `listingBinding`: by default a binding that shares only the chain tuple with the started session,
  * or, as a seller that published over the same node connection, that session's exact transport binding.
  * `stewardTag` names the rail steward, so that hosts started in two processes pin the same rail; by default each world has its own.
+ * With `listingSessionNonce`, the published Listing's identity carries that session nonce.
+ * `claims` are the credentials the Listing shows beside the seller's own claim.
  * With `network` (test/kit-client/own-network-world.mjs) the seller runs on that private network without this world's stand-ins: it
  * publishes its Listing with its own command, reads that network's evidence, and the world makes no buyer driver of its own.
  * The test file registers installFactoryStandIns() before this module loads.
  */
-export async function purchaseWorld(t, { config: change = (config) => config, onSigned, onInnerSign, dataDirectory: reopened = null, keepChain = reopened !== null, listingBinding = LISTING_BINDING, stewardTag, deployment = null, network = null } = {}) {
+export async function purchaseWorld(t, { config: change = (config) => config, onSigned, onInnerSign, deployment = null, dataDirectory: reopened = null, keepChain = reopened !== null, listingBinding = LISTING_BINDING, stewardTag, listingSessionNonce, network = null, claims = [] } = {}) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   const { dataDirectory, config } = reopened === null ? await (network?.initialize ?? newDataDirectory)(t, change) : { dataDirectory: reopened, config: JSON.parse(readFileSync(join(reopened, SELLER_CONFIG_FILE), 'utf8')) };
@@ -316,7 +318,7 @@ export async function purchaseWorld(t, { config: change = (config) => config, on
   const { node } = startCliFixtureNode(t, keepChain ? { stateFile: chainFile } : {});
   const signer = await fixtureSigner();
   network?.install(node);
-  const listing = network ? await network.publish({ dataDirectory, identity: fixtureIdentity, fetchImpl: node.fetch }) : purchaseListing(config, signer);
+  const listing = network ? await network.publish({ dataDirectory, identity: fixtureIdentity, sellerClaim: signer.claim, fetchImpl: node.fetch }) : purchaseListing(config, signer, { claims, sessionNonce: listingSessionNonce });
   const listingProgram = network ? null : publishListing(node, listing, signer, listingBinding);
   const stage5 = reopened === null && !network ? await publishListingStage(dataDirectory, LISTING_ID, 5, await adoptedStageFields(node, listing))
     : (await readListingPublication(dataDirectory, LISTING_ID)).find((record) => record.stage === 5);

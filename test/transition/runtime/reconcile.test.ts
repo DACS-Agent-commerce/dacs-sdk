@@ -590,7 +590,7 @@ test("the runtime import graph reaches only offline evidence readers and pure ut
     /^test\/(runtime\/src\/pilot\/reconcile|adapters\/legacy\/client-(purchase|wallet)-v1\/read)\.ts$/,
     /^test\/contracts\/src\/recovery\/v1\/((encode|decode)\.ts|transitions\.json)$/,
     /^test\/transition\/demos\/packet\.ts$/,
-    /^src\/(artifacts\/signaturePredicates|canonical\/(snapshot|jcs|combining|combiningData|retainedNfc)|errors|internal\/(deepFreeze|isRecord|schema))\.ts$/,
+    /^src\/(artifacts\/signaturePredicates|canonical\/(snapshot|jcs|combining|combiningData|retainedNfc)|errors|internal\/(deepFreeze|isRecord|schema)|wire\/revision)\.ts$/,
   ];
   assert.deepEqual(imports.filter(file => !offline.some(pattern => pattern.test(file))), []);
 });

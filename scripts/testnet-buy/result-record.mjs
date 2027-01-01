@@ -7,6 +7,7 @@ import { isPurchaseOperationId } from '@kynesyslabs/dacs-client';
 const FORMAT = 'dacs-testnet-buy-result/v1';
 const RECORD_MAX_BYTES = 65_536;
 const CODE_TOKEN = /^[a-z][a-z0-9_-]{0,63}$/;
+const KNOWN_UPPER_CODES = new Set(['ADMISSION-NOT-LISTED']);
 const UNKNOWN_CODE = 'unknown_error';
 const TRANSACTION_HASH = /^[0-9a-f]{64}$/;
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -34,8 +35,8 @@ function known(values, value, name) {
   return value;
 }
 
-// An absent code stays absent; a present one that is not a code token becomes `unknown_error`.
-const codeField = (key, value) => (value === undefined ? {} : { [key]: typeof value === 'string' && CODE_TOKEN.test(value) ? value : UNKNOWN_CODE });
+// An absent code stays absent; a present one that is not a code token (or known uppercase code) becomes `unknown_error`.
+const codeField = (key, value) => (value === undefined ? {} : { [key]: typeof value === 'string' && (CODE_TOKEN.test(value) || KNOWN_UPPER_CODES.has(value)) ? value : UNKNOWN_CODE });
 const codesOf = (entry) => ({ ...codeField('code', entry?.code), ...codeField('causeCode', entry?.causeCode) });
 
 function listOf(value, name, entryOf) {
@@ -99,7 +100,8 @@ function buildRecord(record) {
  * writeResultRecord(handle, record) writes the run's result as one UTF-8 JSON line to a `node:fs/promises` FileHandle
  * and syncs it. The line is built fresh from the allowlisted fields of `record` only; `code`, `causeCode` and `closeCode` that are
  * not code tokens are written as `unknown_error`, and an unknown outcome carries the fixed readback action except for
- * `token_window_elapsed`, where this version can no longer read the purchase. Under a
+ * `token_window_elapsed`, which can omit that action. Passive readback has ended, but a
+ * matching buy can still resume a handed-out payment from the same state directory. Under a
  * rig profile the line also carries the profile's stamp, `networkProfile`. Throws TypeError `result_record_invalid`, before
  * any write, for a value outside the format or a line over 65,536 bytes, and Error `result_record_written` when this handle
  * was already written to.

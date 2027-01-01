@@ -10,15 +10,12 @@ import { walletLane } from '../../packages/dacs-client/src/wallet/wallet-lane.mj
 import { classifyStepError } from './limits.mjs';
 import { CONTINUE_SAME_COMMAND_ACTION, UNKNOWN_OUTCOME_ACTION } from './result-record.mjs';
 import { HOST_STOP_SUSPENSION_CAUSES, PAID_PURCHASE_STATUSES, hasNonHostSuspension, paymentPending, resumableHostSuspensionId } from './resume.mjs';
+import { COMMIT_WAIT_DEADLINE_MS, TOKEN_WINDOW_MS } from './windows.mjs';
+
+export { COMMIT_WAIT_DEADLINE_MS, TOKEN_WINDOW_MS };
 
 /** READBACK_DEADLINE_MS bounds one whole readback: 5 minutes, or less when the run's token window ends sooner. */
 export const READBACK_DEADLINE_MS = 300_000;
-
-/** TOKEN_WINDOW_MS bounds every token-authenticated call: 14 minutes from the monotonic reading before `prepare`. */
-export const TOKEN_WINDOW_MS = 840_000;
-
-/** COMMIT_WAIT_DEADLINE_MS bounds waiting for the seller's commitment: 5 minutes, capped by the token window. */
-export const COMMIT_WAIT_DEADLINE_MS = 300_000;
 
 /** COMMIT_WAIT_INTERVAL_MS spaces commitment rechecks by the delegated reask gap (5 seconds). */
 export const COMMIT_WAIT_INTERVAL_MS = 5_000;
@@ -36,7 +33,7 @@ const POLL_INTERVAL_MS = 2_000;
  * READBACK_PASSIVE_METHODS names every function member of the client's passive-only purchase service. readbackPurchase
  * refuses a service with any other function member, so a service that can write or pay is never read back through.
  */
-export const READBACK_PASSIVE_METHODS = Object.freeze(['status', 'portalOperation', 'portalEvidence', 'verifyDeal', 'planRunning', 'nativePaymentLaneRead', 'verifyDealPassive']);
+export const READBACK_PASSIVE_METHODS = Object.freeze(['status', 'portalOperation', 'portalEvidence', 'verifyDeal', 'planRunning', 'nativePaymentLaneRead', 'verifyDealPassive', 'readApprovalPrompt', 'readSavedDelivery']);
 
 const DEADLINE_CAUSE = 'readback_deadline';
 const DEADLINE = Symbol('readback deadline');
@@ -135,7 +132,7 @@ export const PURCHASE_STEPS = Object.freeze([
   Object.freeze({ status: 'payment_handoff', stage: 'seller-committed', completed: 'approve', next: 'paymentHandoff' }),
   Object.freeze({ status: 'broadcast_reported', stage: ['seller-committed', 'payment-observed', 'payment-evidenced',
     'native-payment-evidence-held', 'delivery-ready', 'delivered'], completed: ['reportWalletResult', 'verify-deal-poll'], next: 'poll' }),
-  Object.freeze({ status: 'settled_verified', stage: ['seller-committed', 'payment-observed', 'payment-evidenced', 'native-payment-evidence-held'],
+  Object.freeze({ status: 'settled_verified', stage: ['seller-committed', 'payment-observed', 'payment-evidenced', 'native-payment-evidence-held', 'delivered-evidence-pending'],
     completed: ['reportWalletResult', 'verify-deal-poll'], next: 'poll' }),
   Object.freeze({ status: 'settled_verified', stage: ['delivery-ready', 'delivered'], completed: ['reportWalletResult', 'verify-deal-poll'], next: 'success' }),
   Object.freeze({ status: '*', stage: 'bootstrap-failed', completed: '*', next: 'bootstrapFailed' }),
@@ -158,6 +155,22 @@ export function resolveNextStep(operation, completedStep) {
   const status = operation?.status, stage = operation?.state?.protocol?.stage;
   return PURCHASE_STEPS.find((row) => cellMatches(status, row.status) && cellMatches(stage, row.stage)
     && cellMatches(completedStep, row.completed))?.next ?? null;
+}
+
+export async function driveTwoSidedVetStep({ operation, operationId, token, vetStep, sign }) {
+  if (operation?.terms?.protocol?.partyCheck !== 'two-sided') return operation;
+  const asked = await vetStep({ operationId, token });
+  if (asked?.message == null) return asked?.operation ?? operation;
+  const signature = await sign(asked.message);
+  // An absent answer would ask for the message again. Only the service can submit decoded bytes.
+  if (typeof signature !== 'string') throw refusalError('bad_signature', 'the wallet did not return a Vet signature');
+  const done = await vetStep({ operationId, token, signature });
+  return done?.operation ?? operation;
+}
+
+function twoSidedContextOpen(operation) {
+  const context = operation?.state?.protocol?.contextAcceptance;
+  return operation?.terms?.protocol?.partyCheck === 'two-sided' && Boolean(context) && !context.resolved;
 }
 
 const refusalError = (code, message, options) => Object.assign(new Error(message, options), { code });
@@ -410,8 +423,10 @@ async function drivePurchase({ buyer, paymentGuard, passiveReadback, latch, reco
   const stepOf = (step) => record.step(step, 'ok');
   const refuseStep = (step, error) => {
     if (error?.code === 'token_window_elapsed' || error?.code === 'active_verification_deadline') {
-      record.step(step, 'incomplete', error.code);
-      lastCodes = { code: error.code, ...(maySent ? { action: UNKNOWN_OUTCOME_ACTION } : {}) };
+      const code = error.code === 'token_window_elapsed' && operation?.state?.protocol?.stage === 'delivered-evidence-pending'
+        ? 'delivered_evidence_pending' : error.code;
+      record.step(step, 'incomplete', code);
+      lastCodes = { code, ...(maySent ? { action: UNKNOWN_OUTCOME_ACTION } : {}) };
       latch.stop('unknown-outcome');
       return;
     }
@@ -714,6 +729,7 @@ async function drivePurchase({ buyer, paymentGuard, passiveReadback, latch, reco
           stepOf('agreement-delegation'); completed = 'agreementDelegation';
         } else if (next === 'agreementIdentityAccept') {
           currentStep = 'agreement-identity-accept';
+          if (operation.terms.protocol?.partyCheck === 'two-sided' && presentationSignature == null && !identityMessage) throw refusalError('identity_signature_unknown', 'The identity signature is not available. Check the purchase before continuing.');
           presentationSignature = presentationSignature ?? await sign(identityMessage);
           const answer = await activeCall(() => buyer.service.agreementIdentityAccept({ operationId, token, presentationSignature }));
           operation = answer.operation;
@@ -722,10 +738,26 @@ async function drivePurchase({ buyer, paymentGuard, passiveReadback, latch, reco
           currentStep = 'agreement-context-accept';
           const answer = await acceptContext();
           if (latch.stopped()) break;
-          operation = answer.operation;
+          operation = await driveTwoSidedVetStep({ operation: answer.operation, operationId, token, sign,
+            vetStep: (input) => activeCall(() => buyer.service.vetStep(input)) });
+          // The seller's answer waited for the buyer's signed check. Ask for that same saved command once more.
+          if (twoSidedContextOpen(operation)) {
+            const again = await acceptContext({ checkSaved: false });
+            if (latch.stopped()) break;
+            operation = again.operation;
+          }
+          if (twoSidedContextOpen(operation)) {
+            record.step('agreement-context-accept', 'incomplete', 'agreement_context_missing');
+            lastCodes = { code: 'agreement_context_missing' };
+            latch.stop('unknown-outcome');
+            break;
+          }
           stepOf('agreement-context-accept'); completed = 'agreementContextAccept';
         } else if (next === 'agreementPlan') {
           currentStep = 'agreement-plan';
+          // A run that stopped here may have left the buyer's own check record unread. With both checks saved this asks and signs nothing.
+          if (resumed) operation = await driveTwoSidedVetStep({ operation, operationId, token, sign,
+            vetStep: (input) => activeCall(() => buyer.service.vetStep(input)) });
           // The client checks that the plan's presentation is the one the identity accept saved.
           const answer = await activeCall(() => buyer.service.agreementPlan({ operationId, token, signature: presentationSignature }));
           operation = answer.operation;
@@ -762,7 +794,11 @@ async function drivePurchase({ buyer, paymentGuard, passiveReadback, latch, reco
           // Bind the one-time request before the wallet can call the key, even if signing times out.
           const { network, domain, buyer: payer } = operation.terms;
           const key = walletLane({ network, chainIdentity: domain.chainIdentity, address: payer.wallet });
-          await activeCall(() => buyer.service.nativePaymentLane({ operationId, token, key }));
+          const guard = await activeCall(() => buyer.service.nativePaymentLane({ operationId, token, key }));
+          if (operation.terms.protocol?.partyCheck === 'two-sided') {
+            if (guard?.record?.stage !== 'broadcast-accepted') throw refusalError('outcome_unknown', 'the wallet guard could not be confirmed');
+            assertActive();
+          }
           maySent = true;
           let sent;
           try {
@@ -816,9 +852,9 @@ async function drivePurchase({ buyer, paymentGuard, passiveReadback, latch, reco
   }
 
   // The client may have sent the same command several times within one call. Count the gap from its last saved send.
-  async function acceptContext() {
+  async function acceptContext({ checkSaved = true } = {}) {
     const read = async () => (await activeCall(() => buyer.service.status(selection.accountId, operationId, token))).operation;
-    const waiting = resumed ? undecidedContext(operation, operationId) : operation.state.protocol.contextAcceptance;
+    const waiting = checkSaved && (resumed ? undecidedContext(operation, operationId) : operation.state.protocol.contextAcceptance);
     let pending = waiting ? stillUndecided() : null;
     let previous, until = Infinity;
     while (!latch.stopped()) {
@@ -955,7 +991,7 @@ async function drivePurchase({ buyer, paymentGuard, passiveReadback, latch, reco
           if (latch.stopped() && latch.reason() !== 'unknown-outcome') return false;
           lastCodes = { code: 'token_window_elapsed', action: UNKNOWN_OUTCOME_ACTION };
         }
-        record.step('verify-deal-poll', 'incomplete', 'token_window_elapsed');
+        record.step('verify-deal-poll', 'incomplete', operation?.state?.protocol?.stage === 'delivered-evidence-pending' ? 'delivered_evidence_pending' : 'token_window_elapsed');
         latch.stop('unknown-outcome');
         return false;
       }

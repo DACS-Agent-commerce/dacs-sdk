@@ -75,7 +75,7 @@ export function mayUseReadyAnswer(protocol, error) {
 
 export async function reportLate(pipe, payload, timeoutMs, selected, options, retry) {
   const { now, minimum, admit, remember, rebase, paymentOpen } = options;
-  const { holder, client, failures } = pipe, p = holder.get().state.protocol;
+  const { holder, client, failures } = pipe, operation = holder.get(), p = operation.state.protocol;
   const deadline = retry?.deadline ?? performance.now() + timeoutMs;
   let firstAsk = !retry;
   const exhausted = retry?.error ?? stillUndecided();
@@ -92,7 +92,7 @@ export async function reportLate(pipe, payload, timeoutMs, selected, options, re
       if (error?.details?.undecided || error?.details?.unsignedStatus === 429) pause(lookup);
       throw error;
     }
-    const answer = answeredHandoffEntry({ ...entry, refusal: undefined }, sent.request, sent.bodyBytes, sent.status);
+    const answer = answeredHandoffEntry({ ...entry, refusal: undefined }, sent.request, sent.bodyBytes, sent.status, operation);
     // A late answer may be the first evidence hold. Its command keeps the original handoff.
     if (answer.refusal?.status === 429 || (!lookup && heldEvidence(answer) && !heldEvidence(entry))) pause(lookup);
     return answer;
@@ -105,18 +105,18 @@ export async function reportLate(pipe, payload, timeoutMs, selected, options, re
   }
   const first = selected === null ? null : p.delegatedCommandHandoffs[selected].reaskOf ?? selected;
   const held = first && reaskHeldBack(p, first, time);
-  if (held && heldEvidence(held)) return savedAnswer(held);
+  if (held && heldEvidence(held)) return savedAnswer(held, operation);
   assertLatePaymentDue(p, payload, time);
   let found;
   if (selected !== null) {
-    if (held) return savedAnswer(held);
+    if (held) return savedAnswer(held, operation);
     if (!(p.paymentProgress?.lateAfterLookup && p.paymentProgress.requestId === selected)) {
-      found = await readPaymentBack(p, payload, ask, exhausted);
+      found = await readPaymentBack(p, payload, ask, exhausted, operation);
       if (found && !paymentOpen(found)) return found;
     }
   } else selected = admit();
   const entry = holder.get().state.protocol.delegatedCommandHandoffs[selected];
-  try { return savedAnswer(await ask(entry, savedCommandBody(entry), false)); }
+  try { return savedAnswer(await ask(entry, savedCommandBody(entry), false), operation); }
   catch (error) {
     if (mayUseReadyAnswer(p, error) && found?.delivery?.status === 'delivery-ready' && found.delivery.evidencePublication === 'held-readback-only'
       && found.signedProjection) return found;
@@ -142,12 +142,12 @@ const lookupWithoutResult = (error) => error?.code === 'peer_request_replayed'
   || (error?.details?.status === 409 && refusedWithoutResult(payments, { status: 409, error: error.code }));
 
 // Missing commands and refusals without a result leave the search open. Invalid proofs fail it.
-async function readPaymentBack(p, payload, ask, exhausted) {
+async function readPaymentBack(p, payload, ask, exhausted, operation) {
   let unknown;
   for (const { entry, body } of matching(p, payload)) {
     try {
       const read = await ask(entry, body, true);
-      if (!refusedResumeScope(p, read)) return savedAnswer(read);
+      if (!refusedResumeScope(p, read)) return savedAnswer(read, operation);
     } catch (error) {
       if (error === exhausted) throw error;
       if (error?.code !== 'seller_command_answer_invalid' && !lookupWithoutResult(error)) throw error;

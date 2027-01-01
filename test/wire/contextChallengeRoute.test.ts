@@ -1,3 +1,4 @@
+import { phaseOneWire } from "./revisionCases.js";
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { canonicalize } from "../../src/canonical/index.js";
@@ -20,8 +21,12 @@ const CHALLENGE_LIFETIME_MS = 600_000;
 const REQUEST_LIFETIME_MS = 20_000;
 const MAX_HEADER_LENGTH = 4096;
 // K2-PRE-3 and K1-S2.
-const SIGNING_BYTES_SHA256 = "502ef2d39ef3d639b5f44c5857fef4f0775dfca83abb32408241b8369fde8521";
-const REQUEST_HASH = "e71970e3ebee24cef8f45eea8cb165ce541bb0bf63bb1c1c426c9525982d9caa";
+const SIGNING_BYTES_SHA256 = phaseOneWire
+  ? "3a7a147c77cb137c879fe0cc5288be69f43ca9feaa078522b6ce85921f3c1faa"
+  : "502ef2d39ef3d639b5f44c5857fef4f0775dfca83abb32408241b8369fde8521";
+const REQUEST_HASH = phaseOneWire
+  ? "5d52f9ba76e08e2039fcac4862ae3d4a7788865afeb3a2e650a5d7eaa5c61abd"
+  : "e71970e3ebee24cef8f45eea8cb165ce541bb0bf63bb1c1c426c9525982d9caa";
 const SCOPE_HASH = "8c4ebffd96aefd253af196f2ca782863951c19f7edd08baa27f8248455027a5f";
 const REQUEST_NONCE = Buffer.alloc(16, 0x63).toString("base64url");
 
@@ -47,7 +52,8 @@ const refuses = async (fn: () => unknown, code: string, status: number) => {
 /** A binding whose trusted reader records every authority scope. */
 async function countingBinding() {
   const record = w.TP1_APPROVED_IDENTITY_RECORD;
-  const profile = { id: w.TP1_PROFILE_ID, revision: w.TP1_PROFILE_REVISION, base: w.TP1_BASE_REVISION, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion };
+  const profile = { id: w.TP1_PROFILE_ID, revision: w.TP1_PROFILE_REVISION, base: w.TP1_BASE_REVISION, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion,
+    ...(phaseOneWire ? { recordWrites: w.TESTNET_PROFILE_TP1.recordWrites } : {}) };
   const scopes: w.Tp1AuthorityScope[] = [];
   const readAuthority: w.Tp1AuthorityReader = (scope) => {
     scopes.push(scope);
@@ -98,7 +104,8 @@ describe("A22 the context challenge route", () => {
     expect(w.DACS_SELLER_HTTP_ROUTES.filter((r) => w.isReadRoute(r.path)).map((r) => r.path)).toEqual(["/dacs/v1/agreements/state", "/dacs/v1/bundles/buyer-copy"]);
   });
 
-  it("A22 the challenge request's signing bytes and request hash equal K2-PRE-3's target", async () => {
+  it(phaseOneWire ? "the challenge request has the declared signing bytes and request hash"
+    : "A22 the challenge request's signing bytes and request hash equal K2-PRE-3's target", async () => {
     const binding = await bindTp1Fixture({ record: w.TP1_APPROVED_IDENTITY_RECORD, local: LOCAL });
     const payload = requestPayload(binding, CHALLENGE, challengeBody, SCOPE_HASH);
     expect(sha256(canonicalize(challengeScope))).toBe(SCOPE_HASH);

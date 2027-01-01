@@ -185,7 +185,7 @@ export function evidenceConfirmation({ db, locked, now }, { txHash: hash, waitRe
         if (!valid(lastAt)) throw conflict();
         save(db, hash, { count: 0, lastAt, code: null });
         return { answer, first: false };
-      }, immediate);
+      }, immediate, undefined, invoked);
     } catch (error) {
       // Nothing was asked, so the first time is not needed. When this fails too it costs one gap.
       if (opened && !invoked()) await transaction(() => { check(); putBack(); }).catch(() => {});

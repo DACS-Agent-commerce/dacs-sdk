@@ -125,7 +125,7 @@ export async function buyerWithBalance(t, encoding) {
   const answers = { getAddressInfo: () => ({ balance: node.balance }), getNetworkParameters: () => ({ networkFee: 1, rpcFee: 1, additionalFee: 0 }) };
   const source = fakeNode({ answer: ({ message }) => answers[message]?.() }), { getAddressBalance, getTransactionFees } = source.reader();
   const { db, ops, coordinates, store, protocol, accountId, wallet } = world;
-  const service = createPurchaseService({ db, ops, coordinates, store, protocol, chain: Object.assign(world.chain, { getAddressBalance, getTransactionFees }),
+  const service = createPurchaseService({ paymentInclusionMarginMs: 180_000, db, ops, coordinates, store, protocol, chain: Object.assign(world.chain, { getAddressBalance, getTransactionFees }),
     accounts: { listWallets: () => [{ address: wallet.address }] }, verifier: listedOnNode(seller, NOW), challenges: {}, purposes: { APPROVE_PURCHASE: 'TEST' },
     config: { demAmountEncoding: encoding, publicOrigin: 'https://portal.example.invalid' }, now: () => NOW, feeCeilingOs: '18000000000' });
   return { node, balanceReads: () => source.requests.filter((message) => message === 'getAddressInfo').length,

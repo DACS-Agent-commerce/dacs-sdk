@@ -22,9 +22,9 @@ function statusBody(status, body) {
  * `/status` (no query, trailing slash, case variant or encoded alias). `answer(path)` resolves `{ status, bytes }`: discovery 200 with
  * the publisher's bytes; `/health` 200 `{"serving":true}`, which reads no readiness; `/ready` 200 when ready, else 503, with
  * `{ ready, causes }`; `/status` 200 with `{ ready, causes, listingPin, discovery }`, `discovery` being the cached document's times or
- * null. It throws the publisher's refusal, or SellerTransportError `seller_status_too_large` 500 for a body over 1 KiB.
+ * null. A delegated host includes nextStartFreeInMs when available. It throws the publisher's refusal, or SellerTransportError `seller_status_too_large` 500 for a body over 1 KiB.
  */
-export function createPublicRoutes({ readiness, discovery, listingPin }) {
+export function createPublicRoutes({ readiness, discovery, listingPin, nextStartFreeInMs }) {
   return Object.freeze({
     serves: (path) => PATHS.has(path),
     async answer(path) {
@@ -32,7 +32,9 @@ export function createPublicRoutes({ readiness, discovery, listingPin }) {
       if (path === HEALTH_PATH) return statusBody(200, { serving: true });
       const { ready, causes } = readiness.current();
       if (path === READY_PATH) return statusBody(ready ? 200 : 503, { ready, causes });
-      return statusBody(200, { ready, causes, listingPin, discovery: discovery.times() });
+      const status = { ready, causes, listingPin, discovery: discovery.times() };
+      try { status.nextStartFreeInMs = nextStartFreeInMs?.(); } catch { /* The hint is optional. */ }
+      return statusBody(200, status);
     },
   });
 }

@@ -1,3 +1,4 @@
+import { isNfc } from "./combining.js";
 import { DacsError } from "../errors.js";
 import { requireCanonicalJobId } from "../negotiate/jobId.js";
 import { sha256Hex } from "./hash.js";
@@ -74,7 +75,7 @@ export function decodeAddressSegment(segment: string): string {
 function requireStructuralSegment(value: string, label: string): void {
   if (
     value.length === 0 ||
-    value.normalize("NFC") !== value ||
+    !isNfc(value) ||
     /[:?&=%\s\u0000-\u001f\u007f]/.test(value)
   ) {
     throw new DacsError(`${label} must be a non-empty canonical structural segment`);
@@ -84,7 +85,7 @@ function requireStructuralSegment(value: string, label: string): void {
 function requireVariableSegment(value: string, label: string): void {
   if (
     value.length === 0 ||
-    value.normalize("NFC") !== value ||
+    !isNfc(value) ||
     /[\s\u0000-\u001f\u007f]/.test(value)
   ) {
     throw new DacsError(`${label} must be non-empty canonical text`);

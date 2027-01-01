@@ -19,12 +19,7 @@ import {
   rawPublicKey,
 } from "../crypto/index.js";
 import { DacsError, SubstrateError } from "../errors.js";
-import {
-  decodeDemosCommittedInclusion,
-  isNonNegativeBlockNumber,
-  readableDemosFailure,
-  readableDemosUnknown,
-} from "../internal/demosTransactionStatus.js";
+import { isNonNegativeBlockNumber } from "../internal/demosTransactionStatus.js";
 import {
   readActiveDemosNetworkInfo,
   SIGNATURE_DOMAIN_REQUIRED,
@@ -55,10 +50,17 @@ import {
   readDemosWriteFunds,
   verifyDemosSignedWriteOs,
 } from "./demosWriteOsDenomination.js";
+import {
+  demosNonNegativeInteger,
+  demosRowAnswer,
+  demosStatusAnswer,
+  isDemosTransportFailure,
+  type DemosRowAnswer,
+  type DemosStatusAnswer,
+} from "./demosNodeAnswers.js";
 import { demosSignedMessage, withSignedReferenceBlock } from "./demosSignedContent.js";
 import { StorageWriteFateError } from "./storageWriteFate.js";
 import { hasWriteFailureProof, proveWriteFailure, saveWriteFailure } from "./demosWriteFailure.js";
-import { decodeDemosUnknownTransactionStatus } from "./demosTransactionStatus.js";
 import {
   compareTransactionWithKeptWrite,
   failedStorageWriteMismatchReason,
@@ -96,12 +98,16 @@ import type {
   SubstrateAdapter,
 } from "./SubstrateAdapter.js";
 import type { AnchorHistoryPageFetcher } from "../discovery/scanner.js";
+import { isDemosWriteLeaseLost } from "./demosWriteJournal.js";
 import type {
   DemosWriteJournal,
   DemosWriteJournalLease,
   DemosWriteJournalRecord,
   DemosWriteStage,
 } from "./demosWriteJournal.js";
+
+export { demosNonNegativeInteger, demosRowAnswer, demosStatusAnswer };
+export type { DemosRowAnswer, DemosStatusAnswer };
 
 /**
  * Address-derivation salt. EMPTY per the observed on-chain convention:
@@ -140,17 +146,6 @@ export interface DemosAnchorReceiptLookup {
   contentHash: string;
   /** Protocol ClaimRef or native Ed25519 address expected to own the write. */
   writer: string;
-}
-
-function demosNonNegativeInteger(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
-    return value;
-  }
-  if (typeof value !== "string" || !/^(0|[1-9][0-9]*)$/.test(value)) {
-    return undefined;
-  }
-  const parsed = Number(value);
-  return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
 function stableAdapterConfigValue(
@@ -335,6 +330,43 @@ type BroadcastObservation =
 // key so the same wallet used on different networks does not block itself.
 const walletWriteTails = new Map<string, Promise<void>>();
 
+// The wallets whose current write is held, and the callers that count their time behind it.
+const heldWallets = new Set<string>();
+const heldWalletLimits = new Map<string, Set<(held: boolean) => void>>();
+
+function setWalletHeld(key: string, held: boolean): void {
+  if (held) heldWallets.add(key);
+  else heldWallets.delete(key);
+  for (const count of heldWalletLimits.get(key) ?? []) count(held);
+}
+
+/** Wait for `turn`, but at most `ms` behind a held write of the wallet. Time behind other writes does not count. */
+function withinHeldLimit(
+  key: string,
+  turn: Promise<void>,
+  ms: number,
+  expired: () => Error,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const limits = heldWalletLimits.get(key) ?? new Set();
+    heldWalletLimits.set(key, limits);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const count = (held: boolean) => {
+      clearTimeout(timer);
+      if (held) timer = setTimeout(() => finish(() => reject(expired())), ms);
+    };
+    const finish = (settle: () => void) => {
+      clearTimeout(timer);
+      limits.delete(count);
+      if (limits.size === 0 && heldWalletLimits.get(key) === limits) heldWalletLimits.delete(key);
+      settle();
+    };
+    limits.add(count);
+    count(heldWallets.has(key));
+    turn.then(() => finish(resolve), (error) => finish(() => reject(error)));
+  });
+}
+
 const JOURNAL_STAGE_RANK: Record<DemosWriteStage, number> = {
   prepared: 0,
   signed: 1,
@@ -391,97 +423,6 @@ function httpStatus(error: unknown): number | undefined {
   return isRecord(response) && typeof response.status === "number"
     ? response.status
     : undefined;
-}
-
-/**
- * demosdk answers a node call that failed in transport with
- * `{result: 500, response: <error>}` instead of throwing. A record whose
- * `result` is a number other than 200 is read as that answer: it carries no
- * information about the write.
- */
-function isDemosTransportFailure(value: unknown): boolean {
-  return isRecord(value) && typeof value.result === "number" && value.result !== 200;
-}
-
-/**
- * The node answers a failure of its own lookup with
- * `{result: 500, response: {error: "INTERNAL_ERROR"}}`, and demosdk passes back
- * only `response` for a node call. Like a transport failure, that answer
- * carries no information about the write. Other `error` answers (a bad hash,
- * an unknown message) say the request itself is wrong and stay unrecognised.
- */
-function isDemosNodeReadError(value: unknown): boolean {
-  return isRecord(value) && value.error === "INTERNAL_ERROR" && !("state" in value);
-}
-
-/** A `getTransactionStatus` answer, as demosdk returns it, read strictly. */
-type DemosStatusAnswer =
-  | { state: "pending" | "unknown" | "unrecognised" | "transport-failure" | "awaiting-result" }
-  | { state: "included"; blockNumber: number }
-  | { state: "failed"; blockNumber: number | undefined };
-
-/**
- * Read only known status shapes. An inclusion with an outstanding block
- * result waits for that result before consulting the transaction row.
- */
-function demosStatusAnswer(value: unknown): DemosStatusAnswer {
-  if (decodeDemosUnknownTransactionStatus(value) !== null) {
-    return { state: "unknown" };
-  }
-  if (isDemosTransportFailure(value) || isDemosNodeReadError(value)) {
-    return { state: "transport-failure" };
-  }
-  if (!isRecord(value)) return { state: "unrecognised" };
-  switch (value.state) {
-    case "pending":
-      return Object.keys(value).length === 1 && Object.hasOwn(value, "state")
-        ? { state: "pending" } : { state: "unrecognised" };
-    case "unknown":
-      return readableDemosUnknown(value) ? { state: "unknown" } : { state: "unrecognised" };
-    case "included": {
-      const inclusion = decodeDemosCommittedInclusion(value);
-      if (!inclusion) return { state: "unrecognised" };
-      return inclusion.state === "committed"
-        ? { state: "included", blockNumber: inclusion.blockNumber }
-        : { state: "awaiting-result" };
-    }
-    case "failed":
-      return readableDemosFailure(value)
-        ? { state: "failed", blockNumber: demosNonNegativeInteger(value.blockNumber) }
-        : { state: "unrecognised" };
-    default:
-      return { state: "unrecognised" };
-  }
-}
-
-/** A `getTxByHash` answer, as demosdk returns it, read strictly. */
-type DemosRowAnswer =
-  | { status: "none" | "unrecognised" | "transport-failure" }
-  | {
-    status: "confirmed" | "failed";
-    row: Record<string, unknown>;
-    blockNumber: number | undefined;
-  };
-
-/**
- * `null` means the node has no row yet: a pending write and a never-seen hash
- * read the same, so it never proves absence. Only a row whose `status` is
- * `confirmed` or `failed` counts. The SDK's transport-failure answer is
- * `transport-failure` and is never read as a row; anything else is
- * unrecognised.
- */
-function demosRowAnswer(value: unknown): DemosRowAnswer {
-  if (value === null) return { status: "none" };
-  if (isDemosTransportFailure(value)) return { status: "transport-failure" };
-  if (!isRecord(value) ||
-      (value.status !== "confirmed" && value.status !== "failed")) {
-    return { status: "unrecognised" };
-  }
-  return {
-    status: value.status,
-    row: value,
-    blockNumber: demosNonNegativeInteger(value.blockNumber),
-  };
 }
 
 function dahrRequestOptions(headers: Record<string, string> | undefined): {
@@ -649,6 +590,9 @@ export class DemosAdapter implements SubstrateAdapter {
   private chainIdentity?: Readonly<DemosChainIdentity>;
   private activeWriteLease?: DemosWriteJournalLease;
   private activeWriteRecord?: DemosWriteJournalRecord;
+  private heldBroadcastError?: AnchorWaitError;
+  readonly #heldWaiters = new Set<(error: AnchorWaitError) => void>();
+  #checkHeldWrite?: () => void;
 
   #requireDemos(): Demos {
     if (this.#demosClient === undefined) {
@@ -2448,27 +2392,16 @@ export class DemosAdapter implements SubstrateAdapter {
         continue;
       }
 
-      // A chain observation is authoritative. Only after checking it do we use
-      // a definitive 4xx broadcast response, or a broadcast that never reached
-      // the node, to fail promptly. Ambiguous 5xx, timeout, and other
-      // connection errors keep polling the already-known hash.
-      if (broadcast?.state === "not-sent") {
-        ctx.receipt.state = "broadcast-unknown";
+      // Report a failed broadcast to this caller only. Confirmation already
+      // sent the signed bytes, so neither reply decides the wallet reservation.
+      if (broadcast?.state === "not-sent" || broadcast?.state === "rejected") {
+        const notSent = broadcast.state === "not-sent";
+        ctx.receipt.state = notSent ? "broadcast-unknown" : "failed";
         this.emit(ctx);
         throw this.fail(
           ctx,
           "broadcast-failed",
-          `anchor ${ctx.receipt.address ?? txRef} was not broadcast after confirmation`,
-          broadcast.cause,
-        );
-      }
-      if (broadcast?.state === "rejected") {
-        ctx.receipt.state = "failed";
-        this.emit(ctx);
-        throw this.fail(
-          ctx,
-          "broadcast-failed",
-          `anchor ${ctx.receipt.address ?? txRef} was rejected by the node`,
+          `anchor ${ctx.receipt.address ?? txRef} ${notSent ? "was not broadcast after confirmation" : "was rejected by the node"}`,
           broadcast.cause,
         );
       }
@@ -3336,10 +3269,12 @@ export class DemosAdapter implements SubstrateAdapter {
     signedNonce: number,
     receipt: AnchorAttemptReceipt,
     pollMs: number,
-    canonicalConfirmed = false,
+    mode: "pending" | "included" | { failure: AnchorWaitError } = "pending",
     deadline?: number,
-    throwOnFailure = false,
   ): Promise<void> {
+    if (typeof mode === "object") {
+      return this.holdBroadcastIntent(txRef, signedNonce, pollMs, mode.failure);
+    }
     const ctx = this.recoveryContext(receipt, pollMs);
     if (deadline !== undefined) ctx.deadline = Math.min(ctx.deadline, deadline);
     try {
@@ -3348,12 +3283,15 @@ export class DemosAdapter implements SubstrateAdapter {
         txRef,
         signedNonce,
         ctx,
-        canonicalConfirmed,
+        mode === "included",
       );
-    } catch (error) {
-      // The durable broadcast-intent record remains authoritative. A later
-      // process must reconcile this exact hash before reserving another nonce.
-      if (throwOnFailure) throw error;
+    } catch {
+      // The bounded observation may expire without a decision.
+    }
+    // Write-once joins this observation with its caller result before holding.
+    // Mutable writes have no other owner once the caller has returned.
+    if (deadline === undefined) {
+      await this.holdBroadcastIntent(txRef, signedNonce, pollMs);
     }
   }
 
@@ -3386,54 +3324,113 @@ export class DemosAdapter implements SubstrateAdapter {
     }
   }
 
-  private safeAfterUnknownBroadcast(
-    key: string,
+  /** Keep the original fence while running the same proof checks as a restart. */
+  private async holdBroadcastIntent(
     txRef: string,
     signedNonce: number,
-    broadcastPromise: Promise<unknown>,
-    ctx: AnchorContext,
+    pollMs: number,
+    failure?: AnchorWaitError,
   ): Promise<void> {
-    const controller = new AbortController();
-    const recovery = this.recoveryContext(
-      this.snapshot(ctx),
-      ctx.pollMs,
-    );
-    recovery.signal = controller.signal;
-
-    // Start status reconciliation immediately from the hash computed before
-    // broadcast. It must not wait for the HTTP request to settle: the node may
-    // have accepted the transaction even when the transport hangs forever.
-    const reconciliation = (async () => {
+    const lease = this.activeWriteLease!;
+    const intent = this.activeWriteRecord!;
+    const decided = () => {
+      const saved = lease.snapshot.records.find((row) =>
+        row.writeId === intent.writeId && row.generation === lease.generation &&
+        row.txRef === txRef && row.nonce === signedNonce &&
+        row.signedTransactionHash === intent.signedTransactionHash &&
+        row.signedTransaction === intent.signedTransaction &&
+        row.confirmedReference === intent.confirmedReference
+      );
+      if (!saved) throw new DacsError("The confirmed Demos write has changed");
+      if (saved.stage === "native-visible") return Boolean(saved.finalityProofHash && saved.nativeRead);
+      return (intent.stage === "signed" || saved.failureProof?.kind === "never-executed") &&
+        hasWriteFailureProof(saved, lease.key.chainIdentity);
+    };
+    const key = this.walletQueueKey(intent.owner);
+    setWalletHeld(key, true);
+    let retryMs = Math.max(1, pollMs);
+    for (;;) {
+      // Only a check that starts after a caller began to wait may answer it.
+      const asked = new Set(this.#heldWaiters);
       try {
-        await this.reconcileUntilNonceSafe(key, txRef, signedNonce, recovery);
-      } catch {
-        if (controller.signal.aborted) return;
-        // Keep the durable broadcast intent unresolved for takeover recovery.
-      }
-    })();
-
-    const broadcastDecision = broadcastPromise
-      .then((value): "reconcile" | "definitive" => {
-        return isDefinitiveBroadcastRejection(value)
-          ? "definitive"
-          : "reconcile";
-      })
-      // A thrown transport error is never evidence that the request was not
-      // accepted: timeouts and connection resets can happen after submission.
-      // With a precomputed tx hash, fail closed and reconcile every such case.
-      .catch((): "reconcile" => "reconcile");
-
-    return Promise.race([
-      reconciliation.then(() => "reconciled" as const),
-      broadcastDecision,
-    ]).then(async (outcome) => {
-      if (outcome === "definitive") {
-        controller.abort();
-        await reconciliation;
+        await lease.assertCurrent();
+        if (!decided()) {
+          await this.reconcileWalletJournal(lease, AMBIGUOUS_WRITE_RECOVERY_MS, {
+            pollMs, requireNonceVisibility: false,
+          });
+          await lease.assertCurrent();
+          if (!decided()) throw new DacsError("The Demos write has no saved decision");
+        }
+        this.heldBroadcastError = undefined;
+        setWalletHeld(key, false);
         return;
+      } catch (error) {
+        if (isDemosWriteLeaseLost(error)) {
+          // This process can no longer decide the write; its journal entry stays for the next owner.
+          // Every caller waiting now ends as unknown before the queue goes on, so none of them sends.
+          const ctx = this.newContext(intent.logicalName, 0, pollMs);
+          Object.assign(ctx.receipt, { address: intent.nativeAddress, txRef, state: "broadcast-unknown" });
+          const unknown = this.unresolvedWrite(ctx, txRef, signedNonce, undefined, "its wallet lease was lost");
+          this.heldBroadcastError = undefined;
+          for (const refuse of [...this.#heldWaiters]) {
+            refuse(new AnchorWaitError(unknown.code, `previous wallet write is unresolved: ${unknown.message}`,
+              unknown.receipt, { cause: error }));
+          }
+          setWalletHeld(key, false);
+          return;
+        }
+        // A timed-out or cancelled observer leaves subsequent callers on
+        // their own deadlines. A diagnosed prior failure is labelled as such.
+        this.heldBroadcastError = failure?.code !== "timeout" && failure?.code !== "cancelled" &&
+          error instanceof AnchorWaitError && error.code !== "timeout" && error.code !== "cancelled"
+          ? new AnchorWaitError(
+              error.code,
+              `previous wallet write is unresolved: ${error.message}`,
+              error.receipt,
+              { cause: error },
+            )
+          : undefined;
+        if (this.heldBroadcastError) for (const refuse of asked) refuse(this.heldBroadcastError);
       }
-      if (outcome === "reconcile") await reconciliation;
+      if ([...this.#heldWaiters].some((waiter) => !asked.has(waiter))) continue;
+      // Only reads are retried. A process exit leaves the journal for takeover.
+      await new Promise<void>((resume) => {
+        const timer = setTimeout(resume, retryMs);
+        timer.unref?.();
+        this.#checkHeldWrite = () => { clearTimeout(timer); resume(); };
+      });
+      this.#checkHeldWrite = undefined;
+      retryMs = Math.max(pollMs, Math.min(DEFAULT_ANCHOR_POLL_MS, retryMs * 2));
+    }
+  }
+
+  /** Wait for the wallet. A held write is checked again now, and one still unresolved refuses the caller at once. */
+  private walletTurn(turn: Promise<void>): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const refuse = (error: AnchorWaitError) => {
+        this.#heldWaiters.delete(refuse);
+        reject(error);
+      };
+      this.#heldWaiters.add(refuse);
+      void turn.then(() => {
+        this.#heldWaiters.delete(refuse);
+        resolve();
+      });
+      this.#checkHeldWrite?.();
     });
+  }
+
+  private async checkBroadcastFence(ctx: AnchorContext): Promise<void> {
+    try {
+      await this.activeWriteLease!.assertCurrent();
+    } catch (error) {
+      throw this.fail(
+        ctx,
+        "broadcast-failed",
+        "Demos wallet lease is no longer current or could not be verified",
+        error,
+      );
+    }
   }
 
   private async waitForVisibility(
@@ -3584,12 +3581,33 @@ export class DemosAdapter implements SubstrateAdapter {
     ctx.receipt.state = "broadcast-unknown";
     this.emit(ctx);
 
+    const broadcastFailure = (error: AnchorWaitError): QueuedWrite<AnchorReceipt> => ({
+      result: Promise.reject(error),
+      safe: this.resolveInBackground(
+        key, preBroadcastTxRef, signedNonce, this.snapshot(ctx), ctx.pollMs, { failure: error },
+      ),
+    });
+    // A failed confirmation unwinds the lease. The next owner must reconcile the saved signed row.
     const validity = await this.confirmSavedWrite(ctx, signed, preBroadcastTxRef);
-    await this.activeWriteLease!.assertCurrent();
-    const broadcastPromise = this.#requireDemos().tx.broadcast(
-      validity,
-      this.#requireDemos(),
-    ) as Promise<unknown>;
+    let broadcastPromise: Promise<unknown>;
+    try {
+      await this.checkBroadcastFence(ctx);
+      broadcastPromise = this.#requireDemos().tx.broadcast(
+        validity,
+        this.#requireDemos(),
+      ) as Promise<unknown>;
+    } catch (error) {
+      return broadcastFailure(
+        error instanceof AnchorWaitError
+          ? error
+          : this.fail(
+              ctx,
+              "broadcast-failed",
+              `anchor broadcast failed for ${prepared.address}`,
+              error,
+            ),
+      );
+    }
 
     // For inclusion/read visibility, the signed hash is the authoritative
     // progress handle. Poll it immediately: the transaction may be included
@@ -3604,16 +3622,11 @@ export class DemosAdapter implements SubstrateAdapter {
           this.activeWriteRecord ?? null,
         );
         if (terminal === "failed") {
-          return {
-            result: Promise.reject(
-              this.fail(
-                ctx,
-                "inclusion-failed",
-                `anchor ${prepared.address} failed on chain`,
-              ),
-            ),
-            safe: Promise.resolve(),
-          };
+          return broadcastFailure(this.fail(
+            ctx,
+            "inclusion-failed",
+            `anchor ${prepared.address} failed on chain`,
+          ));
         }
       } catch (error) {
         const wrapped =
@@ -3625,22 +3638,18 @@ export class DemosAdapter implements SubstrateAdapter {
                 `anchor inclusion failed for ${prepared.address}`,
                 error,
               );
-        return {
-          result: Promise.reject(wrapped),
-          safe:
-            wrapped.code === "broadcast-failed"
-              ? Promise.resolve()
-              : this.resolveInBackground(
-                  key,
-                  preBroadcastTxRef,
-                  signedNonce,
-                  this.snapshot(ctx),
-                  ctx.pollMs,
-                ),
-        };
+        // A status read may fail before the broadcast reply is observed.
+        return broadcastFailure(wrapped);
       }
 
-      await this.persistCanonicalWrite(ctx);
+      try {
+        await this.persistCanonicalWrite(ctx);
+      } catch (error) {
+        return {
+          result: Promise.reject(error),
+          safe: this.holdBroadcastIntent(preBroadcastTxRef, signedNonce, ctx.pollMs),
+        };
+      }
 
       if (completion === "included") {
         return {
@@ -3651,7 +3660,7 @@ export class DemosAdapter implements SubstrateAdapter {
             signedNonce,
             this.snapshot(ctx),
             ctx.pollMs,
-            true,
+            "included",
           ),
         };
       }
@@ -3691,22 +3700,7 @@ export class DemosAdapter implements SubstrateAdapter {
               `anchor broadcast failed for ${prepared.address}`,
               error,
             );
-      const txRef = ctx.receipt.txRef;
-      return {
-        result: Promise.reject(wrapped),
-        safe: txRef
-          ? this.safeAfterUnknownBroadcast(
-              key,
-              txRef,
-              signedNonce,
-              broadcastPromise,
-              ctx,
-            )
-          : broadcastPromise.then(
-              () => undefined,
-              () => undefined,
-            ),
-      };
+      return broadcastFailure(wrapped);
     }
 
     const response = isRecord(broadcast) ? broadcast : undefined;
@@ -3718,23 +3712,12 @@ export class DemosAdapter implements SubstrateAdapter {
     if (responseTxRef && responseTxRef !== preBroadcastTxRef) {
       ctx.receipt.state = "broadcast-unknown";
       this.emit(ctx);
-      return {
-        result: Promise.reject(
-          this.fail(
-            ctx,
-            "broadcast-failed",
-            `anchor ${prepared.address} returned transaction hash ${responseTxRef}; expected ${preBroadcastTxRef}`,
-            response,
-          ),
-        ),
-        safe: this.resolveInBackground(
-          key,
-          preBroadcastTxRef,
-          signedNonce,
-          this.snapshot(ctx),
-          ctx.pollMs,
-        ),
-      };
+      return broadcastFailure(this.fail(
+        ctx,
+        "broadcast-failed",
+        `anchor ${prepared.address} returned transaction hash ${responseTxRef}; expected ${preBroadcastTxRef}`,
+        response,
+      ));
     }
     const txRef = preBroadcastTxRef;
 
@@ -3750,19 +3733,7 @@ export class DemosAdapter implements SubstrateAdapter {
         `anchor ${prepared.address} ${notSent ? "was not broadcast after confirmation" : "was not accepted by the node"}`,
         response,
       );
-      return {
-        result: Promise.reject(error),
-        safe:
-          ambiguous && txRef
-            ? this.resolveInBackground(
-                key,
-                txRef,
-                signedNonce,
-                this.snapshot(ctx),
-                ctx.pollMs,
-              )
-            : Promise.resolve(),
-      };
+      return broadcastFailure(error);
     }
 
     const acceptedAt = Date.now();
@@ -3839,7 +3810,7 @@ export class DemosAdapter implements SubstrateAdapter {
           signedNonce,
           this.snapshot(ctx),
           ctx.pollMs,
-          true,
+          "included",
         ),
       };
     }
@@ -3921,7 +3892,7 @@ export class DemosAdapter implements SubstrateAdapter {
     const key = this.walletQueueKey();
     return queueWalletWrite(
       key,
-      (turn) => this.waitFor(ctx, turn, "wallet queue"),
+      (turn) => this.waitFor(ctx, () => this.walletTurn(turn), "wallet queue", () => this.heldBroadcastError),
       () => this.withWriteLease(
         () => this.startAnchorWrite(key, name, data, completion, expected, ctx),
       ),
@@ -4153,6 +4124,7 @@ export class DemosAdapter implements SubstrateAdapter {
       }
     }
     const key = this.walletQueueKey();
+    const ctx = this.newContext(name, timeoutMs, pollMs, opts);
 
     // Share the same process queue as anchor()/anchorAndWait() to protect this
     // adapter's active lease/record fields. The durable chain+wallet lease is the
@@ -4161,9 +4133,8 @@ export class DemosAdapter implements SubstrateAdapter {
     // logical-name index is observed asynchronously.
     return queueWalletWrite(
       key,
-      (turn) => turn,
+      (turn) => this.waitFor(ctx, () => this.walletTurn(turn), "wallet queue", () => this.heldBroadcastError),
       () => this.withWriteLease<AnchorRef>(async () => {
-      const ctx = this.newContext(name, timeoutMs, pollMs, opts);
       await this.reconcilePrevious(ctx);
       const owner = this.#requireDemos().getAddress();
       const programName = logicalToStorageProgramName(name);
@@ -4326,12 +4297,23 @@ export class DemosAdapter implements SubstrateAdapter {
         }),
       });
       ctx.receipt.state = "broadcast-unknown";
+      // A failed confirmation unwinds the lease. The next owner must reconcile the saved signed row.
       const validity = await this.confirmSavedWrite(ctx, signed, txRef, feeBudget);
-      await lease.assertCurrent();
-      const broadcastPromise = this.#requireDemos().tx.broadcast(
-        validity,
-        this.#requireDemos(),
-      ) as Promise<unknown>;
+      let broadcastPromise: Promise<unknown>;
+      try {
+        await this.checkBroadcastFence(ctx);
+        broadcastPromise = this.#requireDemos().tx.broadcast(
+          validity,
+          this.#requireDemos(),
+        ) as Promise<unknown>;
+      } catch (error) {
+        const failure = error instanceof AnchorWaitError ? error :
+          this.fail(ctx, "broadcast-failed", `immutable anchor ${name} broadcast failed`, error);
+        return {
+          result: Promise.reject(failure),
+          safe: this.holdBroadcastIntent(txRef, signedNonce, pollMs, failure),
+        };
+      }
 
       let completionFailure: AnchorWaitError | undefined;
       const result = this.waitFor(
@@ -4427,16 +4409,14 @@ export class DemosAdapter implements SubstrateAdapter {
         signedNonce,
         this.snapshot(ctx),
         pollMs,
-        false,
+        "pending",
         ctx.deadline,
       );
-      const safe = Promise.all([
-        nonceSafe,
-        result.then(
-          () => undefined,
-          () => undefined,
-        ),
-      ]).then(() => undefined);
+      // The bounded observation and the owner lookup can both finish without
+      // deciding this transaction. Keep the fence independently of the caller.
+      const safe = Promise.all([nonceSafe, result.catch(() => undefined)]).then(() =>
+        this.holdBroadcastIntent(txRef, signedNonce, pollMs, completionFailure),
+      );
       return {
         result: Promise.all([result, nonceSafe]).then(([ref]) => ({
           ...ref,
@@ -4794,8 +4774,10 @@ export class DemosAdapter implements SubstrateAdapter {
     const { signal } = req;
     const owner = this.getAddress();
     const key = this.walletQueueKey(owner);
-    return queueWalletWrite(key, (turn) => turn, async () => {
-      const context = () => this.newContext("proxyFetch", DAHR_INCLUSION_TIMEOUT_MS, DAHR_INCLUSION_POLL_MS, { signal });
+    const context = () => this.newContext("proxyFetch", DAHR_INCLUSION_TIMEOUT_MS, DAHR_INCLUSION_POLL_MS, { signal });
+    return queueWalletWrite(key, (turn) => withinHeldLimit(key, this.walletTurn(turn), DAHR_INCLUSION_TIMEOUT_MS,
+      () => this.fail(context(), "timeout", "proxy timed out in wallet queue behind a held write"),
+    ), async () => {
       let ctx: AnchorContext;
       const cancelled = () => this.fail(ctx ?? context(), "cancelled", "anchor cancelled during DAHR proxy");
       if (signal?.aborted) throw this.fail(context(), "cancelled", "proxy cancelled in wallet queue");
@@ -4809,6 +4791,12 @@ export class DemosAdapter implements SubstrateAdapter {
         ctx = context();
         if (signal?.aborted) throw cancelled();
         const lease = this.activeWriteLease!;
+        // startProxy selects its nonce inside the SDK. It needs both a resolved
+        // journal and a visible account nonce before it can start a transaction.
+        if (lease.snapshot.records.length) {
+          await this.reconcileWalletJournal(lease, this.remaining(ctx), { pollMs: ctx.pollMs, signal });
+          if (signal?.aborted) throw cancelled();
+        }
         const client = this.#requireDemos();
         let cleanup: Promise<void> | undefined;
         const result = (async (): Promise<ProxyFetchResult> => {

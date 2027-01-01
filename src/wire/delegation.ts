@@ -9,6 +9,7 @@
 // `dacs-chatgpt-plugin:seller-session-delegation:v1:`, the payload carries the
 // TP-1 `profile`, and the bytes are produced and verified only under a current
 // TP-1 binding.
+import { phaseOneWire } from "./revision.js";
 import { types } from "node:util";
 import { assertNewText } from "../canonical/combining.js";
 import { canonicalize } from "../canonical/jcs.js";
@@ -16,7 +17,7 @@ import { isCanonicalJobId } from "../negotiate/jobId.js";
 import { assertPeerProfile, assertTp1Binding, assertTp1Authority, isTp1WireProfile, type Tp1Binding, type Tp1WireProfile } from "./profile.js";
 import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS } from "./routes.js";
 import {
-  admitWireJson, isAdmittedValue, ownedBytes, claimKey, cloneJson, fail, hasKeys, HASH, isClaim, isListingPin, isUint, lacksProfile, ownedArtifact, ownedConfig, ownedFields, withCanonicalClaims,
+  admitWireJson, ownedBytes, claimKey, cloneJson, fail, hasKeys, HASH, isAdmittedValue, isClaim, isListingPin, isUint, lacksProfile, ownedArtifact, ownedConfig, ownedFields, withCanonicalClaims,
   sameCanonical, verifyEd25519, walletSignatureBytes, type JsonRecord, type ListingPin, type WireSigner,
 } from "./validate.js";
 
@@ -87,6 +88,7 @@ export interface DelegationScope {
   /** The verifier's connection right now; it must be the one the binding was made with. */
   local: unknown;
   buyer?: string;
+  profile?: Tp1WireProfile;
   /** The seller, Listing and job the verifier is serving: a delegation for any other is refused. */
   seller: string;
   listingPin: ListingPin;
@@ -102,7 +104,9 @@ export interface DelegationScope {
   allowExpired?: boolean;
 }
 
-const SCOPE_KEYS = ["binding", "local", "buyer", "seller", "listingPin", "jobId", "time", "deadline", "allowExpired"] as const;
+const BASE_SCOPE_KEYS = ["binding", "local", "buyer", "seller", "listingPin", "jobId", "time", "deadline", "allowExpired"] as const;
+
+const SCOPE_KEYS = phaseOneWire ? [...BASE_SCOPE_KEYS, "profile"] as const : BASE_SCOPE_KEYS;
 
 /** Refuses a scope that leaves out a check or sets one to undefined: a skipped check must never read as a pass. */
 function assertCompleteScope(scope: unknown, fields: Partial<DelegationScope>): void {
@@ -135,13 +139,13 @@ export async function verifySellerSessionDelegation(supplied: unknown, scope: De
   const received = delegation.payload as SellerSessionDelegationPayload;
   if (lacksProfile(received, FIELDS)) fail("tp1_profile_missing", 409);
   // With exactly the wire's members, the profile gate comes before every other payload check, so a revision fault is named as one.
-  if (hasKeys(received, FIELDS)) await assertPeerProfile(received.profile, binding as Tp1Binding);
+  if (hasKeys(received, FIELDS)) await assertPeerProfile(received.profile, binding as Tp1Binding, 409, fields.profile);
   // DACS-1 reader rule: a `DID:` scheme resolves as `did:` and is canonicalised before hashing, signing or comparison (CF-2), so the signature is verified over the canonical copy.
   const p = withCanonicalClaims(received, ["buyer", "seller"]);
   const bytes = payloadBytes(p);
   if (!verifyEd25519(bytes, walletSignatureBytes(delegation.signature), claimKey(p.buyer))) fail("peer_delegation_signature_invalid");
   // The trusted reader is asked only about a delegation the buyer's wallet signed.
-  await assertTp1Authority(binding as Tp1Binding, local, [p.buyer, p.seller], p.jobId);
+  await assertTp1Authority(binding as Tp1Binding, local, [p.buyer, p.seller], p.jobId, p.profile);
   if ((buyer !== undefined && p.buyer !== buyer) || p.seller !== seller || !sameCanonical(p.listingPin, listingPin) || p.jobId !== jobId) {
     fail("peer_delegation_mismatch", 409);
   }

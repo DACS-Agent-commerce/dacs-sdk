@@ -13,7 +13,7 @@ import { consumerPackages } from "../../scripts/release-consumer-commands.mjs";
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const read = path => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
 const collapse = text => text.replace(/\s+/g, " ");
-const notesSource = read("docs/releases/0.1.0-alpha.4.md");
+const notesSource = read("docs/releases/0.1.0-alpha.5.md");
 const notes = collapse(notesSource);
 const policy = JSON.parse(read("scripts/release-policy.json"));
 const POLICY_NAMES = policy.packages.map(({ name }) => name);
@@ -45,16 +45,16 @@ const PROSE_WORDS = ["a", "the", "core", "five", "installed", "internal", "nativ
   "token-transfer", "x402"];
 // Reviewed capitalized words of the notes and the three TP-1 texts, and the reviewed adjacent pairs of them. A name that
 // is not here fails, so a person named in any of the four texts is seen by review. Same review as a text change.
-const REVIEWED_WORDS = new Set(`About Admission Admit After Agent Agreement All An Any Approved Base Before Beyond Blocked Blocks Both
+const REVIEWED_WORDS = new Set(`About Admission Admit After Agent Agreement All An Any Approved At Base Before Beyond Blocked Blocks Both
   Browser Build Building Built Buyer Buying Caddy Call Callers Cancelling Capability ChatGPT Checks Claims Client Closed Closing
   Composition Consumer Core Current Custom Declaration Default Deliverable Delivered Delivery DeliveryEvidence Demos DemosAdapter
-  Dependency Direct Discovery Do Each Either Every Exact Execution Export External Fee Field Find Five For Four Gap Generated How
-  Identifier Identity If In Inclusion Independent Inferred It Its Keep Known Label Later Listing Listings Live Look Manual Missing
-  Network Never No Node Not Nothing Numeric Observed On Once One Only Open Package Packages Packed Pay PayDemObservationClient
+  Dependency Direct Discovery Do Each Either Every Exact Execution Existing Export External Fee Field Find Five For Four Gap Generated Half Hourly How
+  Identifier Identity If In Inclusion Independent Inferred It Its Keep Known Label Later Listing Listings Live Look Manual Maximum Missing
+  Network Never New No Node Not Nothing Numeric Observed On Once One Only Open Package Packages Packed Pay PayDemObservationClient
   Payment Planned Postgres Presenter Previous Profile Project Proposed Provenance Publication Publish Published Qualification Qualify
   Reader Reads Recovering Refunds Registry Rejecting Reported Reporting Request Revision Revisions Rows Rule Run Seed Seller Send Set
-  SettlementEvidence SettlementIdempotencyStore SettlementLog Signing Standard Status Strict Such Terminal Testnet That The Then
-  These They This Those To Two Unchanged Undetermined Unexpected Unicode Until Verifier Version Vet Vets Voluntary What When Where
+  SettlementEvidence SettlementIdempotencyStore SettlementLog Signed Signing Standard Status Strict Such Terminal Testnet That The Then
+  These They This Those Three Timing To Two Unchanged Undetermined Unexpected Unicode Until Verifier Version Vet Vets Voluntary What When Where
   Whether While With Wire`.split(/\s+/));
 const REVIEWED_PAIRS = new Set(["Approved Demos", "Client Node", "Delivery SettlementEvidence", "Seller Node", "The Agreement",
   "The ChatGPT", "The Node", "The Standard"]);
@@ -372,7 +372,7 @@ test("the release notes and the three TP-1 texts name only reviewed names, and a
 
 // The payment recovery section. Each check below is a function of the notes' text, like the checks above.
 const RECOVERY = "Payment recovery rules and known limits";
-const NOTES_PATH = "docs/releases/0.1.0-alpha.4.md";
+const NOTES_PATH = "docs/releases/0.1.0-alpha.5.md";
 const GUIDE_LINK = "../pay-dem-execution.md#recovering-a-pay-dem-purchase-after-a-restart";
 const replaceRecovery = (source, text) => source.replace(section(source, RECOVERY), `\n## ${RECOVERY}\n\n${text}\n`);
 const addToRecovery = (source, line) => insertAfterHeading(source, RECOVERY, line);
@@ -430,12 +430,24 @@ function declaredMembers(functions) {
   }));
 }
 
+/** The property names of the one object literal `source` declares as `const <name>`, also of a property with a wrapped value. */
+function objectKeys(source, name) {
+  const found = [];
+  const visit = node => {
+    if (ts.isVariableDeclaration(node) && node.name.getText() === name && node.initializer && ts.isObjectLiteralExpression(node.initializer)) found.push(node.initializer);
+    ts.forEachChild(node, visit);
+  };
+  visit(ts.createSourceFile("source.mjs", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS));
+  assert.equal(found.length, 1, `one object literal named ${name}`);
+  return found[0].properties.map(property => property.name?.getText());
+}
+
 /** Every name the section may use, mapped to the check of its public contract; a check takes the value written after `=`. */
 async function apiContracts() {
   const sdk = await import("../../dist/index.js");
   const members = declaredMembers(ROOT_FUNCTIONS);
   const client = read("packages/dacs-client/src/purchases.mjs");
-  const service = /\n {2}const service = \{([^}]*)\};/.exec(client)?.[1].split(",").map(name => name.trim()) ?? [];
+  const service = objectKeys(client, "service");
   const exported = /export const createPurchaseService = admitPublicFactory\(createPublicPurchaseService\b/.test(read("packages/dacs-client/src/index.mjs"))
     && /export function createPublicPurchaseService\b.*\n\s*return createPurchaseService\(/.test(client)
     && read("packages/dacs-client/src/dacs/purchase-admission-state.mjs").includes("PURCHASE_ADMISSION = 'testnet-tp1'");
@@ -613,6 +625,12 @@ test("the section contains a working link to the pay-dem guide's recovery headin
   assert.notDeepEqual(linkFindings(addToRecovery(notesSource, "[guide](../pay-dem.md#recovering)")), []);
   assert.notDeepEqual(linkFindings(addToRecovery(notesSource, "[guide](../pay-dem-execution.md#no-such-heading)")), []);
   assert.notDeepEqual(linkFindings(notesSource.replace(`](${GUIDE_LINK})`, "](pay-dem-execution.md#recovering-a-pay-dem-purchase-after-a-restart)")), []);
+});
+
+test("the recovery notes cover earlier delivery evidence and the limits of node status", () => {
+  const text = collapse(section(notesSource, RECOVERY));
+  assert.match(text, /delivery evidence from an earlier version stays held if it conflicts with the new read/);
+  assert.match(text, /warning can disappear from the node status after a restart.*absence does not prove delivery/);
 });
 
 test("all eight recovery subsections retain their required meanings and limits", () => {

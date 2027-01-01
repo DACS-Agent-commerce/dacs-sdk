@@ -12,9 +12,11 @@ import { CHALLENGE_PATH, JOB as ROUTE_JOB, challengeWorld } from './helpers/chal
 import { KEY, LIFETIME_MS, NOW, PIN, buyer, custodyWorld, jobOf, seller, withDatabase } from './helpers/delegated-custody-fixture.mjs';
 
 const BEGIN = '/dacs/v1/sessions/begin', BOOTSTRAP = '/dacs/v1/sessions/bootstrap', IDENTITY = '/dacs/v1/sessions/identity';
-const MEMBERS = ['REFUSAL_MESSAGES', 'bootstrapAnswerOnIssue', 'completeAnswerRow', 'consumeChallengeUse', 'delegatedDigest', 'delegationDigest', 'readAnswerRow',
+// `consumeUseOnAttempt` serves the two-sided identity refusal; the store always carries it.
+const MEMBERS = ['REFUSAL_MESSAGES', 'bootstrapAnswerOnIssue', 'completeAnswerRow', 'consumeChallengeUse', 'consumeUseOnAttempt', 'delegatedDigest', 'delegationDigest', 'readAnswerRow',
   'readFrozenBegin', 'reservePreCapability', 'stageBeginAnswer', 'stageRefusalAnswer'];
-const ROW_KEYS = ['bodyBytes', 'bodyHash', 'outcome', 'proofHeader', 'request', 'requestId', 'revision', 'route', 'state', 'status'];
+// The seller reads the two expiries for a two-sided answer only (seller-session-answer.mjs). No answer to a buyer carries them.
+const ROW_KEYS = ['bodyBytes', 'bodyHash', 'outcome', 'permissionExpiresAt', 'proofHeader', 'request', 'requestId', 'revision', 'route', 'scopeExpiresAt', 'state', 'status'];
 const SIGNATURE = Buffer.alloc(64, 7);
 const DELEGATION = Object.freeze({ payload: { kind: 'TEST-delegation', jobId: jobOf(1), expiresAt: NOW + 900_000 }, signature: SIGNATURE.toString('base64url') });
 // Earlier than the ledger's challenge expiry, so the bootstrap answer carries this one.
@@ -94,7 +96,9 @@ function unchanged(w, work, expected) {
 const REFUSED = 'context_scope_invalid', RETENTION_MS = 600_000;
 const ROW_INVALID = { code: 'seller_session_row_invalid' }, CAPACITY = { code: 'seller_session_refusal_capacity' }, MESSAGE = { code: 'seller_session_refusal_message' };
 const MESSAGES = { context_scope_invalid: 'The context scope is not acceptable.', context_generated_at: 'The context scope time is outside the allowed window.',
-  peer_context_mismatch: 'The identity was not presented by the session buyer.', seller_session_request_conflict: 'The request conflicts with an earlier request.' };
+  peer_context_mismatch: 'The identity was not presented by the session buyer.', seller_session_request_conflict: 'The request conflicts with an earlier request.',
+  // Answered by the two-sided identity route only.
+  unsupported: 'This kind of identity presentation is not supported. The supported kind is per-claim.' };
 const NO_IDENTITY = { jobId: null, buyer: null, seller: null, listingPin: null, contextScopeHash: null };
 /** A request on `route` that no reservation recorded. */
 const unreserved = (requestId, route = BOOTSTRAP) => ({ requestId, route, bodyHash: hashOf(requestId) });
@@ -108,7 +112,7 @@ const refuse = (w, job, input, change) => w.answers.stageRefusalAnswer(refusalIn
 const refusalBody = (code = REFUSED) => Buffer.from(canonicalize({ error: code, message: MESSAGES[code] }), 'utf8');
 const sixteen = [...Array(16).keys()];
 
-test('the session store has exactly eleven members and hashes a delegation through its one digest helper', async (t) => {
+test('the session store has exactly twelve members and hashes a delegation through its one digest helper', async (t) => {
   const { answers } = await storeWorld(t);
   assert.ok(Object.isFrozen(answers));
   assert.deepEqual(Object.keys(answers).sort(), MEMBERS);
@@ -175,12 +179,12 @@ test('a begin request with one changed, extra or missing member is refused and l
   assert.equal(readRow(w, 'TEST-begin-1').state, 'reserved');
 });
 
-test('an answer row reads back with exactly its ten members in each state', async (t) => {
+test('an answer row reads back with exactly its twelve members in each state', async (t) => {
   const w = await storeWorld(t), job = jobFor(1), input = reservation(w, job, 'TEST-begin-1');
   assert.equal(readRow(w, 'TEST-none'), null);
   w.answers.reservePreCapability(input);
   assert.deepEqual(readRow(w, 'TEST-begin-1'), { requestId: 'TEST-begin-1', route: BEGIN, bodyHash: input.bodyHash, state: 'reserved', outcome: null, status: null,
-    bodyBytes: null, request: null, revision: 1, proofHeader: null });
+    bodyBytes: null, request: null, revision: 1, proofHeader: null, scopeExpiresAt: job.expiresAt, permissionExpiresAt: job.expiresAt });
   const staged = w.answers.stageBeginAnswer(stageInput(w, job, input, beginSession(w, job)));
   const pending = readRow(w, 'TEST-begin-1');
   assert.deepEqual(Object.keys(pending).sort(), ROW_KEYS);
@@ -802,7 +806,8 @@ test('the release pass deletes reserved rows of every route older than the reten
 
 const ENDPOINT = 'https://seller.example.invalid/TEST', LONG_DELEGATION = NOW + 86_400_000;
 const EXPIRED = { code: 'seller_session_capability_expired' }, PRESENTATION = { code: 'seller_session_presentation_invalid' };
-const CAPABILITY_MEMBERS = ['bindDelegatedAgreement', 'mintCapability', 'readBootstrapDelegation', 'readIdentityPresentation', 'requireDelegatedCapability', 'requirePaymentReadback'];
+// `readCapabilityJob` tells the replies which job a capability names (seller-replies.mjs); the store always carries it.
+const CAPABILITY_MEMBERS = ['bindDelegatedAgreement', 'mintCapability', 'readBootstrapDelegation', 'readCapabilityJob', 'readIdentityPresentation', 'requireDelegatedCapability', 'requirePaymentReadback'];
 const PAYMENTS = '/dacs/v1/payments';
 const NINE_ROUTES = ['/dacs/v1/agreements/proposals', '/dacs/v1/agreements/state', '/dacs/v1/commitments', PAYMENTS, '/dacs/v1/bundles/request',
   '/dacs/v1/bundles/countersignature', '/dacs/v1/bundles/buyer-copy', '/dacs/v1/agreements/context/challenge', '/dacs/v1/agreements/context'];
@@ -851,7 +856,7 @@ const cutOn = (w, table, event) => {
   return () => writeSql(w, 'DROP TRIGGER test_cut');
 };
 
-test('the capability store has exactly six members, sees no rows of another handle, and each member refuses a stale lease', async (t) => {
+test('the capability store has exactly seven members, sees no rows of another handle, and each member refuses a stale lease', async (t) => {
   const first = await storeWorld(t), { job, boot, minted } = mintedJob(first);
   assert.ok(Object.isFrozen(first.capabilities));
   assert.deepEqual(Object.keys(first.capabilities).sort(), CAPABILITY_MEMBERS);

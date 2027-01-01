@@ -4,7 +4,7 @@
 import { chmodSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { contentHash, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { contentHash, listingAddress, sha256Hex, signedBytes } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { nodeHistoryPage, nodeInclusionAnswer, nodeSearchRow, nodeStorageAnswer, nodeTransactionAnswer, signedCreateContent } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { identityDouble } from './init-identity-fixture.mjs';
@@ -13,7 +13,7 @@ import { readbackFixture } from './sr2-readback-fixture.mjs';
 
 const { runInit } = await import('../../src/cli/init.mjs');
 const { listingTermsFromConfig } = await import('../../src/cli/config.mjs');
-const { attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle, listingSigningMessage } = await import('../../src/dacs/listing.mjs');
+const { attachIdentityPresentation, buildUnsignedIdentityBundle, rebuildListingDraft } = await import('../../src/dacs/listing.mjs');
 const { createPassiveListingReader } = await import('../../src/devnet-demo/passive-listing-reader.mjs');
 
 const RECORD = TP1_APPROVED_IDENTITY_RECORD;
@@ -21,7 +21,6 @@ const RECORD = TP1_APPROVED_IDENTITY_RECORD;
 export const SELLER_SEED = 17;
 export const RPC_URL = 'https://rpc.example.invalid/';
 export const LISTING_ID = 'TEST-listing';
-const SESSION_NONCE = 'ab'.repeat(16);
 // The seller's own connection as its CREATE records it; a reader compares only the network, chain identity and pin version.
 const SELLER_BINDING = Object.freeze({ network: RECORD.network, chainIdentity: RECORD.chainIdentity, pinVersion: RECORD.pinVersion,
   endpoint: 'https://seller-node.example.invalid/', transportAuthority: 'dacs-seller-tp1-node' });
@@ -63,18 +62,19 @@ export async function sellerDataDirectory(t) {
  * The four signed stage inputs and the signed Listing of `version`, built with the kit's own Listing builders from `config`'s
  * terms (with `listing`'s changes) and signed by `signer` (the seller by default), its identity presented at `presentedAt` and
  * valid from `notBefore` to `notAfter`: `{ intent, presentationSignature, draft, signature, listing }`, where `intent` holds stage
- * 1's fields. `alter(draft)`, when given, changes the built draft before it is signed.
+ * 1's fields. `claims` are the credentials it shows beside the seller's own claim. `alter(draft)`, when given, changes the built draft
+ * before it is signed; with `sessionNonce` the identity carries it, which every reader accepts.
  */
 export function signedListing(config, { version = 1, signer = seller, presentedAt = NOW - 1000, listing: changes = {}, notBefore = NOW - 60_000,
-  notAfter = NOW + 7 * 24 * 3600_000, alter = () => {} } = {}) {
-  const unsigned = buildUnsignedIdentityBundle({ address: signer.address, presentedAt, sessionNonce: SESSION_NONCE });
+  notAfter = NOW + 7 * 24 * 3600_000, alter = () => {}, sessionNonce, claims = [] } = {}) {
+  const unsigned = buildUnsignedIdentityBundle({ address: signer.address, presentedAt, sessionNonce, claims });
   const presentationSignature = signer.signBytes(Buffer.from(unsigned.message)).toString('base64url');
   const identityBundle = attachIdentityPresentation(unsigned, presentationSignature);
   const terms = { ...config.listing, ...changes };
   const publishedTerms = listingTermsFromConfig({ ...config, listing: terms }, signer.claim, version);
-  const draft = buildListingDraft({ ...publishedTerms, identityBundle, publicEndpoint: config.publicOrigin, listingVersion: version, notBefore, notAfter });
+  const draft = rebuildListingDraft({ ...publishedTerms, identityBundle, publicEndpoint: config.publicOrigin, listingVersion: version, notBefore, notAfter });
   alter(draft);
-  const listing = attachListingSignature(draft, signer.signBytes(Buffer.from(listingSigningMessage(draft))).toString('base64url'));
+  const listing = { ...structuredClone(draft), signature: { algorithm: 'ed25519', signer: signer.claim, value: signer.signBytes(signedBytes('dacs-listing:v1:', contentHash(draft))).toString('base64url') } };
   const intent = { listingVersion: version, terms: publishedTerms,
     presentedAt, notBefore, notAfter, unsignedIdentityBundle: unsigned.bundle, bundleHash: unsigned.bundleHash, message: unsigned.message };
   return { intent, presentationSignature, draft, signature: listing.signature, listing };

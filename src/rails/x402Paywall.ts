@@ -1,3 +1,4 @@
+import { normalizeNfc } from "../canonical/combining.js";
 import { isDeepStrictEqual } from "node:util";
 
 import { canonicalize, sha256Hex } from "../canonical/index.js";
@@ -191,6 +192,12 @@ export type X402PaywallSettlementLoad =
  * the retained authorization. `recordOutcome` MUST be atomic and no-overwrite.
  */
 export interface X402PaywallSettlementStore {
+  /** Retain a local observation independently of settlement state. */
+  saveOpenOrderReason?(entry: Readonly<{
+    jobId: string;
+    code: string;
+    observedAt: number;
+  }>): Promise<void>;
   /** Load an existing intent before re-running provider verification. */
   load(settlementKey: string): Promise<X402PaywallSettlementLoad>;
   claim(
@@ -455,7 +462,7 @@ export function x402PaywallFulfilmentKey(input: {
     throw new TypeError("x402 paywall fulfilment key requires jobId and phaseIndex");
   }
   const digest = sha256Hex(
-    `${FULFILMENT_KEY_SEPARATOR}${input.jobId.normalize("NFC")}:${input.phaseIndex}`,
+    `${FULFILMENT_KEY_SEPARATOR}${normalizeNfc(input.jobId)}:${input.phaseIndex}`,
   );
   return `dacs:x402-fulfil:${digest}`;
 }
@@ -471,7 +478,7 @@ export function x402PaywallSettlementKey(input: {
     throw new TypeError("x402 paywall settlement key requires jobId and phaseIndex");
   }
   const digest = sha256Hex(
-    `${SETTLEMENT_KEY_SEPARATOR}${input.jobId.normalize("NFC")}:${input.phaseIndex}`,
+    `${SETTLEMENT_KEY_SEPARATOR}${normalizeNfc(input.jobId)}:${input.phaseIndex}`,
   );
   return `dacs:x402-settlement:${digest}`;
 }

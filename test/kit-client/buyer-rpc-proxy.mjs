@@ -16,7 +16,7 @@ function methodOf(parsed) {
 
 /**
  * Starts the proxy on 127.0.0.1 with the TLS `key` and `cert`, forwarding to `nodeFetch` (the shared node's `fetch`). Resolves
- * `{ endpoint, requests, hold, close }`: `endpoint` is the https root, `requests` lists `{ method, forwarded }` for each request
+ * `{ endpoint, requests, hold, close }`: `endpoint` is the https root, `requests` lists `{ method, httpMethod, path, forwarded }` for each request
  * in arrival order, `hold({ method, phase, matches })` arms one hold of the next request naming `method` whose parsed body
  * `matches(body)` accepts (every such request when `matches` is not given; `phase` 'request' holds it unforwarded, 'response'
  * forwards it and keeps the answer) and resolves `{ method, phase, body, answer, release }` once it holds one (`answer` is the node's
@@ -29,7 +29,8 @@ export async function startBuyerRpcProxy({ nodeFetch, key, cert }) {
   const server = createServer({ key, cert }, async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
-    const body = Buffer.concat(chunks).toString('utf8'), parsed = parsedBody(body), method = methodOf(parsed), seen = { method, forwarded: false };
+    const body = Buffer.concat(chunks).toString('utf8'), parsed = parsedBody(body), method = methodOf(parsed);
+    const seen = { method, httpMethod: request.method, path: new URL(request.url, endpoint).pathname, forwarded: false };
     requests.push(seen);
     const index = armed.findIndex((entry) => entry.method === method && entry.matches(parsed)), hold = index === -1 ? null : armed.splice(index, 1)[0];
     // Finishes a held request: a held answer is sent as the node gave it, an unforwarded request just loses its connection.

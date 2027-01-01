@@ -629,7 +629,7 @@ const typeErrorOf = message => error => error instanceof TypeError && error.mess
 const MEMBER_TABLE = {
   protocol: {
     passive: ['assertBuyerAccess', 'assertSellerReceiptReservation', 'observeReportedPayment', 'readClaimedCreate', 'readIssued', 'readIssuedPayment', 'readRetainedNativePaymentLane', 'supportsMode'],
-    active: ['agreementDelegation', 'cancelNativePayment', 'checkDelivery', 'countersign', 'countersignRequest', 'holdChainReadback', 'identityRequest',
+    active: ['agreementDelegation', 'cancelNativePayment', 'checkDelivery', 'countersign', 'countersignRequest', 'freeEndedPlans', 'readAlternateDelivery', 'readSignatureDomain', 'refreshUnpaidDomain', 'holdChainReadback', 'identityRequest',
       'nativeIntentsSupersededBy', 'nativePaymentClaimed', 'nativePaymentFailed', 'nativePaymentRefused', 'nativePaymentSuperseded', 'nativePaymentTermsCancelled',
       'planFlightsRunning', 'planRequest', 'planRunning', 'prepareTerms', 'readIssuedPaymentForHandoff', 'readNativePaymentLane', 'recheck', 'recheckCommitment', 'retireUnsentAgreementPlan', 'retryRejectedAgreement', 'runningPlan', 'sessionBeginAccept',
       'sessionBeginRequest', 'sessionContextAccept', 'sessionIdentityAccept', 'signRequest', 'submitAgreement', 'withNativePaymentLane'],
@@ -637,11 +637,13 @@ const MEMBER_TABLE = {
   },
   service: {
     passive: ['nativePaymentLaneRead', 'planRunning', 'portalEvidence', 'portalOperation', 'status', 'verifyDeal', 'verifyDealPassive'],
-    active: ['acknowledgePaidOrders', 'agreementBeginAccept', 'agreementBeginRequest', 'agreementContextAccept', 'agreementDelegation', 'agreementIdentity', 'agreementIdentityAccept', 'agreementPlan', 'agreementSubmit', 'approve', 'cancel', 'completionCountersign', 'completionRequest', 'issueApprovalChallenge',
-      'nativePaymentLane', 'prepare', 'prepareHandoff', 'protocolRecheck', 'reportWalletResult', 'retireUnsentAgreementPlan', 'settleRetainedAgreement', 'settleRetainedPayment'],
+    active: ['acknowledgePaidOrders', 'agreementBeginAccept', 'agreementBeginRequest', 'agreementContextAccept', 'agreementDelegation', 'agreementIdentity', 'agreementIdentityAccept', 'agreementPlan', 'agreementSubmit', 'approve', 'cancel', 'closeBeforePayment', 'completionCountersign', 'completionRequest', 'issueApprovalChallenge',
+      'nativePaymentLane', 'prepare', 'prepareHandoff', 'protocolRecheck', 'reportWalletResult', 'retireUnsentAgreementPlan', 'sendApprovedStep', 'settleRetainedAgreement', 'settleRetainedPayment', 'vetStep'],
     value: ['actionsAdmitted'],
   },
 };
+// Two more readers of a purchase's saved steps. An ordinary passiveOnly composition does not have them.
+const STEP_READERS = { readApprovalPrompt: 'passive', readSavedDelivery: 'passive' };
 // Each member's kind as the admission wrapper built it: every function it wraps is named admittedAction.
 const memberKinds = object => Object.fromEntries(Object.entries(object).map(([name, value]) =>
   [name, typeof value !== 'function' ? 'value' : value.name === 'admittedAction' ? 'active' : 'passive']));
@@ -731,14 +733,14 @@ test('passiveOnly accepts exactly true or nothing: any other value throws TypeEr
   Object.defineProperty(process, 'version', version);
   const readOnly = await compositionWorld(t, { passiveOnly: true }), ordinary = await compositionWorld(t);
   assert.deepEqual(memberKinds(readOnly.service), tableKinds('service', ['passive', 'value']));
-  assert.deepEqual(memberKinds(ordinary.service), tableKinds('service'));
+  assert.deepEqual(memberKinds(ordinary.service), { ...tableKinds('service'), ...STEP_READERS });
 });
 
 test('one table enumerates every method on the real objects returned by both purchase factories as active or passive; an unclassified method fails; each active method calls the stop seam beside the purchase hold before any read or write: reportWalletResult, protocolRecheck, cancel and holdChainReadback given an ill-formed request each refuse writes_stopped with zero ops.transition calls, reads, writes, signer calls and wallet requests, and given a request that authenticates for a protocol purchase record only its suspension; passive methods run; independently holding admission refuses active calls before effects', async t => {
   const stop = { now: false, calls: 0 };
   const w = await admittedComposition(t, () => { stop.calls++; return stop.now; });
   assert.deepEqual(memberKinds(w.protocol), tableKinds('protocol'));
-  assert.deepEqual(memberKinds(w.service), tableKinds('service'));
+  assert.deepEqual(memberKinds(w.service), { ...tableKinds('service'), ...STEP_READERS });
   const seeded = ['protocolRecheck', 'reportWalletResult', 'cancel'].map(action => [action, pendingPurchase(w, `TEST-stopped-${action}`)]);
   const active = [...MEMBER_TABLE.protocol.active.map(name => [w.protocol, name]), ...MEMBER_TABLE.service.active.map(name => [w.service, name])];
   const transitions = t.mock.method(w.ops, 'transition'), before = w.rows(), statements = statementCounts(t);

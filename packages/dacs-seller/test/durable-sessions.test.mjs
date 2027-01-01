@@ -61,8 +61,11 @@ test('authenticated context and sessions survive close/reopen with independent c
   const copy = reopened.loadSession(JOB); copy.TEST = 'changed'; assert.equal(reopened.loadSession(JOB).TEST, 'saved'); reopened.close();
 });
 for (const damage of ['dropped jobs', 'truncated file', 'missing context', 'extra trigger']) test(`reopening refuses ${damage} without repairing it`, async t => {
-  const f = await durableFixture(t); await f.store.withJob(JOB, () => f.store.saveSession({ jobId: JOB })); f.store.close();
-  if (damage === 'truncated file') await writeFile(f.path, '');
+  const f = await durableFixture(t, { twoSided: false }); await f.store.withJob(JOB, () => f.store.saveSession({ jobId: JOB })); f.store.close();
+  if (damage === 'truncated file') {
+    await writeFile(f.path, '');
+    await assert.rejects(createSellerDurableState({ ...f.config, twoSided: true }), { code: 'seller_state_corrupt' });
+  }
   else { const db = connect(f.path); db.exec(damage === 'dropped jobs' ? 'DROP TABLE seller_jobs' : damage === 'missing context' ? "DELETE FROM seller_meta WHERE key='context'" : "CREATE TRIGGER TEST_discard BEFORE INSERT ON seller_jobs BEGIN SELECT RAISE(IGNORE); END"); db.close(); }
   await assert.rejects(f.reopen(), error => error.code === 'seller_state_corrupt');
 });
@@ -158,4 +161,15 @@ test('retaining the same context again succeeds when it holds a value JSON store
   store.retainContext(context); store.retainContext(context);
   assert.deepEqual(store.context(), { admittedAt: '1970-01-01T00:00:00.000Z' });
   assert.throws(() => store.retainContext({ admittedAt: new Date(1) }), e => e.code === 'seller_state_context_conflict'); store.close();
+});
+test('a context that is not an object is refused, and leaves the first real context to be kept', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'TEST-durable-context-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = await createSellerDurableState({ dir, integritySigner: { claim: seller.claim, sign: seller.signBytes }, listingPin: { contentHash: 'a'.repeat(64) } });
+  for (const value of [null, undefined, 'TEST', 7, true, ['TEST'], () => {}, { TEST: 1n }, { toJSON: () => null }]) {
+    assert.throws(() => store.retainContext(value), e => e.code === 'seller_state_context_invalid');
+    assert.equal(store.context(), null);
+  }
+  store.retainContext({ TEST: 'kept' });
+  assert.throws(() => store.retainContext(null), e => e.code === 'seller_state_context_invalid');
+  assert.deepEqual(store.context(), { TEST: 'kept' }); store.close();
 });

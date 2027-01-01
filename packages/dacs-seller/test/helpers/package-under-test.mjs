@@ -16,7 +16,7 @@ export const PACKAGE_UNDER_TEST_ENV = 'DACS_SELLER_UNDER_TEST';
 /** The file, in the copy's root, of what each process loaded from the copy. */
 export const UNDER_TEST_EVIDENCE = 'under-test.jsonl';
 /** The package parts a copy holds: what its modules import or read relative to themselves. */
-export const PACKAGE_PARTS = ['bin', 'src', 'vectors', 'package.json'];
+export const PACKAGE_PARTS = ['bin', 'src', 'vectors', 'package.json', 'PROFILE.json'];
 const CHECKOUT = new URL('../../', import.meta.url).href;
 const REDIRECTED = ['src/', 'bin/'].map((part) => CHECKOUT + part);
 const fromCheckout = (url) => REDIRECTED.some((prefix) => url.startsWith(prefix));

@@ -12,7 +12,8 @@ export async function wireWorld() {
   let participantReads = 0, revoke = false;
   let authorityError: Error | undefined;
   const profile = { id: wire.TP1_PROFILE_ID, revision: wire.TP1_PROFILE_REVISION, base: wire.TP1_BASE_REVISION,
-    chainIdentity: wire.TP1_APPROVED_IDENTITY_RECORD.chainIdentity, pinVersion: wire.TP1_APPROVED_IDENTITY_RECORD.pinVersion };
+    chainIdentity: wire.TP1_APPROVED_IDENTITY_RECORD.chainIdentity, pinVersion: wire.TP1_APPROVED_IDENTITY_RECORD.pinVersion,
+    ...(wire.TP1_PROFILE_REVISION === "TP-1" ? {} : { recordWrites: (wire.TESTNET_PROFILE_TP1 as { recordWrites?: string }).recordWrites }) };
   const readAuthority: wire.Tp1AuthorityReader = (scope) => {
     if (scope.participants.length) participantReads++;
     if (authorityError && scope.sessionId === JOB) throw authorityError;

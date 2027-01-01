@@ -2,8 +2,8 @@ import { canContinueCreate } from './job-create-continuation.mjs';
 import { isDeadRefusedCreate, isProvenUnsignedAbsence, PASSIVE_RETAINED_READ } from '../dacs/native-dem-delivery-consumer.mjs';
 import { withNativeObservationEvidence } from '../dacs/native-observation-evidence.mjs';
 import { listingPin, protocolSupport } from '../dacs/purchase-protocol.mjs';
-import { attachIdentityPresentation, DEM_RAIL, purchaseSupport, verifyComponent } from '../dacs/listing.mjs';
-import { compositeVerificationAddress, contentHash, createInMemoryFencedSessionStore, identityBundleHash, partyVetCore, verifyCompositeVerificationRecord, vetPhaseFailureClass, sellerFulfilmentVetModeOf, SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
+import { attachIdentityPresentation, identityPresentationInput, DEM_RAIL, purchaseSupport, verifyComponent } from '../dacs/listing.mjs';
+import { CONTROL_PROVED, checkPresentation, compositeVerificationAddress, contentHash, createInMemoryFencedSessionStore, identityBundleHash, partyVetCore, verifyCompositeVerificationRecord, vetPhaseFailureClass, sellerFulfilmentVetModeOf, SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { runExplicitResume } from '../dacs/explicit-resume.mjs';
@@ -17,6 +17,134 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { types as nodeTypes } from 'node:util';
 import { admitRawJson, canonicalize, isCanonicalJobId, sameCanonicalClaimIdentity, sha256Hex } from '@kynesyslabs/dacs';
+
+// Only a provider constructed here can supply fresh evidence to the seller.
+// A context descriptor or a serialized reply cannot supply the reader.
+const pairReaders = new WeakMap();
+export const directedPairReader = provider => pairReaders.get(provider);
+
+export const COUNTERPARTY_QUESTION_MS = 10_000;
+export const COUNTERPARTY_WAIT_MS = 240_000;
+const READ_AGAIN_MS = 1_000;
+const without = (value, name) => { const rest = { ...value }; delete rest[name]; return rest; };
+const closed = () => Object.assign(new Error('the purchase is no longer pending'), { code: 'not-pending' });
+const unsettled = () => Object.assign(new Error('buyer evaluation has no authoritative outcome yet'), { code: 'seller_vet_reconciliation_required' });
+const noChallenge = () => Object.assign(new Error('counterparty issueChallenge failed', { cause: new DOMException('counterparty deadline expired', 'TimeoutError') }), { code: 'counterparty_vet_unavailable' });
+
+function sleepAbortable(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve(); };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener('abort', done, { once: true });
+  });
+}
+
+export async function waitForCounterpartyRecord({
+  job, request, readRecord, unattempted, allowUnattempted = false, signal, monotonicNow, deadlineMs,
+  questionTimeoutMs = COUNTERPARTY_QUESTION_MS, pollMs = READ_AGAIN_MS, sleep = sleepAbortable, unanswered = unsettled, untilEnded = false,
+}) {
+  assertKitOperationAdmitted('agreementContextProvider.resolveBuyer');
+  for (;;) {
+    if (signal?.aborted || job.open() !== true) throw closed();
+    const remaining = deadlineMs - monotonicNow();
+    if (remaining <= 0) throw unanswered();
+    const timeoutMs = Math.min(questionTimeoutMs, remaining);
+    const controller = new AbortController();
+    let timer, onAbort, read, asked;
+    try {
+      const stop = new Promise((_, reject) => {
+        onAbort = () => { reject(closed()); controller.abort(signal.reason); };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        timer = setTimeout(() => { reject(unsettled()); controller.abort(); }, timeoutMs);
+      });
+      asked = readRecord(request, { signal: controller.signal, timeoutMs });
+      read = await Promise.race([stop, asked]);
+    } catch (error) {
+      if (signal?.aborted || job.open() !== true) throw closed();
+      if (!controller.signal.aborted && error?.code !== 'counterparty_vet_unavailable') throw error;
+      read = { status: 'indeterminate' };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      controller.abort();
+      // The stopped try ends before the caller goes on. callCounterparty ends it at its own time limit at the latest.
+      if (untilEnded) await Promise.allSettled([asked]);
+    }
+    if (signal?.aborted || job.open() !== true) throw closed();
+    if (monotonicNow() >= deadlineMs) throw unanswered();
+    if (read?.status === 'present') return read;
+    if (allowUnattempted && unattempted(read, request)) return read;
+    if (read?.status !== 'indeterminate') throw unsettled();
+    const waitMs = Math.min(pollMs, deadlineMs - monotonicNow());
+    if (waitMs <= 0) throw unanswered();
+    await sleep(waitMs, signal);
+  }
+}
+
+function buyerQuestion(record, evaluation, requirement, presented, possibleRequirements) {
+  const hash = record?.requirementHash;
+  const found = possibleRequirements(requirement).get(hash);
+  if (!found || sha256Hex(canonicalize(found)) !== hash) fail('record-other-requirement', 'the record names an unknown requirement');
+  return { evaluation: { ...evaluation, requirement: hash }, requirement: found, presented };
+}
+
+export async function runSellerCounterpartyFlow({
+  job, evaluation, identity, counterparty, state, prepareSellerAnswer, checkAnswer, signPresentation,
+  readRecord, evaluate, otherSide, vetRows, requirement, possibleRequirements, deps, receiptOf, now, pin = null,
+  monotonicNow = now, signal, attemptDeadlineMs = monotonicNow() + COUNTERPARTY_WAIT_MS,
+  questionTimeoutMs, pollMs, sleep, usableChallenge, authorizeEffect, guard, releaseIssuance, issuanceKey, unattempted,
+}) {
+  assertKitOperationAdmitted('agreementContextProvider.resolveBuyer');
+  let kept = await state.readPresentation(job);
+  if (kept === null) {
+    await authorizeEffect(job);
+    const idempotencyKey = await issuanceKey(job, null);
+    if (signal?.aborted || job.open() !== true) throw closed();
+    // Asked again like the record question: the buyer answers the same key with the same saved challenge.
+    const { challenge } = await waitForCounterpartyRecord({
+      job, request: { jobId: job.jobId, buyer: evaluation.evaluator, seller: evaluation.subject, idempotencyKey },
+      readRecord: async (question, options) => ({ status: 'present', challenge: await counterparty.issueChallenge(question, options) }),
+      signal, monotonicNow, deadlineMs: attemptDeadlineMs, questionTimeoutMs, pollMs, sleep, unanswered: noChallenge, untilEnded: true,
+    });
+    const prepared = prepareSellerAnswer(challenge, { evaluation, identity, now: now() });
+    if (!usableChallenge(challenge)) {
+      await releaseIssuance(job, idempotencyKey);
+      fail('seller_challenge_invalid', 'buyer challenge expired before retention');
+    }
+    if (signal?.aborted || job.open() !== true) throw closed();
+    kept = await state.savePreparedPresentation(job, prepared);
+  }
+  const signedBundle = await signPresentation(job, kept);
+  const { presented, claims } = checkAnswer(signedBundle, kept.challenge);
+  if (pin && !same(presented.for, evaluation)) throw unsettled();
+  const request = { jobId: job.jobId, buyer: evaluation.evaluator, seller: evaluation.subject, identityBundle: signedBundle, requirement };
+  const waitRecord = (allowUnattempted) => waitForCounterpartyRecord({
+    job, request, readRecord, unattempted, allowUnattempted, signal, monotonicNow, deadlineMs: attemptDeadlineMs, questionTimeoutMs, pollMs, sleep,
+  });
+  const retained = await waitRecord(true);
+  let record;
+  if (retained?.status === 'present') record = retained.record;
+  else if (unattempted(retained, request)) {
+    await authorizeEffect(job);
+    if (!usableChallenge(kept.challenge)) fail('seller_challenge_expired', 'buyer challenge expired before evaluation');
+    guard(job, 'counterparty Vet');
+    try { record = await evaluate(request); }
+    catch (error) {
+      if (signal?.aborted || job.open() !== true) throw error;
+      record = (await waitRecord(false)).record;
+    }
+  } else throw unsettled();
+  if (signal?.aborted || job.open() !== true) throw closed();
+  const question = buyerQuestion(record, evaluation, requirement, presented, possibleRequirements);
+  const side = await otherSide(vetRows, [record], question, deps, receiptOf, pin, claims);
+  return Object.freeze({ signedBundle, side });
+}
+
+export async function resumableTwoSided({ directedVet, seller, jobId, open }) {
+  const own = await directedVet.saved(seller, jobId);
+  return own?.body?.overallDecision === 'pass' && open() === true ? Object.freeze({ again: true }) : null;
+}
 
 const operationQueues=new Map(),signingContext=new AsyncLocalStorage();
 const clone=(value)=>JSON.parse(canonicalize(value));
@@ -50,7 +178,7 @@ const SIGNING_STEP='composite';
 // How often a takeover re-reads and re-classifies a step whose evidence moved while it awaited authorization.
 const RECONCILE_ATTEMPTS=3;
 const PRESENTATION_LOOKUP_MAX_BYTES=4096, PRESENTATION_LOOKUP_TIMEOUT_MS=10000;
-const presentationBytes=bundle=>Buffer.from(`dacs-bundle-presentation:v1:${identityBundleHash(bundle)}`).toString('hex');
+const presentationBytes=bundle=>Buffer.from(identityPresentationInput(bundle).bytes).toString('hex');
 const presentationUnknown=(message,cause)=>fail('seller_presentation_indeterminate',message,cause);
 // A job with anchor intents but no party Vet state: its Vets were started by
 // an earlier server version (or its state was deleted after its purchase
@@ -226,7 +354,10 @@ function durableOperationStore(state,job,role,{now,clock,wait={pending:false},re
         catch(cause){throw Object.assign(new AggregateError([error,cause],'party Vet failure could not be durably retained',{cause}),{code:'indeterminate'});}
         throw replayFailure(failure,error);
       }
-      await finish({state:'complete',value});return done(clone(value));
+      // The step ran, so a result that cannot be kept is uncertain, whatever the store reports about its own write.
+      try{await finish({state:'complete',value});}
+      catch(cause){throw Object.assign(new Error('party Vet result could not be durably retained',{cause}),{code:'indeterminate'});}
+      return done(clone(value));
     }));
   };
   const signingScope=()=>{
@@ -307,7 +438,7 @@ function durableOperationStore(state,job,role,{now,clock,wait={pending:false},re
 // made in its pass, right after the effect boundary's final checks, and the
 // presentation is retained in the job's effect history. resolveBuyer,
 // recoverBuyer and resolveSeller check the kit operation guard at each call.
-export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,store,runCreate,buyerAccess=null,retainedScope=null,counterparty=null,vetMode:vetModeOption,now=()=>Date.now(),monotonicNow=()=>performance.now(),log=(line)=>process.stderr.write(line)}) {
+export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,store,runCreate,buyerAccess=null,retainedScope=null,counterparty=null,vetMode:vetModeOption,now=()=>Date.now(),monotonicNow=()=>performance.now(),sleep=(ms)=>new Promise((resolve)=>setTimeout(resolve,ms)),log=(line)=>process.stderr.write(line)}) {
   assertKitOperationAdmitted('createDevnetDemoAgreementContextProvider');
   if(!isSellerCreatePass(runCreate))throw new TypeError('runCreate must be a pass that createSellerCreatePass or the wallet-session port issued');
   const vetMode=sellerFulfilmentVetModeOf(vetModeOption);
@@ -350,10 +481,18 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // The buyer checks on its own clock up to one call deadline after send.
   // Allow 5 seconds of clock skew: a consumed rejected nonce cannot rotate.
   // Delivery beyond the call deadline is outside this seller's control.
-  const usableChallenge=challenge=>Number.isSafeInteger(challenge?.expiresAt)&&challenge.expiresAt-now()>=CHALLENGE_MARGIN_MS;
-  const callCounterparty = async(method,input)=>{
+  // How long a challenge can still be used, in milliseconds; negative when it cannot.
+  const challengeLeftMs=challenge=>{
+    const end=joined ? challenge?.until ?? challenge?.expiresAt : challenge?.expiresAt;
+    return Number.isSafeInteger(end)?end-now()-CHALLENGE_MARGIN_MS:-1;
+  };
+  const usableChallenge=challenge=>challengeLeftMs(challenge)>=0;
+  const callCounterparty = async(method,input,{signal,timeoutMs=COUNTERPARTY_TIMEOUT_MS}={})=>{
     if(!counterpartyReady())fail('counterparty_vet_required','a buyer verifier and its challenge ledger are required');
-    const controller=new AbortController(),maxBytes=65536,timeoutMs=COUNTERPARTY_TIMEOUT_MS;
+    const controller=new AbortController(),maxBytes=65536;
+    if(signal?.aborted)throw closed();
+    const abort=()=>controller.abort(signal.reason);
+    signal?.addEventListener('abort',abort,{once:true});
     let timer;
     try{
       const timeout=new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort();reject(new DOMException('counterparty deadline expired','TimeoutError'));},timeoutMs);});
@@ -369,11 +508,12 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
       });
       return admitRawJson(Buffer.from(text),{maxBytes});
     }catch(cause){fail('counterparty_vet_unavailable',`counterparty ${method} failed`,cause);}
-    finally{clearTimeout(timer);controller.abort();}
+    finally{clearTimeout(timer);signal?.removeEventListener('abort',abort);controller.abort();}
   };
-  const strictRecord = (record, {jobId,bundle,requirement,authority}) => verifyCompositeVerificationRecord(record,
-    {jobId,evaluatedParty:bundle.presentedBy,bundleHash:identityBundleHash(bundle),requirement,verifier:authority,freshness:[],dealSpecific:[]},
-    {nowMs:now,resolve:async()=>null,resolveRecipe:async()=>null,isRecipeSignerAuthorized:()=>false,isVerifyResultSignerAuthorized:()=>false,
+  const strictRecord = (record, {jobId,bundle,requirement,authority,pin,claims}) => verifyCompositeVerificationRecord(record,
+    {jobId,evaluatedParty:bundle.presentedBy,bundleHash:identityBundleHash(bundle),requirement,verifier:authority,freshness:[],dealSpecific:[],
+      ...(pin ? {presence:{bundle,sessionRecipeRegistrySnapshotHash:pin}} : {})},
+    pin ? presenceChecks(joined.deps,pin,bundle,claims) : joined?.deps??{nowMs:now,resolve:async()=>null,resolveRecipe:async()=>null,isRecipeSignerAuthorized:()=>false,isVerifyResultSignerAuthorized:()=>false,
       resolvePublicKey:signature=>sameCanonicalClaimIdentity(signature.signer,authority)?authority:null,verify:verifier.verify,verifyAuthorityAttestation:()=> 'unresolved'});
   const validReceipt = async (read,logicalAddress,artifact,authority,{fresh=false}={}) => read?.status==='present'
     && read.receipt?.state==='finalized' && read.receipt?.observationDisposition==='established'
@@ -388,7 +528,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // identity, that it never signed it and never will under that reservation.
   async function readPresentationSignature(request) {
     if(typeof wallet.reconcilePresentationSignature!=='function')presentationUnknown('the seller presentation signer outcome requires wallet reconciliation');
-    const controller=new AbortController();let timer;
+    const controller=new AbortController();let timer,receipt;
     try{
       const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort();reject(new DOMException('presentation signature lookup deadline expired','TimeoutError'));},PRESENTATION_LOOKUP_TIMEOUT_MS);});
       const raw=await Promise.race([Promise.resolve().then(()=>wallet.reconcilePresentationSignature(Object.freeze({...request}),{
@@ -398,11 +538,12 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
       // brand check is the same one admitRawJson uses.
       if(!nodeTypes.isUint8Array(raw))throw new TypeError('wallet signature lookup must return bounded raw JSON bytes');
       const {status,signature,...identity}=admitRawJson(raw,{maxBytes:PRESENTATION_LOOKUP_MAX_BYTES});
-      const answered=status==='signed'?signature!==undefined:status==='unsigned'&&signature===undefined;
-      if(!answered||!same(identity,request))presentationUnknown('the wallet has no matching seller presentation receipt');
-      return status==='unsigned'?null:signature;
+      receipt={status,signature,matches:same(identity,request)};
     }catch(cause){presentationUnknown('seller presentation signature reconciliation failed',cause);}
     finally{clearTimeout(timer);controller.abort();}
+    const {status,signature,matches}=receipt,answered=status==='signed'?signature!==undefined:status==='unsigned'&&signature===undefined;
+    if(!answered||!matches)presentationUnknown('the wallet has no matching seller presentation receipt');
+    return status==='unsigned'?null:signature;
   }
   function verifiedPresentation(kept,signature) {
     try{return attachIdentityPresentation({bundle:kept.bundle,bundleHash:identityBundleHash(kept.bundle)},signature);}
@@ -441,6 +582,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // pass refusal before the wallet is called, or the wallet's definitive
   // refusal, restores the reservation: nothing was signed. The signature is
   // made in a pass of runCreate and retained under the reservation's operation.
+  // Only a two-sided order (`binding.directed`) waits longer for the wallet's place; that wait ends when the challenge can no longer be used.
   async function signUnderReservation(job,kept,request) {
     try{
       guard(job,'seller presentation');await authorizeEffect(job);
@@ -453,7 +595,15 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
       const raw=await wallet.signBytes(Buffer.from(request.signedBytes,'hex'),request);
       return typeof raw==='string'?raw:Buffer.from(raw).toString('base64url');
     };
-    try{return await signRetainedInPass({runCreate,operationId:`presentation-${request.reservation}`,lane:`job-${job.jobId}`,...vetCreatePass(job)},signValue);}
+    const pass=vetCreatePass(job);
+    if(job.binding.directed===true){
+      const {currentAuthorization}=pass;
+      const waitEnd={inMs:challengeLeftMs(kept.challenge),error:()=>Object.assign(new Error('seller challenge expired while the presentation waited for the wallet'),{code:'seller_challenge_expired'})};
+      pass.currentAuthorization=()=>{if(!usableChallenge(kept.challenge))throw waitEnd.error();return currentAuthorization();};
+      pass.twoSided=true;
+      pass.waitEnd=waitEnd;
+    }
+    try{return await signRetainedInPass({runCreate,operationId:`presentation-${request.reservation}`,lane:`job-${job.jobId}`,...pass},signValue);}
     catch(error){throw !called||DEFINITIVE_REFUSAL_CODES.has(error?.code)?await restoredOrHeld(job,request.reservation,error):error;}
   }
   async function signPresentation(job,kept) {
@@ -479,8 +629,8 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     if(signature===null){
       // The wallet says this reservation never signed: ask again from the
       // row, which replaces an expired challenge and otherwise signs once.
-      await restorePrepared(job,request.reservation);
-      return sellerSession(job);
+      const restored=await restorePrepared(job,request.reservation);
+      return joined ? signPresentation(job,restored.presentation) : sellerSession(job);
     }
     const bundle=verifiedPresentation(kept,signature);
     signature=bundle.presentation.signatures[0].signature;
@@ -503,13 +653,16 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // authoritative read for the counterparty's whole permitted evaluation
   // interval; a winning evaluation may hold its record signature until that
   // deadline. Any record it returns is still strictly verified by the caller.
+  // A purchase that closes meanwhile is not read again: it rejects not-pending.
   const READ_POLL_MS=25;
-  async function readRecordSettled(request) {
+  async function readRecordSettled(job,request) {
     const deadline=monotonicNow()+COUNTERPARTY_TIMEOUT_MS;
     for(;;){
       const read=await callCounterparty('readRecord',request);
       if(read?.status!=='indeterminate'||monotonicNow()>=deadline)return read;
-      await new Promise((resolve)=>setTimeout(resolve,READ_POLL_MS));
+      guard(job,'further Vet record read');
+      await sleep(READ_POLL_MS);
+      guard(job,'further Vet record read');
     }
   }
   // The issuance intent: stored in the job row before the verifier is asked and sent as its
@@ -528,7 +681,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // An answer that expired before it was retained was never presented, so the next attempt may ask anew.
   const releaseIssuance=(job,key)=>state.update(job.jobId,current=>{
     if(!liveJob(current,job)||current.issuance?.key!==key)return undefined;
-    const {issuance:_released,...rest}=current;return rest;
+    return without(current,'issuance');
   });
   async function sellerSession(job) {
     const retained=await state.read(job.jobId);
@@ -547,7 +700,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     if(kept&&!usableChallenge(kept.challenge)&&!retained?.counterpartyRecord
       &&(kept.bundle.presentation||kept.signing?.state==='prepared')){
       const request={jobId:job.jobId,buyer:job.binding.buyerIdentityBundle.presentedBy,seller:wallet.claim,identityBundle:kept.bundle,requirement:SELLER_REQUIREMENT};
-      const read=await readRecordSettled(request);
+      const read=await readRecordSettled(job,request);
       // An expired presentation cannot be evaluated, signed or not. A result
       // already retained for it is still reused as-is (produceSeller reads and
       // verifies it); an exact unused outcome lets a fresh challenge replace
@@ -570,7 +723,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
         || typeof challenge.sessionNonce!=='string' || !/^[a-f0-9]{32,}$/.test(challenge.sessionNonce)) fail('seller_challenge_invalid','buyer challenge is not bound to this session');
       if(!usableChallenge(challenge)){await releaseIssuance(job,idempotencyKey);fail('seller_challenge_invalid','buyer challenge expired before it was retained');}
       if(expired&&challenge.sessionNonce===expired.challenge.sessionNonce)fail('seller_challenge_reused','the expired seller challenge cannot be issued again');
-      const {presentation:_publicationProof,...identity}=listing.seller.identity;
+      const identity=without(listing.seller.identity,'presentation');
       const value={challenge:clone(challenge),bundle:{...identity,presentedAt:now(),sessionNonce:challenge.sessionNonce}};
       value.signing={state:'prepared',signedBytes:presentationBytes(value.bundle)};
       // The challenge was issued while the purchase was pending; if it closed
@@ -588,8 +741,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
         if(!liveJob(current,job)) fail('binding-changed','seller presentation binding changed');
         if(current.presentation&&(!expired||!same(current.presentation,expired)))return undefined;
         if(current.counterpartyRecord)fail('seller_vet_reconciliation_required','the seller challenge already has a retained record');
-        const {issuance:_asked,...unasked}=current;
-        return {...unasked,presentation:value};
+        return {...without(current,'issuance'),presentation:value};
       })).presentation;
     }
     return clone(await signPresentation(job,kept));
@@ -607,10 +759,10 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // failed evaluate the buyer is asked again; only a retained record is taken,
   // and it is verified like any other. A nonce still consumed with no record
   // after the whole evaluation interval is in progress, not terminally lost.
-  async function evaluateOrReadRetained(request) {
+  async function evaluateOrReadRetained(job,request) {
     try{return await callCounterparty('evaluate',request);}
     catch(error){
-      const retained=await readRecordSettled(request).catch(()=>null);
+      const retained=await readRecordSettled(job,request).catch(()=>null);
       if(retained?.status==='present')return retained.record;
       if(retained?.status==='indeterminate')fail('indeterminate','the counterparty evaluation has no authoritative outcome yet',error);
       throw error;
@@ -630,7 +782,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
       // Buyer retains its result before answering evaluate. A lost seller save
       // reads that result; only an exact, authoritative unattempted nonce may
       // start evaluation. Absence/unknown never authorizes another consumption.
-      const retained=await readRecordSettled(request);
+      const retained=await readRecordSettled(job,request);
       if(retained?.status==='present')record=retained.record;
       else if(unattempted(retained,request)){
         await authorizeEffect(job);
@@ -640,7 +792,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
         // evaluation: its one-use challenge would otherwise be consumed and a
         // record signed after the purchase closed.
         guard(job,'counterparty Vet');
-        record=await evaluateOrReadRetained(request);
+        record=await evaluateOrReadRetained(job,request);
       }
       else fail('seller_vet_reconciliation_required','the buyer nonce ledger has no authoritative outcome');
       const strict=await strictRecord(record,{jobId:job.jobId,bundle:identityBundle,requirement:SELLER_REQUIREMENT,authority});
@@ -682,6 +834,203 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   }
   // Marks the job durably before its first signature or anchor intent; from
   // then on its binding is kept, because a write may exist.
+  // These capabilities need the admission store, which opens after the provider.
+  let joined = null;
+  function bindCounterparty(ports) {
+    if (requested || orchestrator || counterparty || joined) throw new TypeError('the buyer verifier cannot be bound');
+    const { directedVet, endCheck, prepareSellerAnswer, checkAnswer, otherSide, possibleRequirements,
+      expectedEvaluations, BASE_REQUIREMENT, signedRecord, receiptOf, deps } = ports;
+    if (!BASE_REQUIREMENT || !deps || ![directedVet?.saved, directedVet?.finish, endCheck, prepareSellerAnswer, checkAnswer,
+      otherSide, possibleRequirements, expectedEvaluations, signedRecord, receiptOf, ports.counterparty?.issueChallenge,
+      ports.counterparty?.readRecord, ports.counterparty?.evaluate].every(fn => typeof fn === 'function'))
+      throw new TypeError('the two directions need their checks and records');
+    // Both the fresh answer and the retained answer came from the evaluator.
+    // Only receiptOf can establish chain evidence. The local decision was made
+    // with the authenticated registry for this job: the evaluator supplies
+    // neither the pin nor proof of our claims.
+    const buyerCopies = async (rows, records, question, checks, receipt, pin, claims) => {
+      if (!pin || !same(question.presented.for, question.evaluation)) throw unsettled();
+      return otherSide(rows, records.map(record => ({ from: 'evaluator', record })),
+        { ...question, sessionRecipeRegistrySnapshotHash: pin },
+        presenceChecks(checks, pin, question.presented.bundle, claims), receipt);
+    };
+    joined = Object.freeze({ ...ports, otherSide: buyerCopies });
+    counterparty = ports.counterparty;
+  }
+  async function readPresentation(job) {
+    const row = await state.read(job.jobId);
+    if (!liveJob(row, job)) fail('binding-changed', 'seller presentation binding changed');
+    return row.presentation ?? null;
+  }
+  const savePreparedPresentation = async (job, { challenge, bundle, signedBytes }) => {
+    const bytes = Buffer.from(signedBytes).toString('hex');
+    if (bytes !== presentationBytes(bundle)) fail('binding-changed', 'the seller presentation bytes changed');
+    const saved = await state.update(job.jobId, (current, rows) => {
+      if (!liveJob(current, job)) fail('binding-changed', 'seller presentation binding changed');
+      if (current.presentation) return undefined;
+      guard(job, 'seller presentation');
+      if (rows().some(([, row]) => row.jobId !== job.jobId && row.writer === wallet.claim
+        && sameCanonicalClaimIdentity(row.presentation?.challenge?.for?.evaluator ?? row.presentation?.challenge?.issuer, challenge.for.evaluator)
+        && row.presentation.bundle.sessionNonce === challenge.nonce))
+        fail('seller_challenge_reused', 'buyer challenge was already presented for another job');
+      delete current.issuance;
+      return { ...current, presentation: { challenge, bundle, signing: { state: 'prepared', signedBytes: bytes } } };
+    });
+    return saved.presentation;
+  };
+  function evaluationFor(jobId, buyer) {
+    const result = joined.expectedEvaluations({ job: jobId, parties: { buyer, seller: wallet.claim } },
+      { buyerAboutSeller: joined.BASE_REQUIREMENT, sellerAboutBuyer: listing.buyerRequirement });
+    if (!result.ok) throw unsettled();
+    return result.evaluations.buyerAboutSeller;
+  }
+  function presenceChecks(checks, pin, expected, claims) {
+    const controlled = ref => Array.isArray(claims) && claims.some(c => c.ref === ref && c.standing === CONTROL_PROVED);
+    return {
+      ...checks,
+      isSessionRecipeRegistrySnapshotAuthenticated: hash => hash === pin,
+      verifyIdentityPresentation: ({ bundle, bundleHash }) => same(bundle, expected)
+        && identityBundleHash(bundle) === bundleHash && controlled(bundle.presentedBy),
+      isPresentedClaimControlled: ({ bundle, claim }) => same(bundle, expected) && controlled(claim.ref),
+    };
+  }
+  function savedPin({ jobId, binding }, own) {
+    const bundle = binding.buyerIdentityBundle, pin = own?.registryHash;
+    if (binding.directed !== true || own?.evaluator !== wallet.claim || own.body?.jobId !== jobId
+      || own.body.evaluatedParty !== bundle.presentedBy || own.body.overallDecision !== 'pass'
+      || own.body.bundleHash !== identityBundleHash(bundle) || own.body.requirementHash !== sha256Hex(canonicalize(listing.buyerRequirement))
+      || typeof pin !== 'string' || !/^[0-9a-f]{64}$/.test(pin) || own.presence?.sessionRecipeRegistrySnapshotHash !== pin)
+      throw unsettled();
+    return pin;
+  }
+  function checkedCopy(side) {
+    if (side?.state !== 'fetched') throw unsettled();
+    const provenCopies = side.copies.filter(copy => copy.verification.status === 'valid' || copy.signed);
+    if (provenCopies.length !== 1 || provenCopies[0].verification.status !== 'valid') throw unsettled();
+    return provenCopies[0];
+  }
+  const proven = (record, receipt, writer) => receipt?.state === 'finalized'
+    && receipt.logicalAddress === compositeVerificationAddress(record.jobId, record.evaluatedParty)
+    && receipt.contentHash === contentHash(record) && sameCanonicalClaimIdentity(receipt.writer, writer);
+  async function produceDirected(job, signal, attemptDeadlineMs) {
+    const { jobId } = job, seller = wallet.claim, buyer = job.binding.buyerIdentityBundle.presentedBy;
+    const { directedVet, endCheck, signedRecord } = joined;
+    let own;
+    try { own = await directedVet.saved(seller, jobId); }
+    catch (error) {
+      if (error?.code !== 'vet.record_changed') throw error;
+      own = null;
+    }
+    const decision = own?.body?.overallDecision;
+    if (decision !== 'pass') {
+      if (own === null || ['fail', 'indeterminate', 'error'].includes(decision)) endCheck(jobId, { sign: own !== null });
+      return { disposition: 'indeterminate', reason: 'our check of the buyer did not pass' };
+    }
+    const pin = savedPin(job, own);
+    await markWrite(job);
+    await authorizeEffect(job);
+    const questionController = new AbortController();
+    const forwardAbort = () => questionController.abort(signal.reason);
+    if (signal?.aborted) questionController.abort(signal.reason);
+    else signal?.addEventListener('abort', forwardAbort, { once: true });
+    const questionSignal = questionController.signal;
+    const questionJob = { ...job, open: () => (questionSignal.aborted ? false : job.open()) };
+    const call = (method) => (input, options) => callCounterparty(method, input, options ?? { signal: questionSignal });
+    const writeTask = (async () => {
+      let finished;
+      try { finished = await directedVet.finish(seller, jobId); }
+      catch (error) {
+        if (error?.code !== 'vet.record_changed') {
+          questionController.abort(error);
+          throw error;
+        }
+        finished = null;
+      }
+      if (finished === null || !same(own.body, finished.body) || own.operationId !== finished.operationId) {
+        questionController.abort();
+        return { unavailable: true };
+      }
+      try {
+        if (savedPin(job, finished) !== pin) throw unsettled();
+        const record = signedRecord(finished);
+        if (!record || record.jobId !== jobId || record.evaluatedParty !== buyer || record.bundleHash !== identityBundleHash(job.binding.buyerIdentityBundle)
+          || !proven(record, finished.receipt, seller)) throw unsettled();
+        return { unavailable: false, record };
+      } catch (error) {
+        questionController.abort(error);
+        throw error;
+      }
+    })();
+    const questionTask = (async () => runSellerCounterpartyFlow({
+      ...joined, job: questionJob, pin, signal: questionSignal, attemptDeadlineMs, monotonicNow, now, vetRows: store, evaluation: evaluationFor(jobId, buyer),
+      identity: listing.seller.identity, requirement: joined.BASE_REQUIREMENT, state: { readPresentation, savePreparedPresentation },
+      counterparty: { issueChallenge: call('issueChallenge') }, readRecord: call('readRecord'), evaluate: call('evaluate'),
+      signPresentation, usableChallenge, authorizeEffect, guard, releaseIssuance, issuanceKey, unattempted,
+    }))();
+    let writeResult, questionResult;
+    try {
+      [writeResult, questionResult] = await Promise.allSettled([writeTask, questionTask]);
+    } finally {
+      signal?.removeEventListener('abort', forwardAbort);
+    }
+    if (writeResult.status === 'rejected') throw writeResult.reason;
+    if (writeResult.value.unavailable) {
+      endCheck(jobId, { sign: false });
+      return { disposition: 'indeterminate', reason: 'our saved check is unavailable' };
+    }
+    if (questionResult.status === 'rejected') throw questionResult.reason;
+    const { record } = writeResult.value;
+    const { signedBundle, side } = questionResult.value;
+    const copy = checkedCopy(side), other = copy.verification.record;
+    if (!proven(other, copy.receipt, buyer)) throw unsettled();
+    await state.update(jobId, current => {
+      if (!liveJob(current, job) || !same(current.presentation?.bundle, signedBundle)) fail('binding-changed', 'seller presentation changed');
+      guard(job, 'context');
+      if (current.counterpartyRecord && (!same(current.counterpartyRecord, other) || !same(current.directedRecord, record)))
+        fail('conflict', 'the retained records changed');
+      return { ...current, directedRecord: record, counterpartyRecord: other };
+    });
+    return { side, pin };
+  }
+  async function directedProof(row, expected, produced) {
+    if (row.binding.directed !== true || row.binding.scope.jobId !== row.jobId
+      || !same(row.binding, bindingFor(row.binding.scope, row.binding.buyerIdentityBundle))) throw unsettled();
+    const bundle = row.binding.buyerIdentityBundle, buyer = bundle.presentedBy;
+    const { presented, claims } = joined.checkAnswer(expected.sellerBundle, row.presentation.challenge);
+    const evaluation = evaluationFor(row.jobId, buyer);
+    const question = buyerQuestion(expected.seller, evaluation, joined.BASE_REQUIREMENT, presented, joined.possibleRequirements);
+    const own = await joined.directedVet.saved(wallet.claim, row.jobId);
+    const pin = savedPin(row, own);
+    if (!same(presented.for, evaluation) || (produced && produced.pin !== pin)) throw unsettled();
+    const copy = checkedCopy(produced?.side ?? await joined.otherSide(store, [expected.seller], question, joined.deps, joined.receiptOf, pin, claims));
+    if (!own || !same(joined.signedRecord(own), expected.buyer) || !proven(expected.buyer, own.receipt, wallet.claim)
+      || !same(copy.verification.record, expected.seller) || !proven(expected.seller, copy.receipt, buyer)) throw unsettled();
+    // The keys name the evaluated party. Only the seller's write has a local CREATE.
+    if (await anchor.verifyReceipt({ logicalAddress: own.receipt.logicalAddress, artifact: expected.buyer,
+      artifactKind: 'CompositeVerificationRecord', receipt: own.receipt, verifier: wallet.claim, fresh: true }) !== 'valid') throw unsettled();
+
+    // receiptOf rechecks the admitted buyer's CREATE from the signed checkpoint.
+    // Only the read time can change, including its copy inside the encoded proof.
+    const { decodeDemosAnchorReceiptProof, isAnchorReceipt } = await import('@kynesyslabs/dacs');
+    function peerWrite(receipt) {
+      if (!isAnchorReceipt(receipt) || !/^[0-9a-f]{64}$/.test(receipt.transactionRef.value)) throw unsettled();
+      const proof = decodeDemosAnchorReceiptProof(receipt);
+      if (proof.operation !== 'create') throw unsettled();
+      delete proof.nativeRead.observedAt;
+      return { ...without(receipt, 'observedAt'), evidence: proof };
+    }
+    try {
+      const first = peerWrite(copy.receipt);
+      const fresh = await joined.receiptOf(expected.seller);
+      if (fresh?.from !== 'chain' || !proven(expected.seller, fresh.receipt, buyer) || !same(first, peerWrite(fresh.receipt))
+        || fresh.receipt.observedAt < copy.receipt.observedAt) throw unsettled();
+    } catch { throw unsettled(); }
+    // The seller retained this buyer bundle (including its nonce) and checked its hash against its own record.
+    const control = checkPresentation(bundle, { nonce: bundle.sessionNonce, for: { subject: buyer } });
+    if (!control.ok) throw unsettled();
+    return { requirement: question.requirement, pin, seller: claims, buyer: control.claims,
+      receipts: { buyer: own.receipt, seller: copy.receipt }, presented };
+  }
   async function markWrite(job) {
     await state.update(job.jobId,(current)=>{
       if(!liveJob(current,job))fail('context_released','the context job ended; no new effect is authorized');
@@ -863,7 +1212,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // quarantined for good (nothing is read back, signed or sent for it).
   // Answers 'bound', 'conflict' (bound to another binding), 'mode' (the same binding
   // under the other Vet mode, with writes started) or 'legacy'.
-  const withoutMode=binding=>{const {vetMode:_mode,...rest}=binding;return rest;};
+  const withoutMode=binding=>without(binding,'vetMode');
   const disposable=row=>!row.writeStarted&&!['selected','ended'].includes(row.lifecycle?.state);
   async function bind(job,addresses) {
     for(let tries=0;tries<3;tries+=1){
@@ -970,7 +1319,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   }
   // Admission tickets fence production; membership records only answered times.
   // The orchestrator mode is part of its binding only, so counterparty bindings stay byte-identical.
-  const bindingFor=(scope,buyerIdentityBundle)=>{const {generatedAt,...terms}=scope;return{scope:terms,buyerIdentityBundle,sellerRequirement:SELLER_REQUIREMENT,...(orchestrator?{vetMode}:{})};};
+  const bindingFor=(scope,buyerIdentityBundle)=>{return{scope:without(scope,'generatedAt'),buyerIdentityBundle,sellerRequirement:joined?.BASE_REQUIREMENT??SELLER_REQUIREMENT,...(joined?{directed:true}:{}),...(orchestrator?{vetMode}:{})};};
   const validate=(scope)=>{requireJobId(scope?.jobId);if(!Number.isSafeInteger(scope.generatedAt)||scope.generatedAt<0)fail('context_time_invalid','context time must be a nonnegative safe integer');};
   const admissible=(row,ticket)=>Boolean(row?.binding&&same(row.binding,ticket.binding)
     &&row.lifecycle?.incarnation===ticket.incarnation&&row.lifecycle.epoch===ticket.epoch
@@ -998,7 +1347,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     });
     return{ticket:ticketFor(row,scope.generatedAt)};
   }
-  const descriptor=(input,vetRequirements)=>{const {generatedAt,...base}=input;return{input:base,vetRequirements};};
+  const descriptor=(input,vetRequirements)=>({input:without(input,'generatedAt'),vetRequirements});
   const checkpointRecord=(row,role)=>{
     const kept=Object.values(row.ops?.[role]?.checkpoints??{}).filter(value=>['composite-submitting','complete'].includes(value.stage)&&value.record);
     return kept.length===1?kept[0].record:null;
@@ -1007,27 +1356,34 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // may be absent: a seller non-pass is answered from the one-record state.
   const proofIdentity=(row)=>{
     if(orchestrator){const seller=checkpointRecord(row,'seller');return seller?{buyer:checkpointRecord(row,'buyer'),seller,sellerBundle:listing.seller.identity}:null;}
-    const buyer=checkpointRecord(row,'buyer');
+    const buyer=joined?row.directedRecord:checkpointRecord(row,'buyer');
     if(!buyer||!row.counterpartyRecord||!row.presentation?.bundle?.presentation)return null;
     return{buyer,seller:row.counterpartyRecord,sellerBundle:row.presentation.bundle};
   };
   // All adapters authenticate these exact checkpoint identities at canonical addresses.
-  async function project(row,time){
+  async function project(row,time,produced){
     if(!ownTerms(row.binding?.scope)||sellerFulfilmentVetModeOf(row.binding?.vetMode)!==vetMode)return null;
     const expected=proofIdentity(row);if(!expected)return null;
     const buyerIdentityBundle=row.binding.buyerIdentityBundle,scope={...row.binding.scope,generatedAt:time};
-    const records=[],requirements=[];
-    const parties=[['buyer',buyerIdentityBundle,wallet.claim,listing.buyerRequirement],['seller',expected.sellerBundle,orchestrator?wallet.claim:buyerIdentityBundle.presentedBy,SELLER_REQUIREMENT]];
+    const records=[],requirements=[],verified={};
+    const proof=joined?await directedProof(row,expected,produced):null;
+    const sellerRequirement=proof?proof.requirement:SELLER_REQUIREMENT;
+    const parties=[['buyer',buyerIdentityBundle,wallet.claim,listing.buyerRequirement],['seller',expected.sellerBundle,orchestrator?wallet.claim:buyerIdentityBundle.presentedBy,sellerRequirement]];
     // The answer lists buyer then seller; the orchestrator reads seller first, as it wrote first.
     for(const [role,bundle,authority,requirement] of orchestrator?[...parties].reverse():parties){
       const logicalAddress=compositeVerificationAddress(row.jobId,bundle.presentedBy);
-      const read=await anchor.readRetained({logicalAddress,artifactKind:'CompositeVerificationRecord',fresh:true},PASSIVE_RETAINED_READ);
-      if(read?.status!=='present'||!same(read.artifact,expected[role]))return null;
-      const strict=await strictRecord(read.artifact,{jobId:row.jobId,bundle,requirement,authority});
-      if(strict.status!=='valid'||!sameCanonicalClaimIdentity(read.artifact.signature?.signer,authority)
-        ||!await validReceipt(read,logicalAddress,read.artifact,authority))return null;
-      if(read.artifact.overallDecision!=='pass')return{refused:nonPass(read.artifact)};
-      const recordRef={anchor:{kind:'storage-program',locator:logicalAddress},contentHash:contentHash(read.artifact),signer:authority};
+      const artifact=expected[role];
+      let read;
+      if(!joined){
+        read=await anchor.readRetained({logicalAddress,artifactKind:'CompositeVerificationRecord',fresh:true},PASSIVE_RETAINED_READ);
+        if(read?.status!=='present'||!same(read.artifact,artifact))return null;
+      }
+      const strict=await strictRecord(artifact,{jobId:row.jobId,bundle,requirement,authority,pin:proof?.pin,claims:proof?.[role]});
+      if(strict.status!=='valid'||!sameCanonicalClaimIdentity(artifact.signature?.signer,authority)
+        ||(!joined&&!await validReceipt(read,logicalAddress,artifact,authority)))return null;
+      if(artifact.overallDecision!=='pass')return{refused:nonPass(artifact)};
+      if(proof)verified[role]=strict;
+      const recordRef={anchor:{kind:'storage-program',locator:logicalAddress},contentHash:contentHash(artifact),signer:authority};
       const index=role==='buyer'?0:1;
       records[index]={identityBundle:clone(bundle),vetRecordRef:recordRef};
       requirements[index]={vetRecordRef:clone(recordRef),evaluatedParty:bundle.presentedBy,requirement:clone(requirement),verifier:authority,freshness:[],dealSpecific:[]};
@@ -1035,7 +1391,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     const input={jobId:row.jobId,verifiedListing:{disposition:'verified',listing,pin:listingPin(listing)},buyer:records[0],seller:records[1],selectedRail:{...DEM_RAIL},payoutBindings:[{railId:DEM_RAIL.railId,phaseIndex:protocolSupport(listing).phases.payment,payeeAddress:scope.payee}],generatedAt:time};
     const value=descriptor(input,requirements);
     if(row.seller&&(!same(row.seller.input,value.input)||!same(row.seller.vetRequirements,value.vetRequirements)))return null;
-    return{scope,input,vetRequirements:requirements,proofs:expected};
+    return{scope,input,vetRequirements:requirements,proofs:expected,...(proof?{proof,verified}:{})};
   }
   function checkCandidate(row,ticket,candidate,answered=true){
     authorized(row,ticket,answered);
@@ -1062,9 +1418,10 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   }
   const buyerAnswer=value=>({disposition:'present',value:{scope:clone(value.scope),input:clone(value.input)}});
   // writable must re-read the caller's durable purchase state before effects.
-  async function resolveBuyer({scope,buyerIdentityBundle},{writable}={}){
+  async function resolveBuyer({scope,buyerIdentityBundle},{writable,signal}={}){
     assertKitOperationAdmitted('agreementContextProvider.resolveBuyer');
     requested=true;validate(scope);
+    const deadline=joined?monotonicNow()+COUNTERPARTY_WAIT_MS:null;
     if(typeof writable!=='function')throw new TypeError('a durable purchase-state check is required');
     if(writable()!==true)fail('not-pending','the purchase is no longer pending');
     assertAccess(buyerIdentityBundle.presentedBy);
@@ -1073,10 +1430,12 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     for(const [key,row] of await store.entries())if(key.startsWith('seller-challenge/')&&!(await state.read(row.jobId)))await store.update(key,current=>current?.jobId===row.jobId?null:undefined);
     const admitted=await admit(scope,buyerIdentityBundle);
     if(admitted.refused)return{...ADMISSION_REFUSALS[admitted.refused]};
-    const produced=await jobVet(scope,buyerIdentityBundle,writable,admitted.ticket);
+    const job={jobId:scope.jobId,...admitted.ticket,open:()=>!signal?.aborted&&writable()===true};
+    const produced=joined?await trackProducer(job,()=>produceDirected(job,signal,deadline)):await jobVet(scope,buyerIdentityBundle,writable,admitted.ticket);
+    if(produced.disposition==='indeterminate')return produced;
     if(produced.refused)return typeof produced.refused==='object'?produced.refused:{disposition:'rejected',reason:'context binding conflict'};
     const row=await state.read(scope.jobId);authorized(row,admitted.ticket,false);
-    const candidate=await project(row,scope.generatedAt);if(candidate?.refused)return candidate.refused;if(!candidate)fail('party_vet_unavailable','the exact context proofs do not authenticate');
+    const candidate=await project(row,scope.generatedAt,produced);if(joined)guard(job,'context');if(candidate?.refused)return candidate.refused;if(!candidate)fail('party_vet_unavailable','the exact context proofs do not authenticate');
     return buyerAnswer(await finish(scope.jobId,admitted.ticket,candidate,true));
   }
   async function readCandidate(scope,buyerIdentityBundle){
@@ -1168,12 +1527,13 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     if(!resumableRow(current,scope,buyerIdentityBundle)||!same(cutState(current),cutState(row)))return null;
     return writes?{writes}:keptStart?{writes,kept:'landed'}:null;
   }
-  async function resumableBuyer({scope,buyerIdentityBundle},{keptStart=false}={}){
+  async function resumableBuyer({scope,buyerIdentityBundle},{keptStart=false,writable}={}){
     requested=true;
     if(!ownTerms(scope))return null;
     validate(scope);assertAccess(buyerIdentityBundle.presentedBy);
     const row=await state.read(scope.jobId);if(!resumableRow(row,scope,buyerIdentityBundle))return null;
     if(orchestrator)return resumableOrchestrator({scope,buyerIdentityBundle},row,keptStart===true);
+    if(joined)return resumableTwoSided({directedVet:joined.directedVet,seller:wallet.claim,jobId:scope.jobId,open:writable});
     let writes=0,cut=false;
     for(const party of [buyerIdentityBundle.presentedBy,wallet.claim]){
       const logicalAddress=compositeVerificationAddress(scope.jobId,party);
@@ -1292,7 +1652,39 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     readRetainedScope=reader;
     return Object.freeze({sellerBundlePresentedBy:sellerPresentedBy});
   }
-  return{vetMode,resolveBuyer,recoverBuyer,readBackRecords,resumableBuyer,resolveSeller,release,sweep,bindRetainedScope,withheldVet,resumeWithheldVet,usage:()=>store.usage?.()??null,assertBuyerAccess:assertAccess,contexts,invocations};
+  // Replay only a context that was already admitted. No evaluator, signature,
+  // CREATE or context write can be requested by this read.
+  async function readPair({ input, vetRequirements }, signal) {
+    assertKitOperationAdmitted('agreementContextProvider.resolveSeller');
+    if (!joined || !joined.readRegistry) throw unsettled();
+    const { jobId, generatedAt } = input;
+    const row = await state.read(jobId);
+    if (!row?.seller || row.binding?.directed !== true || row.jobId !== jobId) throw unsettled();
+    const ticket = ticketFor(row, generatedAt);
+    if (!eligible(row, ticket)) throw unsettled();
+    const candidate = await project(row, generatedAt);
+    if (!candidate?.proof || !same(candidate.input, input) || !same(candidate.vetRequirements, vetRequirements)) throw unsettled();
+    const { proof, verified } = candidate;
+    signal.throwIfAborted();
+    const registry = await joined.readRegistry(jobId);
+    if (registry?.jobId !== jobId || registry.snapshotHash !== proof.pin) throw unsettled();
+    const session = { job: jobId, parties: { buyer: input.buyer.identityBundle.presentedBy, seller: wallet.claim } };
+    const requirements = { sellerAboutBuyer: listing.buyerRequirement, buyerAboutSeller: proof.requirement };
+    const { evaluations } = joined.expectedEvaluations(session, requirements);
+    const side = (role, presented) => ({ state: 'fetched', presented,
+      copies: [{ verification: verified[role], signed: null, receipt: proof.receipts[role] }] });
+    const bundle = row.binding.buyerIdentityBundle;
+    const sides = {
+      sellerAboutBuyer: side('buyer', { for: evaluations.sellerAboutBuyer, challenge: bundle.sessionNonce, bundle }),
+      buyerAboutSeller: side('seller', proof.presented),
+    };
+    signal.throwIfAborted();
+    await finish(jobId, ticket, candidate);
+    return { requirements, sides };
+  }
+  const provider = {vetMode,resolveBuyer,recoverBuyer,readBackRecords,resumableBuyer,resolveSeller,release,sweep,bindRetainedScope,bindCounterparty,withheldVet,resumeWithheldVet,usage:()=>store.usage?.()??null,assertBuyerAccess:assertAccess,contexts,invocations};
+  if (!orchestrator) pairReaders.set(provider, { readPair, ready: () => Boolean(joined) });
+  return provider;
 
 }
 

@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import { randomUUID } from "node:crypto";
 import { types as nodeTypes } from "node:util";
 
@@ -512,7 +513,7 @@ const positiveAmount = (value: unknown, label: string): bigint => {
 
 const nonEmpty = (value: unknown, label: string): string => {
   if (typeof value !== "string" || value.length === 0 || value.trim() !== value ||
-      value.normalize("NFC") !== value) {
+      !isNfc(value)) {
     throw new DacsError(`${label} must be a non-empty exact NFC string`);
   }
   return value;

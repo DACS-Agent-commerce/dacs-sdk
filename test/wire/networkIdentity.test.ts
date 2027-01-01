@@ -95,7 +95,7 @@ const errorCode = async (fn: () => unknown) => {
 async function attemptEveryEffect(binding: unknown, local: unknown) {
   const buyer = instrumentedParty(), seller = instrumentedParty(), session = instrumentedParty();
   const transport = instrumentedTransport();
-  const profile = (binding as Tp1Binding | undefined)?.profile ?? { id: "dacs-testnet-tp1", revision: "TP-1", base: "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20", chainIdentity: "e".repeat(64), pinVersion: "x" };
+  const profile = (binding as Tp1Binding | undefined)?.profile ?? { id: "dacs-testnet-tp1", revision: fixtureWire.TP1_PROFILE_REVISION, modules: fixtureWire.TESTNET_PROFILE_TP1.tuple, base: "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20", chainIdentity: "e".repeat(64), pinVersion: "x" };
   const b = binding as Tp1Binding;
   const request: WireRequestPayload = { version: "1", kind: "request", method: "POST", path: "/dacs/v1/commitments", bodyHash: "f".repeat(64), jobId: JOB, buyer: buyer.signer.claim, seller: seller.signer.claim, listingPin: PIN, agreementHash: "a".repeat(64), nonce: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX", expiresAt: NOW + 30_000, profile };
   const delegationPayload = { version: "1" as const, kind: "seller-session-delegation" as const, buyer: buyer.signer.claim, sessionPublicKey: session.raw, seller: seller.signer.claim, listingPin: PIN, jobId: JOB, notBefore: NOW - 1000, expiresAt: NOW + 60_000, profile };
@@ -148,7 +148,7 @@ describe("TP-1 network identity gate", () => {
     });
   }
   it("refuses missing and forged bindings before every signing effect", async () => {
-      for (const forged of [undefined, { profile: { id: "dacs-testnet-tp1", revision: "TP-1", base: "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20", chainIdentity: mockedMainnet.chainIdentity, pinVersion: "1" }, recordDigest: "0".repeat(64), local: RPC_A, localDigest: digest(RPC_A) }]) {
+      for (const forged of [undefined, { profile: { id: "dacs-testnet-tp1", revision: fixtureWire.TP1_PROFILE_REVISION, modules: fixtureWire.TESTNET_PROFILE_TP1.tuple, base: "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20", chainIdentity: mockedMainnet.chainIdentity, pinVersion: "1" }, recordDigest: "0".repeat(64), local: RPC_A, localDigest: digest(RPC_A) }]) {
         const result = await attemptEveryEffect(forged, RPC_A);
         expect(Object.values(result.codes)).toEqual(Array(5).fill("tp1_binding_required"));
         expect(result.signatures).toBe(0);

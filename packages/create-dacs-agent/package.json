@@ -1,6 +1,6 @@
 {
   "name": "create-dacs-agent",
-  "version": "0.1.0-alpha.4",
+  "version": "0.1.0-alpha.5",
   "description": "Create bounded offline or guarded live DACS agent projects.",
   "keywords": [
     "dacs",

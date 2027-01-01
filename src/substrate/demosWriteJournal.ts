@@ -126,7 +126,11 @@ export interface DemosWriteJournalLease {
   readonly snapshot: Readonly<DemosWriteJournalSnapshot>;
   /** Replace or append one record while retaining the wallet fence. */
   put(record: DemosWriteJournalRecord): Promise<void>;
-  /** Fail if another generation has superseded this worker. */
+  /**
+   * Fail if another generation has superseded this worker. An error with the
+   * code `demos-write-lease-lost` says that this lease can never be current again;
+   * any other error is a failed check, and a held write is checked again.
+   */
   assertCurrent(): Promise<void>;
   /** Idempotently release the exclusive wallet lease. */
   release(): Promise<void>;
@@ -135,6 +139,13 @@ export interface DemosWriteJournalLease {
 export interface DemosWriteJournal {
   acquire(key: DemosWriteJournalKey): Promise<DemosWriteJournalLease>;
 }
+
+/** @internal The `code` of an `assertCurrent` error for a lease that can never be current again. */
+export const DEMOS_WRITE_LEASE_LOST = "demos-write-lease-lost";
+
+/** @internal */
+export const isDemosWriteLeaseLost = (error: unknown): boolean =>
+  error instanceof Error && (error as { code?: unknown }).code === DEMOS_WRITE_LEASE_LOST;
 
 function journalKey(key: DemosWriteJournalKey): string {
   return `${key.chainIdentity}\0${key.wallet}`;
@@ -179,9 +190,8 @@ export function createInMemoryDemosWriteJournal(): DemosWriteJournal {
 
       const assertCurrent = async (): Promise<void> => {
         if (released || states.get(encoded)?.generation !== generation) {
-          throw new Error(
-            `Demos write journal fence ${generation} is no longer current`,
-          );
+          const error = new Error(`Demos write journal fence ${generation} is no longer current`);
+          throw Object.assign(error, { code: DEMOS_WRITE_LEASE_LOST });
         }
       };
 

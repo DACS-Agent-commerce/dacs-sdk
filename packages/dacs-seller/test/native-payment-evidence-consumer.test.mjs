@@ -381,3 +381,16 @@ for (const mode of ['empty', 'found', 'own unreadable', 'foreign', 'index refuse
     assert.deepEqual(gets, mode === 'index refused' ? [] : ['found', 'foreign', 'own 404'].includes(mode) ? [foreign, f.native.storageAddress] : [foreign]);
   });
 }
+
+test('only a complete answer that names another transaction as creator is marked as created by another', async () => {
+  const other = 'b'.repeat(64), text = 'native creation provenance names another transaction';
+  for (const [provenance, marked] of [[{ createdByTx: other, interactionTxs: [other] }, true], [{ createdByTx: null, interactionTxs: [other] }, false],
+    [{ createdByTx: other }, false], [{ createdByTx: other, interactionTxs: [] }, false], [{ interactionTxs: [] }, false]]) {
+    const f = await consumerFixture();
+    delete f.native.createdByTx;
+    delete f.native.interactionTxs;
+    Object.assign(f.native, provenance);
+    const read = await f.consumer.readEvidence({ ...f.input, answerProjectionOnly: false });
+    assert.deepEqual([read.disposition, read.reason, read.createdByAnother], ['indeterminate', text, marked ? true : undefined], JSON.stringify(provenance));
+  }
+});

@@ -1,7 +1,8 @@
 /** How a seller continues, on its own, an effect request it already accepted: one more attempt of the same operation in the wire journal. */
 import { canonicalize } from "../canonical/jcs.js";
 import { sha256Hex } from "../canonical/hash.js";
-import { reserveEffectRequest, wireOperationBinding, wireRequestHash, type WireRequestPayload } from "./envelope.js";
+import { reserveEffectRequest, wireRequestHash, type WireRequestPayload } from "./envelope.js";
+import { wireOperationBinding } from "./operation.js";
 import { inspectWireOperation, journalStore, journalTime, lapsedAttempts, MAX_EFFECT_ATTEMPTS, type WireEffect, type WireRequestJournal } from "./journal.js";
 import { fail, isUint } from "./validate.js";
 

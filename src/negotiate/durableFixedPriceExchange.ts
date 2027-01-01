@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import { types as nodeTypes } from "node:util";
 
 import type {
@@ -333,7 +334,7 @@ const isNonEmpty = (value: unknown): value is string =>
   typeof value === "string" &&
   value.length > 0 &&
   value.trim() === value &&
-  value.normalize("NFC") === value;
+  isNfc(value);
 const clone = <T>(value: T): T => structuredClone(value);
 
 function exactKeys(
@@ -1131,27 +1132,39 @@ class DurableFixedPriceAgreementCoordinator {
     let heartbeat = Promise.resolve();
     const noError = Symbol();
     let heartbeatError: unknown = noError;
+    let beating = false, missed = false;
     const interval = Math.max(
       1,
       Math.min(30_000, Math.floor(this.#durability.leaseTtlMs / 3)),
     );
     const timer = setInterval(() => {
+      if (beating) { missed = true; return; }
+      beating = true;
       heartbeat = heartbeat
-        .then(() => this.#renew())
+        .then(async () => {
+          do {
+            missed = false;
+            await this.#renew();
+          } while (missed);
+        })
         .catch((error: unknown) => {
           if (heartbeatError === noError) heartbeatError = error;
-        });
+        })
+        .finally(() => { beating = false; });
     }, interval);
     timer.unref();
     try {
       const result = await operation(fence);
       clearInterval(timer);
+      missed = false;
       await heartbeat;
       if (heartbeatError !== noError) throw heartbeatError;
       await this.#renew();
       return result;
     } finally {
       clearInterval(timer);
+      missed = false;
+      await heartbeat;
     }
   }
 

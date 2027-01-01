@@ -6,6 +6,11 @@
 // Approval is held in SDK source (./approval.ts) and never taken from the
 // caller. No network label, fixture constant or value observed from an RPC can
 // stand in for it.
+import {
+  isKnownProfile as knownModuleProfile, isModuleVersions, isRecordWrites, PHASE1_MODULE_VERSIONS, PHASE1_POLICY,
+  PHASE1_PROFILE_REVISION, PHASE1_RECORD_WRITES, PROFILE_KEYS, revisionsOf, versionReason,
+  type ModuleVersions, type Profile, type RecordWrites,
+} from "../ingress/v1/profile/policy.js";
 import { activeRig } from "../internal/rig-context.js";
 import { canonicalize } from "../canonical/jcs.js";
 import { sha256Hex } from "../canonical/hash.js";
@@ -14,19 +19,25 @@ import { TP1_APPROVED_IDENTITY_RECORD_DIGESTS, TP1_REFUSED_CHAIN_IDENTITIES } fr
 import { canonicalNodeEndpoint, TP1_APPROVED_CHAIN_IDENTITY } from "./node-endpoint.js";
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_V1 } from "./routes.js";
 import { assertNewText } from "../canonical/combining.js";
-import { fail, hasKeys, HASH, isClaim, isRecord, ownedArtifact, ownedConfig, ownedFields, ownedOrNothing, uncurry } from "./validate.js";
+import { fail, hasKeys, HASH, isClaim, isRecord, ownedArtifact, ownedConfig, ownedFields, ownedOrNothing, sameCanonical, uncurry } from "./validate.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
 
+import { phaseOneWire } from "./revision.js";
+
+const publicKeys = Object.freeze(["id", "revision", "base", "chainIdentity", "pinVersion"] as const);
+const ORDINARY_PROFILE_REVISIONS: readonly string[] = Object.freeze(["TP-1"]);
+const UNREADABLE_ORDER_KIND = "saved order profile kind cannot be determined";
+const INVALID_ORDINARY_ORDER = "saved ordinary order profile is invalid or does not match this chain";
 export const TP1_PROFILE_ID = "dacs-testnet-tp1";
 /** The profile revision. Each later revision (TP-1.1, ...) is a new value with its own base. */
-export const TP1_PROFILE_REVISION = "TP-1";
+export const TP1_PROFILE_REVISION = phaseOneWire ? PHASE1_PROFILE_REVISION : "TP-1";
 /** The profile revisions this SDK defines. A received revision is compared exactly: any other value is unknown. */
-export const TP1_PROFILE_REVISIONS: readonly string[] = Object.freeze([TP1_PROFILE_REVISION]);
+export const TP1_PROFILE_REVISIONS: readonly string[] = phaseOneWire ? revisionsOf(PHASE1_POLICY) : Object.freeze(["TP-1"]);
 /** DACS-Standard `next` d45c0a2: TP-1's proposed reference revision and the SDK's vector pin. */
 export const TP1_BASE_REVISION = "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20";
 export const TP1_DECLARATION = "experimental testnet implementation; not a conformant live DACS profile";
 
-/** What a TP-1 seller sells and how it delivers it. Discovery states exactly this. */
+/** The fixed-price capabilities of a TP-1 seller. */
 export const TP1_CAPABILITIES = deepFreeze({
   capability: "FP-DEM",
   negotiation: ["negotiate-fixed-price"],
@@ -42,6 +53,13 @@ export const TP1_CAPABILITIES = deepFreeze({
     synchronous: true,
   },
   buyerRequestInput: false,
+});
+
+/** A TP-1 seller offering a price range on the same rail and services. */
+export const TP1_RFQ_CAPABILITIES = deepFreeze({
+  ...TP1_CAPABILITIES,
+  capability: "RFQ-DEM",
+  negotiation: ["negotiate-rfq"],
 });
 
 export const TP1_IDENTITY_RECORD_FORMAT = "dacs-testnet-identity-record/v1";
@@ -91,7 +109,8 @@ export const TESTNET_PROFILE_TP1 = deepFreeze({
     status: "proposed reference revision; composition qualification pending",
   },
   // spec/PROFILE.md:43-50 at d45c0a2.
-  tuple: { CORE: "0.3", "DACS-1": "0.7", "DACS-2": "0.6", "DACS-3": "0.5", "DACS-4": "0.8", "DACS-5": "0.5" },
+  tuple: PHASE1_MODULE_VERSIONS,
+  ...(phaseOneWire ? { recordWrites: PHASE1_RECORD_WRITES } : {}),
   network: {
     scope: "Demos testnet only; the wire refuses unapproved identities before signing",
     composition: "TP-1 composition: the wire refuses unapproved identities before signing; seller Node retained effect paths: Blocked: repository package tests have not proved both signature and broadcast refusal; client Node retained effect paths: Blocked: repository package tests have not proved both signature and broadcast refusal; ChatGPT browser and stdio paths: checked outside this package by each plugin's own tests; composition qualification remains pending.",
@@ -105,7 +124,9 @@ export const TESTNET_PROFILE_TP1 = deepFreeze({
   wire: { transport: DACS_SELLER_HTTP_V1, discoveryPath: DACS_SELLER_DISCOVERY_PATH },
   identityBinding: {
     tuple: ["id", "revision", "base"],
-    rule: "Every discovery document and signed request, response and delegation carries the profile identifier, profile revision and full base commit inside its signed bytes. Each party requires an exact match with the tuple it selected locally and with the tuple kept for that purchase; a missing, unknown or mismatched value is refused before any effect, with no fallback to identifier and base alone.",
+    rule: phaseOneWire
+      ? "Every discovery document and signed request, response and delegation carries the profile identifier, profile revision and full base commit inside its signed bytes. New purchases require the current profile. Signed purchases keep their saved profile through late payment, the signed answer, delivery and receipts. A missing, unknown or mismatched profile is refused before any effect, with no fallback to identifier and base alone."
+      : "Every discovery document and signed request, response and delegation carries the profile identifier, profile revision and full base commit inside its signed bytes. Each party requires an exact match with the tuple it selected locally and with the tuple kept for that purchase; a missing, unknown or mismatched value is refused before any effect, with no fallback to identifier and base alone.",
     status: "approved on 2026-10-15 at 21:23Z, as proposed",
   },
   claims: "did:demos:agent:<64 lowercase hex>",
@@ -138,14 +159,14 @@ export interface Tp1WireProfileShape {
   base: string;
   chainIdentity: string;
   pinVersion: string;
+  modules?: ModuleVersions;
+  recordWrites?: RecordWrites;
 }
 /** The approved literal tuple, established only by binding the SDK-approved record. */
 export interface Tp1WireProfile extends Tp1WireProfileShape {
   id: typeof TP1_PROFILE_ID;
-  revision: typeof TP1_PROFILE_REVISION;
-  base: typeof TP1_BASE_REVISION;
 }
-export const TP1_WIRE_PROFILE_KEYS = Object.freeze(["id", "revision", "base", "chainIdentity", "pinVersion"] as const);
+export const TP1_WIRE_PROFILE_KEYS = phaseOneWire ? PROFILE_KEYS : publicKeys;
 
 /** One actor's own connection. It never travels on the wire. */
 export interface LocalNetworkBinding {
@@ -177,7 +198,7 @@ export interface Tp1AuthorityDecision {
   /** Identifies the authenticated transport attestation, including connection generation. */
   provenance: string;
   sessionId: string | null;
-  participants: Array<{ claim: string; profile: Tp1WireProfile; modules: typeof TESTNET_PROFILE_TP1.tuple }>;
+  participants: Array<{ claim: string; profile: Omit<Tp1WireProfile, "modules">; modules: ModuleVersions }>;
 }
 
 /**
@@ -298,7 +319,7 @@ export async function bindTp1Profile(options: BindTp1Options): Promise<Tp1Bindin
   const reader = readAuthority as Tp1AuthorityReader;
   const decision = await readAuthorityDecision(reader, local, record.chainIdentity as string, null, []);
   const binding: Tp1Binding = deepFreeze({
-    profile: { id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion },
+    profile: { id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion, ...(phaseOneWire ? { modules: PHASE1_MODULE_VERSIONS, recordWrites: PHASE1_RECORD_WRITES } : {}) },
     recordDigest,
     local,
     localDigest: sha256Hex(canonicalize(local)),
@@ -331,10 +352,24 @@ export async function assertTp1Binding(binding: unknown, currentLocal: unknown):
 }
 
 /** Await fresh connection and participant/session authority; rejects on refusal or the reader's original error. */
-export async function assertTp1Authority(binding: Tp1Binding, local: unknown, suppliedParticipants: readonly string[], sessionId: string | null): Promise<void> {
+export async function assertTp1Authority(binding: Tp1Binding, local: unknown, suppliedParticipants: readonly string[], sessionId: string | null, jobProfile?: Tp1WireProfileShape): Promise<void> {
   if (!isTp1Binding(binding)) fail("tp1_binding_required", 500);
   const current = localBinding(local, binding.profile.chainIdentity);
   if (sha256Hex(canonicalize(current)) !== binding.localDigest) fail("tp1_local_binding_changed", 500);
+  const isOwn = (profile: unknown) => sameCanonical(profile, binding.profile);
+  const savedProfile = jobProfile === undefined ? undefined : ownedOrNothing(jobProfile);
+  // A supplied profile that cannot be copied is not "none given": its kind is unreadable and it is refused below.
+  // An ordinary build knows one profile, so as in Phase 0 it compares with its own.
+  const underOwn = !phaseOneWire || jobProfile === undefined || (savedProfile !== undefined && isOwn(savedProfile));
+  const kind: SavedOrderKind = underOwn
+    ? (phaseOneWire ? "two-sided" : "ordinary")
+    : savedOrderKind(savedProfile, binding.profile);
+  if (kind === "unreadable") fail("tp1_purchase_profile_mismatch", 500, phaseOneWire ? savedOrderReason(savedProfile, binding.profile) : undefined);
+  const isExpected = (profile: unknown) => underOwn
+    ? isOwn(profile)
+    : kind === "ordinary"
+      ? sameCanonical(profile, savedProfile)
+      : isKnownProfile(profile, binding.profile);
   const participants = ownedConfig(suppliedParticipants, "tp1_participant_profile_mismatch") as string[];
   const expectedCount = sessionId === null ? 0 : sessionId === "dacs-seller-discovery/v1" ? 1 : 2;
   if ((sessionId !== null && sessionId !== "dacs-seller-discovery/v1" && !isCanonicalJobId(sessionId)) ||
@@ -347,14 +382,60 @@ export async function assertTp1Authority(binding: Tp1Binding, local: unknown, su
   for (let i = 0; i < participants.length; i++) {
     const participant = decision.participants[i];
     if (!hasKeys(participant, ["claim", "profile", "modules"]) || participant.claim !== participants[i] ||
-        canonicalize(participant.profile) !== canonicalize(binding.profile) ||
-        canonicalize(participant.modules) !== canonicalize(TESTNET_PROFILE_TP1.tuple)) fail("tp1_participant_profile_mismatch", 500);
+        !isRecord(participant.profile) || !(kind === "two-sided"
+          ? isExpected({ ...participant.profile, modules: participant.modules })
+          : isExpected(participant.profile) && sameCanonical(participant.modules, TESTNET_PROFILE_TP1.tuple))) fail("tp1_participant_profile_mismatch", 500);
   }
 }
 
 const profileShape = (v: unknown): v is Tp1WireProfileShape =>
-  hasKeys(v, TP1_WIRE_PROFILE_KEYS) && isIdentifier(v.id) && isIdentifier(v.revision) && typeof v.base === "string" && /^[0-9a-f]{40}$/.test(v.base) &&
+  (hasKeys(v, publicKeys) || (hasKeys(v, PROFILE_KEYS) && isModuleVersions(v.modules) && isRecordWrites(v.recordWrites))) && isIdentifier(v.id) && isIdentifier(v.revision) && typeof v.base === "string" && /^[0-9a-f]{40}$/.test(v.base) &&
   typeof v.chainIdentity === "string" && HASH.test(v.chainIdentity) && isIdentifier(v.pinVersion);
+
+export type SavedOrderKind = "ordinary" | "two-sided" | "unreadable";
+
+function isOrdinarySavedProfile(value: unknown, own: Tp1WireProfileShape): value is Tp1WireProfileShape {
+  return hasKeys(value, publicKeys) && profileShape(value) &&
+    value.id === TP1_PROFILE_ID &&
+    value.revision === "TP-1" &&
+    value.base === TP1_BASE_REVISION &&
+    !listHas(PHASE1_POLICY.refusedChainIdentities, value.chainIdentity) &&
+    value.chainIdentity === own.chainIdentity &&
+    value.pinVersion === own.pinVersion;
+}
+
+/**
+ * The one rule for a saved order: its own saved profile decides its kind, never the build. `own` is the build's
+ * profile and only fixes the chain and identity pin. A profile that is missing, cannot be copied or fits neither
+ * kind is "unreadable": refuse that order alone. For a new order or discovery use the build's profile instead.
+ */
+export function savedOrderKind(saved: unknown, own: Tp1WireProfileShape): SavedOrderKind {
+  const copy = ownedOrNothing(saved);
+  if (copy === undefined) return "unreadable";
+  if (phaseOneWire) {
+    if (knownModuleProfile(copy, own as Profile)) return "two-sided";
+    if (isOrdinarySavedProfile(copy, own)) return "ordinary";
+    return "unreadable";
+  }
+  return isKnownProfile(copy, own) ? "ordinary" : "unreadable";
+}
+
+function savedOrderReason(copy: unknown, own: Tp1WireProfileShape): string | undefined {
+  if (copy === undefined || copy === null || !isRecord(copy)) return UNREADABLE_ORDER_KIND;
+  if (!Object.hasOwn(copy, "revision") || typeof copy.revision !== "string" || copy.revision === "") return UNREADABLE_ORDER_KIND;
+  if (copy.revision === "TP-1") return INVALID_ORDINARY_ORDER;
+  return versionReason(copy, own as Profile);
+}
+
+// A stored shape alone never authorizes a wire operation. In particular a TP-1
+// profile with a module list cannot be substituted for the five signed fields.
+export function isKnownProfile(value: unknown, own: Tp1WireProfileShape): value is Tp1WireProfileShape {
+  if (phaseOneWire) return knownModuleProfile(value, own as Profile);
+  const copy = ownedOrNothing(value);
+  return hasKeys(copy, publicKeys) && profileShape(copy) && copy.id === TP1_PROFILE_ID &&
+    copy.revision === "TP-1" && copy.base === TP1_BASE_REVISION &&
+    !listHas(TP1_REFUSED_CHAIN_IDENTITIES, copy.chainIdentity) && sameCanonical(copy, own);
+}
 
 /**
  * Shape only, of one owned copy (a Proxy or accessor is not a profile): a
@@ -364,7 +445,7 @@ const profileShape = (v: unknown): v is Tp1WireProfileShape =>
 export const isTp1WireProfile = (v: unknown): v is Tp1WireProfileShape => profileShape(ownedOrNothing(v));
 
 /**
- * A received profile must equal the receiver's own bound profile: same TP-1
+ * A received profile must equal the saved or current profile: same TP-1
  * identifier, revision, base pin, chain identity and identity pin. Endpoints
  * are not compared; two parties may use different RPCs for the same approved
  * chain. `own` must be a binding from bindTp1Profile; an object that only
@@ -376,29 +457,32 @@ export const isTp1WireProfile = (v: unknown): v is Tp1WireProfileShape => profil
  * This comparison alone does not authenticate a participant implementation;
  * action boundaries also require assertTp1Authority for the parties and session.
  */
-export async function assertPeerProfile(received: unknown, own: Tp1Binding, status = 409): Promise<void> {
+export async function assertPeerProfile(received: unknown, own: Tp1Binding, status = 409, needed?: Tp1WireProfileShape): Promise<void> {
   if (!isTp1Binding(own)) fail("tp1_binding_required", 500);
   await assertTp1Binding(own, own.local);
   if (received === undefined) fail("tp1_profile_missing", status);
+  // An ordinary build knows one profile, so as in Phase 0 it compares with its own.
+  const underOwn = !phaseOneWire || needed === undefined;
+  const expected = underOwn ? own.profile : ownedOrNothing(needed);
+  const kind: SavedOrderKind = underOwn
+    ? (phaseOneWire ? "two-sided" : "ordinary")
+    : savedOrderKind(expected, own.profile);
+  if (kind === "unreadable") return fail("tp1_purchase_profile_mismatch", 500, savedOrderReason(expected, own.profile));
   try { assertNewText(received); } catch (cause) { fail("tp1_profile_mismatch", status, undefined, cause); }
   const profile = ownedArtifact(received, "tp1_profile_mismatch", status);
+  const reason = kind === "two-sided" ? versionReason(profile, expected as Profile) : undefined;
   if (isRecord(profile) && !Object.hasOwn(profile, "revision")) fail("tp1_profile_revision_missing", status);
-  if (isRecord(profile) && !listHas(TP1_PROFILE_REVISIONS, profile.revision as string)) fail("tp1_profile_revision_unknown", status);
-  if (!profileShape(profile) || canonicalize(profile) !== canonicalize(own.profile)) fail("tp1_profile_mismatch", status);
+  const allowedRevisions = kind === "two-sided" ? TP1_PROFILE_REVISIONS : ORDINARY_PROFILE_REVISIONS;
+  if (isRecord(profile) && !listHas(allowedRevisions, profile.revision as string)) fail("tp1_profile_revision_unknown", status, reason);
+  if (!profileShape(profile) || !sameCanonical(profile, expected)) fail("tp1_profile_mismatch", status, reason);
 }
 
-/**
- * The tuple an actor kept for a purchase must be exactly its own bound
- * profile, and so exactly the profile of every message it signs or accepts
- * for that purchase. A purchase kept under another identifier, revision, base
- * or identity, under a profile without a revision, or with no tuple at all is
- * refused before any effect. `own` must be a binding from bindTp1Profile; the
- * kept tuple is copied once and the copy compared.
- * Participant implementation authority is checked separately for the exact job.
- */
+/** A saved purchase uses one whole profile known on this binding’s chain. */
 export async function assertPurchaseProfile(kept: unknown, own: Tp1Binding, status = 409): Promise<void> {
   if (!isTp1Binding(own)) fail("tp1_binding_required", 500);
   await assertTp1Binding(own, own.local);
   const copy = ownedOrNothing(kept);
-  if (!profileShape(copy) || canonicalize(copy) !== canonicalize(own.profile)) fail("tp1_purchase_profile_mismatch", status);
+  if (savedOrderKind(copy, own.profile) === "unreadable") {
+    fail("tp1_purchase_profile_mismatch", status, phaseOneWire ? savedOrderReason(copy, own.profile) : undefined);
+  }
 }

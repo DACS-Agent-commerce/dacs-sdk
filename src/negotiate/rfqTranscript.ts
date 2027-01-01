@@ -6,16 +6,15 @@ import type {
 } from "../artifacts/types.js";
 import { isAgreementArtifact, isListing } from "../artifacts/validators.js";
 import { canonicalize, contentHash, sha256Hex } from "../canonical/index.js";
-import { snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
+import { snapshotWireJsonRead } from "../canonical/snapshot.js";
 import { DacsError, isDacsErrorCode, type DacsErrorCode } from "../errors.js";
-import {
-  admitChannelMessage,
-  prepareChannelMessageSigningInput,
-  type ChannelMessage,
-  type ChannelMessageAdmissionFailure,
-  type ChannelMessageSignatureVerifier,
+import type {
+  ChannelMessageAdmissionFailure,
+  UnsignedChannelMessage,
 } from "./channel.js";
+import { isRecord } from "../internal/isRecord.js";
 import {
+  isSafeTime,
   rfqSessionCheckpointHash,
   validateRfqProposal,
   type RfqAcceptBody,
@@ -25,18 +24,31 @@ import {
 import type { VerifiedListingInput } from "./fixedPrice.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
 
+type TranscriptUnsigned = UnsignedChannelMessage<RfqTurnBody> & {
+  canonicalChannelMessageVersion: "1";
+  [field: string]: unknown;
+};
+
+type TranscriptMessage<TSignature> = TranscriptUnsigned & { signature: TSignature };
+
+type TranscriptVerifier<TSignature> = (input: Readonly<{
+  message: Readonly<TranscriptMessage<TSignature>>;
+  unsignedEnvelope: Readonly<TranscriptUnsigned>;
+  envelopeHash: string;
+}>) => Promise<VerificationDecision> | VerificationDecision;
+
 export interface VerifiedRfqTranscript<TSignature = unknown> {
   transcriptVersion: "1";
   channelId: string;
   members: [string, string];
-  messages: Array<ChannelMessage<RfqTurnBody, TSignature>>;
+  messages: Array<TranscriptMessage<TSignature>>;
   generatedAt: number;
 }
 
 export interface PrepareRfqTranscriptInput<TSignature = unknown> {
   session: RfqSessionState;
   agreement: AgreementArtifact;
-  messages: Array<ChannelMessage<RfqTurnBody, TSignature>>;
+  messages: Array<TranscriptMessage<TSignature>>;
   generatedAt: number;
 }
 
@@ -57,10 +69,7 @@ export type RfqTranscriptConsentVerifier = (
 ) => Promise<VerificationDecision> | VerificationDecision;
 
 export interface RfqTranscriptDisclosureVerifiers<TSignature = unknown> {
-  verifyMessageSignature: ChannelMessageSignatureVerifier<
-    RfqTurnBody,
-    TSignature
-  >;
+  verifyMessageSignature: TranscriptVerifier<TSignature>;
   verifyConsent: RfqTranscriptConsentVerifier;
 }
 
@@ -172,6 +181,59 @@ function acceptSequence(body: unknown): number | undefined {
   return candidate.acceptedSequence;
 }
 
+function originalFields<TSignature>(message: TranscriptMessage<TSignature>) {
+  const { signature: _signature, ...unsignedEnvelope } = message;
+  return { message, unsignedEnvelope, envelopeHash: sha256Hex(canonicalize(unsignedEnvelope)) };
+}
+
+function validReply(refs: unknown, standing: number | undefined): boolean {
+  if (refs === undefined) return true;
+  if (!isRecord(refs)) return false;
+  const keys = Object.keys(refs);
+  return keys.length === 0 ||
+    (keys.length === 1 && keys[0] === "repliesTo" && standing !== undefined && refs.repliesTo === standing);
+}
+
+function canonicalString(value: unknown): boolean {
+  return typeof value === "string" && value.length > 0 && value.trim().normalize("NFC") === value;
+}
+
+async function verifyTurn<TSignature>(
+  message: TranscriptMessage<TSignature>,
+  channelId: string,
+  previous: number,
+  verifySignature: TranscriptVerifier<TSignature>,
+): Promise<{ decision: "pass"; envelopeHash: string } | ChannelMessageAdmissionFailure> {
+  if (
+    !isRecord(message) ||
+    message.canonicalChannelMessageVersion !== "1" ||
+    !canonicalString(message.channelId) ||
+    !canonicalString(message.sender) ||
+    !Number.isSafeInteger(message.sequence) || message.sequence < 1 ||
+    !isSafeTime(message.sentAt) ||
+    !["offer", "counter", "accept", "reject", "abort", "sealed-envelope-commit", "sealed-envelope-reveal"].includes(message.type) ||
+    !Object.hasOwn(message, "body") ||
+    !Object.hasOwn(message, "signature") || message.signature === null
+  ) return { decision: "error", reason: "channel message envelope is malformed" };
+  if (message.channelId !== channelId) return { decision: "fail", reason: "message belongs to a different channel" };
+  if (message.sequence <= previous) return { decision: "fail", reason: "message sequence is not strictly increasing" };
+  let decision: unknown;
+  let envelopeHash: string;
+  try {
+    const input = deepFreeze(originalFields(message));
+    envelopeHash = input.envelopeHash;
+    decision = await verifySignature(input);
+  } catch {
+    return { decision: "error", reason: "channel signature verifier failed" };
+  }
+  if (typeof decision !== "string" || !DECISIONS.has(decision)) {
+    return { decision: "error", reason: "channel signature verifier returned a malformed decision" };
+  }
+  return decision === "pass"
+    ? { decision, envelopeHash }
+    : { decision: decision as Exclude<VerificationDecision, "pass">, reason: `channel signature verification returned ${decision}` };
+}
+
 function transcriptBindsSession<TSignature>(
   transcript: VerifiedRfqTranscript<TSignature>,
   session: RfqSessionState,
@@ -190,8 +252,7 @@ function transcriptBindsSession<TSignature>(
   if (last === undefined) return false;
   let lastHash: string;
   try {
-    const { signature: _signature, ...unsigned } = last;
-    lastHash = prepareChannelMessageSigningInput(unsigned).envelopeHash;
+    lastHash = originalFields(last).envelopeHash;
   } catch {
     return false;
   }
@@ -200,7 +261,7 @@ function transcriptBindsSession<TSignature>(
     transcript.members.length === 2 &&
     transcript.members[0] === session.buyer.primaryClaim &&
     transcript.members[1] === session.seller.primaryClaim &&
-    transcript.messages.length === session.turnCount &&
+    transcript.messages.length === session.turnCount + 1 &&
     last.sequence === session.lastSequence &&
     lastHash === session.lastMessageHash
   );
@@ -214,10 +275,7 @@ function transcriptBindsSession<TSignature>(
  */
 export async function prepareRfqTranscript<TSignature = unknown>(
   callerInput: PrepareRfqTranscriptInput<TSignature>,
-  verifySignature: ChannelMessageSignatureVerifier<
-    RfqTurnBody,
-    TSignature
-  >,
+  verifySignature: TranscriptVerifier<TSignature>,
 ): Promise<
   | { decision: "pass"; transcript: Readonly<VerifiedRfqTranscript<TSignature>> }
   | ChannelMessageAdmissionFailure
@@ -228,7 +286,7 @@ export async function prepareRfqTranscript<TSignature = unknown>(
   }
   let input: PrepareRfqTranscriptInput<TSignature>;
   try {
-    input = snapshotCanonicalJsonRead(
+    input = snapshotWireJsonRead(
       callerInput,
       "RFQ transcript input",
     );
@@ -245,7 +303,7 @@ export async function prepareRfqTranscript<TSignature = unknown>(
     !Number.isSafeInteger(input.generatedAt) ||
     input.generatedAt < agreement.generatedAt ||
     !Array.isArray(input.messages) ||
-    input.messages.length !== session.turnCount ||
+    input.messages.length !== session.turnCount + 1 ||
     input.messages.length < 2
   ) {
     return {
@@ -263,17 +321,9 @@ export async function prepareRfqTranscript<TSignature = unknown>(
   let standingProposal: RfqSessionState["standingProposal"];
   let lastHash: string | undefined;
   for (let index = 0; index < input.messages.length; index += 1) {
-    const admitted = await admitChannelMessage<RfqTurnBody, TSignature>(
-      input.messages[index],
-      {
-        sessionChannelId: session.channelId,
-        lastSequence: priorSequence,
-        priorChannelIds: [],
-      },
-      verifySignature,
-    );
+    const message = input.messages[index]!;
+    const admitted = await verifyTurn(message, session.channelId, priorSequence, verifySignature);
     if (admitted.decision !== "pass") return admitted;
-    const message = admitted.message;
     if (message.sender !== expectedSender) {
       return {
         decision: "fail",
@@ -291,16 +341,17 @@ export async function prepareRfqTranscript<TSignature = unknown>(
         }
         const body = message.body as unknown as DataRecord;
         if (
-          body === null ||
-          typeof body !== "object" ||
+          !isRecord(body) ||
           body.rfqBodyVersion !== "1" ||
-          Object.keys(body).length !== 2
+          !Object.hasOwn(body, "price") ||
+          Object.keys(body).length !== 2 ||
+          !validReply(message.refs, standingSequence)
         ) {
           throw new DacsError("RFQ transcript proposal body is malformed", {
             code: "rfq.transcript_invalid",
           });
         }
-        const proposal = validateRfqProposal(body.proposal, session.pricing);
+        const proposal = validateRfqProposal({ rfqProposalVersion: "1", price: body.price }, session.pricing);
         standingSequence = message.sequence;
         standingProposal = {
           ...proposal,
@@ -310,6 +361,7 @@ export async function prepareRfqTranscript<TSignature = unknown>(
       } else if (
         message.type !== "accept" ||
         standingSequence === undefined ||
+        !validReply(message.refs, standingSequence) ||
         acceptSequence(message.body) !== standingSequence
       ) {
         throw new DacsError("RFQ transcript acceptance is not exact", {
@@ -389,16 +441,13 @@ export async function planRfqTranscriptDisclosure<TSignature = unknown>(
   ) {
     return { decision: "error", reason: "RFQ disclosure verifiers are unsafe" };
   }
-  let verifyMessageSignature: ChannelMessageSignatureVerifier<
-    RfqTurnBody,
-    TSignature
-  >;
+  let verifyMessageSignature: TranscriptVerifier<TSignature>;
   let verifyConsent: RfqTranscriptConsentVerifier;
   try {
     verifyMessageSignature = Function.prototype.bind.call(
       messageVerifier,
       verifiers,
-    ) as ChannelMessageSignatureVerifier<RfqTurnBody, TSignature>;
+    ) as TranscriptVerifier<TSignature>;
     verifyConsent = Function.prototype.bind.call(
       consentVerifier,
       verifiers,
@@ -408,7 +457,7 @@ export async function planRfqTranscriptDisclosure<TSignature = unknown>(
   }
   let input: PlanRfqTranscriptDisclosureInput<TSignature>;
   try {
-    input = snapshotCanonicalJsonRead(
+    input = snapshotWireJsonRead(
       callerInput,
       "RFQ transcript disclosure input",
     );

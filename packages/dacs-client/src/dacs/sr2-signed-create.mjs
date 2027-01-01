@@ -4,10 +4,7 @@ import { BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo, verifyTransactionSign
 import { deriveStorageAddress } from './wallet-transactions.mjs';
 
 // Only a complete CREATE for a different target can be set aside.
-function matchesOrIncomplete(signed, plan, record, source) {
-  const bytes = Buffer.from(JSON.stringify(signed));
-  if (typeof record.operationId !== 'string' || !record.operationId
-    || bytes.toString('base64') !== record.bytes || sha256Hex(bytes) !== record.artifactHash) return true;
+function matchesOrIncomplete(signed, plan, source) {
   const { content, hash, signature } = signed, create = content?.data?.[1], logical = create?.metadata?.logicalAddress;
   if (content?.to === plan.nativeAddress || logical === plan.logicalAddress) return true;
   if (content?.type !== 'storageProgram' || content.from !== plan.owner || content.from_ed25519_address !== plan.owner
@@ -26,17 +23,32 @@ function matchesOrIncomplete(signed, plan, record, source) {
 }
 
 // One verifier per journal pass. Older records can use the bare hash. Read the domain only for a signature that needs it.
-export function holdsSignedCreate(source) {
+export function walletSignatureVerifier(source) {
   let domain;
-  return async (signed, plan, record) => {
-    try { if (matchesOrIncomplete(signed, plan, record, source)) return true; } catch { return true; }
-    const verifies = form => verifyTransactionSignature({ address: plan.owner, hash: signed.hash, signature: signed.signature.data, domain: form });
-    if (verifies(BARE_HASH_DOMAIN)) return false;
+  return async (signed, address) => {
+    const verifies = form => verifyTransactionSignature({ address, hash: signed.hash, signature: signed.signature.data, domain: form });
+    if (verifies(BARE_HASH_DOMAIN)) return true;
     if (!domain) {
       const reply = await source.readRpc('/', { method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] });
       if (reply?.result !== 200) throw new Error('the signature domain is unavailable');
       domain = signatureDomainFromNetworkInfo(reply.response);
     }
-    return !verifies(domain);
+    return verifies(domain);
+  };
+}
+
+export async function holdsCreateTransaction(source, verifies, signed, plan) {
+  try { if (matchesOrIncomplete(signed, plan, source)) return true; } catch { return true; }
+  return !await verifies(signed, plan.owner);
+}
+
+export function holdsSignedCreate(source, verifies = walletSignatureVerifier(source)) {
+  return async (signed, plan, record) => {
+    try {
+      const bytes = Buffer.from(JSON.stringify(signed));
+      if (typeof record.operationId !== 'string' || !record.operationId
+        || bytes.toString('base64') !== record.bytes || sha256Hex(bytes) !== record.artifactHash) return true;
+    } catch { return true; }
+    return holdsCreateTransaction(source, verifies, signed, plan);
   };
 }

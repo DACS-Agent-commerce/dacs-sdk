@@ -283,6 +283,9 @@ test('a late report of a transfer included after the session\'s end is refused a
   for (let index = 1; index < PAYMENTS_PER_ORDER; index++) assert.equal(await agent.keepPaymentToCheck({ jobId: p.jobId, txHash: hashAt(index), code: 'payment-amount-mismatch' }), true);
   assert.equal(await agent.keepPaymentToCheck({ jobId: p.jobId, txHash: hashAt(1), code: 'payment-amount-mismatch' }), true);
   assert.equal(await agent.keepPaymentToCheck({ jobId: p.jobId, txHash: hashAt(99), code: 'payment-amount-mismatch' }), false);
+  // An ordinary order keeps its refusal when the full list cannot take the transfer. seller-recovery-guards.test.mjs has the two-sided answer.
+  await assert.rejects(agent.submitLatePayment({ jobId: p.jobId, payerPayingKey: w.buyerKey.claim, txHash: p.pay(), nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE,
+    includedBefore: T0 + DELEGATION_MS, claimable: () => true }), { code: 'late_payment_after_end', status: 408 });
 });
 
 test('a hash-only payment included at activation stays on the review list across a restart', async t => {

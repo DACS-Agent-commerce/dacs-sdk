@@ -228,7 +228,7 @@ async function compose(t, rig, change = {}) {
   await writeFile(sellerEnrollmentFile, JSON.stringify(enrollmentFor(rig?.record ?? TP1_APPROVED_IDENTITY_RECORD)), { mode: 0o600 });
   const asked = [];
   const buyer = await composeTestnetBuyer({ stateDir, mode: 'buy', transportAuthority: 'TEST-buyer', keystorePath: keystoreDir(t).file(), passphrase: PASSPHRASE,
-    buyerAddress: await addressOfFixture(t), feeCeilingOs: '18000000000', latch: createRunLatch(), approval: { approve: async (request) => { asked.push(request); return false; } },
+    buyerAddress: await addressOfFixture(t), feeCeilingOs: '18000000000', paymentInclusionMarginMs: 180_000, latch: createRunLatch(), approval: { approve: async (request) => { asked.push(request); return false; } },
     clock, now: Date.now, directoryOrigin: rig ? rig.directoryOrigins[0] : PUBLIC_DIRECTORY, purchasePolicy: policyFor(rig), sellerEnrollmentFile,
     selection: { listingId: 'TEST-listing', version: 1, seller: SELLER.claim }, ...change });
   t.after(() => buyer.close());

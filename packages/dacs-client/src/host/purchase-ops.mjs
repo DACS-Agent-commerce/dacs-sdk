@@ -7,12 +7,15 @@ import { OperationError, requestHashOf } from '../client-errors.mjs';
 import { sellerSessionTransitionState } from '../dacs/seller-session-lifecycle.mjs';
 import { purchaseStore } from '../seams/purchase-store-not-wired.mjs';
 import { newId, sha256Hex } from '../util/ids.mjs';
+import { nonSynchronous } from '../util/sqlite-purchase-admission.mjs';
+import { publicPurchase } from '../util/public-purchase.mjs';
 
 const MIN_HANDOFF_SECRET_LENGTH = 32;
 // A token shorter than this is refused before any comparison.
 const MIN_HANDOFF_TOKEN_LENGTH = 16;
 
-function hydrate(row) {
+const hydrate = row => publicPurchase(storedOperation(row));
+function storedOperation(row) {
   if (!row) return null;
   return {
     id: row.id,
@@ -41,14 +44,52 @@ function checkOptions(handoffSecret, handoffTtlMs) {
  * handoff expiry, so an injected clock cannot hold an elapsed approval open.
  */
 export const expiryClock = (now) => Math.max(now(), Date.now());
+const paymentClocks = new WeakMap(); // Share fractional elapsed time across service and protocol reads of one open store.
+export function paymentClock(db, now) {
+  const tick = performance.now(), last = paymentClocks.get(db);
+  const time = Math.max(expiryClock(now), last ? last.time + (tick - last.tick) : -Infinity);
+  paymentClocks.set(db, { time, tick });
+  return Math.floor(time);
+}
 
-/** Whether `operation` waits in an approval window that has passed; reaching the exact expiry counts as passed. */
-export const approvalWindowElapsed = (operation, now) => (operation.status === 'awaiting_approval' || operation.status === 'agreement_pending')
-  && Date.parse(operation.expiresAt) <= expiryClock(now);
+/** A two-sided purchase can expire only with proof of nonpayment and no pending Agreement CREATE. */
+export function approvalWindowElapsed(operation, now, unpaid = false) {
+  const pending = operation.status === 'agreement_pending';
+  if (!pending && operation.status !== 'awaiting_approval') return false;
+  if (operation.terms?.protocol?.partyCheck === 'two-sided' && (unpaid !== true || (pending && operation.state?.protocol?.walletAnchor))) return false;
+  return Date.parse(operation.expiresAt) <= expiryClock(now);
+}
+
+// Only the saved order chooses the check. Leftover terms or state of the
+// two-sided check must never turn a two-sided order into an ordinary one.
+// Another marker value alone, as an older version could save, is ordinary.
+export function twoSidedOrder(operation) {
+  const protocol = operation.terms?.protocol;
+  if (protocol?.partyCheck === 'two-sided') return true;
+  if (protocol && ['requirementHash', 'credentialLimits'].some(key => Object.hasOwn(protocol, key))
+    || operation.state?.protocol?.vet !== undefined) {
+    throw new OperationError('unresolved_payment', 'The saved party check cannot be read.');
+  }
+  return false;
+}
+
+/** The kind of an order at a step that hands out a payment: any other marker value is refused there. */
+export function paymentOrderKind(operation) {
+  const protocol = operation.terms?.protocol;
+  if (protocol && Object.hasOwn(protocol, 'partyCheck') && protocol.partyCheck !== 'two-sided') {
+    throw new OperationError('unresolved_payment', 'The saved party check cannot be read.');
+  }
+  return twoSidedOrder(operation);
+}
 
 /** Saves the expiry of an operation whose approval window has passed and returns it; any other operation is returned as it is. */
-export const expireElapsed = (ops, operation, now) => (approvalWindowElapsed(operation, now)
-  ? ops.transition(operation.id, operation.status, 'expired', { data: { reason: 'approval window elapsed' } }) : operation);
+export function expireElapsed(ops, operation, now, provenUnpaid) {
+  const twoSided = twoSidedOrder(operation);
+  const unpaid = twoSided && provenUnpaid?.(operation) === true;
+  if (!approvalWindowElapsed(operation, now, unpaid)) return operation;
+  if (twoSided && provenUnpaid?.(operation) !== true) throw new OperationError('unresolved_payment', 'Payment status is unknown. Keep this purchase open and check again.');
+  return ops.transition(operation.id, operation.status, 'expired', { data: { reason: 'approval window elapsed' } });
+}
 
 /** Create the purchase operations store the purchase service and the protocol factory take as `ops`.
  * Every write runs in `store.transaction`; a portal handoff token is HMAC(handoffSecret, id), never stored,
@@ -118,6 +159,13 @@ export function createPurchaseOperations({ db, store, handoffSecret, handoffTtlM
     return hydrate(byHandoff.get(id, hashHandoffToken(token)));
   }
 
+  const transitionHooks = new Set();
+  function joinTransition(step) {
+    if (typeof step !== 'function' || nonSynchronous(step)) throw new TypeError('synchronous transition hook required');
+    transitionHooks.add(step);
+    return () => transitionHooks.delete(step);
+  }
+
   // Listeners run after the transition's transaction settled, so a listener
   // re-reads the stored operation before acting; they never change one.
   const transitionListeners = new Set();
@@ -133,16 +181,26 @@ export function createPurchaseOperations({ db, store, handoffSecret, handoffTtlM
 
   function transition(id, fromStatus, toStatus, { state, event, data } = {}) {
     return transaction(db, () => {
-      const current = hydrate(byId.get(id));
+      const current = storedOperation(byId.get(id));
       if (!current) throw new OperationError('not_found', 'operation not found');
       if (current.status !== fromStatus) {
         throw new OperationError('invalid_state', `operation is ${current.status}, expected ${fromStatus}`, { status: current.status });
+      }
+      const entries = state?.protocol?.delegatedCommandHandoffs, prior = current.state?.protocol?.delegatedCommandHandoffs;
+      if (entries && prior) {
+        const retain = ([id, entry]) => [id, entry && prior[id]?.refusedAnswer ? { ...entry, refusedAnswer: entry.refusedAnswer === undefined ? prior[id].refusedAnswer : entry.refusedAnswer } : entry];
+        state = { ...state, protocol: { ...state.protocol, delegatedCommandHandoffs: Object.fromEntries(Object.entries(entries).map(retain)) } };
       }
       const nextState = sellerSessionTransitionState(current, toStatus, state ? { ...current.state, ...state } : current.state, now());
       const result = cas.run(toStatus, JSON.stringify(nextState), iso(), id, fromStatus);
       if (result.changes !== 1) throw new OperationError('invalid_state', 'operation changed concurrently');
       appendEvent(id, event ?? toStatus, data ?? {});
       const operation = hydrate(byId.get(id));
+      if (toStatus !== fromStatus) {
+        for (const step of transitionHooks) {
+          if (typeof step(operation)?.then === 'function') throw new TypeError('synchronous transition hook required');
+        }
+      }
       // A save that ends the seller session notifies even when the status stays (a paid purchase that delivers).
       const sessionEnded = operation.state?.protocol?.sellerSessionFinalAt !== undefined && current.state?.protocol?.sellerSessionFinalAt === undefined;
       if (toStatus !== fromStatus || sessionEnded) notifyTransition(operation);
@@ -157,6 +215,7 @@ export function createPurchaseOperations({ db, store, handoffSecret, handoffTtlM
     getByHandoff,
     handoffTokenFor,
     transition,
+    joinTransition,
     onTransition,
     record: (id, type, data) => { transaction(db, () => appendEvent(id, type, data)); },
     appendEvent,

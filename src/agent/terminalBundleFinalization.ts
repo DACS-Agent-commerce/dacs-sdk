@@ -7,6 +7,7 @@
  * signer/copy matrix, and assembles only the caller's own role copy. Durable orchestration owns
  * WAL/fencing and all external effects around these data-only operations.
  */
+import { isNfc } from "../canonical/combining.js";
 import { types as nodeTypes } from "node:util";
 
 import type {
@@ -264,7 +265,7 @@ function isCanonicalString(value: unknown): value is string {
     typeof value === "string" &&
     value.length > 0 &&
     value.trim() === value &&
-    value.normalize("NFC") === value
+    isNfc(value)
   );
 }
 

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
-import { appendFile, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -100,9 +100,14 @@ test('bad clocks and unreadable ledgers fail before appending with their cause',
   await assert.rejects(f.admission.reserve(f.reserve), error => error.code === 'seller_context_ledger_unreadable' && error.cause instanceof SyntaxError); assert.equal(await text(f), before);
   await writeFile(f.evidencePath, ''); const bad = createSellerContextAdmission({ ...f.config, now: () => -1 }); await assert.rejects(bad.reserve(f.reserve)); assert.equal(await text(f), '');
 });
+test('a bad clock refuses the exact retry of a retained hold too', async t => {
+  const f = await fixture(t); await f.admission.reserve(f.reserve); const before = await text(f);
+  for (const at of [-1, 1.5, NaN]) await assert.rejects(createSellerContextAdmission({ ...f.config, now: () => at }).reserve(f.reserve), RangeError);
+  assert.equal(await text(f), before); assert.equal(await f.admission.reserve(f.reserve), null);
+});
 test('backward release clock cannot append an invalid completion', async t => {
   const f = await fixture(t); await f.admission.reserve(f.reserve); const before = await text(f);
-  await assert.rejects(releaseSellerContextHolds({ evidencePath: f.evidencePath, jobId: JOB, now: () => 299 })); assert.equal(await text(f), before);
+  await assert.rejects(releaseSellerContextHolds({ ...f.config, jobId: JOB, now: () => 299 })); assert.equal(await text(f), before);
 });
 
 // A crash mid-append leaves the last context line torn: no newline and no complete JSON.
@@ -117,12 +122,12 @@ test('a hold line torn by a crash is cut and the exact reserve retry reserves on
 test('a hold line torn by a crash does not block releasing an earlier hold', async t => {
   const f = await fixture(t), second = { ...f.reserve, jobId: otherJob, hold: 'TEST second' };
   await f.admission.reserve(second); await appendFile(f.evidencePath, tornHold);
-  assert.deepEqual(await releaseSellerContextHolds({ evidencePath: f.evidencePath, jobId: otherJob, now: () => 300 }), ['TEST second']);
+  assert.deepEqual(await releaseSellerContextHolds({ ...f.config, jobId: otherJob, now: () => 300 }), ['TEST second']);
   assert.deepEqual(parsePolicyLedger(await text(f)).rows.map(row => [row.contextHold, row.released]), [['TEST second', true]]);
 });
 test('a release line torn by a crash is cut and the release retry ends the hold', async t => {
   const f = await fixture(t); await f.admission.reserve(f.reserve); await appendFile(f.evidencePath, tornRelease);
-  assert.deepEqual(await releaseSellerContextHolds({ evidencePath: f.evidencePath, jobId: JOB, now: () => 300 }), ['TEST hold']);
+  assert.deepEqual(await releaseSellerContextHolds({ ...f.config, jobId: JOB, now: () => 300 }), ['TEST hold']);
   assert.equal(parsePolicyLedger(await text(f)).rows[0].released, true);
 });
 test('a release line torn by a crash does not block a reserve for another job and keeps the hold open', async t => {
@@ -153,7 +158,7 @@ for (const length of tearAt) test(`a hold line torn at ${length} bytes by a cras
 });
 for (const length of tearAt) test(`a release line torn at ${length} bytes by a crash is cut and the release retry ends the hold`, async t => {
   const f = await fixture(t); await f.admission.reserve(f.reserve); await appendFile(f.evidencePath, releaseLine.slice(0, length));
-  assert.deepEqual(await releaseSellerContextHolds({ evidencePath: f.evidencePath, jobId: JOB, now: () => 300 }), ['TEST hold']);
+  assert.deepEqual(await releaseSellerContextHolds({ ...f.config, jobId: JOB, now: () => 300 }), ['TEST hold']);
   assert.deepEqual(await heldIds(f), [['TEST hold', true]]);
 });
 const eio = () => Object.assign(new Error('TEST append failed'), { code: 'EIO' });
@@ -178,15 +183,15 @@ test('a release whose append tears leaves the hold open and the retry releases i
   const f = await fixture(t); await f.admission.reserve(f.reserve); const before = await text(f);
   await withTornAppend(5, cause => assert.rejects(f.admission.release({ jobId: JOB, hold: f.reserve.hold }), error => error === cause));
   assert.equal(await text(f), before);
-  assert.deepEqual(await releaseSellerContextHolds({ evidencePath: f.evidencePath, jobId: JOB, now: () => 300 }), ['TEST hold']);
+  assert.deepEqual(await releaseSellerContextHolds({ ...f.config, jobId: JOB, now: () => 300 }), ['TEST hold']);
   assert.equal(await f.admission.reserve({ ...f.reserve, jobId: otherJob, hold: 'TEST second' }), null);
 });
 test('releasing two holds keeps the first release when the second append tears, and the retry ends the second', async t => {
   const f = await fixture(t);
   await f.admission.reserve({ ...f.reserve, hold: 'TEST first' }); await f.admission.reserve({ ...f.reserve, hold: 'TEST second' });
-  await withTornAppend(5, cause => assert.rejects(releaseSellerContextHolds({ evidencePath: f.evidencePath, jobId: JOB, now: () => 300 }), error => error === cause), 2);
+  await withTornAppend(5, cause => assert.rejects(releaseSellerContextHolds({ ...f.config, jobId: JOB, now: () => 300 }), error => error === cause), 2);
   assert.deepEqual(await heldIds(f), [['TEST first', true], ['TEST second', false]]);
-  assert.deepEqual(await releaseSellerContextHolds({ evidencePath: f.evidencePath, jobId: JOB, now: () => 300 }), ['TEST second']);
+  assert.deepEqual(await releaseSellerContextHolds({ ...f.config, jobId: JOB, now: () => 300 }), ['TEST second']);
 });
 // The first file sync after a complete context line fails. Whether that line is durable is
 // unknown, so it stays on the ledger and an exact retry syncs it instead of appending it twice.
@@ -225,7 +230,7 @@ test('a failed undo reports the append error and the torn tail is cut by the nex
   assert.equal(await f.admission.reserve(f.reserve), null);
   assert.deepEqual(await heldIds(f), [['TEST hold', false]]);
   await appendFile(f.evidencePath, '{"for');
-  assert.deepEqual(await releaseSellerContextHolds({ evidencePath: f.evidencePath, jobId: JOB, now: () => 300 }), ['TEST hold']);
+  assert.deepEqual(await releaseSellerContextHolds({ ...f.config, jobId: JOB, now: () => 300 }), ['TEST hold']);
 });
 
 // The hold is taken at 300. Each clock gives the attempt's five lines their times.
@@ -433,4 +438,23 @@ for (const [limits, reason] of [
   assert.equal(await f.admission.reserve({ ...f.reserve, writes: 3 }), null);
   assert.equal(await f.admission.reserve(otherJobHold), reason);
   assert.deepEqual(await budget(f), { writes: 3, totalOs: 12n });
+});
+
+test('a ledger path that cannot be read is refused with its code and cause by every context operation', async t => {
+  const f = await fixture(t); await mkdir(f.evidencePath);
+  const unreadable = error => error.code === 'seller_context_ledger_unreadable' && error.cause?.code === 'EISDIR';
+  await assert.rejects(f.admission.reserve(f.reserve), unreadable);
+  await assert.rejects(f.admission.release({ jobId: JOB, hold: f.reserve.hold }), unreadable);
+  await assert.rejects(releaseSellerContextHolds({ ...f.config, jobId: JOB }), unreadable);
+  const startup = createSellerContextAdmission({ ...f.config, transportStore: { contextHoldState: () => 'absent' } });
+  await assert.rejects(startup.ready, unreadable);
+});
+
+test('manual mode releases nothing and never cuts the ledger, and the mode must be named', async t => {
+  const f = await fixture(t), manual = { ...f.config, sellerApproval: { mode: 'manual' } };
+  await writeFile(f.evidencePath, tornHold);
+  assert.deepEqual(await releaseSellerContextHolds({ ...manual, jobId: JOB }), []);
+  await createSellerContextAdmission(manual).release({ jobId: JOB, hold: 'TEST hold' });
+  assert.throws(() => releaseSellerContextHolds({ evidencePath: f.evidencePath, jobId: JOB }), TypeError);
+  assert.equal(await text(f), tornHold);
 });

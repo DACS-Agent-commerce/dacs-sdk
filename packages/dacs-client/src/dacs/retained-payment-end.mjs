@@ -19,9 +19,10 @@ const ended = 'The chain shows this payment cannot run. Use cancel_wallet_handof
 export function paymentWindow(context, { retainedRows, coordinates, ops, namedElsewhere, sameTransferElsewhere, move, atomic }) {
   const { nativePayment, walletConfig } = context ?? {};
   const source = walletConfig?.sourceCapability;
-  function current(operation, hash) {
+  // `replaces` is the report still saved while `hash` is checked to take its place. Its own observation says nothing about `hash`.
+  function current(operation, hash, replaces) {
     const { id, accountId } = operation, saved = coordinates.get(id);
-    if (!saved || saved.verifiedAt || saved.reportedTxHash !== hash || saved.observation?.slotConsumed
+    if (!saved || saved.verifiedAt || saved.reportedTxHash !== (replaces ?? hash) || (!replaces && saved.observation?.slotConsumed)
         || namedElsewhere.get({ id, hash }) || sameTransferElsewhere.get(id)) return null;
     return retainedRows(accountId, id).proof;
   }
@@ -79,8 +80,9 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     if (found.hash !== hash || canonicalize(found.signedTransaction) !== canonicalize(intent.signedTransaction)) return null;
     if (status !== 'not-found') return pending;
     const block = intent.closing?.block;
-    if (!resumed && block && intent.stage === 'failed' && (closedEnd(intent) || intent.failure?.unsent)
-        && intent.failure.usedByFailure === undefined) {
+    const openBroadcast = intent.stage !== 'failed' && intent.closing?.stage === intent.stage && !intent.failure;
+    if (!resumed && block && (openBroadcast || closedEnd(intent) || (intent.stage === 'failed' && (intent.failure?.unsent || withheldRow(intent))))
+        && intent.failure?.usedByFailure === undefined) {
       const replacement = await confirmed(block.number);
       if (replacement.hash !== block.hash) {
         const laneRow = await source.journal.get(nativeWalletLaneKey(source.pins, address));
@@ -99,16 +101,16 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     return { snapshot, closing };
   }
 
-  async function observe(operation, coords, readTransfer, readStore = run => run()) {
+  async function observe(operation, coords, readTransfer, readStore = run => run(), replaces) {
     const hash = coords.reportedTxHash;
     const native = source && nativePayment && usesNativeAgreementPayment(operation) && !coords.verifiedAt;
     // Keep the journal as it stood before chain readback. A failed journal read cannot support settlement or cancellation.
     const retained = native && await readIssuedRows(source, operation, coords, readStore(() => ops.history(operation.id))).catch(error => ({ error }));
-    const proofBefore = native && readStore(() => current(operation, hash));
+    const proofBefore = native && readStore(() => current(operation, hash, replaces));
     let transfer = await readTransfer(operation, hash);
     const { status } = transfer.observation;
     if (retained?.error && status === 'failed') throw retained.error;
-    if (status === 'pending' || status === 'not-found') {
+    if (!replaces && (status === 'pending' || status === 'not-found')) {
       if (retained?.error) return { ...transfer, proof: { pending: true } };
       const proof = await read(operation, coords, status).catch(() => ({ pending: true }));
       transfer = proof?.included ? await readTransfer(operation, hash) : { ...transfer, proof };
@@ -119,7 +121,7 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     if (match) {
       if (!proofBefore) throw match.fail('the retained handoff needs confirmation');
       await match.check(transfer);
-      if (readStore(() => current(operation, hash)) !== proofBefore) throw match.fail('the retained handoff changed during readback');
+      if (readStore(() => current(operation, hash, replaces)) !== proofBefore) throw match.fail('the retained handoff changed during readback');
     }
     return transfer;
   }

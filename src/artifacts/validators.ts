@@ -1,5 +1,8 @@
+import { isNfc, tryNormalizeNfc } from "../canonical/combining.js";
 import { MAX_NESTING_DEPTH } from "../canonical/jcs.js";
+import { retainedNfc } from "../canonical/retainedNfc.js";
 import { activeRig } from "../internal/rig-context.js";
+import { phaseOneWire } from "../wire/revision.js";
 import { types as nodeTypes } from "node:util";
 
 import type {
@@ -50,6 +53,7 @@ import {
 } from "../canonical/index.js";
 import { isSafeJsonString } from "../canonical/snapshot.js";
 import {
+  hasSignatureFields,
   isCanonicalBase64Url,
   isComponentSignature,
 } from "./signaturePredicates.js";
@@ -194,8 +198,18 @@ const isNonEmptyStr = (v: unknown): v is string => isStr(v) && v.length > 0;
  * value's CF-1 (NFC) form. `.length` counts UTF-16 code units, which differs on
  * supplementary-plane and decomposed text.
  */
-export const listingTextLength = (value: string): number =>
-  [...value.normalize("NFC")].length;
+export const listingTextLength = (value: string): number => {
+  const normalized = tryNormalizeNfc(value);
+  return normalized === null ? Infinity : [...normalized].length;
+};
+// Publication callers check new text. A retained title still has its CF-1 scalar limit.
+const listingTitleLength = (title: string): number =>
+  [...(tryNormalizeNfc(title) ?? retainedNfc(title))].length;
+// The same count holds for every text of an ordinary Listing, which requires no buyer credential.
+const isOrdinaryListing = (v: Record<string, unknown>): boolean =>
+  isObj(v.buyerRequirement) &&
+  Array.isArray(v.buyerRequirement.required) &&
+  v.buyerRequirement.required.length === 0;
 /** CORE §B.1 canonical logical-address spelling for session identifiers. */
 export const isCanonicalJobId = (v: unknown): v is string =>
   isStr(v) && /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(v);
@@ -298,7 +312,7 @@ const VERIFICATION_METHODS = [
 
 /** Minimal shared CF-2 gate; scheme-specific identifier rules remain method-specific. */
 const isCanonicalClaimRef = (v: unknown): v is string => {
-  if (!isNonEmptyStr(v) || v.normalize("NFC") !== v || /[\s\u0000-\u001f\u007f]/.test(v)) {
+  if (!isNonEmptyStr(v) || !isNfc(v) || /[\s\u0000-\u001f\u007f]/.test(v)) {
     return false;
   }
   const colon = v.indexOf(":");
@@ -858,6 +872,7 @@ function isListingBody(
   requirePipelineSemantics = true,
 ): boolean {
   if (!isObj(v)) return false;
+  const textLength = isOrdinaryListing(v) ? listingTitleLength : listingTextLength;
   return (
     (requireSupportedVersion
       ? v.dacsVersion === "1"
@@ -873,19 +888,19 @@ function isListingBody(
     isObj(v.seller) &&
     isIdentityBundle(v.seller.identity) &&
     isStr(v.seller.displayName) &&
-    listingTextLength(v.seller.displayName) <= 200 &&
+    textLength(v.seller.displayName) <= 200 &&
     (v.seller.publicEndpoint === undefined ||
       isListingPublicEndpoint(v.seller.publicEndpoint)) &&
     isObj(v.offering) &&
     isStr(v.offering.title) &&
-    listingTextLength(v.offering.title) <= 200 &&
+    listingTitleLength(v.offering.title) <= 200 &&
     isStr(v.offering.description) &&
-    listingTextLength(v.offering.description) <= 2_000 &&
+    textLength(v.offering.description) <= 2_000 &&
     isStr(v.offering.category) &&
     v.offering.category.split(".").every((part) => part.length > 0) &&
     Array.isArray(v.offering.tags) &&
     v.offering.tags.length <= 16 &&
-    v.offering.tags.every((tag) => isStr(tag) && listingTextLength(tag) <= 32) &&
+    v.offering.tags.every((tag) => isStr(tag) && textLength(tag) <= 32) &&
     isDeliverableSpec(v.offering.deliverable) &&
     isOptionalStr(v.offering.extendedDescriptionUrl) &&
     isOptionalStr(v.offering.extendedDescriptionHash) &&
@@ -909,12 +924,94 @@ function isListingBody(
   );
 }
 
-/** Unsigned DACS-1 §6.3.4 publication input; legacy shapes are refused. */
-export function isListingDraft(v: unknown): v is ListingDraft {
+/** DACS-1 §6.3.4 limit of a Listing's canonical form without its top-level signature. */
+export const LISTING_SIZE_LIMIT_OCTETS = 16_384;
+
+/** UTF-8 octets of a Listing's canonical form without its top-level signature. Throws when it has no canonical form. */
+function unsignedListingOctets(v: object): number {
+  const unsigned = Object.fromEntries(
+    Object.entries(v).filter(([member]) => member !== "signature"),
+  );
+  return Buffer.byteLength(canonicalize(unsigned), "utf8");
+}
+
+/** The octets of a Listing draft over LISTING_SIZE_LIMIT_OCTETS, else null, also for one without a canonical form. */
+export function oversizedListingOctets(v: object): number | null {
+  try {
+    const octets = unsignedListingOctets(v);
+    return octets > LISTING_SIZE_LIMIT_OCTETS ? octets : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The shape of an unsigned Listing, whatever its size; for a reader of a Listing that a signed record already names. */
+export function hasListingDraftShape(v: unknown): v is ListingDraft {
   return isObj(v) && !("signature" in v) && isListingBody(v, true, true);
 }
 
-const LISTING_SIZE_LIMIT_OCTETS = 16_384;
+/**
+ * Unsigned DACS-1 §6.3.4 publication input; legacy shapes are refused. Phase 1 also refuses a draft over the size limit or
+ * without a canonical form. TP-1 leaves both to the reader of the signed Listing.
+ */
+export function isListingDraft(v: unknown): v is ListingDraft {
+  if (!hasListingDraftShape(v)) return false;
+  if (!phaseOneWire) return true;
+  try {
+    return unsignedListingOctets(v) <= LISTING_SIZE_LIMIT_OCTETS;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Longest `signature.value` of a Listing, in Base64URL characters: 64 bytes for
+ * Ed25519, 72 bytes (the longest DER form) for ECDSA. These are bounds of this
+ * SDK, not rules of the Standard. `sr1-aggregate` is a known algorithm without a
+ * bound of this SDK, because the Standard fixes no length for it. An algorithm
+ * without a row is not supported here.
+ */
+const LISTING_SIGNATURE_VALUE_LIMITS: ReadonlyMap<string, number> = new Map([
+  ["ed25519", 86],
+  ["ecdsa-secp256k1", 96],
+  ["sr1-aggregate", Infinity],
+]);
+
+/** Envelope checks shared by the reader and the history of occupied versions. */
+export function listingEnvelopeShapeRefusal(
+  v: unknown,
+):
+  | "schema-invalid"
+  | "listing-signature-algorithm-unsupported"
+  | "listing-signature-too-large"
+  | null {
+  if (
+    !isObj(v) ||
+    !hasSignatureFields(v.signature) ||
+    !isCanonicalBase64Url(v.signature.value) ||
+    !isListingBody(v, false, false)
+  ) {
+    return "schema-invalid";
+  }
+  const valueLimit = LISTING_SIGNATURE_VALUE_LIMITS.get(v.signature.algorithm);
+  if (valueLimit === undefined) return "listing-signature-algorithm-unsupported";
+  if (v.signature.value.length > valueLimit) return "listing-signature-too-large";
+  return null;
+}
+
+/** Why DACS-1 §6.3.4 reader step 1 refuses `v`, or null when it is a Listing envelope. */
+export function listingEnvelopeRefusal(v: unknown): ReturnType<typeof listingEnvelopeShapeRefusal> {
+  if (!isObj(v)) return "schema-invalid";
+  const refusal = listingEnvelopeShapeRefusal(v);
+  if (refusal && phaseOneWire) return refusal;
+  // TP-1 names no other reason. It leaves the length of the value to the signature verifier: its byte cap covers only the body.
+  if (refusal && refusal !== "listing-signature-too-large") return "schema-invalid";
+  try {
+    return unsignedListingOctets(v) <= LISTING_SIZE_LIMIT_OCTETS ? null : "schema-invalid";
+  } catch {
+    return "schema-invalid";
+  }
+}
 
 /**
  * DACS-1 §6.3.4 signed Listing envelope shape used by the ordered reader.
@@ -923,23 +1020,7 @@ const LISTING_SIZE_LIMIT_OCTETS = 16_384;
  * excluded so step 9 can still run after retaining an LRR `indeterminate`.
  */
 export function isListingEnvelope(v: unknown): v is ListingEnvelope {
-  if (
-    !isObj(v) ||
-    !isComponentSignature(v.signature) ||
-    !isCanonicalBase64Url(v.signature.value) ||
-    !isListingBody(v, false, false)
-  ) {
-    return false;
-  }
-  try {
-    // The size cap covers the canonical form without the top-level signature.
-    const unsigned = Object.fromEntries(
-      Object.entries(v).filter(([member]) => member !== "signature"),
-    );
-    return Buffer.byteLength(canonicalize(unsigned), "utf8") <= LISTING_SIZE_LIMIT_OCTETS;
-  } catch {
-    return false;
-  }
+  return listingEnvelopeRefusal(v) === null;
 }
 
 /** Signed normative DACS-1 §6.3.4 Listing structural validator. */
@@ -1028,7 +1109,7 @@ export function isVerifyResult(v: unknown): v is VerifyResult {
     isNonEmptyStr(v.scheme) &&
     /^[a-z][a-z0-9-]*$/.test(v.scheme) &&
     isNonEmptyStr(v.identifier) &&
-    v.identifier.normalize("NFC") === v.identifier &&
+    isNfc(v.identifier) &&
     isPositiveSafeInt(v.recipeVersion) &&
     isOneOf(VERIFICATION_METHODS, v.method) &&
     isOneOf(VERIFICATION_DECISIONS, v.decision) &&

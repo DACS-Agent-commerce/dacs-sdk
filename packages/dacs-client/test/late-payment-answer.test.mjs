@@ -8,23 +8,16 @@ import test from 'node:test';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 
-const { ask, askToEnd, assertLateDelivery, COMMANDS, committedPurchase, effectsOf, outcomeOf, paidReportLost, PAYMENTS, protocolOf, recheck, savedReport, viewOf } = await import('./helpers/paid-access-world.mjs');
+const { askToEnd, assertLateDelivery, COMMANDS, committedPurchase, effectsOf, outcomeOf, paidReportLost, PAYMENTS, protocolOf, recheck, recheckForReceipt, savedReport, viewOf } = await import('./helpers/paid-access-world.mjs');
 const { assertReceiptHeld, entriesOn } = await import('./helpers/paid-receipt-steps.mjs');
 const { buyerTransfers, described } = await import('./helpers/paid-order-steps.mjs');
 const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
+const { assertPaidAndOpen, changeReport, checkProgressRequests, checkUnansweredReports } = await import('./helpers/late-payment-restart.mjs');
 
-const PROOF = 'x-dacs-session-answer', PEER = 'x-dacs-seller-peer', PAID_AND_OPEN = /^paid, delivery not confirmed yet; do not pay again \(/;
+const PROOF = 'x-dacs-session-answer', PEER = 'x-dacs-seller-peer';
 // The payment commands the seller's endpoint received, in order: whether each was a lookup, and its exact bytes.
 const reports = (b) => b.sent(COMMANDS).map(({ headers, body }) => ({ lookup: headers['x-dacs-replay-only'] === '1', text: body.toString('utf8') })).filter(({ text }) => JSON.parse(text).body.route === PAYMENTS);
-// The seller's answer to the next report, after the lookup before it, reaches the buyer as `change(answer)`.
-const changeReport = (b, change) => b.changeNext(PAYMENTS, (lookup) => { b.changeNext(PAYMENTS, change); return lookup; });
-const lastAttempt = (b, p) => protocolOf(b, p).attempts.at(-1);
 const lastCode = (b, p) => b.events(p.id).filter(({ type }) => type === 'protocol_native-evidence').at(-1).data.code;
-function assertPaidAndOpen(b, p, label) {
-  const { next, layers } = viewOf(b, p);
-  assert.match(next, PAID_AND_OPEN, label);
-  assert.equal(layers.service, 'not-confirmed', label);
-}
 
 for (const trigger of ['status', 'buyer restart', 'expired delegation']) for (const asked of [false, true]) {
   const recovery = asked ? 'waits for the saved buyer report on seller restart' : 'finishes on seller restart before another buyer report';
@@ -88,7 +81,7 @@ for (const trigger of ['status', 'buyer restart', 'expired delegation']) for (co
 test('a late report looks up the saved command and sends it again as it is, and a new command is saved only when there is none', async (t) => {
   const w = await paidReportLost(t, { approved: 8, paid: 9 }), { b, p } = w, text = savedReport(b);
   w.minute(31);
-  await recheck(b, p);
+  await recheckForReceipt(b, p);
   assertReceiptHeld(b, p);
   assert.deepEqual(reports(b).slice(0, 3), [{ lookup: false, text }, { lookup: true, text }, { lookup: false, text }]);
   assert.deepEqual([reports(b).every((sent) => sent.text === text), entriesOn(b, p).length], [true, 1]);
@@ -102,7 +95,7 @@ test('a late report looks up the saved command and sends it again as it is, and 
   b.failWrites(null);
   assert.deepEqual([b.stored(second.id).status, entriesOn(b, second).length, reports(b).length], ['settled_verified', 0, before]);
   w.minute(62);
-  await recheck(b, second);
+  await recheckForReceipt(b, second);
   assert.deepEqual([protocolOf(b, second).stage, effectsOf(b, second).deliverable, entriesOn(b, second).length, reports(b)[before].lookup], ['delivered', 1, 1, false]);
 });
 
@@ -150,60 +143,12 @@ test('a late answer is used only under the seller\'s own proof over the exact co
 test("the buyer's own program is never refused for its number of requests from a late report to the delivery, also after a restart", async (t) => {
   // The saved progress pause elapses on the clock shared by the buyer and seller, including across restart.
   const w = await paidReportLost(t, { approved: 8, paid: 9, hold: true, world: { paidHost: { ticking: true } } });
-  const { b, p } = w, before = b.relayed(PAYMENTS).length;
-  const answers = () => b.relayed(PAYMENTS).slice(before).map(({ host }) => host.status);
-  // A full progress pause is 30 s. It passes on that shared clock, and not in the time this test waits below.
-  const timer = globalThis.setTimeout;
-  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
-    if (!new Error().stack.includes('at pollPayment (')) return timer(callback, ms, ...args);
-    b.advanceBoth(ms);
-    return setImmediate(callback);
-  });
-  w.minute(31);
-  const held = w.hold(), first = ask(b, savedReport(b));
-  let asking = null;
-  try {
-    await held.reached;
-    // Each progress check looks up the payment and reports it again while the seller is working.
-    for (const count of [10, 20]) {
-      asking = outcomeOf(() => p.call('protocolRecheck'));
-      for (const end = Date.now() + 45_000; answers().length < count && !answers().includes(429) && Date.now() < end;) await new Promise((resolve) => { setTimeout(resolve, 25); });
-      assert.ok(answers().length >= count, `${count} answers: ${answers()}`);
-      if (count === 10) { b.restart(); await asking; }
-    }
-  } finally { held.release(); }
-  await first;
-  await asking;
-  await recheck(b, p);
-  assertReceiptHeld(b, p);
-  assert.deepEqual(answers().filter((status) => status === 429), []);
+  await checkProgressRequests(t, w, (b) => b.restart());
 });
 
 test('a paid order whose seller gives no usable answer reads as paid and not confirmed, whatever the reason', async (t) => {
-  const w = await paidReportLost(t, { approved: 8, paid: 9 }), { b, p } = w, { script } = b.native.node;
-  assertPaidAndOpen(b, p, 'the report was lost');
-  const unanswered = {
-    'nothing arrives': () => b.gate(PAYMENTS, 'lose-request'),
-    'the answer is lost': () => changeReport(b, (answer) => { b.gate(PAYMENTS, null); throw new Error(`TEST the answer ${answer.status} is lost`); }),
-    'the seller refuses': () => { script.transferRead = () => null; },
-    'the delivery comes without its signed CREATE': () => { script.transferRead = null; changeReport(b, ({ status }) => ({ status, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') })); },
-  };
-  for (const at of [31, 90]) {
-    w.minute(at);
-    for (const [label, arrange] of Object.entries(unanswered)) {
-      arrange();
-      await recheck(b, p);
-      script.transferRead = null;
-      assertPaidAndOpen(b, p, `${label}, at minute ${at}`);
-      assert.match(lastAttempt(b, p).reason, PAID_AND_OPEN, `${label}, at minute ${at}`);
-    }
-    b.restart();
-    assertPaidAndOpen(b, p, 'after a buyer restart');
-  }
-  const { transfer } = protocolOf(b, p), { includedAt, ...undated } = transfer;
-  assert.ok(Number.isSafeInteger(includedAt));
-  b.seedProtocol(p.id, { transfer: undated });
-  assertPaidAndOpen(b, p, 'a transfer saved without the time of its block');
+  const w = await paidReportLost(t, { approved: 8, paid: 9 });
+  await checkUnansweredReports(w, (b) => b.restart());
 });
 
 test('a withdrawn or changed approval and a stopped host still hold a late report, and nothing is sent', async (t) => {
@@ -273,7 +218,7 @@ test('a paid report passes the end only with both the verified status and the sa
   await outcomeOf(() => p.call('protocolRecheck'));
   assert.deepEqual([changed, sent()], [1, before], 'the stored purchase is not verified');
   store(row.status);
-  await recheck(b, p);
+  await recheckForReceipt(b, p);
   assertReceiptHeld(b, p);
 });
 
@@ -309,7 +254,7 @@ for (const [when, sellerBehind] of [['before the session ended', false], ['after
     assert.deepEqual([...new Set(b.relayed(PAYMENTS).slice(from).filter(({ host }) => host.status !== 200).map(described))], ['unsigned 503 operation_uncertain'], 'that answer decides nothing, so the seller does not sign it');
     if (sellerBehind) b.setSellerBehind(0);
     minute(end + 1);
-    await recheck(b, p);
+    await recheckForReceipt(b, p);
     assertReceiptHeld(b, p);
     const { evidenceSigned, deliverable } = effectsOf(b, p);
     assert.deepEqual([protocolOf(b, p).stage, buyerTransfers(b), evidenceSigned, deliverable], ['delivered', 1, 1, 1]);

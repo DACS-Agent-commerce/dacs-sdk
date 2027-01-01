@@ -1,3 +1,4 @@
+import { normalizeNfc } from "../canonical/combining.js";
 import { types as nodeTypes } from "node:util";
 
 import { contentHash } from "../canonical/index.js";
@@ -11,8 +12,8 @@ import {
   type DomainSeparator,
   isCompositeSeparator,
   isRegisteredSeparator,
-  signedBytes,
 } from "../crypto/signedBytes.js";
+import { signedBuffer as signedBytes } from "../crypto/signedBuffer.js";
 import { DacsError } from "../errors.js";
 import { isRecord } from "../internal/isRecord.js";
 
@@ -244,7 +245,7 @@ function captureComponentSignatureOptions(
 
   return {
     algorithm,
-    signer: signer.normalize("NFC"),
+    signer: normalizeNfc(signer),
     sign: Function.prototype.bind.call(
       signCandidate,
       options,

@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import type { Listing, ListingPin } from "../artifacts/types.js";
 import { readListingArtifact } from "../artifacts/validators.js";
 import {
@@ -77,7 +78,7 @@ function parseListingAddress(logicalAddress: string): ParseResult {
   }
   if (
     logicalAddress !== logicalAddress.trim() ||
-    logicalAddress !== logicalAddress.normalize("NFC")
+    !isNfc(logicalAddress)
   ) {
     return {
       ok: false,

@@ -456,6 +456,8 @@ function depsFor(
   };
 }
 
+const revision = vi.hoisted(() => ({ phaseOneWire: false }));
+vi.mock("../../src/wire/revision.js", () => revision);
 describe("verifyBundleCore (DACS-5 bundle signature + ref integrity)", () => {
   test("happy path: signature verifies and every ref resolves + hash-matches", async () => {
     const fx = await buildFixture(buyerDid, signBuyer);
@@ -2042,6 +2044,27 @@ describe("verifyBundleCore refuses old shapes", () => {
       verdict: "signature-malformed",
       signature: { verdict: "malformed" },
     });
+  });
+
+  test.each([false, true])("pinned Listing over the size limit with phaseOneWire=%s", async (active) => {
+    const fx = await buildFixture(buyerDid, signBuyer);
+    const scope: Record<string, unknown> = { ...fx.listing, futureOptionalMetadata: "x".repeat(16_384) };
+    delete scope.signature;
+    const listing = {
+      ...scope,
+      signature: await componentSignature(scope, ARTIFACT_SEPARATORS.Listing, sellerDid, signSeller),
+    };
+    (fx.agreement.listingRef as { contentHash: string }).contentHash = contentHash(listing);
+    (fx.bundle.listingRef as { contentHash: string }).contentHash = contentHash(listing);
+    await resignAgreement(fx);
+    (fx.bundle.agreementRef as { contentHash: string }).contentHash = contentHash(fx.agreement);
+    await resignFixture(fx, [{ party: buyerDid, sign: signBuyer }, { party: sellerDid, sign: signSeller }]);
+    revision.phaseOneWire = active;
+    const result = await verifyBundleCore("ref", depsFor(fx, { listing }));
+    revision.phaseOneWire = false;
+    // As in Phase 0: the reader of the signed Listing holds the size limit, not the check of a Listing that a signed record names.
+    expect(result.refs.find((ref) => ref.kind === "dacs-1-listing")?.verdict).toBe("ok");
+    expect(result.ok).toBe(true);
   });
 
   test("refuses a current bundle whose agreement ref resolves to an old-shape agreement", async () => {

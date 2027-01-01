@@ -38,7 +38,11 @@ export default test;
 /** The top-level test names registered by file (absolute, or relative to cwd), in registration order. */
 export function listTests(file, cwd = process.cwd()) {
   const register = `data:text/javascript,import{register}from"node:module";register(${encodeURIComponent(JSON.stringify(self))});`;
-  const child = spawnSync(process.execPath, ["--import", register, resolvePath(cwd, file)], {
+  // Seller name collection loads the source client through the seller configuration.
+  const sellerTests = fileURLToPath(new URL("../packages/dacs-seller/test", self));
+  const preload = resolvePath(cwd) === sellerTests
+    ? ["--import", new URL("../test/ingress/consumers/source-client.mjs", self).href] : [];
+  const child = spawnSync(process.execPath, ["--import", register, ...preload, resolvePath(cwd, file)], {
     cwd, encoding: "utf8", maxBuffer: 16 << 20, timeout: 120_000,
   });
   if (child.error) throw new Error(`ci-test-names: ${file}: ${child.error.message}`);

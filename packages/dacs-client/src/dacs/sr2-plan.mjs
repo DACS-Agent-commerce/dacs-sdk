@@ -10,6 +10,28 @@ import { integer, signedCreateMatchesPlan } from './sr2-create-comparison.mjs';
 // Both purchase gates use the same terminal stages for a retained storage plan.
 export const DEMOS_SR2_EVIDENCE_MODE = 'explicit-pinned-transport-single-node';
 
+// The stages and reasons of a plan that ended, as the adapter saves them.
+export const PURCHASE_ENDED = 'purchase-ended-before-handoff';
+// The handoff was issued to the host, whose own record proves the request never left it.
+export const PURCHASE_ENDED_UNFETCHED = 'purchase-ended-before-fetch';
+// Its purchase ended after the handoff, and the wallet's own row proved that its key was never called for it.
+export const PURCHASE_ENDED_KEY_NEVER_CALLED = 'purchase-ended-key-never-called';
+// The wallet refused the write in the call that handed it over, before its key was called.
+export const REFUSED_BEFORE_SIGNATURE = 'refused-before-signature';
+// Terminal stage for an unsigned plan retired after wallet denial or before handoff.
+export const DENIED_UNSIGNED = 'denied-unsigned';
+// Terminal stage of an issued CREATE that can never be included any more. Its key may have been called, so it is not called unsigned.
+export const NEVER_INCLUDED = 'never-included';
+
+// The pending take belongs only to an issued handoff. A completed
+// retirement carries its own evidence, including any proven take id.
+export function withoutPendingTake(record) {
+  if (![DENIED_UNSIGNED, NEVER_INCLUDED].includes(record.stage) || !Object.hasOwn(record, 'pendingTakenRequestId')) return record;
+  const ended = { ...record };
+  delete ended.pendingTakenRequestId;
+  return ended;
+}
+
 export const endedAgreement = plan => plan.stage === 'failed' && plan.artifactKind === 'Agreement'
   && plan.authorizedTransaction?.hash === plan.transactionHash && /^[0-9a-f]{64}$/.test(plan.transactionHash)
   && provedFailure(plan);
@@ -58,7 +80,7 @@ export async function holdsLane(plan, writer, journal, source) {
     } catch { return true; }
   }
   if (plan.stage === 'denied-unsigned') {
-    if (plan.artifactKind !== 'Agreement' && walletDenials.has(plan.retirement?.reason)) return false;
+    if (plan.artifactKind !== 'Agreement' && plan.artifactKind !== 'CompositeVerificationRecord' && walletDenials.has(plan.retirement?.reason)) return false;
     try { return !await releasedAgreementPlan(plan, journal, source); } catch { return true; }
   }
   if (plan.stage !== 'never-included') return true;

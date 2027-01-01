@@ -35,6 +35,7 @@ import {
   type RecipeRegistryRecipeRef,
   type RecipeRegistrySelectionProvider,
 } from "../registry/recipeSelection.js";
+import { isInCodeRecipeSnapshot, type InCodeRecipeSnapshot } from "../registry/inCodeRecipe.js";
 import { isRecipeDescriptor } from "../registry/resolve.js";
 import type { RecipeDescriptor } from "../registry/types.js";
 import {
@@ -75,6 +76,11 @@ interface DurableRecipeRegistrySnapshotPayload {
   pinnedBy: SessionLeaseToken;
   pinnedAt: number;
 }
+
+type InCodePayload = Omit<DurableRecipeRegistrySnapshotPayload, "snapshotVersion" | "registry" | "entries"> & {
+  snapshotVersion: "2";
+  registry: InCodeRecipeSnapshot;
+};
 
 export type DurableRecipeSelectionProvenance =
   | {
@@ -135,12 +141,15 @@ type DeepReadonly<T> = T extends (...args: never[]) => unknown
 declare const durableSessionRecipePinBrand: unique symbol;
 declare const durableSessionRecipeRegistrySnapshotBrand: unique symbol;
 
-export type DurableSessionRecipeRegistrySnapshot =
-  DeepReadonly<DurableRecipeRegistrySnapshotPayload> & {
-    readonly checkpointKey: typeof SESSION_RECIPE_REGISTRY_SNAPSHOT_CHECKPOINT_KEY;
-    readonly snapshotHash: string;
-    readonly [durableSessionRecipeRegistrySnapshotBrand]: true;
-  };
+type DurableSnapshot<T> = DeepReadonly<T> & {
+  readonly checkpointKey: typeof SESSION_RECIPE_REGISTRY_SNAPSHOT_CHECKPOINT_KEY;
+  readonly snapshotHash: string;
+  readonly [durableSessionRecipeRegistrySnapshotBrand]: true;
+};
+
+export type DurableSessionRecipeRegistrySnapshot = DurableSnapshot<DurableRecipeRegistrySnapshotPayload>;
+export type DurableInCodeRecipeSnapshot = DurableSnapshot<InCodePayload>;
+type SessionSnapshot = DurableSessionRecipeRegistrySnapshot | DurableInCodeRecipeSnapshot;
 
 /**
  * Immutable recipe pin recovered from one generation-fenced session
@@ -208,6 +217,15 @@ export interface RecoverSessionRecipeRegistrySnapshotInput {
   now?: number;
 }
 
+type PinInCodeInput = Omit<PinSessionRecipeRegistrySnapshotInput, "provider"> & {
+  inCode: InCodeRecipeSnapshot;
+};
+type RecoverInCodeInput = Omit<RecoverSessionRecipeRegistrySnapshotInput, "currentSnapshot"> & {
+  /** Reauthenticate the same signed list on restart. */
+  currentSnapshot: InCodeRecipeSnapshot;
+};
+
+const durableInCodeSnapshots = new WeakSet<object>();
 const durablePins = new WeakSet<object>();
 const durableRegistrySnapshots = new WeakSet<object>();
 const INERT_STORE_RECEIVER = Object.freeze(Object.create(null)) as object;
@@ -1122,7 +1140,8 @@ function registrySnapshotCheckpointData(
 
 function registrySnapshotFromRecord(
   record: Readonly<SessionRecord>,
-): DurableSessionRecipeRegistrySnapshot {
+  inCode?: InCodeRecipeSnapshot,
+): SessionSnapshot {
   const checkpointData = registrySnapshotCheckpointData(record);
   let decoded: unknown;
   try {
@@ -1135,6 +1154,22 @@ function registrySnapshotFromRecord(
   if (canonicalize(decoded) !== checkpointData.snapshot) {
     throw new DacsError("durable session recipe registry snapshot is not canonical JSON");
   }
+  if (inCode !== undefined) {
+    if (!exactKeys(decoded, ["snapshotVersion", "jobId", "sessionStartHash", "registry", "pinnedBy", "pinnedAt"]) ||
+        decoded.snapshotVersion !== "2" || !isNonEmptyTrimmed(decoded.jobId) ||
+        typeof decoded.sessionStartHash !== "string" || !HASH.test(decoded.sessionStartHash) ||
+        !isNonNegativeSafeInteger(decoded.pinnedAt) || !canonicalEqual(decoded.registry, inCode)) {
+      throw new DacsError("session registry does not match the authenticated in-code list");
+    }
+    const snapshot = deepFreeze({
+      snapshotVersion: "2", jobId: decoded.jobId, sessionStartHash: decoded.sessionStartHash,
+      registry: inCode, pinnedBy: captureLeaseToken(decoded.pinnedBy), pinnedAt: decoded.pinnedAt,
+      checkpointKey: SESSION_RECIPE_REGISTRY_SNAPSHOT_CHECKPOINT_KEY,
+      snapshotHash: checkpointData.snapshotHash,
+    }) as unknown as DurableInCodeRecipeSnapshot;
+    durableInCodeSnapshots.add(snapshot);
+    return snapshot;
+  }
   const payload = captureRegistrySnapshotPayload(decoded);
   const snapshot = deepFreeze({
     ...payload,
@@ -1146,7 +1181,7 @@ function registrySnapshotFromRecord(
 }
 
 function assertStoredRegistrySnapshotScope(
-  snapshot: Readonly<DurableSessionRecipeRegistrySnapshot>,
+  snapshot: SessionSnapshot,
   input: { jobId: string; sessionStartHash: string },
 ): void {
   if (
@@ -1301,6 +1336,11 @@ export function isDurableSessionRecipeRegistrySnapshot(
   return isRecord(value) && durableRegistrySnapshots.has(value);
 }
 
+/** @internal Only a checked PA-1 checkpoint belongs to this set. */
+export function isDurableInCodeRecipeSnapshot(value: unknown): value is DurableInCodeRecipeSnapshot {
+  return isRecord(value) && durableInCodeSnapshots.has(value);
+}
+
 function snapshotPayloadFromAuthenticated(
   snapshot: AuthenticatedRecipeRegistrySnapshot,
   input: {
@@ -1322,19 +1362,26 @@ function snapshotPayloadFromAuthenticated(
 }
 
 /** Authenticate currentness inside the operation and atomically establish one job-wide snapshot. */
-export async function pinSessionRecipeRegistrySnapshot(
+export function pinSessionRecipeRegistrySnapshot(source: PinInCodeInput): Promise<DurableInCodeRecipeSnapshot>;
+export function pinSessionRecipeRegistrySnapshot(
   source: PinSessionRecipeRegistrySnapshotInput,
-): Promise<DurableSessionRecipeRegistrySnapshot> {
-  if (!exactKeys(source, [
-    "store", "jobId", "sessionStartHash", "provider", "leaseToken",
-  ], ["now"])) {
+): Promise<DurableSessionRecipeRegistrySnapshot>;
+export async function pinSessionRecipeRegistrySnapshot(
+  source: PinSessionRecipeRegistrySnapshotInput | PinInCodeInput,
+): Promise<SessionSnapshot> {
+  const keys = ["store", "jobId", "sessionStartHash", "leaseToken"];
+  if (!exactKeys(source, [...keys, "provider"], ["now"]) &&
+      !exactKeys(source, [...keys, "inCode"], ["now"])) {
     throw new DacsError("session recipe registry snapshot input must be exact");
   }
   const descriptors = Object.getOwnPropertyDescriptors(source);
   const store = captureStore(descriptors.store!.value);
   const jobId = descriptors.jobId!.value as unknown;
   const sessionStartHash = descriptors.sessionStartHash!.value as unknown;
-  const provider = descriptors.provider!.value as RecipeRegistrySelectionProvider;
+  const inCode = descriptors.inCode?.value as unknown;
+  if (inCode !== undefined && !isInCodeRecipeSnapshot(inCode)) {
+    throw new DacsError("session pin requires an authenticated in-code recipe list");
+  }
   const leaseToken = captureLeaseToken(descriptors.leaseToken!.value);
   const nowValue = descriptors.now?.value as unknown;
   if (
@@ -1345,17 +1392,14 @@ export async function pinSessionRecipeRegistrySnapshot(
   ) {
     throw new DacsError("session recipe registry snapshot scope is malformed");
   }
-  const authenticated = await authenticateRecipeRegistrySnapshot(provider);
+  const authenticated = inCode ?? await authenticateRecipeRegistrySnapshot(descriptors.provider!.value);
   const now = nowValue ?? Date.now();
   if (!isNonNegativeSafeInteger(now)) {
     throw new DacsError("session recipe registry snapshot clock is outside the safe range");
   }
-  const payload = snapshotPayloadFromAuthenticated(authenticated, {
-    jobId,
-    sessionStartHash,
-    leaseToken,
-    now,
-  });
+  const payload = isInCodeRecipeSnapshot(authenticated)
+    ? { snapshotVersion: "2" as const, jobId, sessionStartHash, registry: authenticated, pinnedBy: leaseToken, pinnedAt: now }
+    : snapshotPayloadFromAuthenticated(authenticated, { jobId, sessionStartHash, leaseToken, now });
   const snapshotJson = canonicalize(payload);
   const snapshotHash = sha256Hex(snapshotJson);
   let rawClaim: unknown;
@@ -1379,22 +1423,26 @@ export async function pinSessionRecipeRegistrySnapshot(
     throw new DacsError("session recipe registry snapshot store returned no record");
   }
   assertLiveLeaseRecord(claim.record, jobId, leaseToken, now);
-  const stored = registrySnapshotFromRecord(claim.record);
+  const stored = registrySnapshotFromRecord(claim.record, inCode);
   assertStoredRegistrySnapshotScope(stored, { jobId, sessionStartHash });
   if (claim.ok) {
     if (stored.snapshotHash !== snapshotHash) {
       throw new DacsError("store changed the newly claimed registry snapshot");
     }
-  } else {
+  } else if (stored.snapshotVersion === "1" && payload.snapshotVersion === "1") {
     assertConcurrentSnapshotCompatibility(stored, payload);
   }
   return stored;
 }
 
-/** Recover the exact job-wide snapshot; an optional current view is audit-only. */
-export async function recoverSessionRecipeRegistrySnapshot(
+/** Recovery audits a supplied chain view and requires an exact authenticated PA-1 list for PA-1. */
+export function recoverSessionRecipeRegistrySnapshot(source: RecoverInCodeInput): Promise<DurableInCodeRecipeSnapshot>;
+export function recoverSessionRecipeRegistrySnapshot(
   source: RecoverSessionRecipeRegistrySnapshotInput,
-): Promise<DurableSessionRecipeRegistrySnapshot> {
+): Promise<DurableSessionRecipeRegistrySnapshot>;
+export async function recoverSessionRecipeRegistrySnapshot(
+  source: RecoverSessionRecipeRegistrySnapshotInput | RecoverInCodeInput,
+): Promise<SessionSnapshot> {
   if (!exactKeys(source, [
     "store", "jobId", "sessionStartHash", "leaseToken",
   ], ["currentSnapshot", "now"])) {
@@ -1413,7 +1461,7 @@ export async function recoverSessionRecipeRegistrySnapshot(
     !HASH.test(sessionStartHash) ||
     (nowValue !== undefined && !isNonNegativeSafeInteger(nowValue)) ||
     (currentSnapshot !== undefined &&
-      !isAuthenticatedRecipeRegistrySnapshot(currentSnapshot))
+      !isAuthenticatedRecipeRegistrySnapshot(currentSnapshot) && !isInCodeRecipeSnapshot(currentSnapshot))
   ) {
     throw new DacsError("session recipe registry recovery scope is malformed");
   }
@@ -1429,13 +1477,11 @@ export async function recoverSessionRecipeRegistrySnapshot(
   if (loaded.status !== "ok") {
     throw new DacsError(`session recipe registry snapshot cannot be recovered: ${loaded.status}`);
   }
-  const stored = registrySnapshotFromRecord(loaded.record);
+  const inCode = isInCodeRecipeSnapshot(currentSnapshot) ? currentSnapshot : undefined;
+  const stored = registrySnapshotFromRecord(loaded.record, inCode);
   assertStoredRegistrySnapshotScope(stored, { jobId, sessionStartHash });
-  if (currentSnapshot !== undefined) {
-    assertAuthenticatedSnapshotExtendsDurable(
-      stored,
-      currentSnapshot as AuthenticatedRecipeRegistrySnapshot,
-    );
+  if (stored.snapshotVersion === "1" && isAuthenticatedRecipeRegistrySnapshot(currentSnapshot)) {
+    assertAuthenticatedSnapshotExtendsDurable(stored, currentSnapshot);
   }
   const checkpointData = registrySnapshotCheckpointData(loaded.record);
   const rawClaim = await store.claimCheckpoint({
@@ -1453,7 +1499,7 @@ export async function recoverSessionRecipeRegistrySnapshot(
   }
   if (!claim.record) throw new DacsError("session recipe registry recovery returned no record");
   assertLiveLeaseRecord(claim.record, jobId, leaseToken, now);
-  const recovered = registrySnapshotFromRecord(claim.record);
+  const recovered = registrySnapshotFromRecord(claim.record, inCode);
   if (recovered.snapshotHash !== stored.snapshotHash) {
     throw new DacsError("session recipe registry snapshot changed during recovery");
   }

@@ -164,6 +164,23 @@ test('a purchase through the public entries on the fixture node reaches a verifi
   assert.ok(answerOf(payment).publicSignedCreates?.[deliverableAddress(result.jobId)], 'the payments answer offers the signed Deliverable CREATE');
 });
 
+test('a paid purchase completes its payment command and its delivery after the seller has left the list', async (t) => {
+  let list, operationId;
+  const { node, world } = await completedWorld(t, { hostSession({ sources }) { list = sources.participantImplementations; } });
+  const result = await driveCompletedPurchase(world, {
+    onPrepared(purchase) { operationId = purchase.operationId; },
+    hooks: { afterWalletReturned() {
+      assert.equal(savedOperation(world, operationId).status, 'payment_handoff');
+      list.entriesFor = () => [];
+    } },
+  });
+  assert.equal(result.status, 'settled_verified');
+  assert.equal(savedOperation(world, operationId).state.protocol.delivery.status, 'delivery-ready');
+  assert.equal(posts(world, 'payments').length, 1);
+  assert.equal(paymentQuestions(world).length, 1);
+  assert.equal(buyerTransfers(node, world.wallet.getPublicAccount().address).length, 1);
+});
+
 test('public buyer entries carry the saved Agreement plan through its exact native CREATE', async (t) => {
   const { node, world } = await completedWorld(t);
   const result = await driveCompletedPurchase(world);

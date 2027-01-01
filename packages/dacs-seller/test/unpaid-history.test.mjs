@@ -104,6 +104,16 @@ test('each interrupted read keeps only the contiguous checked numbers for the ne
   assert.equal(saved.length, 2);
 });
 
+test('a failed transaction leaves its number unexplained for an ordinary order and explains it for a two-sided one', async () => {
+  for (const twoSided of [undefined, false, true]) {
+    const { input } = history(), read = input.read;
+    input.unpaid.twoSided = twoSided;
+    input.read = async nonce => ({ ...await read(nonce), ...(nonce === 3 ? { content: transfer('seller'), failed: true } : {}) });
+    const result = await checkUnpaidHistory(input);
+    assert.deepEqual([result.proven, result.historyMissing], twoSided ? [true, undefined] : [undefined, true]);
+  }
+});
+
 test('the checkpoint needs its confirmed block and a matching account range', async () => {
   const { input, seen, saved } = history();
   input.confirm = async () => seen.length < 2;
@@ -165,7 +175,7 @@ test('a late payment excludes a transfer only with its bound final delivery and 
     CREATE TABLE kit_late_payment_reports (jobId TEXT, tx TEXT, binding TEXT, reason TEXT, PRIMARY KEY(jobId, tx));`);
   const jobId = 'B', buyer = 'buyer', seller = 'seller', profile = {}, txHash = 'a'.repeat(64), settlementId = 'demos:' + txHash;
   const target = { jobId, seller, path: paths.payments };
-  const agreement = { jobId, parties: [{ role: 'buyer', primaryClaim: buyer }, { role: 'seller', primaryClaim: seller }],
+  const agreement = { jobId, listingRef: { listingId: 'TEST-listing', version: 1, contentHash: 'c'.repeat(64) }, parties: [{ role: 'buyer', primaryClaim: buyer }, { role: 'seller', primaryClaim: seller }],
     terms: { payoutBindings: [{ payeeAddress: seller }], price: { amount: '1', currency: 'DEM' } } };
   const agreementHash = contentHash(agreement), binding = wireOperationBinding({ profile, buyer, agreementHash });
   const latePaymentReport = { jobId, txHash, payerPayingKey: buyer, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE, includedBefore: 100 };

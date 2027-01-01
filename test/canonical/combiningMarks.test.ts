@@ -1,11 +1,25 @@
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { canonicalize } from "../../src/canonical/jcs.js";
-import { assertCombiningMarkLimit, assertNewText } from "../../src/canonical/combining.js";
+import { assertCombiningMarkLimit, assertNewText, isNfc, normalizeNfc, tryNormalizeNfc } from "../../src/canonical/combining.js";
 import { listingAddress } from "../../src/canonical/addressing.js";
 import { contentHash, sha256Hex } from "../../src/canonical/hash.js";
 import { ranges } from "../../src/canonical/combiningData.js";
 
+// The build switch: off is an ordinary build, on is a two-sided one.
+const build = vi.hoisted(() => ({ twoSided: false }));
+vi.mock("../../src/wire/revision.js", () => ({ get phaseOneWire() { return build.twoSided; } }));
+afterEach(() => { build.twoSided = false; });
+
 const marks = (count: number) => "\u0300".repeat(count);
+
+it("limits the marks of an identifier only in a two-sided build", () => {
+  const name = "x" + marks(31);
+  expect([normalizeNfc(name), tryNormalizeNfc(name), isNfc(name)]).toEqual([name, name, true]);
+  expect(isNfc("e\u0301")).toBe(false);
+  build.twoSided = true;
+  expect(() => normalizeNfc(name)).toThrow(expect.objectContaining({ code: "canonical.combining_mark_limit" }));
+  expect([tryNormalizeNfc(name), isNfc(name), isNfc("x" + marks(30))]).toEqual([null, false, true]);
+});
 
 const cases: [string, string, string][] = [
   ["simple", marks(30), marks(31)],
@@ -79,6 +93,23 @@ it("checks bounded runs in keys and values without normalization", () => {
     expect(spy).not.toHaveBeenCalled();
   } finally {
     spy.mockRestore();
+  }
+});
+
+it("checks only primitive strings when the host cannot identify proxies", () => {
+  const trap = vi.fn();
+  const proxy = new Proxy({}, { get: trap, ownKeys: trap });
+  vi.stubGlobal("process", undefined);
+  try {
+    assertNewText(marks(30));
+    expect(() => assertNewText(marks(31))).toThrow(/at offset 30$/);
+    for (const value of [proxy, { nested: proxy }, new Proxy(() => {}, {})]) {
+      expect(() => assertNewText(value)).toThrow(TypeError);
+    }
+    expect(() => assertCombiningMarkLimit(proxy as string)).toThrow(TypeError);
+    expect(trap).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
   }
 });
 
@@ -292,6 +323,35 @@ it("waits for owner history matching the complete Listing before repeating a ver
     await expect(check({ ...draft, signature: "stored" })).resolves.toBeUndefined();
     await expect(assertNewListingText(draft as never, async () => ({ status: "indeterminate", reason: "unavailable" })))
       .rejects.toMatchObject({ cause: limit });
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it.each([
+  ["Phase 1 refuses", true],
+  ["TP-1 reads as in Phase 0", false],
+])("%s a 256 KiB string promptly in a wire response below its byte limit", async (_rule, twoSided) => {
+  build.twoSided = twoSided;
+  const { DacsError } = await import("../../src/errors.js");
+  const { admitWireResponseBody, DACS_SELLER_HTTP_LIMITS } = await import("../../src/wire/index.js");
+  const text = marks(131072);
+  expect(Buffer.byteLength(text)).toBe(256 * 1024);
+  const bytes = Buffer.from(JSON.stringify({ note: text }));
+  expect(bytes.length).toBeLessThan(DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes);
+  const spy = vi.spyOn(String.prototype, "normalize");
+  try {
+    const read = vi.fn(() => admitWireResponseBody(bytes));
+    const start = performance.now();
+    if (twoSided) expect(read).toThrow(DacsError);
+    else expect(read()).toEqual({ note: text });
+    expect(performance.now() - start).toBeLessThan(800);
+    if (twoSided) {
+      expect(read.mock.results[0]?.value).toMatchObject({
+        code: "response_json_rejected", status: 502, cause: { code: "canonical.combining_mark_limit" },
+      });
+    }
+    expect(spy).not.toHaveBeenCalled();
   } finally {
     spy.mockRestore();
   }

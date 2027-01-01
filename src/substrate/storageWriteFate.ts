@@ -472,6 +472,7 @@ export async function checkStorageWriteFate({
   ): Promise<StorageWriteClosingBlock[]> {
     const BLOCKS_AT_ONCE = 20;
     const saved = scan && progress?.resume(first, closing.number, scan.build, scan.head);
+    const rescan = saved && saved.build !== scan?.build ? saved : undefined;
     async function mismatch(detail: string): Promise<never> {
       // Only the seller's per-hash scratch row is replaceable. Even if the
       // reset succeeds, this attempt must stop before asking for a verdict.
@@ -488,10 +489,10 @@ export async function checkStorageWriteFate({
       if (!("listedHash" in saved) || typeof saved.listedHash !== "string" || !HEX64.test(saved.listedHash)) {
         throw unproven(`the saved listing at block ${saved.listed} has no verified hash`);
       }
-      listing.push({ number: saved.listed, hash: saved.listedHash });
+      if (!rescan) listing.push({ number: saved.listed, hash: saved.listedHash });
     }
     let parentHash: string | undefined;
-    const from = saved?.number ?? first;
+    const from = rescan ? first : saved?.number ?? first;
     const finalWindow = from === closing.number - 1;
     // The first 20 links take 21 reads. Keep two full batches available to a short wallet retry.
     const split = !finalWindow && (cache || last - from >= 2 * BLOCKS_AT_ONCE);
@@ -519,6 +520,11 @@ export async function checkStorageWriteFate({
         }
         const { transactions } = blocks.checkChain(blockNumber, block, block.content);
         const listed = hash !== null && transactions.includes(hash);
+        if (rescan && blockNumber <= rescan.number &&
+            (listed !== (rescan.listed === blockNumber) ||
+              (listed && rescan.listedHash !== undefined && rescan.listedHash !== block.hash))) {
+          return mismatch(`the saved listing changed at block ${blockNumber}`);
+        }
         if (saved && blockNumber === saved.number && (block.hash !== saved.hash ||
             listed !== (saved.listed === blockNumber))) {
           return mismatch(`the saved block ${blockNumber} cannot be verified on this chain`);
@@ -531,7 +537,9 @@ export async function checkStorageWriteFate({
           return mismatch(`block ${blockNumber} does not follow its predecessor`);
         }
         if (typeof block.hash !== "string" || !HEX64.test(block.hash)) throw unproven(`block ${blockNumber} has no hash`);
-        if (scan && progress && parentHash !== undefined && index === batch.length - 1 && blockNumber <= closing.number) {
+        // Do not overwrite a later checkpoint before checking it against the new scan.
+        if (scan && progress && parentHash !== undefined && index === batch.length - 1 &&
+            blockNumber <= closing.number && (!rescan || blockNumber > rescan.number)) {
           const number = blockNumber - 1;
           if (listing.length > 1) throw unproven(`the block range through ${number} cannot be verified`);
           // A listing in the child belongs to the next range.

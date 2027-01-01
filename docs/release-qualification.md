@@ -324,7 +324,9 @@ What the fixture run does not show:
   descriptor in `buyerPassphraseFd` as a string, for example `"3"`. A number is refused, and so is a descriptor outside 3 to 1023.
   The driver reads it as its own descriptor 3 and closes that copy.
 - The client config has exactly ten members: `buyerKeystorePath`, `buyerAddress`, `buyerPassphraseFd`, `durableStoreDir`,
-  `chainRpcOrigin`, `directoryOrigin`, `publicOrigin`, `listingId`, `trustedNode` and `buyerMandateCapOs`. `publicOrigin` is the buyer's own
+  `chainRpcOrigin`, `directoryOrigin`, `publicOrigin`, `listingId`, `trustedNode` and `buyerMandateCapOs`.
+  A two-sided purchase also needs `paymentInclusionMarginMs`, a measured whole number from 1 through 419,999 for how long a
+  payment takes to get into a block on this network. An ordinary purchase may leave it out. `publicOrigin` is the buyer's own
   origin and appears in its approval page. It may differ from the seller's origin, which comes from the signed Listing.
 - Keep the folder in `durableStoreDir` whole. It holds the purchase, the wallet journal and the handoff secret. A restart
   needs all three and goes on with the saved purchase. A payment that may have left is only read back, never sent again.

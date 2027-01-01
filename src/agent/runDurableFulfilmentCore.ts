@@ -4,6 +4,8 @@ import { canonicalize, sha256Hex } from "../canonical/index.js";
 import { signedBytes } from "../crypto/index.js";
 import type { AnchorReceipt } from "../artifacts/types.js";
 import { ARTIFACT_SEPARATORS } from "../artifacts/registry.js";
+import { signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
+import { phaseOneWire } from "../wire/revision.js";
 import {
   isAnchorReceipt,
   isAttestationRef,
@@ -31,7 +33,9 @@ import {
 } from "../seller/fulfilmentAuditSource.js";
 import { deliveryBlockIsInOrder, deliveryReadsAgree } from "./deliveryBlockOrder.js";
 import {
+  ACCESS_TERM_UNSENT,
   VetModeMismatchError,
+  accessTermEnd,
   runFulfilmentCore,
   sellerFulfilmentAuditSourceViolation,
   sellerFulfilmentId,
@@ -348,6 +352,15 @@ const isSafeUint = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0 &&
   !Object.is(value, -0);
 const clone = <T>(value: T): T => structuredClone(value);
+
+function evidenceBytes(evidence: unknown, evidenceHash: string): Uint8Array {
+  if (!phaseOneWire) return signedBytes(ARTIFACT_SEPARATORS.SettlementEvidence, evidenceHash);
+  const input = signingBytesFor(evidence, "SettlementEvidence", isSettlementEvidence);
+  if (!input.ok || input.value.recordHash !== evidenceHash) {
+    throw new Error("durable evidence publication signature is not authenticated");
+  }
+  return input.value.bytes;
+}
 
 function hasExactJcsView(value: unknown, seen = new WeakSet<object>()): boolean {
   if (value === undefined || typeof value === "function" || typeof value === "symbol" ||
@@ -1629,6 +1642,7 @@ class DurableCoordinator {
   #terminalReplay?: TerminalFulfilmentResult;
   #initializePromise?: Promise<void>;
   #lastApplicationNow?: number;
+  accessTermStop?: Extract<SellerFulfilmentResult, { decision: "indeterminate" }>;
 
   static async verifyCompletedRecord(
     record: SessionRecord,
@@ -1714,7 +1728,10 @@ class DurableCoordinator {
   }
 
   applicationNow(): number {
-    const now = this.#deps.nowMs();
+    return this.#checkApplicationTime(this.#deps.nowMs());
+  }
+
+  #checkApplicationTime(now: number): number {
     if (isSafeUint(now)) {
       if (this.#lastApplicationNow !== undefined && now < this.#lastApplicationNow) {
         throw new Error("application clock moved backwards during durable fulfilment");
@@ -2035,10 +2052,7 @@ class DurableCoordinator {
       SellerFulfilmentDeps["verifyEvidenceSignature"]
     >[0] = {
       evidence: clone(result.evidence),
-      signedBytes: signedBytes(
-        ARTIFACT_SEPARATORS.SettlementEvidence,
-        result.evidenceHash,
-      ),
+      signedBytes: evidenceBytes(result.evidence, result.evidenceHash),
       signature: clone(result.evidence.signature),
       expectedSigner,
     };
@@ -3883,6 +3897,19 @@ class DurableCoordinator {
     return true;
   }
 
+  /** Fixes the answer of a run whose local clock is outside the kept entitlement's term. The order stays open. */
+  #stopOutsideTerm(beforeStart: boolean): string {
+    const reason = beforeStart
+      ? "the access term starts after the current clock"
+      : "the access term passed while waiting";
+    this.accessTermStop = {
+      decision: "indeterminate", reasons: [reason],
+      code: beforeStart ? "access-start-in-future" : "access-term-passed-while-waiting",
+      fulfilmentId: this.#authority!.binding.fulfilmentId, safeToRetryDelivery: false,
+    };
+    return reason;
+  }
+
   async deliverySubmission(input: DeliverySubmitInput): Promise<SellerDeliverySubmission> {
     if (!this.#authority) {
       return { status: "indeterminate", reason: "consumed authority is unavailable" };
@@ -3901,7 +3928,22 @@ class DurableCoordinator {
         fulfilmentId: input.fulfilmentId,
         artifactHash: input.artifactHash,
       },
-      invoke: (fenced) => this.#deps.submitDelivery(fenced),
+      invoke: async (fenced): Promise<SellerDeliverySubmission> => {
+        // TP-1 sends what was prepared. Only Phase 1 reads the clock again right before sending.
+        if (phaseOneWire && fenced.artifact.kind === "deliver-entitlement") {
+          const { startsAt, endsAt } = fenced.artifact.cleartextPayload as { startsAt: number; endsAt: number };
+          const now = this.#deps.nowMs();
+          if (!isSafeUint(now) || !isSafeUint(startsAt) || !isSafeUint(endsAt)) {
+            throw new Error("delivery time is unavailable");
+          }
+          const beforeStart = now < startsAt;
+          if (beforeStart || now >= endsAt) {
+            return { status: "indeterminate", reason: this.#stopOutsideTerm(beforeStart) };
+          }
+          this.#checkApplicationTime(now);
+        }
+        return this.#deps.submitDelivery(fenced);
+      },
       reconcile: (fenced) => this.#durability.reconcileDeliverySubmission(fenced),
       validate: isDeliverySubmission,
       indeterminate: (output) => output.status === "indeterminate",
@@ -4057,10 +4099,7 @@ class DurableCoordinator {
       SellerFulfilmentDeps["verifyEvidenceSignature"]
     >[0] = {
       evidence: clone(input.evidence),
-      signedBytes: signedBytes(
-        ARTIFACT_SEPARATORS.SettlementEvidence,
-        input.evidenceHash,
-      ),
+      signedBytes: evidenceBytes(input.evidence, input.evidenceHash),
       signature: clone(input.evidence.signature),
       expectedSigner,
     };
@@ -4650,7 +4689,11 @@ class DurableCoordinator {
     }
   }
 
-  async #settleDeliveryIntentForDpa(): Promise<boolean> {
+  /**
+   * Saves what became of a submission that was begun, and answers whether that is known. Without an `absenceReason`, a
+   * submission that was never made is not saved as settled: the access term is over, and the order stays open.
+   */
+  async #settleDeliveryIntent(absenceReason?: string): Promise<boolean> {
     if (!this.#authority) return false;
     const checkpoint = this.#readDeliveryCheckpoint(await this.#load());
     if (!checkpoint || checkpoint.stage === "outcome") return true;
@@ -4666,9 +4709,13 @@ class DurableCoordinator {
     }
     let outcome: SellerDeliverySubmission;
     if (isAuthoritativeAbsence(reconciled)) {
+      if (absenceReason === undefined) {
+        this.#stopOutsideTerm(false);
+        return false;
+      }
       outcome = {
         status: "rejected",
-        reason: DPA_DELIVERY_ABSENCE_REASON,
+        reason: absenceReason,
       };
     } else if (isDeliverySubmission(reconciled)) {
       if (reconciled.status === "indeterminate") return false;
@@ -4758,7 +4805,7 @@ class DurableCoordinator {
       // submission reconciler, whose absence result could otherwise conflict
       // with the stronger retained terminal fact.
       await this.#reconcileDeliveryEffect(input);
-    } else if (!await this.#settleDeliveryIntentForDpa()) {
+    } else if (!await this.#settleDeliveryIntent(DPA_DELIVERY_ABSENCE_REASON)) {
       return "pending";
     }
     let record = await this.#load();
@@ -4936,6 +4983,34 @@ class DurableCoordinator {
     return this.#reconcileDeliveryEffect(input);
   }
 
+  /**
+   * Turns the proof that nothing was sent into the order's fixed failure once the kept entitlement is over.
+   * The caller saves it before anything is signed, so a later answer of the reconciler can't replace it.
+   * A submission that was begun and has no outcome leaves the order open.
+   */
+  async #endedUnsent(
+    absent: Extract<SellerDeliveryReconciliation, { status: "absent" }>,
+    recordNow?: (now: number) => void,
+  ): Promise<SellerDeliveryReconciliation> {
+    const { candidate } = this.#authority!.handoff;
+    const endsAt = candidate.status === "prepared"
+      ? accessTermEnd(candidate.delivery.artifact)
+      : undefined;
+    if (endsAt === undefined) return absent;
+    const now = this.applicationNow();
+    if (!isSafeUint(now)) throw new Error("clock must return non-negative unix milliseconds");
+    if (now < endsAt) return absent;
+    recordNow?.(now);
+    if (!await this.#settleDeliveryIntent() ||
+        this.#readDeliveryCheckpoint(await this.#load())?.output?.status === "accepted") {
+      return {
+        status: "indeterminate",
+        reason: "the access term ended while a submission is not proven unsent",
+      };
+    }
+    return { status: "failed", reason: ACCESS_TERM_UNSENT, observedAt: endsAt };
+  }
+
   async #reconcileDeliveryEffect(
     input: DeliveryReconciliationInput,
   ): Promise<SellerDeliveryReconciliation> {
@@ -4989,6 +5064,8 @@ class DurableCoordinator {
     if (result.status === "failed") {
       result = { ...result, reason: nonDpaTerminalReason(result.reason) };
     }
+    let endedAt: number | undefined;
+    if (phaseOneWire && result.status === "absent") result = await this.#endedUnsent(result, (now) => { endedAt = now; });
     if (result.status !== "complete" && result.status !== "failed") return result;
     if (!this.#deliveryReconciliationBindsInput(result, callbackInput)) {
       throw new Error("delivery reconciliation changed its reconciliation identity");
@@ -5004,15 +5081,19 @@ class DurableCoordinator {
     // checkpoint.
     let checkedAt: number;
     try {
-      checkedAt = this.applicationNow();
+      checkedAt = endedAt ?? this.applicationNow();
     } catch {
-      return result;
+      return phaseOneWire && result.status === "failed"
+        ? { status: "indeterminate", reason: "delivery reconciliation clock failed" }
+        : result;
     }
     if (!isSafeUint(checkedAt) || !this.#deliveryReconciliationTimeIsValid(
       result,
       checkedAt,
     )) {
-      return result;
+      return phaseOneWire && result.status === "failed"
+        ? { status: "indeterminate", reason: "delivery reconciliation time is outside the current clock bounds" }
+        : result;
     }
     if (result.status === "complete" && result.blockNumber !== undefined) {
       // A read that names its block is saved by `deliveryReadback`, together with the second read that agrees.
@@ -6007,10 +6088,11 @@ async function runDurableFulfilmentInternal(
   const effectiveDeps: DurableSellerFulfilmentDeps = options.deferEvidencePublication
     ? Object.freeze({
         ...capturedDeps,
-        anchorEvidence: async () => ({
-          status: "indeterminate" as const,
-          reason: DELIVERY_READY_DEFERRED_REASON,
-        }),
+        // Phase 0 defers all evidence. Phase 1 publishes that of a failed delivery at once.
+        anchorEvidence: async (input: Fenced<EvidenceAnchorInput>) =>
+          !phaseOneWire || input.evidence.outcome === "success"
+            ? { status: "indeterminate" as const, reason: DELIVERY_READY_DEFERRED_REASON }
+            : capturedDeps.anchorEvidence(input),
       })
     : capturedDeps;
 
@@ -6028,7 +6110,8 @@ async function runDurableFulfilmentInternal(
     }
     const canProject = result.decision === "completed" ||
       (result.decision === "indeterminate" &&
-        result.code === "delivery-evidence-publication-pending");
+        result.code === "delivery-evidence-publication-pending" &&
+        (!phaseOneWire || result.evidence?.outcome === "success"));
     if (!canProject) return { result: clone(result) };
     try {
       const deliveryReady = commitDeliveryReady
@@ -6222,7 +6305,8 @@ async function runDurableFulfilmentInternal(
     }
     if (result.decision === "indeterminate" && coordinator.hasAuthority()) {
       result = {
-        ...clone(result),
+        // Only the local clock check at invocation can establish this stop.
+        ...clone(coordinator.accessTermStop ?? result),
         safeToRetryDelivery: false,
         consumedPaymentAuthorization: coordinator.consumedPaymentAuthorization(),
       };

@@ -49,14 +49,15 @@ const runBase = ({ run }) => run();
  * With `commitOnSignature` true there is a sixth row, `commitmentSignature`, for the commitment signature route, with no
  * `afterEffect`. Its payload carries the buyer's signed CREATE only as `signedProjectionText`, which the row forwards as text so the
  * command's canonical bytes never reorder the CREATE's keys; its `rebuild` refuses bad_request (400) for a payload with a
- * `signedProjection` member or a text that does not parse to a plain object. Throws a TypeError unless `commitOnSignature` is a boolean.
+ * `signedProjection` member or a text that does not parse to a plain object. `twoSidedOrder(jobId)` says whether the saved order is a
+ * two-sided one, whose text is read by its exact bytes. Throws a TypeError unless `commitOnSignature` is a boolean.
  */
-export function createEffectCommandRows({ agent, publicSignedCreates, commitOnSignature = false }) {
+export function createEffectCommandRows({ agent, publicSignedCreates, commitOnSignature = false, twoSidedOrder = () => false }) {
   if (typeof commitOnSignature !== 'boolean') throw new TypeError('commitOnSignature must be boolean');
   const retainedHash = (jobId) => { const retained = agent.transportAgreementOf(jobId); return retained === null ? null : contentHash(retained); };
   const asSent = async ({ jobId, payload }) => ({ wireBody: payload, agreementHash: retainedHash(jobId) });
   const signatureSent = async (hookCtx) => {
-    if (Object.hasOwn(hookCtx.payload, 'signedProjection') || signedProjectionOfText(hookCtx.payload.signedProjectionText) === undefined) throw new SellerTransportError('bad_request', 400);
+    if (Object.hasOwn(hookCtx.payload, 'signedProjection') || signedProjectionOfText(hookCtx.payload.signedProjectionText, twoSidedOrder(hookCtx.jobId)) === undefined) throw new SellerTransportError('bad_request', 400);
     return asSent(hookCtx);
   };
   const proposed = async ({ jobId, payload }) => ({ wireBody: payload, agreementHash: retainedHash(jobId) ?? contentHash(proposedDraft(payload)) });

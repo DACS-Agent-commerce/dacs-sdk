@@ -4,7 +4,7 @@
 // reservation, claim, job lock, approval and journals. The agent decides what is proven (openDeliveryProblem, then again under the lock).
 // A delivery replacement needs fresh proof of absence through the signed window. An unanswered approval can wait for the buyer's session to end.
 // The end of a session decides who may continue. Only the seller's records and authenticated reads establish what was done.
-import { sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, inspectWireOperation, resumeAcceptedRequest } from '@kynesyslabs/dacs/wire';
 import { isFinalPaymentAnswer } from './seller-agent.mjs';
 import { preparedDelivery } from './prepared-delivery.mjs';
@@ -12,10 +12,14 @@ import { sellerPayment } from './seller-payment-continuation.mjs';
 import { readStopPredicate } from '../kill-switch.mjs';
 import { refusalIdentity, writeDiagnosticLine } from '../seller-diagnostics.mjs';
 import { endExitedPaymentAttempt } from './payment-attempts.mjs';
-import { SellerTransportError } from './seller-transport-auth.mjs';
+import { owesPaymentEvidence } from './payment-phase.mjs';
+import { twoSidedProfile } from './session-admission.mjs';
+import { matchesProfileMark } from './seller-start.mjs';
+import { SellerTransportError, sellerStoreInternals } from './seller-transport-auth.mjs';
 
 // Recheck a payment held for timing proof or an unfinished run after a minute, doubling up to an hour.
-const FIRST_WAIT_MS = 60_000, LONGEST_WAIT_MS = 3_600_000;
+// The seller's own run of a two-sided order's payment waits fifteen minutes at most.
+const FIRST_WAIT_MS = 60_000, LONGEST_WAIT_MS = 3_600_000, LONGEST_DIRECT_WAIT_MS = 15 * FIRST_WAIT_MS;
 
 /**
  * Builds the pass over the open payments of one host. `commands` is its kept payment commands (seller-delegated-command.mjs
@@ -24,7 +28,7 @@ const FIRST_WAIT_MS = 60_000, LONGEST_WAIT_MS = 3_600_000;
  * has ended; it never rejects. One payment is finished at a time. The host's stop
  * or close ends the pass before its next payment, and inside a payment before its next signature or send.
  */
-export function createOpenPaymentPass({ agent, wire, commands, finishAccepted, trackWork, releaseUnits, hostClosing = () => false }) {
+export function createOpenPaymentPass({ agent, wire, commands, finishAccepted, trackWork, releaseUnits, direct = true, hostClosing = () => false }) {
   const finished = new Set(), waits = new Map();
   let running = null;
   const assertRunning = () => {
@@ -37,7 +41,7 @@ export function createOpenPaymentPass({ agent, wire, commands, finishAccepted, t
     return Object.freeze({ ...claimed, check: () => { assertRunning(); claimed.check(); } });
   } } });
   const isWaiting = (jobId, now) => { const wait = waits.get(jobId); return wait !== undefined && now >= wait.since && now < wait.since + wait.ms; };
-  const waitBeforeRetry = (jobId) => waits.set(jobId, { since: wire.now(), ms: Math.min(LONGEST_WAIT_MS, (waits.get(jobId)?.ms ?? FIRST_WAIT_MS / 2) * 2) });
+  const waitBeforeRetry = (jobId, longest = LONGEST_WAIT_MS) => waits.set(jobId, { since: wire.now(), ms: Math.min(longest, (waits.get(jobId)?.ms ?? FIRST_WAIT_MS / 2) * 2) });
   // One line for each reason a payment is held, however often it is looked at.
   const tellHeld = (jobId, reason) => {
     // The report check itself records the specific reason.
@@ -46,9 +50,26 @@ export function createOpenPaymentPass({ agent, wire, commands, finishAccepted, t
     writeDiagnosticLine(`seller-payment: an accepted payment stays held: ${JSON.stringify({ jobId, reason })}`);
   };
   const finish = async (jobId) => {
+    const journal = wire.journal;
     const target = { seller: wire.signer.claim, jobId, path: DACS_SELLER_HTTP_PATHS.payments };
-    const view = inspectWireOperation(wire.journal, target);
+    const view = inspectWireOperation(journal, target);
     const { state } = view;
+    // An ordinary order has no such answer; its completed payment ends here as before.
+    const hold = state === 'completed' ? agent.completedPaymentHold?.(jobId) : undefined;
+    if (hold !== undefined) {
+      // Some journals retain the final intake refusal. It needs no settlement,
+      // but never let a refusal hide a transfer or work the seller actually kept.
+      let answer;
+      try { answer = JSON.parse(view.outcome.text); } catch { /* An unreadable answer proves no refusal. */ }
+      if (view.outcome.status === 200 && answer?.status === 'rejected' && agent.holdsRecordedPayment(jobId) === false) {
+        finished.add(jobId);
+        waits.delete(jobId);
+        return;
+      }
+      // A cached wire answer cannot vouch for a two-sided seller's local copy.
+      if (hold) tellHeld(jobId, hold);
+      return;
+    }
     if (state === 'completed') { finished.add(jobId); waits.delete(jobId); }
     if (state === 'completed' || state === 'none' || isWaiting(jobId, wire.now())) return;
     const at = wire.journal.now();
@@ -107,8 +128,92 @@ export function createOpenPaymentPass({ agent, wire, commands, finishAccepted, t
       return;
     }
   };
+  // A direct payment has no delegated command to replay. Its saved profile, the
+  // authenticated session and (for an open wire attempt) the journal must agree.
+  const finishDirect = async (db, jobId, profileText) => {
+    const profile = JSON.parse(profileText);
+    if (!twoSidedProfile(profile) || canonicalize(profile) !== profileText || isWaiting(jobId, wire.now())) return;
+    const session = agent.durableSessionOf(jobId);
+    if (session?.jobId !== jobId || !session.nativeEvidenceWork || session.settlementCredit === 'indeterminate') return;
+    const mark = Object.hasOwn(session, 'twoSidedProfile') ? session.twoSidedProfile : true;
+    if (!matchesProfileMark(profile, mark)) return;
+    const check = () => {
+      assertRunning();
+      if (!wire.ready() || canonicalize(wire.store.challenges.purchaseProfile(jobId)) !== profileText ||
+          commands?.jobs().includes(jobId)) throw new SellerTransportError('PROFILE-JOB-HELD', 503);
+    };
+    const path = DACS_SELLER_HTTP_PATHS.payments, seller = wire.signer.claim;
+    const { state } = inspectWireOperation(wire.journal, { jobId, seller, path });
+    if (state === 'pending' || state === 'ended') {
+      const rows = db.prepare(`SELECT payload, wireBody FROM kit_payment_requests JOIN kit_reservations USING(key)
+        WHERE jobId = ? AND route = ? ORDER BY kit_reservations.rowid DESC`).all(jobId, path);
+      for (const { payload, wireBody } of rows) {
+        const request = JSON.parse(payload);
+        if (request.jobId !== jobId || request.seller !== seller || request.path !== path ||
+            canonicalize(request.profile) !== profileText || sha256Hex(wireBody) !== request.bodyHash) continue;
+        // Never start an independent resume while an accepted attempt owns the payment.
+        const accepted = resumeAcceptedRequest(wire.journal, request, wire.journal.now());
+        if (!accepted) continue;
+        waitBeforeRetry(jobId, LONGEST_DIRECT_WAIT_MS);
+        if (await agent.openDeliveryProblem(jobId) !== null) return;
+        check();
+        await finishAccepted({ ...accepted, recover, reserve: () => { check(); return accepted.reserve(); } },
+          Buffer.from(wireBody, 'utf8'), JSON.parse(wireBody));
+        return;
+      }
+      return;
+    }
+    if (!owesPaymentEvidence(session)) { waits.delete(jobId); return; }
+    waitBeforeRetry(jobId, LONGEST_DIRECT_WAIT_MS);
+    // The usual review requires delivery publication and a payment receipt before
+    // delivery. A saved delivery awaiting that receipt is reviewed under the job lock.
+    const problem = await agent.openDeliveryProblem(jobId);
+    if (problem !== null && !(session.deliveryReady && !session.nativeEvidenceWork.nativeReceipt &&
+        (problem === 'this seller finishes no delivery evidence' || problem === 'the payment evidence is not read back'))) return;
+    const checkDirect = () => {
+      check();
+      if (db.prepare('SELECT profile FROM kit_purchase_profiles WHERE job = ?').get(jobId)?.profile !== profileText ||
+          inspectWireOperation(wire.journal, { jobId, seller, path }).state !== state) throw new SellerTransportError('PROFILE-JOB-HELD', 503);
+    };
+    checkDirect();
+    await agent.resume({ jobId }, { transport: { path, check: checkDirect, ownRun: true, owesPaymentEvidence } });
+    if (!owesPaymentEvidence(agent.durableSessionOf(jobId))) waits.delete(jobId);
+  };
+  // Without a wire store no saved profile can select a direct order. Then only a
+  // marked purchase can run, and an existing wire attempt owns its own recovery.
+  const directWaits = new Map();
+  const resumeDirect = async session => {
+    const { jobId } = session;
+    if (!owesPaymentEvidence(session)) { directWaits.delete(jobId); return; }
+    const last = directWaits.get(jobId), now = wire.now();
+    if (last && now >= last.since && now < last.since + last.ms) return;
+    if (wire.signer) {
+      const view = inspectWireOperation(wire.journal, { jobId, seller: wire.signer.claim, path: DACS_SELLER_HTTP_PATHS.payments });
+      if (view.state !== 'none') return;
+    }
+    try {
+      if (agent.openDeliveryProblem && await agent.openDeliveryProblem(jobId) !== null) return;
+      assertRunning();
+      await agent.resume({ jobId }, { transport: { path: DACS_SELLER_HTTP_PATHS.payments, check: assertRunning, ownRun: true, owesPaymentEvidence } });
+    } finally {
+      if (agent.durableSessionOf && !owesPaymentEvidence(agent.durableSessionOf(jobId))) directWaits.delete(jobId);
+      else directWaits.set(jobId, { since: wire.now(), ms: Math.min(LONGEST_DIRECT_WAIT_MS, (last?.ms ?? FIRST_WAIT_MS / 2) * 2) });
+    }
+  };
   const pass = async () => {
-    for (const report of agent.latePaymentReports?.() ?? []) {
+    // With a store, the saved profile of each order decides at the end of this pass.
+    const scan = direct && !wire.store;
+    let kept = scan ? new Set(commands?.jobs() ?? []) : null;
+    for (const session of scan ? agent.durableSessions?.() ?? [] : []) {
+      if (kept.has(session.jobId)) continue;
+      assertRunning();
+      try { await resumeDirect(session); }
+      catch (error) {
+        assertRunning();
+        writeDiagnosticLine(`seller-payment: payment evidence remains open: ${JSON.stringify(refusalIdentity(error))}`);
+      }
+    }
+    for (const report of commands ? agent.latePaymentReports?.() ?? [] : []) {
       const { jobId } = report;
       if (finished.has(jobId) || isWaiting(jobId, wire.now())) continue;
       assertRunning();
@@ -130,13 +235,27 @@ export function createOpenPaymentPass({ agent, wire, commands, finishAccepted, t
         tellHeld(jobId, JSON.stringify(refusalIdentity(error)));
       }
     }
-    for (const jobId of commands.jobs()) {
+    kept ??= new Set(commands?.jobs() ?? []);
+    for (const jobId of kept) {
       if (finished.has(jobId)) continue;
       assertRunning();
       try { await preparedDelivery.run(jobId, () => commands.sessionEnded(jobId, wire.now()), () => finish(jobId)); } catch (error) {
         assertRunning();
         const reason = JSON.stringify(refusalIdentity(error));
         if (agent.firstDiagnostic(jobId, reason)) writeDiagnosticLine(`seller-payment: an open payment was not finished: ${reason}`);
+      }
+    }
+    if (!wire.store) return;
+    const { db } = sellerStoreInternals(wire.store);
+    // Only a two-sided order's saved profile names its modules. An ordinary or unreadable one gives this pass nothing to do.
+    for (const { job, profile } of db.prepare(`SELECT job, profile FROM kit_purchase_profiles
+      WHERE CASE WHEN json_valid(profile) THEN json_type(profile, '$.modules') END IS NOT NULL`).all()) {
+      if (kept.has(job) || finished.has(job)) continue;
+      assertRunning();
+      try { await finishDirect(db, job, profile); }
+      catch (error) {
+        assertRunning();
+        writeDiagnosticLine(`seller-payment: an open payment was not finished: ${JSON.stringify(refusalIdentity(error))}`);
       }
     }
   };

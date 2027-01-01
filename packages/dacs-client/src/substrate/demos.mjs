@@ -1,5 +1,5 @@
 // The public, read-only Demos chain reader for testnet. It wraps the client's
-// own reader (src/dacs/chain.mjs) and offers only its nine reads and five
+// own reader (src/dacs/chain.mjs) and offers only its ten reads and five
 // metadata fields: it holds no key and has no way to sign or send.
 //
 // Every read first needs the chain identity pinned for testnet. The first
@@ -23,7 +23,8 @@ const NO_SOURCE_REASON = 'native source evidence unavailable from public reader'
  *
  * Its reads are readStorageProgram, getAddressBalance, getTransactionFees,
  * networkIdentity, getAddressNonce, observePurchaseTransfer, observeTransfer,
- * getTransaction and findTransferAtNonce. Each returns and throws what the
+ * getTransaction, findTransferAtNonce and getIdentities (the accounts linked
+ * to an address, read unsigned). Each returns and throws what the
  * client's reader does, except that a read on a chain other than the pinned
  * one, or one whose answer is marked simulated, throws OperationError
  * `network_identity_mismatch`, and
@@ -113,5 +114,6 @@ export function createDemosPublicChainReader({ rpcUrl, network, pinnedIdentity, 
     observeTransfer: (hash, options) => pinnedRead(options?.signal, () => reader.observeTransfer(hash, options)),
     getTransaction: (hash, options) => pinnedRead(options?.signal, () => reader.getTransaction(hash, options)),
     findTransferAtNonce: (address, nonce, options) => pinnedRead(options?.signal, () => reader.findTransferAtNonce(address, nonce, options)),
+    getIdentities: (address, options) => pinnedRead(options?.signal,() => reader.getIdentities(address, options)),
   });
 }

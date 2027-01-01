@@ -1,7 +1,6 @@
 // The status command reads the last refusal alongside the wallet rows. It cannot change a claim or release a number.
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { confirmationWait } from '../dacs/confirmation-wait.mjs';
 import { isFreeTransportRow } from '../devnet-demo/wallet-lane-hold.mjs';
 import { STATUS_ROW_LIMIT } from './report-limits.mjs';
@@ -58,7 +57,7 @@ function walletFacts(rows, artifacts, isLane) {
 function openReadOnly(path) {
   if (!existsSync(path)) return null;
   if (!lstatSync(path).isFile() || realpathSync(path) !== path) throw new Error('seller state path is not a regular file');
-  return new DatabaseSync(path, { readOnly: true });
+  return new (process.getBuiltinModule('node:sqlite').DatabaseSync)(path, { readOnly: true });
 }
 
 // Only the wallet's active reservation can name a payment record that is still awaiting confirmation.

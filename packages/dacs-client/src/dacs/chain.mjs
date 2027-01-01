@@ -119,6 +119,40 @@ function slotRow(tx, wallet) {
   return { nonce, hash: tx.hash };
 }
 
+// The hash of the wallet's own failed row at `nonce`, read by the same checks as a confirmed one, or null. It only names a transaction to
+// read back: whether the failure used the number depends on the node's rule for its block.
+function failedSlotHash(tx, wallet, nonce) {
+  const row = tx?.status === 'failed' ? slotRow({ ...tx, status: 'confirmed' }, wallet) : null;
+  return row?.nonce === nonce ? row.hash : null;
+}
+
+/**
+ * Every row of the history of `address`, read with `node`, or null when an answer cannot be read. Each page starts at the last row already read and must begin with that row, so a list that moves between two reads is not taken as whole; the end is a page that holds only that row
+ * (a first page of one row also needs an empty answer after it). At most 2377 rows can be read (100, then 99 new ones on each of 23 pages, then the end page):
+ * a wallet with more rows, or with an unreadable sender in any row, keeps such a payment held.
+ */
+async function wholeHistory(node, address) {
+  const rows = [], read = start => node('getTransactionHistory', { address, type: 'all', start, limit: HISTORY_PAGE_SIZE }).catch(() => null);
+  for (let page = 0, next; page < 2 || next.length > 1; rows.push(...next.slice(page && 1)), page += 1) {
+    next = page < HISTORY_MAX_PAGES ? await read(Math.max(rows.length - 1, 0)) : null;
+    if (!Array.isArray(next) || !next.length || next.length > HISTORY_PAGE_SIZE || next.some(tx => !TX_HASH.test(tx?.hash)) || (page && next[0].hash !== rows.at(-1).hash)) return null;
+  }
+  return new Set(rows.map(tx => tx.hash)).size !== rows.length || (rows.length === 1 && JSON.stringify(await read(1)) !== '[]') ? null : rows;
+}
+
+/**
+ * Whether the whole history of `address` shows the failed `hash` of `blockNumber` as its one write at `nonce`. An answer or row that cannot be read is false.
+ * The history is read twice and must name the same rows in the same order: a list that gains one row and loses another between two pages keeps its length and is seen only by the second read.
+ */
+export async function onlyWriteAtNonce(node, { address, nonce, hash, blockNumber }) {
+  const first = await wholeHistory(node, address), rows = first && await wholeHistory(node, address);
+  if (!rows || rows.length !== first.length || rows.some((tx, at) => tx.hash !== first[at].hash)) return false;
+  return rows.some(tx => tx?.hash === hash) && rows.every(tx => {
+    const { from, from_ed25519_address: key = from, nonce: number } = tx?.content ?? {}, payers = [from, key].map(demosAddressOrNull), own = payers.includes(address), at = nodeProjectedNonce(number);
+    return !payers.includes(null) && (tx.hash === hash ? own && at === nonce && (tx.status ?? 'failed') === 'failed' && (tx.blockNumber ?? blockNumber) === blockNumber : !own || (at !== null && at !== nonce));
+  });
+}
+
 /** The `code` of the refusal to start a purchase while the node asks for an additional fee. */
 export const ADDITIONAL_FEE_UNSUPPORTED = 'additional_fee_unsupported';
 
@@ -271,6 +305,8 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   // page is not the end, because a node may cut a page.
   // Returns { status: 'found', hash } for exactly one own row at the nonce on
   // pages whose own rows are newest first by nonce, else { status: 'unknown' }.
+  // With `failed: true` it answers { status: 'failed', hash } instead of unknown when
+  // the pages it read hold no own confirmed row at the nonce and exactly one own failed one.
   // It never answers free or skipped: the node orders the history by signed
   // timestamp, so a page can drop the slot's row and still hold own rows on
   // both sides of it.
@@ -279,11 +315,12 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   // OutboundError 'invalid' for a history that is not a list within the page,
   // and whatever nodeCall throws (timeout, refused, oversized, the caller's
   // abort) with its own kind.
-  async function findTransferAtNonce(address, nonce, { limit = HISTORY_PAGE_SIZE, pages = 1, signal, observeHash } = {}) {
+  async function findTransferAtNonce(address, nonce, { limit = HISTORY_PAGE_SIZE, pages = 1, signal, observeHash, failed = false } = {}) {
     if (!Number.isSafeInteger(nonce) || nonce < 0) throw new OutboundError('invalid', 'the nonce is not a non-negative safe integer');
     if (!Number.isInteger(limit) || limit < 1 || limit > HISTORY_PAGE_SIZE) throw new OutboundError('invalid', `the history page size is not a whole number from 1 to ${HISTORY_PAGE_SIZE}`);
     if (!Number.isInteger(pages) || pages < 1 || pages > HISTORY_MAX_PAGES) throw new OutboundError('invalid', `the history page count is not a whole number from 1 to ${HISTORY_MAX_PAGES}`);
     const wallet = normalizeDemosAddress(address);
+    const failures = new Set();
     let found = null, last = Infinity;
     async function* rows() {
       for (let page = 0, start = 0; page < pages && last > nonce; page += 1) {
@@ -299,12 +336,17 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
     for await (const tx of rows()) {
       const row = slotRow(tx, wallet);
       if (row === 'unknown') return SLOT_UNKNOWN;
-      if (row === 'skip') continue;
+      if (row === 'skip') {
+        const hash = failed ? failedSlotHash(tx, wallet, nonce) : null;
+        if (hash !== null) failures.add(hash);
+        continue;
+      }
       if (row.nonce > last || (row.nonce === nonce && found !== null)) return SLOT_UNKNOWN;
       last = row.nonce;
       if (row.nonce === nonce) found = row.hash;
     }
-    return found !== null ? { status: 'found', hash: found } : SLOT_UNKNOWN;
+    if (found !== null) return { status: 'found', hash: found };
+    return failures.size === 1 ? { status: 'failed', hash: [...failures][0] } : SLOT_UNKNOWN;
   }
 
   // Exact account balance in OS, read as the deployment's
@@ -352,9 +394,10 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   // nothing. (Older 4.0.12 source signed every call.) Whether a given live
   // Demos node answers this unsigned read is NOT verified here.
   const UNSIGNED_SDK_HEADERS = Object.freeze({ identity: 'ed25519:', signature: '', timestamp: '' });
-  async function getIdentities(address, { timeoutMs: readTimeoutMs = timeoutMs } = {}) {
+  async function getIdentities(address, { timeoutMs: readTimeoutMs = timeoutMs, signal } = {}) {
     const payload = await fetchBoundedJson(base, {
       fetchImpl: observingFetch,
+      signal,
       method: 'POST',
       body: { method: 'gcr_routine', params: [{ method: 'getIdentities', params: [normalizeDemosAddress(address)] }] },
       headers: UNSIGNED_SDK_HEADERS,

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { assertNewText } from "../../src/canonical/combining.js";
 import {
   snapshotCanonicalJson,
   snapshotCanonicalJsonObject,
@@ -76,6 +77,14 @@ describe("snapshotWireJsonRead", () => {
 });
 
 describe("snapshotCanonicalJson", () => {
+  it("rejects a nested proxy left to shape validation by the Node text check", () => {
+    let reads = 0;
+    const input = { nested: new Proxy({}, { ownKeys() { reads++; return []; } }) };
+    assertNewText(input);
+    expectCatalogCode(thrownBy(() => snapshotCanonicalJson(input, "artifact")), "canonical.json_unstable");
+    expect(reads).toBe(0);
+  });
+
   it.each([
     ["undefined", undefined],
     ["accessor", Object.defineProperty({}, "value", {

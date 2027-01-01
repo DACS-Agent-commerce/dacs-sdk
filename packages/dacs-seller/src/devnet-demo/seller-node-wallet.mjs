@@ -29,8 +29,6 @@ import { announceWalletAsk, recordWalletAsk } from './wallet-asks.mjs';
 import { provenWithheldVet } from './withheld-vet.mjs';
 import { createWalletJournalRoom } from './wallet-journal-room.mjs';
 
-// The two client durable journals are the seller's issuance journals: the composition's own and the artifact anchor's.
-const [COMPOSITION_JOURNAL, ARTIFACT_JOURNAL] = SELLER_ISSUANCE_JOURNALS;
 const JOURNAL_MODES = ['create', 'open'];
 const APPROVAL_MODES = ['policy', 'manual'];
 // The balance read: one getAddressInfo answer, bounded before and after decoding, under one deadline.
@@ -155,7 +153,7 @@ function createApprovalAttempt(approve, diagnostics, stopped, clock) {
   const outcomeOf = (attempt, result, request) => !attempt.sent
     ? (attempt.left || vetKeyAsked(attempt, request) ? 'unknown' : 'released')
     : result?.data?.writeProof?.disposition === 'included' || result?.error?.code === 'broadcast_rejected' ? 'spent' : 'unknown';
-  const newAttempt = (authorize, mode = null) => ({ sent: false, asked: false, left: false, closing: false, requests: [], approved: [], authorize, withdrawn: null, mode, capture: null, hold: null, holdUsed: false });
+  const newAttempt = (authorize, mode = null) => ({ sent: false, asked: false, left: false, closing: false, requests: [], approved: [], keyChecks: [], authorize, withdrawn: null, mode, capture: null, hold: null, holdUsed: false });
   async function settleAttempt(attempt, result) {
     for (const request of attempt.requests.splice(0)) {
       try { await approve.settle(request, outcomeOf(attempt, result, request)); } catch (error) { reportDiagnostic(diagnostics, error); }
@@ -211,7 +209,7 @@ function createApprovalAttempt(approve, diagnostics, stopped, clock) {
       if (attempt?.mode === HOLD) return answerFromHold(attempt, request);
       return ask(request);
     },
-    signingCheck: ({ phase, nonce, referenceBlock }) => {
+    signingCheck: ({ phase, nonce, referenceBlock, keyUnused }) => {
       const attempt = scope.getStore();
       if (phase === 'confirmTx' && attempt?.asked) attempt.left = true;
       if (TRANSMISSION_STAGES.includes(phase)) return;
@@ -228,7 +226,7 @@ function createApprovalAttempt(approve, diagnostics, stopped, clock) {
         attempt.withdrawn = 'because its approval expired';
         throw new OperationError('approval_ask_expired', 'the approval expired before signing');
       }
-      if (attempt && phase === 'sign') attempt.signing = true;
+      if (attempt && phase === 'sign') { attempt.signing = true; attempt.keyChecks.push(keyUnused); }
     },
     issuing(value) {
       if (value?.stage === 'broadcast-started') { const attempt = scope.getStore(); if (attempt) attempt.sent = true; }
@@ -451,6 +449,8 @@ async function composeWallet(options, opened) {
   const { admission, owner, dataDirectory, journalMode, stateLock, signer, keyRecord, approve, approvalMode, clock, publications, stopped, assertLocalEffectAdmission, feeCeilingOs, diagnostics } = options;
   const stateOwnership = { directory: dataDirectory, held: () => stateLock.held() };
   const approvalAttempt = createApprovalAttempt(approve, diagnostics, stopped, clock);
+  // The host imports this wallet while the approval module is still initializing.
+  const [COMPOSITION_JOURNAL, ARTIFACT_JOURNAL] = SELLER_ISSUANCE_JOURNALS;
   const compositionJournal = openJournal(openDurableWalletJournal, dataDirectory, COMPOSITION_JOURNAL, journalMode, opened);
   const artifactJournal = openJournal(openDurableWalletJournal, dataDirectory, ARTIFACT_JOURNAL, journalMode, opened);
   await releaseAbandonedJournalLocks({ journal: artifactJournal, stateOwnership });
@@ -482,7 +482,7 @@ async function composeWallet(options, opened) {
     paymentEvidenceAdapter: kitGuardedAdapter(composition, network),
     withheldReopen: kitGuardedReopen(composition.withheldReopen, network),
     qualify,
-    readBalance: () => readBalanceOf(composition.transport, address),
+    readBalance: (owner = address) => readBalanceOf(composition.transport, owner),
     close: () => closeAll(opened),
   });
 }

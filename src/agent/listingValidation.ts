@@ -6,6 +6,7 @@ import type {
   IdentityBundle,
   Listing,
   ListingDraft,
+  ListingEnvelope,
   PaymentRailRef,
   RevocationBinding,
   RevocationMarker,
@@ -13,11 +14,13 @@ import type {
 } from "../artifacts/types.js";
 import {
   isListing,
+  isIdentityBundle,
   isListingEnvelope,
   isListingPipelineValid,
   isPaymentRailRef,
   isRevocationBinding,
   isRevocationMarker,
+  listingEnvelopeRefusal,
 } from "../artifacts/validators.js";
 import {
   canonicalize,
@@ -26,13 +29,15 @@ import {
   sha256Hex,
 } from "../canonical/index.js";
 import { ed25519Verify, publicKeyFromRaw } from "../crypto/ed25519Verify.js";
-import { signedBytes } from "../crypto/signedBytes.js";
+import { signedBuffer as signedBytes } from "../crypto/signedBuffer.js";
 import {
   snapshotCanonicalJson,
   snapshotCanonicalJsonRead,
 } from "../canonical/snapshot.js";
 import { DacsError } from "../errors.js";
 import { identityBundleHash } from "../identity/bundle.js";
+import { signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
+import { phaseOneWire } from "../wire/revision.js";
 import { claimIdentityKey } from "../identity/claimReference.js";
 import { isDacsPublicAddressV1 } from "./publicAddress.js";
 
@@ -176,6 +181,11 @@ export type VerifiedListingAdmission = ListingValidationResult & {
   listingContentHash: string;
 };
 
+function readerRefusal(value: object) {
+  const refusal = listingEnvelopeRefusal(value);
+  return phaseOneWire || refusal === null ? refusal : "schema-invalid" as const;
+}
+
 /**
  * Bind an ordered reader result to the exact current Listing admitted by a
  * public discovery/session boundary. This rejects stale pre-DPA validators,
@@ -191,8 +201,7 @@ export function isVerifiedListingAdmission(
     result.step !== 9 ||
     !result.listing ||
     !result.listingContentHash ||
-    !isListing(raw) ||
-    !isListing(result.listing)
+    !isListing(raw) || !isListing(result.listing)
   ) {
     return false;
   }
@@ -382,7 +391,9 @@ async function checkRevokedSurface(
     return { disposition: "indeterminate", reason: "marker-unreadable" };
   }
   const marker: RevocationMarker = raw;
-  if (contentHash(raw) !== binding.markerContentHash) {
+  const input = phaseOneWire ? signingBytesFor(raw, "RevocationMarker", isRevocationMarker) : undefined;
+  if (input && !input.ok) return { disposition: "indeterminate", reason: "marker-unreadable" };
+  if ((input?.value.recordHash ?? contentHash(raw)) !== binding.markerContentHash) {
     return { disposition: "indeterminate", reason: "marker-content-hash-mismatch" };
   }
   if (
@@ -398,7 +409,7 @@ async function checkRevokedSurface(
   let signatureValid: unknown;
   try {
     signatureValid = await deps.verifyMarkerSignature({
-      signedBytes: signedBytes("dacs-revocation:v1:", contentHash(raw)),
+      signedBytes: input?.value.bytes ?? signedBytes("dacs-revocation:v1:", contentHash(raw)),
       signature: snapshotCanonicalJson(
         marker.signature,
         "revocation marker signature",
@@ -426,7 +437,7 @@ export async function checkListingRevocation(
   try {
     deps = captureRevocationDeps(deps);
     listing = snapshotCanonicalJson(listing, "revocation Listing");
-    if (!isListingEnvelope(listing)) {
+    if (readerRefusal(listing) !== null) {
       return { disposition: "indeterminate", reason: "malformed-revocation-listing" };
     }
     if (typeof listingContentHash !== "string" || !/^[0-9a-f]{64}$/.test(listingContentHash)) {
@@ -1170,10 +1181,10 @@ function captureListingValidationDeps(
 }
 
 const identityPresentationBytes = (bundle: IdentityBundle): Uint8Array => {
-  return signedBytes(
-    "dacs-bundle-presentation:v1:",
-    identityBundleHash(bundle),
-  );
+  if (!phaseOneWire) return signedBytes("dacs-bundle-presentation:v1:", identityBundleHash(bundle));
+  const input = signingBytesFor(bundle, "IdentityBundle", isIdentityBundle);
+  if (!input.ok) throw new DacsError(`identity presentation cannot be checked (${input.error.code})`);
+  return input.value.bytes;
 };
 
 /**
@@ -1193,17 +1204,14 @@ export async function validateListingArtifact(
   } catch {
     return { disposition: "rejected", step: 1, reason: "schema-invalid" };
   }
-  if (!isListingEnvelope(capturedRaw)) {
-    return { disposition: "rejected", step: 1, reason: "schema-invalid" };
+  const refusal = readerRefusal(capturedRaw);
+  if (refusal !== null) {
+    return { disposition: "rejected", step: 1, reason: refusal };
   }
-  const envelope = capturedRaw;
+  const envelope = capturedRaw as ListingEnvelope;
   const candidateCanonical = canonicalize(capturedRaw);
   if (envelope.dacsVersion !== "1") {
-    return {
-      disposition: "rejected",
-      step: 2,
-      reason: "unsupported-dacs-major-version",
-    };
+    return { disposition: "rejected", step: 2, reason: "unsupported-dacs-major-version" };
   }
   const listing = envelope as Listing;
   const now = deps.nowMs();
@@ -1217,35 +1225,24 @@ export async function validateListingArtifact(
     return { disposition: "rejected", step: 3, reason: "outside-validity-window", listing };
   }
 
-  const listingContentHash = contentHash(capturedRaw);
+  const input = phaseOneWire ? signingBytesFor(capturedRaw, "Listing", isListingEnvelope) : undefined;
+  if (input && !input.ok) return { disposition: "rejected", step: 1, reason: "schema-invalid" };
+  const listingContentHash = input?.value.recordHash ?? contentHash(capturedRaw);
   let listingSignatureValid: unknown;
   try {
     listingSignatureValid = await deps.verifyListingSignature({
-      signedBytes: signedBytes("dacs-listing:v1:", listingContentHash),
-      signature: snapshotCanonicalJson(
-        listing.signature,
-        "Listing signature verification input",
-      ),
+      signedBytes: input?.value.bytes ?? signedBytes("dacs-listing:v1:", listingContentHash),
+      signature: snapshotCanonicalJson(listing.signature, "Listing signature verification input"),
     });
   } catch {
-    return {
-      disposition: "indeterminate",
-      step: 4,
-      reason: "listing-signature-unavailable",
-      listing,
-      listingContentHash,
-    };
+    return { disposition: "indeterminate", step: 4, reason: "listing-signature-unavailable", listing, listingContentHash };
   }
   if (listingSignatureValid !== true) {
     return {
       disposition: listingSignatureValid === false ? "rejected" : "indeterminate",
       step: 4,
-      reason:
-        listingSignatureValid === false
-          ? "listing-signature-invalid"
-          : "listing-signature-malformed-result",
-      listing,
-      listingContentHash,
+      reason: listingSignatureValid === false ? "listing-signature-invalid" : "listing-signature-malformed-result",
+      listing, listingContentHash,
     };
   }
 
@@ -1710,7 +1707,7 @@ export async function assessListingReachability(
   } catch {
     return { status: "indeterminate", checkedAt: 0, reason: "listing-malformed" };
   }
-  if (!isListingEnvelope(listing)) {
+  if (readerRefusal(listing) !== null) {
     return { status: "indeterminate", checkedAt: 0, reason: "listing-malformed" };
   }
   const checkedAt = deps.nowMs();

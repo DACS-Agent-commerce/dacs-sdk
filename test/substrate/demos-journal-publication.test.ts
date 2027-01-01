@@ -46,6 +46,25 @@ it.each(["wallet", "lease"] as const)("does not start a proxy when the %s change
 });
 
 const request = { url: "https://service.invalid" };
+
+it("keeps an unresolved storage write ahead of a proxy transaction on the same wallet", async () => {
+  const journal = createInMemoryDemosWriteJournal();
+  const first = await journal.acquire(key);
+  const held = {
+    writeId: "pending", generation: first.generation, kind: "immutable", operation: "create",
+    stage: "prepared", logicalName: "entry", programName: "entry", owner: key.wallet,
+    nativeAddress: "stor-entry", valueHash: "value", nonce: 3, updatedAt: 1,
+  } as const;
+  await first.put(held);
+  await first.release();
+  const { adapter, proxy } = await setup(journal);
+  await expect(adapter.proxyFetch(request)).rejects.toMatchObject({ code: "demos-write-unresolved" });
+  expect(proxy).not.toHaveBeenCalled();
+  const next = await journal.acquire(key);
+  try { expect(next.snapshot.records).toEqual([held]); }
+  finally { await next.release(); }
+});
+
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 async function timedProxies(firstSetupMs = 0, {

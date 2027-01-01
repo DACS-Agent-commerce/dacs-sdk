@@ -1,3 +1,4 @@
+import { signedBytes } from '@kynesyslabs/dacs';
 // Run-time port of http-mcp/src/dacs/listing.mjs at DACS-Agent-commerce/frontend 15fdf23: the
 // whole file.
 // Listing construction (for wallet signing) and Standard validation.
@@ -14,26 +15,32 @@ import { assertNewText } from '../util/combining.mjs';
 import {
   canonicalize,
   contentHash,
-  sha256Hex,
   signComponentArtifact,
-  signedBytes,
   ed25519Verify,
   publicKeyFromRaw,
   canonicalDemosAgentPublicKey,
-  identityBundleHash,
   isIdentityBundle,
   isListingDraft,
+  sha256Hex,
   validateListingArtifact,
   listingAddress,
   baseUnits,
   canonicalizeDecimal,
   DACS_STANDARD_PIN,
+  BASE_REQUIREMENT, NO_CHOICE, requirementFor, SELLER_FULFILMENT_VET_MODES,
   VERSION as DACS_SDK_VERSION,
 } from '@kynesyslabs/dacs';
+import { PHASE1_PROFILE_REVISION, PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
+import { hasListingDraftShape, oversizedListingOctets } from '@kynesyslabs/dacs/listing/read-only';
+import { TP1_PROFILE_REVISION, inspectListingTerms } from '@kynesyslabs/dacs/wire';
 import { addressForClaim, claimForAddress, claimIdentityMatcher, decodeSignature, isCanonicalEd25519Signature, isSmallOrderPublicKey } from './demos-claims.mjs';
 import { OS_INTEGER } from './chain.mjs';
 import { MAX_STORAGE_ARTIFACT_BYTES } from './wallet-transactions.mjs';
 import { OperationError } from '../operations.mjs';
+// Listing publication runs before a host exists. Select the same build mode
+// here without importing the host, whose protocol depends on DEM_RAIL below.
+// A start refuses when it differs from the host's KIT_TP1_VET_MODE.
+export const LISTING_VET_MODE = SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator;
 
 export const DEM_RAIL = Object.freeze({ railId: 'demos-native:DEM', railVersion: 1 });
 export const DEM_DECIMALS = 9;
@@ -45,7 +52,9 @@ export const SDK_PROVENANCE = Object.freeze({
 });
 
 const LISTING_SEPARATOR = 'dacs-listing:v1:';
-const PRESENTATION_SEPARATOR = 'dacs-bundle-presentation:v1:';
+
+/** Whether a new Listing's identity has no session nonce: only under the two-sided profile. Otherwise it is made as in Phase 0. */
+export const LISTING_WITHOUT_NONCE = TP1_PROFILE_REVISION === PHASE1_PROFILE_REVISION;
 
 // Zero bytes of an ed25519 signature's length, for sizes needed before anything is signed. Only measured, never stored or sent.
 const signaturePlaceholder = () => new Uint8Array(64);
@@ -55,11 +64,31 @@ export function utf8(bytes) {
   return Buffer.from(bytes).toString('utf8');
 }
 
+function listingDraftBytes(draft) {
+  assertNoSessionNonce(draft?.seller?.identity);
+  if (draft == null || draft.seller?.identity) assertSignableDraft(draft);
+  const input = signingBytesFor(draft, 'Listing', isListingDraft);
+  if (!input.ok) {
+    // Surface the canonical form's refusal without using its hash for signing.
+    if (draft?.seller?.identity) contentHash(draft);
+    throw new Error(`the listing draft cannot be signed (${input.error.code})`);
+  }
+  return input.value.bytes;
+}
+
+/**
+ * Under the two-sided profile, throws OperationError `listing_identity_session_nonce` when `identity`, the seller's identity of
+ * a Listing to be signed, has a `sessionNonce`: a session nonce belongs to a session, and a Listing to none (DACS-1 §6.3.2).
+ */
+export function assertNoSessionNonce(identity) {
+  if (LISTING_WITHOUT_NONCE && identity?.sessionNonce !== undefined) throw new OperationError('listing_identity_session_nonce', 'A Listing\'s identity must not carry a session nonce.');
+}
 // Wallets sign raw UTF-8 messages; DACS signed_bytes are UTF-8(separator || hex hash),
-// so the wallet message is exactly that string.
+// so the wallet message is exactly that string. A draft that attachListingSignature
+// refuses for its size or shape has no message.
 export function listingSigningMessage(draft) {
   assertNewText(draft);
-  return storedListingMessage(draft);
+  return utf8(listingDraftBytes(draft));
 }
 
 export function storedListingMessage(draft) {
@@ -81,38 +110,50 @@ export function verifyComponent(input) {
 // `sessionNonce`, when given, is the challenge the seller issued for this
 // presentation (CORE SN-1..SN-3: lowercase hex, 32 to 128 characters) and is
 // presented as it is; without it the nonce is derived from `sessionSeed`, which
-// a seller host that issues its own challenges refuses.
-export function buildUnsignedIdentityBundle({ address, presentedAt, sessionSeed, sessionNonce }) {
+// a seller host that issues its own challenges refuses. Under the two-sided
+// profile the bundle then has no such field.
+export function buildUnsignedIdentityBundle({ address, presentedAt, sessionSeed, sessionNonce, claims = [] }) {
   const claim = claimForAddress(address);
   if (sessionNonce !== undefined && (typeof sessionNonce !== 'string' || !/^[0-9a-f]{32,128}$/.test(sessionNonce))) throw new TypeError('sessionNonce must be the issued challenge: lowercase hex of 32 to 128 characters');
+  const nonce = sessionNonce ?? (LISTING_WITHOUT_NONCE ? undefined : sha256Hex(`dacs-chatgpt-plugin:${sessionSeed}:${claim}:${presentedAt}`));
   const bundle = {
     bundleVersion: '1',
     presentedBy: claim,
     presentedAt,
-    sessionNonce: sessionNonce ?? sha256Hex(`dacs-chatgpt-plugin:${sessionSeed}:${claim}:${presentedAt}`),
-    claims: [{ ref: claim }],
+    ...(nonce === undefined ? {} : { sessionNonce: nonce }),
+    claims: [{ ref: claim }, ...claims],
   };
-  const bundleHash = sha256Hex(canonicalize(bundle));
-  return { bundle, bundleHash, message: utf8(signedBytes(PRESENTATION_SEPARATOR, bundleHash)) };
+  const { recordHash: bundleHash, bytes } = identityPresentationInput(bundle);
+  return { bundle, bundleHash, message: utf8(bytes) };
 }
 
-const presentedBundle = (bundle, value) => ({ ...structuredClone(bundle), presentation: { kind: 'per-claim', signatures: [{ ref: bundle.presentedBy, signature: value }] } });
+export function identityPresentationInput(bundle) {
+  const input = signingBytesFor(bundle, 'IdentityBundle', value => isIdentityBundle(presentedBundle(value, PLACEHOLDER_SIGNATURE_VALUE)));
+  if (!input.ok) throw new Error(`the identity bundle cannot be signed (${input.error.code})`);
+  return input.value;
+}
+
+const presentedBundle = (bundle, value) => {
+  const copy = structuredClone(bundle);
+  return { ...copy, presentation: { kind: 'per-claim', signatures: [{ ref: copy.presentedBy, signature: value }] } };
+};
 
 /**
  * The unsigned identity `bundle` at the canonical size attachIdentityPresentation gives it, with a placeholder where the
  * signature goes. For sizes needed before anything is signed; it is not a valid presentation.
  */
 export function identityBundleAtSignedSize(bundle) {
-  return presentedBundle(bundle, Buffer.from(signaturePlaceholder()).toString('base64url'));
+  return presentedBundle(bundle, PLACEHOLDER_SIGNATURE_VALUE);
 }
 
 export function attachIdentityPresentation({ bundle, bundleHash }, walletSignature) {
   const value = decodeSignature(walletSignature).toString('base64url');
   const signed = presentedBundle(bundle, value);
-  if (!isIdentityBundle(signed) || identityBundleHash(signed) !== bundleHash) throw new Error('identity bundle does not preserve its signed scope');
+  const input = signingBytesFor(signed, 'IdentityBundle', isIdentityBundle);
+  if (!input.ok || input.value.recordHash !== bundleHash) throw new Error('identity bundle does not preserve its signed scope');
   const ok = verifyComponent({
-    signedBytes: signedBytes(PRESENTATION_SEPARATOR, bundleHash),
-    signature: { algorithm: 'ed25519', signer: bundle.presentedBy, value },
+    signedBytes: input.value.bytes,
+    signature: { algorithm: 'ed25519', signer: input.value.record.presentedBy, value },
   });
   if (!ok) throw new Error('identity presentation signature does not verify for the agent wallet');
   return signed;
@@ -130,38 +171,67 @@ export function normalizeDemAmount(value) {
 }
 
 export function buildListingDraft(input) {
+  assertNoSessionNonce(input.identityBundle);
   assertNewText(input);
   const draft = rebuildListingDraft(input);
   assertNewText(draft);
   return draft;
 }
 
-export function rebuildListingDraft({
-  identityBundle,
-  displayName,
-  publicEndpoint,
-  listingId,
-  listingVersion,
-  title,
-  description,
-  category,
-  tags,
-  priceDem,
-  notBefore,
-  notAfter,
-  deadlineSecAfterCommit = 3600,
-  expectedSizeBytes,
-}) {
-  const { amount } = normalizeDemAmount(priceDem);
-  const tagCount = Array.isArray(tags) ? tags.length : undefined;
-  if (!Number.isInteger(tagCount) || tagCount < 0 || tagCount > 16) {
-    throw new Error('the pinned SDK rejected this listing draft');
-  }
-  const draft = {
+export function rebuildListingDraft(input) {
+  const draft = draftFromTerms(input);
+  assertSignableDraft(draft);
+  return draft;
+}
+
+/** The draft of these terms before its form and size are checked, only to compare it with a stored draft. */
+export function draftFromTerms(input) {
+  const { listingId, listingVersion, notBefore, notAfter } = input;
+  return {
     dacsVersion: '1',
     listingVersion,
     listingId,
     requiredCapabilities: ['SR-1', 'SR-2'],
+    ...listingDraftTerms(input),
+    validity: notAfter === undefined ? { notBefore } : { notBefore, notAfter },
+  };
+}
+
+const REQUIRED_BAND_FIELDS = ['bandCenter', 'minPct', 'maxPct', 'maxTurns'];
+const BAND_FIELDS = [...REQUIRED_BAND_FIELDS, 'timeoutSec', 'rfqInitiator'];
+
+function priceAndPhase(input) {
+  const range = Object.hasOwn(input, 'band');
+  if (range === Object.hasOwn(input, 'priceDem')) throw new TypeError('Give either priceDem or one complete band.');
+  if (!range) {
+    const { amount } = normalizeDemAmount(input.priceDem);
+    return { pricing: { kind: 'fixed', price: { amount, currency: 'DEM' } }, phase: { kind: 'negotiate-fixed-price' } };
+  }
+  const { band } = input;
+  if (!band || typeof band !== 'object' || Array.isArray(band) || Object.keys(band).some(key => !BAND_FIELDS.includes(key))
+      || !REQUIRED_BAND_FIELDS.every(key => Object.hasOwn(band, key))) throw new TypeError('Give either priceDem or one complete band.');
+  const { bandCenter, minPct, maxPct, maxTurns } = band;
+  const timeoutSec = Object.hasOwn(band, 'timeoutSec') ? band.timeoutSec : 600;
+  const rfqInitiator = Object.hasOwn(band, 'rfqInitiator') ? band.rfqInitiator : 'buyer';
+  if (rfqInitiator !== 'buyer') throw new TypeError('The buyer must start the price talk.');
+  return {
+    pricing: { kind: 'negotiable', bandCenter: structuredClone(bandCenter), minPct, maxPct },
+    phase: { kind: 'negotiate-rfq', parameters: { maxTurns, timeoutSec, rfqInitiator } },
+  };
+}
+
+export function listingDraftTerms(input) {
+  const { tags } = input;
+  const tagCount = Array.isArray(tags) ? tags.length : undefined;
+  if (!Number.isInteger(tagCount) || tagCount < 0 || tagCount > 16) {
+    throw new Error('the pinned SDK rejected this listing draft');
+  }
+  const { identityBundle, displayName, publicEndpoint, title, description, category,
+    deadlineSecAfterCommit = 3600, expectedSizeBytes, credentialAges } = input;
+  const { pricing, phase } = priceAndPhase(input);
+  const requirement = requirementFor(BASE_REQUIREMENT, NO_CHOICE, credentialAges);
+  if (!requirement.ok) throw new TypeError(requirement.error.code);
+  const fields = {
     seller: { identity: structuredClone(identityBundle), displayName, publicEndpoint },
     offering: {
       title,
@@ -170,27 +240,46 @@ export function rebuildListingDraft({
       tags: Array.from({ length: tagCount }, (_, index) => tags[index]),
       deliverable: { ...(expectedSizeBytes === undefined ? {} : { expectedSizeBytes }), kind: 'storage-program', schemaUrl: 'urn:dacs-chatgpt-plugin:v0.1:seller-defined-delivery', accessModel: 'public' },
     },
-    buyerRequirement: { requirementVersion: '1', required: [], preferredPresentation: 'any' },
+    buyerRequirement: LISTING_VET_MODE === SELLER_FULFILMENT_VET_MODES.counterparty
+      ? structuredClone(requirement.value)
+      : requirement.value.required.length === BASE_REQUIREMENT.required.length
+        ? { requirementVersion: '1', required: [], preferredPresentation: 'any' } : requirement.value,
     pipeline: [
-      { kind: 'negotiate-fixed-price' },
+      phase,
       { kind: 'commit-payee-bound-agreement' },
       { kind: 'pay-dem', parameters: { rail: DEM_RAIL.railId } },
       { kind: 'deliver-storage-program' },
     ],
-    pricing: { kind: 'fixed', price: { amount, currency: 'DEM' } },
+    pricing,
     acceptedRails: [{ ...DEM_RAIL }],
-    terms: { deadlineSecAfterCommit, cancellationPolicy: 'pre-commit', transcriptDisclosurePolicy: 'encrypted-anchored-recommended' },
-    validity: notAfter === undefined ? { notBefore } : { notBefore, notAfter },
+    terms: { deadlineSecAfterCommit, cancellationPolicy: 'pre-commit',
+      transcriptDisclosurePolicy: pricing.kind === 'fixed' ? 'encrypted-anchored-recommended' : 'none' },
   };
-  if (!isListingDraft(draft)) throw new Error('the pinned SDK rejected this listing draft');
-  return draft;
+  if (pricing.kind === 'negotiable' && inspectListingTerms(fields).kind !== 'rfq') throw new TypeError('Invalid price range or RFQ terms.');
+  return fields;
+}
+
+// Measure with a placeholder signature. Only an unsigned draft passes the subsequent record check.
+function assertSignableDraft(draft) {
+  const unsigned = { ...draft };
+  delete unsigned.signature;
+  const isDraft = isListingDraft(unsigned);
+  if (isDraft || isOversizedListingDraft(unsigned)) {
+    refuseOverStorageLimit(unsigned, measuredBytes({ ...unsigned, signature: { algorithm: 'ed25519', signer: unsigned.seller.identity.presentedBy, value: PLACEHOLDER_SIGNATURE_VALUE } }));
+  }
+  if (!isDraft) {
+    // The size predicate also returns false when the signed scope has no canonical form.
+    if (hasListingDraftShape(unsigned)) contentHash(unsigned);
+    throw new Error('the pinned SDK rejected this listing draft');
+  }
 }
 
 export function attachListingSignature(draft, walletSignature) {
+  const bytes = listingDraftBytes(draft);
   const signer = draft.seller.identity.presentedBy;
   const value = decodeSignature(walletSignature).toString('base64url');
   const listing = { ...structuredClone(draft), signature: { algorithm: 'ed25519', signer, value } };
-  if (!verifyComponent({ signedBytes: signedBytes(LISTING_SEPARATOR, contentHash(draft)), signature: listing.signature })) {
+  if (!verifyComponent({ signedBytes: bytes, signature: listing.signature })) {
     throw new Error('listing signature does not verify for the agent wallet');
   }
   return listing;
@@ -204,19 +293,33 @@ export async function signedListingBytes(draft) {
   return canonicalBytes(await signComponentArtifact(draft, LISTING_SEPARATOR, { algorithm: 'ed25519', signer: draft.seller.identity.presentedBy, sign: signaturePlaceholder }));
 }
 
-/**
- * Refuses a Listing draft that the seller could not store once signed: one storage CREATE carries the signed Listing in at
- * most MAX_STORAGE_ARTIFACT_BYTES. Throws OperationError `listing_too_large` with `details` `{ unsignedBytes, signedBytes,
- * limitBytes }`. A value that is not a Listing draft is left to the publication's own checks.
- */
-export async function assertListingFitsStorage(draft) {
-  if (!isListingDraft(draft)) return;
-  const signedBytes = await signedListingBytes(draft), limitBytes = MAX_STORAGE_ARTIFACT_BYTES;
+// The canonical bytes of `value`, or 0 for one without a canonical form, which its hash refuses.
+function measuredBytes(value) {
+  try { return canonicalBytes(value); } catch { return 0; }
+}
+
+/** Whether a Listing draft exceeds the unsigned body limit. */
+export function isOversizedListingDraft(value) {
+  return hasListingDraftShape(value) && oversizedListingOctets(value) !== null;
+}
+
+function refuseOverStorageLimit(draft, signedBytes) {
+  const limitBytes = MAX_STORAGE_ARTIFACT_BYTES;
   if (signedBytes <= limitBytes) return;
   const unsignedBytes = canonicalBytes(draft);
   throw new OperationError('listing_too_large', `the signed Listing would be ${signedBytes} bytes (${unsignedBytes} without its signature), over the ${limitBytes} bytes one storage CREATE carries; `
     + 'shorten its text, or publish the long text elsewhere and name it in offering.extendedDescriptionUrl with offering.extendedDescriptionHash; the Listing was not signed, stored or sent',
   { unsignedBytes, signedBytes, limitBytes });
+}
+
+/**
+ * Refuses a Listing draft that the seller could not store once signed: one storage CREATE carries the signed Listing in at
+ * most MAX_STORAGE_ARTIFACT_BYTES. Rejects with OperationError `listing_too_large` and `details` `{ unsignedBytes, signedBytes,
+ * limitBytes }`. A smaller value that is not a Listing draft is left to the publication's own checks.
+ */
+export async function assertListingFitsStorage(draft) {
+  if (!isListingDraft(draft) && !isOversizedListingDraft(draft)) return;
+  refuseOverStorageLimit(draft, await signedListingBytes(draft));
 }
 
 export function logicalListingAddress(listing) {

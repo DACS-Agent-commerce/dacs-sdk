@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 
+import { phaseOneWire } from "../wire/revision.js";
 import type { ListingRef } from "../artifacts/types.js";
 import {
   runDurableFulfilmentToDeliveryReady,
@@ -45,6 +46,7 @@ import {
 } from "./x402Receipt.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
 
+const OPEN_ORDER_SAVE_TIMEOUT_MS = 2_000;
 const HASH_RE = /^[0-9a-f]{64}$/;
 const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const INTEGER_RE = /^(0|[1-9][0-9]*)$/;
@@ -141,6 +143,13 @@ export interface X402SellerSpineOptions<T = unknown> {
   paymentIntakeDeps: Omit<SellerPaymentIntakeDeps, "receiptStore">;
   fulfilmentDeps: Omit<DurableSellerFulfilmentDeps, "receiptStore">;
   fulfilmentDurability: SellerFulfilmentDurability;
+  /** Persist an unresolved access time before responding. Repeated requests may report the same job. */
+  saveOpenOrderReason?(entry: Readonly<{
+    jobId: string;
+    code: string;
+    reasons: readonly string[];
+    observedAt: number;
+  }>): Promise<void> | void;
   /**
    * Opt into the restart-safe delivery-ready boundary. The renderer may return
    * the paid response once the deliverable and finalisation handoff are
@@ -914,11 +923,46 @@ export function createX402SellerSpine<T = unknown>(
   const paymentIntakeDeps = capturePaymentDeps(options.paymentIntakeDeps, receiptStore);
   const fulfilmentDeps = captureFulfilmentDeps(options.fulfilmentDeps, receiptStore);
   const fulfilmentDurability = captureDurability(options.fulfilmentDurability);
+  const saveReason = phaseOneWire ? options.saveOpenOrderReason : undefined;
+  const saveOpenOrderReason = typeof saveReason === "function" ? bind(saveReason, options) : undefined;
   const renderResponse = bind(options.renderResponse, options);
   const deliveryReadySource = options.deliveryReady;
   const renderDeliveryReadyResponse = deliveryReadySource === undefined
     ? undefined
     : bind(deliveryReadySource.renderResponse, deliveryReadySource);
+
+  const openOrder = async (jobId: string, result: Extract<SellerFulfilmentResult, { decision: "indeterminate" }>) => {
+    const { code, reasons } = result;
+    const response = { disposition: "indeterminate" as const, reason: code };
+    if (code !== "access-term-passed-while-waiting" &&
+        code !== "access-start-before-session-update" &&
+        code !== "access-start-in-future" &&
+        code !== "delivery-block-before-access-start") return response;
+    if (saveOpenOrderReason) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const observedAt = fulfilmentDeps.nowMs();
+        if (!isSafeUint(observedAt)) throw new TypeError("invalid observation time");
+        const deadline = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Open order reason save timed out")), OPEN_ORDER_SAVE_TIMEOUT_MS);
+        });
+        await Promise.race([saveOpenOrderReason({ jobId, code, reasons, observedAt }), deadline]);
+        return response;
+      } catch {
+        // Host errors can contain request data. Report only the operation.
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    try {
+      console.warn(saveOpenOrderReason
+        ? "Open order reason save failed in saveOpenOrderReason"
+        : "Open order reason unsaved because saveOpenOrderReason is missing");
+    } catch {
+      // Logging is best effort. The paid order stays open.
+    }
+    return response;
+  };
 
   const authorizeSettlement = async (
     context: Readonly<X402PaywallPreSettlementContext>,
@@ -1283,12 +1327,9 @@ export function createX402SellerSpine<T = unknown>(
             reason: `seller-fulfilment-${result.errorClass}`,
           };
         }
-        return {
-          disposition: "indeterminate",
-          reason: result.decision === "indeterminate"
-            ? result.code
-            : "seller-delivery-ready-result-unavailable",
-        };
+        if (result.decision === "indeterminate") return phaseOneWire
+          ? openOrder(session.jobId, result) : { disposition: "indeterminate", reason: result.code };
+        return { disposition: "indeterminate", reason: "seller-delivery-ready-result-unavailable" };
       }
       if (ready.result.jobId !== session.jobId ||
           ready.result.deliveryPhaseIndex !== session.deliveryPhaseIndex ||
@@ -1366,7 +1407,7 @@ export function createX402SellerSpine<T = unknown>(
       return { disposition: "failed", reason: result.code };
     }
     if (result.decision === "indeterminate") {
-      return { disposition: "indeterminate", reason: result.code };
+      return phaseOneWire ? openOrder(session.jobId, result) : { disposition: "indeterminate", reason: result.code };
     }
     if (result.decision === "failed") {
       if (!consumedAuthorization) {

@@ -4,12 +4,13 @@
 import { canonicalize, contentHash, sha256Hex, signedBytes } from '@kynesyslabs/dacs';
 import { createHash } from 'node:crypto';
 
-export function fixtureIdentityBundle(wallet, presentedAt) {
+// A presentation for a session carries a nonce; a Listing's identity belongs to no session and has none.
+export function fixtureIdentityBundle(wallet, presentedAt, { sessionBound = true } = {}) {
   const unsigned = {
     bundleVersion: '1',
     presentedBy: wallet.claim,
     presentedAt,
-    sessionNonce: sha256Hex(`fixture:${wallet.claim}:${presentedAt}`),
+    ...(sessionBound ? { sessionNonce: sha256Hex(`fixture:${wallet.claim}:${presentedAt}`) } : {}),
     claims: [{ ref: wallet.claim }],
   };
   const hash = sha256Hex(canonicalize(unsigned));
@@ -17,13 +18,13 @@ export function fixtureIdentityBundle(wallet, presentedAt) {
   return { ...unsigned, presentation: { kind: 'per-claim', signatures: [{ ref: wallet.claim, signature: sig }] } };
 }
 
-export function fixtureListing(wallet, { listingId = 'fixture-report', version = 1, price = '2.5', now = Date.now(), notAfter, title = 'Fixture market report', category = 'services.market-report', pricing, acceptedRails, pipeline, publicEndpoint = 'https://seller.example.test' } = {}) {
+export function fixtureListing(wallet, { listingId = 'fixture-report', version = 1, price = '2.5', now = Date.now(), notAfter, title = 'Fixture market report', category = 'services.market-report', pricing, acceptedRails, pipeline, buyerRequirement, publicEndpoint = 'https://seller.example.test' } = {}) {
   const draft = {
     dacsVersion: '1',
     listingVersion: version,
     listingId,
     requiredCapabilities: ['SR-1', 'SR-2'],
-    seller: { identity: fixtureIdentityBundle(wallet, now - 1000), displayName: 'Fixture Seller', publicEndpoint },
+    seller: { identity: fixtureIdentityBundle(wallet, now - 1000, { sessionBound: false }), displayName: 'Fixture Seller', publicEndpoint },
     offering: {
       title,
       description: 'SIMULATED fixture listing for local tests.',
@@ -31,7 +32,7 @@ export function fixtureListing(wallet, { listingId = 'fixture-report', version =
       tags: ['fixture'],
       deliverable: { kind: 'storage-program', schemaUrl: 'urn:fixture', accessModel: 'public' },
     },
-    buyerRequirement: { requirementVersion: '1', required: [], preferredPresentation: 'any' },
+    buyerRequirement: buyerRequirement ?? { requirementVersion: '1', required: [], preferredPresentation: 'any' },
     pipeline: pipeline ?? [
       { kind: 'negotiate-fixed-price' },
       { kind: 'commit-payee-bound-agreement' },

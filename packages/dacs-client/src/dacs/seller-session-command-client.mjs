@@ -5,11 +5,16 @@
 // verified again, with nothing sent. The client signs nothing and holds no key or capability of its own.
 import { checkSellerAnswer, isPaymentOrLaterRoute } from './seller-answer-text.mjs';
 import { assertNewText } from '../util/combining.mjs';
-import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, openWireEnvelope, verifyWireResponse } from '@kynesyslabs/dacs/wire';
+import { admitRawJson, canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { capture } from '@kynesyslabs/dacs/ingress/v1';
+import { addressForClaim, claimForAddress, verifyDemosSignature } from '../signatures.mjs';
+import { commandExpectation, delegatedCommandBody } from './delegated-commands.mjs';
+import { sessionRequestKey, storedSessionReplay } from './seller-session-records.mjs';
+import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, openWireEnvelope, verifyWireResponse, wireEnvelopeSigningBytes, wireRequestHash } from '@kynesyslabs/dacs/wire';
+import { busyBootstrap } from './seller-start-wait.mjs';
 import { OperationError } from '../client-errors.mjs';
 import { isRecord } from './chain.mjs';
-import { EXPLICIT_RESUME_REQUIRED, SELLER_REQUEST_POLICY, statusCause } from './seller-http.mjs';
+import { EXPLICIT_RESUME_REQUIRED, sellerRequestPolicy, statusCause } from './seller-http.mjs';
 import { SELLER_ANSWER_CLASS } from './seller-response-class.mjs';
 import { verifySessionAnswer } from './session-answer-proof.mjs';
 
@@ -56,18 +61,60 @@ const outerHash = (body) => sha256Hex(canonicalize(Object.fromEntries(Object.ent
 
 // The `{envelope, request}` of a derived request header. Throws seller_command_answer_invalid when the header is over its
 // bound, not canonical unpadded base64url of canonical JSON, or holds other members than the envelope's three and the request's fifteen.
-function decodeDerived(header) {
+function decodeDerived(header, twoSided) {
   if (typeof header !== 'string' || Buffer.byteLength(header) > DERIVED_REQUEST_HEADER_MAX_BYTES || !BASE64URL.test(header)) throw commandRefused();
   const bytes = Buffer.from(header, 'base64url');
   let value = null;
   try {
-    const text = STRICT_UTF8.decode(bytes), parsed = JSON.parse(text);
+    const text = STRICT_UTF8.decode(bytes);
+    const parsed = twoSided ? admitRawJson(bytes) : JSON.parse(text);
     assertNewText(parsed);
     if (canonicalize(parsed) === text) value = parsed;
   } catch { /* refused below */ }
   if (bytes.toString('base64url') !== header || !sameNames(value, ['envelope', 'request']) || !sameNames(value.envelope, ['payload', 'signature', 'delegation'])
     || !sameNames(value.request, REQUEST_MEMBERS)) throw commandRefused();
   return value;
+}
+
+const canonicalWireSignature = signature => typeof signature === 'string' && /^[A-Za-z0-9_-]{86}$/.test(signature)
+  && Buffer.from(signature, 'base64url').toString('base64url') === signature;
+
+// Synchronous recheck of a historical challenge. The live client checked
+// freshness at receipt. Rebuild the command with the original session scope,
+// capability and delegation, then verify the seller over the saved response.
+export function verifiedChallengePeer({ terms, state }) {
+  const p = state.protocol, { peer, contextChallenge, challenge } = p;
+  const { jobId, wireProfile } = terms.protocol, seller = terms.seller.claim;
+  const route = DACS_SELLER_HTTP_PATHS.contextChallenge, path = DACS_SELLER_SESSION_PATHS.commands;
+  const { requestId, answer } = contextChallenge, key = sessionRequestKey(requestId);
+  const record = p.sellerRequests[key], replay = storedSessionReplay(record, key, path);
+  if (!replay || record.path !== path || replay.status < 200 || replay.status >= 300 ||
+      peer !== replay.headers[DACS_SELLER_HTTP_HEADER]) return null;
+
+  const bytes = Buffer.from(peer, 'base64url'), taken = capture(bytes);
+  if (!taken.ok || bytes.toString('base64url') !== peer) return null;
+  const { payload, signature } = taken.value.value;
+  if (!bytes.equals(Buffer.from(canonicalize({ payload, signature }))) || payload.kind !== 'response' ||
+      payload.jobId !== jobId || payload.seller !== seller || payload.buyer !== claimForAddress(terms.buyer.wallet) ||
+      !same(payload.profile, wireProfile) || !canonicalWireSignature(signature) ||
+      !verifyDemosSignature({ address: addressForClaim(seller), message: wireEnvelopeSigningBytes(payload), signature })) return null;
+
+  const body = delegatedCommandBody(p, requestId, route, {}, null), text = canonicalize(body);
+  const expected = commandExpectation(p, body);
+  const { envelope, request } = decodeDerived(replay.headers[DERIVED_REQUEST_HEADER], true);
+  const { status, bodyHash, requestHash, ...identity } = payload;
+  const original = envelope.payload;
+  if (!same(body, contextChallenge.body) || record.bodyHash !== sha256Hex(text) || record.bodyB64 !== Buffer.from(text).toString('base64url') ||
+      !same(envelope.delegation, expected.delegation) || !expectedHolds(request, expected.request, route) ||
+      !payloadMatches(original, request, expected) || wireRequestHash(original) !== requestHash ||
+      !canonicalWireSignature(envelope.signature) || !verifyDemosSignature({ address: `0x${expected.delegation.payload.sessionPublicKey}`,
+        message: wireEnvelopeSigningBytes(original), signature: envelope.signature }) ||
+      !same(original, { ...identity, kind: 'request', bodyHash: original.bodyHash, expiresAt: original.expiresAt }) ||
+      !same(payload.listingPin, { listingId: terms.listing.listingId, version: terms.listing.version, contentHash: terms.listing.contentHash }) ||
+      status !== replay.status || bodyHash !== sha256Hex(replay.body) || !outerCarries(replay.body, request) ||
+      !same(JSON.parse(STRICT_UTF8.decode(replay.body)).result.answer, answer) || typeof answer.sessionNonce !== 'string' ||
+      answer.sessionNonce !== challenge.sessionNonce || answer.sessionNonce !== p.buyerBundle.sessionNonce) return null;
+  return taken.value;
 }
 
 // The routes on which the seller signs the planned Agreement's hash whether or not it has bound it: the proposal and the state read.
@@ -187,7 +234,7 @@ function unsignedForm({ status, body }, expectedStatus, code, field = 'error') {
  * a scope that is not exactly that object with nonempty strings and a lowercase SHA-256 hex hash, whose header would pass 4096
  * characters, or on a command whose inner route is not `/dacs/v1/payments`, and for a lookup that names a scope or is not a payment command.
  */
-export function createSellerSessionCommandClient({ endpoint, seller, connector, requestRecords, admission, assertNotStopped, now }) {
+export function createSellerSessionCommandClient({ endpoint, seller, connector, requestRecords, admission, assertNotStopped, now, partyCheck, waitOnBusy = partyCheck === 'two-sided' }) {
   if (typeof endpoint !== 'string' || !endpoint || typeof seller !== 'string' || typeof connector?.send !== 'function' || typeof requestRecords?.start !== 'function'
     || !admission?.binding || typeof admission.currentLocal !== 'function' || typeof assertNotStopped !== 'function' || typeof now !== 'function') {
     throw new TypeError('the session client needs an endpoint, a seller claim, a connector, request records, an admission, a stop check and a clock');
@@ -203,7 +250,7 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
   // A refusal before the first byte leaves the ID reusable; any later failure leaves it unanswered for a same-bytes retry.
   // `readback` sends the stored bytes of a payment again for a lookup, and `late` for a late report, also when its ID has a stored
   // answer. Only finish may store a verified lookup after its handoff changes.
-  async function exchange(path, body, timeoutMs, headers = SENT_HEADERS, readback = false, late = false) {
+  async function exchange(path, body, timeoutMs, headers = SENT_HEADERS, readback = false, late = false, poll) {
     const attempt = requestRecords.start(path, body, late, readback);
     const command = path === DACS_SELLER_SESSION_PATHS.commands;
     const route = command ? JSON.parse(attempt.text)?.body?.route : undefined;
@@ -213,18 +260,19 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     }
 
     if (attempt.replay && !readback && !late) return { answer: attempt.replay, attempt, route, replayed: true };
-    const policy = SELLER_REQUEST_POLICY[path];
+    const policy = sellerRequestPolicy(path);
     if (Buffer.byteLength(attempt.text) > policy.maxRequestBodyBytes) {
       attempt.finish(SELLER_ANSWER_CLASS.NOT_SENT);
       throw new OperationError('seller_request_invalid', 'the stored seller session request exceeds the route request byte limit');
     }
     let guardRefusal = null;
     const beforeTransmit = () => {
-      try { checkStop(path, route, readback); attempt.check(); assertLocalUnchanged(); } catch (error) { guardRefusal = error; throw error; }
+      try { checkStop(path, route, readback); attempt.check(); assertLocalUnchanged(); poll?.check(); } catch (error) { guardRefusal = error; throw error; }
     };
     try {
       const answer = await connector.send({ origin: endpoint, path, method: policy.method, headers, body: Buffer.from(attempt.text),
-        deadlineMs: timeoutMs ?? policy.timeoutMs, maxResponseBytes: DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes, maxResponseHeaderBytes: RESPONSE_HEADER_MAX_BYTES, beforeTransmit });
+        deadlineMs: timeoutMs ?? policy.timeoutMs, maxResponseBytes: poll ? policy.maxRequestBodyBytes : DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes,
+        maxResponseHeaderBytes: RESPONSE_HEADER_MAX_BYTES, beforeTransmit, ...(poll && { signal: poll.signal }) });
       // Stored replies return above. Lookups, late reports and explicit
       // resumes use the payment route, which also admits retained text.
       const skipAnswerTextCheck = isPaymentOrLaterRoute(route)
@@ -265,12 +313,17 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     try { attempt.undecided?.(); } catch { /* the answer still needs its proof */ }
   }
 
+  const checksBoth = (attempt) => partyCheck === 'two-sided' || attempt.partyCheck === 'two-sided';
+
   const admissionStep = (path) => async ({ body }) => {
     const sent = await exchange(path, body);
     const { answer, attempt } = sent;
-    if (answer.headers[SESSION_ANSWER_HEADER] === undefined) markUndecided(sent);
+    if (answer.headers[SESSION_ANSWER_HEADER] === undefined) {
+      if (waitOnBusy && path === bootstrap && answer.status === 429) throw busyBootstrap(answer, now);
+      markUndecided(sent);
+    }
     const { bodyBytes } = verifySessionAnswer({ header: answer.headers[SESSION_ANSWER_HEADER], status: answer.status, bodyBytes: answer.body,
-      requestBytes: Buffer.from(attempt.text), requestId: body.requestId, path, endpoint, seller, now });
+      requestBytes: Buffer.from(attempt.text), requestId: body.requestId, path, endpoint, seller, now, twoSided: checksBoth(attempt) });
     return verified(path, sent, { bodyBytes });
   };
 
@@ -290,7 +343,7 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
   function lateAnswer(path, sent, body, route) {
     const { answer, attempt } = sent, { requestId, bodyHash, body: { jobId } } = body;
     const { bodyBytes } = verifySessionAnswer({ header: answer.headers[SESSION_ANSWER_HEADER], status: answer.status, bodyBytes: answer.body,
-      requestBytes: Buffer.from(attempt.text), requestId, path, endpoint, seller, now });
+      requestBytes: Buffer.from(attempt.text), requestId, path, endpoint, seller, now, twoSided: checksBoth(attempt) });
     const request = { requestId, route, jobId, bodyHash };
     if (answer.status !== 200 || bodyHash !== outerHash(body) || !outerCarries(bodyBytes, request)) throw commandRefused();
     return verified(path, sent, { bodyBytes, request });
@@ -318,10 +371,11 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
         && unsignedForm(answer, 202, 'payment_reported_after_release', 'status')) error.retryLateReport = 'seller-review';
       throw error;
     }
-    const { envelope, request } = decodeDerived(answer.headers[DERIVED_REQUEST_HEADER]);
+    const twoSided = checksBoth(sent.attempt);
+    const { envelope, request } = decodeDerived(answer.headers[DERIVED_REQUEST_HEADER], twoSided);
     const { binding } = admission;
     const opened = await openWireEnvelope(Buffer.from(canonicalize(envelope)).toString('base64url'), 'request',
-      { binding, local: admission.currentLocal(), purchaseProfile: binding.profile, principal: expected?.request?.buyer, requireDelegation: true });
+      { binding, local: admission.currentLocal(), purchaseProfile: twoSided ? expected?.delegation?.payload?.profile : binding.profile, principal: expected?.request?.buyer, requireDelegation: true });
     await verifyWireResponse(opened.payload, { binding, local: admission.currentLocal(), header: peerHeader, status: answer.status, body: answer.body, now: now() });
     const route = body.body.route;
     if (request.bodyHash !== outerHash(body) || request.bodyHash !== body.bodyHash || request.requestId !== body.requestId || request.path !== route || request.route !== route
@@ -333,6 +387,29 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     return Object.freeze({ ...result, finish: (mode) => (mode === undefined ? result.finish() : finishSuspended(mode)) });
   }
 
+  async function replies({ body, signal, current }) {
+    const path = DACS_SELLER_SESSION_PATHS.replies, { requestId } = body;
+    const check = () => {
+      signal.throwIfAborted();
+      if (!current()) throw new OperationError('purchase_not_open', 'The seller question is no longer current.');
+    };
+    check();
+    const { answer, attempt } = await exchange(path, body, undefined, SENT_HEADERS, false, false, { signal, check });
+    checkStop(path);
+    assertLocalUnchanged();
+    const bytes = Buffer.from(answer.body);
+    const sender = () => {
+      try {
+        verifySessionAnswer({ header: answer.headers[SESSION_ANSWER_HEADER], status: answer.status, bodyBytes: bytes,
+          requestBytes: Buffer.from(attempt.text), requestId, path, endpoint, seller, now, twoSided: checksBoth(attempt) });
+      } catch { return null; }
+      if (answer.status !== 200) return null;
+      attempt.finish(SELLER_ANSWER_CLASS.RESULT, answer);
+      return seller;
+    };
+    return { connection: new URL(endpoint).origin, bytes, sender, retryable: answer.status >= 500 };
+  }
+
   const { begin, bootstrap, identity } = DACS_SELLER_SESSION_PATHS;
-  return Object.freeze({ begin: admissionStep(begin), bootstrap: admissionStep(bootstrap), identity: admissionStep(identity), command });
+  return Object.freeze({ begin: admissionStep(begin), bootstrap: admissionStep(bootstrap), identity: admissionStep(identity), command, replies });
 }

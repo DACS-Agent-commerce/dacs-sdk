@@ -27,6 +27,7 @@ import {
   inspectDacsPayDemListingDraftV1,
   inspectDacsX402ListingDraftV1,
 } from "./listingDoctor.js";
+import { TWO_SIDED_BUILD } from "./twoSidedBuild.js";
 
 export interface DacsPreparedListingSetupV1 {
   draft: Readonly<ListingDraft>;
@@ -94,8 +95,8 @@ export interface DacsListingSetupExecutorOptionsV1 {
 export class DacsListingSetupError extends Error {
   override readonly name = "DacsListingSetupError";
 
-  constructor(readonly reasonCode: string) {
-    super(reasonCode);
+  constructor(readonly reasonCode: string, detail?: string) {
+    super(detail === undefined ? reasonCode : `${reasonCode}: ${detail}`);
   }
 }
 
@@ -113,10 +114,19 @@ function deepFreeze<T>(value: T): Readonly<T> {
   return value;
 }
 
+/** In the two-sided build, asks the signer only for a Listing that isListing accepts with a signature of the same length. */
 async function signListing(
   draft: ListingDraft,
   seller: Readonly<DacsDemosActorRuntimeV1>,
 ): Promise<Listing> {
+  const signature = {
+    algorithm: "ed25519" as const,
+    signer: seller.authority,
+    value: Buffer.alloc(64).toString("base64url"),
+  };
+  if (TWO_SIDED_BUILD && !isListing({ ...draft, signature })) {
+    throw new DacsListingSetupError("listing-signature-invalid");
+  }
   const listing = await signComponentArtifact(
     draft,
     ARTIFACT_SEPARATORS.Listing,
@@ -274,7 +284,11 @@ export async function prepareDacsListingSetupV1(
         now: options.now,
       });
   if (inspected.status !== "pass") {
-    throw new DacsListingSetupError(inspected.reasonCode ?? "listing-candidate-invalid");
+    const detail = inspected.facts?.detail;
+    throw new DacsListingSetupError(
+      inspected.reasonCode ?? "listing-candidate-invalid",
+      typeof detail === "string" ? detail : undefined,
+    );
   }
   const draft = canonicalCopy(candidate) as ListingDraft;
   const listing = await signListing(draft, options.seller);
@@ -334,6 +348,10 @@ export function createDacsListingSetupExecutorV1(
     if (plan.kind !== "setup" || canonicalize(plan) !== expectedPlan) {
       return Object.freeze({ status: "operator-action" as const,
         reasonCode: "listing-setup-plan-mismatch" });
+    }
+    if (TWO_SIDED_BUILD && prepared.draft.seller.identity.sessionNonce !== undefined) {
+      return Object.freeze({ status: "operator-action" as const,
+        reasonCode: "listing-candidate-session-nonce" });
     }
     let writeMayHaveOccurred = false;
     try {

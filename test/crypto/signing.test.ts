@@ -16,6 +16,7 @@ import {
   sessionBindingBytes,
   signArtifact,
   signAutoAcceptInstance,
+  signedBytes,
   signSessionBinding,
   SIGNATURE_DOMAIN_SEPARATORS,
   verifyArtifact,
@@ -23,6 +24,8 @@ import {
   verifySessionBinding,
   type DomainSeparator,
 } from "../../src/index.js";
+import { signedBytes as strictSignedBytes } from "../../src/crypto/signedBytes.js";
+import { signedBytes as readOnlySignedBytes } from "../../src/listing/read-only.js";
 
 // §B.7 signing vectors (DACS-Standard), anchored to the golden vector.
 const GOLDEN = {
@@ -278,6 +281,62 @@ describe("signing (§B.7)", () => {
 
 describe("signing and key errors", () => {
   const goodHex = "a".repeat(64);
+
+  it.each([
+    ["undefined", undefined],
+    ["null", null],
+    ["a number", 1],
+    ["a boolean", true],
+    ["a bigint", 1n],
+    ["a symbol", Symbol("hash")],
+    ["a function", () => goodHex],
+    ["an object", { toString: () => goodHex }],
+  ])("signedBytes throws a TypeError for %s in place of a text", (_name, value) => {
+    const refusal = expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_ARG_TYPE" });
+    expect(() => signedBytes("dacs-rating:v1:", value as never)).toThrow(refusal);
+    expect(() => signedBytes(value as never, goodHex)).toThrow(refusal);
+  });
+
+  it.each([
+    ["a list", [1, 2], "0102"],
+    ["a byte array", Uint8Array.of(1, 2), "0102"],
+    ["a text object", new String("ab"), "6162"],
+  ])("signedBytes reads %s as Buffer.from does", (_name, value, hex) => {
+    for (const make of [signedBytes, readOnlySignedBytes]) {
+      expect(Buffer.from(make("s:", value as never)).toString("hex")).toBe(`733a${hex}`);
+      expect(Buffer.from(make(value as never, "ab")).toString("hex")).toBe(`${hex}6162`);
+    }
+  });
+
+  it("signedBytes writes the hash as ASCII and gives a Buffer in both entries", () => {
+    for (const make of [signedBytes, readOnlySignedBytes]) {
+      const bytes = make("é", "é€");
+      expect(Buffer.isBuffer(bytes)).toBe(true);
+      expect(Buffer.from(bytes).toString("hex")).toBe("c3a9e9ac");
+    }
+  });
+
+  // An ordinary order gets the bytes that Phase 0 made of these. The form that also runs in a browser refuses them.
+  it.each([
+    ["a text object", new String(goodHex), Buffer.from(goodHex)],
+    ["a byte array", new Uint8Array(32).fill(7), Buffer.alloc(32, 7)],
+    ["a list of bytes", [97, 98], Buffer.from("ab")],
+    ["a list of texts", [goodHex], Buffer.alloc(1)],
+  ])("signedBytes converts %s in place of a text as Phase 0 did", (_name, value, bytes) => {
+    const label = Buffer.from("dacs-rating:v1:");
+    for (const form of [signedBytes, readOnlySignedBytes]) {
+      expect(form("dacs-rating:v1:", value as never)).toStrictEqual(Buffer.concat([label, bytes]));
+      expect(form(value as never, goodHex)).toStrictEqual(Buffer.concat([bytes, Buffer.from(goodHex)]));
+    }
+    expect(() => strictSignedBytes("dacs-rating:v1:", value as never)).toThrow(TypeError);
+    expect(() => strictSignedBytes(value as never, goodHex)).toThrow(TypeError);
+  });
+
+  it("signedBytes gives the label and then the hash", () => {
+    expect(Buffer.from(signedBytes("dacs-rating:v1:", goodHex)).toString("utf8")).toBe(`dacs-rating:v1:${goodHex}`);
+    expect(signedBytes("", "")).toHaveLength(0);
+    expect(signedBytes("dacs-rating:v1:", goodHex)).toStrictEqual(Buffer.from(`dacs-rating:v1:${goodHex}`, "utf8"));
+  });
 
   it.each([
     [

@@ -1,3 +1,4 @@
+import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { isDeepStrictEqual } from 'node:util';
 import { assertNewText } from '../util/combining.mjs';
 import { ARTIFACT_SEPARATORS, canonicalize, contentHash, isAnchorReceipt, isListing, publishListingCore, sameCanonicalClaimIdentity, sha256Hex, signedBytes } from '@kynesyslabs/dacs';
@@ -31,8 +32,11 @@ const unconfirmed = (detail, cause) => Object.assign(new OperationError('listing
  * verifies over its content hash. Pure: it reads nothing and calls no anchor, reader or wallet.
  */
 export function signedListingValid(listing, writer) {
-  return isListing(listing) && sameCanonicalClaimIdentity(listing.seller?.identity?.presentedBy, writer) && sameCanonicalClaimIdentity(listing.signature?.signer, writer)
-    && verifyComponent({ signedBytes: signedBytes(ARTIFACT_SEPARATORS.Listing, contentHash(listing)), signature: listing.signature });
+  const input = signingBytesFor(listing, 'Listing', isListing);
+  if (!input.ok) return false;
+  listing = input.value.record;
+  return sameCanonicalClaimIdentity(listing.seller?.identity?.presentedBy, writer) && sameCanonicalClaimIdentity(listing.signature?.signer, writer)
+    && verifyComponent({ signedBytes: input.value.bytes, signature: listing.signature });
 }
 
 // True when the evidence's signed transaction text parses to `signedProjection`, canonically.

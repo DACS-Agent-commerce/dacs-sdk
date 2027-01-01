@@ -4,7 +4,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { causeOf } from './helpers/refusal-body.mjs';
-import { existsSync, readdirSync } from 'node:fs';
+import fs, { existsSync, readdirSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { Server } from 'node:http';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -282,6 +283,43 @@ test('a fresh host on a stopped host\'s store ends the direct request\'s running
   assert.deepEqual(atListen, [{ state: 'aborted', releasePending: false, cause: null, allocation: 'released' }], 'the row is ended, its hold released and its slot free before the host listens');
   const next = await (await f.buyerFor(restarted)).requestContext(OTHER_JOB, { delegated: false });
   assert.deepEqual([next.status, next.body.disposition], [200, 'present'], `the freed slot takes a new job: ${next.text}`);
+});
+
+test('a stop after charging context but before publication returns the only job place after restart and an hour', async t => {
+  const f = await contextHostFixture(t);
+  let time = NOW;
+  const now = () => time, options = { maxJobs: 1, now, artifactAnchor: provingNoIntent(f.native) };
+  const host = await f.start(options), first = await f.buyerFor(host, { clock: now });
+  const challenge = await first.challenge();
+  assert.equal(challenge.status, 200, challenge.text);
+  const before = charged(f.dataDirectory), link = fs.linkSync;
+  // Interrupt the nonce publication and leave compensation for the startup sweep.
+  fs.linkSync = (from, to) => {
+    if (!to.startsWith(join(f.dataDirectory, 'wire-journal', 'k-'))) return link(from, to);
+    guard.setKitOperationGuardForTest('off');
+    throw new Error('TEST stop before publishing the context nonce');
+  };
+  syncBuiltinESMExports();
+  try {
+    const answer = await first.context(JOB, challenge.body.sessionNonce, { delegated: false });
+    assert.ok(answer.status >= 500, answer.text);
+  } finally {
+    fs.linkSync = link;
+    syncBuiltinESMExports();
+    guard.setKitOperationGuardForTest('testnet-tp1');
+  }
+  await host.close();
+  assert.equal(admissionState(f.dataDirectory), 'admitted');
+  const stopped = charged(f.dataDirectory);
+  assert.deepEqual(stopped.journal, before.journal);
+  assert.deepEqual(stopped.reservations.map(row => row.state), ['reserving']);
+
+  time += ABANDONED_PURCHASE_MS - 1;
+  const restarted = await f.start(options);
+  assert.deepEqual(contextRowOf(f.dataDirectory), { state: 'aborted', releasePending: false, cause: null, allocation: 'released' });
+  time++;
+  const next = await (await f.buyerFor(restarted, { clock: now })).requestContext(OTHER_JOB, { delegated: false });
+  assert.deepEqual([next.status, next.body.disposition], [200, 'present'], next.text);
 });
 
 test('a sweep that cannot take the lease of a running context step records its cause there and does not make the host refuse another buyer', async (t) => {

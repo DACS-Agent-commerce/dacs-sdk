@@ -462,6 +462,42 @@ test('a busy sending commit leaves the signed CREATE prepared when the reader re
   assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
 });
 
+test('a stop or a passed time limit during the wait for a refused sending commit rolls the row back', async (t) => {
+  const { exec } = DatabaseSync.prototype, { now } = performance;
+  t.after(() => { DatabaseSync.prototype.exec = exec; performance.now = now; });
+  for (const [end, code] of [['stop', 'operator_closing'], ['time limit', 'wallet_broadcast_timeout']]) {
+    const w = approvingWallet(t), input = w.input(), stop = new AbortController(), steps = [], ended = Promise.withResolvers();
+    const journal = w.open({ approvalSignal: stop.signal });
+    t.after(() => journal.close());
+    w.grant.send = 'open';
+    // One short read refuses the commit that keeps `sending`. The microtask runs once the journal waits for its next try.
+    DatabaseSync.prototype.exec = function execBesideReader(sql) {
+      const run = () => Reflect.apply(exec, this, [sql]);
+      if (this.name !== w.path) return run();
+      if (sql === 'ROLLBACK' && steps.length > 0) { steps.push(sql); ended.resolve(); return run(); }
+      const kept = sql === 'COMMIT' && this.prepare('SELECT value FROM journal_meta WHERE key = ?').get(`payment-create:${input.logicalAddress}`);
+      if (!kept || JSON.parse(kept.value).disposition !== 'sending') return run();
+      steps.push(sql);
+      if (steps.length > 1) { ended.resolve(); return run(); }
+      const reader = new DatabaseSync(w.path, { readonly: true });
+      Reflect.apply(exec, reader, ['BEGIN']);
+      reader.prepare('SELECT value FROM journal_meta').get();
+      try { return run(); }
+      finally {
+        reader.close();
+        queueMicrotask(() => { if (end === 'stop') stop.abort(); else performance.now = () => Reflect.apply(now, performance, []) + 60_000; });
+      }
+    };
+    await assert.rejects(delegated(journal, input), { code }, end);
+    await ended.promise;
+    DatabaseSync.prototype.exec = exec;
+    performance.now = now;
+    assert.deepEqual(steps, ['COMMIT', 'ROLLBACK'], `${end}: no commit follows the refused one`);
+    assert.equal(w.marker(input.logicalAddress).disposition, 'prepared', end);
+    assert.deepEqual(w.calls, { sign: 1, broadcast: 0 }, end);
+  }
+});
+
 test('a final authorization refusal keeps the CREATE for explicit resume', async (t) => {
   const w = approvingWallet(t), input = w.input(), journal = w.open();
   t.after(() => journal.close());

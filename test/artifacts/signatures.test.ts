@@ -79,6 +79,15 @@ describe("ComponentSignature foundation", () => {
     expect(isComponentSignature(signature)).toBe(true);
   });
 
+  it.each(["future-algorithm", "constructor", "ED25519", ""])(
+    "is no ComponentSignature with the algorithm name %j",
+    (algorithm) => {
+      const signature = { algorithm: "ed25519", signer: seller, value: "A".repeat(86) };
+      expect(isComponentSignature(signature)).toBe(true);
+      expect(isComponentSignature({ ...signature, algorithm })).toBe(false);
+    },
+  );
+
   it("signs and returns one exact nested artifact snapshot across an async wallet", async () => {
     const entered = deferred();
     const release = deferred();

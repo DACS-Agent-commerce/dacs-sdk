@@ -1,3 +1,4 @@
+import { PHASE1_POLICY } from "../../src/ingress/v1/profile/policy.js";
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 
@@ -288,7 +289,8 @@ describe("evidence about the state of the chain", () => {
     );
     const refused = answer("unsupported", "unsupported-profile", NONE);
     const example = profile.revision;
-    profile.revision = source.PHASE1_PROFILE_REVISION;
+    expect(source.PHASE1_PROFILE_REVISION).toBe(PHASE1_POLICY.active.revision);
+    profile.revision = null;
     try {
       const { profileRevision } = accountIdentityExpect({ account: ACCOUNT, chain: CHAIN, purpose: "example" });
       for (const revision of [profileRevision, "example-revision", "TP-1", "null"]) {
