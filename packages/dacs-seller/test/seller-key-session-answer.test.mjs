@@ -8,7 +8,7 @@ import { bindTp1Profile, DACS_SELLER_HTTP_DOMAINS, TESTNET_PROFILE_TP1, TP1_APPR
 import { createSellerAuthorityReader } from '../src/dacs/authority-reader.mjs';
 import { createBootstrapScopes } from '../src/dacs/bootstrap-scope.mjs';
 import { signSessionAnswer } from '../src/dacs/seller-session-answer.mjs';
-import { FIXTURE_PROFILE, TEST_CONNECTION, authorityReader } from './helpers/wire-authority-fixture.mjs';
+import { PUBLIC_PROFILE, TEST_CONNECTION, authorityReader } from './helpers/wire-authority-fixture.mjs';
 import { JOB, T0, challengeWorld } from './helpers/challenge-route-fixture.mjs';
 import { countedKeyRoles } from './helpers/counted-key-roles.mjs';
 import { testWallet } from './helpers/protocol-fixture.mjs';
@@ -46,7 +46,7 @@ async function beforeAdmission(t) {
     identityRecord: TP1_APPROVED_IDENTITY_RECORD, claim: key.claim, listingPin: pin,
     bootstrap: { current: (jobId) => state.scope ?? scopes.current(jobId) }, retainedJob: () => null,
     participantImplementations: { entriesFor: async (claim) => [{ claim, revoked: false, evidence: 'TEST-enrollment',
-      profile: FIXTURE_PROFILE, modules: TESTNET_PROFILE_TP1.tuple }] },
+      profile: PUBLIC_PROFILE, modules: TESTNET_PROFILE_TP1.tuple }] },
   });
   const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: TEST_CONNECTION, readAuthority });
   const wire = { get signer() { return key; }, readSigner: (purpose, body, live, evidence) => key.readOnlyAnswerSigner({
@@ -61,7 +61,8 @@ async function beforeAdmission(t) {
 
 // The commands path: the seller's answer to a payment that the buyer reports after its access has ended.
 const COMMANDS = '/dacs/v1/sessions/commands', PAYMENTS = '/dacs/v1/payments', COMMAND_HASH = sha256Hex('TEST-command');
-const reportOf = ({ body, ...change } = {}) => requestBytesOf({ requestId: REQUEST_ID, bodyHash: COMMAND_HASH, body: { route: PAYMENTS, jobId: JOB, payload: {}, ...body }, ...change });
+const reportOf = ({ body, ...change } = {}) => requestBytesOf({ requestId: REQUEST_ID, bodyHash: COMMAND_HASH, delegation: { payload: { profile: PUBLIC_PROFILE } },
+  body: { route: PAYMENTS, jobId: JOB, payload: {}, ...body }, ...change });
 const PROGRESS = { answer: { status: 'held', reason: 'payment_in_progress' } };
 const reportAnswer = (change = {}, result = PROGRESS) => canonicalize({ request: { requestId: REQUEST_ID, route: PAYMENTS, jobId: JOB, bodyHash: COMMAND_HASH, ...change }, result });
 // Signs `body` as the answer to `requestBytes` through the seller's own answer signer.
@@ -115,6 +116,7 @@ test('on the commands path the seller key signs only the payment answer to the p
   state.scope = scope;
   assert.equal(JSON.parse(await signReport(wire)).status, 200, 'the payment answer to its own command');
   const refused = {
+    'a delegation without a profile': { requestBytes: reportOf({ delegation: { payload: {} } }) },
     'a command for another route': { requestBytes: reportOf({ body: { route: '/dacs/v1/commitments' } }), body: reportAnswer({ route: '/dacs/v1/commitments' }) },
     'a request without a command': { requestBytes: REQUEST_BYTES },
     'a command of another job': { requestBytes: reportOf({ body: { jobId: 'TEST-other-job' } }), body: reportAnswer({ jobId: 'TEST-other-job' }) },

@@ -8,8 +8,9 @@ import { once } from 'node:events';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import * as core from '@kynesyslabs/dacs';
-import { firstPayment,  agentFixture, fixtureProposal } from './helpers/seller-agent-isolated-fixture.mjs';
+import { firstPayment, agentFixture, fixtureProposal } from './helpers/seller-agent-isolated-fixture.mjs';
 import { countedKeyRoles } from './helpers/counted-key-roles.mjs';
 import { JOBS } from './helpers/bilateral-vet-fixture.mjs';
 import { seller as sellerKey, NOW } from './helpers/protocol-fixture.mjs';
@@ -40,6 +41,15 @@ const signedRecords = (directory) => {
   return Promise.all(JOBS.map((jobId) => history.read(`job-${jobId}`))).then((lanes) => lanes.flat().filter((record) => record.state === 'signed'));
 };
 
+// The member names of each saved signature row, each set once.
+function savedSignatureMembers(directory) {
+  const db = new Database(join(directory, 'seller-state.sqlite'), { readonly: true });
+  try {
+    return new Set(db.prepare("SELECT value FROM seller_effects WHERE id LIKE 'signature:%'").all()
+      .map(({ value }) => Object.keys(JSON.parse(value).payload.body).sort().join()));
+  } finally { db.close(); }
+}
+
 test('with the real durable seller store, the production effect boundary and distinct signing roles, fresh Agreement, commitment, settlement-evidence and anchor-authorization signatures made through the agent\'s shared sign helper each succeed once under the approved binding; each completion survives restart and a repeat returns the retained signature with no new cryptographic signer call; integrity signatures are counted apart, never enter the boundary, and the integrity role refuses every effect domain with no cryptographic call', async (t) => {
   const roles = await countedKeyRoles(t);
   const w = await agentFixture({ roles });
@@ -53,6 +63,10 @@ test('with the real durable seller store, the production effect boundary and dis
   assert.equal(new Set(hashes).size, hashes.length, 'no exact bytes were signed twice');
   assert.equal(roles.counts.effect, hashes.length, 'one cryptographic call per effect signature');
   for (const hash of hashes) assert.equal(w.store.signature(`signature:${hash}`).disposition, 'present', 'the completion is in the durable store');
+  assert.deepEqual([...savedSignatureMembers(w.dir)], ['bytesHash,kind,signature,state'], 'an ordinary order saves its signatures without the name of its job');
+  const named = Buffer.from('TEST-two-sided-signature'), namedHash = core.sha256Hex(named);
+  await w.store.withJob(jobId, () => w.store.signOnce(`signature:${namedHash}`, named, sellerKey.signBytes, true));
+  assert.deepEqual([...savedSignatureMembers(w.dir)].sort(), ['bytesHash,jobId,kind,signature,state', 'bytesHash,kind,signature,state'], 'a signature that names its job keeps the name');
   const signed = await signedRecords(w.effectsDirectory);
   assert.deepEqual(signed.map((record) => record.operationId).sort(), hashes.map((hash) => `signature-${hash}`).sort(), 'each signature is one signed record of its job\'s lane, and nothing else entered the boundary');
   assert.ok(roles.counts.integrity > 0, 'the store authenticated its journal with the integrity role');
