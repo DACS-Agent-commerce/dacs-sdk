@@ -5,11 +5,12 @@ import { canonicalize } from '@kynesyslabs/dacs/canonical';
 import { admitParticipant, approvedPolicy, expectParticipant, onePolicy, stillAdmitted } from '@kynesyslabs/dacs/ingress/v1';
 import { TP1_PROFILE_ID } from '@kynesyslabs/dacs/wire';
 import { boundJournalId } from '../wallet/journal-identity.mjs';
-import { SESSION_CHECK_UNAVAILABLE } from "../wallet/purchase-peers.mjs";
+import { joinSessionOrders, SESSION_CHECK_UNAVAILABLE } from '../wallet/purchase-peers.mjs';
 import { OperationError } from '../client-errors.mjs';
 import { createAgeSettingStore } from '../host/age-setting-store.mjs';
 import { createVetDecision, fixed, refuse } from './two-sided-vet-decision.mjs';
-import { claimForAddress } from "../signatures.mjs";
+import { addressForClaim, claimForAddress } from '../signatures.mjs';
+import { boundTermsMismatch } from './purchase-protocol.mjs';
 import { directedVetMark, directedVetRows } from './buyer-directed-vet.mjs';
 import { BUYER_CHALLENGE_LIFETIME_MS } from './buyer-presentation.mjs';
 
@@ -93,6 +94,7 @@ export function mutualAgreementInput(input, mutual) {
 }
 
 export const MAX_ORDINARY_QUESTION_RETRIES = 3;
+export const SLOW_BUYER_CHALLENGE_MS = 600_000;
 const ENDING_WORDS = new Set(['ADMISSION-NOT-LISTED', 'ADMISSION-OTHER-VERSION', 'ADMISSION-MISSING', 'ADMISSION-OTHER-SESSION', 'ADMISSION-OTHER-PARTY']);
 const made = new WeakMap();
 
@@ -238,6 +240,15 @@ export function joinTwoSidedVet(capability, { db, store, ops, transaction, bindi
   // Plain reads without a write lock. The wallet makes one for each session message, so an order counts from the moment any process saved it.
   const savedOrders = (where, value) => db.prepare(`SELECT id, account_id FROM operations WHERE kind = 'purchase' AND job_id IS NOT NULL AND ${where}`).all(value)
     .map(row => ops.get(row.account_id, row.id)).filter(op => op.terms.protocol?.partyCheck === 'two-sided');
+  joinSessionOrders(binding, listOwner, {
+    db, check: beforeSessionKey,
+    byJob: job => savedOrders('job_id = ?', job),
+    open: () => savedOrders("withdrawn_at IS ? AND status IN ('agreement_pending','awaiting_approval','approved')", null),
+    // A presentation carries only a digest, so its order is the one that saved these very bytes.
+    presented: message => savedOrders('instr(state, ?) > 0', message).filter(op => op.state.protocol.identity?.message === message),
+  });
+  // The purchase service reports each saved message here. The wallet reads the saved order itself, so nothing is kept.
+  const track = () => {};
 
   async function prepareTerms(accountId, party, listing) {
     if (listing !== undefined) {
@@ -309,6 +320,8 @@ export function joinTwoSidedVet(capability, { db, store, ops, transaction, bindi
     if (!fixed(op) || canonicalize(op.terms.protocol.wireProfile) !== canonicalize(currentProfile)) refuse('purchase_not_open');
   }
 
+  const challenge = id => db.prepare('SELECT why, challenge, state FROM identity_challenges WHERE operation_id = ? ORDER BY position DESC LIMIT 1').get(id);
+
   async function start() {
     payment = await import('./unpaid-closing.mjs');
     const api = await import('./buyer-presentation.mjs');
@@ -360,6 +373,52 @@ export function joinTwoSidedVet(capability, { db, store, ops, transaction, bindi
     return open();
   }
 
+  async function context(operation, ask) {
+    await open();
+    const job = operation.terms.protocol.jobId;
+    const current = await inspect(operation);
+    if (current.status !== 'agreement_pending') refuse(challenge(current.id)?.why ?? 'purchase_not_open');
+    transaction(db, () => purchaseOpen(db, job));
+    const controller = new AbortController();
+    const signedRecord = async () => {
+      const row = await decision(job);
+      if (!row?.signature) refuse('vet_signature_required');
+      return dacs.signedRecord(row);
+    };
+    try {
+      records.begin?.(job);
+      const command = ask();
+      const loop = replies({ operation: current, presentation, signal: controller.signal, signedRecord,
+        savedRecord: async () => {
+          const row = await saved(current);
+          if (row) await snapshot(job, row);
+          return row && dacs.signedRecord(row);
+        }, challengeLifetimeMs: SLOW_BUYER_CHALLENGE_MS });
+      return await Promise.race([command, loop.then(() => command)]);
+    } catch (error) {
+      const why = challenge(current.id)?.why;
+      if (why && why !== 'job-stopped') refuse(why);
+      if (error.answerClass === 'definite' || error.answerClass === 'failed-bootstrap') endContext(current, error.code);
+      throw error;
+    } finally { controller.abort(); }
+  }
+
+  function canEnd(local, mark) {
+    return local === null ? mark === null
+      : mark != null && local.operationId === mark && (local.writing === false || local.receipt != null);
+  }
+
+  function endContext(operation, code) {
+    // closeUnpaid calls holds synchronously inside its closing transaction.
+    const result = close(operation, 'answer-refused', () => {
+      const { buyer, protocol } = ops.get(operation.accountId, operation.id).terms;
+      const key = dacs.vetKey(claimForAddress(buyer.wallet), protocol.jobId);
+      return canEnd(rows.read(key), directedVetMark(db).read(protocol.jobId));
+    });
+    if (!result.closed) refuse('payment_state_unknown');
+    refuse(challenge(operation.id)?.why ?? code ?? 'answer-refused');
+  }
+
   // A missing receipt is not a failed write. Only the exact saved CREATE's
   // completed non-inclusion proof can end this still-unpaid check.
   async function fetchRecords(op, row, signal) {
@@ -387,4 +446,298 @@ export function joinTwoSidedVet(capability, { db, store, ops, transaction, bindi
     });
     return found;
   }
+
+  // Keep the rows used by asynchronous verification to compare again in the saving transaction.
+  async function proofs(op, signal) {
+    const terms = fixed(op), job = terms.session.job;
+    let row = await saved(op);
+    if (!row?.signature || (!row.receipt && !row.writing) || failureOf(row)) return { row };
+    const { snapshotHash } = await snapshot(job, row);
+    const accepted = presentation.accepted(job);
+    const { buyerAboutSeller: ours, sellerAboutBuyer: theirs } = dacs.expectedEvaluations(terms.session, terms.requirements).evaluations;
+    const { question, checkOwn, deps } = verificationInputs(op, terms, theirs, accepted, snapshotHash);
+    const recordsRead = await fetchRecords(op, row, signal);
+    const { copies, receiptOf, ended } = recordsRead;
+    if (ended) return { row };
+    if (!row.receipt) {
+      // saved() also reports null for a mismatched receipt. Recover only a
+      // genuinely empty slot, unchanged through the chain lookup.
+      const key = dacs.vetKey(terms.session.parties.buyer, job);
+      if (!same(rows.read(key), row)) refuse('vet_not_passed');
+      const found = await receiptOf(dacs.signedRecord(row));
+      if (found?.from !== 'chain') return { row, historyLimit: recordsRead.historyLimit };
+      transaction(db, () => {
+        live(op, signal);
+        if (!same(rows.read(key), row)) refuse('vet_not_passed');
+      });
+      row = await own({ receipt: found.receipt }).finish(terms.session.parties.buyer, job);
+      if (!row?.receipt) return { row };
+    }
+    const seen = new Map();
+    const kept = {
+      requireStoredProof: true,
+      read(key) {
+        const value = rows.read(key);
+        if (seen.has(key) && !same(seen.get(key), value)) refuse('vet_not_passed');
+        seen.set(key, value);
+        return value;
+      },
+      update: (key, change) => transaction(db, () => {
+        live(op, signal);
+        kept.read(key);
+        const value = rows.update(key, change);
+        seen.set(key, value);
+        return value;
+      }),
+    };
+    const arrived = copies.map(copy => copy?.from === 'chain' || copy?.from === 'evaluator'
+      ? copy : { from: 'evaluator', record: copy?.record ?? copy });
+    const sellerAboutBuyer = await dacs.otherSide(kept, arrived, question, deps, receiptOf);
+    // Keep mismatch evidence for read-back only. It cannot authorize or end an Agreement here.
+    const { verification } = (await checkOwn(row, ours)).copies[0];
+    const { presented } = accepted;
+    const buyerAboutSeller = { state: 'fetched', presented, copies: [{ verification, signed: null, receipt: row.receipt }] };
+    return { row, presented, seen, sides: { sellerAboutBuyer, buyerAboutSeller }, historyLimit: recordsRead.historyLimit };
+  }
+
+  function live(op, signal) {
+    assertPurchaseOpen?.();
+    const { operation: current, withdrawn } = byJob(op.terms.protocol.jobId);
+    if (withdrawn || current.id !== op.id || current.accountId !== op.accountId || current.status !== op.status
+      || !['agreement_pending', 'awaiting_approval'].includes(current.status) || current.expiresAt !== op.expiresAt
+      || current.termsHash !== op.termsHash || !same(current.terms, op.terms) || !same(current.state.protocol, op.state.protocol)) refuse('purchase_not_open');
+    if (signal?.aborted || !provenUnpaid(current)) refuse('payment_state_unknown');
+    return current;
+  }
+
+  // Two requests for the identity message can meet. The first one is saved. The order of the second is still open and only its steps moved on.
+  function requireNotOvertaken(op) {
+    const { operation: current, withdrawn } = byJob(op.terms.protocol.jobId);
+    if (!withdrawn && current.id === op.id && current.accountId === op.accountId && current.status === 'agreement_pending' && op.status === current.status
+      && current.expiresAt === op.expiresAt && current.termsHash === op.termsHash && same(current.terms, op.terms)
+      && current.state.protocol.session === 'vet-pending' && !same(current.state.protocol, op.state.protocol)) {
+      throw new OperationError('purchase_not_open', 'Another request for this purchase was saved at the same moment, so this one was not. Nothing was issued twice. Try again.');
+    }
+  }
+
+  function commit(op, save, { identity, proof, signal }) {
+    const result = transaction(db, () => {
+      if (identity) requireNotOvertaken(op);
+      const current = live(op, signal), { jobId, wireProfile } = current.terms.protocol;
+      const state = current.state.protocol, terms = fixed(current), at = time();
+      const deadline = Math.min(Date.parse(current.expiresAt), state.planned?.draft.terms.deadline ?? Infinity,
+        state.sessionBegin?.scope?.expiresAt ?? Infinity, state.sessionDelegation?.payload?.expiresAt ?? Infinity,
+        state.sessionCommandCapability?.expiresAt ?? Infinity);
+      if (!dacs.isInTime(at, deadline)) refuse('purchase_deadline_passed');
+      const key = dacs.vetKey(claimForAddress(current.terms.buyer.wallet), jobId);
+      const local = rows.read(key), mark = directedVetMark(db).read(jobId);
+      // closeUnpaid checks the journal again. Throw only after its transaction commits.
+      const end = (why, code) => {
+        if (canEnd(local, mark)) {
+          if (!close(current, why, () => true, Boolean(local?.body && failureOf(local))).closed) return { code: 'payment_state_unknown' };
+        }
+        return { code };
+      };
+      if (!wireProfile || !same(wireProfile, currentProfile)) return end('program-updated', 'purchase_not_open');
+      if (!terms || current.termsHash !== dacs.contentHash(current.terms)) refuse('vet_not_passed');
+      const status = (identity || !local ? checkSeller(current) : admission(current)).status;
+      if (status === 'ended') return end('admission-ended', 'admission_ended');
+      if (status !== 'ok') refuse('admission_unknown');
+      if (identity) {
+        if (current.status !== 'agreement_pending' || state.session !== 'vet-pending') refuse('purchase_not_open');
+        const value = save(challenge => {
+          const expected = dacs.expectedEvaluations(terms.session, terms.requirements);
+          if (!expected.ok) refuse('vet_not_passed');
+          const answer = prepareBuyerAnswer(state, { evaluation: expected.evaluations.sellerAboutBuyer, issuer: current.terms.seller.claim,
+            job: jobId, challenge, address: current.terms.buyer.wallet, time: at, claims: current.terms.protocol.claims ?? [] });
+          if (answer.refusal) refuse(answer.refusal);
+          return answer;
+        });
+        if (typeof value?.then === 'function') throw new TypeError('a purchase step must save synchronously');
+        return { value };
+      }
+      const row = proof?.row;
+      if (!row || row.operationId !== mark || !same(row, local) || row.registryHash !== state.recipeSnapshotHash) refuse('vet_not_passed');
+      // live() established nonpayment on this order. A distance never authorizes a step.
+      function waitingForReceipt() {
+        const { done, all } = proof.historyLimit ?? {};
+        if (Number.isSafeInteger(done) && done > 0 && Number.isSafeInteger(all) && all > done) {
+          throw new OperationError('vet_not_passed',
+            `This program is still reading the blocks of the network (${done} of about ${all}). Try again later. Nothing was paid.`);
+        }
+        refuse('vet_not_passed');
+      }
+      if (row.writing && !row.receipt) waitingForReceipt();
+      const why = check(current, row);
+      if (why) return end(why, why === 'credential-ended' ? 'credential_out_of_date' : 'vet_not_passed');
+      if (!row.signature && !state.vet && state.session === 'vet-pending') {
+        // An unsigned decision can survive a restart. It proves neither pass.
+        const vet = { buyerAboutSeller: { result: 'not known yet' }, sellerAboutBuyer: { result: 'not known yet' } };
+        ops.transition(current.id, current.status, current.status, { event: 'vet_records_pending', state: { protocol: { ...state, vet } } });
+        return { code: 'vet_not_passed' };
+      }
+      if (!proof.sides || !same(proof.presented, presentation.accepted(jobId)?.presented)) refuse('vet_not_passed');
+      for (const [key, value] of proof.seen) if (!same(rows.read(key), value)) refuse('vet_not_passed');
+      const { job, pair, mutual } = dacs.decidePair({ ...terms, deadline, time: time(), sides: proof.sides });
+      if (!mutual || job !== 'goes-on') {
+        const reason = job === 'ends-if-unpaid' && ending(pair);
+        if (reason) return end(reason, 'vet_not_passed');
+        waitingForReceipt();
+      }
+      if (state.planned) {
+        const { draft, plan, agreementMessage } = state.planned;
+        const named = draft.parties.find(p => p.role === 'seller').bundleHash;
+        const identity = state.listing.seller.identity;
+        const seller = state.contextAcceptance || current.terms.protocol.sellerTransport?.delegation
+          ? state.contextAcceptance?.resolved?.input?.seller?.identityBundle
+          : named === dacs.identityBundleHash(identity) ? identity : proof.presented.bundle;
+        mutualAgreementInput(Object.fromEntries(draft.parties.map(p => [p.role, p])), mutual);
+        if (boundTermsMismatch(current, draft) || !same(draft, plan.draft)
+          || draft.parties.find(p => p.role === 'buyer').bundleHash !== dacs.identityBundleHash(state.buyerBundle)
+          || !sellerIdentityMatches(db, current, seller) || named !== dacs.identityBundleHash(seller)
+          || agreementMessage !== new TextDecoder().decode(dacs.fixedPriceAgreementSignedBytes(plan))) refuse('vet_not_passed');
+      }
+      if (signal?.aborted) refuse('payment_state_unknown');
+      const value = save(mutual, (next, work) => commit(next, work, { proof, signal }));
+      if (typeof value?.then === 'function') throw new TypeError('a purchase step must save synchronously');
+      return { value };
+    });
+    if (result.code) refuse(result.code);
+    return result.value;
+  }
+
+  async function step(op, save, { signal } = {}) {
+    await open();
+    transaction(db, () => live(op, signal));
+    if (op.state.protocol.recipeSnapshotHash && (!dacs.keepCopy || !dacs.otherSide)) {
+      const row = await saved(op);
+      if (row && !row.signature) await readBack(op);
+      refuse('vet_not_passed');
+    }
+    let proof;
+    try { proof = await proofs(op, signal); }
+    catch { /* A local refusal can still be established. */ }
+    return commit(op, save, { proof, signal });
+  }
+
+  async function identityStep(op, save) {
+    await open();
+    return commit(op, save, { identity: true });
+  }
+
+  async function refreshCredentials(op, { signal } = {}) {
+    await open();
+    const read = db.prepare('SELECT * FROM credential_reads WHERE job_id = ?');
+    const before = transaction(db, () => {
+      const current = live(op, signal), terms = fixed(current), row = read.get(current.terms.protocol.jobId);
+      if (!row || !terms) refuse('credential_state_unknown');
+      let earlier;
+      try { earlier = JSON.parse(row.answer); }
+      catch { refuse('credential_state_unknown'); }
+      if (!Array.isArray(earlier?.credentials)) refuse('credential_state_unknown');
+      const evaluatedAt = payClock();
+      const { required, oneOf = [] } = terms.requirements.buyerAboutSeller;
+      const demanded = new Set([...required, ...oneOf.flat()].filter(m => m.verificationRequired).map(m => m.scheme));
+      if (!dacs.runOut(earlier, evaluatedAt).some(claim => !demanded.has(claim.split(':')[0]))) return;
+      const bundle = presentation.accepted(row.job_id)?.presented.bundle;
+      if (!bundle) refuse('credential_state_unknown');
+      if (row.requirement_hash !== current.terms.protocol.requirementHash || earlier.jobId !== row.job_id || earlier.judgedAt !== row.read_at
+        || earlier.bundleHash !== row.bundle_hash || dacs.identityBundleHash(bundle) !== row.bundle_hash) refuse('credential_state_unknown');
+      return { row, earlier, evaluatedAt, bundle, terms };
+    });
+    if (!before) return true;
+    const { row, earlier, evaluatedAt, bundle, terms } = before;
+    const domain = terms.requirements.buyerAboutSeller.required.find(m => m.scheme === 'domain' && m.verificationRequired);
+    const { read: next } = await credentials.read({ jobId: row.job_id, checkedBy: terms.session.parties.buyer, bundle,
+      signedBy: addressForClaim(bundle.presentedBy).slice(2), requiredDomainMethod: domain?.parameters?.verificationMethod ?? null,
+      limits: terms.credentialLimits, earlier, evaluatedAt, acceptInCode: false }, { savedPass: () => null });
+    return transaction(db, () => {
+      live(op, signal);
+      const accepted = presentation.accepted(row.job_id);
+      if (next.jobId !== row.job_id || next.bundleHash !== row.bundle_hash || next.judgedAt !== evaluatedAt
+        || !accepted || !same(bundle, accepted.presented.bundle)) return false;
+      return db.prepare(`UPDATE credential_reads SET answer = ?, read_at = ?
+        WHERE job_id = ? AND bundle_hash = ? AND requirement_hash = ? AND answer = ? AND read_at = ?`)
+        .run(JSON.stringify(next), evaluatedAt, row.job_id, row.bundle_hash, row.requirement_hash, row.answer, row.read_at).changes === 1;
+    });
+  }
+
+  async function view(op) {
+    await open();
+    const row = await saved(op), { vet } = op.state.protocol;
+    return {
+      buyerAboutSeller: vet?.buyerAboutSeller ?? { result: row?.body.overallDecision ?? 'absent', signed: Boolean(row?.signature) },
+      sellerAboutBuyer: vet?.sellerAboutBuyer ?? { result: 'absent' },
+      closing: payment.closingText(op.state.protocol),
+    };
+  }
+
+  // The orders whose own record this process is writing now. Another call for one of them only reads.
+  const writes = new Map();
+  async function writing(id, work) {
+    writes.set(id, (writes.get(id) ?? 0) + 1);
+    try { return await work(); }
+    finally { if (writes.get(id) > 1) writes.set(id, writes.get(id) - 1); else writes.delete(id); }
+  }
+
+  async function signature(operation, answer) {
+    await open();
+    const job = operation.terms.protocol.jobId;
+    const op = await inspect(operation);
+    const row = await saved(op);
+    if (!row) refuse('vet_not_passed');
+    await snapshot(job, row);
+    const failure = failureOf(row);
+    const guard = () => transaction(db, () => {
+      const { operation: current } = byJob(job);
+      if (current.state.protocol.recipeSnapshotHash !== row.registryHash) refuse('registry_unknown');
+      if (failure) {
+        if (current.status !== 'cancelled' || current.state.protocol.endReason !== payment.CLOSING_REASONS[failure].reason) refuse('purchase_not_open');
+      } else {
+        purchaseOpen(db, job);
+        if (check(current, row)) refuse('purchase_not_open');
+        const issued = challenge(op.id);
+        if (issued?.state !== 'accepted') refuse('purchase_deadline_passed');
+        let challengeExpiresAt;
+        try { challengeExpiresAt = JSON.parse(issued.challenge)?.until; }
+        catch { refuse('purchase_deadline_passed'); }
+        if (!isSlowBuyerWindowOpen({ ...time(), challengeExpiresAt, jobDeadline: Date.parse(current.expiresAt) })) refuse('purchase_deadline_passed');
+      }
+      admitted(db, job);
+    });
+    guard();
+    let message = null;
+    const waiting = new Error('waiting for the buyer');
+    async function sign({ bytes, lastCheck }) {
+      lastCheck();
+      guard();
+      if (answer !== undefined) return vetSignatureBytes(answer);
+      message = new TextDecoder().decode(bytes);
+      if (!/^dacs-composite:v1:[0-9a-f]{64}$/.test(message)) refuse('vet_not_passed');
+      throw waiting;
+    }
+    try {
+      const guarded = port => request => port({ ...request, lastCheck() { request.lastCheck(); guard(); } });
+      if (!row.writing && !row.receipt) {
+        await writing(op.id, () => own({ sign, writer: guarded(write) }).finish(row.evaluator, job));
+      }
+      await readBack(op);
+      // A write that had begun before this call and that the read-back did not settle may have stopped before the wallet.
+      const left = resume && row.writing && !row.receipt ? await saved(op) : null;
+      const unsettled = left?.writing && !left.receipt && !left.endedCreateHash && !left.endedRequestHash
+        && (failure || !payment.ENDED_STATUSES.has(ops.get(op.accountId, op.id).status));
+      if (unsettled && !writes.has(op.id)) {
+        guard();
+        await writing(op.id, () => own({ sign, resume: guarded(resume) }).finish(row.evaluator, job));
+        await readBack(op);
+      }
+    } catch (error) {
+      if (error !== waiting) throw error;
+    }
+    const current = ops.get(op.accountId, op.id);
+    return { operation: current, message, view: await view(current) };
+  }
+
+  return Object.freeze({ usePaymentClock, open, prepareTerms, track, context, endContext, signature, view, step, identityStep, refreshCredentials,
+    agreementStored: records.agreementStored });
 }
