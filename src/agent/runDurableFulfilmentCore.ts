@@ -3,7 +3,9 @@ import { types as nodeTypes } from "node:util";
 import { canonicalize, sha256Hex } from "../canonical/index.js";
 import { signedBytes } from "../crypto/index.js";
 import type { AnchorReceipt } from "../artifacts/types.js";
+import { ARTIFACT_SEPARATORS } from "../artifacts/registry.js";
 import { signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
+import { phaseOneWire } from "../wire/revision.js";
 import {
   isAnchorReceipt,
   isAttestationRef,
@@ -352,6 +354,7 @@ const isSafeUint = (value: unknown): value is number =>
 const clone = <T>(value: T): T => structuredClone(value);
 
 function evidenceBytes(evidence: unknown, evidenceHash: string): Uint8Array {
+  if (!phaseOneWire) return signedBytes(ARTIFACT_SEPARATORS.SettlementEvidence, evidenceHash);
   const input = signingBytesFor(evidence, "SettlementEvidence", isSettlementEvidence);
   if (!input.ok || input.value.recordHash !== evidenceHash) {
     throw new Error("durable evidence publication signature is not authenticated");
@@ -3926,7 +3929,8 @@ class DurableCoordinator {
         artifactHash: input.artifactHash,
       },
       invoke: async (fenced): Promise<SellerDeliverySubmission> => {
-        if (fenced.artifact.kind === "deliver-entitlement") {
+        // TP-1 sends what was prepared. Only Phase 1 reads the clock again right before sending.
+        if (phaseOneWire && fenced.artifact.kind === "deliver-entitlement") {
           const { startsAt, endsAt } = fenced.artifact.cleartextPayload as { startsAt: number; endsAt: number };
           const now = this.#deps.nowMs();
           if (!isSafeUint(now) || !isSafeUint(startsAt) || !isSafeUint(endsAt)) {
@@ -5061,7 +5065,7 @@ class DurableCoordinator {
       result = { ...result, reason: nonDpaTerminalReason(result.reason) };
     }
     let endedAt: number | undefined;
-    if (result.status === "absent") result = await this.#endedUnsent(result, (now) => { endedAt = now; });
+    if (phaseOneWire && result.status === "absent") result = await this.#endedUnsent(result, (now) => { endedAt = now; });
     if (result.status !== "complete" && result.status !== "failed") return result;
     if (!this.#deliveryReconciliationBindsInput(result, callbackInput)) {
       throw new Error("delivery reconciliation changed its reconciliation identity");
@@ -5079,7 +5083,7 @@ class DurableCoordinator {
     try {
       checkedAt = endedAt ?? this.applicationNow();
     } catch {
-      return result.status === "failed"
+      return phaseOneWire && result.status === "failed"
         ? { status: "indeterminate", reason: "delivery reconciliation clock failed" }
         : result;
     }
@@ -5087,7 +5091,7 @@ class DurableCoordinator {
       result,
       checkedAt,
     )) {
-      return result.status === "failed"
+      return phaseOneWire && result.status === "failed"
         ? { status: "indeterminate", reason: "delivery reconciliation time is outside the current clock bounds" }
         : result;
     }
@@ -6084,10 +6088,11 @@ async function runDurableFulfilmentInternal(
   const effectiveDeps: DurableSellerFulfilmentDeps = options.deferEvidencePublication
     ? Object.freeze({
         ...capturedDeps,
-        anchorEvidence: async () => ({
-          status: "indeterminate" as const,
-          reason: DELIVERY_READY_DEFERRED_REASON,
-        }),
+        // Phase 0 defers all evidence. Phase 1 publishes that of a failed delivery at once.
+        anchorEvidence: async (input: Fenced<EvidenceAnchorInput>) =>
+          !phaseOneWire || input.evidence.outcome === "success"
+            ? { status: "indeterminate" as const, reason: DELIVERY_READY_DEFERRED_REASON }
+            : capturedDeps.anchorEvidence(input),
       })
     : capturedDeps;
 
@@ -6105,7 +6110,8 @@ async function runDurableFulfilmentInternal(
     }
     const canProject = result.decision === "completed" ||
       (result.decision === "indeterminate" &&
-        result.code === "delivery-evidence-publication-pending");
+        result.code === "delivery-evidence-publication-pending" &&
+        (!phaseOneWire || result.evidence?.outcome === "success"));
     if (!canProject) return { result: clone(result) };
     try {
       const deliveryReady = commitDeliveryReady

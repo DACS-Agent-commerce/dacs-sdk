@@ -42,6 +42,7 @@ import {
   createPresenceClassifier,
   emptyRequirementFails,
   hasValidResultTimeOrder,
+  usesPhaseOneVet,
   isCompositeBundleRequirement,
   presenceRequirementPreflight,
   type CompositeBundleRequirement,
@@ -1346,20 +1347,18 @@ function validateOutcome(
     result.method !== attempt.method.kind ||
     result.signature.algorithm !== plan.verifier.algorithm ||
     result.signature.signer !== plan.verifier.signer ||
-    !hasValidResultTimeOrder(result) ||
+    !hasValidResultTimeOrder(result, usesPhaseOneVet(plan)) ||
     (result.validUntil !== undefined && result.validUntil < result.verifiedAt)
   ) {
     throw new DacsError(`party Vet outcome ${index} result bindings are invalid`);
   }
-  return deepFreeze({
-    attemptId: attempt.attemptId,
-    result,
-  });
+  return deepFreeze({ attemptId: attempt.attemptId, result });
 }
 
 type PartyVetQualificationDecisions = ReadonlyMap<string, VerificationDecision>;
 
 function effectiveAttemptDecision(
+  plan: Readonly<PartyVetPlan>,
   attempt: Readonly<PartyVetRequirementAttempt>,
   outcome: Readonly<PartyVetAttemptOutcome> | undefined,
   evaluatedAt?: number,
@@ -1374,18 +1373,14 @@ function effectiveAttemptDecision(
   }
   // An unshared pass closes its execution prefix even if it ages out of
   // aggregation. Replay must not authorize another attempt.
-  if (
-    (purpose === "aggregate" || attempt.sharedResultGroup !== undefined) &&
-    attempt.requirement.maxAge !== undefined
-  ) {
+  const phaseOne = usesPhaseOneVet(plan);
+  const checkAge = phaseOne ? purpose === "aggregate" || attempt.sharedResultGroup !== undefined
+    : attempt.sharedResultGroup !== undefined && evaluatedAt !== undefined;
+  if (checkAge && attempt.requirement.maxAge !== undefined) {
     if (evaluatedAt === undefined) throw new DacsError("party Vet maxAge requires an evaluation time");
     const freshnessWindow = attempt.requirement.maxAge * 1_000;
     const expiresAt = outcome.result.verifiedAt + freshnessWindow;
-    if (
-      !Number.isSafeInteger(freshnessWindow) ||
-      !Number.isSafeInteger(expiresAt) ||
-      evaluatedAt > expiresAt
-    ) {
+    if (!Number.isSafeInteger(freshnessWindow) || !Number.isSafeInteger(expiresAt) || evaluatedAt > expiresAt) {
       return "fail";
     }
   }
@@ -1438,7 +1433,7 @@ function nextAttempt(
       if (!outcome) return attempt;
       if (
         effectiveAttemptDecision(
-          attempt,
+          plan, attempt,
           outcome,
           evaluatedAt,
           qualifications,
@@ -1489,7 +1484,7 @@ function skippedAttemptIds(
         if (
           attempt &&
           effectiveAttemptDecision(
-            attempt,
+            plan, attempt,
             completed.get(attempt.attemptId),
             evaluatedAt,
             qualifications,
@@ -1520,7 +1515,7 @@ function plannedEntryDecision(
   );
   return attempt
     ? effectiveAttemptDecision(
-        attempt,
+        plan, attempt,
         completed.get(attempt.attemptId),
         evaluatedAt,
         qualifications,
@@ -1549,7 +1544,7 @@ function planSelectorAuthorized(
   const verifiedSelector = plan.attempts.some((attempt) => {
     const outcome = completed.get(attempt.attemptId);
     return claimIdentityKey(attempt.claimSubject) === presentedKey && effectiveAttemptDecision(
-      attempt,
+      plan, attempt,
       outcome,
       evaluatedAt,
       qualifications,
@@ -1624,7 +1619,7 @@ function aggregateComplete(
       ? entry.presenceDecision
       : attempt
         ? effectiveAttemptDecision(
-            attempt,
+            plan, attempt,
             completed.get(attempt.attemptId),
             evaluatedAt,
             qualifications,
@@ -1657,7 +1652,7 @@ function aggregateComplete(
         );
         return attempt
           ? effectiveAttemptDecision(
-              attempt,
+              plan, attempt,
               completed.get(attempt.attemptId),
               evaluatedAt,
               qualifications,

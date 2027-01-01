@@ -10,7 +10,7 @@ import {
   sanitizeText,
   type DoctorOptions,
 } from "../cli/index.js";
-import { evaluateDoctorProfile, type DoctorProfileInput } from "../cli/doctor.js";
+import { doctorProfileRequested, evaluateDoctorProfile, type DoctorProfileInput } from "../cli/doctor.js";
 
 export interface CliIO {
   stdout: (chunk: string) => void;
@@ -62,6 +62,7 @@ function readValue(args: string[], index: number, flag: FixedFlag): string {
 function readSecretInput(
   path: string,
   flag: "--rpc-file" | "--wallet-secret-file",
+  profiled: boolean,
   readFile: (path: string | number, encoding: "utf8") => string,
 ): string {
   if (path === "-" && isatty(0)) {
@@ -69,7 +70,8 @@ function readSecretInput(
   }
   try {
     return readFile(path === "-" ? 0 : path, "utf8").trimEnd();
-  } catch {
+  } catch (error) {
+    if (!profiled) throw error;
     throw new CliUsageError(`${flag} could not be read`);
   }
 }
@@ -89,6 +91,10 @@ function assertDirectRpcIsOriginOnly(rpc: string): void {
 }
 
 export function parseDoctorArgs(args: string[]): DoctorCliOptions {
+  return parseArgs(args, doctorProfileRequested({}));
+}
+
+function parseArgs(args: string[], profiled: boolean): DoctorCliOptions {
   const opts: DoctorCliOptions = {};
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
@@ -115,13 +121,13 @@ export function parseDoctorArgs(args: string[]): DoctorCliOptions {
       opts.rail = readValue(args, i, arg);
       i += 1;
     } else {
-      throw new CliUsageError("unknown option");
+      throw new CliUsageError(profiled ? "unknown option" : "unknown option: " + arg);
     }
   }
   return opts;
 }
 
-function validateDoctorOptionCombinations(opts: DoctorCliOptions): void {
+function validateDoctorOptionCombinations(opts: DoctorCliOptions, profiled: boolean): void {
   const rpcSources = [opts.rpc, opts.rpcEnv, opts.rpcFile].filter(Boolean);
   if (rpcSources.length > 1) {
     throw new CliUsageError("use only one of --rpc, --rpc-env, or --rpc-file");
@@ -132,6 +138,10 @@ function validateDoctorOptionCombinations(opts: DoctorCliOptions): void {
   if (opts.rpcFile === "-" && opts.walletSecretFile === "-") {
     throw new CliUsageError("only one secret source can read from stdin");
   }
+  if (profiled) validateWalletSources(opts);
+}
+
+function validateWalletSources(opts: DoctorCliOptions): void {
   if (opts.walletSecretEnv && opts.walletSecretFile) {
     throw new CliUsageError("use only one of --wallet-secret-env or --wallet-secret-file");
   }
@@ -139,22 +149,24 @@ function validateDoctorOptionCombinations(opts: DoctorCliOptions): void {
 
 function resolveDoctorSecretOptions(
   opts: DoctorCliOptions,
+  profiled: boolean,
   readFile: (path: string | number, encoding: "utf8") => string,
 ): DoctorOptions {
   const { rpcEnv, rpcFile, walletSecretEnv, walletSecretFile, ...doctorOptions } = opts;
   if (rpcFile) {
-    doctorOptions.rpc = readSecretInput(rpcFile, "--rpc-file", readFile);
+    doctorOptions.rpc = readSecretInput(rpcFile, "--rpc-file", profiled, readFile);
   } else if (rpcEnv) {
     const value = process.env[rpcEnv];
-    if (!value) throw new CliUsageError("--rpc-env variable is not set");
+    if (!value) throw new CliUsageError(profiled ? "--rpc-env variable is not set" : rpcEnv + " is not set");
     doctorOptions.rpc = value;
   }
 
+  if (!profiled) validateWalletSources(opts);
   if (walletSecretFile) {
-    doctorOptions.walletSecret = readSecretInput(walletSecretFile, "--wallet-secret-file", readFile);
+    doctorOptions.walletSecret = readSecretInput(walletSecretFile, "--wallet-secret-file", profiled, readFile);
   } else if (walletSecretEnv) {
     const value = process.env[walletSecretEnv];
-    if (!value) throw new CliUsageError("--wallet-secret-env variable is not set");
+    if (!value) throw new CliUsageError(profiled ? "--wallet-secret-env variable is not set" : walletSecretEnv + " is not set");
     doctorOptions.walletSecret = value;
   }
   return doctorOptions;
@@ -184,15 +196,6 @@ export async function runCli(args: string[], io: CliIO, hooks?: CliTestHooks): P
     return 0;
   }
 
-  let opts: DoctorCliOptions;
-  try {
-    opts = parseDoctorArgs(rest);
-    validateDoctorOptionCombinations(opts);
-  } catch (err) {
-    io.stderr(`${err instanceof CliUsageError ? err.fixedMessage : "invalid command arguments"}\n${USAGE}`);
-    return 2;
-  }
-
   const profileOptions: Pick<
     DoctorOptions,
     "profile" | "peerProfile" | "localPolicyDigests" | "enable" | "profileKind"
@@ -204,8 +207,21 @@ export async function runCli(args: string[], io: CliIO, hooks?: CliTestHooks): P
     ...(hooks?.profileKind !== undefined ? { profileKind: hooks.profileKind } : {}),
   };
 
-  const gate = evaluateDoctorProfile(profileOptions);
-  if (!gate.passed) {
+  const profiled = doctorProfileRequested(profileOptions);
+  const usageMessage = (err: unknown): string => {
+    if (!profiled) return err instanceof Error ? err.message : String(err);
+    return err instanceof CliUsageError ? err.fixedMessage : "invalid command arguments";
+  };
+  let opts: DoctorCliOptions;
+  try {
+    opts = parseArgs(rest, profiled);
+    validateDoctorOptionCombinations(opts, profiled);
+  } catch (err) {
+    io.stderr(`${usageMessage(err)}\n${USAGE}`);
+    return 2;
+  }
+
+  if (profiled && !evaluateDoctorProfile(profileOptions).passed) {
     try {
       const report = await runDoctor({
         json: opts.json,
@@ -228,9 +244,9 @@ export async function runCli(args: string[], io: CliIO, hooks?: CliTestHooks): P
 
   let doctorOptions: DoctorOptions;
   try {
-    doctorOptions = resolveDoctorSecretOptions(opts, hooks?.readFile ?? readFileSync);
+    doctorOptions = resolveDoctorSecretOptions(opts, profiled, hooks?.readFile ?? readFileSync);
   } catch (err) {
-    io.stderr(`${err instanceof CliUsageError ? err.fixedMessage : "invalid command arguments"}\n${USAGE}`);
+    io.stderr(`${usageMessage(err)}\n${USAGE}`);
     return 2;
   }
 

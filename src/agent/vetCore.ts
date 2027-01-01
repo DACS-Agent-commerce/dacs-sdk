@@ -1,3 +1,4 @@
+import { phaseOneWire } from "../wire/revision.js";
 import { isNfc } from "../canonical/combining.js";
 import { types as nodeTypes } from "node:util";
 
@@ -1061,6 +1062,7 @@ export interface PartyVetNativeCciTlsnEvidence {
   subject: string;
   claimRef: string;
   jobId: string;
+  sessionNonce?: string;
   expectedServer: string;
   bundleHash: string;
   proofHash: string;
@@ -1451,24 +1453,19 @@ export function isPartyVetNativeCciTlsnEvidence(
   value: unknown,
 ): value is PartyVetNativeCciTlsnEvidence {
   if (!isExactJsonRecord(value)) return false;
-  const optional = value.nativeEvidenceHash === undefined
-    ? []
-    : ["nativeEvidenceHash"];
+  const keys = value.nativeEvidenceHash === undefined ? [] : ["nativeEvidenceHash"];
+  if (!phaseOneWire) {
+    const nonce = value.sessionNonce;
+    if (typeof nonce !== "string" || !nonce || nonce.length > 256 || nonce.trim() !== nonce ||
+        nonce.normalize("NFC") !== nonce || /[\u0000-\u001f\u007f]/.test(nonce)) return false;
+    keys.push("sessionNonce");
+  }
   if (!hasExactKeys(value, [
-    "evidenceVersion",
-    "subject",
-    "claimRef",
-    "jobId",
-    "expectedServer",
-    "bundleHash",
-    "proofHash",
-    "evaluatedAt",
-    "bundlePresentedAt",
-    "claimObservedAt",
-    "resolutionObservedAt",
-    "verifiedAt",
-    "authority",
-    ...optional,
+    "evidenceVersion", "subject", "claimRef", "jobId",
+    "expectedServer", "bundleHash", "proofHash", "evaluatedAt",
+    "bundlePresentedAt", "claimObservedAt", "resolutionObservedAt",
+    "verifiedAt", "authority",
+    ...keys,
   ])) return false;
   if (typeof value.subject !== "string" || typeof value.jobId !== "string") {
     return false;
@@ -2369,6 +2366,10 @@ async function runVetStep(
   }
 }
 
+function vetResultTime(result: Readonly<VerifyResult>): number {
+  return phaseOneWire ? Math.max(result.verifiedAt, result.fetchedAt) : result.verifiedAt;
+}
+
 function assertResultBindings(result: VerifyResult, context: VetCheckpointContext): void {
   if (
     result.scheme !== context.scheme ||
@@ -2377,7 +2378,7 @@ function assertResultBindings(result: VerifyResult, context: VetCheckpointContex
     result.method !== context.method ||
     result.signature.algorithm !== context.signer.algorithm ||
     result.signature.signer !== context.signer.signer ||
-    !hasValidResultTimeOrder(result)
+    !hasValidResultTimeOrder(result, phaseOneWire)
   ) {
     throw new DacsError("Vet operation contains a mismatched VerifyResult");
   }
@@ -2413,7 +2414,7 @@ function assertRecordBindings(
   };
   const { signature: _signature, ...actualUnsigned } = record;
   if (
-    record.generatedAt < Math.max(result.verifiedAt, result.fetchedAt) ||
+    record.generatedAt < vetResultTime(result) ||
     record.signature.algorithm !== context.signer.algorithm ||
     record.signature.signer !== context.signer.signer ||
     !canonicalEqual(actualUnsigned, expectedUnsigned)
@@ -3166,7 +3167,7 @@ export async function vetCore(
             generatedAt: readClock(
               deps.nowMs,
               "composite generatedAt",
-              Math.max(finalizedResult.result.verifiedAt, finalizedResult.result.fetchedAt),
+              vetResultTime(finalizedResult.result),
             ),
           };
           return signComponentArtifact(
@@ -3310,7 +3311,7 @@ async function authenticatePartyComponent<TKey>(
   deps: CapturedPartyVetDeps<TKey>,
   expectedSigner?: Readonly<Pick<ComponentSignature, "algorithm" | "signer">>,
 ): Promise<void> {
-  if (separator === "dacs-composite:v1:" &&
+  if (phaseOneWire && separator === "dacs-composite:v1:" &&
       !signingBytesFor(artifact, "CompositeVerificationRecord", isCompositeVerificationRecord).ok) {
     throw new DacsError("party Vet composite cannot be checked");
   }
@@ -3355,7 +3356,7 @@ function assertPartyResultTime(
   label: string,
 ): void {
   if (
-    !hasValidResultTimeOrder(result) ||
+    !hasValidResultTimeOrder(result, phaseOneWire) ||
     result.fetchedAt > now ||
     result.verifiedAt > now ||
     (result.validUntil !== undefined && result.validUntil < result.verifiedAt)
@@ -3568,10 +3569,7 @@ function assertPartyRecordBindings(
     record.generatedAt,
   );
   const refs = partyAttemptRefs(finalized, plan);
-  const latestResultTime = finalized.reduce(
-    (latest, { result }) => Math.max(latest, result.verifiedAt, result.fetchedAt),
-    0,
-  );
+  const latestResultTime = finalized.reduce((latest, { result }) => Math.max(latest, vetResultTime(result)), 0);
   const expectedUnsigned: Omit<CompositeVerificationRecord, "signature"> = {
     recordVersion: "1",
     jobId: plan.jobId,
@@ -3921,20 +3919,18 @@ async function partyVetCoreCaptured<TKey>(
   if (new Set(claimRefs).size !== claimRefs.length) {
     throw new DacsError("party Vet IdentityBundle repeats a claim reference");
   }
-  const presentation = signingBytesFor(request.identityBundle, "IdentityBundle", isIdentityBundle);
-  if (!presentation.ok) {
+  const presentation = phaseOneWire ? signingBytesFor(request.identityBundle, "IdentityBundle", isIdentityBundle) : undefined;
+  if (presentation && !presentation.ok) {
     throw new DacsError("party Vet requires a current IdentityBundle and BundleRequirement");
   }
+  const bytes = presentation?.value.bytes ??
+    signedBytes("dacs-bundle-presentation:v1:", identityBundleHash(request.identityBundle));
   let presentationValid = false;
   try {
-    presentationValid = (
-      await deps.verifyIdentityPresentation(
-        deepFreeze({
-          bundle: snapshot(request.identityBundle, "party Vet presentation bundle"),
-          signedBytes: presentation.value.bytes,
-        }),
-      )
-    ) === true;
+    presentationValid = await deps.verifyIdentityPresentation(deepFreeze({
+      bundle: snapshot(request.identityBundle, "party Vet presentation bundle"),
+      signedBytes: bytes,
+    })) === true;
   } catch {
     presentationValid = false;
   }
@@ -4237,9 +4233,7 @@ async function partyVetCoreCaptured<TKey>(
   if (partyCheckpoint.stage === "planned") {
     const refs = partyAttemptRefs(finalizedAttempts, plan);
     const latestResultTime = finalizedAttempts.reduce(
-      (latest, { result }) => Math.max(latest, result.verifiedAt, result.fetchedAt),
-      0,
-    );
+      (latest, { result }) => Math.max(latest, vetResultTime(result)), 0);
     const compositeInputHash = exactArtifactHash({
       planHash: plan.planHash,
       executedAttempts: finalizedAttempts.map((attempt) => ({
@@ -4283,16 +4277,15 @@ async function partyVetCoreCaptured<TKey>(
             ...(plan.warnings !== undefined ? { warnings: plan.warnings } : {}),
             generatedAt,
           };
-          const { algorithm, signer } = compositeEffectDeps.componentSigner;
-          const signature = { algorithm, signer, value: PLACEHOLDER_SIGNATURE_VALUE };
-          const input = signingBytesFor(unsignedRecord, "CompositeVerificationRecord", (value) =>
-            isRecord(value) && isCompositeVerificationRecord({ ...value, signature }));
-          if (!input.ok) throw new DacsError("party Vet composite draft is malformed");
-          return signComponentArtifact(
-            snapshot(unsignedRecord, "unsigned party Vet composite"),
-            "dacs-composite:v1:",
-            compositeEffectDeps.componentSigner,
-          );
+          if (phaseOneWire) {
+            const { algorithm, signer } = compositeEffectDeps.componentSigner;
+            const signature = { algorithm, signer, value: PLACEHOLDER_SIGNATURE_VALUE };
+            const input = signingBytesFor(unsignedRecord, "CompositeVerificationRecord", (value) =>
+              isRecord(value) && isCompositeVerificationRecord({ ...value, signature }));
+            if (!input.ok) throw new DacsError("party Vet composite draft is malformed");
+          }
+          return signComponentArtifact(snapshot(unsignedRecord, "unsigned party Vet composite"),
+            "dacs-composite:v1:", compositeEffectDeps.componentSigner);
         },
       ),
       "signed party Vet composite",
@@ -4592,6 +4585,7 @@ function nativeCciTlsnEvidenceFromDisposition(
     subject: request.evaluatedParty,
     claimRef: expectedRef,
     jobId: request.jobId,
+    ...(!phaseOneWire && { sessionNonce: input.sessionNonce }),
     expectedServer: input.expectedServer,
     bundleHash: expectedBundleHash,
     proofHash: input.proofHash,
@@ -4622,6 +4616,7 @@ function captureDurableNativeCciTlsnEvidence(
     !isPartyVetNativeCciTlsnEvidence(evidence) ||
     evidence.subject !== request.evaluatedParty ||
     evidence.jobId !== request.jobId ||
+    (!phaseOneWire && evidence.sessionNonce !== input.sessionNonce) ||
     evidence.expectedServer !== input.expectedServer ||
     evidence.bundleHash !== bundleHash ||
     evidence.proofHash !== input.proofHash ||

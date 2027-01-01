@@ -310,7 +310,9 @@ async function storedWrite(reader: StorageReader & { expected: SentWrite | PeerC
       const { height, hash, timestampMs } = point.history.find(b => b.height === statement.block)!;
       return { state: "stored", reason: "verified", ...(cell.metadataHash ? { metadataHash: cell.metadataHash } : {}), block: { height, hash, timestampMs } };
     }
-    if (statement.did === "included" && statement.ran === "failed" && await provenOtherRecord(write, evidence)) {
+    // Another account can hold the address: ask for the proven owner. `write` still names our own writer.
+    const held = { ...evidence, input: { ...input, expect: { ...expect, expectedOwner: cell.owner } } };
+    if (statement.did === "included" && statement.ran === "failed" && await provenOtherRecord(write, held)) {
       signal?.throwIfAborted();
       return { state: "not stored", reason: "other-record" };
     }

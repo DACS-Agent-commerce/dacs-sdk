@@ -3,12 +3,13 @@ import {
 } from "@kynesyslabs/dacs/listing/read-only";
 
 import type { DacsLiveDoctorProbeResultV1 } from "./doctor.js";
+import { TWO_SIDED_BUILD } from "./twoSidedBuild.js";
 
 /** The doctor's answer for a JSON value that `isListingDraft` refuses: over the size limit, or of another shape. */
 export function listingDraftRefusal(
   value: unknown,
 ): Readonly<DacsLiveDoctorProbeResultV1> {
-  const unsignedBytes = hasListingDraftShape(value) ? oversizedListingOctets(value) : null;
+  const unsignedBytes = TWO_SIDED_BUILD && hasListingDraftShape(value) ? oversizedListingOctets(value) : null;
   if (unsignedBytes === null) {
     return Object.freeze({ status: "fail", reasonCode: "listing-candidate-schema-invalid" });
   }

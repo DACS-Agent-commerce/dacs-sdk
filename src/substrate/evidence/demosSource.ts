@@ -189,6 +189,7 @@ function requestsFor(root: URL, question: OrdinaryQuestion): PlannedRequest[] {
       if (!isNonNegSafeInt(response.from) || !isNonNegSafeInt(response.to) ||
           !isNonNegSafeInt(response.head) || !Array.isArray(response.headers) ||
           !response.headers.every(isBlockSegmentHeader)) return "malformed";
+      if (response.from === from && from > response.head && response.headers.length === 0) return "malformed"; // Not there yet.
       if (response.from !== from || response.to < from || response.to > to ||
           response.to > response.head || response.headers.length !== response.to - response.from + 1) return "mismatch";
       for (let i = 0; i < response.headers.length; i += 1) {

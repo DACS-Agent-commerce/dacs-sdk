@@ -1,5 +1,7 @@
 import { types as nodeTypes } from "node:util";
 
+import { phaseOneWire } from "../wire/revision.js";
+import { contentHash, stripSignature } from "../canonical/index.js";
 import { signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
 import {
   snapshotCanonicalJsonRead,
@@ -211,9 +213,9 @@ export function evaluateRailAvailabilitySelection(
     return result("fail", "signature-invalid");
   }
 
-  const input = signingBytesFor(rail, "RailDefinition", (value) => !malformedRail(value));
-  if (!input.ok) return result("error", "malformed-rail");
-  const railDigest = input.value.recordHash;
+  const input = phaseOneWire ? signingBytesFor(rail, "RailDefinition", (value) => !malformedRail(value)) : undefined;
+  if (input && !input.ok) return result("error", "malformed-rail");
+  const railDigest = input?.value.recordHash ?? contentHash(stripSignature(rail) as Record<string, unknown>);
   if (authority.stewardClaim === null || authority.stewardPublicKey === null) {
     return result("indeterminate", "steward-unavailable", railDigest);
   }
@@ -231,7 +233,7 @@ export function evaluateRailAvailabilitySelection(
       publicKeyBytes.length !== 32 ||
       signatureBytes.length !== 64 ||
       !ed25519Verify(
-        input.value.bytes,
+        input?.value.bytes ?? Uint8Array.from(Buffer.from(`dacs-rail:v1:${railDigest}`, "ascii")),
         signatureBytes,
         publicKeyFromRaw(publicKeyBytes),
       )

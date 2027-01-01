@@ -22,6 +22,7 @@ import {
   preparePrivateStoreDirectory,
   readPrivateFile,
 } from "../filesystem/privateStore.js";
+import { phaseOneWire } from "../wire/revision.js";
 import {
   DURABLE_RFQ_LIFECYCLE_STORE_VERSION,
   durableRfqLifecycleRecordViolation,
@@ -220,8 +221,7 @@ export async function createFsDurableRfqLifecycleStore<TSignature = unknown>(
 /** Run at startup and periodically for one role. Only the successful writer counts an ending. */
 export async function sweepOverdueRfqTalks(options: FsDurableRfqLifecycleStoreOptions, nowMs = Date.now) {
   const { recordsDir, readByHash, store, role } = await openStore(options);
-  let ended = 0;
-  let unreadable = 0;
+  let ended = 0, unreadable = 0;
   for (const name of await readdir(recordsDir)) {
     if (!/^[0-9a-f]{64}\.json$/.test(name)) continue;
     try {
@@ -686,7 +686,7 @@ async function openStore<TSignature>(options: FsDurableRfqLifecycleStoreOptions)
         if (retryAfterReclaim) throw new DacsError("RFQ filesystem record lock timed out");
         const reclaimed = await reclaimLockIfSafe(path);
         if (performance.now() >= deadline) {
-          if (!reclaimed) throw new DacsError("RFQ filesystem record lock timed out");
+          if (!phaseOneWire || !reclaimed) throw new DacsError("RFQ filesystem record lock timed out");
           retryAfterReclaim = true;
           continue;
         }

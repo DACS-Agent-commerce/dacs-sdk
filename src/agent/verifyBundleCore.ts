@@ -1,3 +1,4 @@
+import { phaseOneWire } from "../wire/revision.js";
 import { types as nodeTypes } from "node:util";
 
 import { contentHash, stripSignature } from "../canonical/index.js";
@@ -27,7 +28,7 @@ import type {
   AnyAttestationBundle,
   AttestationRef,
   BundleParty,
-  ListingPin,
+  ListingDraft, ListingPin,
   CompositeVerificationRecord,
 } from "../artifacts/types.js";
 import {
@@ -36,7 +37,7 @@ import {
   isAttestationRef,
   isChainTxRef,
   isCompositeVerificationRecord,
-  hasListingDraftShape,
+  hasListingDraftShape, isListingDraft,
   isRatingRecord,
   isSettlementEvidence,
 } from "../artifacts/validators.js";
@@ -797,9 +798,11 @@ async function authenticateAgreementReference(
 }
 
 /** DACS-1 §6.3.4 bundles pin the unsigned normative Listing scope. */
+function isListingScope(scope: unknown): scope is ListingDraft {
+  return phaseOneWire ? hasListingDraftShape(scope) : isListingDraft(scope);
+}
 function isNormativeListingScope(v: Record<string, unknown>): boolean {
-  const scope = stripSignature(v);
-  return hasListingDraftShape(scope);
+  return isListingScope(stripSignature(v));
 }
 
 function isAgreementCommitPhase(kind: string): boolean {
@@ -1334,11 +1337,8 @@ export async function verifyBundleCore(
       prefetchedNormativeListing,
     );
     if (earlyListingCheck.verdict === "ok" && prefetchedNormativeListing) {
-      const scope = stripSignature(prefetchedNormativeListing) as Record<
-        string,
-        unknown
-      >;
-      const publisher = hasListingDraftShape(scope)
+      const scope = stripSignature(prefetchedNormativeListing) as Record<string, unknown>;
+      const publisher = isListingScope(scope)
         ? scope.seller.identity.presentedBy
         : null;
       earlyListingCheck = attachSignatureCheck(
@@ -1352,7 +1352,7 @@ export async function verifyBundleCore(
       );
       const containsAlternative =
         earlyListingCheck.verdict === "ok" &&
-        hasListingDraftShape(scope) &&
+        isListingScope(scope) &&
         scope.pipeline.some((phase) => phase.kind === "pay-alternative");
       if (containsAlternative) {
         let aprDecision: AlternativePaymentBundleVerificationResult = {
@@ -1652,7 +1652,7 @@ export async function verifyBundleCore(
     }
     if (listingCheck.verdict === "ok" && listing) {
       const listingScope = stripSignature(listing) as Record<string, unknown>;
-      const publisher = hasListingDraftShape(listingScope)
+      const publisher = isListingScope(listingScope)
         ? listingScope.seller.identity.presentedBy
         : null;
       listingCheck = attachSignatureCheck(

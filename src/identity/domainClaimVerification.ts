@@ -138,7 +138,7 @@ export interface VerifyDemosGcrDomainDeps
   /** Authenticated recipe default; this verifier only narrows the window. */
   recipeDefaultMaxAgeSec: number;
   evaluatedAt: number;
-  /** Optional canonical `domain:<host>` claim to verify in a multi-claim bundle. */
+  /** Optional canonical `domain:<host>` claim to verify in a multi-claim bundle. Refused with the `semantic-claim-set` scope. */
   selectedClaim?: string;
   /**
    * Authenticate the native transaction, finalized block, record, writer and
@@ -510,12 +510,19 @@ async function readAuthenticatedDomainClaimsForSelection(
       );
     }
     semanticPresentedBy = presented.semanticClaims[0];
-    presentationPolicyViolation = presented.policyViolation;
+    // The claims that carry presentedBy follow the same profile as the selected claim.
+    const carried = hasSelection
+      ? deriveSemanticDomainClaims(
+          originalRefs.filter((ref) => semanticDomainClaimOf(ref) === semanticPresentedBy),
+          authentication.profile,
+        )
+      : derived;
+    presentationPolicyViolation = presented.policyViolation ??
+      (carried.ok ? carried.policyViolation : undefined);
     if (
       semanticPresentedBy === undefined ||
-      (hasSelection
-        ? !originalRefs.some((ref) => semanticDomainClaimOf(ref) === semanticPresentedBy)
-        : !derived.semanticClaims.includes(semanticPresentedBy))
+      !carried.ok ||
+      !carried.semanticClaims.includes(semanticPresentedBy)
     ) {
       return result(
         "fail",
@@ -722,13 +729,22 @@ export async function verifyDemosGcrDomainClaims(
     );
   }
   const hasSelection = deps.selectedClaim !== undefined;
+  const wholeSet = deps.evaluationScope === "semantic-claim-set";
   const base = await readAuthenticatedDomainClaimsForSelection(
     artifact,
     deps,
-    deps.evaluationScope === "semantic-claim-set" ? undefined : deps.selectedClaim,
+    wholeSet ? undefined : deps.selectedClaim,
   );
   if (base.verdict !== "pass") return withData(base);
-  if (deps.evaluationScope === "semantic-claim-set") return withData(base);
+  if (wholeSet && hasSelection) {
+    return sourceResult(
+      base,
+      "error",
+      "source-malformed",
+      "selectedClaim cannot be combined with the semantic-claim-set scope",
+    );
+  }
+  if (wholeSet) return withData(base);
   let selectedClaim: string;
   if (hasSelection) {
     if (

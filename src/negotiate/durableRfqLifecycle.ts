@@ -1,3 +1,4 @@
+import { phaseOneWire } from "../wire/revision.js";
 import { types as nodeTypes } from "node:util";
 
 import type {
@@ -434,12 +435,12 @@ function unconfirmed(
 }
 
 /**
- * The last moment at which the next step is on time. The time starts when the
- * last message was saved, and again when a message of ours is first sent. The
- * seller's signature on the Agreement has the time that starts with the accept.
+ * Ordinary talks count from the last saved turn. Phase 1 also accounts for
+ * queued messages and the buyer’s last read while waiting for the seller.
  */
 function deadlineOf(record: Readonly<DurableRfqLifecycleRecord>): number {
   const { session, outbox, agreement } = record;
+  if (!phaseOneWire) return session.awaitingSince + session.timeoutMs;
   const { answer, stop } = unconfirmed(record);
   const sent = stop ?? answer;
   const since = Math.max(session.awaitingSince, sent === undefined ? 0 : outbox[sent.index]!.queuedAt);
@@ -948,9 +949,9 @@ export function durableRfqLifecycleRecordViolation<TSignature = unknown>(
     }
     packetIds.add(packet.packetId);
   }
-  // A refused message ends nothing; a refused packet of the Agreement does.
+  // Only Phase 1 can continue after a refused turn.
   const rejectedOutbox = record.outbox.filter(
-    (entry) => entry.state === "rejected" && entry.packet.kind !== "turn",
+    (entry) => entry.state === "rejected" && (!phaseOneWire || entry.packet.kind !== "turn"),
   );
   if (
     (record.failure?.class === "transport" &&
@@ -1326,7 +1327,7 @@ function outcome(record: Readonly<DurableRfqLifecycleRecord>, sentence: string):
 }
 
 function failureReason(failure: DurableRfqLifecycleFailure): string {
-  return failure.class === "transport" ? DELIVERY_REFUSED : failure.reason;
+  return phaseOneWire && failure.class === "transport" ? DELIVERY_REFUSED : failure.reason;
 }
 
 function captureTransportResult(
@@ -1334,6 +1335,7 @@ function captureTransportResult(
   allowAbsent: boolean,
 ): RfqLifecycleTransportResult {
   const malformed = () => new DacsError("RFQ lifecycle transport result is malformed");
+  if (!phaseOneWire) value = snapshot(value, "RFQ lifecycle transport result");
   if (!isRecord(value) || nodeTypes.isProxy(value)) throw malformed();
   const prototype = Object.getPrototypeOf(value);
   if (prototype !== Object.prototype && prototype !== null) throw malformed();
@@ -1349,7 +1351,11 @@ function captureTransportResult(
   }
   if (count !== 2 || (disposition !== "rejected" && disposition !== "indeterminate")) throw malformed();
   const reason = field("reason");
-  // Only inspect short diagnostics. Neither the record nor the caller needs the transport's text.
+  if (!phaseOneWire) {
+    if (!isNonEmptyCanonical(reason)) throw malformed();
+    return { disposition, reason };
+  }
+  // Phase 1 keeps a fixed sentence and inspects only short diagnostics.
   if (typeof reason !== "string" ||
       (reason.length <= 512 && !isNonEmptyCanonical(snapshot(reason, "RFQ transport reason")))) {
     throw malformed();
@@ -1568,14 +1574,6 @@ function refused<TSignature>(
   return { status, code, sentence, reason, ...more };
 }
 
-function transportState(
-  result: Exclude<RfqLifecycleTransportResult, { disposition: "absent" }>,
-): RfqLifecycleOutboxState {
-  return result.disposition === "acknowledged"
-    ? "acknowledged"
-    : result.disposition;
-}
-
 function packetReason(
   result: Exclude<RfqLifecycleTransportResult, { disposition: "absent" }>,
 ): string | undefined {
@@ -1687,16 +1685,15 @@ function trustedNow(nowMs: () => number): number {
 }
 
 /**
- * The saved talk and the time of this step, which is never earlier than the
- * last saved time. A talk whose time is over is ended and saved first. The
- * buyer's wait for the seller's signature on the Agreement ends the same way:
- * the talk stays accepted with the buyer's signature, and `failure` ends it.
+ * Check the deadline on turns, explicit sweeps and Phase 1 reads. A timed-out
+ * buyer with a saved signature keeps the accepted talk and records a failure.
  */
 export async function readCurrentRfq<TSignature>(
   load: () => Promise<DurableRfqRecordLoad<TSignature>>,
   write: (prior: Readonly<DurableRfqLifecycleRecord<TSignature>>, next: DurableRfqLifecycleRecord<TSignature>) =>
     Promise<DurableRfqRecordWrite<TSignature>> | DurableRfqRecordWrite<TSignature>,
   nowMs: () => number,
+  checkTimeout = true,
 ): Promise<
   | (Extract<DurableRfqRecordLoad<TSignature>, { status: "ok" }> & { now: number; ended: boolean })
   | Exclude<DurableRfqRecordLoad<TSignature>, { status: "ok" }>
@@ -1714,7 +1711,7 @@ export async function readCurrentRfq<TSignature>(
         reason: cause instanceof DacsError ? cause.message : "RFQ clock failed",
       };
     }
-    const closed = record.agreement?.finalized !== undefined || record.failure !== undefined
+    const closed = (!phaseOneWire && !checkTimeout) || record.agreement?.finalized !== undefined || record.failure !== undefined
       ? record.session
       : closeIfOverdue(record.session, now, deadlineOf(record));
     if (closed === record.session) return { ...loaded, now, ended: false };
@@ -1948,13 +1945,11 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
     };
   }
 
-  function current(jobId: string) {
-    return readCurrentRfq<TSignature>(
-      () => load(jobId),
-      (prior, next) => compareAndSwap(jobId, prior.revision, next),
-      nowMs,
-    );
+  function current(jobId: string, checkTimeout: boolean = phaseOneWire) {
+    return readCurrentRfq<TSignature>(() => load(jobId),
+      (prior, next) => compareAndSwap(jobId, prior.revision, next), nowMs, checkTimeout);
   }
+  const inspect = phaseOneWire ? current : load;
 
   async function updateOutbox(
     jobId: string,
@@ -1990,11 +1985,11 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       }
       const own = ownMessage(loaded.record, index);
       // With both signatures saved a refused packet ends nothing: what became of it is asked again later.
-      const settled = own === null && loaded.record.agreement?.finalized !== undefined;
+      const settled = phaseOneWire && own === null && loaded.record.agreement?.finalized !== undefined;
       const answered = settled && reported.disposition === "rejected"
         ? { disposition: "indeterminate" as const, reason: DELIVERY_UNCONFIRMED }
         : reported;
-      const result = answered.disposition !== "acknowledged" &&
+      const result = phaseOneWire && answered.disposition !== "acknowledged" &&
         (answered.reason === DELIVERY_REFUSED || answered.reason === DELIVERY_UNCONFIRMED)
         ? { ...answered, reason: outcome(loaded.record, answered.reason) }
         : answered;
@@ -2006,14 +2001,14 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
         return refused(code, "rejected", { record: loaded.record });
       }
       // The seller's own stop ends its talk, also when the other side refuses the message.
-      const stops = role === "seller" && own?.message.type === "abort" && result.disposition === "rejected";
+      const stops = phaseOneWire && role === "seller" && own?.message.type === "abort" && result.disposition === "rejected";
       const confirmed = own !== null && code === null && (stops || result.disposition === "acknowledged")
         ? confirmation(loaded.record, own, observedAt)
         : null;
       const outbox = structuredClone(loaded.record.outbox);
       outbox[index] = {
         ...outbox[index]!,
-        state: transportState(result),
+        state: result.disposition,
         attempts: outbox[index]!.attempts + 1,
         updatedAt: observedAt,
         ...(packetReason(result) === undefined
@@ -2027,7 +2022,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
         nextRecord(loaded.record, observedAt, {
           ...confirmed,
           outbox,
-          ...(result.disposition === "rejected" && own === null
+          ...(result.disposition === "rejected" && (!phaseOneWire || own === null)
             ? {
                 failure: {
                   failureVersion: "1" as const,
@@ -2043,10 +2038,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       if (written.status === "stale") continue;
       if (written.status === "written") {
         return {
-          status:
-            result.disposition === "acknowledged"
-              ? "ready"
-              : result.disposition,
+          status: result.disposition === "acknowledged" ? "ready" : result.disposition,
           ...(result.disposition === "acknowledged" ? {} : { reason: result.reason }),
           record: written.record,
         } as DurableRfqLifecycleResult<TSignature>;
@@ -2180,10 +2172,11 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
     } catch {
       return { status: "rejected", reason: "RFQ turn body is malformed" };
     }
-    const loaded = await current(jobId);
+    const loaded = await current(jobId, true);
     if (loaded.status !== "ok") return loadFailure(loaded);
     const { record, now } = loaded;
     const { session } = record;
+    if (!phaseOneWire && record.failure) return { status: "rejected", reason: record.failure.reason, record };
     if (record.proposalPending || record.failure?.class === "proposal") return proposalResult(record);
     if (session.status === "timed-out") {
       return refused("negotiation.turn_late", "rejected", { record });
@@ -2653,7 +2646,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
           };
         }
         if (created.status === "created") return { status: "ready", record: created.record };
-        const saved = await current(record.jobId);
+        const saved = await inspect(record.jobId);
         return saved.status === "ok" ? { status: "duplicate", record: saved.record } : loadFailure(saved);
       }
       if (created.status === "unsupported") {
@@ -2697,7 +2690,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       if (typeof policy !== "function" || nodeTypes.isProxy(policy)) {
         return { status: "rejected", reason: "RFQ response policy is unsafe" };
       }
-      const loaded = await current(jobId);
+      const loaded = await inspect(jobId);
       if (loaded.status !== "ok") return loadFailure(loaded);
       let decision: RfqLifecyclePolicyDecision;
       try {
@@ -2734,7 +2727,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
         };
       }
       for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
-        const loaded = await current(packet.jobId);
+        const loaded = await current(packet.jobId, phaseOneWire || packet.kind === "turn");
         if (loaded.status !== "ok") return provenAnswer(loadFailure(loaded));
         const { record, now: receivedAt } = loaded;
         if (
@@ -2748,7 +2741,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
           return { status: "duplicate", record };
         }
         if (record.failure?.class === "proposal") return proposalResult(record);
-        if (record.failure?.class === "transport") {
+        if (record.failure && (!phaseOneWire || record.failure.class === "transport")) {
           return { status: "rejected", reason: failureReason(record.failure), record };
         }
         const result =
@@ -2762,7 +2755,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       return { status: "conflict", reason: "RFQ receive CAS retry limit reached" };
     },
     async resumeOutbox(jobId) {
-      const loaded = await current(jobId);
+      const loaded = await inspect(jobId);
       if (loaded.status !== "ok") return loadFailure(loaded);
       const { record } = loaded;
       if (record.proposalPending || record.failure?.class === "proposal") return proposalResult(record);
@@ -2880,9 +2873,9 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       if (staged.status !== "ready") return staged;
       return publishPacket(packet);
     },
-    async getStatus(jobId) {
+    getStatus: phaseOneWire ? async (jobId) => {
       const loaded = await current(jobId);
       return loaded.status === "ok" ? { status: "ok", record: loaded.record } : loaded;
-    },
+    } : load,
   };
 }

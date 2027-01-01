@@ -2,6 +2,7 @@ import { isNfc, tryNormalizeNfc } from "../canonical/combining.js";
 import { MAX_NESTING_DEPTH } from "../canonical/jcs.js";
 import { retainedNfc } from "../canonical/retainedNfc.js";
 import { activeRig } from "../internal/rig-context.js";
+import { phaseOneWire } from "../wire/revision.js";
 import { types as nodeTypes } from "node:util";
 
 import type {
@@ -949,9 +950,18 @@ export function hasListingDraftShape(v: unknown): v is ListingDraft {
   return isObj(v) && !("signature" in v) && isListingBody(v, true, true);
 }
 
-/** Unsigned DACS-1 §6.3.4 publication input within the size limit; legacy shapes are refused. */
+/**
+ * Unsigned DACS-1 §6.3.4 publication input; legacy shapes are refused. Phase 1 also refuses a draft over the size limit or
+ * without a canonical form. TP-1 leaves both to the reader of the signed Listing.
+ */
 export function isListingDraft(v: unknown): v is ListingDraft {
-  return hasListingDraftShape(v) && oversizedListingOctets(v) === null;
+  if (!hasListingDraftShape(v)) return false;
+  if (!phaseOneWire) return true;
+  try {
+    return unsignedListingOctets(v) <= LISTING_SIZE_LIMIT_OCTETS;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -993,7 +1003,9 @@ export function listingEnvelopeShapeRefusal(
 export function listingEnvelopeRefusal(v: unknown): ReturnType<typeof listingEnvelopeShapeRefusal> {
   if (!isObj(v)) return "schema-invalid";
   const refusal = listingEnvelopeShapeRefusal(v);
-  if (refusal) return refusal;
+  if (refusal && phaseOneWire) return refusal;
+  // TP-1 names no other reason. It leaves the length of the value to the signature verifier: its byte cap covers only the body.
+  if (refusal && refusal !== "listing-signature-too-large") return "schema-invalid";
   try {
     return unsignedListingOctets(v) <= LISTING_SIZE_LIMIT_OCTETS ? null : "schema-invalid";
   } catch {

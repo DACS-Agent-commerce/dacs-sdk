@@ -5,6 +5,7 @@ import {
   parseCanonicalClaimReference,
   sameCanonicalClaimIdentity,
 } from "@kynesyslabs/dacs/identity";
+import { PLACEHOLDER_SIGNATURE_VALUE } from "@kynesyslabs/dacs/ingress/v1";
 import { isCanonicalJobId } from "@kynesyslabs/dacs/negotiate";
 import type BetterSqlite3 from "better-sqlite3";
 
@@ -563,7 +564,7 @@ function maximumOutboxAcknowledgedRecord(value: Readonly<StoredOutbox>): StoredO
         disposition: "rejected",
         reasonCode: "z".repeat(80),
       },
-      signature: "A".repeat(86),
+      signature: PLACEHOLDER_SIGNATURE_VALUE,
     },
     authenticationHash: maximumHash,
     identityEvidenceHash: maximumHash,
