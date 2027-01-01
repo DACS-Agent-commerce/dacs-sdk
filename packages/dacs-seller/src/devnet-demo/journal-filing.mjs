@@ -3,7 +3,7 @@
 import { createRequire } from 'node:module';
 import { isDeepStrictEqual as same } from 'node:util';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
-import { EXECUTION_WINDOW_BLOCKS, windowVersion } from '@kynesyslabs/dacs/substrate';
+import { EXECUTION_WINDOW_BLOCKS, savedWindowBuild } from '@kynesyslabs/dacs/substrate';
 import { DACS_SELLER_HTTP_PATHS as paths } from '@kynesyslabs/dacs/wire';
 import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
@@ -156,7 +156,7 @@ function collect(group, { kinds, expected, seller }, { native, artifacts, operat
       if (unsent) {
         const { closingBlock: block } = own.find(line => line.operationId === operation && line.neverRuns === true && line.outcome === 'released'
           && line.approvalHash === ledger && line.referenceBlock === content.reference_block && signedContentDebitOs(content, line.request) !== null);
-        check(!source && height(block.number) && hash(block.hash) && windowVersion(block.build.split(' ')[0])
+        check(!source && height(block.number) && hash(block.hash) && savedWindowBuild(block.build.split(' ')[0])
           && block.number >= reference + EXECUTION_WINDOW_BLOCKS
           && same(prior.transaction.content.data, content.data) && prior.transaction.content.nonce === content.nonce);
       } else if (id !== row.hash) check(fullWindowEnd(intent, reference));

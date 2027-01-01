@@ -1,6 +1,21 @@
+import { normalizeDemosNativeAddress } from '@kynesyslabs/dacs/rails';
+import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
+import { StorageWriteFateError } from '@kynesyslabs/dacs/substrate';
+import { claimForAddress } from '../dacs/demos-claims.mjs';
+
+// A transfer names no order. One to this seller, whoever sent it, can be this order's payment when it moves the exact price or an amount
+// nobody can read, and no other order has settled it. The buyer's own transfers are also judged by checkUnpaidHistory, for every amount.
+export async function mayPayOrder(unpaid, hash, blockNumber, body) {
+  const { type, to, from, from_ed25519_address: payer = from, amount, data } = body?.content ?? {}, sent = data?.[1]?.args;
+  if (body?.hash !== hash || body.blockNumber !== blockNumber || typeof type !== 'string' || typeof to !== 'string') throw new StorageWriteFateError(`transaction ${hash} cannot be read`);
+  if (type === 'storageProgram' || ![to, sent?.[0]].some(at => typeof at === 'string' && '0x' + normalizeDemosNativeAddress(at) === unpaid.payee)) return false;
+  const moved = readNativeSendAmount(amount, sent?.[1]);
+  return (moved.status !== 'readable' || moved.amountOs === unpaid.amountOs) && !await paidElsewhere(unpaid, { hash, blockNumber }, claimForAddress(payer));
+}
+
 // Every excluded transfer needs the other order's verified settlement, whatever the price.
-async function paidElsewhere(unpaid, used) {
-  const payment = unpaid.paymentFor?.(used);
+async function paidElsewhere(unpaid, used, payer) {
+  const payment = unpaid.paymentFor?.(used, payer);
   if (!payment || payment.jobId === unpaid.jobId || payment.txHash !== used.hash
     || payment.answer.state !== 'completed' || payment.answer.outcome.status !== 200) return false;
   if (payment.settlementId !== 'demos:' + used.hash) return false;
