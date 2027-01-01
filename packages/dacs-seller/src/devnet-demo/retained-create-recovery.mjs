@@ -2,6 +2,7 @@
 // under its own recovery id that also consults the operations the signed CREATE belongs to. The wallet's transport alone decides,
 // under its own lock, whether the bytes go out and how far apart; it keeps payment evidence to one resend.
 import { canonicalize, isCanonicalJobId, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { EXECUTION_WINDOW_BLOCKS } from '@kynesyslabs/dacs/substrate';
 import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { commitmentKey, commitmentWindow } from './commitment-window.mjs';
 import { isHostClosed } from '../host-effect-gate.mjs';
@@ -31,14 +32,59 @@ export const replacementIdOf = (hash) => `${REPLACEMENT_ROOT}${hash}`;
 /** The operation of the publication `key`'s CREATE, by its row's `supersedes`; a replacement also consults the publication's own. */
 export const operationOf = (key, supersedes) => (supersedes ? { operationId: replacementIdOf(supersedes.hash), suspensionOf: [key] } : { operationId: key });
 
+/** Whether the wallet was given the publication `row`'s CREATE and never answered. The key may have signed it with nothing saved. Only a write
+ * whose key call no approval line records carries this mark: a Listing, and every write in manual mode. */
+export const unanswered = (row) => row?.requestState === 'entered' && row.stage === 'intent' && !row.hash && !row.signedTransaction;
+/** The row once the wallet's request has a known end. */
+export function answered(row) {
+  const rest = { ...row };
+  delete rest.requestState;
+  delete rest.unansweredBlock;
+  return rest;
+}
+/** Whether, after a wallet request without success, the key may have signed with nothing saved: the `approval` hold says that its key was
+ * reached, or the request was `entered` and the hold does not say that it was not. `saved` reads whether a signature is recorded, which then
+ * decides instead; when it cannot be read the question stays open. */
+export async function keyMayHaveSigned(approval, entered, saved) {
+  const reached = approval?.keyReached?.();
+  if (reached === false || (!entered && reached !== true)) return false;
+  try { return !await saved(); } catch { return true; }
+}
+/** The answer for such a CREATE while its end is not proven. */
+export const unansweredHold = ({ input, transaction }) => ({ status: 'indeterminate', noResend: true,
+  reason: `the wallet did not answer for ${input.artifactKind} ${input.logicalAddress} at account number ${transaction.content.nonce}, so a signed transaction may exist. It is held and nothing is signed again until the chain proves that it can never run` });
+/** Frees each unanswered CREATE with no saved signature whose end `prove` shows, the proof of a line whose key was asked (never-signed-line.mjs):
+ * a closing block saved now, and later its whole window read with the account number still unused. The caller holds the wallet's publication
+ * locks and the lock of `heldKey`. Whatever is not proven stays held. */
+export async function endUnanswered({ journal, owner, snapshot, prove, heldKey }) {
+  const { walletRows, addresses } = await snapshot();
+  for (const [key, { input } = {}] of walletRows.filter(([, row]) => unanswered(row))) {
+    const review = async () => {
+      const row = await journal.get(key);
+      if (!unanswered(row) || addresses.has(input.logicalAddress)) return;
+      const { from, nonce, data } = row.transaction.content, closingBlock = row.unansweredBlock ?? null;
+      if (from !== owner) return;
+      // The block the key was given is not known. It was at most the head of the chain, so the window starts at the closing block read here.
+      const end = await prove({ operationId: operationOf(key, row.supersedes).operationId, reservationId: key, walletAsked: true, closingBlock, referenceBlock: -EXECUTION_WINDOW_BLOCKS,
+        request: { content: { wallet: owner, nonce, exactCreate: canonicalize(data[1]), artifactKind: input.artifactKind } } });
+      if (end?.closingBlock) await journal.put(key, { ...row, unansweredBlock: end.closingBlock });
+      else if (closingBlock && end?.outcome === 'released' && end.reason === 'never-executed' && !end.numberUsed) await journal.put(key, answered(row));
+    };
+    // A failed check proves nothing, so the CREATE stays held for the next one.
+    try { await (key === heldKey ? review() : journal.withWalletLock(key, review)); } catch { /* still held */ }
+  }
+}
+
 /** What a caller's second record says of the wallet's request: it was never asked, or the record does not say whether it was. */
-export const NEVER_ASKED = 'never asked', NOT_SAID = 'not said';
+export const NEVER_ASKED = 'never asked', NOT_SAID = 'not said', UNANSWERED = 'unanswered';
 // The stages of a publication row whose approval or wallet answer ended the request without a signature.
 const ENDED_UNSIGNED = new Set(['closing', 'unsigned', 'denied']);
 /** A replacement begins after the row of its predecessor. For the same CREATE, an earlier wallet request remains possible
  * through later approval outcomes. An intent without a mark also leaves the question open, including on older rows. */
 export function askedOf(row, supersedes) {
+  // The mark of an unanswered request belongs to the row's own CREATE, not to the one that replaces it after its proven end.
   if (row && supersedes && row.supersedes?.hash !== supersedes.hash) return NEVER_ASKED;
+  if (unanswered(row)) return UNANSWERED;
   if (row?.asked === true) return NOT_SAID;
   return ENDED_UNSIGNED.has(row?.stage) ? NEVER_ASKED : NOT_SAID;
 }
