@@ -27,6 +27,7 @@ const DID = /^did:demos:agent:[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const INPUT_KEYS = ['buyer', 'generatedAt', 'jobId', 'payoutBindings', 'selectedRail', 'seller', 'verifiedListing'];
 export const RFQ_INPUT_KEYS = Object.freeze(INPUT_KEYS.filter(key => key !== 'generatedAt'));
+const strictScope = (operation, listing) => operation.terms.protocol?.partyCheck === 'two-sided' || listing?.pricing?.kind === 'negotiable';
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 /** True when `v` is a plain object whose own keys are exactly `keys`. */
 export const exactKeys = (v, keys) => isPlain(v) && canonicalize(Object.keys(v).sort()) === canonicalize([...keys].sort());
@@ -84,7 +85,7 @@ export function agreementChallengeScope({ operation, buyer, listing, generatedAt
       || ['price', 'agreementHash', 'generatedAt'].some(key => Object.hasOwn(t, key))) throw new TypeError('invalid unpriced purchase scope');
     return scope;
   }
-  if (!isPlain(t.price) || !Number.isSafeInteger(generatedAt)) throw new TypeError('invalid fixed purchase scope');
+  if (t.protocol.partyCheck === 'two-sided' && (!isPlain(t.price) || !Number.isSafeInteger(generatedAt))) throw new TypeError('invalid fixed purchase scope');
   return { ...scope, price: structuredClone(t.price), generatedAt };
 }
 
@@ -95,7 +96,11 @@ export function agreementContextScope({ operation, buyerBundle, listing, generat
 }
 
 /** The context scope as the seller's route takes it: without the local account and operation ids. Throws TypeError when either is not text. */
-export function contextWireScope(scope, kind = 'fixed') {
+export function contextWireScope(scope, kind = 'fixed', twoSided = false) {
+  if (kind === 'fixed' && !twoSided) {
+    if (typeof scope?.account !== 'string' || typeof scope.operation !== 'string') throw new TypeError('the context scope has no local account and operation ids');
+    return Object.fromEntries(WIRE_SCOPE_KEYS.map(key => [key, scope[key]]));
+  }
   const fields = kind === 'rfq' ? RFQ_WIRE_SCOPE_KEYS : WIRE_SCOPE_KEYS;
   if (!exactKeys(scope, [...fields, 'account', 'operation']) || typeof scope.account !== 'string' || typeof scope.operation !== 'string'
     || (kind !== 'rfq' && (kind !== 'fixed' || !isPlain(scope.price) || !Number.isSafeInteger(scope.generatedAt)))) throw new TypeError('invalid local context scope');
@@ -147,13 +152,18 @@ export async function resolveAgreementContext(config, { operation, listing, buye
   if (buyerBundle?.presentedBy !== claimForAddress(operation.terms.buyer.wallet)) return held('rejected', 'CONTEXT_SCOPE_MISMATCH: buyer bundle is not the purchase wallet identity');
   let scope;
   try { scope = agreementContextScope({ operation, buyerBundle, listing, generatedAt }); }
-  catch { return held('rejected', 'CONTEXT_SCOPE_MISMATCH: invalid purchase terms'); }
+  catch (error) {
+    if (!strictScope(operation, listing)) throw error;
+    return held('rejected', 'CONTEXT_SCOPE_MISMATCH: invalid purchase terms');
+  }
   const kind = listing?.pricing?.kind === 'negotiable' ? 'rfq' : 'fixed';
+  const twoSided = operation.terms.protocol.partyCheck === 'two-sided';
   const request = structuredClone({ scope, buyerIdentityBundle: buyerBundle });
   let answer;
   try {
     answer = await (sendContextBody
-      ? config.resolve(request, { ...(kind === 'rfq' ? { kind } : {}), sendContext: () => sendContextBody({ scope: contextWireScope(scope, kind), buyerIdentityBundle: buyerBundle }) })
+      ? config.resolve(request, { ...(kind === 'rfq' ? { kind } : {}), ...(twoSided ? { twoSided } : {}),
+          sendContext: () => sendContextBody({ scope: contextWireScope(scope, kind, twoSided), buyerIdentityBundle: buyerBundle }) })
       : config.resolve(request));
   } catch (error) {
     if (sendContextBody && !contextRefusals.has(error)) throw error;
@@ -176,7 +186,10 @@ export function captureAuthenticatedAgreementContextAnswer(answer, { operation, 
   if (buyerBundle?.presentedBy !== claimForAddress(operation.terms.buyer.wallet)) return held('rejected', 'CONTEXT_SCOPE_MISMATCH: buyer bundle is not the purchase wallet identity');
   let scope;
   try { scope = { ...agreementChallengeScope({ operation, buyer: buyerBundle.presentedBy, listing, generatedAt }), buyerBundleHash: identityBundleHash(buyerBundle) }; }
-  catch { return held('rejected', 'CONTEXT_SCOPE_MISMATCH: invalid purchase terms'); }
+  catch (error) {
+    if (!strictScope(operation, listing)) throw error;
+    return held('rejected', 'CONTEXT_SCOPE_MISMATCH: invalid purchase terms');
+  }
   try { return captureAnswer(answer, { scope, listing, buyerBundle, authority }); }
   catch { return held('indeterminate', 'CONTEXT_PROVIDER_FAILED: unreadable answer'); }
 }

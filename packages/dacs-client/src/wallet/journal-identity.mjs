@@ -3,7 +3,7 @@
 const registrations = new WeakMap();
 const handles = new WeakMap();
 const walletBindings = new WeakMap();
-/** The `{ holder, holderState(saved) }` of each such handle: the handle as a purchase saves it, and what became of a saved one. */
+/** Original holder, holderState, peers and usage for each durable journal handle. */
 export const journalHolders = new WeakMap();
 export const journalDomains = new WeakMap();
 export const domainReaders = new WeakMap();

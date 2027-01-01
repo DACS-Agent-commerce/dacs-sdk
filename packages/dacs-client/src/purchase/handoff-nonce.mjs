@@ -1,7 +1,9 @@
 import { isHostStopRefusal } from '../host-stop.mjs';
 
 // Only the saved number or a higher one can answer a question about this payment handoff.
-export async function readHandoffNonce(chain, wallet, { nonceFence }) {
+export async function readHandoffNonce(chain, wallet, coords) {
+  if (!coords) return { reason: 'The saved payment is missing from the purchase database. The payment remains unresolved. Do not pay again.' };
+  const { nonceFence } = coords;
   let nonce;
   try { nonce = await chain.getAddressNonce(wallet); }
   catch (error) {

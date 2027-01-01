@@ -24,8 +24,10 @@
   "type": "module",
   "files": [
     "src/dacs/payment-inclusion.mjs",
+    "src/wallet/payment-proof-lane.mjs",
     "src/dacs/wallet-release-decision.mjs",
     "src/dacs/wallet-release-reader.mjs",
+    "src/wallet/payment-time.mjs",
     "src/buyer-funding.mjs", "src/client-errors.mjs", "src/host-stop.mjs",
     "src/host/local-account.mjs", "src/host/purchase-challenges.mjs", "src/host/purchase-ops.mjs",
     "src/host/enrollment-proof.mjs", "src/host/verified-enrollment-reader.mjs",

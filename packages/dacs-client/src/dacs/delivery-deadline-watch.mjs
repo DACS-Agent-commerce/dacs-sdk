@@ -1,5 +1,6 @@
 import { PAY_DEM_UNCONFIRMED_AFTER_DEADLINE } from '@kynesyslabs/dacs';
 import { purchaseStore } from '../seams/purchase-store-not-wired.mjs';
+import { publicPurchase } from '../util/public-purchase.mjs';
 import { usesNativeAgreementPayment } from './native-agreement-payment-consumer.mjs';
 
 export const DELIVERY_DEADLINE_SWEEP_MS = 5 * 60 * 1000;
@@ -98,7 +99,7 @@ export function createDeliveryDeadlineWatch({ db, ops, coordinates, enabled = fa
       try {
         const operation = ops.get(row.account_id, row.id);
         if (eligible(operation) && !verifiedDelivery(operation.state.protocol) && !operation.state.protocol.deliveryDeadline?.overdue) {
-          await checkDelivery(operation, { shouldSave: () => !stopped });
+          await checkDelivery(publicPurchase(operation), { shouldSave: () => !stopped });
         }
       } catch {
         logger?.warn('delivery_deadline_purchase_check_failed', { operationId: row.id });
@@ -126,5 +127,5 @@ export function createDeliveryDeadlineWatch({ db, ops, coordinates, enabled = fa
     try { await Promise.race([running.catch(() => {}), new Promise((resolve) => { timeout = after(resolve, DELIVERY_DEADLINE_STOP_MS); })]); }
     finally { cancelAfter(timeout); }
   }
-  return { observe, sweep, start, stop, setDeliveryCheck: (check) => { checkDelivery = check; } };
+  return { observe: (...args) => publicPurchase(observe(...args)), sweep, start, stop, setDeliveryCheck: (check) => { checkDelivery = check; } };
 }

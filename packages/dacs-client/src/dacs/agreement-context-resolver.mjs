@@ -52,14 +52,14 @@ async function resolveFromSeller(request, route) {
   try {
     answer = await route.sendContext();
   } catch (error) {
-    return sellerFailure(error);
+    return sellerFailure(error, kind === 'rfq' || route.twoSided === true);
   }
   return checkedAnswer(answer, request.scope, wireScope, kind);
 }
 
 function assertRequest(request, route) {
   let wireScope, kind;
-  try { canonicalize(request); kind = route?.kind; wireScope = contextWireScope(request.scope, kind); } catch { /* refused below */ }
+  try { canonicalize(request); kind = route?.kind; wireScope = contextWireScope(request.scope, kind, route?.twoSided); } catch { /* refused below */ }
   if (!wireScope || !exactKeys(request, ['buyerIdentityBundle', 'scope']) || !isRecord(request.buyerIdentityBundle) || typeof route?.sendContext !== 'function') {
     throw refuse('agreement_context_request_invalid', 'the plan step\'s request or seller route is malformed');
   }
@@ -67,10 +67,10 @@ function assertRequest(request, route) {
 }
 
 // A refusal of the purchase's own (a host stop or a changed stored command) passes through unchanged.
-function sellerFailure(error) {
+function sellerFailure(error, twoSided) {
   if (error instanceof OperationError) throw error;
   if (error instanceof SellerRefusedError) {
-    const answer = refusalAnswer(error);
+    const answer = refusalAnswer(error, twoSided);
     if (answer) return answer;
     throw refuse('agreement_context_unavailable', 'the seller\'s refusal has no definite class', error);
   }

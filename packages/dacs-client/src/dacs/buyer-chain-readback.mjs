@@ -167,7 +167,7 @@ export function createBuyerChainReadback({ sourceCapability, now = () => Date.no
   // fresh: the payment-path gates never reuse; other callers may reuse this
   // purchase's own verified commitment for the short TTL. Only a verified
   // result is kept, keyed by every input including the exact projection bytes.
-  async function readCommitment({ agreement: rawAgreement, listing: rawListing, seller, signedProjection: offered, fresh = false }) {
+  async function readCommitment({ agreement: rawAgreement, listing: rawListing, seller, signedProjection: offered, fresh = false, twoSided }) {
     if (!isCanonicalJobId(rawAgreement?.jobId)) return untrusted('canonical JID-1 jobId required');
     const jobId = rawAgreement.jobId, address = finalityCommitmentAddress(jobId);
     // Damaged local bytes can change the cache key. Drop earlier scopes for this job too.
@@ -227,7 +227,7 @@ export function createBuyerChainReadback({ sourceCapability, now = () => Date.no
       if (!resolved) return localHold();
       immutable.delete(cacheKey);
       const reason = `commitment resume: ${error?.name ?? 'error'}: ${error?.message ?? error}`;
-      return { ...(commitmentContradicted(error, { receiptContradicted, recordContradicted: commitmentRecordContradicts(read.artifact, {agreement, listing, session}) })
+      return { ...(commitmentContradicted(error, { receiptContradicted, recordContradicted: commitmentRecordContradicts(read.artifact, {agreement, listing, session, twoSided}) })
         ? contradicted(reason) : withCause(held('indeterminate', reason), receiptCause)), address };
     }
   }

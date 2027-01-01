@@ -12,6 +12,17 @@ import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 
 export { checkCatalogObservation } from './listing-read-only.mjs';
 
+// The purchase id alone does not distinguish an ordinary recheck from a two-sided one.
+export function listingResultFields({ purchaseId, partyCheck }, anchored, listing, support, standard) {
+  const checked = partyCheck === 'two-sided', show = !checked || anchored;
+  return {
+    ...(checked && purchaseId && { standardReaderReason: standard.reason }),
+    validity: show ? listing.validity ?? null : null,
+    price: show ? support.price : null,
+    payee: show ? support.payee : null,
+  };
+}
+
 // The address a node answer names, or null when there is none that can be read.
 function readableOwner(owner) {
   try {
@@ -61,7 +72,7 @@ function rigRailResolution({ railRecord: { rail } }) {
 export function createListingVerifier({ directory, chain, now = () => Date.now(), cacheImmutable = false, observeBinding = null }) {
   const immutable=createImmutableReadbacks();
   async function verify(query) {
-    const { listingId, version, seller, purchaseId, fresh = false } = query;
+    const { listingId, version, seller, purchaseId, fresh = false } = query, twoSided = query.partyCheck === 'two-sided';
     if (!directory) throw new NotConfiguredError('DACS directory (DACS_DIRECTORY_ORIGIN)');
     if (!chain) throw new NotConfiguredError('Demos chain RPC (DACS_CHAIN_RPC_URL)');
     const checkedAt = now();
@@ -71,7 +82,7 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
     const refusedAtDirectory = (disposition, check) => ({ listingId, version, seller, transactable: false, eligibility: 'not-transactable', disposition, standardReaderInput: null, checks: [check] });
     let summary;
     try {
-      summary = await directory.findSummary({ listingId, version, seller });
+      summary = await directory.findSummary({ listingId, version, seller, ...(twoSided && { twoSided }) });
     } catch (error) {
       if (!DIRECTORY_CONTRACT_CODES.includes(error?.code)) throw error;
       return refusedAtDirectory('directory-row-invalid', { name: 'directory-row-contract', ok: false, detail: `${error.code}: ${error.message}` });
@@ -108,7 +119,8 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
     const ownerRead = onChain && readableOwner(readback.owner) !== null;
     add('chain-anchor-owner-is-seller', ownerMatches, ownerMatches || !onChain ? undefined : ownerRead ? 'anchor owner differs from the seller key' : 'the node named no anchor owner');
 
-    // From here on only the chain bytes are trusted, never directory bytes.
+    // Take the anchor verdict before adding the catalog and standard reader checks.
+    const anchored = checks.every((c) => c.ok);
     const listing = onChain ? readback.data : detail;
     const { observedAt, fresh: catalogFresh } = checkCatalogObservation(summary.catalogObservedAt, checkedAt);
     add('catalog-observation-fresh', catalogFresh, catalogFresh ? undefined : 'catalog observation older than 24h, in the future or missing; revocation absence cannot be established');
@@ -152,11 +164,9 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
       revocation: standard.revocation ?? null,
       transactable,
       // True once the node returned a whole listing with its owner. Without that, nothing here shows that the listing changed.
-      chainAnswered: ownerRead && isSignedListing(readback.data),
+      chainAnswered: ownerRead && isSignedListing(readback.data, { twoSided }),
       checks,
-      validity: listing.validity ?? null,
-      price: support.price,
-      payee: support.payee,
+      ...listingResultFields(query, anchored, listing, support, standard),
       listing: transactable ? listing : undefined,
       evidence: {
         directoryOrigin: directory.origin,

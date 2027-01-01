@@ -29,7 +29,8 @@ const ENTRY_MEMBERS = ['claim', 'profile', 'modules', 'evidence', 'revoked'];
 const PIN_MEMBERS = ['chainIdentity', 'publicKey'];
 const BLOCK_MEMBERS = ['height', 'blockHash'];
 const approvedProfile = () => Object.freeze({ id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION,
-  chainIdentity: networkIdentityRecord().chainIdentity, pinVersion: networkIdentityRecord().pinVersion });
+  chainIdentity: networkIdentityRecord().chainIdentity, pinVersion: networkIdentityRecord().pinVersion,
+  ...(TP1_PROFILE_REVISION === 'TP-1' ? {} : { recordWrites: TESTNET_PROFILE_TP1.recordWrites }) });
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const hasMembers = (value, members) => isObject(value) && Object.keys(value).length === members.length && members.every((member) => Object.hasOwn(value, member));

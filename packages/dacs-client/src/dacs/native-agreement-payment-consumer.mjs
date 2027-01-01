@@ -1,3 +1,5 @@
+import { setPaymentTime } from '../wallet/payment-time.mjs';
+import { nativePayloadDigest } from '../wallet/payload-helpers.mjs';
 import { sameIncludedFact } from '../util/purchase-readback-cache.mjs';
 import { createImmutableReadbacks } from '../util/immutable-readbacks.mjs';
 // Bounded consumer capability, not a new protocol/wallet profile. The normal
@@ -92,6 +94,10 @@ export function nativeAgreementPaymentConfig(value, { walletConfig, sellerSr2Com
   bindPaymentProof(sourceCapability.journal, ops, coordinates, journal);
   return { withWorkflow: (op, work) => paymentJournalLock(journal, workflowKey(op), work),
     withPaymentLane: (op, work) => paymentJournalLock(journal, laneKey(op), work), unresolved, assertReady, verifyAgreement,
+    async paymentTime(op, payload, payLeft) {
+      const digest = await nativePayloadDigest(payload.content);
+      return () => setPaymentTime(sourceCapability.journal, op.terms.buyer.wallet, digest, payLeft);
+    },
     async readLane(op, key) {
       if (key !== lane(op)) throw new OperationError('wallet_lane_mismatch', 'only this purchase wallet lane may be read');
       await assertReady(op); await verifyAgreement(op);
