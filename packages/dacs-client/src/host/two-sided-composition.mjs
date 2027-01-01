@@ -2,20 +2,21 @@ import { buyerRecordClaim } from '../wallet/buyer-record-create.mjs';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute, join } from 'node:path';
 import {
-  authenticateInCodeRecipeSnapshot, canonicalize, contentHash, createFsFencedSessionStore,
-  decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, ed25519Verify, fixedPriceAgreementLogicalAddress,
-  isCompositeVerificationRecord, partyVetCompositeAddress, publicKeyFromRaw, rebuildDemosSignedTransaction,
-  sha256Hex,
-} from "@kynesyslabs/dacs";
-import { expectedOwnWrite, nodeCanonicalJson, readStoredWrite } from "@kynesyslabs/dacs/evidence";
+  BASE_REQUIREMENT, authenticateInCodeRecipeSnapshot, canonicalize, contentHash, createFsFencedSessionStore,
+  decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, ed25519Verify, fixedPriceAgreementLogicalAddress, isCompositeVerificationRecord,
+  partyVetCompositeAddress, publicKeyFromRaw, rebuildDemosSignedTransaction, sha256Hex,
+} from '@kynesyslabs/dacs';
+import { createDemosSource, expectedOwnWrite, nodeCanonicalJson, readStoredWrite, storageLimits } from '@kynesyslabs/dacs/evidence';
 import { addressForClaim, claimForAddress } from '../signatures.mjs';
 import { createAuthenticatedReceiptReader } from '../dacs/sr2-receipts.mjs';
+import { keepPolicyRecord } from '../dacs/two-sided-vet.mjs';
 import { createDemosSr2WalletBridge, createPathOf, recoverBuyerRecord } from '../dacs/demos-sr2-wallet-bridge.mjs';
 import { buyerCheckState, heldCheck, movedCheck } from '../dacs/buyer-check-plans.mjs';
 import { DemosSr2Error } from '../dacs/demos-sr2-adapter.mjs';
 import { walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
-import { recordHolds, recordProgress } from "./purchase-checks.mjs";
+import { buyerRelease, composePurchaseChecks, composeTwoSidedVet, recordHolds, recordProgress, startBlockCatchUp } from './purchase-checks.mjs';
 import { PURCHASE_TERMINAL_STATUSES } from '../dacs/purchase-completion.mjs';
+import { bindBuyerPayments } from '../dacs/wallet-release-reader.mjs';
 import { OperationError } from '../client-errors.mjs';
 
 function requireLocal(ok, name) {
@@ -352,4 +353,76 @@ export function recordPorts({ db, operationFor, walletAgreement, walletFactoryFo
     return result?.status === 'native-read-visible' ? result.receipt : null;
   }
   return { write, resume, records: { fetch, agreementStored, begin: job => hold(job, 0, recordProgress(db, start).startAt(Number.MAX_SAFE_INTEGER).checkpoint.height, true) }, proofFor };
+}
+
+// Invoked only by a host that has selected the two-sided program. Protocol construction
+// consumes the capability, so resolve its private delegated client only when the order runs.
+export async function composeBuyerTwoSided(input) {
+  const { db, ops, accountId, now, clockUncertaintyMs, maxFutureSkewMs, finalResultFrom, evidenceChain,
+    signing, walletAgreement, walletFactoryForVet, vetFeeCeilingOs, protocolFor, delegatedCommandsFor } = input;
+  const snapshot = await buyerRegistry(input);
+  requireLocal(natural(clockUncertaintyMs), 'clock_bound');
+  requireLocal(natural(maxFutureSkewMs), 'future_skew');
+  requireLocal(natural(finalResultFrom) || finalResultFrom === 'not-active', 'final_result');
+  function clock() {
+    const time = now();
+    requireLocal(natural(time) && Number.isSafeInteger(time + clockUncertaintyMs), 'clock');
+    return { now: time, uncertainty: clockUncertaintyMs };
+  }
+  clock();
+  if (typeof input.chain?.getIdentities !== 'function') {
+    throw new OperationError('two_sided_get_identities_required', 'Missing buyer input chain.getIdentities');
+  }
+  const start = buyerRelease(evidenceChain, signing);
+  const { sourceCapability, rpcUrl, journal, network } = walletAgreement ?? {};
+  const pins = sourceCapability?.pins;
+  requireLocal(pins?.chainIdentity === start.chain.genesisHash && pins.chainIdentity === input.currentProfile?.chainIdentity
+    && pins.network === network && rpcUrl === pins.endpoint && typeof sourceCapability.readRpc === 'function', 'source');
+  requireLocal(journal && journal === input.journal && ['get', 'put', 'entries', 'withWalletLock']
+    .every(name => typeof journal[name] === 'function'), 'journal');
+  requireLocal(typeof walletFactoryForVet === 'function' && typeof walletAgreement.obtainPaidWritePermit === 'function', 'write');
+  requireLocal(typeof vetFeeCeilingOs === 'string' && /^[1-9][0-9]*$/.test(vetFeeCeilingOs), 'fee_limit');
+  requireLocal(typeof protocolFor === 'function' && typeof delegatedCommandsFor === 'function', 'replies');
+  const source = createDemosSource({ node: rpcUrl, limits: storageLimits(maxFutureSkewMs) });
+  const { purchaseChecks, twoSidedPorts } = composePurchaseChecks({ ...input, nodeSource: source,
+    evidenceChain: start.chain, signing: start.signing });
+  function operationFor(job) {
+    const row = db.prepare("SELECT id FROM operations WHERE account_id = ? AND job_id = ? AND kind = 'purchase'").get(accountId, job);
+    const op = row && ops.get(accountId, row.id);
+    requireLocal(op && op.id === row.id && op.accountId === accountId && op.terms.protocol.jobId === job
+      && op.terms.protocol.partyCheck === 'two-sided' && accountId === 'local:' + op.terms.buyer.wallet
+      && canonicalize(op.terms.protocol.transportBinding) === canonicalize(sourceCapability.transportBinding), 'order');
+    return op;
+  }
+  function registry(request) {
+    const op = operationFor(request.jobId);
+    requireLocal(op.state.protocol.recipeSnapshotHash === request.snapshotHash, 'registry');
+    return snapshot(request);
+  }
+  async function clientFor(operation) {
+    const current = operationFor(operation.terms.protocol.jobId);
+    requireLocal(current.id === operation.id && operation.accountId === accountId
+      && current.status === 'agreement_pending' && canonicalize(current.terms) === canonicalize(operation.terms), 'order');
+    const selection = delegatedCommandsFor(current);
+    const approval = selection?.approval?.read(current.id);
+    requireLocal(approval?.current === true && approval.purchaseId === current.id
+      && approval.buyer === claimForAddress(current.terms.buyer.wallet)
+      && selection.endpoint === current.state.protocol.listing.seller.publicEndpoint, 'approval');
+    const client = await protocolFor()?.vetClientFor?.(current);
+    requireLocal(typeof client?.replies === 'function', 'replies');
+    return client;
+  }
+  const ports = recordPorts({ ...input, operationFor, source, start, clock });
+  const twoSidedVet = composeTwoSidedVet({ db, ops, twoSidedPorts, registry, clientFor, clock, ...ports });
+  // The values this buyer runs with, as one record. A value that nobody supplied stays null, and such a record is never approved.
+  const versions = { ...input.currentProfile };
+  delete versions.chainIdentity;
+  delete versions.pinVersion;
+  const { shardSize, commitLock, widePoolFrom } = start.signing;
+  keepPolicyRecord(twoSidedVet, { versions, jobIds: 'JID-1', sellerRequirement: input.baseRequirement ?? BASE_REQUIREMENT,
+    maxClockError: clockUncertaintyMs, maxFutureSkewMs, signing: { shardSize, commitLock, widePoolFrom },
+    maxEncodedWriteBytes: input.maxEncodedWriteBytes ?? null, finalResultFrom });
+  const payments = bindBuyerPayments(input.paymentChain ?? input.chain, purchaseChecks, nodeReader(sourceCapability), accountId, pins);
+  return Object.freeze({ purchaseChecks: payments, twoSidedVet, close: snapshot.close, startCatchUp: () =>
+    startBlockCatchUp({ db, chain: start.chain, signing: start.signing, nodeSource: source }) });
 }
