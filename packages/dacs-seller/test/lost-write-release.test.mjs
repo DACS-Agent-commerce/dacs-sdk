@@ -133,9 +133,11 @@ test('a lost Listing can be replaced once after a number use and its own complet
   await complete.over();
   assert.ok(isDeadRefusedCreate(await complete.read(active)));
   assert.deepEqual([complete.effects(), complete.approvals()], [[1, 1], 1]);
-  assert.equal((await complete.publish()).status, 'present');
-  assert.deepEqual([complete.effects(), complete.approvals()], [[2, 2], 2]);
-  assert.deepEqual(complete.node.broadcasts.map(tx => tx.content.nonce), [1, 2]);
+  for (let round = 0; round < 2; round += 1) {
+    assert.equal((await complete.publish()).status, 'present');
+    assert.deepEqual([complete.effects(), complete.approvals()], [[2, 2], 2]);
+    assert.deepEqual(complete.node.broadcasts.map(tx => tx.content.nonce), [1, 2]);
+  }
   await assertReplacedOnce(complete, original, 'own window proved after number use');
 });
 
@@ -170,6 +172,38 @@ test('a lost Listing the chain proves over is replaced once and the next write g
     assert.equal((await w.publishNext()).status, 'present', form);
     assert.deepEqual([w.effects(), w.node.broadcasts.map(({ content }) => content.nonce)], [[3, 3], [1, 1, 2]], form);
   }
+});
+
+test('a saved Listing replacement stays held while the spend is hidden or unreadable, and goes out once at the next number when it is confirmed', { timeout: ROW_TIMEOUT_MS }, async t => {
+  const w = await lostWorld(t), lost = await w.lose();
+  await w.over();
+  assert.ok(isDeadRefusedCreate(await w.read(active)));
+  let checks = 0;
+  await assert.rejects(w.publish({ authorize: () => checks++ === 0 }), { code: 'not-authorized' });
+  const intent = await w.intent(), approvals = w.approvals();
+  assert.equal(intent.supersedes.hash, lost.hash);
+  await w.world.restart();
+  const spent = w.spend();
+  const held = async () => {
+    await assert.rejects(w.publish(), { code: 'indeterminate' });
+    assert.deepEqual([w.approvals(), w.effects()], [approvals, [1, 1]]);
+    assert.deepEqual(await w.intent(), intent);
+  };
+  w.control.hidden.add(spent);
+  await held();
+  w.control.hidden.delete(spent);
+  w.control.history = () => reply(503, 'TEST-unavailable');
+  await held();
+  w.control.history = null;
+  const records = await w.rows(lost.hash);
+  assert.equal(records.length, 2, 'both records of the lost write remain');
+  assert.deepEqual([...new Set(records.map(row => row.stage))], ['failed']);
+  w.control.next = 'lands';
+  assert.equal((await w.publish()).status, 'present');
+  assert.deepEqual([w.approvals(), w.effects(), w.node.broadcasts.map(tx => tx.content.nonce)], [approvals + 1, [2, 2], [1, 2]]);
+  await assertReplacedOnce(w, lost, 'the spend is confirmed');
+  // The accepted replacement takes the wallet's one lane row. The transport's record of the lost write stays ended.
+  assert.deepEqual((await w.rows(lost.hash)).map(row => row.stage), ['failed']);
 });
 
 test('a replacement is signed only right after the chain proved again that the lost Listing can never run', { timeout: 2 * ROW_TIMEOUT_MS }, async (t) => {
@@ -749,8 +783,11 @@ test('a replacement that is lost too and whose number another transaction used s
 test('a released write does not stand in the way of the resend of the next lost one', { timeout: ROW_TIMEOUT_MS }, async (t) => {
   const w = await lostWorld(t), lost = await w.lose();
   await w.over();
+  assert.ok(isDeadRefusedCreate(await w.read(active)));
   assert.equal((await w.publishNext()).status, 'indeterminate', 'the next write is lost too');
   const next = w.node.broadcasts.at(-1);
+  assert.notEqual(next.hash, lost.hash);
+  assert.equal(next.content.nonce, lost.content.nonce);
   drop(w, next);
   w.control.next = 'lands';
   w.clock.time += GAP;
