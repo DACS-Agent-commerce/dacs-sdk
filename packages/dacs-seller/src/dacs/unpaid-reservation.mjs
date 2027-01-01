@@ -36,9 +36,11 @@ export function sellerPaymentFacts({ jobId, seller, retainsCommitmentWork, retai
   return Object.freeze({ commitment, payment, attempt });
 }
 
+/** Whether a settled admission row ended without a context. These are the only such outcomes the admission saves. */
+export const settledWithoutContext = row => row?.state === 'settled' && ['none', 'other', 'vet-non-pass'].includes(row.contextOutcome);
+
 function reservationEnded(row) {
-  return row?.state === 'aborted' || row?.state === 'compensating'
-    || (row?.state === 'settled' && ['none', 'other', 'vet-non-pass'].includes(row.contextOutcome));
+  return row?.state === 'aborted' || row?.state === 'compensating' || settledWithoutContext(row);
 }
 
 export function createUnpaidReservation({ admission, seller, retainsCommitmentWork, retainsPaymentWork, holdsRecordedPayment, inspectWireOperation }) {

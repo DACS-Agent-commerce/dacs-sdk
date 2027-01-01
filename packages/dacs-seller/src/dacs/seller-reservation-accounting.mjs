@@ -1,6 +1,8 @@
-import { canonicalize } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_LIMITS } from '@kynesyslabs/dacs/wire';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { requestNonceKey } from './refused-payment-reports.mjs';
 import { DACS_SELLER_HTTP_PATHS as PATHS, isTp1WireProfile, wireOperationBinding, wireOperationId, wireRequestHash } from '@kynesyslabs/dacs/wire';
+import { twoSidedProfile } from './session-admission.mjs';
 import { sellerPayment } from './seller-payment-continuation.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { boundedCall, isBoundedCallTimeout } from './bounded-call.mjs';
@@ -17,6 +19,8 @@ const RESULTS = new Set(['new', 'recover', 'completed']);
 const PURCHASE_SLOT_UNITS = 17;
 const GENERAL_CAPACITY = Object.freeze({ class: 'general', allocationId: null });
 const PAYMENT_PATH = '/dacs/v1/payments';
+// The coordinator must consult the same store as the reservation, under the operation mutex.
+const orderReaders = new WeakMap();
 const LIVE_ATTEMPT = Object.freeze({ code: 'seller_effect_pending', status: 503 });
 // A transaction's key as the transport store keeps it: no 0x prefix, lower case.
 const transactionOf = value => typeof value === 'string' && /^(?:0x)?[0-9a-fA-F]{64}$/.test(value) ? value.replace(/^0x/, '').toLowerCase() : null;
@@ -51,16 +55,20 @@ export function createReservationAccounting({ store, now, limits, contextRecords
     }
   }
 
+  // Whether this request belongs to a two-sided order. A missing mark counts as ordinary; a mark that cannot be read does not.
+  const twoSidedRequest = payload => Object.hasOwn(payload.profile, 'modules') || Boolean(store.orderKind && store.orderKind(payload.jobId) !== 'ordinary');
+
   // The job belongs to the parties and Agreement already holding it; an existing purchase must hold this exact tuple.
   // Returns whether the job has its purchase (job row) already.
-  function checkJobWithin(payload, keepProfile, allowClosed) {
+  function checkJobWithin(payload, keepProfile, { allowClosed, replay, paymentTx }) {
     if (ledger.jobConflictWithin(payload)) fail('peer_job_conflict', 409);
     if (!allowClosed && (ledger.jobClosedWithin(payload) ||
-        ledger.jobRetiredWithin(payload.jobId))) fail('context_job_closed', 409);
+        ledger.jobRetiredWithin(payload.jobId)) && !ledger.continuesWithin(payload, paymentTx)) fail('context_job_closed', 409);
     const tuple = canonicalize(keepProfile);
     if (canonicalize(payload.profile) !== tuple) fail('tp1_purchase_profile_mismatch', 500);
-    const purchase = ledger.purchaseWithin(payload.jobId);
-    if (purchase && purchase.profile !== tuple) fail('tp1_purchase_profile_mismatch', 500);
+    const purchase = ledger.purchaseWithin(payload.jobId, keepProfile);
+    if ((!purchase && ledger.purchaseWithin(payload.jobId) || purchase?.profile === null) && !replay && twoSidedRequest(payload)) fail('PROFILE-JOB-HELD', 503);
+    if (purchase && purchase.profile !== tuple && !(replay && purchase.profile === null)) fail('tp1_purchase_profile_mismatch', 500);
     return Boolean(purchase);
   }
 
@@ -85,17 +93,44 @@ export function createReservationAccounting({ store, now, limits, contextRecords
     return { class: 'purchase', allocationId: capacity.allocationId };
   }
 
+  // The replay ledger can reconstruct a binding after retirement. Only the saved tuple
+  // of this order can authorize keeping or replacing a direct payment request.
+  function savedPayment(payload) {
+    const row = get('SELECT profile FROM kit_purchase_profiles WHERE job = ?', payload.jobId);
+    if (!row && !Object.hasOwn(payload.profile, 'modules')) return false;
+    if (row?.profile !== canonicalize(payload.profile)) fail('PROFILE-JOB-HELD', 503);
+    return twoSidedProfile(JSON.parse(row.profile));
+  }
+
   // Steps 1 to 6 in one transaction: a refusal at any step, or a failed commit, leaves no hold, row, unit, claim or tuple.
   function chargeWithin(input, key, requestHash) {
-    const { payload, route, operationId, paymentTx, keepProfile } = input;
+    const { payload, route, operationId, paymentTx, keepProfile, savedRequest } = input;
     const contextStart = route === PATHS.context;
     const at = now();
     if (!uint(at) || !uint(at + RESERVATION_LEASE_MS)) fail('peer_clock_invalid', 503);
-    const replay = ledger.retiredReplayWithin(payload, operationId);
+    // A closed owner's bound payment answer needs no new reservation or transaction claim.
+    const twoSided = paymentTx !== null && twoSidedRequest(payload);
+    const prior = twoSided && input.checked.wireBody !== undefined &&
+      get('SELECT requestHash, state FROM kit_reservations WHERE key = ?', key);
+    if (prior && (prior.requestHash !== requestHash || !RESULTS.has(prior.state) || sha256Hex(input.checked.wireBody) !== payload.bodyHash)) fail('peer_request_replayed', 409);
+    const completed = ledger.closedPaymentWithin(payload, Boolean(prior));
+    const replay = !prior && !completed && ledger.retiredReplayWithin(payload, operationId);
+    if ((completed || replay) && twoSided && !get(
+      'SELECT 1 FROM kit_payment_transactions WHERE jobId = ? AND operationId = ? AND tx = ?', payload.jobId, operationId, paymentTx)) {
+      // A fresh report can name a different transfer both before and after retirement.
+      if (!prior && get('SELECT 1 FROM kit_payment_transactions WHERE jobId = ? AND operationId = ?', payload.jobId, operationId)) fail('payment_already_recorded', 409);
+      fail('peer_request_replayed', 409);
+    }
+    if (completed) {
+      checkJobWithin(payload, keepProfile, { allowClosed: true, replay: true, paymentTx });
+      if (!completed.outcome) fail('wire_input_invalid', 500);
+      return Object.freeze({ state: 'completed', operationId, outcome: completed.outcome });
+    }
+    if (prior) fail('peer_request_replayed', 409);
     const retiredPayment = !replay && route === PAYMENT_PATH && ledger.retiredPaymentWithin(payload) && input.checked.retainsCommitment?.() === true;
     const retired = replay || retiredPayment;
     if (!retired && route === PAYMENT_PATH && sellerPayment.owns(payload, accounting) && ledger.requestKeptWithin(key)) {
-      checkJobWithin(payload, keepProfile, false);
+      checkJobWithin(payload, keepProfile, { allowClosed: false, replay: false, paymentTx });
       checkRouteWithin(payload, operationId);
       sellerPayment.continueWithin(store, input, key, requestHash, at, limits.maxRecords);
       recordPaymentAttempt(accounting, key, payload, null);
@@ -106,7 +141,7 @@ export function createReservationAccounting({ store, now, limits, contextRecords
       if (ledger.buyerUnitsWithin(payload.buyer, at) >= limits.maxNoncesPerBuyerPerWindow) fail('peer_buyer_nonce_limit', 429);
       if (replay && ledger.requestKeptWithin(key)) fail('peer_request_replayed', 409);
     } else checkLimitsWithin(payload, contextStart, at);
-    const purchased = checkJobWithin(payload, keepProfile, retired);
+    const purchased = checkJobWithin(payload, keepProfile, { allowClosed: retired, replay, paymentTx });
     if (!replay) checkRouteWithin(payload, operationId);
     const capacity = replay ? GENERAL_CAPACITY : capacityWithin(input, at, key);
     // The hold comes first because every reservation row references its job.
@@ -116,9 +151,16 @@ export function createReservationAccounting({ store, now, limits, contextRecords
     run(`INSERT INTO kit_reservations (key, buyer, jobId, operationId, route, allocationId, class, requestHash, at, state, rev)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserving', 1)`, key, payload.buyer, payload.jobId, operationId, route,
     capacity.allocationId, capacity.class, requestHash, at);
+    // A charged request survives a stop on either side of the wire reservation. The journal decides which one was accepted.
+    if (!replay && paymentTx !== null && input.checked.wireBody !== undefined) {
+      const { wireBody } = input.checked, text = JSON.stringify(payload);
+      if (Buffer.byteLength(wireBody) > DACS_SELLER_HTTP_LIMITS.maxRequestBodyBytes || Buffer.byteLength(text) > DACS_SELLER_HTTP_LIMITS.maxHeaderLength ||
+          sha256Hex(wireBody) !== payload.bodyHash) fail('wire_input_invalid', 500);
+      if (savedPayment(payload)) run('INSERT INTO kit_payment_requests VALUES (?, ?, ?)', key, text, wireBody);
+    }
     // The context step carries its scope hash in the agreementHash slot, so the job's first purchase request,
     // not the context start, writes its job row and tuple.
-    if (!retired && !purchased && !contextStart) store.keepJobWithin(payload, keepProfile, at);
+    if (!retired && !purchased && !contextStart) store.keepJobWithin(payload, keepProfile, at, savedRequest);
     return replay;
   }
 
@@ -128,12 +170,20 @@ export function createReservationAccounting({ store, now, limits, contextRecords
       const changed = run(`UPDATE kit_reservations SET state = ?, code = ?, rev = rev + 1
         WHERE key = ? AND state = 'reserving' AND rev = 1`, state, code, key);
       if (changed.changes !== 1) fail('peer_reconciliation_conflict', 503);
+      if (payload.path === PAYMENT_PATH && savedPayment(payload)) {
+        if (state === 'refused' || state === 'completed') run('DELETE FROM kit_payment_requests WHERE key = ?', key);
+        if (state === 'completed' || get('SELECT 1 FROM kit_payment_requests WHERE key = ?', key)) {
+          run(`DELETE FROM kit_payment_requests WHERE key IN
+            (SELECT key FROM kit_reservations WHERE jobId = ? AND operationId = ? AND route = ? AND key <> ?)`,
+          payload.jobId, wireOperationId(payload), PAYMENT_PATH, key);
+        }
+      }
       if (effect) recordPaymentAttempt(accounting, key, payload, effect);
     });
   }
 
-  function saveRefusal(key, refusal) {
-    try { saveResult(key, 'refused', refusal.code); }
+  function saveRefusal(key, refusal, payload) {
+    try { saveResult(key, 'refused', refusal.code, payload); }
     catch (saveError) {
       // The row stays `reserving` with its unit; the refusal is still thrown as it was, carrying the failed write.
       if (refusal instanceof Error && refusal.cause === undefined && Object.isExtensible(refusal)) refusal.cause = saveError;
@@ -141,7 +191,7 @@ export function createReservationAccounting({ store, now, limits, contextRecords
   }
 
   function admittedInput(options) {
-    const { checked, payload, route, operationId, paymentTx = null, keepProfile, checkCapacityWithin } = options;
+    const { checked, payload, route, operationId, paymentTx = null, keepProfile, savedRequest = null, checkCapacityWithin } = options;
     if (!isTp1WireProfile(keepProfile)) fail('tp1_purchase_profile_mismatch', 500);
     if (typeof checked?.reserve !== 'function' || typeof payload !== 'object' || payload === null || route !== payload.path ||
         operationId !== wireOperationId(payload) || (paymentTx !== null && (typeof paymentTx !== 'string' || paymentTx.length === 0)) ||
@@ -149,7 +199,7 @@ export function createReservationAccounting({ store, now, limits, contextRecords
     // The payment route carries its transaction claim, the admitted body's own txHash, and no other route carries one.
     const claim = route === PAYMENT_PATH ? transactionOf(checked.body?.txHash) : null;
     if (route === PAYMENT_PATH ? paymentTx === null || claim === null || transactionOf(paymentTx) !== claim : paymentTx !== null) fail('wire_input_invalid', 500);
-    return { checked, payload, route, operationId, paymentTx: claim, keepProfile, checkCapacityWithin };
+    return { checked, payload, route, operationId, paymentTx: claim, keepProfile, savedRequest, checkCapacityWithin };
   }
 
   const accounting = {
@@ -179,6 +229,8 @@ export function createReservationAccounting({ store, now, limits, contextRecords
         publish = checked.recoverPending?.();
         return chargeWithin(input, key, wireRequestHash(payload));
       });
+      // The verified closed-owner answer has no new reservation to publish or finish.
+      if (replay?.state === 'completed') return replay;
       try {
         if (publish && publish() !== true) fail(LIVE_ATTEMPT.code, LIVE_ATTEMPT.status);
         if (sellerPayment.owns(payload, accounting)) recordPaymentAttempt(accounting, key, payload, null);
@@ -186,7 +238,7 @@ export function createReservationAccounting({ store, now, limits, contextRecords
       } catch (error) {
         if (isDefiniteRefusal(error)) {
           if (sellerPayment.owns(payload, accounting)) recordPaymentAttempt(accounting, key, payload, null);
-          saveRefusal(key, error);
+          saveRefusal(key, error, payload);
         }
         throw error;
       }
@@ -199,6 +251,7 @@ export function createReservationAccounting({ store, now, limits, contextRecords
       return ledger.requestKeptWithin(requestNonceKey(payload));
     },
   };
+  orderReaders.set(accounting, store.orderKind);
   return accounting;
 }
 
@@ -302,17 +355,23 @@ export function createReservationCoordinator({ accounting, capacity, inspectOper
     if (inspection?.state === 'completed' && bound) return;
     const retry = payment && bound && ['pending', 'ended'].includes(inspection?.state);
     const recorded = retry && retainsUnfinishedWork({ jobId: payload.jobId, path: payload.path }) === true;
-    if (!recorded && capacity.terminalSession(payload.jobId).terminal) {
+    if (!recorded && capacity.terminalSession(payload.jobId, route).terminal) {
       if (!(retry || (payment && inspection?.state === 'none')) || checked?.retainsCommitment?.() !== true) fail('context_session_terminal', 409);
     }
     return refuseByGates(Object.freeze({ route, jobId: payload.jobId, payload, inspection }), checked);
   }
-  async function reserveUnderMutex({ retainedWork, answersCompletedAtCapacity, ...accounted }) {
+  async function reserveUnderMutex({ retainedWork, answersCompletedAtCapacity, ...accounted }, restartContext) {
     const { payload, route } = accounted;
     capacity.flushTerminalObservations();
     const inspection = inspectOperation(payload);
     const pending = refuseBeforeAccounting(accounted, inspection);
     const { checked } = accounted;
+    // A previous host may already have charged this exact context. Only the
+    // startup reader can restore it, under the same job lease and admission gates.
+    if (route === PATHS.context && restartContext && accounting.reservedRequest(payload)) {
+      const restored = await restartContext(payload, checked, inspection);
+      if (restored !== null) return restored;
+    }
     if (route === PAYMENT_PATH && checked?.recoverPending) {
       // A prepared seller request still needs the same live attempt after the wait. Check it
       // in the charge transaction and publish only after commit, all under the operation mutex.
@@ -332,7 +391,14 @@ export function createReservationCoordinator({ accounting, capacity, inspectOper
     // revalidates its sources is answered from the stored outcome before any accounting; any other route is refused in the charge.
     if (answersCompletedAtCapacity && inspection.state === 'completed' && inspection.binding === wireOperationBinding(payload)) {
       const classified = classify();
-      if (classified.class === 'completed-at-capacity') return Object.freeze({ state: 'completed', outcome: classified.outcome });
+      if (classified.class === 'completed-at-capacity') {
+        const direct = route === PAYMENT_PATH && checked?.wireBody !== undefined;
+        // Without a reader only the request's own profile can name a two-sided order. A mark that cannot be read keeps the order held.
+        const readKind = orderReaders.get(accounting) ?? (() => Object.hasOwn(payload.profile, 'modules') ? null : 'ordinary');
+        const kind = direct ? readKind(payload.jobId) : 'ordinary';
+        if (kind === null) fail('PROFILE-JOB-HELD', 503);
+        if (kind === 'ordinary') return Object.freeze({ state: 'completed', outcome: classified.outcome });
+      }
     }
     const checkCapacityWithin = () => {
       let classified;
@@ -389,7 +455,7 @@ export function createReservationCoordinator({ accounting, capacity, inspectOper
         fail('wire_input_invalid', 500);
       }
       const release = await enter(input, ownership);
-      try { return await reserveUnderMutex(input); } finally { release(); }
+      try { return await reserveUnderMutex(input, ownership?.restartContext); } finally { release(); }
     },
   };
 }

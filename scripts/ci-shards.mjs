@@ -533,6 +533,7 @@ export const WEIGHTS = {
     "seller-share-inputs.test.mjs": 4,
     // Files both lines timed carry the larger of the two weights.
     "ordinary-seller-format.test.mjs": 2.5,
+    "refused-payment-reports-f3.test.mjs": 3,
     // One local run, rounded up: one case asks a failing first question again until its real 240 seconds are over.
     // The first weight is one local run; the other two are estimates from ordinary-order-as-before.test.mjs.
     // One local run each.

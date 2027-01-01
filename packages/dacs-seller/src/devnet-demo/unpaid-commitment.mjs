@@ -3,9 +3,9 @@
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS } from '@kynesyslabs/dacs/substrate';
-import { DACS_SELLER_HTTP_PATHS as paths, inspectWireOperation, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS as paths, inspectWireOperation, savedOrderKind, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { addressForClaim, normalizeDemosAddress } from '../dacs/demos-claims.mjs';
-import { AMOUNT_MISMATCH, paymentReports } from '../dacs/refused-payment-reports.mjs';
+import { AMOUNT_MISMATCH, openLateReports, paymentReports, recordLateAbsence } from '../dacs/refused-payment-reports.mjs';
 import { NATIVE_PAYMENT_EVIDENCE } from '../dacs/native-payment-evidence-consumer.mjs';
 import { agreementTerms } from '../dacs/purchase-protocol.mjs';
 import { retiredReports, retiredRequests } from '../dacs/unpaid-order-line.mjs';
@@ -30,7 +30,8 @@ function openWrites(entries) {
 
 const assignmentFields = assignments => assignments === undefined ? {} : { assignments };
 
-function complete(proof, scope) {
+/** Whether `proof` is the whole saved proof that the order of `scope` ended without its payment. */
+export function completeUnpaidProof(proof, scope) {
   const { closingBlock, head, first, last } = proof;
   return proof.scope === scope && hash(closingBlock?.hash) && count(closingBlock.number)
     && count(head) && head >= closingBlock.number + distance && count(first) && first > 0
@@ -40,6 +41,14 @@ function complete(proof, scope) {
 
 export function paymentAssignments({ agent, db, seller, profile, inspectOperation, deliveryEvidenceEnabled = true }) {
   const claimOf = hash => db.prepare('SELECT jobId, operationId FROM kit_payment_transactions WHERE tx = ?').get(hash);
+  // A saved ordinary order is compared under its own saved profile, every other order under this build's.
+  function profileOf(jobId) {
+    if (profile?.modules === undefined) return profile;
+    try {
+      const saved = JSON.parse(db.prepare('SELECT profile FROM kit_purchase_profiles WHERE job = ?').get(jobId).profile);
+      return savedOrderKind(saved, profile) === 'ordinary' ? saved : profile;
+    } catch { return profile; }
+  }
   function assignmentsKept(assignments) {
     if (!(assignments instanceof Map) && !Array.isArray(assignments)) return false;
     const seen = new Set();
@@ -88,7 +97,7 @@ export function paymentAssignments({ agent, db, seller, profile, inspectOperatio
       || contentHash(session.agreement) !== session.agreementHash) return null;
     const wire = inspectOperation(target);
     const answer = wire.state === 'none' ? lateAnswer(session, txHash, buyer) : wire;
-    if (answer?.binding !== wireOperationBinding({ profile, buyer, agreementHash: session.agreementHash })) return null;
+    if (answer?.binding !== wireOperationBinding({ profile: profileOf(jobId), buyer, agreementHash: session.agreementHash })) return null;
     return { jobId, txHash: work.txHash, amountOs: terms.price.amountOs, answer, settlementId: work.intake.settlementId,
       verify: async () => {
         await agent.revalidateCompletedAnswer({ jobId, path, outcome: answer.outcome });
@@ -96,14 +105,16 @@ export function paymentAssignments({ agent, db, seller, profile, inspectOperatio
       } };
   }
 
-  return { paymentFor, assignmentsKept };
+  return { paymentFor, assignmentsKept, profileOf };
 }
 
 export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, seller, profile, now, held, deliveryEvidenceEnabled, inspectOperation = target => inspectWireOperation(journal, target) }) {
   const proven = new Map(), compacted = new Set(), missing = new Set(), timedOut = new Set();
   const withoutVersion = new Set(), otherBuild = new Set();
   const attempted = new Set();
-  const { paymentFor, assignmentsKept } = paymentAssignments({ agent, db, seller, profile, inspectOperation, deliveryEvidenceEnabled });
+  const { paymentFor, assignmentsKept, profileOf } = paymentAssignments({ agent, db, seller, profile, inspectOperation, deliveryEvidenceEnabled });
+  // The saved profile of each order decides. Only a two-sided one ends its open late reports and stays verified between sweeps.
+  const twoSidedOf = jobId => Object.hasOwn(profileOf(jobId) ?? {}, 'modules');
   function order(jobId) {
     if (held() !== true) return null;
     const admission = admissionRecord(jobId);
@@ -128,18 +139,19 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
       || !count(tx.blockNumber) || String(tx.blockNumber) !== receipt.blockRef.height || !count(commitment.committedAt)) return null;
     const inspect = path => inspectOperation({ jobId, seller, path });
     const answer = inspect(paths.commitments), signature = inspect(paths.commitmentSignature);
-    if (answer.state !== 'completed' || answer.binding !== wireOperationBinding({ profile, buyer, agreementHash })
+    if (answer.state !== 'completed' || answer.binding !== wireOperationBinding({ profile: profileOf(jobId), buyer, agreementHash })
       || answer.outcome.status !== 200
       || !['none', 'completed'].includes(signature.state)
       || (signature.state === 'completed' && (signature.binding !== answer.binding || signature.outcome.status !== 200))) return null;
-    const reports = db.prepare('SELECT 1 FROM kit_unpaid_order_lines WHERE jobId = ?').get(jobId)
-      ? retiredReports(db, jobId, seller) : paymentReports(db, { jobId, seller, binding: answer.binding, view: inspect(paths.payments) });
+    const twoSided = twoSidedOf(jobId);
+    const reports = twoSided && db.prepare('SELECT 1 FROM kit_unpaid_order_lines WHERE jobId = ?').get(jobId)
+      ? retiredReports(db, jobId, seller) : paymentReports(db, { jobId, seller, binding: answer.binding, view: inspect(paths.payments), allowOpenLate: twoSided });
     if (reports === false) return null;
     const body = JSON.parse(answer.outcome.text);
     if (body.status !== 'committed' || body.address !== commitment.logicalAddress) return null;
     const scope = hashOf({ jobId, seller, buyer, agreementHash, agreementAnchor, commitment, deadline, admittedAt: admission.admittedAt });
     const assignments = new Map();
-    return { assignments, scope, reports, buyer, agreementHash, address, payee, deadline, ref, tx, commitment, jobId, amountOs: terms.price.amountOs,
+    return { twoSided, assignments, scope, reports, buyer, agreementHash, address, payee, deadline, ref, tx, commitment, jobId, amountOs: terms.price.amountOs,
       paymentFor: used => paymentFor(used, buyer, assignments) };
   }
 
@@ -162,7 +174,7 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
       JOIN kit_context_admissions a ON a.jobId = o.job JOIN kit_job_holds h ON h.jobId = o.job
       WHERE o.job = ? AND o.buyer = ? AND o.seller = ? AND o.agreement_hash = ?
       AND h.buyer = o.buyer AND h.seller = o.seller AND h.listing_pin = o.pin`).get(jobId, buyer, seller, agreementHash);
-    if (!owner || owner.profile !== canonicalize(profile)) return null;
+    if (!owner || owner.profile !== canonicalize(profileOf(jobId))) return null;
     const rows = retiredProof ? retiredRequests(db, jobId, seller, retiredProof, inspectOperation, buyer)
       : db.prepare(`SELECT r.*, v.result FROM kit_reservations r LEFT JOIN kit_reservation_results v USING(key)
       WHERE r.jobId = ? ORDER BY r.key`).all(jobId);
@@ -179,17 +191,17 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
   // usage verifies journal identity and row digests synchronously, without a wallet lock.
   const describe = (key, value) => key.startsWith('demo/artifact/') ? value : null;
   function currentProof({ key, row, artifacts, scope, before, current, allocation }, snapshot) {
-    const { jobId } = current;
+    const { jobId, twoSided } = current;
     const latest = order(jobId);
-    const refusals = r => r?.reports.map(({ saved, claim, reason }) => [saved.key, claim.tx, reason]).sort();
+    const refusals = r => twoSided ? r?.reports.map(({ saved, claim, reason }) => [saved.key, claim.tx, reason]).sort() : r;
     if (latest?.scope !== scope || !isDeepStrictEqual(refusals(latest.reports), refusals(current.reports))) return false;
     const entries = snapshot ? [...snapshot] : artifacts.usage(describe).rows.map(({ key, facts }) => [key, facts]);
     const saved = entries.find(([name]) => name === key)?.[1];
     const writing = openWrites(entries);
     return !writing.has(jobId) && !writing.has(null) && isDeepStrictEqual(saved, row)
-      && complete(saved.unpaidClose, scope) && assignmentsKept(saved.unpaidClose.assignments ?? [])
+      && completeUnpaidProof(saved.unpaidClose, scope) && assignmentsKept(saved.unpaidClose.assignments ?? [])
       && (before === null || (allocation && isDeepStrictEqual(before, records(current)))
-        || sameLine({ before }, records(current, saved.unpaidClose.digest)));
+        || (twoSided && sameLine({ before }, records(current, saved.unpaidClose.digest))));
   }
   function sameLine(entry, records) {
     // Compaction keeps the owner, answers and indexed requests, bound to this exact proof.
@@ -207,17 +219,20 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
   // The node is shared by the whole sweep, including orders beyond this turn's read limit.
   let build;
   function observeBuild(current) {
-    if (build !== current) for (const entry of proven.values()) entry.verified = false;
+    if (build !== current) for (const entry of proven.values()) if (entry.current.twoSided) entry.verified = false;
     build = current;
   }
 
   async function check(input, turn) {
     const { key, row, transport } = input;
     const { jobId } = row.input.artifact;
+    const twoSided = twoSidedOf(jobId);
+    if (!twoSided) proven.delete(jobId);
     withoutVersion.delete(jobId);
     otherBuild.delete(jobId);
     const returned = db.prepare('SELECT 1 FROM kit_slot_retirements WHERE job = ? AND job_retired = 1').get(jobId);
-    if (returned) {
+    // The place of a two-sided order stays free only while its proof is confirmed, so each turn reviews it, also after a restart.
+    if (returned && !twoSided) {
       missing.delete(jobId);
       timedOut.delete(jobId);
       if (!transport || !row.unpaidClose?.digest || compacted.has(key) || attempted.has(key)) return;
@@ -231,7 +246,7 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
       };
       return turn.afterOrders ? turn.afterOrders(file) : file();
     }
-    return review(input, turn, false);
+    return review(input, turn, Boolean(returned));
   }
 
   async function review({ key, row, artifacts, chain, pins, transport }, turn, returned) {
@@ -241,7 +256,7 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
     const retiredProof = returned && row.unpaidClose?.digest;
     const current = order(jobId);
     if (!current) { missing.delete(jobId); timedOut.delete(jobId); return; }
-    const { scope, commitment, tx } = current;
+    const { scope, commitment, tx, twoSided } = current;
     const signed = row.signedProjection;
     if (row.stage !== 'verified' || row.commitmentClose?.proven || row.expiredCommitment
       || row.input.writer !== seller || row.inputHash !== hashOf(row.input) || key !== commitmentKey(signed.content)
@@ -272,16 +287,16 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
         turn.progress();
       });
     };
-    const before = records(current, retiredProof);
+    const before = returned && !twoSided ? null : records(current, retiredProof);
     const allocation = returned ? null : place(jobId);
-    if (!before || (!returned && !allocation)) return;
+    if (returned ? twoSided && !before : !before || !allocation) return;
     if (returned && previous && !sameLine(previous, before)) return;
     const saved = row.unpaidClose;
     if (saved !== undefined && (saved?.scope !== scope || !count(saved.closingBlock?.time) || saved.closingBlock.time < current.deadline
       || !count(saved.closingBlock.number) || saved.closingBlock.number < tx.blockNumber || !hash(saved.closingBlock.hash)
       || !count(saved.closingBlock.account))) return;
     const completed = saved?.digest !== undefined ? saved : undefined;
-    if (completed && !complete(saved, scope)) return;
+    if (completed && !completeUnpaidProof(saved, scope)) return;
     // Check the saved build even when the history proof was completed before restart.
     {
       const { network, chainIdentity } = pins;
@@ -303,7 +318,7 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
         if (hash(checked.block.hash)) return save({ closingBlock, progress: { ...checked, digest: bind(closingBlock, checked) } });
       };
       const result = await turn.read(() => closedCommitmentProof({ chain, pins, address: current.address, tx: signed,
-        closingBlock: saved?.closingBlock, save: record, unpaid: { ...current, progress, complete: completed, observeBuild, remaining: turn.check } }, turn.signal),
+        closingBlock: saved?.closingBlock, save: record, unpaid: { ...current, progress, complete: completed, observeBuild: twoSided ? observeBuild : undefined, remaining: turn.check } }, turn.signal),
       () => timedOut.add(jobId));
       turn.check();
       if (result.timedOut) timedOut.add(jobId);
@@ -323,13 +338,17 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
       }
     }
     turn.check();
-    if (complete(row.unpaidClose, scope) && row.unpaidClose.closingBlock.build === build && order(jobId)?.scope === scope) {
+    if (completeUnpaidProof(row.unpaidClose, scope) && (!twoSided || row.unpaidClose.closingBlock.build === build) && order(jobId)?.scope === scope) {
       missing.delete(jobId);
       timedOut.delete(jobId);
       if (!returned && current.reports && !await listedForReview(current)) return;
       turn.check();
       const entry = { key, row, artifacts, scope, before, current, allocation, verified: true };
       if (!currentProof(entry)) return;
+      if (!returned && current.reports) {
+        const openLate = openLateReports(db, jobId, current.reports.binding);
+        if (openLate.length) recordLateAbsence(db, jobId, current.reports.binding, openLate);
+      }
       if (transport && !compacted.has(key)) {
         const stillCurrent = () => { turn.check(); return currentProof(entry); };
         if (await compactUnpaidDispatch({ transport, artifacts, key, row, seller,
@@ -337,19 +356,21 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
         turn.check();
         if (!currentProof(entry)) return;
       }
-      if (returned) { proven.set(jobId, entry); return; }
-      if (!isDeepStrictEqual(allocation, place(jobId))) return;
       const proof = row.unpaidClose.digest;
+      // The store reads the line of a returned two-sided order as its closed commitment. That line never returns a place again.
       const verify = () => !returned && db.inTransaction && proven.get(jobId) === entry && ended(jobId);
       entry.line = { jobId, seller, proof, proven: verify, reports: current.reports };
-      proven.set(jobId, entry);
+      if (returned ? twoSided : isDeepStrictEqual(allocation, place(jobId))) proven.set(jobId, entry);
     }
   }
 
   let reported = 0, reportedTimeouts = 0, reportedLegacy = 0, reportedBuild = 0;
   return {
+    // Called without rows when a sweep starts, and with null when the records can't be read.
     begin(rows) {
-      if (!rows) return proven.clear();
+      if (rows === null) return proven.clear();
+      for (const [jobId, entry] of proven) if (!entry.current.twoSided) proven.delete(jobId);
+      if (rows === undefined) return;
       // Reconcile all local evidence before the first node read. A withdrawn entry
       // can compare the original line on retry, but cannot end or retire a job.
       const snapshot = new Map(rows);
