@@ -3,6 +3,10 @@
 // host-startup-abort.mjs) and a `beforeListen` hook, which the host awaits just before it listens. The factory's result holds the capabilities named here. With its optional
 // `afterFinalize` hook, the session capabilities come from the hook's result instead, once the wallet session is finalized.
 import { isAbsolute } from 'node:path';
+import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
+import { KIT_TP1_VET_MODE } from '../host.mjs';
+import { LISTING_VET_MODE } from './listing.mjs';
+import { assertOneVetMode, sellerNetworkRelease } from './two-sided-release.mjs';
 import { WireError } from '@kynesyslabs/dacs/wire';
 import { OperationError } from '../operations.mjs';
 import { isPrivateDirectory } from '../private-directory.mjs';
@@ -14,7 +18,7 @@ const REQUIRED = Object.freeze(['signer', 'listing', 'listener', 'buyerAccess', 
   'demDeliveryContext', 'nativeDemDelivery', 'railAuthority', 'sessionAdmission', 'walletSession', 'participantImplementations', 'readCommitmentReceipt', 'receiptFeeCeilings']);
 // The production wallet session builds the payment-evidence pair itself; any other walletSession needs both in the factory's result.
 const PAYMENT_EVIDENCE_PAIR = Object.freeze(['nativePaymentEvidence', 'reconcilePaymentEvidence']);
-const OPTIONAL = Object.freeze([...PAYMENT_EVIDENCE_PAIR, 'afterPaymentObservation', 'observeDemosTransfer', 'resumeDeliverableCreate', 'deliveryEvidenceEnabled', 'deliverySchemaVerifier', 'maxJobs', 'maxRecords',
+const OPTIONAL = Object.freeze([...PAYMENT_EVIDENCE_PAIR, 'afterPaymentObservation', 'observeDemosTransfer', 'resumeDeliverableCreate', 'deliveryEvidenceEnabled', 'deliverySchemaVerifier', 'maxJobs', 'maxRecords', 'maxStartsPerHour',
   'maxReservationUnits', 'now', 'contextSessionState', 'publishSignedCreates', 'commitOnSignature', 'newOrdersUntil', 'afterFinalize']);
 // The session capabilities an `afterFinalize` hook supplies; beside the production wallet session it also supplies nativeDemDelivery,
 // which that session's anchor backs.
@@ -40,6 +44,8 @@ const hookNames = (productionPort) => (productionPort ? PRODUCTION_SESSION_CAPAB
  * private directory owned by this user.
  */
 export function admitStartOptions(options) {
+  assertOneVetMode(KIT_TP1_VET_MODE, LISTING_VET_MODE);
+  if (KIT_TP1_VET_MODE === 'counterparty') sellerNetworkRelease(networkIdentityRecord().chainIdentity);
   if (!runtimeSupported(process.version)) throw new OperationError('runtime_unsupported', `the seller host needs Node ^22.22.2 || ^24.15.0; this is ${process.version}`);
   if (!isPlainObject(options)) throw factoryRequired('its options are not an object');
   const extra = Object.keys(options).filter((key) => !START_OPTIONS.includes(key));

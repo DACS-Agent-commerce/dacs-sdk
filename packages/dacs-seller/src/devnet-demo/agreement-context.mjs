@@ -18,6 +18,128 @@ import { randomUUID } from 'node:crypto';
 import { types as nodeTypes } from 'node:util';
 import { admitRawJson, canonicalize, isCanonicalJobId, sameCanonicalClaimIdentity, sha256Hex } from '@kynesyslabs/dacs';
 
+export const COUNTERPARTY_QUESTION_MS = 10_000;
+export const COUNTERPARTY_WAIT_MS = 240_000;
+const READ_AGAIN_MS = 1_000;
+const closed = () => Object.assign(new Error('the purchase is no longer pending'), { code: 'not-pending' });
+const unsettled = () => Object.assign(new Error('buyer evaluation has no authoritative outcome yet'), { code: 'seller_vet_reconciliation_required' });
+const noChallenge = () => Object.assign(new Error('counterparty issueChallenge failed', { cause: new DOMException('counterparty deadline expired', 'TimeoutError') }), { code: 'counterparty_vet_unavailable' });
+
+function sleepAbortable(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve(); };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener('abort', done, { once: true });
+  });
+}
+
+export async function waitForCounterpartyRecord({
+  job, request, readRecord, unattempted, allowUnattempted = false, signal, monotonicNow, deadlineMs,
+  questionTimeoutMs = COUNTERPARTY_QUESTION_MS, pollMs = READ_AGAIN_MS, sleep = sleepAbortable, unanswered = unsettled, untilEnded = false,
+}) {
+  assertKitOperationAdmitted('agreementContextProvider.resolveBuyer');
+  for (;;) {
+    if (signal?.aborted || job.open() !== true) throw closed();
+    const remaining = deadlineMs - monotonicNow();
+    if (remaining <= 0) throw unanswered();
+    const timeoutMs = Math.min(questionTimeoutMs, remaining);
+    const controller = new AbortController();
+    let timer, onAbort, read, asked;
+    try {
+      const stop = new Promise((_, reject) => {
+        onAbort = () => { reject(closed()); controller.abort(signal.reason); };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        timer = setTimeout(() => { reject(unsettled()); controller.abort(); }, timeoutMs);
+      });
+      asked = readRecord(request, { signal: controller.signal, timeoutMs });
+      read = await Promise.race([stop, asked]);
+    } catch (error) {
+      if (signal?.aborted || job.open() !== true) throw closed();
+      if (!controller.signal.aborted && error?.code !== 'counterparty_vet_unavailable') throw error;
+      read = { status: 'indeterminate' };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      controller.abort();
+      // The stopped try ends before the caller goes on. callCounterparty ends it at its own time limit at the latest.
+      if (untilEnded) await Promise.allSettled([asked]);
+    }
+    if (signal?.aborted || job.open() !== true) throw closed();
+    if (monotonicNow() >= deadlineMs) throw unanswered();
+    if (read?.status === 'present') return read;
+    if (allowUnattempted && unattempted(read, request)) return read;
+    if (read?.status !== 'indeterminate') throw unsettled();
+    const waitMs = Math.min(pollMs, deadlineMs - monotonicNow());
+    if (waitMs <= 0) throw unanswered();
+    await sleep(waitMs, signal);
+  }
+}
+
+function buyerQuestion(record, evaluation, requirement, presented, possibleRequirements) {
+  const hash = record?.requirementHash;
+  const found = possibleRequirements(requirement).get(hash);
+  if (!found || sha256Hex(canonicalize(found)) !== hash) fail('record-other-requirement', 'the record names an unknown requirement');
+  return { evaluation: { ...evaluation, requirement: hash }, requirement: found, presented };
+}
+
+export async function runSellerCounterpartyFlow({
+  job, evaluation, identity, counterparty, state, prepareSellerAnswer, checkAnswer, signPresentation,
+  readRecord, evaluate, otherSide, vetRows, requirement, possibleRequirements, deps, receiptOf, now, pin = null,
+  monotonicNow = now, signal, attemptDeadlineMs = monotonicNow() + COUNTERPARTY_WAIT_MS,
+  questionTimeoutMs, pollMs, sleep, usableChallenge, authorizeEffect, guard, releaseIssuance, issuanceKey, unattempted,
+}) {
+  assertKitOperationAdmitted('agreementContextProvider.resolveBuyer');
+  let kept = await state.readPresentation(job);
+  if (kept === null) {
+    await authorizeEffect(job);
+    const idempotencyKey = await issuanceKey(job, null);
+    if (signal?.aborted || job.open() !== true) throw closed();
+    // Asked again like the record question: the buyer answers the same key with the same saved challenge.
+    const { challenge } = await waitForCounterpartyRecord({
+      job, request: { jobId: job.jobId, buyer: evaluation.evaluator, seller: evaluation.subject, idempotencyKey },
+      readRecord: async (question, options) => ({ status: 'present', challenge: await counterparty.issueChallenge(question, options) }),
+      signal, monotonicNow, deadlineMs: attemptDeadlineMs, questionTimeoutMs, pollMs, sleep, unanswered: noChallenge, untilEnded: true,
+    });
+    const prepared = prepareSellerAnswer(challenge, { evaluation, identity, now: now() });
+    if (!usableChallenge(challenge)) {
+      await releaseIssuance(job, idempotencyKey);
+      fail('seller_challenge_invalid', 'buyer challenge expired before retention');
+    }
+    if (signal?.aborted || job.open() !== true) throw closed();
+    kept = await state.savePreparedPresentation(job, prepared);
+  }
+  const signedBundle = await signPresentation(job, kept);
+  const { presented, claims } = checkAnswer(signedBundle, kept.challenge);
+  if (pin && !same(presented.for, evaluation)) throw unsettled();
+  const request = { jobId: job.jobId, buyer: evaluation.evaluator, seller: evaluation.subject, identityBundle: signedBundle, requirement };
+  const waitRecord = (allowUnattempted) => waitForCounterpartyRecord({
+    job, request, readRecord, unattempted, allowUnattempted, signal, monotonicNow, deadlineMs: attemptDeadlineMs, questionTimeoutMs, pollMs, sleep,
+  });
+  const retained = await waitRecord(true);
+  let record;
+  if (retained?.status === 'present') record = retained.record;
+  else if (unattempted(retained, request)) {
+    await authorizeEffect(job);
+    if (!usableChallenge(kept.challenge)) fail('seller_challenge_expired', 'buyer challenge expired before evaluation');
+    guard(job, 'counterparty Vet');
+    try { record = await evaluate(request); }
+    catch (error) {
+      if (signal?.aborted || job.open() !== true) throw error;
+      record = (await waitRecord(false)).record;
+    }
+  } else throw unsettled();
+  if (signal?.aborted || job.open() !== true) throw closed();
+  const question = buyerQuestion(record, evaluation, requirement, presented, possibleRequirements);
+  const side = await otherSide(vetRows, [record], question, deps, receiptOf, pin, claims);
+  return Object.freeze({ signedBundle, side });
+}
+
+export async function resumableTwoSided({ directedVet, seller, jobId, open }) {
+  const own = await directedVet.saved(seller, jobId);
+  return own?.body?.overallDecision === 'pass' && open() === true ? Object.freeze({ again: true }) : null;
+}
+
 const operationQueues=new Map(),signingContext=new AsyncLocalStorage();
 const clone=(value)=>JSON.parse(canonicalize(value));
 const same=(a,b)=>canonicalize(a)===canonicalize(b);

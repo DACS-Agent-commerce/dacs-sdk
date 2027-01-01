@@ -20,7 +20,8 @@ function releasedPayment(session, settlement, answer, { seller, listingPin, sign
   const { jobId, nativeEvidenceWork: work } = session;
   const { intake, evidence, address, nativeReceipt } = work;
   const { paymentPhaseIndex: index, rail, buyer, seller: payee, jobId: agreed } = agreementTerms(session.agreement);
-  const { disposition, fulfilment, reason, permitId, ...authorization } = intake;
+  const authorization = { ...intake };
+  for (const name of ['disposition', 'fulfilment', 'reason', 'permitId']) delete authorization[name];
   const [{ phaseIndex, claim }] = settlement.claims;
   if (!Object.keys(work).every(key => workFields.has(key)) || work.deliveryEvidenceRecord !== 1 ||
       work.journalVersion !== 1 || typeof work.walletJournal !== 'string' || !/^[0-9a-f]{32}$/.test(work.walletJournal) ||
@@ -46,8 +47,9 @@ function releasedPayment(session, settlement, answer, { seller, listingPin, sign
   if (JSON.stringify(projection) !== work.publicSignedProjectionJson || projection.hash !== nativeReceipt.transactionRef.value ||
       JSON.stringify(projection.content) !== JSON.stringify(answer.signedProjection.content) ||
       !same(projection, answer.signedProjection)) return false;
+  if (!Array.isArray(session.phaseResults)) return false;
   const phase = session.phaseResults[index];
-  return Array.isArray(session.phaseResults) && phase.index === index && phase.invokedAt === evidence.observedAt &&
+  return phase !== undefined && phase !== null && phase.index === index && phase.invokedAt === evidence.observedAt &&
     same(phase.contextDelta, {}) &&
     same(phase.step, { kind: 'pay-dem', parameters: { rail } }) &&
     same(phase.result, { ok: true, txRefs: evidence.paymentTxRefs, attestationRef: reference(address, intake.evidenceHash, seller),
@@ -57,7 +59,8 @@ function releasedPayment(session, settlement, answer, { seller, listingPin, sign
 // After saving deliveryReady the release could answer with a fresh read of
 // the same CREATE. Both receipts have passed storedCreateMatches, which binds
 // each observation time to its own canonical proof. Keep every other field.
-function deliveryReceiptIdentity({ observedAt, evidence, ...receipt }) {
+function deliveryReceiptIdentity({ evidence, ...receipt }) {
+  delete receipt.observedAt;
   const proof = JSON.parse(Buffer.from(evidence.value, 'base64url').toString('utf8'));
   delete proof.nativeRead.observedAt;
   return { ...receipt, evidence: { ...evidence, value: proof } };

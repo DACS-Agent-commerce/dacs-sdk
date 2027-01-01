@@ -620,6 +620,7 @@ export const WEIGHTS = {
     "seller-disposition.test.mjs": 192,
     "seller-lock-fence.test.mjs": 119,
     "seller-producers.test.mjs": 84,
+    "seller-release-case.test.mjs": 5,
     "stored-request.test.mjs": 1,
     "stored-result-retry.test.mjs": 5,
     "testnet-buy-buyer.test.mjs": 5,
