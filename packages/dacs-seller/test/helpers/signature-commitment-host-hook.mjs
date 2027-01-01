@@ -18,7 +18,9 @@ export async function initialize(data) {
 export function withSignatureCommitmentOptions(source, url) {
   if (source.split(SETTING_READ).length !== 2) throw new Error('TEST the host module no longer reads its early commitment setting exactly once');
   const hooked = source.replace(SETTING_READ, 'admitCommitOnSignature(signatureCommitmentOptions().commitOnSignature ?? capabilities.commitOnSignature)');
-  return `${hooked}\nimport { signatureCommitmentOptions } from ${JSON.stringify(url)};\n`;
+  // The in-process shops have their own chain. Supply its selection only to the host's route check.
+  const scoped = hooked.replace('activeRig()', '(signatureCommitmentOptions().ownNetwork || activeRig())');
+  return `${scoped}\nimport { signatureCommitmentOptions } from ${JSON.stringify(url)};\n`;
 }
 
 /** Serves the host module with its setting read from `signatureCommitmentOptions()` first; any other module unchanged. */

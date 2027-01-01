@@ -9,7 +9,13 @@ export const packageDir = fileURLToPath(new URL('../..', import.meta.url));
 export const LOADING_MODULES = ['src/wallet/demos-quiet-hooks.mjs'];
 
 /** Modules the package ships that no entry point imports. */
-const PACKED_UNREACHED_MODULES = ['src/wallet/effect-fence.mjs', 'src/dacs/seller-https-connector.mjs'];
+const PACKED_UNREACHED_MODULES = [
+  'src/wallet/effect-fence.mjs', 'src/dacs/seller-https-connector.mjs',
+  // The own list store ships ahead of its entry-point import.
+  'src/host/own-list-store.mjs',
+  // The two-sided order and the offer rules ship switched off, so no entry point imports them; seller replies are required only when used.
+  'src/host/two-sided-composition.mjs', 'src/dacs/negotiation-buyer-rules.mjs', 'src/dacs/paid-order-create.mjs', 'src/dacs/seller-replies.mjs',
+];
 
 /** Package-relative paths of every module reachable from the given modules, sorted. Throws if an import leaves `src/`. */
 export function closureOf(entries) {

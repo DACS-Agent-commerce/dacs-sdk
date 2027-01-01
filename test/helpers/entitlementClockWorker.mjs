@@ -9,7 +9,7 @@ import {
 import { createFsSellerReceiptStore } from "../../dist/seller/receiptStoreFs.js";
 
 const [dir, step] = process.argv.slice(2);
-const { claim, request, agreement, listing, source, artifact, signer, now, block } = deserialize(readFileSync(0));
+const { claim, request, agreement, listing, source, artifact, signer, now, block, delivered } = deserialize(readFileSync(0));
 const record = (event) => appendFileSync(join(dir, "effects"), event + "\n");
 function saved(point) {
   if (step !== point) return;
@@ -65,7 +65,8 @@ const result = await runDurableFulfilmentCore({ ...request, paymentPermitId: pay
     return { status: "accepted", reconciliationId: block.reconciliationId };
   },
   reconcileDelivery: async () => sent ? block : { status: "absent", reason: "nothing submitted" },
-  resolveDelivery: pending,
+  // The second read of the delivery names the block of the first one.
+  resolveDelivery: async () => sent ? delivered : pending(),
   anchorEvidence: pending,
   resolveEvidence: pending,
 }, {

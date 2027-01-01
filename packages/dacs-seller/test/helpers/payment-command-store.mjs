@@ -34,8 +34,12 @@ const imports = {
   DELEGATED_COMMANDS_PATH: '/commands', SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH: 8192,
   isPaymentInProgress: (answer) => answer.reason === 'payment_in_progress', PAYMENT_ANSWER_WAIT_MS: 10000,
   PAYMENT_IN_PROGRESS: { status: 'held', reason: 'payment_in_progress' },
+  paymentProgress: () => imports.PAYMENT_IN_PROGRESS,
+  watchDelivery: (_, work) => work(),
   createRefusalDiagnostics: () => () => null, writeDiagnosticLine: undefined, boundedCall: (fn) => Promise.resolve(fn()),
   COSIGNATURE_ANSWER: undefined, isFinalPaymentAnswer: undefined, paymentTxHash: undefined, signSessionAnswer: undefined,
+  // These sellers keep no two-sided order.
+  twoSidedProfile: () => false, savedPaymentOutcome: () => null, sameEarlyAnswer: undefined, rebuiltEarlyAnswer: undefined,
   LatePaymentRefusal: class LatePaymentRefusal extends Error {},
 };
 const modules = new Map();

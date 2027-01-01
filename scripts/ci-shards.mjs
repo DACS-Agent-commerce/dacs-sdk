@@ -71,6 +71,7 @@ export const SPLIT_FILES = { seller: ["seller-delivery-resume.test.mjs", "seller
 export const WEIGHTS = {
   seller: {
     "abandoned-purchase-two-sided.test.mjs": 1,
+    "ingress-directory-hint.test.mjs": 2,
     "abandoned-purchase.test.mjs": 1,
     "admission-docs.test.mjs": 0.5,
     "agent-construction.test.mjs": 5.9,
@@ -230,6 +231,7 @@ export const WEIGHTS = {
     "host-status-routes.test.mjs": 4.2,
     "host-wire-state.test.mjs": 25.5,
     "http-command-boundaries.test.mjs": 0.6,
+    "installed-package-two-sided.test.mjs": 17,
     "installed-package.test.mjs": 66,
     "job-create-transport-end.test.mjs": 4,
     "journal-directory-state.test.mjs": 0.5,
@@ -531,6 +533,7 @@ export const WEIGHTS = {
   // Node 22, slow hosted run. Match top-level TAP names to files in the glob's
   // order. Count from TAP start or the previous file's last "ok" to this file's last "ok", including startup.
   "kit-client": {
+    "acceptance-observer.test.mjs": 2,
     "block-clock.test.mjs": 89,
     "classification.test.mjs": 1,
     "completed-purchase-record.test.mjs": 70,
@@ -630,6 +633,7 @@ export const WEIGHTS = {
     "test/agreement-context-readback.test.mjs": 1,
     "test/agreement-context-resolver.test.mjs": 1,
     "test/agreement-context-wired.test.mjs": 12,
+    "test/agreement-profile-update.test.mjs": 140,
     "test/agreement-required.test.mjs": 2,
     "test/anchor-write.test.mjs": 3,
     "test/authority-reader.test.mjs": 1,
@@ -787,8 +791,11 @@ export const WEIGHTS = {
     "test/paid-receipt-recovery.test.mjs": 300,
     "test/request-chain-check.test.mjs": 30,
     "test/own-record-never-run.test.mjs": 3,
+    "test/package-contents-two-sided.test.mjs": 15,
     "test/package-contents.test.mjs": 268,
     "test/packed-consumer.test.mjs": 230,
+    "test/packed-imports.test.mjs": 6,
+    "test/packed-private-imports.test.mjs": 3,
     "test/packed-sr2-receipts.test.mjs": 30,
     "test/paid-access.test.mjs": 213,
     "test/pass-context.test.mjs": 1,
