@@ -12,6 +12,7 @@ import { hasOnlyDataMembers } from '../util/ids.mjs';
 import { broadcastTaken, confirmationTransaction, hasKeys, storageConfirmationShapeMatches, nativePayloadDigest } from './payload-helpers.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import { paymentJournalCall, paymentJournalLock, paymentJournalReader } from '../dacs/payment-close-journal.mjs';
 import { isPurchaseStoreFailure } from '../dacs/purchase-store-failure.mjs';
 import { isHostStopRefusal } from '../host-stop.mjs';
@@ -24,7 +25,7 @@ import { verifyDemosSignature } from '../signatures.mjs';
 import { readTransactionSignaturePrefix } from '../dacs/transaction-signature-domain.mjs';
 import { closingVersion, readOwnerPrograms, sellerWriteDroppedThrough } from '@kynesyslabs/dacs/substrate';
 import { executionWindow, lastRunBlock, namesReferenceBlockRule, neverAppliesAgain, referenceBlockWindow } from './reference-block-window.mjs';
-import { canonicalChainIdentity, createEffectHistory, isNativeWalletLaneKey, matchesPaymentPair, nativeWalletLaneKey } from './effect-history.mjs';
+import { canonicalChainIdentity, createEffectHistory, isNativeWalletLaneKey, matchesPaymentPair, nativeWalletLaneKey, operationMetadata } from './effect-history.mjs';
 import { createRecoveryHistoryReady } from './effect-boundary.mjs';
 import { assertCurrentAuthorization, currentPassContext, insideEffectPass, notifyConnectionReleased, runInPassContext } from './pass-context.mjs';
 import { classifyDispatchHistory, keepsUnsentNumber, validClosing, interruptedClose, closedEnd, isSignedHeldSendHistory, nothingSent, provenEnd, stoppedAtItsRows, interruptedWithholdHistory, withheldBroadcast, withheldRow, completePaymentPasses, highestConfirmation, highestConfirmedForHash, referenceBlockOf } from './native-dispatch-history.mjs';
@@ -481,7 +482,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   fetchImpl = globalThis.fetch, now = () => Date.now(), stamps = { next: () => now() }, monotonicNow = () => performance.now(), timeoutMs = 10000,
   leaseMs = 30000, inclusionWaitMs = 120000, inclusionPollMs = 500, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   settlementPublication = null, deliveryPublication = null, demoArtifactPublication = null, authorityBinding, approveConfirmedWrite = null, boundary, reopenGrants = null, readReservedWrite = null,
-  networkFeeCeilingOnly = false, noRepeatUnknownConfirm = false } = {}, agreement = false, settlement = false, delivery = false, demo = false) {
+  checkBuyerRecord, networkFeeCeilingOnly = false, noRepeatUnknownConfirm = false } = {}, agreement = false, settlement = false, delivery = false, demo = false) {
   const relayOptions = [networkFeeCeilingOnly, noRepeatUnknownConfirm];
   if (relayOptions.some((option) => typeof option !== 'boolean') || (relayOptions.includes(true) && (!agreement || settlement))) throw new TypeError('networkFeeCeilingOnly and noRepeatUnknownConfirm are boolean options of the Agreement transport only');
   if (!BOUNDARY_METHODS.every((name) => typeof boundary?.[name] === 'function')) throw new TypeError(`the effect boundary needs ${BOUNDARY_METHODS.join(', ')}`);
@@ -794,6 +795,24 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   const unavailable = (message, cause) => ({ status:'unavailable',message,cause });
   // Lane and intent rows that hold no broadcast answer: still at broadcast-started, or finished at the last check as withheld.
   const unanswered = (stored) => stored.closing === undefined && ((stored.stage === 'broadcast-started' && !stored.storageWriteReopened) || withheldRow(stored));
+  // The same content can be signed more than once. A foreign dispatch is
+  // unrelated only when its earlier signature identifies a different payment.
+  function separatePaymentHistory(records, operationId, artifact, hash, laneKey) {
+    const passes=new Map();
+    for(const record of records) {
+      if(record.operationId===operationId) continue;
+      if(record.artifactHash===artifact || typeof record.operationId!=='string' || !record.operationId) return false;
+      const key=JSON.stringify([record.artifactHash,record.passId]);
+      if(record.state==='signed') {
+        const other=decodeSignedTransaction(record.bytes), text=JSON.stringify(other);
+        if(!other?.content || !ADDRESS.test(other.content.from ?? '') || lane(other.content.from)!==laneKey
+          || !Number.isSafeInteger(other.content.nonce) || other.hash===hash || other.hash!==sha(JSON.stringify(other.content))
+          || Buffer.from(text).toString('base64')!==record.bytes || sha(text)!==record.artifactHash || passes.has(key)) return false;
+        passes.set(key,operationMetadata(record));
+      } else if(!isDeepStrictEqual(passes.get(key),operationMetadata(record))) return false;
+    }
+    return true;
+  }
   // A reopen needs one artifact, one pin and consistent open rows. An unavailable history never authorizes a request.
   async function nativeEligibility({ operationId, lane:laneKey, hash }) {
     let records;

@@ -152,14 +152,19 @@ export async function preparedProjection(source, plan, signal) {
   return content === undefined ? null : { hash, content, signature: tx.signature };
 }
 
-// Whether signed content makes exactly the edits of its plan (the storage fee, the program, gas and one nonce) and its gas and fees stay
-// within the limit it was claimed under. The wallet checks the same before it signs.
-export function signedCreateChargeMatches({ gcr_edits: edits, transaction_fee: fee }, { owner: account, nativeAddress: target, payload }, feeCeilingOs) {
-  const create = payload.content.data[1], fees = signedGasAndFeesOs(fee), edit = (type, members) => ({ type, isRollback: false, txhash: '', ...members });
+// The storage fee, the program, gas and one nonce must match the CREATE exactly.
+export function signedCreateEditsMatch(edits, account, target, create) {
+  const edit = (type, members) => ({ type, isRollback: false, txhash: '', ...members });
   const expected = [edit('balance', { operation: 'remove', account, amount: String(storageFeeOs(create.data)) }),
     edit('storageProgram', { target, context: { operation: 'CREATE_STORAGE_PROGRAM', sender: account, data: { variables: create, metadata: create.metadata } } }),
     edit('balance', { operation: 'remove', account, amount: String(SDK_GAS_OS) }), edit('nonce', { operation: 'add', account, amount: 1 })];
-  return canonicalize(edits.map((item) => (item?.type === 'balance' ? { ...item, amount: signedFeeOs(item.amount) } : item))) === canonicalize(expected)
+  return canonicalize(edits.map((item) => (item?.type === 'balance' ? { ...item, amount: signedFeeOs(item.amount) } : item))) === canonicalize(expected);
+}
+
+// For a claimed write the edits must match the plan and the fees must also fit its limit.
+export function signedCreateChargeMatches({ gcr_edits: edits, transaction_fee: fee }, { owner: account, nativeAddress: target, payload }, feeCeilingOs) {
+  const fees = signedGasAndFeesOs(fee);
+  return signedCreateEditsMatch(edits, account, target, payload.content.data[1])
     && typeof feeCeilingOs === 'string' && fees !== null && fees <= BigInt(feeCeilingOs);
 }
 
