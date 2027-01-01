@@ -1,13 +1,14 @@
+import { setPaymentTime } from '../../src/wallet/payment-time.mjs';
 // The wallet's side of a purchase world: a second real Agreement transport over the world's journal file, with its own
 // journal handle and a scripted TEST node, as the wallet relay runs beside the purchase service. It runs in this process or
 // in its own (this file is also that child's entry point), behind one set of members. No network, chain or funds.
 // The world needs `pinVersion: BOUND_PIN_VERSION`, so both sides name one pin version. Import this file after installing the
 // world's readback stand-ins.
 import { BOUND_PIN_VERSION, writingBoundary } from './transport-boundary.mjs'; // first: it installs the purchase-admission hook
+import { signedWrite, walletContent } from './unpaid-world.mjs';
 import { fork } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { nativeSendEdits } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { nativePayloadDigest } from '../../src/public/portal/embedded-wallet/sdk-provider.mjs';
 import { createDevnetAgreementTransport } from '../../src/wallet/devnet-native-transport.mjs';
 import { openDurableWalletJournal } from '../../src/wallet/durable-journal.mjs';
@@ -18,7 +19,6 @@ export const NOW = 1_900_000_000_000;
 const FILE = fileURLToPath(import.meta.url);
 const MEMBERS = ['lease', 'confirm', 'broadcast', 'release', 'sent', 'arm', 'reached', 'letGo', 'laneAnswer'];
 const LANE_PREFIX = 'devnet/native-wallet/';
-const FEE = Object.freeze({ network_fee: '1000000000', rpc_fee: '1000000000', additional_fee: '0', rpc_address: null });
 const START_LIMIT_MS = 30_000, READY = 0;
 const sha = (value) => createHash('sha256').update(value).digest('hex');
 
@@ -90,6 +90,7 @@ export function createRelay({ path, pins, address, nonce = 1, clockMs = 0 }) {
   const rpc = (extra, data, headers) => transport.rpc({ method: 'execute', params: [{ extra, data }] }, headers);
   return {
     async lease(transfer, [bindHeaders, signatureHeaders]) {
+      if (transfer) setPaymentTime(journal, address, transfer.payloadDigest, () => 30_000);
       const { binding } = await transport.walletBinding({ phase: 'bind', address }, bindHeaders);
       return transport.walletBinding({ phase: 'signature', address, binding, ...(transfer ? { transfer } : {}) }, signatureHeaders);
     },
@@ -149,10 +150,7 @@ export function walletHand(wallet, { clockMs = 0 } = {}) {
   let stamp = 0;
   return {
     sign(payload) {
-      const { to: payee, amount } = payload.content;
-      const content = { ...structuredClone(payload.content), from_ed25519_address: wallet.address, transaction_fee: { ...FEE },
-        gcr_edits: nativeSendEdits({ payer: wallet.address, payee, amount }) }, hash = sha(JSON.stringify(content));
-      return { content, signature: { type: 'ed25519', data: wallet.signHex(hash) }, hash, status: '', blockNumber: null };
+      return signedWrite(walletContent(payload.content), wallet.signHex);
     },
     headers() {
       const identity = `ed25519:${wallet.address}`, timestamp = String(NOW + clockMs + (stamp += 1));

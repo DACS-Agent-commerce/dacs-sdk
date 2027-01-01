@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { relayFixture, sha } from './helpers/lease-relay.mjs';
 const { openKeylessInnerTransport } = await import('../src/wallet/keyless-inner-transport.mjs');
 const { createReopenGrants } = await import('../src/wallet/withheld-reopen-grants.mjs');
+const { SDK_GAS_OS, signedFeesOs } = await import('../src/wallet/signed-write-fees.mjs');
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const observe = promise => {
@@ -136,9 +137,10 @@ test('queued reopen is unavailable before RPC authentication and a late grant ne
   t.after(() => inner.close());
   const { tx } = await own.payment(), operationId = 'test-withheld', lane = own.lane;
   const artifactHash = sha(JSON.stringify(tx)), bytes = Buffer.from(JSON.stringify(tx)).toString('base64');
+  const debitOs = String(signedFeesOs(tx.content.transaction_fee) + SDK_GAS_OS);
   for (const state of ['signed','dispatch-started','dispatch-withheld']) {
     rows.set(['eb',encodeURIComponent(lane),artifactHash,'p1',state].join('/'),
-      { state, operationId, lane, artifactHash, bytes, passId:'p1', pinVersion:options.admission.binding.profile.pinVersion });
+      { state, operationId, lane, kind:'native', paidWrite:true, debitOs, artifactHash, bytes, passId:'p1', pinVersion:options.admission.binding.profile.pinVersion });
   }
   const scope = { operationId, lane, hash:tx.hash };
   assert.equal((await inner.reopenEligibility(scope)).status, 'never-transmitted');

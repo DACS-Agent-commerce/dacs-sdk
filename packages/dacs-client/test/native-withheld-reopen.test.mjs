@@ -691,3 +691,98 @@ test('a signed-held history reopens nothing, for a transfer, held right after si
     });
   }
 });
+
+test('the real wallet session refuses to reopen a withheld native payment until a purchase store is bound, also after a restart', async t => {
+  const { bindPaymentLane, requirePaymentStoreForReopen } = await import('../src/wallet/payment-proof-lane.mjs');
+  const { openDatabase, createOperationStore } = await import('./helpers/composed-purchase-store.mjs');
+  const { createCoordinateStore } = await import('../src/dacs/wallet-transactions.mjs');
+  const { savePaymentApproval } = await import('./helpers/payment-approval.mjs');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  let fenceCalls = 0;
+  const w = await nodeWorld(t, { ownerWrap: owner => ({
+    ...owner,
+    acquireConnectionFence: (...args) => { fenceCalls++; return owner.acquireConnectionFence(...args); },
+  }) });
+  const { address, signed, hash, lane, operationId, signRpc } = await retainedWalletPayment(t, w);
+  for (let i = 0; i < 2; i++) {
+    await w.restart();
+    requirePaymentStoreForReopen(w.session.transport);
+    const callsBefore = w.node.calls.length, fencesBefore = fenceCalls;
+    const capability = w.session.withheldReopen.register({ operationId, lane, hash });
+    await assert.rejects(() => w.session.withheldReopen.reopen({ capability, signRpc }), { code: 'outcome_unknown', message: /not known yet.*purchase store/i });
+    assert.equal(signRpc.mock.callCount(), 0);
+    assert.deepEqual([w.node.confirms, w.node.broadcasts], [[], []]);
+    assert.equal(fenceCalls, fencesBefore, 'unbound reopen must not enter the connection fence');
+    assert.equal(w.node.calls.length, callsBefore, 'unbound reopen must not bind against the node');
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'unbound-reopen-store-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = openDatabase(join(dir, 'store.sqlite'));
+  t.after(() => db.close());
+  const nowMs = Date.now();
+  const ops = createOperationStore({ db, handoffSecret: 'TEST-marker-'.repeat(4), now: () => nowMs });
+  const coordinates = createCoordinateStore({ db, now: () => nowMs });
+  db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('local', 'local', 'local', new Date(nowMs).toISOString());
+  const { operation } = ops.createIdempotent({ accountId: 'local', kind: 'purchase', request: {}, idempotencyKey: 'unbound-1', status: 'approved',
+    terms: { network: 'testnet', buyer: { wallet: address }, seller: { payee: signed.content.to }, price: { amountOs: String(signed.content.amount) } },
+    termsHash: createHash('sha256').update('terms').digest('hex'), expiresAt: new Date(nowMs + 3600_000).toISOString() });
+  savePaymentApproval(db, operation, nowMs);
+  coordinates.save({ operationId: operation.id, kind: 'dem-transfer', network: 'testnet', from: address, nonceFence: signed.content.nonce - 1,
+    expectedNonce: signed.content.nonce, target: signed.content.to, amountOs: String(signed.content.amount), payload: { content: signed.content } });
+  ops.transition(operation.id, 'approved', 'payment_handoff');
+  bindPaymentLane({}, w.session.transport, db);
+  const boundFencesBefore = fenceCalls;
+  const capability = w.session.withheldReopen.register({ operationId, lane, hash });
+  const answer = await w.session.withheldReopen.reopen({ capability, signRpc });
+  assert.equal(answer.result, 200);
+  assert.deepEqual(w.node.broadcasts.map(b => b.hash), [hash]);
+  assert.equal(fenceCalls > boundFencesBefore, true, 'bound reopen enters the connection fence');
+  await assert.rejects(w.session.withheldReopen.reopen({
+    capability: w.session.withheldReopen.register({ operationId, lane, hash }), signRpc,
+  }), { code: 'outcome_unknown' });
+  assert.deepEqual(w.node.broadcasts.map(b => b.hash), [hash]);
+});
+
+test('with two-sided checks off the real unbound wallet reopens once across restarts', async t => {
+  const w = await nodeWorld(t);
+  const { hash, lane, operationId, signRpc } = await retainedWalletPayment(t, w);
+  const reopen = () => w.session.withheldReopen.reopen({
+    capability: w.session.withheldReopen.register({ operationId, lane, hash }), signRpc,
+  });
+  await w.restart();
+  assert.equal((await reopen()).result, 200);
+  const signatures = signRpc.mock.callCount();
+  assert.ok(signatures > 0);
+  await assert.rejects(reopen, { code: 'outcome_unknown' });
+  await w.restart();
+  await assert.rejects(reopen, { code: 'outcome_unknown' });
+  assert.equal(signRpc.mock.callCount(), signatures);
+  assert.deepEqual(w.node.broadcasts.map(b => b.hash), [hash]);
+});
+
+async function retainedWalletPayment(t, w) {
+  const { nativeWalletLaneKey } = await import('../src/wallet/effect-history.mjs');
+  const { TP1_APPROVED_IDENTITY_RECORD } = await import('@kynesyslabs/dacs/wire');
+  const wallet = await signingWallet(w);
+  const address = w.session.wallet.getPublicAccount().address;
+  const tx = structuredClone(w.request.params[0]);
+  tx.content.from_ed25519_address = address;
+  tx.content.transaction_fee = { network_fee: '1000000000', rpc_fee: '1000000000', additional_fee: '0', rpc_address: null };
+  const hash = createHash('sha256').update(JSON.stringify(tx.content)).digest('hex');
+  const signed = { content: tx.content, signature: { type: 'ed25519', data: wallet.signBytes(Buffer.from(hash)).toString('hex') }, hash, status: '', blockNumber: null };
+  const lane = nativeWalletLaneKey({ network: TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity }, address);
+  const pinVersion = w.admission.binding.profile.pinVersion;
+  const operationId = 'TEST-unbound-reopen';
+  const artifact = { operationId, lane, kind: 'native', paidWrite: true, debitOs: SIGNED_FEES_OS, pinVersion, artifactHash: createHash('sha256').update(JSON.stringify(signed)).digest('hex') };
+  const history = createEffectHistory({ journal: w.journal() });
+  await history.append({ ...artifact, passId: 'p1', state: 'signed', bytes: Buffer.from(JSON.stringify(signed)).toString('base64') });
+  await history.append({ ...artifact, passId: 'p1', state: 'dispatch-started' });
+  await history.append({ ...artifact, passId: 'p1', state: 'dispatch-withheld', cause: { code: 'writes_stopped' } });
+  const row = { stage: 'failed', hash, nonce: signed.content.nonce, signedTransaction: signed, pinVersion, failure: { withheld: true } };
+  await w.journal().put(lane, row);
+  await w.journal().put(`devnet/native-transfer/${hash}`, row);
+  const signRpc = t.mock.fn(async message => wallet.signBytes(Buffer.from(message)).toString('hex'));
+  return { address, signed, hash, lane, operationId, signRpc };
+}

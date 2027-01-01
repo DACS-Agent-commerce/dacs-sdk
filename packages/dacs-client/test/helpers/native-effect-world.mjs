@@ -1,3 +1,4 @@
+import { setPaymentTime } from '../../src/wallet/payment-time.mjs';
 // Test-only world for the native transport's effect paths: the real transport
 // and durable journal in this process against a scripted TEST node. With
 // `bound` (a tp1 binding fixture) the transport's effect boundary is built here
@@ -139,7 +140,10 @@ export function nativeWorld(t, { bound, agreement = false } = {}) {
     journalEntries: async () => await journal.entries(),
     plant: (key, record) => journal.put(key, record),
     bind: async (who = address) => (await transport.binding({ phase: 'bind', address: who })).binding,
-    signature: (binding, who = address, transfer = undefined) => transport.binding({ phase: 'signature', address: who, binding, ...(transfer ? { transfer } : {}) }),
+    signature: (binding, who = address, transfer = undefined) => {
+      if (transfer) setPaymentTime(transport.journal, who, transfer.payloadDigest, () => 30_000);
+      return transport.binding({ phase: 'signature', address: who, binding, ...(transfer ? { transfer } : {}) });
+    },
     lease: async () => { const binding = await world.bind(); return { ...await world.signature(binding), binding }; },
     release: leaseId => transport.binding({ phase: 'release', address, leaseId }),
     confirm: tx => transport.rpc({ method: 'execute', params: [{ extra: 'confirmTx', data: tx }] }, auth()),

@@ -1,15 +1,15 @@
+import { readAlternateDeliveryRecords } from './alternate-payment.mjs';
 import { separateStart, restartHelp } from './restart-stop.mjs';
-import { BEGIN_REQUEST_MISSING, refusalErrorFor } from "./delegated-commands.mjs";
-import {
-  joinTwoSidedVet, mutualAgreementInput, requireApprovedPolicy, sellerIdentityMatches,
-} from "./two-sided-vet.mjs";
+import { BEGIN_REQUEST_MISSING, refusalErrorFor, savedRefusalError } from './delegated-commands.mjs';
+import { walletLaneTarget } from '../wallet/wallet-lane.mjs';
+import { paymentLaneHeld, sharePaymentLane } from '../wallet/payment-proof-lane.mjs';
+import { isTwoSidedVet, joinTwoSidedVet, mutualAgreementInput, requireApprovedPolicy, sellerIdentityMatches } from './two-sided-vet.mjs';
 import { transferClaimsKey, onCreateAuthorized } from '../wallet/devnet-native-transport.mjs';
-import {
-  createProvenUnpaid, createRetirementProof, NO_PAYMENT_REQUEST, requireUnpaid, unmarkedApprovalHeld,
-} from "./unpaid-closing.mjs";
+import { createProvenUnpaid, createRetirementProof, NO_PAYMENT_REQUEST, refreshUnpaidDomain, requireUnpaid, unmarkedApprovalHeld } from './unpaid-closing.mjs';
+import { checkBuyerStart } from './buyer-start.mjs';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { peerCode } from "@kynesyslabs/dacs/ingress/v1";
+import { peerCode, peerRefusalText } from '@kynesyslabs/dacs/ingress/v1';
 import { assertPurchaseActionsAdmitted } from './action-admission.mjs';
 import { purchaseActionsAdmitted, assertWithinFeeCeiling, assertWriteWithinFeeCeiling, expectedPurchaseChargeOs, retainedCreateChargeOs, CREATE_STORAGE_RESERVE_OS } from '../public-admission.mjs';
 import { bindHostStop, createHostStop, isHostStopRefusal, stopRefuses } from '../host-stop.mjs';
@@ -54,7 +54,7 @@ import { bindRequestFeeCeiling } from '../wallet/signed-write-fees.mjs';
 import { approvalWindowElapsed, expireElapsed, paymentClock, twoSidedOrder } from '../host/purchase-ops.mjs';
 import { BUYER_RECORD } from '../wallet/buyer-record-create.mjs';
 import { checkPlans, freeUnusedCheckPlan, heldCheckText } from './buyer-check-plans.mjs';
-import { registerIssuanceReader, readForPayment } from './purchase-issuance.mjs';
+import { registerIssuanceReader, readForPayment, paymentLaneRequest, bindIssuanceLane } from './purchase-issuance.mjs';
 import { registerAgreementSettlement } from './retained-agreement.mjs';
 import { failedCreates } from './failed-agreement.mjs';
 import { TOO_LATE_FOR_AGREEMENT, createAgreementCreateClaim, createReadbackDue, endedCreateHelp, failedCreateHelp } from './agreement-create-claim.mjs';
@@ -71,6 +71,7 @@ import {
   fixedPriceAgreementLogicalAddress,
   ORCHESTRATION,
   paymentEvidenceAddress,
+  pendingDeliveryPatch,
   planAgreement,
   planAgreementFromInput,
   plainJson,
@@ -85,13 +86,14 @@ import { COMMITMENT_NOT_READ_BACK, HANDED_OUT, PAYMENT_NOT_READ_BACK, REASK_GAP_
 import { assertLatePaymentDue, mayUseReadyAnswer, rebaseLatePayment, reportLate } from './late-payment.mjs';
 import { storeCall } from './purchase-store-failure.mjs';
 import { paymentRecoveryDoubt } from './payment-close-journal.mjs';
+import { closeUncalledPayment, readEarlierHandoff } from '../wallet/payment-key.mjs';
 import { endPaymentKey } from '../wallet/payment-key-end.mjs';
 import { lookupBody, paymentLookup, pollPayment } from './payment-progress.mjs';
 import { paymentCommandRoom } from './payment-command-room.mjs';
 import { pendingResume, refusedResumeScope, resumeGuidance, sendPaymentResume } from './payment-resume-retry.mjs';
 import { readResumeOutcome, resumeHead, sendingAt, suspensionToRestore, unanswered, withheldEntry } from './delegated-payment-resume.mjs';
 import { isAgreementContextRouteResolver } from './agreement-context-resolver.mjs';
-import { bootstrapEndPatch, bootstrapOutcomeOf } from './bootstrap-outcome.mjs';
+import { VET_NON_PASS, bootstrapEndPatch, bootstrapOutcomeOf } from './bootstrap-outcome.mjs';
 import { expiredChallengeHelp, PAYMENT_UNCERTAIN_REASON } from './purchase-display.mjs';
 import { DEM_DELIVERY_CONTEXT_SOURCE, demDeliveryContextConfig, demDeliveryContextReadBackSupplied, readBackDemDeliveryContext, releaseDemDeliveryContext, resolveDemDeliveryBuyerContext } from './dem-delivery-context-consumer.mjs';
 import { SELLER_SR2_PUBLIC_PROJECTION } from './seller-sr2-agreement-consumer.mjs';
@@ -107,13 +109,14 @@ import { createSellerSessionCommandClient } from './seller-session-command-clien
 import { SELLER_ANSWER_CLASS } from './seller-response-class.mjs';
 import { admitNewSessionRequest, admitReplyRequest, sealedSessionAnswer, sessionAnswerFits, sessionRequest, sessionRequestKey, sessionSnapshot, storedSessionReplay } from './seller-session-records.mjs';
 import { anchoredTupleMembers, matchesCommitmentSummary } from './continuation-evidence.mjs';
-import { readDemDeliveryReady } from './dem-delivery-consumer.mjs';
+import { readDemDeliveryReady, heldPaymentEvidence, readPendingDelivery, matchesPendingDelivery } from './dem-delivery-consumer.mjs';
 import { CHAIN_POINTER_ASK_LIMIT, CHAIN_READBACK_OPERATOR_ACTION, chainPointerAskDue, deliveryPointerDiffers, missingChainPointers, replacementAnswerProblem } from './seller-session-lifecycle.mjs';
 import { createSignatureDomainLatch, hasSignatureDomainActivationHeight } from './transaction-signature-domain.mjs';
 import { NATIVE_DEM_DELIVERY_SOURCE, nativeDemDeliveryConfig } from './native-dem-delivery-consumer.mjs';
 import { DEVNET_NATIVE_COMMITMENT_MARKER, devnetNativeCommitmentConfig } from '../devnet-demo/commitment-consumer.mjs';
 import { createBuyerChainReadback, POINTER_MISSING, signedCreateBytes, signedCreateFor } from './buyer-chain-readback.mjs';
 import { cutText } from '../util/text.mjs';
+import { projectPurchaseResults, publicPurchase } from '../util/public-purchase.mjs';
 import { settleOnAbort } from '../util/http.mjs';
 import { isRecord, OS_INTEGER } from './chain.mjs';
 import { payloadHash } from './wallet-transactions.mjs';
@@ -337,7 +340,7 @@ export const STAGE_HELP = {
   'bundle-rejected': 'Payment and delivery verify, but the completed bundle copies do not (missing, invalid or divergent). Nothing more was signed.',
 };
 
-const ACCEPTED = new Set(['committed', 'awaiting-claim', 'payment-evidenced', 'delivery-ready', 'delivered', 'awaiting-countersignature', 'completed', 'claim-rejected', 'evidence-rejected', 'delivery-rejected', 'bundle-rejected']);
+const ACCEPTED = new Set(['delivered-evidence-pending', 'committed', 'awaiting-claim', 'payment-evidenced', 'delivery-ready', 'delivered', 'awaiting-countersignature', 'completed', 'claim-rejected', 'evidence-rejected', 'delivery-rejected', 'bundle-rejected']);
 
 const COUNTERSIGNED_HELP = 'Your counter-signature is saved and the buyer copy write was sent once. It is only read back, never sent again, and nothing more is signed. Call verify_deal, or re-check in the approval link, to read it back and finish the copy exchange.';
 
@@ -561,7 +564,7 @@ export function protocolView(operation, deadlineOptions = {}) {
 export class StaleProtocolCheck extends OperationError {
   constructor(operation) {
     super('protocol_check_stale', 'another check saved newer progress for this purchase first; this check was not saved');
-    this.operation = operation;
+    this.operation = publicPurchase(operation);
   }
 }
 class StaleRequestRecords extends StaleProtocolCheck {}
@@ -586,6 +589,7 @@ export const requirePurchasePolicy = protocol => { flightReaders.get(protocol)?.
 
 /** registerPlanFlightReader(publicProtocol, internalProtocol) lets the purchase service read `internalProtocol`'s synchronous plan-flight state through the public object. Returns undefined. */
 export function registerPlanFlightReader(publicProtocol, internalProtocol) {
+  sharePaymentLane(publicProtocol, internalProtocol);
   flightReaders.set(publicProtocol, flightReaders.get(internalProtocol));
 }
 
@@ -601,13 +605,8 @@ function approvalReader(protocol, operation) {
   if (!reader && separateStart(operation) && operation.terms.protocol?.partyCheck === 'two-sided') throw new OperationError('approval_scope_changed', 'The approved values cannot be checked. Restore the approved connection to continue.');
   return reader;
 }
-/** Checks the saved values before approval. A renewal returns the connection to sign, or saves it with the consumed challenge id. */
-export function approvalRenewalOf(protocol, operation, challengeId) {
-  const reader = flightReaders.get(protocol);
-  if (reader) return reader.approvalRenewal(operation, challengeId);
-  if (operation.status === 'awaiting_approval' && operation.terms.protocol?.sellerTransport?.delegation) throw changedApproval();
-  return null;
-}
+/** approvalRenewalOf(protocol, operation, challengeId) returns null unless this program needs the buyer's fresh approval to go on. Without a challenge id it returns the line that approval signs; with the consumed one's id it saves this program as the purchase's holder and returns the saved row. */
+export const approvalRenewalOf = (protocol, operation, challengeId) => approvalReader(protocol, operation)?.approvalRenewal(operation, challengeId) ?? null;
 /** continuationOf(protocol, operation, challengeId) is the same for a two-sided purchase, whose request to go on names no payment: without a challenge id it returns that request's `{ connection, until }`. It returns null for every other purchase. */
 export const continuationOf = (protocol, operation, challengeId) => approvalReader(protocol, operation)?.continuation(operation, challengeId) ?? null;
 /** checkedRenewalOf(protocol, operation) resolves what approvalRenewalOf returns without a challenge id. Rejects approval_scope_changed when this program does not have the approved values. It waits, so no transaction may be open. Package-internal. */
@@ -635,7 +634,7 @@ export function finishPaymentClose(held, rows) {
 }
 
 // Stored seller requests (DC-CW5): the transport and records share one closed route policy.
-const REPLAY_STAGES = new Set(['agreement-anchored', 'seller-committed', 'payment-observed', 'payment-evidenced', 'native-payment-evidence-held', 'delivery-ready', 'delivery-rejected', 'delivered']);
+const REPLAY_STAGES = new Set(['delivered-evidence-pending', 'agreement-anchored', 'seller-committed', 'payment-observed', 'payment-evidenced', 'native-payment-evidence-held', 'delivery-ready', 'delivery-rejected', 'delivered']);
 const UNSTARTED_CLASSES = new Set([SELLER_ANSWER_CLASS.NOT_STARTED, SELLER_ANSWER_CLASS.NOT_SENT]);
 const CLOSED_APPROVAL = new Set(['approval_missing', 'approval_withdrawn', 'approval_terminal', 'approval_unreadable']);
 const APPROVAL_FIELDS = ['current', 'purchaseId', 'buyer', 'binding', 'signedDelegation', 'rev', 'originalDeadline',
@@ -701,6 +700,11 @@ function approvalEnd(operation) {
 }
 /** The last time at which a payment of `operation` can still be approved and handed out: PAYMENT_START_MIN_LEFT_MS before its approval's first end. */
 export const paymentPossibleUntil = (operation) => approvalEnd(operation) - PAYMENT_START_MIN_LEFT_MS;
+export function agreementWriteLate(operation, written) {
+  const end = paymentPossibleUntil(operation);
+  return (isTwoSided(operation) ? !(written <= end) : written > end)
+    || (Boolean(operation.terms.protocol?.sellerTransport?.delegation) && !(written < operation.state.protocol.sessionCommandCapability?.expiresAt));
+}
 /** Refuses payment_time_too_short when `time` is after paymentPossibleUntil(operation). Only for a purchase whose payment was not handed out. */
 export function requirePaymentTime(operation, time) {
   if (time <= paymentPossibleUntil(operation)) return time;
@@ -720,10 +724,10 @@ function approvalBaseline({ sessionBegin: begin }) {
 
 // A reopened Node wallet has a new connection. This digest covers the rest of
 // its admission (the network included), the wallet and its durable journal.
-function recoveryDigest(binding, journal, buyer) {
+function recoveryDigest(binding, journal, buyer, profile = binding.profile) {
   const journalId = boundJournalId(binding, journal, buyer);
   if (!journalId) return null;
-  const { profile, recordDigest, local: { endpoint, transportAuthority } } = binding;
+  const { recordDigest, local: { endpoint, transportAuthority } } = binding;
   return approvalDigest({ journalId, buyer, profile, recordDigest, endpoint, transportAuthority });
 }
 
@@ -762,6 +766,11 @@ function begunByAlpha2(protocol) {
   return exactKeys(sessionBegin.approvalSnapshot, ALPHA2_APPROVAL_FIELDS) && fieldsWithin(sessionBegin, ALPHA2_BEGIN_FIELDS) && isRecord(sellerRequests?.[sessionRequestKey(sessionBegin.requestId)])
     && Object.entries(sellerRequests).every(([key, { sentAt, ...request }]) => (sentAt === undefined || paymentReport(key, request)) && fieldsWithin(request, ALPHA2_REQUEST_FIELDS))
     && fieldsWithin(transfer, new Set(['txHash', 'blockNumber', 'includedAt'])) && namesNoTime(protocol) && Object.values(delegatedCommandHandoffs).every(namesNoTime);
+}
+export function needsPaidReadback(operation, binding) {
+  const p = operation.state.protocol, saved = p.sessionBegin?.approvalSnapshot;
+  if (!saved || (!isTwoSided(operation) && !begunByAlpha2(p)) || approvalDigest(binding) === saved.bindingDigest) return false;
+  return !isTwoSided(operation) || p.sessionDelegation?.payload?.profile?.revision !== binding.profile.revision || begunByAlpha2(p);
 }
 // A signed Agreement may continue under the delegation verified at admission. A new holder always needs the same journal.
 function keptAgreement(row, saved, binding, journal, feeLimits) {
@@ -1282,7 +1291,9 @@ function closedResumeWindow(head) {
 // service declaration: with the wallet bridge, both are needed for protocol purchases. The seller is reached only at the verified
 // chain Listing's `publicEndpoint`, where its signed discovery document is read and verified before the first wallet message.
 export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, passiveOnly = false, fetchImpl = globalThis.fetch, now = () => Date.now(), deliveryDeadlineWatch = null, readbackCache = null, store, buyerAccess = null, admission, stopped, chain, feeCeilingOs, receiptFeeCeilings, buyerMandateCapOs, listingVerifier, service, onAgreementCreateClaimed }) {
+  if (!passiveOnly && dacsProtocol?.twoSidedVet) checkBuyerStart(db, { dacsProtocol }, now);
   const vet = dacsProtocol?.twoSidedVet;
+  if (vet !== undefined && !isTwoSidedVet(vet)) throw new TypeError('invalid two-sided check');
   const hostStop = createHostStop(stopped);
   const assertPurchaseOpen = () => { assertPurchaseActionsAdmitted(); hostStop.assert(); };
   const { transaction } = purchaseStore(store);
@@ -1315,6 +1326,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
   const canRetire = passiveOnly || !db ? () => false : createRetirementProof(evidence);
   const twoSided = vet && !passiveOnly ? joinTwoSidedVet(vet, { binding: admission?.binding, db, store, ops, transaction, now, assertPurchaseOpen, journal: walletConfig?.journal,
     claimsKey: evidence.claimsKey, freeEndedPlans: () => purchases.freeEndedPlans(), transport: sourceCapability }) : null;
+  function assertVetAccess(operation) {
+    assertPurchaseOpen();
+    assertBuyerAccess(operation.terms.buyer.wallet, operation);
+    if (!joined(operation)) throw new OperationError('two_sided_check_off', 'This purchase has no two-sided check.');
+  }
   const joined = operation => {
     if (!twoSidedOrder(operation)) return null;
     if (!twoSided) throw new OperationError('two_sided_check_off', 'The two-sided check is switched off.');
@@ -1419,19 +1435,35 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
   }
   const feeLimits = { feeCeilingOs: feeCeilingOs ?? null, receiptFeeCeilings: receiptFeeCeilings ?? null, buyerMandateCapOs: buyerMandateCapOs ?? null };
   function approvalRenewal(operation, challengeId) {
+    if (separateStart(operation)) return null; // Check the saved values without renewing the connection.
     const row = challengeId === undefined ? operation : ops.get(operation.accountId, operation.id);
     const begin = row?.state.protocol?.sessionBegin, saved = begin?.approvalSnapshot, journal = walletConfig?.journal;
     const unproven = row?.status === 'agreement_pending' && digestString(saved?.recoveryDigest)
-      && recoveryDigest(admission.binding, journal, saved.buyer) === saved.recoveryDigest && journalHolders.get(journal)?.holderState(saved.holder) === 'unproven';
-    if (unproven) checkSessionWindow(row, approvalBaseline(row.state.protocol), now(), begin.scope);
+      && (recoversHere(saved, admission.binding, journal) || keptAgreement(row, saved, admission.binding, journal, feeLimits))
+      && journalHolders.get(journal)?.holderState(saved.holder) === 'unproven';
+    if (unproven) checkSessionWindow(row, approvalBaseline(row.state.protocol), approvalTime(row, db, now), begin.scope);
     const approvalSnapshot = unproven && takenOver(row, saved, admission.binding, journal, feeLimits, 'unproven');
     if (!approvalSnapshot) {
+      if (row.terms.protocol?.partyCheck !== 'two-sided' && (row.status === 'awaiting_approval' || (row.status === 'agreement_pending' && saved))) requireOrdinaryApproval(row);
       if (challengeId !== undefined) throw new OperationError('invalid_state', 'this purchase no longer needs approval renewal');
-      if (row.status === 'awaiting_approval' || (row.status === 'agreement_pending' && saved)) requireApprovedValues(row);
       return null;
     }
     if (challengeId === undefined) return { 'seller-session': `continue on connection ${approvalSnapshot.bindingDigest}` };
     return save(row, { sessionBegin: { ...begin, approvalSnapshot } }, { event: 'protocol_seller_approval_renewed', data: { challengeId } });
+  }
+  // The same renewal for a two-sided purchase, asked with a request of its own. It moves no deadline and ends with the first one saved.
+  function continuation(operation, challengeId) {
+    if (!twoSidedOrder(operation)) return null;
+    const renewed = approvalRenewal(operation, challengeId);
+    if (!renewed || challengeId !== undefined) return renewed;
+    const { originalDeadline, currentDeadline, expiresAt } = operation.state.protocol.sessionBegin.approvalSnapshot;
+    return { connection: approvalDigest(admission.binding), until: Math.min(originalDeadline, currentDeadline, expiresAt) };
+  }
+  // Without a renewal the approved values decide. Their comparison waits, so only approvalRenewal itself runs inside a transaction.
+  async function checkedRenewal(operation) {
+    const renewal = approvalRenewal(operation), { status, state } = operation;
+    if (!renewal && (status === 'awaiting_approval' || (status === 'agreement_pending' && state.protocol?.sessionBegin?.approvalSnapshot))) await requireApprovedValues(operation);
+    return renewal;
   }
   const sellerRequestTime = row => ['agreement_pending', 'awaiting_approval', 'approved'].includes(row.status) ? approvalTime(row, db, now) : now();
   // `paid.txHash`: the transfer that the payment report of this client read again on the chain, if it did.
@@ -1664,20 +1696,20 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
   }
   // The answered payment entry that points at a ready delivery and carries the payment evidence's signed projection: the purchase
   // reads it back from the chain before it relies on it, and while it is kept answered no other payment is sent.
-  const paymentCandidate = (p) => routeEntries(p, DACS_SELLER_HTTP_PATHS.payments).map(([, entry]) => entry).find((entry) => entry.stage === 'answered' && !entry.refusal
-    && DELIVERY_READY.has(savedAnswer(entry).delivery?.status) && isRecord(savedAnswer(entry).signedProjection));
+  const paymentCandidate = (p, operation) => routeEntries(p, DACS_SELLER_HTTP_PATHS.payments).map(([, entry]) => entry).find((entry) => entry.stage === 'answered' && !entry.refusal
+    && DELIVERY_READY.has(savedAnswer(entry, operation).delivery?.status) && isRecord(savedAnswer(entry, operation).signedProjection));
   // The same payment claim stays open while the seller waits for delivery evidence.
   const heldEvidence = delivery => delivery?.status === 'delivery-ready' && delivery.evidencePublication === 'held-readback-only';
   const paymentOpen = (answer) => answer.status !== 'rejected' && (!DELIVERY_READY.has(answer.delivery?.status) || heldEvidence(answer.delivery));
   // Recheck a refusal without a result, a pending re-ask or a payment awaiting the seller.
   // An unanswered resume opens for ordinary checks once delivery reads back or a late report has a final answer.
-  function answerOpen(p, requestId) {
+  function answerOpen(p, requestId, operation) {
     const entry = p.delegatedCommandHandoffs[requestId];
     if (entry.stage !== 'answered' && entry.resumeOf) return entry.lateReported === true || entry.resumeReadback === 'included';
     if (entry.stage !== 'answered') return entry.reaskOf !== undefined || (entry.route === DACS_SELLER_HTTP_PATHS.payments && mayHaveReachedSeller(p, requestId));
     if (entry.refusal) return refusedWithoutResult(entry.route, entry.refusal);
     if (entry.route !== DACS_SELLER_HTTP_PATHS.payments) return false;
-    return paymentOpen(savedAnswer(entry));
+    return paymentOpen(savedAnswer(entry, operation));
   }
   // Before any other Agreement command: a saved bound proposal answer whose binding was not saved yet saves it, and the latest
   // proposal, when its answer was never saved, is sent again.
@@ -1813,12 +1845,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
   // A bound proposal answer saved before its binding was (the process stopped between the two saves) gives the binding, with nothing sent.
   const keepSavedBinding = (holder) => routeEntries(holder.get().state.protocol, DACS_SELLER_HTTP_PATHS.proposals).forEach(([, entry]) => { if (entry.answer) keepBinding(holder, entry); });
   // One revision-checked save of handoff entry `requestId` with `patch`; the entry keeps the revision it was saved at.
-  const saveHandoffEntry = (operation, requestId, entry, patch, event) => save(operation, { ...patch,
-    delegatedCommandHandoffs: { ...operation.state.protocol.delegatedCommandHandoffs, [requestId]: { ...entry, revision: revisionOf(operation) + 1 } } },
-  { event, data: { requestId, route: entry.route } });
+  const saveHandoffEntry = (operation, requestId, entry, patch, event, handoffs = 'delegatedCommandHandoffs') => save(operation, { ...patch,
+    [handoffs]: { ...operation.state.protocol[handoffs], [requestId]: { ...entry, revision: revisionOf(operation) + 1 } } },
+  { event, handoffs, data: { requestId, route: entry.route } });
   const listingPinFor = purchaseListingPin;
   const delegationScope = operation => ({ binding: admission.binding, local: admission.currentLocal(), buyer: buyerClaim(operation), seller: operation.terms.seller.claim,
-    listingPin: listingPinFor(operation), jobId: operation.terms.protocol.jobId, time: now() });
+    listingPin: listingPinFor(operation), jobId: operation.terms.protocol.jobId, time: now(), ...(isTwoSided(operation) && operation.state.protocol.contextAcceptance?.resolved ? { profile: operation.terms.protocol.wireProfile } : {}) });
   // The route and retained-CREATE scope a buyer's explicit resume of a withheld CREATE selected belong to that one call: the call runs
   // in its own context, so only the seller clients it builds can take the scope, once, on its first request for that route. It is never
   // saved and never shared by purchase: another recheck of the same purchase, an automatic retry or a restart finds none, so only the
@@ -1855,7 +1887,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
     if (retained) return retained;
     const key = sessionKey(operation);
     const reading = expired ? expired.refresh() : obtainEndpointProof({ listing: proofScope(operation), binding: admission.binding, local: admission.currentLocal(), now,
-      readListingEligibility: readListingEligibility && createListingEligibilityReader({ verifier: listingVerifier, service, storedListing: operation.state.protocol.listing }) });
+      readListingEligibility: readListingEligibility && createListingEligibilityReader({ verifier: listingVerifier, service, storedListing: operation.state.protocol.listing, partyCheck: operation.terms.protocol?.partyCheck }) });
     const session = await (signal ? settleOnAbort(reading, signal) : reading);
     proofSessions.set(operation.id, { session, key });
     return session;
@@ -1887,11 +1919,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
     }
   }
   // holder: the calling flow's `{get(), set(next)}` over its own `current`, so the request records advance the flow's row.
-  function sellerFor(holder) {
+  function sellerFor(holder, handoffs) {
     const operation = holder.get();
     // Seller requests are authenticated only through the declared seller transport; without one nothing can be sent.
     if (!assertSellerDeclaration(operation)) throw new OperationError('seller_agent_unavailable', 'this purchase declares no seller transport to authenticate seller requests; nothing was sent to the seller');
-    if (isDelegated(operation)) return delegatedCommands(holder);
+    if (isDelegated(operation)) return delegatedCommands(holder, handoffs);
     const url = operation.state.protocol.listing?.seller?.publicEndpoint;
     if (!url) throw new OperationError('seller_agent_unavailable', `no seller agent endpoint is known for this seller; ${paymentSoFar(operation, 'nothing was signed or paid')}`);
     throw new OperationError('seller_agent_unavailable', `this purchase has no delegated seller command channel; ${paymentSoFar(operation, 'nothing was signed or sent to the seller')}`);
@@ -1899,7 +1931,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
   // fresh: skip any reused native readback (payment-path gates).
   // answer: the seller's commit answer, whose signed CREATE bytes are only a pointer.
   const readCurrentCommitment=(operation,{fresh=false,answer}={})=>chainReadback.readCommitment({
-    agreement:operation.state.protocol.agreement.artifact,listing:operation.state.protocol.listing,seller:operation.terms.seller.claim,fresh,
+    agreement:operation.state.protocol.agreement.artifact,listing:operation.state.protocol.listing,seller:operation.terms.seller.claim,fresh,twoSided:isTwoSided(operation),
     signedProjection:signedCreateFor(finalityCommitmentAddress(operation.terms.protocol.jobId),{retained:operation.state.protocol.chainReadback,answer})});
   // Before a delegated payments command: the commitment saved with the commit answer must still match a fresh readback from
   // the buyer's own node. Otherwise nothing is admitted, saved or sent.
@@ -1911,16 +1943,23 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
   // Read the released payment before using a saved answer. The binding decides the hold reason and gates any new report.
   async function readPaidAgain(operation) {
     const { status, terms, state: { protocol } } = operation, saved = protocol.sessionBegin?.approvalSnapshot, { txHash, blockNumber } = protocol.transfer ?? {};
-    if (!saved || !begunByAlpha2(protocol) || approvalDigest(admission.binding) === saved.bindingDigest) return undefined;
-    const held = (cause) => recoversHere(saved, admission.binding, walletConfig?.journal)
-      ? new OperationError('approval_scope_changed', PAYMENT_NOT_READ_BACK, undefined, { cause })
-      : approvalError('approval_scope_changed', cause);
+    if (!needsPaidReadback(operation, admission.binding)) return undefined;
+    const held = (cause) => {
+      // A paid two-sided order may still have its approval under the signed profile.
+      // This only selects the hold text. Sending still requires the fresh read.
+      const { sessionDelegation } = protocol;
+      const kept = isTwoSided(operation) && validPair(sessionDelegation) && saved.signedRev === approvalDigest(sessionDelegation)
+        && approvedUnderProfile(operation, saved, admission.binding, walletConfig?.journal, feeLimits, sessionDelegation.payload.profile);
+      return recoversHere(saved, admission.binding, walletConfig?.journal) || kept
+        ? new OperationError('approval_scope_changed', PAYMENT_NOT_READ_BACK, undefined, { cause })
+        : approvalError('approval_scope_changed', cause);
+    };
     const coords = coordinates.get(operation.id);
     if (status !== 'settled_verified' || !coords?.verifiedAt || !txHash || coords.reportedTxHash !== txHash) throw held();
     let same;
     try {
       const seen = await observeTransferReadOnly({ sourceCapability, hash: txHash });
-      same = seen.status === 'included' && seen.blockNumber === blockNumber && seen.amountOs === terms.price.amountOs
+      same = seen.status === 'included' && (!isTwoSided(operation) || seen.txHash === txHash) && seen.blockNumber === blockNumber && seen.amountOs === terms.price.amountOs
         && claimForAddress(seen.payer) === buyerClaim(operation) && claimForAddress(seen.payee) === claimForAddress(terms.seller.payee);
     } catch (cause) { throw held(cause); }
     if (!same) throw held();
@@ -1969,7 +2008,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
   // check saved newer progress first. Its check (even a success) goes to the
   // event log only, and its flow ends with StaleProtocolCheck carrying its own
   // unsaved view, so nothing continues from a snapshot that was not saved.
-  function save(operation, patch, { event = 'protocol_step', data = {}, toStatus, attempt } = {}) {
+  function save(operation, patch, { event = 'protocol_step', data = {}, toStatus, attempt, handoffs } = {}) {
     const build = typeof patch === 'function' ? patch : () => patch;
     const own = { ...operation.state.protocol, ...build(operation.state.protocol), ...(attempt ? { attempts: withAttempt(operation.state.protocol, attempt) } : {}) };
     const result = transaction(db, () => {
@@ -1990,18 +2029,20 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
       const protocol = { ...base, ...resolved, ...(attempt ? { attempts: withAttempt(base, attempt) } : {}), revision: held + 1, progressGeneration: progressGenerationOf(stored) + 1 };
       // Keep the first claim and latest evidence answer. Session request records stay intact.
       if (event === 'protocol_seller_command_answered' && data.route === DACS_SELLER_HTTP_PATHS.payments) {
-        const current = protocol.delegatedCommandHandoffs[data.requestId];
+        const lane = handoffs === ALT_HANDOFFS ? ALT_HANDOFFS : undefined;
+        const priorLane = laneOf(base, lane), entries = laneOf(protocol, lane).delegatedCommandHandoffs;
+        const current = entries[data.requestId];
         if (current.reaskOf && !current.resumeOf && heldEvidence(current.answer?.result.answer?.delivery)) {
-          for (const [id, prior] of routeEntries(base, data.route)) {
+          for (const [id, prior] of routeEntries(priorLane, data.route)) {
             if (id !== data.requestId && prior.reaskOf === current.reaskOf && !prior.resumeOf && heldEvidence(prior.answer?.result.answer?.delivery)
-                && canonicalize(savedCommandBody(prior).body.payload) === canonicalize(savedCommandBody(current).body.payload)) delete protocol.delegatedCommandHandoffs[id];
+                && canonicalize(savedCommandBody(prior).body.payload) === canonicalize(savedCommandBody(current).body.payload)) delete entries[id];
           }
         }
-      }
-      // Retire the progress snapshot with its handoff. Only a verified result fills the space again.
-      if (event === 'protocol_seller_command_answered' && base.delegatedCommandHandoffs?.[data.requestId]?.answer && paymentLookup(base, data.requestId)) {
-        const key = sessionRequestKey(data.requestId), withheld = protocol.delegatedCommandHandoffs[data.requestId].refusal?.cause === EXPLICIT_RESUME_REQUIRED;
-        protocol.sellerRequests = { ...base.sellerRequests, [key]: { ...base.sellerRequests[key], answer: undefined, lastClass: withheld ? SELLER_ANSWER_CLASS.SUSPENDED : SELLER_ANSWER_CLASS.UNKNOWN } };
+        // Retire only the progress snapshot for this lookup. Only a verified result fills the space again.
+        if (priorLane.delegatedCommandHandoffs?.[data.requestId]?.answer && paymentLookup(priorLane, data.requestId)) {
+          const key = sessionRequestKey(data.requestId), withheld = current.refusal?.cause === EXPLICIT_RESUME_REQUIRED;
+          protocol.sellerRequests = { ...base.sellerRequests, [key]: { ...base.sellerRequests[key], answer: undefined, lastClass: withheld ? SELLER_ANSWER_CLASS.SUSPENDED : SELLER_ANSWER_CLASS.UNKNOWN } };
+        }
       }
       // The delivery deadline observation is append-only and written only by
       // the deadline watch, so the stored one always stands. A Deliverable
@@ -2015,9 +2056,15 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
         }
       }
       if (protocol.sessionBegin && (patch.sessionBegin || patch.sessionDelegation)) checkApprovalSpace(stored.state, protocol);
+      if (toStatus === 'agreement_rejected' && stored.terms.protocol?.partyCheck === 'two-sided') requireUnpaid(provenUnpaid, stored);
       return { saved: ops.transition(operation.id, operation.status, toStatus ?? operation.status, { state: { protocol }, event, data: { stage: protocol.stage, ...data } }) };
     });
-    if (result.saved) return result.saved;
+    if (result.saved) {
+      if (result.saved.terms.protocol.partyCheck === 'two-sided' && (patch.sessionBegin || patch.delegationMessage || patch.identity)) {
+        twoSided.track(result.saved);
+      }
+      return result.saved;
+    }
     const Stale = patch.sellerRequests ? StaleRequestRecords : StaleProtocolCheck;
     throw new Stale({ ...operation, state: { ...operation.state, protocol: { ...own, notSaved: result.notSaved } } });
   }
@@ -2066,21 +2113,21 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
   // request-record refusal raised before dispatch rejects as its own error
   // without the flag. The flag describes only this attempt and never resolves
   // an earlier write whose outcome is unknown.
-  const recordedAttempt = (outcome, reason, written, causeCode, dispatched) => ({ outcome, ...(dispatched === false ? { dispatched } : {}), ...(sellerFailureCause(causeCode) ? { causeCode } : {}), ...(reason ? { reason: cutText(reason, 240) } : {}), ...(written === false ? { written } : {}) });
+  const recordedAttempt = (outcome, reason, written, causeCode, dispatched, txHash) => ({ outcome, ...(txHash ? { txHash } : {}), ...(dispatched === false ? { dispatched } : {}), ...(sellerFailureCause(causeCode) ? { causeCode } : {}), ...(reason ? { reason: cutText(reason, 240) } : {}), ...(written === false ? { written } : {}) });
   // The purchase was cancelled or expired while this step's call was in flight,
   // so the attempt cannot be saved on it. Its event is still logged: a
   // possibly-issued write is never lost. The purchase is unchanged.
-  const noteLost = (operation, step, outcome, reason, { written, data, causeCode, dispatched } = {}) => {
-    try { ops.record(operation.id, `protocol_${step}`, { ...recordedAttempt(outcome, reason, written, causeCode, dispatched), ...data }); } catch { /* the caller's error stands */ }
+  const noteLost = (operation, step, outcome, reason, { written, data, causeCode, dispatched, txHash } = {}) => {
+    try { ops.record(operation.id, `protocol_${step}`, { ...recordedAttempt(outcome, reason, written, causeCode, dispatched, txHash), ...data }); } catch { /* the caller's error stands */ }
   };
   // Only the unsigned late report hint also belongs in the saved attempt.
-  const note = (operation, step, outcome, reason, patch = {}, { data, written, causeCode, dispatched, ...options } = {}) => {
-    const recorded = recordedAttempt(outcome, reason, written, causeCode, dispatched);
+  const note = (operation, step, outcome, reason, patch = {}, { data, written, causeCode, dispatched, txHash, ...options } = {}) => {
+    const recorded = recordedAttempt(outcome, reason, written, causeCode, dispatched, txHash);
     if (step === 'native-evidence' && data?.retryLateReport) recorded.retryLateReport = data.retryLateReport;
     try {
       return save(operation, patch, { event: `protocol_${step}`, data: { ...recorded, ...data }, attempt: { at: new Date(now()).toISOString(), step, ...recorded }, ...options });
     } catch (error) {
-      if (error instanceof OperationError && error.code === 'invalid_state') noteLost(operation, step, outcome, reason, { written, data, causeCode, dispatched });
+      if (error instanceof OperationError && error.code === 'invalid_state') noteLost(operation, step, outcome, reason, { written, data, causeCode, dispatched, txHash });
       throw error;
     }
   };
@@ -2108,8 +2155,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
         && entry.request.jobId === row.terms.protocol.jobId && entry.answerClass === SELLER_ANSWER_CLASS.FAILED_BOOTSTRAP
         && entry.refusal?.status === 409 && entry.refusal.error === code && entry.answer?.result?.answer?.error === code) {
         const pending = row.status === 'agreement_pending' && p.stage === 'identity' && !p.planned && !p.bootstrapEnd;
-        if (pending) note(row, 'agreement-context', 'rejected', entry.refusal.message, bootstrapEndPatch({ kind: entry.answerClass, code, status: 409 }), { toStatus: 'agreement_rejected' });
-        if (pending || p.bootstrapEnd?.code === code) return savedAnswer(entry);
+        if (pending) note(row, 'agreement-context', 'rejected', isTwoSided(row) ? peerRefusalText(code) : entry.refusal.message, bootstrapEndPatch({ kind: entry.answerClass, code, status: 409 }), { toStatus: 'agreement_rejected' });
+        if (pending || p.bootstrapEnd?.code === code) return savedAnswer(entry, row);
       }
       requireBootstrapOpen(row);
     };
@@ -2124,8 +2171,16 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
   }
 
   const requireBootstrapOpen = (operation) => {
+    joined(operation);
     const end = operation?.state?.protocol?.bootstrapEnd;
-    if (end) throw new OperationError(end.code, STAGE_HELP[operation.state.protocol.stage]);
+    if (end?.kind === 'failed-bootstrap' && !end.local && isTwoSided(operation)) throw savedRefusalError({ error: end.code, status: end.status });
+    if (end?.kind === 'vet-non-pass' && end.code !== VET_NON_PASS.code) throw new OperationError('seller_refusal_invalid', 'the saved Vet refusal could not be read');
+    if (end) {
+      const help = end.local && isTwoSided(operation) && expiredChallengeHelp({ ...operation, coordinates: coordinates.get(operation.id) });
+      if (help) throw new OperationError(end.code, help);
+      if (end.local && end.code === 'context_generated_at') throw new OperationError(end.code, START_WAIT_ENDED);
+      throw new OperationError(end.code, STAGE_HELP[operation.state.protocol.stage]);
+    }
   };
   const requireStage = (operation, ...stages) => {
     const stage = operation.state?.protocol?.stage;
@@ -2140,20 +2195,20 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
   function requireDelegationMargin(operation, step) {
     if (!operation.terms.protocol?.sellerTransport?.delegation) return;
     const end = approvalEnd(operation);
-    if (end - now() >= SELLER_DELEGATION_SAFETY_MARGIN_MS) return;
+    if (end - agreementTime(operation) >= SELLER_DELEGATION_SAFETY_MARGIN_MS) return;
     const when = Number.isSafeInteger(end) ? new Date(end).toISOString() : 'an unreadable time';
     const why = `the approval of this purchase ends at ${when}, less than ${SELLER_DELEGATION_SAFETY_MARGIN_MS / 60000} minutes from now, so too little time could be left to pay after ${step}; nothing was signed or sent.`;
     throw new OperationError('seller_delegation_expiring', `${why} Prepare a new purchase.`);
   }
   // Whether an Agreement whose write starts now can no longer be committed to by the seller, whose session key has ended, or paid in time.
-  const tooLateForAgreement = (operation, written = now() + AGREEMENT_WRITE_MS) => written > paymentPossibleUntil(operation)
-    || (Boolean(operation.terms.protocol?.sellerTransport?.delegation) && !(written < operation.state.protocol.sessionCommandCapability?.expiresAt));
+  const tooLateForAgreement = (operation, written = agreementTime(operation) + AGREEMENT_WRITE_MS) => agreementWriteLate(operation, written);
   function requireTimeToCommit(operation) {
-    if (!operation.terms.protocol?.sellerTransport?.delegation || operation.state.protocol.sessionCommandCapability?.expiresAt - now() >= COMMITMENT_MIN_LEFT_MS) return;
+    if (!operation.terms.protocol?.sellerTransport?.delegation || operation.state.protocol.sessionCommandCapability?.expiresAt - agreementTime(operation) >= COMMITMENT_MIN_LEFT_MS) return;
     throw new OperationError('seller_delegation_expiring', `the seller session of this purchase ends in less than ${COMMITMENT_MIN_LEFT_MS / 60000} minutes, so the seller may not commit to the Agreement in time; nothing was signed or sent. Prepare a new purchase.`);
   }
   // After handoff the first guard and signature need time left. A payment already sent can still be read back.
-  function requireTimeToPay(operation, time = now()) {
+  function requireTimeToPay(operation, time = operation.status !== 'payment_handoff' && operation.terms.protocol?.partyCheck === 'two-sided'
+    ? paymentClock(db, now) : now()) {
     if (operation.status !== 'payment_handoff') return requirePaymentTime(operation, time);
     if (!operation.terms.protocol?.sellerTransport?.delegation || time < approvalEnd(operation)) return;
     throw new OperationError('session_key_expired', `The seller session has ended, or the wallet's permission for it. T${HANDED_OUT.slice(1)}. Cancelling the purchase ends it only when the wallet's records prove that nothing was sent.`);
@@ -2659,8 +2714,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
   function rejectBootstrap(operation, outcome, reason) {
     const end = bootstrapEndPatch(outcome);
     if (!end) return;
-    note(operation, 'agreement-context', 'rejected', reason, end, { toStatus: 'agreement_rejected' });
-    throw new OperationError(end.bootstrapEnd.code, reason);
+    const saved = note(operation, 'agreement-context', 'rejected', reason, end, { toStatus: 'agreement_rejected' });
+    throw new OperationError(end.bootstrapEnd.code, (isTwoSided(saved) && expiredChallengeHelp(saved)) || reason);
   }
 
   // Step 3: the wallet's presentation is accepted and saved before the context read, then the Agreement is planned.
@@ -2754,7 +2809,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
     const current = ops.get(operation.accountId, operation.id);
     if (current?.status !== 'agreement_pending') return `purchase is ${current?.status ?? 'absent'}`;
     if (current.termsHash !== operation.termsHash) return 'purchase terms changed';
-    return Date.parse(current.expiresAt) > now() || 'the purchase approval window elapsed';
+    return Date.parse(current.expiresAt) > approvalTime(current, db, now) || 'the purchase approval window elapsed';
   };
   // A delegated purchase plans from the seller context its context step saved: no provider is asked. When the saved context answer is
   // one the seller left unknown (a signed 408 or 5xx), this plan call asks once more under a new command ID that records the old one;
@@ -2878,7 +2933,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
     }
     // `unfetched`: the event was saved on the host's record, which a retry whose plan is still open reads again.
     const savedReason = recorded && last.data.reason;
-    return { writer: buyerClaim(operation), logicalAddress, agreementHash, recorded, savedReason, hostClaim: createClaim.hostClaimOf(operation),
+    return { writer: buyerClaim(operation), twoSided: isTwoSided(operation), logicalAddress, agreementHash, recorded, savedReason, hostClaim: createClaim.hostClaimOf(operation),
       hostDeliveryId, ownClosed: savedReason === 'handoff-never-signed' && !hostDeliveryId, unfetched: ['request-not-fetched', 'handoff-never-signed'].includes(savedReason) };
   }
 
@@ -2945,6 +3000,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
     }
     if (!available || !walletConfig.journal || walletConfig.network !== sourceCapability.pins.network
       || walletConfig.rpcUrl !== sourceCapability.pins.endpoint) throw unavailable();
+    // A two-sided order that ended before its Agreement was planned can hold the wallet only with its own check.
+    const order = ops.get(accountId, id);
+    if (RETIRABLE_STATUSES.has(order?.status) && order.terms.protocol?.partyCheck === 'two-sided' && !order.state.protocol?.planned) {
+      const [saved] = (await checkPlans(walletConfig, buyerClaim(order))).filter(([, plan]) => plan.stage === 'prepared' && plan.artifact?.jobId === order.terms.protocol.jobId);
+      if (saved && await freeCheckPlan({ accountId, id }, ...saved)) return { retired: true };
+    }
     return withAgreementLock(id, () => retireUnsentPlanOf(accountId, id));
   }
 
@@ -3159,7 +3220,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
         // Delegated reconciliation can recover the complete answer before the coordinator decides whether to publish.
         if (!answer && isDelegated(row)) {
           const [latest] = routeEntries(p, DACS_SELLER_HTTP_PATHS.proposals);
-          if (latest?.[1].stage === 'answered' && !latest[1].refusal) answer = savedAnswer(latest[1]);
+          if (latest?.[1].stage === 'answered' && !latest[1].refusal) answer = savedAnswer(latest[1], row);
         }
         return verifyProposalResult({ plan: p.planned.plan, buyerSignature: p.signatures.agreement, storedProposalText, answer, stateContribution, anchorInput });
       },
@@ -3560,10 +3621,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
   // only for chain pointers a final row lacks (counted in chainPointerAsks);
   // sellerProblem, why the seller's own answer was not used; sellerGone, the
   // seller session key is retired, so no later ask can obtain a pointer.
-  async function advanceNativeEvidence(operation, coords, { retained = null, pointerAsk = false, sellerProblem = null, sellerGone = false } = {}) {
-    // A failed current read downgrades a previously delivered view, but an
-    // initial ambiguous delivery has no stale proof to revoke and retains its
-    // existing payment-observed/held vocabulary.
+  async function advanceNativeEvidence(operation, coords, { retained = null, pointerAsk = false, sellerProblem = null, sellerGone = false, txHash } = {}) {
+    // A failed recheck downgrades a prior delivery but keeps an initial hold.
+    const pending = isTwoSided(operation) && operation.state.protocol.deliveredPending;
+    if (pending && now() >= pending.retryAt - pending.retryMs && now() < pending.retryAt) return operation;
     const unavailableStage = () => operation.state.protocol.delivery
       ? (operation.state.protocol.paymentEvidence ? 'payment-evidenced' : 'native-payment-evidence-held')
       : operation.state.protocol.stage;
@@ -3580,10 +3641,21 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
     // commits with this transaction and the error is thrown after it.
     const asks = pointerAsk ? { chainPointerAsks: { count: (operation.state.protocol.chainPointerAsks?.count ?? 0) + 1, at: new Date(now()).toISOString() } } : {};
     const settle = (step, outcome, reason, patch, fresh = null, data) => {
+      if (pending && !patch.delivery) {
+        patch = pendingDeliveryPatch(pending, now(), reason === 'payment_evidence_differs');
+        fresh = null;
+        outcome = 'held';
+      }
       const result = transaction(db, () => {
         const pointer = fresh ?? ops.get(operation.accountId, operation.id)?.state?.protocol?.sellerAnswer ?? (retained ? plainJson(retained) : undefined);
         try {
-          return { saved: note(operation, step, outcome, reason, { ...patch, ...asks, ...(pointer ? { sellerAnswer: pointer } : {}) }, { data, causeCode: data?.causeCode, dispatched: data?.dispatched }) };
+          if (!joined(operation)) return { saved: note(operation, step, outcome, reason, { ...patch, ...asks, ...(pointer ? { sellerAnswer: pointer } : {}) }, { data, causeCode: data?.causeCode, dispatched: data?.dispatched }) };
+          const prior = operation.state.protocol.delivery;
+          const readback = step === 'delivery' && prior?.status === 'delivered' && patch.stage === 'delivered' && prior.payloadHash === patch.delivery?.payloadHash;
+          const version = admission.binding.profile.revision, already = readback && Boolean(db.prepare("SELECT 1 FROM operation_events WHERE operation_id = ? AND type = 'protocol_delivery_readback' AND json_extract(data, '$.profileRevision') = ?").get(operation.id, version));
+          if (already && !fresh && !pointerAsk) return { saved: ops.get(operation.accountId, operation.id) };
+          return { saved: note(operation, step, outcome, reason, { ...patch, ...asks, ...(pointer ? { sellerAnswer: pointer } : {}) },
+            { data: readback ? { ...data, profileRevision: version } : data, causeCode: data?.causeCode, dispatched: data?.dispatched, txHash, ...(readback ? { event: already ? 'protocol_chain_pointer_kept' : 'protocol_delivery_readback' } : {}) }) };
         } catch (error) {
           if (error instanceof StaleProtocolCheck || (error instanceof OperationError && error.code === 'invalid_state')) return { error };
           throw error;
@@ -3630,7 +3702,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
     // pointers that did authenticate, kept then).
     const withoutSeller = (problem, creates = null) => {
       const fallback = retained ? null : retainedSellerAnswer(operation);
-      return fallback ? advanceNativeEvidence(operation, coords, { retained: fallback, pointerAsk, sellerProblem: problem }) : keepVerified(problem, creates);
+      return fallback ? advanceNativeEvidence(operation, coords, { retained: fallback, pointerAsk, sellerProblem: problem, txHash }) : keepVerified(problem, creates);
     };
     // Why a rejected Deliverable or delivery evidence read of a holding row
     // rejects only what the seller offered, or null. fresh: the answer this
@@ -3675,6 +3747,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
       // The seller's own words stay out of the text of a paid order: its refusal is told by status and code.
       // A paid order is not said to be one that may have been sent.
       const status = error instanceof OperationError ? error.details?.status : undefined, why = status === undefined ? String(approvalRefusal(operation, error)?.message ?? error).replace(`; ${HANDED_OUT}`, '') : `the seller answered ${status} ${error.code}; ask again later`;
+      if (isTwoSided(operation) && asking && status !== undefined) txHash = coords.reportedTxHash;
       // A verified delivery is kept whatever the time of the payment's block, so this text never says that the payment is held.
       if (holding && asking) return withoutSeller(`the seller ${error instanceof SellerRefusedError ? 'refused' : 'could not be asked'} (${paidText({}, why).slice(0, 120)})`);
       // An Agreement readback that is not a definite rejection is indeterminate.
@@ -3682,6 +3755,16 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
       // Only the plugin's own codes are recorded (e.g. agreement_unverified); a seller refusal's code is seller-chosen.
       const recorded = error instanceof OperationError ? { code: error.code, ...(error.retryLateReport ? { retryLateReport: error.retryLateReport } : {}) } : sellerFailureCause(error.causeCode) ? sellerFailureAttempt(error) : undefined;
       return settle('native-evidence', 'held', asking ? paidText(operation.state.protocol, why) : paidHeldText(why), { stage: unavailableStage(), delivery: null, ...marked }, null, recorded);
+    }
+    if (!holding && heldPaymentEvidence(operation, answer)) {
+      const goods = pending ?? await readPendingDelivery({ txHash: coords.reportedTxHash, answer, anchors, nativeDemDelivery,
+        agreement: operation.state.protocol.agreement.artifact, listing: operation.state.protocol.listing,
+        seller: operation.terms.seller.claim, chainReadback }).catch(() => null);
+      return settle('native-evidence', 'held', answer.reason, goods ? pendingDeliveryPatch(goods, now(), answer.reason === 'payment_evidence_differs') :
+        { stage: 'native-payment-evidence-held', nativeEvidence: { status: 'held', reason: answer.reason } });
+    }
+    if (pending && (answer?.status !== 'payment-evidenced' || !DELIVERY_READY.has(answer.delivery?.status))) {
+      return settle('native-evidence', 'held', 'payment_evidence_pending', {});
     }
     if (holding && !['delivery-ready', 'delivered'].includes(answer?.delivery?.status)) return asking ? withoutSeller('the seller answer carries no delivery-ready pointer') : keepVerified('the retained answer carries no delivery-ready pointer');
     // An HTTP status/signature is never an anchor verdict. Read the exact
@@ -3700,6 +3783,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
       if (holding) return keepVerified(`the payment evidence read failed (${String(error?.message ?? error).slice(0, 120)})`);
       return settle('native-evidence', 'held', paidHeldText(`the payment evidence could not be read: ${error.message}`), { stage: unavailableStage(), delivery: null, ...marked });
     }
+    if (pending && read.disposition === 'rejected' && read.authenticated) return settle('native-evidence', 'held', 'payment_evidence_differs', {});
     if (read.nativeReadStatus === 'public-projection-missing' && operation.state.protocol.paymentEvidence) return keepVerified('neither this purchase nor the seller answer holds the payment evidence signed CREATE');
     if (holding && asking && (read.disposition === 'rejected' || read.code === 'invalid') && !ownPayment && !read.authenticated) // the source change: an unmarked invalid reads indeterminate
       return withoutSeller(`the seller answer's payment evidence signed CREATE did not authenticate (${String(read.reason ?? 'no reason given').slice(0, 120)})`);
@@ -3712,8 +3796,14 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
       nativeReadReason:read.reason ?? null, ...(answer.anchorError ? { anchorError:answer.anchorError } : {}), ...(answer.anchorRefusal ? { anchorRefusal:answer.anchorRefusal } : {}), anchorAttempt: answer.anchorAttempt ?? null,
       delivery: answer.delivery?.status ?? 'pending', finality: 'source-pinned-one-node-view-not-independent', ...(retained ? { sellerAnswerSource: RETAINED_ANSWER_SOURCE } : {}) };
     if (read.disposition === 'present' && ['delivery-ready','delivered'].includes(answer.delivery?.status)) {
+      const retainedSignedCreates = pending ? { ...operation.state.protocol.chainReadback,
+        [deliverableAddress(operation.terms.protocol.jobId)]: JSON.parse(pending.signedCreateText) } : operation.state.protocol.chainReadback;
       const delivered = await readDemDeliveryReady({ anchors, nativeDemDelivery, agreement: operation.state.protocol.agreement.artifact,
-        listing: operation.state.protocol.listing, seller: operation.terms.seller.claim, answer, ...(chainReadback ? { chainReadback, retainedSignedCreates: operation.state.protocol.chainReadback } : {}) });
+        listing: operation.state.protocol.listing, seller: operation.terms.seller.claim, answer, ...(chainReadback ? { chainReadback, retainedSignedCreates } : {}) });
+      if (pending && (delivered.disposition !== 'present' || !matchesPendingDelivery(pending, answer, read, delivered.delivery))) {
+        const conflict = delivered.disposition === 'present' || delivered.disposition === 'rejected' || read.ref?.contentHash !== pending.evidenceHash;
+        return settle('delivery', 'held', conflict ? 'payment_evidence_differs' : 'payment_evidence_pending', {});
+      }
       summary.deliveryReadback={disposition:delivered.disposition,...(delivered.reason?{reason:delivered.reason}:{})};
       const verifiedBefore = operation.state.protocol.delivery;
       const sellerFault = holding ? sellerRejection(delivered, verifiedBefore, asking ? answer : null) : null;
@@ -3729,7 +3819,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
           : `the delivery evidence read is indeterminate (${String(evidenceHold?.reason ?? 'no reason given').slice(0, 120)})`, paymentRetained(delivered.chainSignedCreates));
       if (delivered.disposition === 'rejected') return settle('delivery', 'rejected', delivered.reason, { stage: 'delivery-rejected', nativeEvidence: summary, delivery: null });
       if (delivered.disposition === 'present') {
-        const patch = { stage: delivered.delivery.status, nativeEvidence: summary,
+        const patch = { stage: delivered.delivery.status, nativeEvidence: summary, ...(pending ? { deliveredPending: undefined } : {}),
           paymentEvidence: { ref: read.ref, anchorReceipt: read.receipt, txHash: coords.reportedTxHash, blockNumber: coords.observation.observation.blockNumber },
           delivery: plainJson(delivered.delivery), ...chainRetained(operation, paymentRetained(delivered.chainSignedCreates)) };
         // A held purchase whose readback now keeps every pointer is no longer held.
@@ -3766,7 +3856,15 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
     if (!hasExactly(identity, TRANSPORT_IDENTITY_NAMES) || !AGREEMENT_HASH_TEXT.test(identity.proposalHash) || Object.entries(expected).some(([name, value]) => identity[name] !== value)) {
       throw withheldResumeRefusal('the purchase holds no Agreement proposal identity of its own');
     }
-    const hint = (await sellerFor(holder).agreementState(identity, stateRead)).resumeHint;
+    let hint;
+    try { hint = (await sellerFor(holder).agreementState(identity, stateRead)).resumeHint; }
+    catch (error) {
+      if (isTwoSided(stored) && error instanceof OperationError && error.details?.status !== undefined) {
+        const txHash = coordinates.get(stored.id)?.reportedTxHash;
+        if (txHash) error.details = { ...error.details, txHash };
+      }
+      throw error;
+    }
     if (!hasExactly(hint, RESUME_HINT_NAMES) || hint.path !== path || !EFFECT_ROUTE_PATHS.has(path) || typeof hint.operationId !== 'string' || !hint.operationId
       || typeof hint.lane !== 'string' || !hint.lane || !AGREEMENT_HASH_TEXT.test(hint.hash)) throw withheldResumeRefusal('the seller reports no retained CREATE for this route');
     return Object.freeze({ operationId: hint.operationId, lane: hint.lane, hash: hint.hash });
@@ -3915,6 +4013,16 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
     // operator's buyer driver; the operator-action hold, for its key sweep.
     ...(chainReadback ? { chainReadback } : {}),
     ...({ holdChainReadback }),
+    readAlternateDelivery: (operation, coords, alternate) => (available && nativePayment
+      ? readAlternateDeliveryRecords({
+        db, ops, transaction, operation, alternate, sourceCapability,
+        nativeEvidence, nativeDemDelivery, chainReadback, anchors,
+        sellerFor: (holder) => sellerFor(holder, ALT_HANDOFFS), buyerClaim, verifyAgreement: (op, opts) => nativePayment.verifyAgreement(op, opts),
+        agreementTerms, paymentEvidenceAddress, nativeEvidenceSource: NATIVE_PAYMENT_EVIDENCE,
+        readDemDeliveryReady, signedCreateFor, plainJson,
+      })
+      : Promise.resolve(operation)),
+    readSignatureDomain: () => readSignatureDomainForAnswer(),
     readIssuedPayment:async(operation,hash)=>{
       if(!sourceCapability)return null;
       if(!buyerAccess)assertBuyerAccess(operation.terms.buyer.wallet,operation);
@@ -3923,10 +4031,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
     // The transfer the wallet issued for a payment handoff, read from the source's journal and, for one that was only signed, the
     // node (findIssuedNativeTransfer): what the recovery step of protocolRecheck attaches. Refuses dacs_protocol_unavailable
     // without a native payment and source, and payment_recovery_uncertain for evidence it cannot trust.
-    readIssuedPaymentForHandoff:async(operation, { recoverWithheld = false } = {})=>{
+    readIssuedPaymentForHandoff:async(operation, { expectedHash, recoverWithheld = false } = {})=>{
       if(!nativePayment||!sourceCapability)throw unavailable(operation);
       if(!buyerAccess)assertBuyerAccess(operation.terms.buyer.wallet,operation);
-      return askSource(findIssuedNativeTransfer, operation, { recoverWithheld });
+      return askSource(findIssuedNativeTransfer, operation, { expectedHash, recoverWithheld });
     },
     // A refused buyer's reported pointer, observed without any journal write.
     observeReportedPayment:(hash)=>sourceCapability?observeTransferReadOnly({sourceCapability,hash}):null,
@@ -3952,6 +4060,31 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
     assertBuyerAccess,
     supportsMode,
     prepareTerms,
+    ...(twoSided ? { twoSidedStep: twoSided.step, refreshCredentials: twoSided.refreshCredentials, usePaymentClock: twoSided.usePaymentClock,
+      vetClientFor(operation) {
+        assertVetAccess(operation);
+        const pending = order => order?.status === 'agreement_pending' && order.state?.protocol?.session === 'vet-pending';
+        const current = ops.get(operation.accountId, operation.id);
+        if (!pending(operation) || !pending(current) || canonicalize(current.terms) !== canonicalize(operation.terms)) {
+          throw new OperationError('purchase_not_open', 'The buyer check is no longer pending.');
+        }
+        return delegatedSessionClient(holderOf(current));
+      },
+      async vetStep(operation, signature) {
+        assertVetAccess(operation);
+        const writer = buyerClaim(operation);
+        await releaseEndedChecks(writer, id => id !== operation.id).catch(() => undefined);
+        try { return await twoSided.signature(operation, signature); }
+        catch (error) {
+          const text = error?.code === 'wallet-fenced' && await heldCheckOf(writer).catch(() => null);
+          if (!text) throw error;
+          throw new OperationError('vet_not_passed', text, undefined, { cause: error });
+        } finally {
+          // The record of a check that did not pass can still be written after its order ended.
+          await releaseEndedChecks(writer, (id, plan) => id === operation.id && plan.artifact.overallDecision === 'pass').catch(() => undefined);
+        }
+      },
+    } : {}),
     sessionBeginRequest,
     sessionBeginAccept,
     identityRequest,
@@ -3964,7 +4097,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
     planFlightsRunning,
     signRequest,
     submitAgreement: endIfStale(submitAgreement),
-    retireUnsentAgreementPlan, retryRejectedAgreement,
+    retireUnsentAgreementPlan, retryRejectedAgreement, freeEndedPlans,
     recheckCommitment,
     // Whether the operator's source, in any process, has claimed a transfer
     // with this handoff's settlement terms (devnet-native-transport.mjs
@@ -3976,6 +4109,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
     // read of its journal, with no network read and no write; false with no
     // source.
     nativePaymentTermsCancelled: async (operation, payload) => (usesNativeAgreementPayment(operation) && sourceCapability ? sourceCapability.nativeTransferCancelled(operation.terms.buyer.wallet, payload) : false),
+    refreshUnpaidDomain: operation => sourceCapability ? refreshUnpaidDomain(sourceCapability, walletConfig?.journal, { wallet: operation.terms.buyer.wallet, claimsKey: evidence.claimsKey(operation.terms.buyer.wallet), now: now() }) : Promise.resolve(true),
     // Whether the operator's source refuses this handoff's transfer for a
     // cancelled payment's terms, under the same workflow/lane locks as the
     // cancellations that write its records (devnet-native-transport.mjs
@@ -3985,14 +4119,32 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
     // the handoff's nonce, as the source reads it back (nativeNonceConsumer),
     // if this purchase is bound to the source's chain. null when the source
     // does not refuse it, or with no source.
-    nativePaymentRefused: (operation, coords, { consumer = false } = {}) => {
+    nativePaymentRefused: (operation, coords, { consumer = false, confirm, finish } = {}) => {
       if (!nativePayment || !sourceCapability || !usesNativeAgreementPayment(operation)) return null;
       const payer = operation.terms.buyer.wallet;
       return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, async () => {
         const refused = await sourceCapability.nativeTransferRefused(payer, coords.payload);
         if (!refused || !consumer) return refused;
         const bound = sourceTerms(operation) && operation.terms.domain?.mode === 'public-chain-read' && operation.terms.domain.chainIdentity === sourceCapability.pins.chainIdentity && operation.terms.network === sourceCapability.pins.network;
-        return { ...refused, consumer: bound ? await sourceCapability.nativeNonceConsumer(payer, coords.payload) : null };
+        const readConsumer = () => bound ? sourceCapability.nativeNonceConsumer(payer, coords.payload) : null;
+        if (consumer !== true || closePayment !== null || operation.terms.protocol?.partyCheck !== 'two-sided') return { ...refused, consumer: await readConsumer() };
+        let by = 'pending', unsigned = false, finishing = false;
+        try {
+          by = await readConsumer();
+          const { refusedPaymentProof } = await import('../devnet-demo/issued-readback.mjs');
+          if (bound && sourceCapability.isWalletIdle(payer) && (!confirm || (by?.hash && by.sameTerms === false
+            && confirm(by.hash, await sourceCapability.chainReader().observePassiveTransfer(by.hash)) === true))) {
+            const events = ops.history(operation.id).map(e => e.data && ['payment_nonce_used', 'cancel_deferred', 'payment_uncertain'].includes(e.type)
+              ? { ...e, data: { ...e.data, nonce: undefined } } : e);
+            const proof = await refusedPaymentProof({ sourceCapability, signedLane, operation, coordinates: coords, events,
+              onUnsigned() {
+                if (!sourceCapability.isWalletIdle(payer)) return false;
+                if (confirm && finish) { finishing = true; finish(by.hash); }
+              } });
+            unsigned = proof?.proof === 'nothing-signed';
+          }
+        } catch (error) { if (finishing) throw error; }
+        return { ...refused, consumer: by, unsigned };
       }));
     },
     // Cancelling a native payment that never left the wallet's process: once
@@ -4075,11 +4227,24 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
       return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, async () => {
         if (!sourceCapability) return false;
         const payer = operation.terms.buyer.wallet;
-        const proof = await readFailedPaymentEnd(sourceCapability, payer, coords, why);
+        // Supplying keepUsed itself selects a held read. Require this purchase's own proof handoff first.
+        const held = operation.status === 'payment_uncertain' && operation.terms.protocol?.partyCheck === 'two-sided'
+          && storeCall(() => paymentLaneHeld(sourceCapability, payer, coords.expectedNonce)
+            && ops.history(operation.id).some(e => e.type === 'payment_handoff' && Object.hasOwn(e.data ?? {}, 'proofStart')));
+        const keepUsed = usedNonce => storeCall(() => transaction(db, () => {
+          if (!(usedNonce > coords.nonceFence) || ops.history(operation.id).some(({ data }) =>
+            [data?.nonce, data?.usedNonce].some(n => Number.isSafeInteger(n) && n >= usedNonce))) return;
+          ops.appendEvent(operation.id, 'cancel_deferred', { reason: 'the payer nonce is used and nothing is decided about it yet', usedNonce });
+        }));
+        const proof = await readFailedPaymentEnd(sourceCapability, payer, coords, why, ...(held ? [{ keepUsed }] : []));
         if (!proof) return false;
         const cancelled = await sourceCapability.cancelNativeTransfer({ address: payer, operationId: operation.id, payload: coords.payload,
           unissued: () => unissuedAfterPaymentEnd(sourceCapability, operation, coords, proof) });
-        return cancelled.cancelled === true;
+        if (cancelled.cancelled !== true) return false;
+        // Whether the proof also says what used the payer number: this failed payment itself, or another transaction proven not to pay.
+        if (why && isTwoSided(operation)) why.numberExplained = proof.usedByFailure === true || proof.provenConsumer !== undefined
+          || (await sourceCapability.journal.get(`devnet/native-transfer/${coords.reportedTxHash}`))?.failure?.usedByFailure === true;
+        return true;
       }));
     },
     // Read each retained transfer at the reserved number against its own hash.
@@ -4132,25 +4297,28 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
       if (!nativePayment) throw unavailable(operation);
       return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, async () => { await nativePayment.assertReady(operation).catch(error => paidOrders.laneRefusal(operation, error)); return work(); }));
     },
-    readNativePaymentLane: (operation, key) => {
+    readNativePaymentLane: (operation, key, payLeft) => {
     assertPurchaseOpen();
     assertBuyerAccess(operation.terms.buyer.wallet, operation);
       if (!nativePayment || !usesNativeAgreementPayment(operation)) throw unavailable(operation);
       return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, async () => {
         const current = ops.get(operation.accountId, operation.id);
-        if (current?.state.protocol.nativePaymentLaneIssued) throw new OperationError('native_payment_already_issued', 'the wallet guard was delivered once; readback only, never resend');
-        if (current?.status !== 'payment_handoff') throw new OperationError('native_payment_lane_held', 'a normal approved, one-time native handoff is required; CREATE authority is not payment authority');
-        requireApprovedValues(current);
+        const request = paymentLaneRequest(current, coordinates, sourceCapability);
+        const timed = request !== null, coords = timed && await request;
+        if (timed) await requireApprovedValues(current);
+        else requireOrdinaryApproval(current);
         // The fee is read now, so the debit the wallet is about to sign is held within the receipt and the host's ceiling.
         const fee = await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
         assertWithinFeeCeiling(feeCeilingOs, retainedCreateChargeOs(current) + fee);
         assertSellerReceiptReservation(current, fee);
         const record = await nativePayment.readLane(current, key).catch(error => paidOrders.laneRefusal(current, error));
+        const startTime = timed && await nativePayment.paymentTime(current, coords.payload, payLeft);
         const payment = await nativePayment.armPayment?.(current).catch(error => paidOrders.laneRefusal(current, error));
         paidOrders.check(current);
         // The last step before the wallet: the approval can end during the reads above.
         assertPurchaseOpen();
-        requireApprovedValues(current);
+        if (timed) { await requireApprovedValues(ops.get(current.accountId, current.id)); assertPurchaseOpen(); }
+        else requireOrdinaryApproval(current);
         const time = now(), { agreement, sessionBegin } = current.state.protocol, saved = sessionBegin?.approvalSnapshot;
         requireTimeToPay(current, time);
         const ends = [approvalEnd(current), agreement.terms?.deadline, agreement.artifact?.terms?.deadline].filter(end => end !== undefined);
@@ -4159,8 +4327,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
         const earliestEnd = Math.min(...ends);
         if (time >= earliestEnd) throw new OperationError('payment_window_elapsed', `The payment window has ended. T${HANDED_OUT.slice(1)}.`);
         if (earliestEnd - time < PAYMENT_SIGN_MIN_LEFT_MS) throw new OperationError('payment_time_too_short', `${paymentSignTooShortMessage()} T${HANDED_OUT.slice(1)}.`);
+        const left = timed && payLeft?.();
+        if (timed && (!Number.isSafeInteger(left) || left <= 0)) throw new OperationError('pay_time_over', 'The time to sign this payment is over. The purchase stays open for readback.');
         // Consume before returning the guard. A lost response or an uncertain wallet result never grants another send.
         save(current, { nativePaymentLaneIssued: true, ...payment }, { event: 'protocol_native_wallet_guard_issued', data: { createHash: record.hash, createNonce: record.nonce } });
+        if (timed) startTime();
         return record;
       }));
     },
@@ -4197,10 +4368,59 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
     if (!['agreement_pending', 'awaiting_approval', 'approved'].includes(row.status)
       || !['own', 'ended'].includes(restartHolder(row))) throw new OperationError('invalid_state', restartHelp);
   }
+  function unissued(row, history) {
+    const { walletAnchor: intent, planned } = row.state.protocol, { logicalAddress, receiptContentHash } = intent ?? {};
+    const last = history.findLast(e => e.type === ANCHOR_INTENT || e.type === ANCHOR_NOT_ISSUED);
+    if (row.status !== 'agreement_pending' || !nonempty(intent?.jobId) || !intentFits(row, intent) || planned?.anchorAddress !== logicalAddress
+      || last?.type !== ANCHOR_INTENT || last.data.logicalAddress !== logicalAddress || last.data.agreementHash !== receiptContentHash) return false;
+    // A prepared plan precedes the claim. Issuance and every later stage require it.
+    const { usage } = journalHolders.get(walletConfig.journal), prepared = new Set();
+    if (usage !== walletConfig.journal.usage) return false;
+    let damaged = null;
+    const { rows } = usage((key, value) => {
+      if (key.startsWith('sr2/adapter/')) {
+        if (!value.logicalAddress || !value.writer || !value.stage) return false;
+        if (value.logicalAddress !== logicalAddress && value.hash !== receiptContentHash) return true;
+        prepared.add(value.nativeAddress);
+        return nonempty(value.nativeAddress) && value.logicalAddress === logicalAddress && value.writer === intent.writer && value.hash === receiptContentHash
+          && value.stage === 'prepared' && value.handoffMark === 1 && !('authorizationProfile' in value || 'authorizedTransaction' in value || 'transactionHash' in value);
+      }
+      let tx = value.signedTransaction;
+      if (key.startsWith('eb/') && value.state === 'signed' && value.kind !== 'native') {
+        try { tx = JSON.parse(Buffer.from(value.bytes, 'base64').toString('utf8')); } catch { tx = null; }
+        if (!isRecord(tx)) { damaged ??= key; return false; }
+      }
+      if (value.approved?.logicalAddress === logicalAddress || (tx && (!tx.content || tx.content.data?.[1]?.metadata?.logicalAddress === logicalAddress))) return false;
+      return tx?.content?.to ?? walletLaneTarget(key);
+    });
+    // A damaged record can be this order's CREATE. The order stays held and the refusal names the record.
+    if (damaged !== null) throw new OperationError('wallet_store_unreadable', 'A saved wallet record cannot be read.', { record: damaged });
+    return rows.every(({ facts }) => facts !== false && !prepared.has(facts));
+  }
+  // An unmatched payment cannot advance. A saved approval can still explain why its terms differ.
+  function holdChangedApproval(row, coords) {
+    const p = row.state?.protocol, saved = p?.sessionBegin?.approvalSnapshot;
+    if (row.status !== 'settled_verified' || p?.stage !== 'payment-observed' || !coords?.verifiedAt
+      || !p.transfer?.txHash || p.transfer.txHash !== coords.reportedTxHash || saved?.purchaseId !== row.id
+      || !digestString(saved?.valuesDigest) || valuesDigest(row, feeLimits) === saved.valuesDigest) return row;
+    assertPurchaseOpen();
+    const code = 'approval_scope_changed';
+    return note(row, 'native-evidence', 'held', approvalHoldText(code), {}, { data: { code } });
+  }
+  const restart = Object.freeze({ holder: restartHolder, requireHolder, unissued, holdChangedApproval, dropUnissuedIntent: createClaim.dropUnissuedIntent,
+    observe: row => createClaim.observe(createPathOf(bridgeOf(row)), row),
+    commitment: row => readCurrentCommitment(row, { fresh: true }) });
+  projectPurchaseResults(purchases);
+  bindIssuanceLane(purchases, sourceCapability, db, passiveOnly, Boolean(vet));
   registerIssuanceReader(purchases, { db, ops, coordinates, assertBuyerAccess, walletConfig, nativePayment, sourceTerms, intentFits,
     createClaim, signedLane, paymentHandedOut, assertSellerReceiptReservation, approvalEnd, readAnchorReservedWriteId, now });
   registerAgreementSettlement(purchases, { walletConfig, nativePayment, withAgreementLock, createClaim, note, now });
-  flightReaders.set(purchases, { planRunning, approvalRenewal, closesPayments: closePayment !== null });
+  flightReaders.set(purchases, { journal: evidence.journal, provenUnpaid, restart, planRunning, approvalRenewal, continuation, checkedRenewal, closesPayments: closePayment !== null, checksBothSides: vet !== undefined,
+    // Without the check the steps refuse with `two_sided_check_off`.
+    requirePolicy: () => { if (vet !== undefined) requireApprovedPolicy(vet, true); },
+    earlierHandoff: (operation) => (nativePayment && sourceCapability ? readEarlierHandoff(sourceCapability, walletConfig.journal, operation) : null),
+    // With a relay reader the signature is made elsewhere, so the key row alone proves nothing.
+    closeUncalled: (operation, handedHash) => nativePayment && sourceCapability && signedLane === undefined && closeUncalledPayment(sourceCapability, walletConfig.journal, operation, handedHash) });
   return bindHostStop(purchases, stopped);
 }
 

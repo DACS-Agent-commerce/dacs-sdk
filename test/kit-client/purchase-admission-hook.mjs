@@ -7,7 +7,7 @@ export const ADMITTED_DECLARATION = "export const PURCHASE_ADMISSION = 'testnet-
 const SHIPPED_DECLARATION = /^export const PURCHASE_ADMISSION = '(?:held|testnet-tp1)';$/gm;
 let admissionStateUrl;
 const PROTOCOL_URL = new URL('../../packages/dacs-client/src/dacs/protocol-purchases.mjs', import.meta.url).href;
-const DELEGATED_CLIENT = 'if (isDelegated(operation)) return delegatedCommands(holder);';
+const DELEGATED_CLIENT = 'if (isDelegated(operation)) return delegatedCommands(holder, handoffs);';
 
 /** Receives the URL of the one admission-state module this hook serves. */
 export async function initialize({ url }) {
@@ -23,9 +23,10 @@ export function admitPurchases(source, url) {
 
 /** Observes the delegated adapter through the same test tap as the direct client, without replacing any adapter method. */
 export function tapDelegatedClient(source) {
-  if (source.split(DELEGATED_CLIENT).length !== 2) throw new Error('the harness loader cannot find the one delegated client return');
-  return source.replace(DELEGATED_CLIENT, `if (isDelegated(operation)) {
-    const client = delegatedCommands(holder), tap = globalThis[Symbol.for('TEST-seller-client-tap')];
+  const declaration = source.includes(DELEGATED_CLIENT) ? DELEGATED_CLIENT : DELEGATED_CLIENT.replace(', handoffs', '');
+  if (source.split(declaration).length !== 2) throw new Error('the harness loader cannot find the one delegated client return');
+  return source.replace(declaration, `if (isDelegated(operation)) {
+    const client = ${declaration.slice(declaration.indexOf('return ') + 7, -1)}, tap = globalThis[Symbol.for('TEST-seller-client-tap')];
     return tap ? tap(client) : client;
   }`);
 }

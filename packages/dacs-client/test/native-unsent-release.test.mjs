@@ -130,7 +130,7 @@ test('a payment the chain ran is read back as included, also when its closing ha
   const { w, tx } = await confirmedOnly(t);
   w.chain.later(11);
   await w.read(tx);
-  w.chain.makeBlock([tx]);
+  w.chain.includeOnNewBranch(tx);
   assert.equal((await outcome(w.read(tx))).disposition, 'included');
 });
 
@@ -223,7 +223,7 @@ for (const alreadyIncluded of [false, true]) {
     assert.equal(await held(), alreadyIncluded ? false : tx.hash);
     await w.restart();
     assert.equal(await held(), alreadyIncluded ? false : tx.hash);
-    if (!alreadyIncluded) w.chain.makeBlock([tx]);
+    if (!alreadyIncluded) w.chain.includeOnNewBranch(tx);
     const read = await w.read(tx);
     assert.deepEqual([read.disposition, read.receipt.hash], ['included', tx.hash]);
     assert.equal(await held(), false);

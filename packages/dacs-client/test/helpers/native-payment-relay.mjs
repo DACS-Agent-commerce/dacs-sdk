@@ -1,3 +1,4 @@
+import { setPaymentTime } from '../../src/wallet/payment-time.mjs';
 // The wallet's sending side for a purchase of retained-native-lane-world.mjs: the real Agreement transport and effect boundary
 // over the world's journal, against an in-process node, and the purchase's own payment signed by the world's wallet. The world
 // needs `pinVersion: BOUND_PIN_VERSION`, so both sides name one pin version. No network, chain or funds.
@@ -8,6 +9,8 @@ import { networkInfo } from './network-info.mjs';
 import { IDENTITY, NOW } from './passive-native-world.mjs';
 import { createDevnetAgreementTransport } from '../../src/wallet/devnet-native-transport.mjs';
 import { nativePayloadDigest } from '../../src/wallet/payload-helpers.mjs';
+
+// The payment builder loads the admission state after the boundary installs its test hook.
 
 export { BOUND_PIN_VERSION, NOW };
 // How long the relay waits for a node that does not answer.
@@ -36,13 +39,15 @@ const neverAnswered = (signal) => new Promise((_resolve, reject) => {
 });
 
 /**
- * Opens the relay over `journal`. `nonce()` is the payer nonce the node answers, `confirm` how it answers confirmTx (`accept`, `refuse`
- * or `silent`), `stopped()` the host's stop, and `onWrite(key, value)` runs after each durable write. Returns the `transport` and the hashes
- * the node received, as `confirms` and `broadcasts`.
+ * Opens the relay over `journal`. `nonce()` is the payer nonce the node answers, `confirm` how it answers confirmTx (`accept`, `refuse`,
+ * `silent`, or `lost`: the request reaches the node and its answer does not arrive), `stopped()` the host's stop, and
+ * `onWrite(key, value)` runs after each durable write. `timeoutMs` is how long it waits for the node. Returns the `transport` and
+ * the hashes the node received, as `confirms` and `broadcasts`.
  */
-export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, confirm = 'accept', stopped = () => false, onWrite = () => {}, broadcastReply, readNode, connectionId, reopenGrants = null } = {}) {
+export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, confirm = 'accept', stopped = () => false, onWrite = () => {}, broadcastReply, readNode, connectionId, reopenGrants = null, chainIdentity = IDENTITY, timeoutMs = NODE_DEADLINE_MS } = {}) {
+  const pins = { ...PINS, chainIdentity };
   const confirms = [], broadcasts = [], owner = relayOwner(connectionId);
-  const reads = { getBlockByNumber: ({ blockNumber }) => (blockNumber === 0 ? { number: 0, status: 'confirmed', hash: IDENTITY, content: {} }
+  const reads = { getBlockByNumber: ({ blockNumber }) => (blockNumber === 0 ? { number: 0, status: 'confirmed', hash: chainIdentity, content: {} }
     : { number: blockNumber, status: 'confirmed', hash: 'b'.repeat(64), content: { ordered_transactions: [] } }),
   getNetworkInfo: () => networkInfo(), getAddressNonce: () => nonce() };
   const fetchImpl = async (_url, { body, signal }) => {
@@ -51,6 +56,7 @@ export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, co
     if (call.extra === 'confirmTx') {
       confirms.push(call.data.hash);
       if (confirm === 'silent') return neverAnswered(signal);
+      if (confirm === 'lost') throw new Error('TEST-no-reply');
       return answer({ data: { valid: confirm === 'accept', reference_block: call.data.content.reference_block, gas_operation: null, transaction: call.data } });
     }
     if (call.extra === 'broadcastTx') {
@@ -65,14 +71,14 @@ export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, co
     }
     return answer(reads[call.message](call.data));
   };
-  const view = { ...journal, put: async (key, value) => { await journal.put(key, value); onWrite(key, value); },
+  const view = !onWrite ? journal : { ...journal, put: async (key, value) => { await journal.put(key, value); onWrite(key, value); },
     ...(journal.putPaymentPair && { async putPaymentPair(lane, key, value, expected) {
       await journal.putPaymentPair(lane, key, value, expected);
       onWrite(key, value);
       onWrite(lane, value);
     } }),
     appendUnderLock: async (lane, key, value) => { await journal.appendUnderLock(lane, key, value); onWrite(key, value); } };
-  const transport = createDevnetAgreementTransport({ expected: PINS, journal: view, fetchImpl, now, timeoutMs: NODE_DEADLINE_MS, inclusionWaitMs: 0, inclusionPollMs: 1,
+  const transport = createDevnetAgreementTransport({ expected: pins, journal: view, fetchImpl, now, timeoutMs, inclusionWaitMs: 0, inclusionPollMs: 1,
     stamps: { next: () => now() + stamps++ }, reopenGrants, boundary: writingBoundary({ owner, journal: view, stopped: async () => stopped() }), transportOwner: owner });
   return { transport, confirms, broadcasts };
 }
@@ -88,7 +94,8 @@ export async function signPayment(w, purchase, { clock = NOW, change = {} } = {}
 }
 
 /** Binds and takes the signature lease that names the payment; resolves the lease id. */
-export async function leasePayment({ transport }, { address, transfer }) {
+export async function leasePayment({ transport }, { address, transfer }, { timed = false } = {}) {
+  if (timed) setPaymentTime(transport.journal, address, transfer.payloadDigest, () => 30_000);
   const { binding } = await transport.binding({ phase: 'bind', address });
   return (await transport.binding({ phase: 'signature', address, binding, transfer })).leaseId;
 }

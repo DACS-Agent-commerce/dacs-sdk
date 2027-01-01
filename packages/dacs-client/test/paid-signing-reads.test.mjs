@@ -11,11 +11,14 @@ import { closeUncalledCreate } from '../src/dacs/uncalled-create.mjs';
 import { BARE_HASH_DOMAIN } from '../src/dacs/transaction-signature-domain.mjs';
 import { buildNativeTransferPayload, payloadHash } from '../src/dacs/wallet-transactions.mjs';
 import { EmbeddedWalletError } from '../src/public/portal/embedded-wallet/sdk-provider.mjs';
+import { DEVNET_AGREEMENT_KIND } from '../src/wallet/devnet-native-transport.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { withOpenCreate } from '../src/wallet/key-calls.mjs';
 import { createPaidApproval } from '../src/wallet/paid-approval.mjs';
 import { armPayment, duringPayment, paymentKeyCall } from '../src/wallet/payment-key.mjs';
 import { bindPaymentProof } from '../src/wallet/payment-proof.mjs';
+import { nativePayloadDigest } from '../src/wallet/payload-helpers.mjs';
+import { setPaymentTime } from '../src/wallet/payment-time.mjs';
 import { createWalletLaneView, walletLane, walletLaneKey } from '../src/wallet/wallet-lane.mjs';
 import { buyer as from, pins } from './helpers/paid-create-nonce.mjs';
 
@@ -57,7 +60,8 @@ async function payment(source, number, to, coordinates) {
 }
 
 // A scripted provider uses the actual paid gate, both journal protocols and a counting transaction key.
-async function prepare(w, kind, number = 1) {
+// `twoSided` marks the write as one of a two-sided order: a payment by its payment time, a CREATE by the seller's record from the buyer.
+async function prepare(w, kind, number = 1, { twoSided = false } = {}) {
   const { journal } = w, native = kind === 'payment', lanes = createWalletLaneView({ journal });
   // The desktop buyer hands over only these three methods, each a function of its own.
   const store = w.forwarding ? { get: key => lanes.get(key), put: (key, row) => lanes.put(key, row), withWalletLock: (key, work) => lanes.withWalletLock(key, work) } : lanes;
@@ -72,13 +76,18 @@ async function prepare(w, kind, number = 1) {
       if (message === run.fail && run.failures-- > 0) throw new Error('test read');
       if (w.takes.length > before && message === run.lateFailure) throw new Error('test fresh read');
     }
-    return { result: 200, response: answers[message] };
+    return { result: 200, response: (entered && run.answers?.[message]) || answers[message] };
   };
   const source = { journal, pins, nativeTransferRefused: async () => null, inspectWalletNonceLane: async () => null,
     observeBinding: async () => ({}), readRpc: (_path, body) => read(body), rpc: read };
   const { payload, purchases } = native ? await payment(source, number, to, w.coords) : {
     payload: { kind: 'CREATE', transaction: { content: { type: 'storageProgram', from, to, nonce: 1, amount: '1', data: ['storageProgram', {}] } } },
   };
+  if (twoSided && native) setPaymentTime(store, from, await nativePayloadDigest(payload.content), () => 30_000);
+  if (twoSided && !native) {
+    Object.assign(payload, { kind: DEVNET_AGREEMENT_KIND, owner: from });
+    payload.transaction.content.data[1] = { data: { parties: [{ role: 'seller', vetRecordRef: { signer: from } }] } };
+  }
   const content = { ...(native ? payload : payload.transaction).content, reference_block: 1, gcr_edits: [],
     transaction_fee: { network_fee: '1', rpc_fee: '0', additional_fee: '0', rpc_address: null } };
   const request = { method: 'sendTransaction', params: [payload] };
@@ -158,6 +167,31 @@ for (const kind of ['CREATE', 'payment']) for (const message of reads) {
 }
 
 for (const kind of ['CREATE', 'payment']) {
+  test(kind + ' signs once with finite fees', async t => {
+    const w = wallet(t), run = await prepare(w, kind);
+    run.answers = { getNetworkParameters: { networkFee: 2, rpcFee: 0 } };
+    assert.deepEqual(await run.send(), { success: true });
+    assert.deepEqual(w.effects, ['signature', 'confirm', 'send']);
+  });
+
+  // JSON.parse reads 1e999 as Infinity.
+  for (const [name, fees] of [['NaN', { networkFee: NaN, rpcFee: 0 }], ['infinite', JSON.parse('{"networkFee":1,"rpcFee":1e999}')]]) {
+    test(kind + ' of a two-sided order refuses a fee answer that is ' + name + ' before the key', async t => {
+      const w = wallet(t), run = await prepare(w, kind, 1, { twoSided: true }), before = await w.journal.entries();
+      run.answers = { getNetworkParameters: fees };
+      assert.equal((await run.send()).error.code, 'paid_approval_not_taken');
+      assert.deepEqual([w.takes, w.effects, await w.journal.entries()], [[], [], before]);
+    });
+
+    // As in Phase 0: the approved content already holds its fees, and this last read before the key only shows that the node answers.
+    test(kind + ' of an ordinary order signs its approved fees once after a fee answer that is ' + name, async t => {
+      const w = wallet(t), run = await prepare(w, kind), approved = structuredClone(run.content);
+      run.answers = { getNetworkParameters: fees };
+      assert.deepEqual(await run.send(), { success: true });
+      assert.deepEqual([w.takes.length, w.effects, run.content], [1, ['signature', 'confirm', 'send'], approved]);
+    });
+  }
+
   test(kind + ' closes only its own failed fresh head read and a new request can use the wallet', async t => {
     const w = wallet(t), run = await prepare(w, kind);
     run.lateFailure = 'getLastBlockNumber';
