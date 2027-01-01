@@ -64,7 +64,7 @@ for (const [status, answers, detail = ''] of [
 test('a native purchase read through the public reader stays unresolved and records no payment', async (t) => {
   const node = fakeNode({ answer: paymentAnswers() });
   const world = purchaseWorld(t, { chain: node.reader(), chainIdentity: TESTNET_IDENTITY, native: true,
-    protocol: { nativePaymentSuperseded: async () => true, nativeIntentsSupersededBy: async () => [] } });
+    protocol: { nativePaymentSuperseded: async () => true } });
   const { verification } = await world.verify();
   assert.equal(verification.outcome, 'chain_unavailable');
   assert.deepEqual(verification.observation, NO_SOURCE);

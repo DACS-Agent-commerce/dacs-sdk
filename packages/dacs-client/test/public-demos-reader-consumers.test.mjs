@@ -10,7 +10,7 @@ import { passiveNativeWorld, HASH as NATIVE_HASH, IDENTITY as NATIVE_IDENTITY, P
 import { fixtureListing, fixtureLocator, summaryFor } from './fixtures/listings.mjs';
 import { createEphemeralWallet } from './fixtures/wallet.mjs';
 
-const NATIVE_PROTOCOL = { nativePaymentSuperseded: async () => true, nativeIntentsSupersededBy: async () => [] };
+const NATIVE_PROTOCOL = { nativePaymentSuperseded: async () => true };
 
 // A Listing the directory names and the chain holds at `locator`, owned by the seller.
 function listingFixture() {

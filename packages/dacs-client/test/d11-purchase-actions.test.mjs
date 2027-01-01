@@ -20,8 +20,12 @@ const { createOperationStore } = await import('./helpers/purchase-integrity-oper
 // held protocol recheck.
 const SERVICE_HELD = ['prepare', 'acknowledgePaidOrders', 'issueApprovalChallenge', 'approve', 'prepareHandoff', 'nativePaymentLane', 'retireUnsentAgreementPlan',
   'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept', 'agreementContextAccept', 'agreementPlan',
-  'agreementSubmit', 'completionRequest', 'completionCountersign', 'settleRetainedAgreement', 'settleRetainedPayment'];
-const SERVICE_OPEN = ['status', 'reportWalletResult', 'verifyDeal', 'cancel', 'portalOperation', 'portalEvidence', 'planRunning', 'protocolRecheck', 'nativePaymentLaneRead', 'verifyDealPassive'];
+  'agreementSubmit', 'completionRequest', 'completionCountersign', 'settleRetainedAgreement', 'settleRetainedPayment',
+  // Documented in the README. `closeBeforePayment` never ends an ordinary order: it answers `{ closed: false }`. For an ordinary order the other two only refuse.
+  'closeBeforePayment', 'sendApprovedStep', 'vetStep'];
+const SERVICE_OPEN = ['status', 'reportWalletResult', 'verifyDeal', 'cancel', 'portalOperation', 'portalEvidence', 'planRunning', 'protocolRecheck', 'nativePaymentLaneRead', 'verifyDealPassive',
+  // Both only read what is saved: the text of an approval prompt and a delivery that was kept.
+  'readApprovalPrompt', 'readSavedDelivery'];
 const PROTOCOL_HELD = ['prepareTerms', 'sessionBeginRequest', 'sessionBeginAccept', 'identityRequest', 'sessionIdentityAccept', 'sessionContextAccept', 'planRequest', 'signRequest', 'submitAgreement', 'retireUnsentAgreementPlan',
   'recheckCommitment', 'recheck', 'withNativePaymentLane', 'readNativePaymentLane'];
 const PROTOCOL_COMPLETION_HELD = ['checkDelivery', 'countersignRequest', 'countersign'];
