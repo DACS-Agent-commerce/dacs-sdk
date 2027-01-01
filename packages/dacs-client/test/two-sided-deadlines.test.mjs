@@ -59,14 +59,15 @@ test('a two-sided handout with no saved coordinates holds the wallet for readbac
   assert.ok((await w.handout()).payload);
   assert.equal(w.db.prepare('DELETE FROM write_coordinates WHERE operation_id = ?').run(row.id).changes, 1);
   w.calls.length = 0;
-  await assert.rejects(w.prepare({ accountId: 'second' }), { code: 'unpaid_purchase_wallet_limit' });
-  // Only hosts that close payments check for handoffs whose coordinates went missing.
+  await assert.rejects(w.prepare({ accountId: 'second' }), { code: 'unresolved_payment' });
+  // Every host checks for handoffs whose coordinates went missing, whether or not it closes payments.
   const unexpected = () => assert.fail('no wallet action during readback');
   registerPlanFlightReader(w.protocol, createProtocolPurchases({
     ...w.options, dacsProtocol: { signedLane: unexpected, closePayment: unexpected },
   }));
   const reply = await w.handout();
-  assert.deepEqual([reply.payload, reply.refused, reply.refusal], [null, 'payment_state_unknown', api.PURCHASE_HELD]);
+  assert.deepEqual([reply.payload, reply.refused, reply.refusal.replace(row.id, '<purchase>')], [null, 'payment_state_unknown',
+    "Do not pay again. The saved details of this payment are missing, so it can't be checked here. It may have been sent. Your wallet stays held for this order. Contact the seller and give them this purchase ID: <purchase>."]);
   assert.equal((await w.cancel()).cancelled, false);
   assert.equal(w.get().status, 'payment_handoff');
   await assert.rejects(w.prepare({ accountId: 'second' }), { code: 'unresolved_payment' });

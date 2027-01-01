@@ -2,7 +2,7 @@
 // a passive-only purchase service, mapped to the result record's closed readback rows. A stored status alone never
 // reports a payment as verified, and a verified row covers the reported payment only.
 import { OFFLINE_AGREEMENT_MODE, canonicalize } from '@kynesyslabs/dacs-client';
-import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
 import { REASK_GAP_MS, refusedWithoutResult, routeEntries, stillUndecided } from '../../packages/dacs-client/src/dacs/delegated-commands.mjs';
 import { paymentPossibleUntil, sellerSessionEnd, SELLER_DELEGATION_SAFETY_MARGIN_MS } from '../../packages/dacs-client/src/dacs/protocol-purchases.mjs';
 import { sessionRequestKey } from '../../packages/dacs-client/src/dacs/seller-session-records.mjs';
@@ -379,7 +379,7 @@ export function resumePurchase({ buyer, paymentGuard, passiveReadback, latch, re
   return drivePurchase({ buyer, paymentGuard, passiveReadback, latch, record, selection, clock, onHeld, resumed: { retained, tokenWindowEnd, late, startSeller } });
 }
 
-async function drivePurchase({ buyer, paymentGuard, passiveReadback, latch, record, selection, clock, resumed, onHeld }) {
+async function drivePurchase({ buyer, paymentGuard, passiveReadback, latch, record, selection, clock, resumed, onHeld, onPrepared }) {
   if (typeof buyer?.service?.prepare !== 'function' || typeof buyer?.wallet?.request !== 'function' || typeof buyer?.soleRetainedPurchase !== 'function') {
     throw new TypeError('runPurchase needs the composed buyer with a service, wallet and soleRetainedPurchase');
   }
@@ -422,6 +422,9 @@ async function drivePurchase({ buyer, paymentGuard, passiveReadback, latch, reco
   const stopWith = (codes) => { lastCodes = codes; latch.stop(codes.unknown || maySent ? 'unknown-outcome' : 'refused'); };
   const stepOf = (step) => record.step(step, 'ok');
   const refuseStep = (step, error) => {
+    // Only a two-sided order has the client's own text here. An ordinary one carries the seller's words, which stay off the screen.
+    if (TP1_PROFILE_REVISION !== 'TP-1' && operation?.terms?.protocol?.partyCheck === 'two-sided'
+      && error?.code === 'tp1_profile_revision_unknown' && error.name === 'OperationError') onHeld?.(error.message);
     if (error?.code === 'token_window_elapsed' || error?.code === 'active_verification_deadline') {
       const code = error.code === 'token_window_elapsed' && operation?.state?.protocol?.stage === 'delivered-evidence-pending'
         ? 'delivered_evidence_pending' : error.code;
@@ -582,6 +585,7 @@ async function drivePurchase({ buyer, paymentGuard, passiveReadback, latch, reco
       operationId = retained.operationId;
       token = retained.token;
       record.purchaseId = operation.id;
+      onPrepared?.();
       stepOf('prepare');
       completed = 'prepare';
     } else {

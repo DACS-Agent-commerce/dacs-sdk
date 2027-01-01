@@ -152,8 +152,12 @@ export function createCoordinateStore({ db, now = () => Date.now() }) {
   // Purchases and publications share each wallet's nonce space. Callers pass
   // the blocking statuses: an open handoff (nonce slot not yet consumed) blocks
   // every new handoff; an unresolved payment additionally blocks new purchases.
-  const unresolvedStmt = (n) => db.prepare(`SELECT w.operation_id AS operationId, o.kind AS kind, o.status AS status FROM write_coordinates w JOIN operations o ON o.id = w.operation_id
-    WHERE w.from_address = ? AND w.operation_id != ? AND o.status IN (${Array(n).fill('?').join(', ')})`);
+  // A missing payment row must still block this buyer's next order. Check in the same snapshot as the other holds.
+  const lostPayments = ` UNION ALL SELECT id AS operationId, kind, status FROM operations
+    WHERE kind = 'purchase' AND status IN ('payment_handoff', 'payment_uncertain', 'broadcast_reported')
+    AND id != ? AND CASE WHEN id NOT IN (SELECT operation_id FROM write_coordinates) AND json_valid(terms) THEN json_extract(terms, '$.buyer.wallet') END = ?`;
+  const unresolvedStmt = (n, includeLost) => db.prepare(`SELECT w.operation_id AS operationId, o.kind AS kind, o.status AS status FROM write_coordinates w JOIN operations o ON o.id = w.operation_id
+    WHERE w.from_address = ? AND w.operation_id != ? AND o.status IN (${Array(n).fill('?').join(', ')})${includeLost ? lostPayments : ''}`);
 
   function hydrate(row) {
     if (!row) return null;
@@ -212,8 +216,8 @@ export function createCoordinateStore({ db, now = () => Date.now() }) {
     markNativeNonceResolved(operationId) {
       markNonce.run(operationId);
     },
-    unresolvedForSender(from, exceptOperationId, statuses) {
-      return unresolvedStmt(statuses.length).all(from, exceptOperationId, ...statuses);
+    unresolvedForSender(from, exceptOperationId, statuses, includeLost = false) {
+      return unresolvedStmt(statuses.length, includeLost).all(from, exceptOperationId, ...statuses, ...(includeLost ? [exceptOperationId, from] : []));
     },
     // Throws a UNIQUE violation if this hash already settled another operation.
     recordObservation(operationId, observation, verified, expectedTxHash = observation.txHash) {

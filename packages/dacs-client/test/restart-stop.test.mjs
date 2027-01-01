@@ -268,7 +268,7 @@ for (const status of ['expired', 'payment_handoff', 'payment_uncertain', 'broadc
       const before = current.ops.history(id).length;
       const answer = await current.service.cancel(request).then(({ operation, ...rest }) => ({ status: operation.status, ...rest }),
         ({ code, message }) => ({ code, message }));
-      if (payment) answer.message = answer.message.replace(id, '<purchase>');
+      if (payment || status === 'broadcast_reported') answer.message = answer.message.replace(id, '<purchase>');
       const events = current.ops.history(id).slice(before).map(({ seq, type, data }) => ({ seq, type, data }));
       return { answer, events };
     }
@@ -277,7 +277,9 @@ for (const status of ['expired', 'payment_handoff', 'payment_uncertain', 'broadc
     if (payment) {
       assert.equal(original.answer.cancelled, false);
       assert.equal(original.answer.status, 'payment_uncertain');
-    } else assert.deepEqual(original.answer, { code: 'invalid_state', message: 'purchase is ' + expected + ' and cannot be cancelled' });
+    } else if (status === 'broadcast_reported') assert.deepEqual(original.answer, { code: 'invalid_state',
+      message: "Do not pay again. The saved details of this payment are missing, so it can't be checked here. It may have been sent. Your wallet stays held for this order. Contact the seller and give them this purchase ID: <purchase>." });
+    else assert.deepEqual(original.answer, { code: 'invalid_state', message: 'purchase is ' + expected + ' and cannot be cancelled' });
     assert.deepEqual(original.events.map(e => e.type), status === 'payment_handoff' ? ['payment_uncertain'] : status === 'expires during cancel' ? ['expired'] : []);
     assert.deepEqual(await run('separate-start/v1'), original);
   });

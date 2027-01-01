@@ -18,6 +18,7 @@ import { createTerminalApproval } from './testnet-buy/approval.mjs';
 import { composeTestnetBuyer, createInRunPassiveReadback, openBuyerReadback, openBuyerState, readSellerEnrollment, soleRetainedPurchase } from './testnet-buy/buyer.mjs';
 import { TOKEN_WINDOW_MS, AGREEMENT_COMMIT_PENDING_MESSAGE, createRunRecord, readbackPurchase, resumePurchase, runPurchase } from './testnet-buy/steps.mjs';
 import { PAID_PURCHASE_STATUSES, PURCHASE_SUSPENDED_MESSAGE, acquirePaymentGuard, acquireRunLock, buyerWallet, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, finishPaidResume, formatMismatchMessage, formatTokenWindowElapsedMessage, hasRunLockFile, hasSavedPurchaseDb, paymentPending, readSavedPurchaseMeta } from './testnet-buy/resume.mjs';
+import { TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
 
 /** RUN_USAGE_EXIT and RUN_REFUSAL_EXIT are the two failure exits; 0 is `--help`, a delivered buy, or a delivered re-run from saved status. */
 export const RUN_USAGE_EXIT = 2;
@@ -65,6 +66,9 @@ const USAGE_LINES = [
 const NO_WALLET_MESSAGE = 'no wallet configured: pass --keystore <absolute path to the wallet keystore> and --buyer-address <its Demos address>';
 
 const usageError = (message) => Object.assign(new Error(message), { code: 'cli_usage' });
+const switched = TP1_PROFILE_REVISION !== 'TP-1';
+// The two-sided check of a normal start: this build's own release for the selected network, or a refusal.
+const releaseOfStart = async (values) => (await import('./testnet-buy/two-sided.mjs')).startRelease({ vetFeeCeilingOs: values['fee-ceiling-os'] });
 
 function parsePaymentMargin(raw) {
   if (raw === undefined) return undefined;
@@ -273,6 +277,7 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
   const stateDir = values['state-dir'], sellerDataDir = values['seller-data-dir'];
   const selection = { listingId: values['listing-id'], version: Number(values['listing-version']), seller: values['seller-claim'] };
   const wallet = values['buyer-address'];
+  const showKind = op => io.stdout.write(`Order kind: ${op.terms.protocol?.partyCheck === 'two-sided' ? 'two-sided' : 'ordinary'}\n`);
   const onHeld = message => io.stdout.write(`${message}\n`);
   const intent = { accountId: `local:${wallet}`, terms: { buyer: { wallet }, seller: { claim: selection.seller }, listing: { listingId: selection.listingId } } };
   const showBlocked = (error) => {
@@ -316,6 +321,7 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
         } else {
           const retained = soleRetainedPurchase(preState);
           resumeOp = preState.ops.get(retained.accountId, retained.operationId);
+          if (switched) showKind(resumeOp);
           record.purchaseId = retained.operationId;
           resumingExisting = true;
         }
@@ -364,15 +370,21 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
     }
 
     const isPaidResume = resumingExisting && PAID_STATUSES.has(resumeOp.status);
+    const checked = switched && (!resumingExisting || resumeOp.terms.protocol?.partyCheck === 'two-sided');
+    const twoSided = checked ? privateRun?.twoSided ?? await releaseOfStart(values).catch((error) => {
+      io.stdout.write(`${error.message}${resumingExisting ? ' A payment may already have been sent for the saved purchase. Do not pay again.' : ''}\n`);
+      throw error;
+    }) : switched ? undefined : privateRun?.twoSided;
     if (!isPaidResume && !paymentGuard) paymentGuard = await guard();
-    const passphrase = await readPassphrase({ input: io.stdin, output: io.stdout, latch });
+    const passphrase = await readPassphrase({ input: io.stdin, output: switched ? io.stderr : io.stdout, latch });
     stopIfLatched(latch, 'seller-start');
     const approval = createTerminalApproval({ input: io.stdin, output: io.stdout, latch });
     buyer = await atStep('seller-start', () => composeTestnetBuyer({ stateDir, mode, rpcUrl: values.rpc,
       transportAuthority: values['transport-authority'], keystorePath: values.keystore, passphrase, buyerAddress: values['buyer-address'],
       feeCeilingOs: values['fee-ceiling-os'], latch, approval, clock, now: wallNow, fetchImpl, directoryOrigin: values['directory-origin'],
       purchasePolicy: policy, sellerEnrollmentFile: values['seller-enrollment-file'], selection,
-      paymentInclusionMarginMs: parsePaymentMargin(values['payment-inclusion-margin-ms']), ...(privateRun && { twoSided: privateRun.twoSided }) }));
+      paymentInclusionMarginMs: parsePaymentMargin(values['payment-inclusion-margin-ms']) ?? (checked ? twoSided?.paymentInclusionMarginMs : undefined),
+      ...(twoSided && { twoSided }) }));
     const startSeller = async () => {
       stopIfLatched(latch, 'seller-start');
       try {
@@ -447,9 +459,14 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
         startSeller: pending ? startSeller : undefined, onHeld });
     } else {
       if (privateRun) await atStep('prepare', () => privateRun.listSeller({ buyer, seller: selection.seller, approval, now: wallNow }));
+      else if (checked) {
+        // Only the seller selected above and approved by the owner for this buy.
+        if (!enrollment.entriesFor(selection.seller).length) throw Object.assign(new Error('the selected seller is not enrolled'), { code: 'seller_not_enrolled' });
+        buyer.ownList.add(selection.seller, wallNow());
+      }
       const handoff = { ...selection, accountId: buyer.accountId, walletAddress: buyer.walletAddress,
         publicEndpoint: seller.publicOrigin, idempotencyKey: randomUUID(), protocol: OFFLINE_AGREEMENT_MODE };
-      await runPurchase({ buyer, paymentGuard, passiveReadback, latch, record, selection: handoff, clock, onHeld });
+      await runPurchase({ buyer, paymentGuard, passiveReadback, latch, record, selection: handoff, clock, onHeld, ...(switched && { onPrepared: () => showKind(buyer.soleRetainedOperation().operation) }) });
     }
     if (record.success) paymentGuard?.delivered(record.purchaseId);
     if (record.success && isPaidResume && !paymentGuard) {
@@ -553,8 +570,10 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
     if (command === 'buy' && enrollment.entriesFor(values['seller-claim']).length === 0 && !(await hasSavedPurchaseDb(values['state-dir']))) {
       throw Object.assign(new Error('the selected seller is not enrolled'), { code: 'seller_not_enrolled' });
     }
+    // A new order needs its check before this command creates a file. An existing store first says which kind its order is.
+    if (switched && command === 'buy' && !privateRun?.twoSided && !(await hasSavedPurchaseDb(values['state-dir']))) await releaseOfStart(values);
   } catch (error) {
-    errorOutput.write(`${classifyStepError(error).code ?? 'refused'}\n`);
+    errorOutput.write(`${classifyStepError(error).code ?? 'refused'}${error?.code === 'two_sided_release_missing' ? `: ${error.message}` : ''}\n`);
     return RUN_USAGE_EXIT;
   }
 
@@ -573,7 +592,7 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
   try {
     try {
       closeTimes = privateRun?.watch?.({ record, latch, clock, wallNow });
-      if (command === 'buy') await runBuy({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, spawnImpl, latch, record, wallNow, enrollment, privateRun });
+      if (command === 'buy') await runBuy({ values: runValues, io: { stdin: input, stdout: output, stderr: errorOutput }, clock, fetchImpl, spawnImpl, latch, record, wallNow, enrollment, privateRun });
       else await runReadback({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, latch, record, wallNow, enrollment });
     } catch (error) {
       if (command === 'readback' && error?.code === 'buyer_readback_window_invalid') {

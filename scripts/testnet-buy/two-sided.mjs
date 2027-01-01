@@ -2,7 +2,7 @@
 // directions' checks to the driver's one buyer. Only `composeTestnetBuyer` with `twoSided` loads this file; an ordinary purchase
 // never does. The release values come from the build alone, never from an option, a file, a message or the node.
 import { RELEASE_BLOCKS } from '@kynesyslabs/dacs/evidence';
-import { activeRig } from '@kynesyslabs/dacs/rig';
+import { activeRig, networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 import { createAgeSettingStore, transferClaimsKey, TWO_SIDED_PURCHASE_SCHEMA } from '@kynesyslabs/dacs-client';
 import { createDemosChainReader } from '../../packages/dacs-client/src/dacs/chain.mjs';
 import { createOwnListStore } from '../../packages/dacs-client/src/host/own-list-store.mjs';
@@ -23,16 +23,39 @@ const refusal = (code, message) => Object.assign(new Error(message), { code });
 export function privateBuyerRelease({ clockUncertaintyMs, maxFutureSkewMs, vetFeeCeilingOs, releases = RELEASE_BLOCKS }) {
   const rig = activeRig();
   if (!rig) throw refusal('private_network_required', 'a two-sided run needs an active private network profile');
-  const found = releases.filter(({ genesisHash }) => genesisHash === rig.chain.genesisHash);
+  return buyerRelease({ releases, clockUncertaintyMs, maxFutureSkewMs, vetFeeCeilingOs });
+}
+
+// Only the selected network's build record can supply the check and its measured limits.
+export function buyerRelease({ releases = RELEASE_BLOCKS, clockUncertaintyMs, maxFutureSkewMs, vetFeeCeilingOs }) {
+  const genesisHash = activeRig()?.chain.genesisHash ?? networkIdentityRecord().chainIdentity;
+  const found = releases.filter(block => block.genesisHash === genesisHash);
   const [release] = found;
   const maxEncodedWriteBytes = release?.maxEncodedWriteBytes !== undefined ? release.maxEncodedWriteBytes : release?.policy?.maxEncodedWriteBytes;
   if (found.length !== 1 || !release.signing || !release.recipes || release.finalResultFrom === undefined || !release.approvedPolicyDigest
     || !Number.isSafeInteger(maxEncodedWriteBytes) || maxEncodedWriteBytes <= 0) {
-    throw refusal('two_sided_release_missing', 'this build holds no complete two-sided release for the private network');
+    throw refusal('two_sided_release_missing', activeRig() ? 'this build holds no complete two-sided release for the private network' : 'this build holds no complete two-sided release for the selected network');
   }
   return Object.freeze({ recipes: release.recipes, signing: release.signing, finalResultFrom: release.finalResultFrom,
     evidenceChain: Object.freeze({ genesisHash: release.genesisHash }), leaseMs: REGISTRY_LEASE_MS,
-    clockUncertaintyMs, maxFutureSkewMs, vetFeeCeilingOs, maxEncodedWriteBytes });
+    clockUncertaintyMs: clockUncertaintyMs ?? release.clockUncertaintyMs ?? release.policy?.maxClockError,
+    maxFutureSkewMs: maxFutureSkewMs ?? release.maxFutureSkewMs ?? release.policy?.maxFutureSkewMs,
+    ...(release.paymentInclusionMarginMs !== undefined && { paymentInclusionMarginMs: release.paymentInclusionMarginMs }),
+    vetFeeCeilingOs, maxEncodedWriteBytes });
+}
+
+/**
+ * buyerRelease for a normal start of the command. No option of that start can supply a measured limit, so a release that lacks
+ * one is not complete. The refusal also says what the start did.
+ */
+export function startRelease(options) {
+  try {
+    const release = buyerRelease(options), { clockUncertaintyMs, maxFutureSkewMs, paymentInclusionMarginMs: margin } = release;
+    if (![clockUncertaintyMs, maxFutureSkewMs, margin].every(ms => Number.isSafeInteger(ms) && ms >= 0) || margin < 1 || margin >= 420_000) {
+      throw refusal('two_sided_release_missing', 'this build holds no measured time limits in the two-sided release for the selected network');
+    }
+    return release;
+  } catch (error) { error.message += '. This start requested and paid nothing.'; throw error; }
 }
 
 // The public reader leaves identity links out. Take them from the full reader and keep the pinned fee reads.

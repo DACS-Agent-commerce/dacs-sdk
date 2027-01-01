@@ -24,6 +24,7 @@ const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transp
 const { OperationError } = await import('../src/client-errors.mjs');
 
 const HELD = 'This payment is still unresolved. The wallet remains held.';
+const detailsMissing = (id) => `Do not pay again. The saved details of this payment are missing, so it can't be checked here. It may have been sent. Your wallet stays held for this order. Contact the seller and give them this purchase ID: ${id}.`;
 const OTHER = 'b2'.repeat(32), OTHER_WALLET = `0x${'c3'.repeat(32)}`;
 const failureUnproven = (hash) => `Not cancelled: this payment, transaction ${hash}, failed on the chain, but either nothing proves that it is never applied again, or another `
   + 'write of this wallet is still open. The payment stays held and the wallet cannot start another purchase. No second payment is sent for this purchase.';
@@ -852,7 +853,8 @@ test('a handed-over payment whose saved coordinates are missing stays held, and 
     const row = w.db.prepare('SELECT * FROM write_coordinates WHERE operation_id = ?').get(p.operationId), names = Object.keys(row);
     sql(w, 'DELETE FROM write_coordinates WHERE operation_id = ?', p.operationId);
     const before = await stateOf(w);
-    await staysHeld(w, p, status);
+    const { operation, ...held } = await cancel(w, p);
+    assert.deepEqual([held, operation], [{ cancelled: false, message: detailsMissing(p.operationId), reasonCode: 'payment_details_missing' }, w.operation(p)], status);
     assert.deepEqual([asked, await stateOf(w), w.operation(p).status], [[], before, status]);
     await blocked(w, status);
     sql(w, `INSERT INTO write_coordinates (${names.join()}) VALUES (${names.map(() => '?').join()})`, ...Object.values(row));
@@ -866,11 +868,11 @@ test('without its saved coordinates a purchase that was never handed over is can
     const { w, p } = await begun(t, { fileBacked: false, ...options });
     cell('operations', 'status', () => status)({ w, p });
     sql(w, 'DELETE FROM write_coordinates WHERE operation_id = ?', p.operationId);
-    if ('closePayment' in options) await w.handOff('TEST-meanwhile', { createNonce: p.createNonce, listingId: 'TEST-meanwhile' });
+    if ('closePayment' in options) await assert.rejects(w.handOff('TEST-meanwhile', { createNonce: p.createNonce, listingId: 'TEST-meanwhile' }), code('unresolved_payment'));
     // Phase 0 cancelled the handed-over one. It stays held because the buyer could then confirm a second payment while the first may still land.
     const held = 'closePayment' in options, answer = await cancel(w, p);
     assert.equal(answer.cancelled, !held, status);
-    if (held) assert.match(answer.message, /handed to your wallet and its saved details are missing.*Do not pay again.*until it is proven that the payment was never signed/);
+    if (held) assert.equal(answer.message, detailsMissing(p.operationId));
     assert.equal(w.operation(p).status, held ? status : 'cancelled');
     if (!held) await w.handOff('TEST-next', { createNonce: p.createNonce }, p);
   }

@@ -83,7 +83,7 @@ const cancellationOf = (transfer, operationId, change) => ({ ...transfer, operat
 
 // The cancel answers that the payment is unresolved, and the purchase as it is stored.
 // The answer when the payment was handed over and its saved coordinates are gone: the hold, and the word not to pay again.
-const HANDED_OVER_HELD = 'Not cancelled: this payment was already handed to your wallet, or the wallet\'s own store cannot show that it was not. It may have been sent. The order is only read back; do not pay again.';
+const detailsMissing = (id) => `Do not pay again. The saved details of this payment are missing, so it can't be checked here. It may have been sent. Your wallet stays held for this order. Contact the seller and give them this purchase ID: ${id}.`;
 async function staysHeld(w, p, why, text = HELD) {
   const { cancelled, message, operation, ...more } = await cancel(w, p);
   assert.deepEqual([cancelled, message, more, operation], [false, text, {}, w.operation(p)], why);
@@ -255,7 +255,10 @@ test('without saved coordinates cancellation before handoff remains possible and
     const { w, p } = await begun(t, { twoSided: true, fileBacked: false, closePayment: undefined });
     cell('operations', 'status', () => status)({ w, p });
     sql(w, 'DELETE FROM write_coordinates WHERE operation_id = ?', p.operationId);
-    if (status !== 'broadcast_reported') await staysHeld(w, p, status, HANDED_OVER_HELD);
+    if (status !== 'broadcast_reported') {
+      const { operation, ...held } = await cancel(w, p);
+      assert.deepEqual([held, operation], [{ cancelled: false, message: detailsMissing(p.operationId), reasonCode: 'payment_details_missing' }, w.operation(p)], status);
+    }
     await blocked(w, status);
     assert.equal(w.operation(p).status, status);
     assert.equal(w.sends(), 0);
