@@ -1,6 +1,7 @@
 export {
   decodeDemosCommittedInclusion,
   decodeDemosUnknownTransactionStatus,
+  isDemosDroppedThrough,
   withoutDemosFailureText,
   type DemosCommittedInclusion,
   type DemosUnknownTransactionStatus,

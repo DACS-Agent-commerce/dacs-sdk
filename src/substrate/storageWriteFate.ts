@@ -1,30 +1,8 @@
-// The proof, from the chain alone, that a signed transaction can never be
-// executed any more. The public reader only observes. Wallet recovery can
-// save a checked range under its lease and recheck the boundary on resume.
-// A refusal by the node, a missing answer, an unclear answer, elapsed time and
-// an account number that another transaction used prove nothing.
-//
-// The proof is about one exact hash and needs the reference block that was
-// signed with it. After the caller marks the signed bytes closed under the
-// signer lock, it saves the last confirmed block `{ number, hash }` read after
-// the mark. That closing block must be at least EXECUTION_WINDOW_BLOCKS (11)
-// past the signed reference block, and past any later one a confirmation named.
-// The chain must then confirm EXECUTION_WINDOW_BLOCKS plus SAFETY_MARGIN_BLOCKS
-// (5) blocks after it. The proof checks a continuous range from the reference
-// block through that end. Older blocks may come from exact parent links kept
-// in memory between fresh reads. None may have executed the hash. The node must know
-// nothing of the hash through that end. A block may list it only as failed,
-// where the node reports the rule by which it never applies a hash of an earlier
-// block again. The node's head read last must not be lower than before, and the
-// node build (including its commit and build metadata) and connection must stay the same. The
-// account number is never read.
-//
-// A build whose blocks do not check the signed reference block gives this window
-// no end, so nothing is proven there.
-//
-// A caller that names no signed reference block gets only the older proof for an
-// account number that is still unused over the whole window after the closing
-// block. With `hash` null it holds for every transaction signed for that number.
+import { activeRig } from "../internal/rig-context.js";
+import { progressRoute, qualifiedWindowBuild } from "./operatorRoute.js";
+// The signed window proves absence. A spent nonce needs independent chain
+// evidence for a different transaction. The history page can only contradict.
+// Without signed bytes the older proof still needs a stable unused nonce.
 import { DacsError } from "../errors.js";
 import {
   absenceGap,
@@ -37,10 +15,12 @@ import {
   storageWriteAccountNonce,
 } from "../internal/demosTransactionStatus.js";
 import { isRecord } from "../internal/isRecord.js";
-import { blockProgress, type BlockProgressJournal, type writeProgress } from "./demosWriteProgress.js";
+import { blockProgress, type BlockProgressJournal, type ScanProgress } from "./demosWriteProgress.js";
 import { knownNode } from "./knownNodes.js";
 import { timeoutWindow, type TimeoutProgress } from "./storageWriteTimeout.js";
 import { storageWriteFateBlocks } from "./storageWriteFateBlocks.js";
+import { hasUnexpectedReferenceBlockRoomFork, REFERENCE_BLOCK_ROOM_FORK, reportsForkAt, closingForks } from "./storageWriteForks.js";
+import { legacyLabels } from "./storageWriteLegacyLabels.js";
 
 export { rpcEnvelope, sellerWriteDroppedThrough, storageWriteAbsentThrough, storageWriteAccountNonce } from "../internal/demosTransactionStatus.js";
 
@@ -77,8 +57,6 @@ export const FATE_UNPROVEN = "storage_write_fate_unproven" as const;
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const BODY_FAILED = "failed";
-const REFERENCE_BLOCK_ROOM_FORK = "referenceBlockRoom10";
-const REFERENCE_BLOCK_ROOM_PREFIX = "referenceBlockRoom";
 /** While this fork is active a node drops every hash that already stands in a block before it applies the next one. */
 const CONFIRMED_HASH_FORK = "nonceEnforcement";
 /** The legacy room-1 commit identified only through qualified deployment evidence on the same connection. */
@@ -114,6 +92,8 @@ export interface StorageWriteQualifiedBuild {
 }
 
 export interface StorageWriteFateReads {
+  readonly endpoint?: string;
+  readonly checkRoute?: (info: unknown, signal: AbortSignal) => Promise<string>;
   call(message: string, data: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
   connection(): Promise<unknown>;
   /** Whether the node's failed record is of exactly the signed bytes. */
@@ -186,24 +166,6 @@ const sameAccount = (left: unknown, right: unknown): boolean => {
   return normalized !== null && normalized === normalizeAccountAddress(right);
 };
 
-const hasUnexpectedReferenceBlockRoomFork = (forks: Record<string, unknown>): string | null => {
-  for (const name of Object.keys(forks)) {
-    if (name.startsWith(REFERENCE_BLOCK_ROOM_PREFIX) && name !== REFERENCE_BLOCK_ROOM_FORK) {
-      return name;
-    }
-  }
-  return null;
-};
-
-/** Whether `forks` reports the fork `name` as active at block `blockNumber`. */
-const reportsForkAt = (forks: Record<string, unknown>, name: string, blockNumber: number): boolean => {
-  const fork = Object.hasOwn(forks, name) ? forks[name] : null;
-  return isRecord(fork) &&
-    fork.activated === true &&
-    isNonNegativeBlockNumber(fork.activationHeight) &&
-    blockNumber >= fork.activationHeight;
-};
-
 /** Whether the confirmed block `blockNumber` lists `hash`. */
 export function includedInBlock(block: unknown, hash: string, blockNumber: number): boolean {
   return isRecord(block) &&
@@ -271,7 +233,7 @@ export function usedAccountNumber({
 /**
  * Proves that the signed write `hash` of `address` can never be executed. `signedReference` is the reference block signed with it,
  * `referenceBlock` the highest one a confirmation named, and `closingBlock` the confirmed `{number, hash}` read and saved after the
- * write was marked closed. The account number is not read. Without `signedReference` only an account number that is unused over the whole
+ * write was marked closed. The account number checks for contradictions. Without `signedReference` only an account number that is unused over the whole
  * window after `closingBlock` is a proof; with `hash` null it then holds for every transaction that names a reference block up to
  * `closingBlock`. A used account number proves nothing. Rejects with StorageWriteFateError (`code: FATE_UNPROVEN`), the missing part as
  * its cause, whenever any part cannot be shown, and with a read's own error or the abort's reason.
@@ -296,7 +258,7 @@ export async function checkStorageWriteFate({
   pins,
   reads,
   signal,
-}: StorageWriteFateInput, progress?: ReturnType<typeof writeProgress>): Promise<StorageWriteFateProof> {
+}: StorageWriteFateInput, progress?: ScanProgress): Promise<StorageWriteFateProof> {
   const timedOut = (error: unknown) => isRecord(error) && (error.kind === "timeout" || error.name === "TimeoutError");
 
   // Readers report transport interruptions separately from rejected observations.
@@ -325,11 +287,13 @@ export async function checkStorageWriteFate({
 
   const blocks = storageWriteFateBlocks(
     pins, (blockNumber) => answered("getBlockByNumber", { blockNumber }), unproven, SAFETY_MARGIN_BLOCKS, fresh,
+    !!(progress || progressJournal || fresh || timeoutProgress || sellerWrite || buyerPayment),
   );
 
   function changed(detail: string, cause?: unknown): StorageWriteFateError {
-    blocks.discard();
-    return unproven(detail, cause);
+    const error = unproven(detail, cause);
+    blocks.discard({ cause: error });
+    return error;
   }
 
   async function accountNumber(): Promise<number> {
@@ -374,32 +338,57 @@ export async function checkStorageWriteFate({
     return { status, body: await reply("getTxByHash", "status") };
   }
 
-  async function readKnownBuild(connection: unknown): Promise<{ build: string; version?: unknown; forks: Record<string, unknown> }> {
+  const profile = activeRig()?.hash;
+  const savedRoute = progressRoute(reads.endpoint, pins.chainIdentity);
+  let initialRoute: string | undefined;
+  async function observeRoute(info: unknown, connection: unknown) {
+    if (!profile) return REFERENCE_BLOCK_ROOM_FORK;
+    if (!reads.endpoint || typeof connection !== "string") throw changed("missing proof connection");
+    try {
+      const route = qualifiedWindowBuild(info, { endpoint: reads.endpoint, connectionId: connection, chainIdentity: pins.chainIdentity });
+      if ((initialRoute ??= route) !== route || (reads.checkRoute && await reads.checkRoute(info, signal) !== connection)) {
+        throw changed("the node build changed during the proof");
+      }
+      return savedRoute;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (timedOut(error) || error instanceof StorageWriteFateError) throw error;
+      throw changed("the node does not match the signed deployment");
+    }
+  }
+
+  let forkFacts: unknown;
+  let legacy: ReturnType<typeof legacyLabels>;
+  async function readKnownBuild(connection: unknown): Promise<{ build: string; nodeVersion?: Record<string, unknown>; forks: Record<string, unknown> }> {
     const info = await answered("getNetworkInfo", {});
     if (!isRecord(info) || !isRecord(info.forks)) {
       throw changed("the node does not report a reference block window");
     }
+    const oldRule = await observeRoute(info, connection);
     const unexpected = hasUnexpectedReferenceBlockRoomFork(info.forks);
     if (unexpected !== null) {
       throw changed(`the node reports an unknown reference block window fork (${unexpected})`);
     }
-    const version = isRecord(info.nodeVersion) && Object.hasOwn(info.nodeVersion, "version") ? info.nodeVersion.version : undefined;
-    const rules = knownNode(version);
+    const nodeVersion = isRecord(info.nodeVersion) && Object.hasOwn(info.nodeVersion, "version") ? info.nodeVersion : undefined;
+    const rules = knownNode(nodeVersion);
     if (Object.hasOwn(info.forks, REFERENCE_BLOCK_ROOM_FORK)) {
+      if (nodeVersion?.version !== "1.0.0-rc.35" || nodeVersion.commit !== "6efbaae1d337adc89009955b59585dc25bee568a" || nodeVersion.dirty !== false) {
+        throw changed("only the reviewed clean rc.35 build can prove the end of a write");
+      }
       const room = info.forks[REFERENCE_BLOCK_ROOM_FORK];
       if (!isRecord(room) || !Object.hasOwn(room, "activated") || typeof room.activated !== "boolean") {
         throw changed("the node does not report a valid referenceBlockRoom10 fork");
       }
+      // Without a signed height only activation at genesis covers every possible signature.
+      forkFacts = closingForks(info, signedReference ?? 0, forkFacts);
+      if (!forkFacts) throw changed("l2psSettlement must be active before the signed height, and both fork facts must stay the same");
       if (!rules?.heights[room.activated ? "active" : "inactive"]) {
         throw changed("the node version and reference block window do not match a known build");
       }
       const forks = info.forks;
-      const states = [REFERENCE_BLOCK_ROOM_FORK, CONFIRMED_HASH_FORK].map((name) => {
-        const fork = Object.hasOwn(forks, name) ? forks[name] : null;
-        return isRecord(fork) ? JSON.stringify({ activated: fork.activated, activationHeight: fork.activationHeight }) : "none";
-      });
-      blocks.identify(connection, info, [REFERENCE_BLOCK_ROOM_FORK, ...states].join(":"));
-      return { build: REFERENCE_BLOCK_ROOM_FORK, version, forks };
+      legacy = legacyLabels(oldRule, [REFERENCE_BLOCK_ROOM_FORK, CONFIRMED_HASH_FORK], info, forks, nodeVersion) ?? legacy;
+      blocks.identify(connection, info, REFERENCE_BLOCK_ROOM_FORK);
+      return { build: REFERENCE_BLOCK_ROOM_FORK, nodeVersion, forks };
     }
     if (!rules?.heights.unlisted) {
       throw changed("the node version and reference block window do not match a known build");
@@ -455,15 +444,11 @@ export async function checkStorageWriteFate({
   const unbounded = (build: string): StorageWriteFateError =>
     unproven(`the node build ${build} has no last block for a signed write, so ${hash ?? "the write"} stays held there`, { unboundedBuild: build });
 
-  // The build whose blocks accept a signed write only up to a last block. The state of the two forks the proof rests on must not change.
-  async function readBoundedBuild(connection: unknown): Promise<{ build: string; version?: unknown; forks: Record<string, unknown> }> {
-    const { build, version, forks } = await readKnownBuild(connection);
+  // Use the same build and fork observations for a live proof and a saved range.
+  async function readBoundedBuild(connection: unknown): Promise<{ build: string; nodeVersion?: Record<string, unknown>; forks: Record<string, unknown> }> {
+    const { build, nodeVersion, forks } = await readKnownBuild(connection);
     if (build === QUALIFIED_LEGACY_ROOM1_COMMIT) throw unbounded(build);
-    const states = [REFERENCE_BLOCK_ROOM_FORK, CONFIRMED_HASH_FORK].map((name) => {
-      const fork = Object.hasOwn(forks, name) ? forks[name] : null;
-      return isRecord(fork) ? JSON.stringify([fork.activated, fork.activationHeight]) : "none";
-    });
-    return { build: [build, ...states].join(":"), version, forks };
+    return { build: blocks.build!, nodeVersion, forks };
   }
 
   // Resume only a bound prefix. A listed write keeps its block hash as well as its height.
@@ -471,8 +456,24 @@ export async function checkStorageWriteFate({
     first: number, last: number, closing: StorageWriteClosingBlock, scan?: { build: string; head: number },
   ): Promise<StorageWriteClosingBlock[]> {
     const BLOCKS_AT_ONCE = 20;
-    const saved = scan && progress?.resume(first, closing.number, scan.build, scan.head);
-    const rescan = saved && saved.build !== scan?.build ? saved : undefined;
+    const checkpoint = scan && progress?.resume(first, closing.number, scan.build, scan.head, legacy?.build);
+    if (checkpoint === null) return mismatch("the saved seller scan belongs to a different proof context");
+    // A pre-route journal can restart at its anchor, but cannot identify the
+    // endpoint of earlier reads. Verify the anchor, then rebuild the prefix
+    // on this connection before saving any progress or counting any listing.
+    if (checkpoint && "recheck" in checkpoint) {
+      const block = await answered("getBlockByNumber", { blockNumber: checkpoint.number });
+      if (!isRecord(block) || block.number !== checkpoint.number || block.status !== "confirmed" ||
+          block.hash !== checkpoint.hash || !isRecord(block.content) || !Array.isArray(block.content.ordered_transactions)) {
+        return mismatch("The legacy checkpoint cannot be verified");
+      }
+      const { transactions } = blocks.checkChain(checkpoint.number, block, block.content);
+      if ((hash !== null && transactions.includes(hash)) !== (checkpoint.listed === checkpoint.number)) {
+        return mismatch("The legacy checkpoint listing changed");
+      }
+    }
+    const saved = checkpoint;
+    const rescan = saved && ("recheck" in saved || saved.rescan || saved.build !== scan?.build) ? saved : undefined;
     async function mismatch(detail: string): Promise<never> {
       // Only the seller's per-hash scratch row is replaceable. Even if the
       // reset succeeds, this attempt must stop before asking for a verdict.
@@ -485,11 +486,11 @@ export async function checkStorageWriteFate({
       throw error;
     }
     const listing: StorageWriteClosingBlock[] = [];
-    if (saved && saved.listed !== null && saved.listed < saved.number) {
+    if (saved && !rescan && saved.listed !== null && saved.listed < saved.number) {
       if (!("listedHash" in saved) || typeof saved.listedHash !== "string" || !HEX64.test(saved.listedHash)) {
         throw unproven(`the saved listing at block ${saved.listed} has no verified hash`);
       }
-      if (!rescan) listing.push({ number: saved.listed, hash: saved.listedHash });
+      listing.push({ number: saved.listed, hash: saved.listedHash });
     }
     let parentHash: string | undefined;
     const from = rescan ? first : saved?.number ?? first;
@@ -526,7 +527,8 @@ export async function checkStorageWriteFate({
           return mismatch(`the saved listing changed at block ${blockNumber}`);
         }
         if (saved && blockNumber === saved.number && (block.hash !== saved.hash ||
-            listed !== (saved.listed === blockNumber))) {
+            listed !== (saved.listed === blockNumber) ||
+            (listed && saved.listedHash !== undefined && saved.listedHash !== block.hash))) {
           return mismatch(`the saved block ${blockNumber} cannot be verified on this chain`);
         }
         if (blockNumber === closing.number && block.hash !== closing.hash) {
@@ -537,9 +539,10 @@ export async function checkStorageWriteFate({
           return mismatch(`block ${blockNumber} does not follow its predecessor`);
         }
         if (typeof block.hash !== "string" || !HEX64.test(block.hash)) throw unproven(`block ${blockNumber} has no hash`);
-        // Do not overwrite a later checkpoint before checking it against the new scan.
+        // Only a scan from the first block can replace a checkpoint at the same height.
         if (scan && progress && parentHash !== undefined && index === batch.length - 1 &&
-            blockNumber <= closing.number && (!rescan || blockNumber > rescan.number)) {
+            blockNumber <= closing.number && (!saved || blockNumber - 1 > saved.number ||
+              (rescan && blockNumber - 1 === saved.number))) {
           const number = blockNumber - 1;
           if (listing.length > 1) throw unproven(`the block range through ${number} cannot be verified`);
           // A listing in the child belongs to the next range.
@@ -609,9 +612,10 @@ export async function checkStorageWriteFate({
     }
     const { end, head } = await reachedEnd(closing);
     if (!progress && !fresh && progressJournal) {
-      const scope = JSON.stringify([pins.network, pins.chainIdentity, address, hash, signedReference, referenceBlock,
-        closing.number, closing.hash, blocks.build]);
-      cache = await blockProgress(progressJournal, "dacs/block-progress/v1/" + hash, scope);
+      const scope = (identity: string) => JSON.stringify([pins.network, pins.chainIdentity, address, hash, signedReference, referenceBlock,
+        closing.number, closing.hash, identity]);
+      cache = await blockProgress(progressJournal, "dacs/block-progress/v1/" + hash, scope(blocks.build!), savedRoute,
+        !profile && legacy ? scope(legacy.identity) : undefined);
       progress = cache;
       signal.throwIfAborted();
     }
@@ -619,7 +623,10 @@ export async function checkStorageWriteFate({
       ? timeoutWindow(timeoutProgress, JSON.stringify(["locked-v1", pins.network, pins.chainIdentity, address, hash,
         signedReference, referenceBlock, blocks.build, atStart.build, timeoutProgress.close.number,
         timeoutProgress.close.hash, closing.number, closing.hash]), signedReference, closing.number, head,
-        SAFETY_MARGIN_BLOCKS, detail => { throw changed(detail); })
+        SAFETY_MARGIN_BLOCKS, detail => { throw changed(detail); }, savedRoute,
+        legacy && JSON.stringify(["locked-v1", pins.network, pins.chainIdentity, address, hash,
+          signedReference, referenceBlock, legacy.identity, legacy.build, timeoutProgress.close.number,
+          timeoutProgress.close.hash, closing.number, closing.hash]))
       : undefined;
     const listing = progress
       ? await readEveryBlock(signedReference, end, closing, { build: atStart.build, head })
@@ -635,7 +642,7 @@ export async function checkStorageWriteFate({
     const unknown = listing.length === 0 && absent(own, head);
     if (!unknown) completedWindow = undefined;
     signal.throwIfAborted();
-    if (!unknown && (knownNode(atStart.version)?.listedHash !== CONFIRMED_HASH_FORK || !(await failedForGood(own, listing, closing, end, atStart.forks)))) {
+    if (!unknown && (knownNode(atStart.nodeVersion)?.listedHash !== CONFIRMED_HASH_FORK || !(await failedForGood(own, listing, closing, end, atStart.forks)))) {
       blocks.forget();
       throw unproven(listing.length === 0
         ? `the node does not clearly show that ${hash} was not executed`
@@ -646,11 +653,41 @@ export async function checkStorageWriteFate({
     if (!isNonNegativeBlockNumber(headAfter) || headAfter < head) {
       throw changed(`the node is behind block ${head}, which it reported before; its last answer is ${String(headAfter)}`);
     }
+    await checkHistory(hash, unknown, listing, headAfter, signedReference, atStart);
     const atEnd = await readBoundedBuild(connection);
-    if (atEnd.build !== atStart.build || (!unknown && atEnd.version !== atStart.version)) {
+    if (atEnd.build !== atStart.build || (!unknown && atEnd.nodeVersion?.version !== atStart.nodeVersion?.version)) {
       throw changed("the node build changed during the proof");
     }
 
+    if (buyerPayment === true && unknown) {
+      const last = await answered("getLastBlockNumber", {});
+      if (!isNonNegativeBlockNumber(last) || last < headAfter || !absent(await ownReplies(listing, end, last), last)) {
+        throw unproven("the final payment status and body do not confirm absence");
+      }
+      const final = await readBoundedBuild(connection);
+      if (final.build !== atStart.build || final.nodeVersion?.version !== atStart.nodeVersion?.version) throw changed("the payment node build changed");
+    }
+    return NEVER_EXECUTED;
+  }
+
+  // Whether another transaction that failed in a confirmed block of this window used its number, by the forks of the known build; null when
+  // its status, body or block leaves that open.
+  async function failureAtNumber(id: string, start: number, head: number, { forks, nodeVersion }: { forks: Record<string, unknown>; nodeVersion?: unknown }) {
+    const status = await answered("getTransactionStatus", { hash: id });
+    const body = await answered("getTxByHash", { hash: id });
+    const fork = knownNode(nodeVersion)?.failedNumber;
+    if (!fork || !isRecord(status) || !readableDemosFailure(status) || !isRecord(body) || body.status !== BODY_FAILED) return null;
+    const { blockNumber } = status;
+    if (!isNonNegativeBlockNumber(blockNumber) || blockNumber < start || blockNumber > head || !reportsForkAt(forks, CONFIRMED_HASH_FORK, blockNumber) ||
+        !usedAccountNumber({ hash: id, status: { state: "included", blockNumber }, body: { ...body, status: "confirmed" }, address, nonce, pins }) ||
+        !(await blocks.scan(blockNumber, blockNumber, savedClosing(), id)).length) return null;
+    return reportsForkAt(forks, fork, blockNumber - 1);
+  }
+
+  async function checkHistory(
+    hash: string, unknown: boolean, listing: readonly StorageWriteClosingBlock[], head: number, start?: number,
+    node?: { forks: Record<string, unknown>; nodeVersion?: unknown },
+  ) {
     // Only a contradiction matters. Keep this optional read outside read() so a
     // missing page cannot discard checked blocks. Some callers ignore cancellation.
     signal.throwIfAborted();
@@ -684,16 +721,32 @@ export async function checkStorageWriteFate({
       if (listing.length === 0) await discardEmptyListing();
       throw unproven(`the node contradicts itself: its history names ${hash}, but its status, body and blocks do not show that it ran`);
     }
-    // The buyer still holds the lane. A pending or included payment during the history read defeats absence.
-    if (buyerPayment === true && unknown) {
-      const last = await answered("getLastBlockNumber", {});
-      if (!isNonNegativeBlockNumber(last) || last < headAfter || !absent(await ownReplies(listing, end, last), last)) {
-        throw unproven("the final payment status and body do not confirm absence");
+    if (!Number.isSafeInteger(nonce) || nonce < 1) throw changed("the signed account number is invalid");
+    const used = start !== undefined && await accountNumber() >= nonce;
+    let consumer: string | undefined, failedConsumer = false;
+    if (rpcEnvelope(reply, 200, extra => extra === null || extra === "") && Array.isArray(reply.response)) {
+      for (const row of reply.response) {
+        if (!isRecord(row) || !isRecord(row.content) || storageWriteAccountNonce(row.content.nonce) !== nonce ||
+            ![row.content.from, row.content.from_ed25519_address].some(sender => sameAccount(sender, address))) continue;
+        const id = typeof row.hash === "string" ? historyHash(row.hash) : "";
+        if (id === hash) continue;
+        const spent = start !== undefined && node && row.status === BODY_FAILED && HEX64.test(id) ? await failureAtNumber(id, start, head, node) : null;
+        if (spent === false) continue;
+        if (!used || !HEX64.test(id) || (consumer && consumer !== id)) throw changed("history conflicts with the signed account number");
+        consumer = id;
+        failedConsumer = spent === true;
       }
-      const final = await readBoundedBuild(connection);
-      if (final.build !== atStart.build || final.version !== atStart.version) throw changed("the payment node build changed");
     }
-    return NEVER_EXECUTED;
+    if (!used || failedConsumer) return;
+    if (!consumer) throw changed("the account number was used without an identified transaction");
+    const status = await answered("getTransactionStatus", { hash: consumer });
+    const body = await answered("getTxByHash", { hash: consumer });
+    const blockNumber = isRecord(status) && status.blockNumber;
+    if (!usedAccountNumber({ hash: consumer, status, body, address, nonce, pins }) ||
+        !isNonNegativeBlockNumber(blockNumber) || blockNumber < start || blockNumber > head ||
+        !(await blocks.scan(blockNumber, blockNumber, savedClosing(), consumer)).length) {
+      throw changed("the other transaction at the signed account number is not confirmed in or after this window");
+    }
   }
 
   async function provenByUnusedNumber(before: number, connection: unknown): Promise<StorageWriteFateProof> {
@@ -730,6 +783,7 @@ export async function checkStorageWriteFate({
     if (buildAtEnd !== buildAtStart) {
       throw changed("the node build changed during the proof");
     }
+    if (hash !== null) await checkHistory(hash, true, listing, headAfter);
     return NEVER_EXECUTED;
   }
 
@@ -751,6 +805,7 @@ export async function checkStorageWriteFate({
     if ((await read(() => reads.connection())) !== connection) {
       throw changed("the connection changed during the proof");
     }
+    if (activeRig()?.hash !== profile) throw changed("the signed profile changed");
     signal.throwIfAborted();
     blocks.complete();
     if (completedWindow) timeoutProgress?.completed?.(completedWindow);

@@ -32,10 +32,15 @@ export async function readDemosChainCall(
     return await Promise.race([
       (async () => {
         const response = await fetch(rpc, {
-          method: "POST", headers: { "Content-Type": "application/json" },
+          method: "POST", redirect: "error", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ method: "nodeCall", params: [{ message, data }] }),
           signal: controller.signal,
         });
+        if ((response.status >= 300 && response.status < 400) || response.redirected ||
+            (response.url && response.url !== new URL(rpc).href)) {
+          void response.body?.cancel().catch(() => undefined);
+          throw new DemosChainIdentityError("chain_identity_invalid");
+        }
         if (response.status === 404 && message === "getChainIdentity") {
           void response.body?.cancel().catch(() => undefined);
           return undefined;
