@@ -6,7 +6,7 @@ import { registerHeldTransportFacade } from './devnet-native-transport.mjs';
 import { currentPassContext, relayPassContext, runInPassContext } from './pass-context.mjs';
 
 // The facade members that only read or observe; every other function member is an effect entry. `binding` is split by phase.
-const PASSIVE_TRANSPORT_METHODS = ['readRpc', 'observeBinding', 'chainReader', 'nativeTransferClaimed', 'nativeTransferCancelled',
+const PASSIVE_TRANSPORT_METHODS = ['readRpc', 'observeBinding', 'checkRoute', 'chainReader', 'nativeTransferClaimed', 'nativeTransferCancelled',
   'nativeTransferRefused', 'nativeNonceConsumer', 'isWalletIdle', 'profile', 'onPurchaseStep', 'onStorageWriteResend', 'reserveRpcAuth', 'close'];
 const READBACK_PHASE = 'readback';
 

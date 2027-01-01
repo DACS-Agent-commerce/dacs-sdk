@@ -592,8 +592,8 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
 
   async function checkBeforeHandoff({ walletAddress: from, nonce, planId }) {
     const source = sourceCapability.journal ?? journal;
-    const local = await createNonceRefusal(journal, source, sourceCapability.pins, { from, nonce });
-    const refusal = local ?? (createJournals(journal, source).stores.length > 1 && await createNonceRefusal(source, source, sourceCapability.pins, { from, nonce }));
+    const local = await createNonceRefusal(journal, source, sourceCapability.pins, { from, nonce }, undefined, sourceCapability);
+    const refusal = local ?? (createJournals(journal, source).stores.length > 1 && await createNonceRefusal(source, source, sourceCapability.pins, { from, nonce }, undefined, sourceCapability));
     if (!refusal) return;
     // A recorded blocker can be retired only through the journal that holds it.
     if (refusal.key?.startsWith('[') && refusal.row.requestId && refusal.row.hash && refusal.row.requestHash

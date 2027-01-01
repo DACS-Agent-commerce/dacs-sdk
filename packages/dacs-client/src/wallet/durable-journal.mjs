@@ -2,7 +2,7 @@
 // application configuration constructs it. It stores public signed intents,
 // approvals and receipts; it never holds a key, mnemonic, password or vault.
 // Interface: async get(key), put(key, value), compareAndPut(key, expected, value),
-// putPaymentPair(lane, key, value, expected), entries(), withWalletLock(key, work),
+// putPaymentPair(lane, key, value, expected, beforePublish?), entries(), withWalletLock(key, work),
 // appendUnderLock(laneKey, key, value), withOwnedOrAcquiredLane(laneKey, work, { owner }); usage(describe) is synchronous.
 // Also exports walletLane, walletLaneKey and createWalletLaneView for storage anchors.
 // withWalletLock and withOwnedOrAcquiredLane pass an opaque lane owner to work.
@@ -33,6 +33,8 @@ import { archiveLists, createWriteBudget } from './journal-write-budget.mjs';
 import { inspectJournal } from './journal-inspection.mjs';
 import { classifyHolder, formatHolderInstance, HolderLeaseError, OS_IDENTITY, PROCESS_LEASE_ID, takeLease } from './holder-incarnation.mjs';
 import { matchesPaymentPair, nativeWalletLaneKey } from './effect-history.mjs';
+import { canReclose } from '@kynesyslabs/dacs/substrate';
+import { validClosing } from './native-dispatch-history.mjs';
 import { savingReopen } from './not-sent-refusal.mjs';
 import { journalHolders, registerDurableJournal } from './journal-identity.mjs';
 import { activeRig, networkStamp, rememberNetwork, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
@@ -357,17 +359,31 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
   const put = (key, value) => store(key, value);
   const compareAndPut = (key, expected, value, locks) => store(key, value, { expected, locks });
 
+  // A CREATE may use the paired commit only to renew an existing closing mark.
+  function renewsCreate(lane, key, value, expected) {
+    const tx = value?.signedTransaction;
+    if (tx?.content?.type !== 'storageProgram' || !tx.content.from || !tx.hash || tx.hash !== value.hash
+        || tx.content.nonce === undefined || tx.content.nonce !== value.nonce || !value.networkBinding
+        || key !== `devnet/native-transfer/${tx.hash}` || lane !== nativeWalletLaneKey(value.networkBinding, tx.content.from)) return false;
+    const { intent, lane: current } = JSON.parse(expected);
+    return current?.hash === tx.hash && intent?.hash === tx.hash && isDeepStrictEqual(current.signedTransaction, tx)
+      && isDeepStrictEqual(intent.signedTransaction, tx) && intent.stage === value.stage
+      && validClosing(intent.closing) && validClosing(value.closing) && canReclose(intent.closing?.build, value.closing?.build)
+      && value.closing.block?.number >= intent.closing.block?.number;
+  }
+
   // An answer replaces only the two exact starts. A start compares the prior
   // lane and intent, which can independently be absent, under the same lock.
-  async function putPaymentPair(lane, key, value, expected) {
+  async function putPaymentPair(lane, key, value, expected, beforePublish) {
     if (expected === undefined && value?.closing === undefined && ['broadcast-accepted', 'broadcast-answered'].includes(value?.stage)) {
       const started = { ...value, stage: 'broadcast-started' };
       expected = JSON.stringify({ lane: started, intent: started });
     }
-    if (!matchesPaymentPair(lane, key, value) || !held.getStore()?.has(lane) || typeof expected !== 'string') {
+    if (!held.getStore()?.has(lane) || typeof expected !== 'string'
+        || !(matchesPaymentPair(lane, key, value) || renewsCreate(lane, key, value, expected))) {
       fail('journal-fenced', 'the payment needs its own locked lane and intent');
     }
-    return store(key, value, { pairLane: checkKey(lane), expected });
+    return store(key, value, { pairLane: checkKey(lane), expected, beforePublish });
   }
 
   // Check each lock and charge each row against the current totals in one IMMEDIATE commit.
@@ -394,6 +410,11 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
         writeRecord(state, target, text, bytes);
       }
       if (condition?.locks && !isDeepStrictEqual(readRecord(key), value)) fail('journal-fenced', 'the exact request end was not retained');
+    });
+    if (condition?.beforePublish) return trackNetworkWrite(guard, rigSelection, async () => {
+      await condition.beforePublish();
+      guard.assertWrite();
+      write();
     });
     // Without a profile the write ends inside this call, so the journal can be closed right after it.
     if (!rigSelection) return void write();

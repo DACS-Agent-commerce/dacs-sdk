@@ -91,7 +91,8 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     }
     const result = resumed ?? await source.binding({ phase: 'readback', address, hash });
     if (result.disposition === 'included') return { included: true };
-    // Only the proof of this payment's own signed bytes ends it. The account number is not read.
+    if (result.disposition === 'pending' && heldReason(result) &&
+        (await observeTransferReadOnly({ sourceCapability: source, hash, signal: AbortSignal.timeout(10_000) })).status === 'included') return { included: true };
     if (result.hash !== hash || result.nonce !== coords.expectedNonce || result.disposition !== 'failed' || result.resolved !== true
         || result.neverExecuted !== true) return { ...pending, reason: heldReason(result) };
     const closing = await closingBlock(source, operation, coords);

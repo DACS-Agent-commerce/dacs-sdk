@@ -18,7 +18,7 @@ export function createKeyRows(transport, refuse, canonicalOrNull) {
   }
   async function checkNonce(record, content, ownRow) {
     for (const store of record.journals.stores) {
-      const refusal = await createNonceRefusal(store, record.transportStore, transport.pins, content, store === record.rowStore ? ownRow : undefined);
+      const refusal = await createNonceRefusal(store, record.transportStore, transport.pins, content, store === record.rowStore ? ownRow : undefined, transport);
       if (refusal) throw refuse(refusal.code);
     }
   }

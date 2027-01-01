@@ -33,7 +33,7 @@
 // lock inside its own lane lock to issue a write, and nothing here takes a lane lock. The payment-evidence adapter takes the signer
 // lock alone to send the bytes a reservation holds.
 import { randomUUID } from 'node:crypto';
-import { windowVersion } from '@kynesyslabs/dacs/substrate';
+import { canReclose, savedWindowBuild } from '@kynesyslabs/dacs/substrate';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -154,7 +154,7 @@ export function createSignerReservations({ journal, pins, openApproval = refused
         validateSigned(answer, record.signer, active.nonce);
         check(JSON.parse(answer.projectionText).content.reference_block === mark.referenceBlock, 'key answer height mismatch');
       }
-      check(closing === null || (isClosedMark(closing) && windowVersion(closing.build) && isClosingBlock(closing.block)
+      check(closing === null || (isClosedMark(closing) && savedWindowBuild(closing.build) && isClosingBlock(closing.block)
         && closing.block.number >= mark.referenceBlock + EXECUTION_WINDOW_BLOCKS), 'invalid evidence closing block');
     }
     if (active.signed === null) return;
@@ -322,8 +322,9 @@ export function createSignerReservations({ journal, pins, openApproval = refused
         const { keyCall, ...bound } = active;
         return { ...bound, signed: { ...keyCall.answer, recovered: true }, unsentHash: keyCall.answer.txHash };
       }
-      if (mark.closing === null) {
-        const closing = await readClosing();
+      const closing = await readClosing(mark.closing);
+      if (mark.closing === null || closing) {
+        if (mark.closing) check(canReclose(mark.closing.build, closing.build) && closing.block.number >= mark.closing.block.number, 'invalid replacement');
         const next = { ...active, keyCall: { ...mark, closing } };
         validateActive(next, reservation);
         return next;
@@ -426,17 +427,18 @@ export function createSignerReservations({ journal, pins, openApproval = refused
   /**
    * Records the last confirmed block and its build read after the closing mark was saved, once. Refuses an unmarked
    * reservation, a native payment, a malformed block, a block below the last one that can execute the bytes, or any attempt to
-   * replace or lower an already-saved closing block. A saved block below that last one counts as not saved.
+   * lower a closing block or replace it on the same build. A saved block below that last one counts as not saved.
    */
   async function recordClosingBlock(reservation, block, build) {
-    check(windowVersion(build) && isClosingBlock(block), 'invalid closing block');
+    check(savedWindowBuild(build) && isClosingBlock(block), 'invalid closing block');
     return update(reservation, ({ active }) => {
       check(active.signed !== null, 'signed bytes required');
       check(active.operation !== 'native', 'native payments cannot be closed');
       check(active.signed.closed !== undefined, 'closing mark required before closing block');
       const existing = active.signed.closed.block, first = firstClosingBlock(active.signed);
-      if (existing !== null) check(active.signed.closed.build === build, 'closing build differs');
-      if (existing !== null && existing.number >= first) {
+      const renew = existing !== null && canReclose(active.signed.closed.build, build);
+      if (existing !== null) check(renew ? block.number >= existing.number : active.signed.closed.build === build, 'closing build differs');
+      if (!renew && existing !== null && existing.number >= first) {
         if (existing.number === block.number && existing.hash === block.hash) return UNCHANGED;
         fail('signer_reservation_invalid', 'closing block already saved and cannot be replaced or lowered');
       }
@@ -447,16 +449,17 @@ export function createSignerReservations({ journal, pins, openApproval = refused
   /**
    * Records the last confirmed block `{number, hash}` for the ended bytes `txHash`, which are never sent again, in place of the one that
    * `record` keeps for them, and returns the stored record. `first` is the last block that can execute them. Refuses a stale record or
-   * one whose signer another write holds, bytes without a kept block, a block below `first`, and a replacement of a kept block that is not.
+   * one whose signer another write holds, bytes without a kept block, a block below `first`, and a same-build replacement of a kept block already high enough.
    */
   async function recordRetiredClosingBlock(record, { txHash, first }, block, build) {
-    check(isAddress(record?.signer) && isCount(first) && windowVersion(build) && isClosingBlock(block), 'invalid closing block');
+    check(isAddress(record?.signer) && isCount(first) && savedWindowBuild(build) && isClosingBlock(block), 'invalid closing block');
     return journal.withWalletLock(keyOf(record.signer), async () => {
       const stored = await readRecord(record.signer), kept = stored?.closedBlocks?.[txHash];
       if (!isDeepStrictEqual(stored, record)) fail('signer_reservation_stale');
-      check(stored.active === null && kept?.build === build && kept.number < first && isCount(stored.revision + 1), 'closing block already saved and cannot be replaced or lowered');
+      check(stored.active === null && isCount(stored.revision + 1) &&
+        (canReclose(kept?.build, build) ? block.number >= kept.number : kept?.build === build && kept.number < first), 'closing block already saved and cannot be replaced or lowered');
       check(block.number >= first, `closing block ${block.number} is below block ${first}, the last one that can execute the signed bytes`);
-      return write({ ...stored, revision: stored.revision + 1, closedBlocks: { ...stored.closedBlocks, [txHash]: { ...kept, number: block.number, hash: block.hash } } });
+      return write({ ...stored, revision: stored.revision + 1, closedBlocks: { ...stored.closedBlocks, [txHash]: { ...kept, build, number: block.number, hash: block.hash } } });
     });
   }
 
@@ -523,7 +526,7 @@ export function createSignerReservations({ journal, pins, openApproval = refused
       const { txHash, projectionText, closed } = active.signed;
       const proven = proof?.status === 'never-executed' && proof.txHash === txHash && proof.projectionText === projectionText && proof.numberUsedBy === null;
       if (!proven) fail('signer_execution_unproven');
-      const closingProven = windowVersion(closed?.build) && proof.build === closed.build && isClosingBlock(closed?.block) && closed.block.number >= firstClosingBlock(active.signed);
+      const closingProven = savedWindowBuild(closed?.build) && proof.build === closed.build && isClosingBlock(closed?.block) && closed.block.number >= firstClosingBlock(active.signed);
       if (!closingProven) fail('signer_execution_unproven', 'a closing block that ends the execution window is required before retiring an unused account number');
       await settle(active.approvalId, active.approvalIntent, 'released', 'never-executed');
       return { [RETIRED_CLOSED]: { [txHash]: { ...closed.block, build: closed.build, nonce: active.nonce } } };
