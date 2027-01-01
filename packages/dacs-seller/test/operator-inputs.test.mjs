@@ -37,16 +37,34 @@ test('HTTP streams stop at their byte budget and preserve successful exact JSON 
   assert.deepEqual(await fetchBoundedJson(URL, { maxBytes: 10, timeoutMs: 1000, fetchImpl: async () => new Response('{"x":1}', { headers: { 'content-type': 'application/json' } }) }), { x: 1 });
 });
 
-// A cancel that never settles must not hold the caller: the refusal is already known.
 const JSON_TYPE = { 'content-type': 'application/json' };
-for (const [label, init, kind] of [['a redirect', { status: 302 }, 'invalid'], ['a 404', { status: 404 }, 'not-found'], ['a 500', { status: 500 }, 'unavailable'],
+const refusals = [['a redirect', { status: 302 }, 'invalid'], ['a 404', { status: 404 }, 'not-found'], ['a 500', { status: 500 }, 'unavailable'],
   ['a wrong content type', { headers: { 'content-type': 'text/plain' } }, 'invalid'], ['a declared oversize', { headers: { ...JSON_TYPE, 'content-length': '11' } }, 'invalid'],
-  ['a streamed oversize', { headers: JSON_TYPE }, 'invalid']]) test(`HTTP refuses ${label} although its body never finishes cancelling`, async t => {
+  ['a streamed oversize', { headers: JSON_TYPE }, 'invalid']];
+
+// The refusal is already known even if cancellation never settles.
+for (const [label, init, kind] of refusals) test(`HTTP refuses ${label} although its body never finishes cancelling`, async t => {
   let cancels = 0, timer;
   t.after(() => clearTimeout(timer));
   const body = new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(11)); }, cancel() { cancels++; return new Promise(() => {}); } });
   const read = fetchBoundedJson(URL, { maxBytes: 10, timeoutMs: 60_000, fetchImpl: async () => new Response(body, init) }).then(() => 'answered', error => error.kind);
   assert.equal(await Promise.race([read, new Promise(resolve => { timer = setTimeout(resolve, 5_000, 'held'); })]), kind);
+  assert.equal(cancels, 1);
+});
+
+// A finite cancellation starts before refusal and can finish after the caller has the answer.
+for (const [label, init, kind] of refusals) test(`HTTP starts cancelling ${label} before refusing it`, async t => {
+  let cancels = 0, timer;
+  const { promise: cleanup, resolve: finish } = Promise.withResolvers();
+  t.after(() => { clearTimeout(timer); finish(); });
+  const body = new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(11)); }, cancel() { cancels++; return cleanup; } });
+  const read = fetchBoundedJson(URL, { maxBytes: 10, timeoutMs: 60_000, fetchImpl: async () => new Response(body, init) }).then(() => 'answered', error => error.kind);
+  assert.equal(await Promise.race([read, new Promise(resolve => { timer = setTimeout(resolve, 5_000, 'held'); })]), kind);
+  assert.equal(cancels, 1);
+  assert.equal(body.locked, false);
+  finish();
+  await cleanup;
+  assert.equal(await read, kind);
   assert.equal(cancels, 1);
 });
 
@@ -102,8 +120,14 @@ async function purchaseWorld({ buyerClaim = buyer.claim } = {}) {
   const session = { jobId: JOB, agreement: f.agreement, agreementHash: contentHash(f.agreement), proposal: { plan: { draft: f.draft } }, agreementSignedProjection,
     proposalAdmission: { observedAt: NOW }, buyerBundle: f.buyerBundle, nativeEvidenceWork: { intake: { disposition: 'verified', fulfilment: 'claim', jobId: JOB } } };
   let allowed = true, at = NOW + 1;
-  const options = { sessionOf: id => id === JOB ? session : null, buyerAccess: () => ({ allowsWallet: () => allowed }), now: () => at };
+  const options = { sessionOf: id => id === JOB ? session : null, buyerAccess: () => ({ allowsWallet: () => allowed, assertSellerWallet: closedAccess }), now: () => at };
   return { session, options, setAllowed: value => { allowed = value; }, advance: () => { at++; } };
+}
+
+// Closed access knows no payment of this buyer.
+function closedAccess(address, jobId) {
+  assert.deepEqual([address, jobId], [buyer.address, JOB]);
+  throw new OperationError('buyer_access_closed', 'TEST closed access');
 }
 
 test('seller-only state never opens pre-payment policy without buyer cancellation authority', async () => {
@@ -115,7 +139,7 @@ test('closed access refuses a qualified Agreement buyer before observing payment
   const w = await purchaseWorld({ buyerClaim: buyer.claim + '?network=demos' });
   let accessCalls = 0, observations = 0;
   const resolve = sellerRecordsPurchaseResolver({ ...w.options,
-    buyerAccess: () => ({ allowsWallet: address => { accessCalls++; assert.equal(address, buyer.address); return false; } }),
+    buyerAccess: () => ({ allowsWallet: address => { accessCalls++; assert.equal(address, buyer.address); return false; }, assertSellerWallet: closedAccess }),
     observePayment: query => { observations++; return { disposition: 'verified', jobId: query.jobId, agreementHash: query.agreementHash, observedAt: query.observedAt }; },
   });
   assert.equal(await resolve(JOB), false);

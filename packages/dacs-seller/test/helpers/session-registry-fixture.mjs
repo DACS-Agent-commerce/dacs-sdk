@@ -39,3 +39,23 @@ export async function sessionRegistryFixture(jobId, tag = 'default', entries, st
   return { sessionSnapshot: await core.pinSessionRecipeRegistrySnapshot({ ...scope, provider }),
     recover: () => core.recoverSessionRecipeRegistrySnapshot(scope) };
 }
+
+export async function inCodeSessionRegistry(jobId) {
+  const signer = seller.claim, sign = seller.signBytes;
+  const recipe = await core.signComponentArtifact({
+    recipeVersion: 1, scheme: 'did', defaultMethod: { kind: 'self-signed' }, defaultMaxAgeSec: 3600,
+    parserRules: { format: 'raw', matcher: 'present' }, retryClass: 'permanent', availability: 'live',
+    governance: { proposedBy: signer, acceptedAt: 1, anchoring: 'in-code' },
+  }, 'dacs-recipe:v1:', { algorithm: 'ed25519', signer, sign });
+  const entries = [recipe], bytes = core.signedBytes('dacs-x-recipe-list:v1:', core.contentHash({ entries }));
+  const signature = { algorithm: 'ed25519', signer, value: sign(bytes).toString('base64url') };
+  const inCode = await core.authenticateInCodeRecipeSnapshot({
+    list: { entries, signature }, signerKey: { signer, publicKey: core.canonicalDemosAgentPublicKey(signer) },
+    verify: (message, value, key) => core.ed25519Verify(message, value, core.publicKeyFromRaw(key)),
+  });
+  const store = core.createInMemoryFencedSessionStore();
+  await store.create({ jobId, now: 0 });
+  const lease = await store.acquireLease({ jobId, owner: 'TEST-registry', ttlMs: 10_000, now: 0 });
+  if (!lease.ok) throw new Error(lease.reason);
+  return core.pinSessionRecipeRegistrySnapshot({ store, jobId, sessionStartHash: core.sha256Hex(jobId), leaseToken: lease.lease, now: 1, inCode });
+}

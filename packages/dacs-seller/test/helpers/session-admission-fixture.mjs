@@ -14,6 +14,7 @@
 // null (the reader has none) or the members that replace the default's.
 // `overrides` replaces parts of an admitted answer to build refusal vectors.
 import * as core from '@kynesyslabs/dacs';
+import { purchaseChecks } from './purchase-checks.mjs';
 import { SELLER_PROFILE } from '../../src/dacs/session-admission.mjs';
 
 export function createSessionAdmissionFixture({ seller, buyer, now = () => Date.now() }) {
@@ -56,6 +57,7 @@ export function createSessionAdmissionFixture({ seller, buyer, now = () => Date.
     verifyReceiptWith: (fn) => { verifyOverride = fn; },
     markers,
     sessionAdmission: {
+      ...purchaseChecks({ buyer, seller, records, receipts, now }),
       readRevocationSurfaces: async (query) => { calls.push(['readRevocationSurfaces', query.jobId]); return surfaces ? surfaces(activeSurfaces(), query) : activeSurfaces(); },
       readRevocationMarker: async (anchor) => { calls.push(['readRevocationMarker', anchor.locator]); return markers.has(anchor.locator) ? structuredClone(markers.get(anchor.locator)) : null; },
       admit: async (query) => { calls.push(['admit', query.jobId]); const answer = admitted(query); return overrides ? overrides(answer, query) : answer; },
