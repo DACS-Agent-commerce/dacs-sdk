@@ -179,8 +179,15 @@ export function buildListingDraft(input) {
 }
 
 export function rebuildListingDraft(input) {
+  const draft = draftFromTerms(input);
+  assertSignableDraft(draft);
+  return draft;
+}
+
+/** The draft of these terms before its form and size are checked, only to compare it with a stored draft. */
+export function draftFromTerms(input) {
   const { listingId, listingVersion, notBefore, notAfter } = input;
-  const draft = {
+  return {
     dacsVersion: '1',
     listingVersion,
     listingId,
@@ -188,8 +195,6 @@ export function rebuildListingDraft(input) {
     ...listingDraftTerms(input),
     validity: notAfter === undefined ? { notBefore } : { notBefore, notAfter },
   };
-  assertSignableDraft(draft);
-  return draft;
 }
 
 const REQUIRED_BAND_FIELDS = ['bandCenter', 'minPct', 'maxPct', 'maxTurns'];

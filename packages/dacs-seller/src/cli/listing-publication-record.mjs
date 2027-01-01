@@ -8,7 +8,7 @@ import { assertRigWrite, readEvidence, stampEvidence } from '@kynesyslabs/dacs/r
 import { initHistory } from '../dacs/effect-history.mjs';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle,
-  identityBundleAtSignedSize, isOversizedListingDraft, logicalListingAddress, rebuildListingDraft } from '../dacs/listing.mjs';
+  identityBundleAtSignedSize, isOversizedListingDraft, logicalListingAddress, draftFromTerms } from '../dacs/listing.mjs';
 import { publishFileExclusive, readFileUpTo, syncDirectory } from '../devnet-demo/durable-file.mjs';
 import { OperationError } from '../operations.mjs';
 import { listingTermsFromListing } from './config.mjs';
@@ -145,7 +145,8 @@ function localStagesAgree([intent, presentation, draft, signature, published]) {
   // A price range Listing keeps its presentation signature in the very text the Listing carries.
   if (Object.hasOwn(terms, 'band') && identityBundle.presentation.signatures[0].signature !== presentation.presentationSignature) return false;
   if (!draft) return true;
-  const expected = rebuildListingDraft({ ...terms, identityBundle, listingVersion, notBefore, notAfter });
+  // A stored draft over the size limit must still match. The publication then refuses it by its size.
+  const expected = draftFromTerms({ ...terms, identityBundle, listingVersion, notBefore, notAfter });
   if (canonicalize(expected) !== canonicalize(draft.draft)) return false;
   if (!published) return true;
   return listingVersion === published.listingVersion && canonicalize(terms) === canonicalize(listingTermsFromListing(published.listing))
