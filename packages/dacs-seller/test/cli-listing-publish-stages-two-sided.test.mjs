@@ -157,6 +157,22 @@ for (const [label, signedBytes, last] of [['an intent', MAX_STORAGE_ARTIFACT_BYT
   });
 }
 
+const { SMALL_CATEGORY, publishAttempt, sizeListing, stateOf, storeAttempt } = await import('./helpers/stored-listing-attempt.mjs');
+
+for (const bytes of [MAX_STORAGE_ARTIFACT_BYTES, MAX_STORAGE_ARTIFACT_BYTES + 1]) {
+  for (const [label, last, categoryOf] of [['another, small stored draft', 3, () => SMALL_CATEGORY], ['another, equally large stored draft', 3, (category) => category.replace(/a$/, 'b')],
+    ['the same draft stored as published', 5, (category) => category]]) {
+    test(`stored terms of a ${bytes} byte draft beside ${label} are refused, and nothing is signed or sent`, async (t) => {
+      const w = await commandWorld(t);
+      sizeListing(w, bytes);
+      await storeAttempt(w, last, { category: categoryOf(w.config.listing.category) });
+      const before = stateOf(w), refused = { status: 1, stdout: '', report: { code: 'listing_records_disagree' } };
+      assert.deepEqual([await publishAttempt(w), await publishAttempt(w)], [refused, refused]);
+      assert.deepEqual(stateOf(w), before);
+    });
+  }
+}
+
 test('seller startup requires proof of exit for every journal holder and leaves reclamation to the journal', async (t) => {
   const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
   const { spawnJournalChild } = await import('../../dacs-client/test/helpers/journal-child-process.mjs');
