@@ -1,8 +1,8 @@
-import { beforePayment } from "./dacs/restart-stop.mjs";
+import { beforePayment, lookAgain, restartReview, separateStart } from "./dacs/restart-stop.mjs";
 import { PAYMENT_OPEN } from './dacs/seller-session-lifecycle.mjs';
 import { paymentClock, twoSidedOrder } from "./host/purchase-ops.mjs";
 import { createPaymentProofs, paymentChecks } from "./dacs/payment-proof-lookups.mjs";
-import { paymentReader } from "./dacs/payment-inclusion.mjs";
+import { PAYMENT_NODE_ONLY, paymentReader } from "./dacs/payment-inclusion.mjs";
 // Fixed-price DEM testnet purchases.
 //
 // Consent model: the model can only *prepare* exact terms. Approval exists only
@@ -48,11 +48,11 @@ import { isLocalPurchaseAccount } from './host/local-account.mjs';
 import { walletPurposes } from './seams/wallet-actions-not-wired.mjs';
 import { generateCanonicalJobId, isCanonicalJobId } from '@kynesyslabs/dacs';
 import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
-import { OperationError, requestHashOf } from './client-errors.mjs';
+import { NotWiredError, OperationError, requestHashOf } from './client-errors.mjs';
 import { CANCELLED_FAILED } from './wallet/payment-proof-lane.mjs';
 import { buildNativeTransferPayload, payloadHash } from './dacs/wallet-transactions.mjs';
 import { purchaseStore } from './seams/purchase-store-not-wired.mjs';
-import { newId } from './util/ids.mjs';
+import { isPurchaseOperationId, newId } from './util/ids.mjs';
 import { OutboundError } from './util/http.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { observedTransaction } from './dacs/transfer-record.mjs';
@@ -62,13 +62,15 @@ import { projectDiagnostic, projectDiagnosticOperation, DIAGNOSTIC_LIMITS } from
 import {
   purchaseTimes, approvalDate, OFFLINE_AGREEMENT_MODE, assertAgreementPaymentHeld, buildAnchorWrite,
   protocolApprovalFields, protocolStageHelp, protocolView, diagnosticProtocolView, planRunningOf, unpaidProofOf,
-  checksBothSides, approvalRenewalOf, paymentSoFar, createSellerRequestRecords, BUYER_CANCEL, closesPayments,
-  finishPaymentClose, isOfflineWalletAgreement,
+  checksBothSides, approvalRenewalOf, continuationOf, restartReaderOf, paymentSoFar, createSellerRequestRecords,
+  BUYER_CANCEL, closesPayments, finishPaymentClose, isOfflineWalletAgreement,
 } from "./dacs/protocol-purchases.mjs";
 import { usesNativeAgreementPayment } from './dacs/native-agreement-payment-consumer.mjs';
-import { requireUnpaid, unmarkedApprovalHeld as heldWithoutMark } from "./dacs/unpaid-closing.mjs";
+import { paymentFacts, requireUnpaid, unmarkedApprovalHeld as heldWithoutMark } from "./dacs/unpaid-closing.mjs";
 import { attachSource, paymentReceipts } from './dacs/purchase-completion.mjs';
-import { readHeld } from "./dacs/purchase-display-facts.mjs";
+import { alternatePaymentFields, alternatePaymentMessage } from "./dacs/alternate-payment.mjs";
+import { PAYMENT_UNCERTAIN_REASON as PURCHASE_HELD, UNAVAILABLE_DISPLAY, displayNetwork, moneyFacts, projectPurchaseDisplay } from './dacs/purchase-display.mjs';
+import { readCheck, readDisplayFacts, readHeld } from './dacs/purchase-display-facts.mjs';
 import { unconfirmedPayment } from './dacs/delivery-deadline-watch.mjs';
 import { assertRetainedProofUnchanged, purchaseCommitment, readRetainedNativeLaneProof, sellerCommitmentWitness } from './dacs/retained-native-lane-proof.mjs';
 import { PURCHASE_LIMITS } from './purchase-limits.mjs';
@@ -234,18 +236,41 @@ export function purchaseHelp(status, chainMode) {
   return PURCHASE_STATUS_HELP[status];
 }
 
-// The next step for a purchase: a DACS purchase's protocol stage explains the
-// statuses the protocol owns; payment statuses keep their own help.
-export function purchaseNext(operation, chainMode) {
-  return nextAt(operation, chainMode);
+// Own only the read transaction we start. An existing transaction belongs to the caller.
+export function displaySnapshot(db, read) {
+  try { db.exec('BEGIN DEFERRED'); } catch { return UNAVAILABLE_DISPLAY; }
+  let open = true;
+  try {
+    const value = read();
+    try { db.exec('COMMIT'); } catch { return UNAVAILABLE_DISPLAY; }
+    open = false;
+    return value;
+  } finally {
+    if (open) try { db.exec('ROLLBACK'); } catch { /* connection closed */ }
+  }
 }
 
-function nextAt(operation, chainMode, now) {
+// The next step for a purchase: a DACS purchase's protocol stage explains the
+// statuses the protocol owns; payment statuses keep their own help.
+export function purchaseNext(operation, chainMode, guidance = null) {
+  if (isTwoSided(operation) && typeof guidance?.next === 'string' && guidance.next.length > 0) return guidance.next;
+  return (isTwoSided(operation) && alternatePaymentMessage(operation)) || nextAt(operation, chainMode);
+}
+
+function nextAt(operation, chainMode, now, held) {
+  if ((held === true && isTwoSided(operation)) || (held !== false && unmarkedApprovalHeld(operation))) return PURCHASE_HELD;
+  if (isTwoSided(operation)) {
+    if (operation.status === 'payment_handoff') return 'The payment was handed to your wallet once. If the page got no answer, open it again to look for this payment. Do not pay again.';
+    if (operation.status === 'payment_uncertain') return 'The payment outcome is uncertain. This wallet stays locked for new purchases here until the payment is resolved. Check this purchase and your wallet. Do not pay again.';
+  }
   if (operation?.terms?.protocol && (['agreement_pending', 'agreement_rejected', 'settled_verified'].includes(operation.status)
     || (operation.status === 'expired' && operation.state?.protocol?.sessionBegin))) {
     const stage = operation.state?.protocol?.stage;
     const view = operation.status === 'settled_verified' && stage === 'committed' ? { state: { protocol: { stage: 'awaiting-claim' } } } : operation;
     return protocolStageHelp(view, { now }) ?? purchaseHelp(operation.status, chainMode);
+  }
+  if (isTwoSided(operation) && operation.status === 'expired' && !['agreement-signing', 'agreement-rejected'].includes(operation.state?.protocol?.stage)) {
+    return 'The time to approve or to pay ran out before a payment was handed to your wallet. Prepare a new purchase if you still want it.';
   }
   return operation?.terms?.protocol && ['cancelled', 'expired', 'terms_changed'].includes(operation.status) && ['agreement-signing', 'agreement-rejected'].includes(operation.state?.protocol?.stage) ? protocolStageHelp(operation) ?? purchaseHelp(operation.status, chainMode) : purchaseHelp(operation.status, chainMode);
 }
@@ -757,7 +782,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   }
 
   // A saved handoff takes precedence even if an earlier purchase status is being projected.
-  const paymentHold = (operation, coords) => coords && operation.state?.protocol?.sessionBegin
+  const paymentHold = (operation, coords) => proofMissing(operation) ? PAYMENT_NODE_ONLY : coords && operation.state?.protocol?.sessionBegin
     && ['agreement_pending', 'awaiting_approval', 'expired'].includes(operation.status) ? paymentSoFar({ status: 'payment_handoff' }) : null;
   const CANCELLED_UNISSUED = 'native payment cancelled before issue; chain nonce and source journal show nothing sent, and the source refuses this transfer';
   const CANCELLED_BEFORE_SIGNATURE = 'native payment closed before signing; the source refuses this transfer';
@@ -767,7 +792,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   const finalCancellations = new Set([
     CANCELLED_UNISSUED, CANCELLED_BEFORE_SIGNATURE, CANCELLED_FAILED, CANCELLED_REFUSED, 'payment proven never executed',
   ]);
-  const nextFor = (operation, coords) => {
+  const nextFor = (operation, coords, held) => {
     if (diagnostic()) return diagnosticPurchaseNext(operation);
     if (operation.status === 'cancelled' && coords) {
       const reason = ops.history(operation.id).findLast(event => event.type === 'cancelled')?.data?.reason;
@@ -775,16 +800,22 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         return 'This purchase was cancelled under older rules. A late payment can still settle it. Check the original payment before paying again.';
     }
     if (operation.status === 'superseded' && coords?.observation?.supersededBy) return `${PURCHASE_STATUS_HELP.superseded} Settled operation ${coords.observation.supersededBy}.`;
-    const neverPaid = operation.status === 'payment_handoff' && ops.history(operation.id).some((event) => event.type === 'handoff_not_issued');
-    return neverPaid ? HANDOFF_NOT_ISSUED_HELP : paymentHold(operation, coords) ?? nextAt(operation, coords?.observation?.chainMode, now);
+    // A saved transfer contradicts a rejected Agreement's "Nothing was paid".
+    if (coords && isTwoSided(operation) && operation.status === 'agreement_rejected') return PURCHASE_HELD;
+    // An earlier tab's failed attempt cannot rule out a later send.
+    const neverPaid = !isTwoSided(operation) && operation.status === 'payment_handoff' && ops.history(operation.id).some((event) => event.type === 'handoff_not_issued');
+    return neverPaid ? HANDOFF_NOT_ISSUED_HELP : paymentHold(operation, coords) ?? nextAt(operation, coords?.observation?.chainMode, now, held);
   };
-  const guidanceFor = (operation, coords) => {
+  const guidanceFor = (operation, coords, held) => {
+    if (held) return { held: true, actionable: false, next: nextFor(operation, null, held) };
+    const alternate = !diagnostic() && alternatePaymentMessage(operation, coords?.reportedTxHash);
+    if (alternate) return { next: alternate };
     const payment = !diagnostic() && unconfirmedPayment(operation, coords, now);
     const window = !diagnostic() && broadcastWindow.guidance(operation, coords, payment);
-    return window || (payment ? { next: payment.message, unconfirmedPayment: payment } : { next: nextFor(operation, coords) });
+    return window || (payment ? { next: payment.message, unconfirmedPayment: payment } : { next: nextFor(operation, coords, held) });
   };
-  const protocolFor = (operation, coords) => {
-    const view = (diagnostic() ? diagnosticProtocolView : protocolView)(operation, { now, enabled: config.deliveryDeadlineWatch === 'on' });
+  const protocolFor = (operation, coords, held) => {
+    const view = (diagnostic() ? diagnosticProtocolView : protocolView)(operation, { now, approvalHeld: held, enabled: config.deliveryDeadlineWatch === 'on' });
     const hold = !diagnostic() && paymentHold(operation, coords);
     return view && hold ? { ...view, next: hold } : view;
   };
@@ -811,29 +842,130 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return record;
   }
 
+  function displayView(operation) {
+    const { stage, delivery, bundle } = operation.state?.protocol ?? {};
+    try { return protocolView({ status: operation.status, terms: operation.terms, state: { protocol: { stage, delivery, bundle } } }); }
+    catch { return null; }
+  }
+
+  function buildDisplayInput(found) {
+    // The explicit display selector never returns a raw account view or borrows another order's checks.
+    const twoSided = twoSidedOrder(found);
+    if (!twoSided) return null;
+    const coords = coordinates.get(found.id), history = ops.history(found.id), nowMs = twoSided && ACTIONABLE.has(found.status) ? payClock() : now();
+    const { handoff } = paymentFacts(db, found.id, null);
+    const paymentHeld = readHeld(found, purchaseChecks ?? { provenUnpaid });
+    const operation = paymentHeld || coords || handoff !== 'none' ? found : projectExpiry(found, paymentHeld, () => nowMs);
+    const t = operation.terms, view = displayView(operation);
+    const receipts = paymentReceipts({ operation, coordinates: coords, history });
+    const continuation = twoSided && isTwoSided(operation) && operation.status === 'agreement_pending' ? readCheck(() => continuationOf(protocol, operation)) : null;
+    const facts = readDisplayFacts({ db, operation, coords, history, receipts, handoff, paymentHeld, view, nowMs, networkName, feeCeilingOs, purchaseChecks, approvalBinding, continuation });
+    // A matching observation opens delivery. Only the saved basis decides the payment label.
+    const { money, ownHash, closed } = moneyFacts({ operation, coords, history, receipts, handoff, held: paymentHeld, final: facts.paymentFinal, paymentBasis: facts.paymentBasis,
+      approval: approvalFor.get(found.id) ?? null, nonceConsumption: db.prepare('SELECT 1 FROM wallet_nonce_consumptions WHERE operation_id = ? LIMIT 1').get(found.id) ?? null });
+    const revision = history.at(-1)?.seq ?? 0;
+    const row = db.prepare('SELECT job_id, (SELECT COALESCE(MAX(seq), 0) FROM operation_events WHERE operation_id = operations.id) AS revision FROM operations WHERE id = ? AND account_id = ?').get(operation.id, operation.accountId);
+    if (!isCanonicalJobId(t.protocol.jobId) || row?.job_id !== t.protocol.jobId || row.revision !== revision || (coords && coords.operationId !== operation.id)) return null;
+    return {
+      twoSided, paymentBasis: facts.paymentBasis, now: new Date(nowMs).toISOString(),
+      job: {
+        operationId: operation.id, jobId: t.protocol.jobId, revision, listingId: t.listing.listingId, listingVersion: t.listing.version,
+        buyer: facts.buyer, seller: t.seller.claim, account: operation.accountId, network: displayNetwork(t.network, networkName), chain: t.domain.chainIdentity,
+        profile: facts.profile, commitmentSigner: facts.commitmentSigner, status: operation.status, stage: view?.stage ?? null,
+        delivery: facts.delivery, payloadHash: facts.payloadHash, audit: facts.audit, problem: facts.problem,
+      },
+      version: facts.version, credentials: facts.credentials, required: facts.required, directions: facts.directions,
+      amounts: { payer: t.buyer.wallet, recipient: t.seller.payee, asset: 'DEM', principalOs: t.price.amountOs, feeCapOs: facts.feeCapOs, maximumDebitOs: facts.maximumDebitOs },
+      ownHash, money, closed,
+      mode: !purchaseActionsAdmitted() ? 'diagnostic' : facts.profileKnown === false ? 'incompatible' : passive || stopRefusal() ? 'stopped' : 'active',
+      expired: operation.status === 'expired', eligible: facts.eligible, blocked: facts.blocked,
+    };
+  }
+
+  function statusDisplay(accountId, operationId, token, mode, count) {
+    const refuse = () => { throw new OperationError('not_found', 'purchase not found for this account'); };
+    if (count !== 4 || mode !== 'display') refuse();
+    if (typeof accountId !== 'string' || !accountId || accountId.length > 256 || !accountId.isWellFormed() || accountId.trim() !== accountId) refuse();
+    if (!isPurchaseOperationId(operationId)) refuse();
+    if (token === undefined ? diagnostic() : typeof token !== 'string' || !token || !token.isWellFormed() || token.trim() !== token) refuse();
+    return displaySnapshot(db, () => {
+      let found, elapsed = false;
+      try {
+        found = ownedPurchase(accountId, operationId, token, undefined, 'display');
+        const buyer = found.terms?.buyer;
+        if (buyer?.accountId !== accountId || !buyer.wallet) refuse();
+        if (token !== undefined) {
+          const { operation: portal, elapsed: ended } = authorizedPortalPurchase(operationId, token, found.terms.protocol?.partyCheck === 'two-sided' ? 'display' : 'readback');
+          elapsed = ended;
+          if (portal.id !== found.id || portal.accountId !== found.accountId || portal.terms.buyer.wallet !== buyer.wallet || portal.terms.buyer.accountId !== accountId) refuse();
+        }
+        if (!accounts.listWallets(accountId).some(w => w.address === buyer.wallet)) refuse();
+      } catch (error) {
+        if (error instanceof NotWiredError) throw error;
+        if (error instanceof OperationError) refuse();
+        return UNAVAILABLE_DISPLAY;
+      }
+      try {
+        if (found.state?.protocol?.notSaved) return UNAVAILABLE_DISPLAY;
+        const input = buildDisplayInput(found);
+        // An ended link shows the order but offers no review: every approving step still needs a live link.
+        return projectPurchaseDisplay(elapsed && input ? { ...input, eligible: null } : input, (_row, mode, guidance) => purchaseNext(found, mode, guidance));
+      } catch (error) {
+        if (error instanceof NotWiredError) throw error;
+        return UNAVAILABLE_DISPLAY;
+      }
+    });
+  }
+
   // Read-only: an elapsed approval window is reported as expired without
   // persisting the transition (mutating paths persist it).
+  const restart = restartReaderOf(protocol);
+  const reviewsRestart = op => separateStart(op) && (beforePayment.includes(op.status) || op.status === 'cancelled');
+  function restartView(operation, read) {
+    if (diagnostic() || !reviewsRestart(operation)) return read();
+    let result, guidance;
+    try {
+      result = read();
+      if (result.stoppedAfterRestart) return result;
+      ({ guidance } = restartReview(operation, result.history ? result.coordinates : coordinates.get(operation.id), result.history ?? ops.history(operation.id), restart));
+    } catch { guidance = lookAgain; }
+    if (!guidance) return result;
+    return { ...result, ...guidance, ...(result?.protocol && { protocol: { ...result.protocol, next: guidance.next } }),
+      ...(result?.operation ? { approvalUrl: null } : { actionable: false }) };
+  }
+
   function status(accountId, operationId, token) {
+    if (arguments.length >= 4) return statusDisplay(accountId, operationId, token, arguments[3], arguments.length);
     const found = ownedPurchase(accountId, operationId, token);
-    const operation = projectExpiry(found);
-    const coords = coordinates.get(operation.id);
-    const approval = approvalFor.get(operation.id);
-    const history = ops.history(operation.id);
+    const held = paymentHeld(found);
+    const operation = projectExpiry(found, isTwoSided(found) || held ? held : undefined);
+    return restartView(operation, () => readStatus(operation, held));
+  }
+  function readStatus(operation, held) {
+    let failed = false;
+    const read = get => { try { return get(); } catch (error) { if (diagnostic() || !reviewsRestart(operation)) throw error; failed = true; } };
+    const coords = read(() => coordinates.get(operation.id));
+    const approval = read(() => approvalFor.get(operation.id));
+    const history = read(() => ops.history(operation.id));
     const result = {
       operation: diagnostic() ? projectDiagnosticOperation(operation) : operation,
       approval: approval ? { signer: approval.signer_address, approvedAt: approval.approved_at, termsHash: approval.terms_hash } : null,
       coordinates: diagnostic() ? diagnosticCoordinates(coords) : coords,
-      approvalUrl: diagnostic() ? null : usablePortalUrl(operation),
-      ...guidanceFor(operation, coords),
-      ...(operation.terms.protocol ? { protocol: protocolStatus(operation, coords, history) } : {}),
-      history: diagnostic() ? history.slice(-DIAGNOSTIC_LIMITS.collectionItems) : history,
     };
+    if (!failed) read(() => Object.assign(result, {
+      approvalUrl: diagnostic() ? null : usablePortalUrl(operation, held),
+      ...guidanceFor(operation, coords, held),
+      ...(!diagnostic() ? alternatePaymentFields(operation, coords?.reportedTxHash) : null),
+      ...(operation.terms.protocol ? { protocol: protocolStatus(operation, coords, history, held) } : {}),
+    }));
+    if (failed) Object.assign(result, lookAgain, { approvalUrl: null });
+    result.history = diagnostic() ? history.slice(-DIAGNOSTIC_LIMITS.collectionItems) : history;
     return diagnostic() ? projectDiagnostic(result) : result;
   }
 
   // The protocol view with the payment receipts of the stored rows (purchase-completion.mjs), outside diagnostic mode.
-  function protocolStatus(operation, coords, history) {
-    const view = protocolFor(operation, coords);
+  function protocolStatus(operation, coords, history, held) {
+    const view = protocolFor(operation, coords, held);
     return view === null || diagnostic() ? view : { ...view, ...paymentReceipts({ operation, coordinates: coords, history }) };
   }
 
@@ -865,7 +997,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // the payment. Never inferred from the configured network or RPC URL.
   function portalEvidence(operationId, token) {
     const { operation: found, elapsed } = authorizedPortalPurchase(operationId, token, 'readback');
-    const operation = projectExpiry(found);
+    const held = paymentHeld(found);
+    const operation = projectExpiry(found, isTwoSided(found) || held ? held : undefined);
+    return restartView(operation, () => readEvidence(operation, held, elapsed));
+  }
+  function readEvidence(operation, held, elapsed) {
     const coords = coordinates.get(operation.id);
     const listingMode = operation.state?.preparedVerification?.evidence?.chainMode ?? null;
     const directoryMode = operation.state?.preparedVerification?.evidence?.directoryMode ?? null;
@@ -895,9 +1031,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
             commitmentOnChain: false,
           }
         : null,
-      ...guidanceFor(operation, coords),
-      actionable: !elapsed && !diagnostic() && linkable(operation),
-      ...(operation.terms.protocol ? { protocol: protocolFor(operation, coords) } : {}),
+      ...guidanceFor(operation, coords, held),
+      actionable: !elapsed && !diagnostic() && linkable(operation, held),
+      ...(operation.terms.protocol ? { protocol: protocolFor(operation, coords, held) } : {}),
     };
     return diagnostic() ? projectDiagnostic(evidence) : evidence;
   }
