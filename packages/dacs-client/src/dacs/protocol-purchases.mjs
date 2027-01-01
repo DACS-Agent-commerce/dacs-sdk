@@ -27,7 +27,7 @@ import { projectDiagnostic } from '../diagnostic-projection.mjs';
 import { createPaidOrderCheck, serviceVerified } from './open-paid-orders.mjs';
 import { admitRawJson, canonicalize, contentHash, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { CLOSED_BEFORE_SIGNING, isDevnetAgreementTransport, DEVNET_AGREEMENT_KIND } from '../wallet/devnet-native-transport.mjs';
-import { NOT_AUTHORIZED, PAYMENT_SIGN_MIN_LEFT_MS, approvalDate, paymentSignTooShortMessage } from '../wallet/approval-hold.mjs';
+import { NOT_AUTHORIZED, PAYMENT_SIGN_MIN_LEFT_MS, paymentSignTooShortMessage } from '../wallet/approval-hold.mjs';
 import { boundJournalId, journalHolders } from '../wallet/journal-identity.mjs';
 import { ownWalletDelivery } from './own-wallet-delivery.mjs';
 import { readClosedDelivery } from './agreement-delivery-mark.mjs';
@@ -537,6 +537,7 @@ export function diagnosticProtocolView(operation, options = {}) {
 // DC-CW12: the synchronous plan-flight readers, keyed by the protocol object the
 // purchase service was given. Module-private, so nothing outside the package can register one.
 const flightReaders = new WeakMap();
+export const journalOf = protocol => flightReaders.get(protocol)?.journal;
 
 /** registerPlanFlightReader(publicProtocol, internalProtocol) lets the purchase service read `internalProtocol`'s synchronous plan-flight state through the public object. Returns undefined. */
 export function registerPlanFlightReader(publicProtocol, internalProtocol) {
@@ -599,6 +600,12 @@ function readApproval(read, id, fields) {
   if (exactKeys(answer, ['current', 'code']) && answer.current === false && CLOSED_APPROVAL.has(answer.code)) throw approvalError(answer.code);
   if (!exactKeys(answer, fields) || answer.current !== true) throw unreadable(answer);
   return answer;
+}
+/** Returns the milliseconds of a saved approval date, exactly as `Date.toISOString()` writes one. Throws OperationError approval_unreadable for any other value. */
+export function approvalDate(value) {
+  const ms = Date.parse(value);
+  if (typeof value !== 'string' || !Number.isSafeInteger(ms) || new Date(ms).toISOString() !== value) throw unreadable(value);
+  return ms;
 }
 
 /**
