@@ -1,3 +1,8 @@
+import { beforePayment } from "./dacs/restart-stop.mjs";
+import { PAYMENT_OPEN } from './dacs/seller-session-lifecycle.mjs';
+import { paymentClock, twoSidedOrder } from "./host/purchase-ops.mjs";
+import { createPaymentProofs, paymentChecks } from "./dacs/payment-proof-lookups.mjs";
+import { paymentReader } from "./dacs/payment-inclusion.mjs";
 // Fixed-price DEM testnet purchases.
 //
 // Consent model: the model can only *prepare* exact terms. Approval exists only
@@ -44,6 +49,7 @@ import { walletPurposes } from './seams/wallet-actions-not-wired.mjs';
 import { generateCanonicalJobId, isCanonicalJobId } from '@kynesyslabs/dacs';
 import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
 import { OperationError, requestHashOf } from './client-errors.mjs';
+import { CANCELLED_FAILED } from './wallet/payment-proof-lane.mjs';
 import { buildNativeTransferPayload, payloadHash } from './dacs/wallet-transactions.mjs';
 import { purchaseStore } from './seams/purchase-store-not-wired.mjs';
 import { newId } from './util/ids.mjs';
@@ -53,9 +59,16 @@ import { observedTransaction } from './dacs/transfer-record.mjs';
 import { ADDITIONAL_FEE_UNSUPPORTED, nodeProjectedNonce, OS_INTEGER, OS_DIGITS_MAX } from './dacs/chain.mjs';
 import { normalizeDemosAddress } from './signatures.mjs';
 import { projectDiagnostic, projectDiagnosticOperation, DIAGNOSTIC_LIMITS } from './diagnostic-projection.mjs';
-import { OFFLINE_AGREEMENT_MODE, isOfflineWalletAgreement, assertAgreementPaymentHeld, buildAnchorWrite, protocolApprovalFields, protocolStageHelp, protocolView, diagnosticProtocolView, planRunningOf, approvalRenewalOf, paymentSoFar, createSellerRequestRecords, BUYER_CANCEL, closesPayments, finishPaymentClose } from './dacs/protocol-purchases.mjs';
+import {
+  purchaseTimes, approvalDate, OFFLINE_AGREEMENT_MODE, assertAgreementPaymentHeld, buildAnchorWrite,
+  protocolApprovalFields, protocolStageHelp, protocolView, diagnosticProtocolView, planRunningOf, unpaidProofOf,
+  checksBothSides, approvalRenewalOf, paymentSoFar, createSellerRequestRecords, BUYER_CANCEL, closesPayments,
+  finishPaymentClose, isOfflineWalletAgreement,
+} from "./dacs/protocol-purchases.mjs";
 import { usesNativeAgreementPayment } from './dacs/native-agreement-payment-consumer.mjs';
+import { requireUnpaid, unmarkedApprovalHeld as heldWithoutMark } from "./dacs/unpaid-closing.mjs";
 import { attachSource, paymentReceipts } from './dacs/purchase-completion.mjs';
+import { readHeld } from "./dacs/purchase-display-facts.mjs";
 import { unconfirmedPayment } from './dacs/delivery-deadline-watch.mjs';
 import { assertRetainedProofUnchanged, purchaseCommitment, readRetainedNativeLaneProof, sellerCommitmentWitness } from './dacs/retained-native-lane-proof.mjs';
 import { PURCHASE_LIMITS } from './purchase-limits.mjs';
@@ -65,7 +78,7 @@ import { assertPurchaseActionsAdmitted } from './dacs/action-admission.mjs';
 import { purchaseActionsAdmitted, assertWithinFeeCeiling, assertWriteWithinFeeCeiling, expectedPurchaseChargeOs, paymentFeeCeilingOs } from './public-admission.mjs';
 import { createHostStop, hostStopSourceOf, isHostStopRefusal } from './host-stop.mjs';
 import { readHandoffNonce } from './purchase/handoff-nonce.mjs';
-import { approvalWindowElapsed, expireElapsed, expiryClock } from './host/purchase-ops.mjs';
+import { approvalWindowElapsed, expiryClock } from './host/purchase-ops.mjs';
 import { retainedPaymentWindow, settleAgreement, settlementRequest } from './dacs/retained-agreement.mjs';
 import { createReadbackDue } from './dacs/agreement-create-claim.mjs';
 import { resumeReadbackDue } from './dacs/delegated-payment-resume.mjs';
@@ -80,7 +93,6 @@ export const PURCHASE_RAIL = 'demos-native:DEM';
 export const PURCHASE_APPROVAL_TTL_MS = 30 * 60 * 1000;
 const MAX_OBSERVATION_REASON_LENGTH = 240;
 const JOB_ID_ATTEMPTS = 3; // fresh ids tried when the unique job_id index refuses one.
-const RELEASE_AMOUNT_OS = '1000000000'; // 1 DEM: the self-transfer that takes a handed-off payment's nonce slot.
 const MAX_TRANSFER_IDENTIFIER_LENGTH = 66; // 32-byte hex, optionally prefixed with 0x.
 const MAX_CHAIN_READ_TIMEOUT_MS = 60000;
 const PASSIVE_STAGES = new Set(['anchor', 'payment']);
@@ -127,12 +139,11 @@ export const OBSERVATION_LIMITS = Object.freeze({
   attribution: 'tuple-only',
   fulfillment: 'not-triggered',
 });
-// Unknown payment outcomes block new purchases from the wallet; an open
-// publication handoff blocks too because it holds the same nonce slot.
+const RELEASE_AMOUNT_OS = '1000000000'; // 1 DEM: the self-transfer that takes a handed-off payment's nonce slot.
 export const BLOCKS_PURCHASE = ['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'publication_handoff'];
 // The statuses of a payment handed out and not yet settled. protocolRecheck and settleRetainedPayment recover a native one from them,
 // with the source they record for a pointer they attach; a purchase of any other kind is only read back in them.
-const RECOVERABLE = new Set(['payment_handoff', 'payment_uncertain', 'broadcast_reported']);
+const RECOVERABLE = PAYMENT_OPEN;
 const RECOVERED_SOURCE = 'retained-native-journal';
 const recoveryUncertain = (message) => new OperationError('payment_recovery_uncertain', `the wallet's payment cannot be recovered: ${message}; this step wrote and sent nothing, and the payment may have been sent: do not pay again`);
 const UNPROVEN_MISMATCH_REASON = 'another transfer used the approved nonce slot, which does not show that the approved payment can never land';
@@ -145,11 +156,49 @@ export const isPurchaseInProgress = (status) => typeof status === 'string' && !T
 export const ACTIONABLE = new Set(['agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff']);
 // A transaction hash exactly as written, without surrounding text.
 const HASH_TEXT = /^(?:0x)?([0-9a-fA-F]{64})$/;
-const linkable = (operation) => ACTIONABLE.has(operation.status) || (operation.status === 'settled_verified' && operation.state?.protocol?.stage === 'awaiting-countersignature');
+const linkable = (operation, held) => (ACTIONABLE.has(operation.status) && !held) || (operation.status === 'settled_verified' && operation.state?.protocol?.stage === 'awaiting-countersignature');
+const PAID_STATUSES = new Set([...PAYMENT_OPEN, 'settled_verified']);
+const isTwoSided = operation => operation?.terms?.protocol?.partyCheck === 'two-sided';
+const unmarkedApprovalHeld = (operation, proof, db) => isTwoSided(operation) && heldWithoutMark(operation, proof, db);
+export const CREDENTIAL_TIME_UNKNOWN = "The time limit of a check that you require can't be read right now, so nothing can be handed out. This purchase stays open until its deadline.";
+export const OWN_LIST_UNREADABLE = "Your own list of sellers can't be read right now, so nothing can be approved. This purchase stays open until its deadline.";
+export const TWO_SIDED_CHECK_OFF = "The check of both parties is switched off here, so this purchase can't be approved. Your wallet was not asked.";
+const ADMISSION_ENDED = 'this seller is no longer on your own list for this version; nothing was signed or sent';
+const CREDENTIAL_ENDED = 'the time limit of a check that you require ran out; nothing was signed or sent';
+function admissionText(code) {
+  if (typeof code !== 'string' || !code.startsWith('PROFILE-')) return OWN_LIST_UNREADABLE;
+  let reason = "The purchase profile couldn't be verified.";
+  if (code === 'PROFILE-LOCAL-MISSING') reason = "The buyer's profile or its policy digest is missing from this purchase.";
+  else if (code === 'PROFILE-JOB-POLICY-CHANGED') reason = "The saved policy doesn't match the buyer's current policy.";
+  else if (code === 'PROFILE-CANDIDATE-NOT-ENABLED') reason = "This purchase profile isn't enabled.";
+  else if (code === 'PROFILE-PEER-MISSING') reason = "The seller's signed profile is missing from this purchase.";
+  else if (code.startsWith('PROFILE-PEER-')) reason = "The seller's signed profile couldn't be verified for this purchase.";
+  return reason + ' No payment was handed to your wallet. This purchase stays open until its deadline.';
+}
+const PAY_REFUSALS = new Map([
+  ['two_sided_check_off', TWO_SIDED_CHECK_OFF],
+  ['purchase_not_open', 'this purchase has ended; nothing was signed or sent'],
+  ['purchase_deadline_passed', "the purchase's deadline has passed or cannot be told; nothing was signed or sent"],
+  ['admission_unknown', OWN_LIST_UNREADABLE],
+  ['admission_ended', ADMISSION_ENDED],
+  ['admission-ended', ADMISSION_ENDED],
+  ['credential_state_unknown', CREDENTIAL_TIME_UNKNOWN],
+  ['credential_out_of_date', CREDENTIAL_ENDED],
+  ['credential-ended', CREDENTIAL_ENDED],
+  ['vet_not_passed', 'both checks have not passed; nothing was signed or sent'],
+]);
 // Approval and handout need a native Agreement purchase; any other stored purchase is refused, whatever its status.
 function assertNativeAgreement(operation) {
   if (!usesNativeAgreementPayment(operation)) throw new OperationError('agreement_required', 'this purchase was not prepared with the DACS Agreement mode, so it is not approved or paid; cancel it if it was never handed to a wallet, and prepare a new one with the Agreement mode');
 }
+// A matching signed timestamp identifies the handout. Otherwise use the block clock's whole-second precision.
+function handoutTiming(handout, content, observation) {
+  if (!handout || observation.status !== 'included') return 'unchecked';
+  if (handout.signedAt > 0 && nodeProjectedNonce(content.timestamp) === handout.signedAt) return 'matched';
+  if (!validIncludedAt(observation.includedAt)) return 'unknown';
+  return observation.includedAt < Math.floor(handout.at / 1000) * 1000 ? 'early' : 'matched';
+}
+
 const validIncludedAt = value => Number.isSafeInteger(value) && value >= 0 && value <= 8640000000000000;
 const demAmount = (os) => {
   const fraction = (os % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
@@ -270,11 +319,18 @@ function hasUniqueJobIdIndex(db) {
 // signs refuses first while purchase actions are held.
 // `stopped` is the host's synchronous stop check (host-stop.mjs): those actions also refuse while it answers stopped.
 // A service given a `protocol` must carry the function that protocol was built with; a service with none may carry its own.
-// `feeCeilingOs` is the host's ceiling for each write and the purchase total: each payment handoff and cancel release is checked against it
+// `feeCeilingOs` is the host's ceiling for each write and the purchase total: each payment handoff is checked against it
 // before it is saved or offered, and a missing or malformed ceiling refuses that write.
-export function createPurchaseService({ db, config, ops, coordinates, accounts, verifier, chain, challenges, protocol = null, now = () => Date.now(), logger = null, store, purposes, chainReadTimeoutMs = 8000, generateJobId = generateCanonicalJobId, stopped, feeCeilingOs }, diagnostic = () => false) {
+// An active two-sided protocol requires the host's purchaseChecks for approval and handout.
+// refreshCredentials(operation, { signal }) must fulfill with exactly true, including when there is nothing to refresh.
+// It and twoSidedStep(operation, save, { signal }) must check signal.aborted inside their own write transaction
+// before writing. Once aborted they must save nothing.
+export function createPurchaseService({ db, config, ops, coordinates, accounts, verifier, chain, challenges, protocol = null, now = () => Date.now(), logger = null, store, purposes, chainReadTimeoutMs = 8000, generateJobId = generateCanonicalJobId, stopped, feeCeilingOs, paymentInclusionMarginMs, purchaseChecks = null, networkName }, diagnostic = () => false, passive = false) {
   const hostStop = createHostStop(stopped);
   if (protocol !== null && hostStopSourceOf(protocol) !== hostStop.source) throw new TypeError('stop_seam_mismatch');
+  // A protocol that can only read has no vetStep, so ask it whether it was built with the two-sided check.
+  const twoSided = typeof protocol?.vetStep === 'function' || (passive && checksBothSides(protocol));
+  const checks = paymentChecks(twoSided, purchaseChecks, passive);
   const assertPurchaseOpen = () => { assertPurchaseActionsAdmitted(); hostStop.assert(); };
   const { transaction, isUniqueViolation } = purchaseStore(store);
   const PURPOSES = walletPurposes(purposes);
@@ -297,6 +353,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   const insertApproval = db.prepare(`INSERT INTO approvals (id, operation_id, challenge_id, signer_address, terms_hash, signature, approved_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)`);
   const approvalFor = db.prepare('SELECT * FROM approvals WHERE operation_id = ?');
+  const provenUnpaid = unpaidProofOf(protocol) ?? purchaseChecks?.provenUnpaid;
+  const payClock = () => paymentClock(db, now);
   const withdrawnAt = db.prepare('SELECT withdrawn_at FROM operations WHERE id = ?');
   const limits = config.purchaseLimits ?? PURCHASE_LIMITS;
   // Another transaction at a purchase's nonce slot never proves that its payment cannot land, whatever `nonceSlotProof` says.
@@ -305,16 +363,23 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // slot (owner decision 2026-10-08). broadcast_reported and payment_uncertain
   // free the account slot but still block their own wallet through
   // assertNoUnresolved (BLOCKS_PURCHASE), which is unchanged.
-  const openPurchases = `kind = 'purchase' AND id != ?
+  // Keep the phase 0 age rule for ordinary rows. Include also rows with
+  // parts of the two-sided check but not its marker, so that twoSidedOrder can refuse them before reuse.
+  const openPurchases = `SELECT id, account_id,
+    (CASE WHEN json_valid(terms) THEN json_extract(terms, '$.protocol.partyCheck') IS 'two-sided'
+      OR json_type(terms, '$.protocol.requirementHash') IS NOT NULL
+      OR json_type(terms, '$.protocol.credentialLimits') IS NOT NULL ELSE 0 END
+      OR CASE WHEN json_valid(state) THEN json_type(state, '$.protocol.vet') IS NOT NULL ELSE 0 END) AS checked
+    FROM operations WHERE kind = 'purchase' AND id != ?
     AND status IN (${[...ACTIONABLE].map((status) => `'${status}'`).join(', ')})
-    AND NOT (status IN ('awaiting_approval', 'agreement_pending') AND expires_at <= ?)`;
-  const unpaidAccount = db.prepare(`SELECT count(*) AS n FROM operations WHERE ${openPurchases} AND account_id = ?`);
+    AND (checked OR NOT (status IN ('awaiting_approval', 'agreement_pending') AND expires_at <= ?))`;
+  const unpaidAccount = db.prepare(`${openPurchases} AND account_id = ?`);
   const unpaidWalletRecords = `SELECT from_address AS raw FROM write_coordinates WHERE operation_id = operations.id
     UNION ALL SELECT signer_address AS raw FROM approvals WHERE operation_id = operations.id
     UNION ALL SELECT from_address AS raw FROM wallet_nonce_consumptions WHERE operation_id = operations.id`;
   const validWalletAddress = `typeof(raw) = 'text' AND length(lower(trim(raw))) = 66
     AND substr(lower(trim(raw)), 1, 2) = '0x' AND substr(lower(trim(raw)), 3) NOT GLOB '*[^0-9a-f]*'`;
-  const unpaidWallet = db.prepare(`SELECT count(*) AS n FROM operations WHERE ${openPurchases}
+  const unpaidWallet = db.prepare(`${openPurchases}
     AND lower(CASE WHEN json_valid(terms) THEN json_extract(terms, '$.buyer.wallet')
       WHEN (SELECT count(*) > 0 AND min(CASE WHEN ${validWalletAddress} THEN 1 ELSE 0 END) = 1
           AND min(lower(trim(raw))) = max(lower(trim(raw))) FROM (${unpaidWalletRecords}))
@@ -343,12 +408,25 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         AND json_extract(others.terms, '$.price.amountOs') IS json_extract(mine.terms, '$.price.amountOs') END`);
   const starts = db.prepare("SELECT count(*) AS n FROM operations WHERE kind = 'purchase' AND account_id = ? AND created_at > ?");
 
-  function assertPurchaseLimits(accountId, wallet, exceptId = '', starting = false) {
+  // Only the final limit check, in the same transaction as the next purchase,
+  // can save an expiry. A refusal rolls both changes back.
+  function unpaidCount(rows, saveExpired) {
+    let count = 0;
+    for (const row of rows) {
+      if (!row.checked) { count++; continue; }
+      const operation = ops.get(row.account_id, row.id);
+      if (!twoSidedOrder(operation) || !approvalElapsed(operation)) count++;
+      else if (saveExpired) expire(operation);
+    }
+    return count;
+  }
+
+  function assertPurchaseLimits(accountId, wallet, exceptId = '', starting = false, saveExpired = false) {
     const at = new Date(expiryClock(now)).toISOString();
-    if (unpaidAccount.get(exceptId, at, accountId).n >= limits.maxUnpaidPerAccount) {
+    if (unpaidCount(unpaidAccount.all(exceptId, at, accountId), saveExpired) >= limits.maxUnpaidPerAccount) {
       throw new OperationError('unpaid_purchase_account_limit', `This account already has ${limits.maxUnpaidPerAccount} unpaid purchase(s) open. Pay or cancel an open purchase before starting another; no seller write or wallet approval was requested.`);
     }
-    if (paidOrders.readStore(() => unpaidWallet.get(exceptId, at, wallet).n) >= limits.maxUnpaidPerWallet) {
+    if (unpaidCount(paidOrders.readStore(() => unpaidWallet.all(exceptId, at, wallet)), saveExpired) >= limits.maxUnpaidPerWallet) {
       throw new OperationError('unpaid_purchase_wallet_limit', `This buyer wallet already has ${limits.maxUnpaidPerWallet} unpaid purchase(s) open. Pay or cancel an open purchase before starting another; no seller write or wallet approval was requested.`);
     }
     if (starting && starts.get(accountId, new Date(now() - 60 * 60 * 1000).toISOString()).n >= limits.maxStartsPerHour) {
@@ -400,12 +478,62 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return portalUrl(operation, token);
   }
 
-  const expireIfNeeded = (operation) => expireElapsed(ops, operation, now);
+  // We trust the host, and a restart cannot recover times the purchase never saved.
+  const readPaymentTime = (operation, check, clock) => {
+    const row = ops.get(operation.accountId, operation.id), time = clock();
+    return check(row, ...purchaseTimes(db, ops, row, time));
+  };
+  const withPaymentTime = (operation, check, clock = payClock) => transaction(db, () => readPaymentTime(operation, check, clock));
+  function payLeft(operation, time = payClock()) {
+    const approval = approvalFor.get(operation.id);
+    if (!approval || !Number.isSafeInteger(time)) return 0;
+    try {
+      const start = approvalDate(approval.approved_at);
+      const end = approvalDate(operation.expiresAt);
+      return start > time ? 0 : Math.max(0, (isTwoSided(operation) ? Math.min(start + 900_000, end) : end) - time);
+    } catch { return 0; }
+  }
+  function paymentHeld(operation) {
+    if (unmarkedApprovalHeld(operation, provenUnpaid)) return true;
+    if (!isTwoSided(operation) || !ACTIONABLE.has(operation.status) || PAID_STATUSES.has(operation.status)) return false;
+    // Without the check's own readers the protocol's proof still decides, as in status.
+    try { return coordinates.get(operation.id) !== null || readHeld(operation, purchaseChecks ?? { provenUnpaid }); }
+    catch { return true; }
+  }
+  function approvalElapsed(operation, held, clock = payClock) {
+    if (!twoSidedOrder(operation)) return approvalWindowElapsed(operation, now);
+    if (operation.status === 'agreement_pending' && operation.state?.protocol?.walletAnchor) return false;
+    const approved = operation.status === 'approved';
+    if (!approved && !['awaiting_approval', 'agreement_pending'].includes(operation.status)) return false;
+    if (approved) {
+      let left;
+      // The display brings its own time and already reads inside one snapshot, where no second transaction can start.
+      const read = clock === payClock ? withPaymentTime : readPaymentTime;
+      try { left = read(operation, (row, time, since) => approvalFor.get(row.id) ? Math.min(payLeft(row, since), approvalDate(row.expiresAt) - time) : 1, clock); }
+      catch { return false; }
+      if (left > 0) return false;
+    } else if (Date.parse(operation.expiresAt) > expiryClock(clock)) return false;
+    const unpaid = !(held ?? paymentHeld(operation));
+    return unpaid && (approved || approvalWindowElapsed(operation, clock, unpaid));
+  }
+  function expire(operation) {
+    if (isTwoSided(operation)) requireUnpaid(provenUnpaid, operation);
+    const reason = operation.status === 'approved' ? 'payment time over' : 'approval window elapsed';
+    return ops.transition(operation.id, operation.status, 'expired', { data: { reason } });
+  }
+  function expireIfNeeded(operation) {
+    if (!approvalElapsed(operation)) return operation;
+    return transaction(db, () => {
+      const current = ops.get(operation.accountId, operation.id);
+      return approvalElapsed(current) ? expire(current) : current;
+    });
+  }
 
   // Read-side projection: reads show an elapsed approval as expired without
   // saving the transition. Actions use the same check through expireIfNeeded.
-  function projectExpiry(operation) {
-    return approvalWindowElapsed(operation, now) ? { ...operation, status: 'expired' } : operation;
+  function projectExpiry(operation, held, clock = payClock) {
+    return approvalElapsed(operation, held, clock)
+      ? { ...operation, status: 'expired' } : operation;
   }
 
   function selectWallet(accountId, requested) {
@@ -468,15 +596,20 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       assertPurchaseOpen();
     }
   }
-
-  // Any unresolved wallet handoff (purchase or publication) from this sender
-  // blocks a new one: they share the wallet's nonce space.
   function assertNoUnresolved(operation) {
     const { id: exceptOperationId, terms: { buyer: { wallet } } } = operation;
-    const blocking = paidOrders.readStore(() => coordinates.unresolvedForSender(wallet, exceptOperationId ?? '', BLOCKS_PURCHASE));
+    const blocking = paidOrders.readStore(() => [...coordinates.unresolvedForSender(wallet, exceptOperationId ?? '', BLOCKS_PURCHASE)]);
     if (closesPayments(protocol)) blocking.push(...paidOrders.readStore(() => withoutCoordinates.all(exceptOperationId ?? '', wallet)));
+    requireProofLane(wallet, exceptOperationId, blocking);
     if (blocking.length) paidOrders.laneRefusal(operation, new OperationError('unresolved_payment', 'another wallet operation from this wallet has an unresolved outcome; resolve it before starting a new one', { operationId: blocking[0].operationId, status: blocking[0].status }));
   }
+  function blockers(wallet, exceptOperationId) {
+    const blocking = paidOrders.readStore(() => [...coordinates.unresolvedForSender(wallet, exceptOperationId ?? '', BLOCKS_PURCHASE)]);
+    if (closesPayments(protocol)) blocking.push(...paidOrders.readStore(() => withoutCoordinates.all(exceptOperationId ?? '', wallet)));
+    return blocking;
+  }
+  const { proofMissing, lookForProof, afterProof, askForMissingProofs, assertNoUnresolved: requireProofLane, requireCompletionProof } =
+    createPaymentProofs({ db, ops, coordinates, transaction, protocol, checks, read: paymentReader(chain) ?? paymentReader(protocol), hostStop, logger, blockers, assertPurchaseOpen });
 
   // The job id is reserved by the host's unique job_id index in the insert that
   // stores the terms: no lookup grants it. Only the host's
@@ -509,7 +642,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
 
   async function prepare({ accountId, listingId, version, seller, idempotencyKey, walletAddress, protocol: mode }) {
     assertPurchaseOpen();
-    if (mode === undefined) throw new OperationError('agreement_required', `a purchase needs the DACS Agreement mode: call prepare with protocol '${OFFLINE_AGREEMENT_MODE}'; nothing was prepared`);
+    if (!twoSided && mode === undefined) throw new OperationError('agreement_required', `a purchase needs the DACS Agreement mode: call prepare with protocol '${OFFLINE_AGREEMENT_MODE}'; nothing was prepared`);
     const wallet = selectWallet(accountId, walletAddress);
     protocol?.assertBuyerAccess?.(wallet);
     const request = { listingId, version, seller, wallet, protocol: mode };
@@ -522,26 +655,33 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       if (existing.requestHash !== requestHashOf(request)) throw new OperationError('idempotency_conflict', 'this idempotency key was already used for a different request');
       const openPaidOrders = paidOrders.list(existing);
       const operation = expireIfNeeded(existing);
-      return { operation, openPaidOrders, created: false, approvalUrl: usablePortalUrl(operation), verification: null };
+      return { operation, openPaidOrders, created: false, approvalUrl: usablePortalUrl(operation, unmarkedApprovalHeld(operation, provenUnpaid)), verification: null };
     };
     const existing = replay();
-    if (existing) return existing;
+    if (existing) {
+      const { operation } = existing;
+      if (twoSidedOrder(operation) && beforePayment.includes(operation.status) && !coordinates.get(operation.id)) {
+        await askForMissingProofs(wallet, operation.id);
+      }
+      return existing;
+    }
     if (mode !== OFFLINE_AGREEMENT_MODE) throw new OperationError('invalid_protocol', `unknown purchase protocol ${mode}`);
     if (!protocol?.supportsMode(mode)) throw new OperationError('dacs_protocol_unavailable', 'DACS protocol purchases are not configured on this server; nothing was prepared');
     const scope = { accountId, terms: { buyer: { wallet }, seller: { claim: seller }, listing: { listingId } } };
+    await askForMissingProofs(wallet);
     assertNoUnresolved(scope);
     assertPurchaseLimits(accountId, wallet, '', true);
-    const verification = await verifyNewListing(verifier, { listingId, version, seller });
+    const verification = await verifyNewListing(verifier, { listingId, version, seller, ...(twoSided && { partyCheck: 'two-sided' }) });
     if (!verification.transactable) {
       throw new OperationError('listing_not_transactable', 'the listing did not pass independent verification for a v0.1 purchase', { checks: verification.checks, disposition: verification.disposition });
     }
     if (verification.payee === wallet) throw new OperationError('self_purchase', 'the buyer wallet is the seller wallet');
     const domain = await currentDomain();
-    const dacs = await protocol.prepareTerms({ verification, domain, mode });
+    const dacs = await protocol.prepareTerms({ verification, domain, mode, accountId });
     await assertBuyerFunds(wallet, verification.price);
     const nonceFence = await readAnchorNonceFence(wallet).catch(error => paidOrders.laneRefusal(scope, error));
     const preparedAt = new Date(now()).toISOString();
-    const approvalExpiresAt = new Date(now() + approvalTtlMs).toISOString();
+    const approvalExpiresAt = new Date((dacs.terms?.partyCheck === 'two-sided' ? payClock() : now()) + approvalTtlMs).toISOString();
     const terms = {
       profile: PURCHASE_PROFILE,
       operation: 'purchase',
@@ -556,7 +696,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       approvalExpiresAt,
     };
     // The protocol state starts with the anchor write record, built for the job id of each insert attempt.
-    const protocolState = (jobId) => ({ ...dacs.state, anchorWrite: buildAnchorWrite({ network: domain.network, from: wallet, nonceFence, jobId }) });
+    const protocolState = (jobId) => ({ ...dacs.state, ...dacs.forJob?.(jobId), anchorWrite: buildAnchorWrite({ network: domain.network, from: wallet, nonceFence, jobId }) });
     const createWith = (jobId) => {
       const stored = { ...terms, protocol: { ...dacs.terms, jobId } };
       assertPurchaseOpen();
@@ -578,7 +718,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       const repeated = replay();
       if (repeated) return repeated;
       assertNoUnresolved(scope);
-      assertPurchaseLimits(accountId, wallet, '', true);
+      assertPurchaseLimits(accountId, wallet, '', true, true);
       const openPaidOrders = paidOrders.list(scope, true);
       const { operation, created, handoffToken } = createReservingJobId(createWith);
       return { operation: expireIfNeeded(operation), created, openPaidOrders, approvalUrl: portalUrl(operation, handoffToken), verification };
@@ -596,13 +736,13 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return result;
   }
 
-  function ownedPurchase(accountId, operationId, token, get = ops.get) {
+  function ownedPurchase(accountId, operationId, token, get = ops.get, scope = 'readback') {
     if (typeof accountId !== 'string' || !accountId || typeof operationId !== 'string' || !operationId || !operationId.isWellFormed()) {
       throw new OperationError('not_found', 'purchase not found for this account');
     }
     // Public account labels do not authenticate a reader. Reuse the stored,
     // operation-scoped capability before consulting account-scoped host data.
-    const access = diagnostic() ? handoffPurchase(operationId, token, 'readback') : null;
+    const access = diagnostic() ? handoffPurchase(operationId, token, scope) : null;
     const admitted = access?.operation;
     if (admitted && admitted.accountId !== accountId) {
       throw new OperationError('not_found', 'purchase not found for this account');
