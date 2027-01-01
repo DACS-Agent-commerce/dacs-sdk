@@ -1,10 +1,16 @@
 import { DACS_SELLER_HTTP_PATHS as routes, DACS_SELLER_SESSION_PATHS as session } from '@kynesyslabs/dacs/wire';
+import { deliveryOpen, paymentNext, paymentReason } from './payment-proof-display.mjs';
 import { deepFreeze } from '../util/deep-freeze.mjs';
+import { isPurchaseOperationId } from '../util/ids.mjs';
 import { NO_PAYMENT_REQUEST, releasedUnmarked } from './unpaid-closing.mjs';
+
+export const DISPLAY_FORMAT = 'purchase-display/v1';
+export const UNAVAILABLE_DISPLAY = deepFreeze({ format: DISPLAY_FORMAT, reason: 'Verification unavailable', actions: [], next: 'Check status.' });
 
 const HEX64 = /^[0-9a-f]{64}$/;
 // Visible text of one line: no control character, no line break, nothing that turns the writing direction.
 const SCREEN_TEXT = /^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]{1,600}$/u;
+const CANONICAL_OS = /^(?:0|[1-9][0-9]{0,77})$/;
 const ISO_UTC_MS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const PROBLEM_CODE = /^[A-Za-z][A-Za-z0-9._-]{0,41}$/;
 const SAFE_REASON = /^(?!.*[^ ]{43})[ -~]{1,400}$/;
@@ -51,6 +57,7 @@ const CREDENTIAL_RESULTS = new Set(['pass', 'fail', 'error', 'indeterminate']);
 const DATED_REASONS = new Set(['proof-out-of-date', 'older-than-limit']);
 const CREDENTIAL_NOTES = new Set(['listed', 'not-listed', 'not-read']);
 const CREDENTIAL_KINDS = new Set(['domain', 'social', 'lei']);
+export const PAIR_REFUSALS = deepFreeze(['direction-missing', 'unknown-state', 'result-malformed', 'other-evaluation', 'swapped-direction', 'checked-mismatch', 'record-other-job', 'record-wrong-signer', 'record-wrong-subject', 'record-other-requirement', 'record-other-presentation', 'receipt-wrong']);
 const VET_REFUSAL_WHYS = new Set(['late', 'wrong-sender', 'control-failed', 'unsupported-kind', 'expired', 'malformed', 'nonce-replayed', 'duplicate', 'unsupported', 'record-other-job', 'record-wrong-signer', 'record-wrong-subject', 'record-other-requirement', 'record-other-presentation', 'receipt-wrong']);
 const CHALLENGE_EXPIRED = "The seller's challenge expired.";
 const START_AGAIN = `${CHALLENGE_EXPIRED} Nothing was paid. Start a new purchase when you are ready.`;
@@ -113,9 +120,20 @@ export const CLOSED_REASONS = deepFreeze([
   "closed by us, reason: the seller's check failed", 'withdrawn by us, reason: the program was updated before the purchase was paid',
   'the time is over', 'the buyer cancelled', 'another buyer was first', CHALLENGE_EXPIRED,
 ]);
+const CLOSED_REASON_SET = new Set(CLOSED_REASONS);
 export const V076_CLOSING_REASONS = new Set(CLOSED_REASONS.slice(0, 11));
+const ROUTE_BLOCKS = new Set([...PAIR_REFUSALS, 'Review changed. Check status.', 'Record found on chain only', 'The proof covers more than 256 blocks.', 'Purchase stopped']);
 const PAYMENT_UNCERTAIN_REASON = "We can't tell yet whether a payment was sent, so this purchase stays open while we look it up. Don't pay again.";
 export { PAYMENT_HANDOFF_STATUSES, UNPAID_ENDED_STATUSES, PAYMENT_UNCERTAIN_REASON };
+const PAYMENT_UNCERTAIN_NEXT = 'Check payment status and your wallet. Do not pay again.';
+const PAYMENT_UNKNOWN = 'Payment status: unknown. Do not pay again.';
+
+const STILL_CHECKING = 'The seller is still waiting for your check to finish. Nothing failed and nothing was paid; your purchase stays open while we try again.';
+const EXPIRED_NEXT = "The time for this purchase is over. First check its payment status and your wallet's history. Prepare a new purchase only if neither shows a payment for this one.";
+const PROFILE_NEXT = 'Use a version that knows this profile. Do not pay again.';
+const UNDECIDED_TEXT = 'The evaluator signed two different results.';
+// Beside a payment that isn't known the buyer always gets the number of the purchase.
+const withNumber = (sentence, input) => `${sentence} Keep your order number: ${input?.job?.operationId}.`;
 export const BUYER_CLOSINGS = Object.freeze(['closed by the buyer before any payment was handed out', 'cancelled by account owner']);
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
@@ -306,4 +324,144 @@ export function vetFacts(input, side) {
     return { evaluator, subject, requirementHash, signer, control, checked, state: 'recorded', result, receipt, why: null };
   }
   return failUnavailable(evaluator, subject, requirementHash);
+}
+
+export function paymentShown(input) {
+  const a = isPlain(input?.amounts) ? input.amounts : {};
+  const base = {
+    payer: isText(a.payer) ? a.payer : null,
+    recipient: isText(a.recipient) ? a.recipient : null,
+    asset: a.asset === 'DEM' ? 'DEM' : null,
+    principalOs: typeof a.principalOs === 'string' && CANONICAL_OS.test(a.principalOs) ? a.principalOs : null,
+    feeCapOs: typeof a.feeCapOs === 'string' && CANONICAL_OS.test(a.feeCapOs) ? a.feeCapOs : null,
+    maximumDebitOs: typeof a.maximumDebitOs === 'string' && CANONICAL_OS.test(a.maximumDebitOs) ? a.maximumDebitOs : null,
+  };
+  if (input?.mode === 'diagnostic') return { state: 'unknown', ...base, txHash: null };
+  const hashValid = input?.ownHash === null || isHex64(input?.ownHash);
+  if (!hashValid) return { state: 'unknown', ...base, txHash: null };
+  const ownHash = input.ownHash;
+  if (input?.money === 'proven') {
+    if (ownHash === null) return { state: 'unknown', ...base, txHash: null };
+    return { state: 'paid', ...base, txHash: ownHash };
+  }
+  if (input?.money === 'unknown') return { state: 'unknown', ...base, txHash: null };
+  if (input?.money === 'exposed') return { state: 'possible', ...base, txHash: ownHash };
+  if (input?.money === 'clear') {
+    if (ownHash !== null || PAYMENT_HANDOFF_STATUSES.has(input?.job?.status)) return { state: 'unknown', ...base, txHash: null };
+    if (input.closed !== null) {
+      if (typeof input.closed !== 'string' || !CLOSED_REASON_SET.has(input.closed) || !UNPAID_ENDED_STATUSES.has(input?.job?.status)) return { state: 'unknown', ...base, txHash: null };
+      return { state: 'unpaid', ...base, txHash: 'none yet' };
+    }
+    return { state: 'not started', ...base, txHash: 'none yet' };
+  }
+  return { state: 'unknown', ...base, txHash: null };
+}
+
+function validReview(review, now) {
+  if (!isPlain(review) || !['Start', 'Pay', 'Continue'].includes(review.step)) return false;
+  if (!isText(review.hash) || !isIsoUtcMs(review.expiresAt) || !isIsoUtcMs(now)) return false;
+  if (Date.parse(now) >= Date.parse(review.expiresAt)) return false;
+  return true;
+}
+
+function resolveDelivery(input, payment) {
+  if (input?.mode === 'diagnostic') return { delivery: 'unknown', payloadHash: null, audit: 'unknown' };
+  const rawDelivery = input?.job?.delivery, rawHash = input?.job?.payloadHash, rawAudit = input?.job?.audit;
+  let audit = rawAudit === 'verified' || rawAudit === 'pending' ? rawAudit : 'unknown';
+  if (payment.state !== 'paid' && audit === 'verified') audit = 'unknown';
+  if (deliveryOpen(payment.state, input?.paymentBasis)) {
+    if (rawDelivery === 'verified' && isHex64(rawHash)) return { delivery: 'verified', payloadHash: rawHash, audit };
+    if (rawDelivery === 'due' || rawDelivery === 'verified') return { delivery: 'due', payloadHash: null, audit };
+    return { delivery: 'unknown', payloadHash: null, audit };
+  }
+  if (payment.state === 'not started' || payment.state === 'unpaid') return { delivery: 'not due', payloadHash: 'none yet', audit };
+  return { delivery: 'unknown', payloadHash: null, audit };
+}
+
+export function displayNext(input, payment, computed = null) {
+  if (input?.mode === 'diagnostic') return { actions: ['check status'], reason: 'Historical purchase', next: withNumber(PAYMENT_UNKNOWN, input) };
+  const blocked = input?.blocked, uncertain = payment.state === 'possible' || payment.state === 'unknown';
+  const blockedKnown = blocked === null || (typeof blocked === 'string' && ROUTE_BLOCKS.has(blocked));
+  const delivery = computed ? computed.delivery : resolveDelivery(input, payment).delivery;
+  const checking = paymentNext(input, payment, delivery, { withNumber, PROFILE_NEXT, PAYMENT_UNCERTAIN_NEXT });
+  if (checking) return checking;
+  if (input?.mode === 'incompatible' && payment.state === 'paid') {
+    return delivery === 'verified' ? { actions: ['check status', 'fetch delivery'], reason: 'PROFILE-JOB-HELD', next: 'Read delivery.' } : { actions: ['check status'], reason: 'PROFILE-JOB-HELD', next: PROFILE_NEXT };
+  }
+  if (input?.mode === 'incompatible' && uncertain) return { actions: ['check status'], reason: 'PROFILE-JOB-HELD', next: withNumber(PROFILE_NEXT, input) };
+  if (input?.mode === 'incompatible' && payment.state === 'unpaid' && CLOSED_REASON_SET.has(input.closed)) return { actions: ['check status'], reason: input.closed, next: 'Check status.' };
+  if (input?.mode === 'incompatible') return { actions: [], reason: 'Verification unavailable', next: 'Check status.' };
+
+  // An ended purchase can still have an unknown payment.
+  if (uncertain) return { actions: ['check status'], reason: UNPAID_ENDED_STATUSES.has(input?.job?.status) ? PAYMENT_UNKNOWN : PAYMENT_UNCERTAIN_REASON, next: withNumber(PAYMENT_UNCERTAIN_NEXT, input) };
+  if (payment.state === 'paid') return { actions: ['check status', 'fetch delivery'], reason: paymentReason(blockedKnown ? blocked : null, input?.paymentBasis), next: delivery === 'due' ? 'Fetch delivery.' : delivery === 'verified' ? 'Read delivery.' : 'Check delivery status.' };
+  if (payment.state === 'unpaid' && input.closed === CHALLENGE_EXPIRED && input.mode === 'active'
+    && input.job?.status === 'agreement_rejected' && input.job.stage === 'bootstrap-failed') return { actions: ['start again'], reason: CHALLENGE_EXPIRED, next: START_AGAIN };
+  if (payment.state === 'unpaid' && CLOSED_REASON_SET.has(input.closed)) return { actions: ['check status'], reason: input.closed, next: input.expired ? EXPIRED_NEXT : 'Check status.' };
+  if (input?.mode === 'stopped') return { actions: ['check status'], reason: 'Purchase stopped', next: 'Check status.' };
+  if (input?.expired === true) return { actions: ['check status'], reason: 'Approval expired', next: EXPIRED_NEXT };
+  if (UNPAID_ENDED_STATUSES.has(input?.job?.status)) return { actions: ['check status'], reason: input.job.status === 'terms_changed' ? 'The terms changed before any payment was handed out, so this purchase has ended.' : 'This purchase has ended. Check its payment status before you prepare a new one.', next: 'Check status.' };
+  const version = computed ? computed.versionMatch : versionFacts(input);
+  if (version.state === 'ended' || version.state === 'unknown') return { actions: ['check status'], reason: version.why === null ? 'Verification unavailable' : version.words, next: 'Check status.' };
+  if (input?.job?.problem?.code === 'seller_effect_pending' && !input.eligible && (blocked === null || blocked === 'direction-missing')) return { actions: ['check status'], reason: STILL_CHECKING, next: 'Check status.' };
+  if (!blockedKnown) return { actions: [], reason: 'Verification unavailable', next: 'Check status.' };
+  if (blocked !== null) return { actions: ['check status'], reason: blocked, next: 'Check status.' };
+  if (input?.directions?.buyerAboutSeller?.historical === true || input?.directions?.sellerAboutBuyer?.historical === true) return { actions: ['check status'], reason: 'Record found on chain only', next: 'Check status.' };
+  const buyer = computed ? computed.buyerAboutSeller : vetFacts(input, 'buyerAboutSeller');
+  const seller = computed ? computed.sellerAboutBuyer : vetFacts(input, 'sellerAboutBuyer');
+  for (const dir of [buyer, seller]) {
+    if (dir.state === 'undecided') return { actions: ['check status'], reason: UNDECIDED_TEXT, next: 'Check status.' };
+    if (dir.result === 'refused' || dir.result === 'unsupported') return { actions: ['check status'], reason: dir.why ?? dir.result, next: 'Check status.' };
+    if (dir === buyer && dir.state === 'failed-unsigned' && input?.eligible?.step === 'Start') continue;
+    if (dir.result === 'failed' || dir.result === 'indeterminate' || dir.result === 'error') return { actions: ['check status'], reason: dir.result, next: 'Check status.' };
+  }
+  if (input?.eligible !== null && input?.eligible !== undefined) {
+    // Start and Continue can precede proof of the seller's identity. Pay requires a match.
+    if (!(version.state === 'matched' || input.eligible.step === 'Start' || input.eligible.step === 'Continue') || payment.state !== 'not started' || input?.job?.status === 'approved' || !validReview(input.eligible, input.now)) return { actions: [], reason: 'Verification unavailable', next: 'Check status.' };
+    if (input.eligible.step === 'Continue') return { actions: ['review Continue'], reason: null, next: 'Review Continue on the local page.' };
+    if (input.eligible.step === 'Start') return buyer.result === 'unavailable' || seller.result === 'unavailable' ? { actions: [], reason: 'Verification unavailable', next: 'Check status.' } : { actions: ['review Start'], reason: null, next: 'Review Start on the local page.' };
+    if (buyer.result !== 'passed' || buyer.receipt === null || seller.result !== 'passed' || seller.receipt === null) return { actions: [], reason: 'Verification unavailable', next: 'Check status.' };
+    if (!isText(input.job?.commitmentSigner)) return { actions: [], reason: 'Verification unavailable', next: 'Check status.' };
+    if (payment.payer === null || payment.recipient === null || payment.asset !== 'DEM' || payment.principalOs === null || payment.feeCapOs === null || payment.maximumDebitOs === null) return { actions: [], reason: 'Verification unavailable', next: 'Check status.' };
+    if (BigInt(payment.principalOs) + BigInt(payment.feeCapOs) !== BigInt(payment.maximumDebitOs)) return { actions: [], reason: 'Verification unavailable', next: 'Check status.' };
+    return { actions: ['review Pay'], reason: null, next: 'Review Pay on the local page.' };
+  }
+
+  if (buyer.result === 'passed-unproved' || seller.result === 'passed-unproved') return { actions: ['check status'], reason: 'Receipt pending', next: 'Check status.' };
+  if (buyer.result === 'absent' || seller.result === 'absent') return { actions: ['check status'], reason: 'Vet pending', next: 'Check status.' };
+  if (buyer.result === 'passed' && seller.result === 'passed') return { actions: ['check status'], reason: 'Purchase pending', next: 'Check status.' };
+  return { actions: [], reason: 'Verification unavailable', next: 'Check status.' };
+}
+
+export function projectPurchaseDisplay(input, nextForDisplay) {
+  if (!isPlain(input) || !isPlain(input.job) || !isIsoUtcMs(input.now) || typeof nextForDisplay !== 'function') return UNAVAILABLE_DISPLAY;
+  if (!['active', 'diagnostic', 'stopped', 'incompatible'].includes(input.mode)) return UNAVAILABLE_DISPLAY;
+  const j = input.job;
+  if (!isPurchaseOperationId(j.operationId) || !isText(j.jobId) || !isSafeInt(j.revision, 0) || !isText(j.listingId) || !isSafeInt(j.listingVersion, 1) || !isText(j.buyer) || !isText(j.seller) || j.buyer === j.seller || !isText(j.account) || !isText(j.network) || !isHex64(j.chain) || !isText(j.profile) || !PURCHASE_STATUSES.has(j.status)) return UNAVAILABLE_DISPLAY;
+  if (j.commitmentSigner !== null && !isText(j.commitmentSigner)) return UNAVAILABLE_DISPLAY;
+  const payment = paymentShown(input), mayBePaid = payment.state !== 'not started' && payment.state !== 'unpaid';
+  // Keep payment information visible even at an unfamiliar stage.
+  const stage = PROTOCOL_STAGES.has(j.stage) ? j.stage : null;
+  if (stage !== j.stage && !mayBePaid) return UNAVAILABLE_DISPLAY;
+  const problem = readSafeProblem(j.problem, mayBePaid);
+  if (!problem.ok) return UNAVAILABLE_DISPLAY;
+  const versionMatch = versionFacts(input), credentials = credentialFacts(input), required = requiredFacts(input);
+  const buyerAboutSeller = vetFacts(input, 'buyerAboutSeller');
+  const sellerAboutBuyer = vetFacts(input, 'sellerAboutBuyer');
+  const { delivery, payloadHash, audit } = resolveDelivery(input, payment);
+  const guidance = displayNext(input, payment, { versionMatch, buyerAboutSeller, sellerAboutBuyer, delivery });
+  const offered = guidance.actions.length === 1 && ['review Start', 'review Pay', 'review Continue'].includes(guidance.actions[0]);
+  const review = offered ? { step: input.eligible.step, hash: input.eligible.hash, expiresAt: input.eligible.expiresAt } : null;
+  // Generic stage help cannot see the payment evidence in this saved two-sided snapshot.
+  const next = input.twoSided === true ? guidance.next
+    : nextForDisplay({ status: j.status, terms: { protocol: { jobId: j.jobId } }, state: { protocol: { stage } } }, undefined, guidance);
+  if (!isText(next)) return UNAVAILABLE_DISPLAY;
+  const out = {
+    format: DISPLAY_FORMAT, operationId: j.operationId, jobId: j.jobId, revision: j.revision, listingId: j.listingId, listingVersion: j.listingVersion,
+    buyer: j.buyer, seller: j.seller, account: j.account, network: j.network, chain: j.chain, profile: j.profile, commitmentSigner: j.commitmentSigner,
+    status: j.status, stage, versionMatch, credentials, required, buyerAboutSeller, sellerAboutBuyer, payment, delivery, payloadHash, audit, review,
+    actions: [...guidance.actions], problem: problem.value, reason: paymentReason(guidance.reason, input.paymentBasis), next,
+  };
+  deepFreeze(out);
+  return out;
 }

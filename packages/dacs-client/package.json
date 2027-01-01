@@ -31,6 +31,7 @@
     "src/dacs/payment-inclusion.mjs",
     "src/dacs/payment-proof-lookups.mjs",
     "src/wallet/payment-proof-lane.mjs",
+    "src/dacs/purchase-display.mjs",
     "src/dacs/unpaid-closing.mjs",
     "src/dacs/wallet-release-decision.mjs",
     "src/dacs/wallet-release-reader.mjs",

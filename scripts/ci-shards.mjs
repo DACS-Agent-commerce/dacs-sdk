@@ -920,10 +920,13 @@ export const WEIGHTS = {
     "test/public-identity-bundle.test.mjs": 34,
     "test/public-readback.test.mjs": 1,
     "test/purchase-admission-switch.test.mjs": 31,
+    "test/purchase-display.test.mjs": 42,
     "test/purchase-executed-only.test.mjs": 2,
     "test/purchase-expiry-clocks.test.mjs": 1,
+    "test/purchase-expiry-proof.test.mjs": 4,
     "test/purchase-integrity.composed-store.test.mjs": 1,
     "test/purchase-integrity.test.mjs": 1,
+    "test/purchase-local-expiry.test.mjs": 4,
     "test/purchase-ops-session-end.test.mjs": 1,
     "test/purchase-review-races.composed-store.test.mjs": 1,
     "test/purchase-review-races.test.mjs": 1,
@@ -1048,6 +1051,7 @@ export const WEIGHTS = {
     "test/wire-delegation.test.mjs": 5,
     "test/wire-purchase-format.test.mjs": 1,
     "test/credential-list.test.mjs": 2,
+    "test/purchase-card-facts.test.mjs": 2,
     "test/two-sided-bootstrap-time.test.mjs": 1,
     // Each file timed once on a shared server with node 22, two files at a time, rounded up to whole seconds.
     // Estimate: seven of its eight cases took 115 s when the timing stopped.
