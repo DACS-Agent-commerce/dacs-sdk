@@ -2,9 +2,15 @@ import { types } from 'node:util';
 import * as dacs from '@kynesyslabs/dacs';
 import { RELEASE_BLOCKS } from '@kynesyslabs/dacs/evidence';
 import { canonicalize } from '@kynesyslabs/dacs/canonical';
-import { approvedPolicy, onePolicy } from "@kynesyslabs/dacs/ingress/v1";
+import { admitParticipant, approvedPolicy, expectParticipant, onePolicy, stillAdmitted } from '@kynesyslabs/dacs/ingress/v1';
+import { TP1_PROFILE_ID } from '@kynesyslabs/dacs/wire';
+import { boundJournalId } from '../wallet/journal-identity.mjs';
+import { SESSION_CHECK_UNAVAILABLE } from "../wallet/purchase-peers.mjs";
 import { OperationError } from '../client-errors.mjs';
-import { fixed, refuse } from "./two-sided-vet-decision.mjs";
+import { createAgeSettingStore } from '../host/age-setting-store.mjs';
+import { createVetDecision, fixed, refuse } from './two-sided-vet-decision.mjs';
+import { claimForAddress } from "../signatures.mjs";
+import { directedVetMark, directedVetRows } from './buyer-directed-vet.mjs';
 import { BUYER_CHALLENGE_LIFETIME_MS } from './buyer-presentation.mjs';
 
 // The same five minutes the public page allows. The page's files are not part of this package, so the number is kept here.
@@ -156,4 +162,229 @@ export function buyerPolicyDigest(profile) {
   const blocks = RELEASE_BLOCKS.filter(block => block.genesisHash === profile.chainIdentity);
   const digest = blocks.length === 1 && blocks[0].approvedPolicyDigest;
   return typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest) ? digest : undefined;
+}
+
+export function joinTwoSidedVet(capability, { db, store, ops, transaction, binding, journal, claimsKey, freeEndedPlans, now, transport, assertPurchaseOpen }) {
+  const { accountId: listOwner, ownList, registry, credentials, requirementFor, write, resume, signatures, replies, records, clock, currentProfile, releaseProfiles } = made.get(capability);
+  const { base, revision, modules } = currentProfile, pin = { base, revision, modules };
+  const rows = { ...directedVetRows(db, store), requireStoredProof: true };
+  let own, saved, failureOf, check, inspect, decision, readBack, snapshot, verificationInputs;
+  let payClock, opening, payment, presentation, buyerPresented, prepareBuyerAnswer, provenUnpaid;
+  const time = () => ({ ...clock(), now: payClock() });
+  const byId = id => db.prepare('SELECT account_id FROM operations WHERE id = ?').get(id)?.account_id;
+  const findJob = job => {
+    const row = db.prepare('SELECT id, account_id, withdrawn_at FROM operations WHERE job_id = ? AND kind = ?').get(job, 'purchase');
+    const operation = row && ops.get(row.account_id, row.id);
+    if (operation?.terms.protocol?.partyCheck !== 'two-sided') return null;
+    if (operation.terms.protocol.jobId !== job) refuse('purchase_not_open');
+    return { operation, withdrawn: row.withdrawn_at !== null };
+  };
+  const byJob = job => findJob(job) ?? refuse('purchase_not_open');
+  const close = ({ accountId, id }, why, holds, failRow = false) => payment.closeUnpaid({ db, ops, transaction },
+    { accountId, id, why, holds, journal, claimsKey, now, failRow });
+  const seller = (jobId, party) => ({ jobId, party, role: 'seller' });
+  const admission = op => classifyAdmission(() => stillAdmitted(op.state.protocol.versionAdmission, ownList.read(op.accountId), pin,
+    seller(op.terms.protocol.jobId, op.terms.seller.claim)));
+
+  function checkSeller(op) {
+    const expected = op.state.protocol.versionAdmission;
+    if (!expected || Object.hasOwn(expected, 'admittedAt')) return admission(op);
+    return classifyAdmission(() => {
+      const result = expectParticipant(ownList.read(op.accountId), pin, seller(op.terms.protocol.jobId, op.terms.seller.claim));
+      if (!result.ok || canonicalize(result.value) === canonicalize(expected)) return result;
+      return { ok: false, error: { code: 'ADMISSION-OTHER-PARTY' } };
+    });
+  }
+
+  // Only the buyer release can supply the rest of the profile. Count pin matches
+  // before checking the network, so another network cannot break a tie.
+  function profileFor(admitted, network) {
+    const matches = releaseProfiles.filter(p => p?.base === admitted.base && p.revision === admitted.revision
+      && same(p.modules ?? null, admitted.modules));
+    const { chainIdentity, pinVersion, recordWrites } = network ?? {};
+    const expected = { ...admitted, id: TP1_PROFILE_ID, chainIdentity, pinVersion, ...(recordWrites !== undefined ? { recordWrites } : {}) };
+    if (matches.length !== 1 || !chainIdentity || !pinVersion || !same(matches[0], expected)) {
+      throw new OperationError('seller_profile_unavailable', 'This wallet cannot match the seller to one release profile on its network. Check the listing before preparing a purchase.');
+    }
+    return structuredClone(matches[0]);
+  }
+
+  // No await, close or transition here. A refused key call cannot end an order.
+  function beforeSessionKey({ jobId, id, accountId, termsHash }, pins, matches) {
+    assertPurchaseOpen?.();
+    // Until start() has loaded the payment records, nothing proves this order unpaid.
+    if (!payClock || !provenUnpaid) throw new OperationError(SESSION_CHECK_UNAVAILABLE, 'The purchase check has not started yet, so nothing was signed. Try again.');
+    transaction(db, () => {
+      const { operation: op, withdrawn } = byJob(jobId);
+      const { buyer, seller, protocol: terms } = op.terms, p = op.state.protocol;
+      const claim = claimForAddress(buyer.wallet);
+      if (withdrawn || op.id !== id || op.accountId !== accountId || op.status !== 'agreement_pending'
+        || p.session !== 'vet-pending' || p.sellerSessionFinalAt != null || !matches(op, claim)
+        || op.termsHash !== termsHash || op.termsHash !== dacs.contentHash(op.terms)
+        || !boundJournalId(binding, journal, claim)
+        || seller.claim !== p.listing?.seller?.identity?.presentedBy) refuse('purchase_not_open');
+      const deadline = Math.min(Date.parse(op.expiresAt), p.sessionBegin?.scope?.expiresAt ?? Infinity,
+        p.sessionDelegation?.payload?.expiresAt ?? Infinity, p.challenge?.expiresAt ?? Infinity);
+      if (!dacs.isInTime(time(), deadline)) refuse('purchase_deadline_passed');
+      if (!provenUnpaid(op)) refuse('payment_state_unknown');
+      // The wallet's pins name the network only. How records are written comes from this buyer's own profile, compared below.
+      if (!p.sellerProfile || !same(p.sellerProfile, profileFor(pin, { ...pins, recordWrites: binding.profile?.recordWrites }))
+        || !same(terms.wireProfile, binding.profile)) refuse('seller_profile_unavailable');
+      const { status } = checkSeller(op);
+      if (status !== 'ok') refuse(status === 'ended' ? 'admission_ended' : 'admission_unknown');
+    });
+  }
+
+  // Plain reads without a write lock. The wallet makes one for each session message, so an order counts from the moment any process saved it.
+  const savedOrders = (where, value) => db.prepare(`SELECT id, account_id FROM operations WHERE kind = 'purchase' AND job_id IS NOT NULL AND ${where}`).all(value)
+    .map(row => ops.get(row.account_id, row.id)).filter(op => op.terms.protocol?.partyCheck === 'two-sided');
+
+  async function prepareTerms(accountId, party, listing) {
+    if (listing !== undefined) {
+      const demand = listing?.buyerRequirement;
+      const described = dacs.describeRequirement(demand, 'buyer');
+      if (!described.ok) throw new OperationError(described.error.code, described.error.reason);
+      // New terms carry no extra claims. The buyer presents only its own DID.
+      const [unmet] = dacs.unmetByOwnClaims(demand, []);
+      if (unmet) throw new OperationError('listing_not_dacs_protocol', unmet);
+    }
+    await open();
+    const setting = dacs.readAgeSetting(createAgeSettingStore({ db, accountId }).read());
+    if (!setting.ok) throw new OperationError(setting.error.code,
+      "Your setting for the age of a credential check can't be read. Choose it again.");
+    const ages = setting.value;
+    const requirement = valueOf(requirementFor(ages));
+    const policyDigest = buyerPolicyDigest(currentProfile);
+    return {
+      terms: { partyCheck: 'two-sided', ...(policyDigest && { policyDigest }), requirement, requirementHash: dacs.requirementHash(requirement), credentialLimits: dacs.ageLimits(ages) },
+      forJob(job) {
+        const versionAdmission = valueOf(expectParticipant(ownList.read(accountId), pin, seller(job, party)));
+        const sellerProfile = profileFor(versionAdmission.pin, binding?.profile);
+        return { recipeSnapshotHash: null, versionAdmission, sellerProfile };
+      },
+    };
+  }
+
+  const jobs = {
+    read(job) {
+      const found = findJob(job);
+      if (!found) return null;
+      const { operation: op, withdrawn } = found;
+      const wallet = op.terms.buyer.wallet;
+      const reading = payment.walletFactsSync(journal, { wallet, claimsKey: claimsKey(wallet), now: payClock() });
+      const terms = fixed(op);
+      if (!terms || withdrawn) return null;
+      return { operationId: op.id, standing: payment.standingOf(db, op.id, reading), ...terms };
+    },
+    admit(job, presented) {
+      const { operation: op } = byJob(job);
+      purchaseOpen(db, job);
+      const protocol = op.state.protocol;
+      if (Object.hasOwn(protocol.versionAdmission, 'admittedAt')) refuse('purchase_not_open');
+      const result = admitParticipant(protocol.versionAdmission, seller(job, presented.bundle.presentedBy), payClock());
+      const status = classifyAdmission(() => result.ok
+        ? stillAdmitted(result.value, ownList.read(op.accountId), pin, seller(job, op.terms.seller.claim)) : result).status;
+      if (status === 'ended') return false;
+      if (status !== 'ok') refuse('admission_unknown');
+      const versionAdmission = result.value;
+      ops.transition(op.id, 'agreement_pending', 'agreement_pending', { event: 'seller_admitted', state: { protocol: { ...protocol, versionAdmission } } });
+      return true;
+    },
+    end(id, why) {
+      close({ id, accountId: byId(id) }, why === 'check-lost' ? 'check-interrupted' : 'answer-refused', () => true);
+    },
+  };
+
+  function purchaseOpen(_, job) {
+    const { operation: op, withdrawn } = byJob(job);
+    if (withdrawn || op.status !== 'agreement_pending' || op.state.protocol.session !== 'vet-pending') refuse('purchase_not_open');
+    if (!provenUnpaid(op)) refuse('payment_state_unknown');
+    if (!dacs.isInTime(time(), Date.parse(op.expiresAt))) refuse('purchase_deadline_passed');
+  }
+
+  function admitted(_, job) {
+    const { operation: op } = byJob(job);
+    const status = admission(op).status;
+    if (status !== 'ok') refuse(status === 'ended' ? 'admission_ended' : 'admission_unknown');
+    if (!fixed(op) || canonicalize(op.terms.protocol.wireProfile) !== canonicalize(currentProfile)) refuse('purchase_not_open');
+  }
+
+  async function start() {
+    payment = await import('./unpaid-closing.mjs');
+    const api = await import('./buyer-presentation.mjs');
+    ({ buyerPresented, prepareBuyerAnswer } = api);
+    provenUnpaid = payment.createProvenUnpaid({ db, journal, claimsKey, now });
+    const connect = () => api.openBuyerPresentation({ db, store, jobs, clock: time });
+    try { presentation = await connect(); }
+    catch (error) {
+      if (error.code !== 'purchase_store_busy') throw error;
+      presentation = await connect();
+    }
+    ({ own, saved, failureOf, check, inspect, decision, readBack, snapshot, verificationInputs } = createVetDecision({
+      db, store, ops, transaction, rows, registry, credentials, signatures, fetchRecords, currentProfile, payClock, time,
+      payment, presentation, buyerPresented, provenUnpaid, byJob, close, purchaseOpen, admitted,
+      admission, checkSeller,
+    }));
+    ops.joinTransition(op => {
+      if (op.terms.protocol?.partyCheck !== 'two-sided') return;
+      if (payment.ENDED_STATUSES.has(op.status)) presentation.closeChallenges(op.terms.protocol.jobId);
+    });
+    const errors = [], pending = [];
+    for (const { id, account_id: account } of db.prepare("SELECT id, account_id FROM operations WHERE kind = 'purchase' AND job_id IS NOT NULL").all()) {
+      try {
+        const op = ops.get(account, id);
+        if (op.terms.protocol?.partyCheck !== 'two-sided') continue;
+        const ended = payment.ENDED_STATUSES.has(op.status);
+        if (!ended && transport && payment.paymentFacts(db, op.id, { signed: 'none', claim: 'none' }).handoff === 'none'
+          && !await payment.refreshUnpaidDomain(transport, journal, { wallet: op.terms.buyer.wallet, claimsKey: claimsKey(op.terms.buyer.wallet), now: now() })) continue;
+        if (!ended && !transaction(db, () => provenUnpaid(op))) continue;
+        const current = ended ? op : await inspect(op);
+        const row = await saved(current);
+        if (row?.writing && !row.receipt && !(ended && (row.endedCreateHash || row.endedRequestHash))) pending.push(current);
+      } catch (error) { errors.push({ operationId: id, code: error.code ?? 'unknown' }); }
+    }
+    errors.push(...await freeEndedPlans());
+    for (const op of pending) {
+      try { await readBack(op); }
+      catch (error) { errors.push({ operationId: op.id, code: error.code ?? 'unknown' }); }
+    }
+    return errors;
+  }
+  function open() {
+    if (!payClock) refuse('two_sided_check_off');
+    return opening ??= start().catch(error => { opening = null; throw error; });
+  }
+  function usePaymentClock(fn) {
+    if (typeof fn !== 'function' || (payClock && payClock !== fn)) throw new TypeError('one payment clock required');
+    payClock = fn;
+    return open();
+  }
+
+  // A missing receipt is not a failed write. Only the exact saved CREATE's
+  // completed non-inclusion proof can end this still-unpaid check.
+  async function fetchRecords(op, row, signal) {
+    const job = op.terms.protocol.jobId;
+    const pending = row?.writing && !row.receipt ? dacs.signedRecord(row) : undefined;
+    const found = await boundedOrdinaryAsk(() => records.fetch(job, pending));
+    if (!pending || !found.ended) return found;
+    const unsigned = Object.hasOwn(found.ended, 'requestHash');
+    const hash = unsigned ? found.ended.requestHash : found.ended.hash;
+    if ((unsigned && Object.hasOwn(found.ended, 'hash')) || typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)
+      || !same(pending, found.ended.record)) refuse('vet_not_passed');
+    transaction(db, () => {
+      const { operation: current } = byJob(job);
+      const key = dacs.vetKey(row.evaluator, job);
+      if (signal?.aborted || current.id !== op.id || current.termsHash !== op.termsHash || !same(current.terms, op.terms)
+        || current.state.protocol.recipeSnapshotHash !== row.registryHash
+        || directedVetMark(db).read(job) !== row.operationId || !same(rows.read(key), row)) refuse('vet_not_passed');
+      if (!payment.ENDED_STATUSES.has(current.status)) {
+        if (current.status !== 'agreement_pending' || current.state.protocol.session !== 'vet-pending' || !provenUnpaid(current)
+          || !close(current, 'check-interrupted', () => true).closed) refuse('payment_state_unknown');
+      }
+      // A failure record can be published after cancellation. Keep its one-use
+      // claim even when the publication itself has ended.
+      rows.update(key, () => ({ ...row, writing: Boolean(failureOf(row)), [unsigned ? 'endedRequestHash' : 'endedCreateHash']: hash }));
+    });
+    return found;
+  }
 }
