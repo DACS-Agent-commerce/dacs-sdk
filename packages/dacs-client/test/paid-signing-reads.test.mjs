@@ -183,12 +183,13 @@ for (const kind of ['CREATE', 'payment']) {
       assert.deepEqual([w.takes, w.effects, await w.journal.entries()], [[], [], before]);
     });
 
-    // As in Phase 0: the approved content already holds its fees, and this last read before the key only shows that the node answers.
-    test(kind + ' of an ordinary order signs its approved fees once after a fee answer that is ' + name, async t => {
-      const w = wallet(t), run = await prepare(w, kind), approved = structuredClone(run.content);
+    // As in Phase 0: a fee that is not a finite number is an unreadable answer and ends the request before the key.
+    test(kind + ' of an ordinary order refuses a fee answer that is ' + name + ' before the key', async t => {
+      const w = wallet(t), run = await prepare(w, kind), before = await w.journal.entries(), approved = structuredClone(run.content);
       run.answers = { getNetworkParameters: fees };
-      assert.deepEqual(await run.send(), { success: true });
-      assert.deepEqual([w.takes.length, w.effects, run.content], [1, ['signature', 'confirm', 'send'], approved]);
+      assert.equal((await run.send()).error.code, 'paid_approval_not_taken');
+      assert.equal((await run.send()).error.code, 'paid_approval_used');
+      assert.deepEqual([w.takes, w.effects, await w.journal.entries(), run.content], [[], [], before, approved]);
     });
   }
 
