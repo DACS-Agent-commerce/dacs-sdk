@@ -1,3 +1,5 @@
+// Price ranges belong to the Phase 1 revision. ordinaryDiscovery.test.ts holds the answers of an ordinary order.
+import "./private/revision.js";
 import { afterEach, expect, it, vi } from "vitest";
 import { verifyArtifact } from "../../src/crypto/signing.js";
 import * as receipts from "../../src/wire/commitment.js";
@@ -5,6 +7,9 @@ import * as wire from "../../src/wire/index.js";
 import { received, signedAgreement, tp1Listing, validReceipt, WIDE_VALIDITY, wireCommitment } from "./commitmentFixture.js";
 import { JOB, NOW, wireWorld } from "./conformanceFixture.js";
 import { readFixtureListingEligibility } from "./listingEligibilityFixture.js";
+
+// Price ranges belong to the Phase 1 revision; discoveryRevision.test.ts holds the answers without it.
+vi.mock("../../src/wire/revision.js", () => ({ phaseOneWire: true }));
 
 const fixed = wire.TP1_CAPABILITIES;
 const range = wire.TP1_RFQ_CAPABILITIES;

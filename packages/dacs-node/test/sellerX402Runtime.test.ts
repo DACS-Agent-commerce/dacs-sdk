@@ -2,16 +2,14 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import {
-  FIXED_PRICE_X402_COMMERCE_PROFILE,
-  FIXED_PRICE_X402_REGISTRY_INDEX_REF,
-  FIXED_PRICE_X402_STANDARD_REVISION,
-  fixedPriceX402OrderBindingHash,
-  fixedPriceX402OrderLocalBindingHash,
-  type FixedPriceX402OrderInput,
-  type FixedPriceX402Track,
-  type FixedPriceX402TrackOperationInput,
+import type { X402SellerSpineOptions } from "@kynesyslabs/dacs";
+import type {
+  FixedPriceX402OrderInput,
+  FixedPriceX402Track,
+  FixedPriceX402TrackOperationInput,
 } from "@kynesyslabs/dacs/commerce";
+import type { DacsLiveRoleOperationContextV1 } from "../src/roleRuntime.js";
+import type { DacsNodeSqliteDatabase } from "../src/sqlite.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const runDeliveryReady = vi.hoisted(() => vi.fn());
@@ -19,29 +17,32 @@ const resumeFinalisation = vi.hoisted(() => vi.fn());
 const getFinalisationStatus = vi.hoisted(() => vi.fn());
 const createSpine = vi.hoisted(() => vi.fn());
 
-vi.mock("@kynesyslabs/dacs", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@kynesyslabs/dacs")>()),
-  createX402SellerSpine: createSpine,
-  runDurableFulfilmentToDeliveryReady: runDeliveryReady,
-  resumeDeliveryFinalisation: resumeFinalisation,
-  getDeliveryFinalisationStatus: getFinalisationStatus,
-}));
+async function loadBuild(phaseOneWire: boolean) {
+  vi.resetModules();
+  vi.doMock("../../../src/wire/revision.js", () => ({ phaseOneWire }));
+  vi.doMock("@kynesyslabs/dacs", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("@kynesyslabs/dacs")>()),
+    createX402SellerSpine: createSpine,
+    runDurableFulfilmentToDeliveryReady: runDeliveryReady,
+    resumeDeliveryFinalisation: resumeFinalisation,
+    getDeliveryFinalisationStatus: getFinalisationStatus,
+  }));
 
-import { createFsX402PaywallSettlementStore, type X402SellerSpineOptions } from "@kynesyslabs/dacs";
-import { DACS_NODE_LIVE_PROFILE } from "../src/config.js";
-import { putDacsLiveOrderInputV1 } from "../src/orderInput.js";
-import type { DacsLiveRoleOperationContextV1 } from "../src/roleRuntime.js";
-import { createDacsSellerX402RuntimeV1 } from "../src/sellerX402Runtime.js";
-import {
-  openDacsNodeSqliteDatabase,
-  type DacsNodeSqliteDatabase,
-} from "../src/sqlite.js";
+  const { TWO_SIDED_BUILD } = await import("../src/twoSidedBuild.js");
+  expect(TWO_SIDED_BUILD).toBe(phaseOneWire);
+  const { createFsX402PaywallSettlementStore } = await import("@kynesyslabs/dacs");
+  const { createDacsSellerX402RuntimeV1 } = await import("../src/sellerX402Runtime.js");
+  return { createDacsSellerX402RuntimeV1, createFsX402PaywallSettlementStore };
+}
 
 const JOB_ID = "01J8ME0SXKQ4T9V2RC5HJ6WX7D";
 const BUYER = `did:demos:agent:${"11".repeat(32)}`;
 const SELLER = `did:demos:agent:${"22".repeat(32)}`;
 
-function order(): FixedPriceX402OrderInput {
+async function order(): Promise<FixedPriceX402OrderInput> {
+  const {
+    FIXED_PRICE_X402_COMMERCE_PROFILE, FIXED_PRICE_X402_REGISTRY_INDEX_REF, FIXED_PRICE_X402_STANDARD_REVISION,
+  } = await import("@kynesyslabs/dacs/commerce");
   return {
     jobId: JOB_ID,
     buyer: BUYER,
@@ -166,6 +167,8 @@ describe("seller x402 coordinator projection runtime", () => {
   });
 
   async function open(): Promise<DacsNodeSqliteDatabase> {
+    const { DACS_NODE_LIVE_PROFILE } = await import("../src/config.js");
+    const { openDacsNodeSqliteDatabase } = await import("../src/sqlite.js");
     const root = mkdtempSync(join(tmpdir(), "dacs-seller-x402-runtime-"));
     roots.push(root);
     const database = await openDacsNodeSqliteDatabase({
@@ -179,9 +182,12 @@ describe("seller x402 coordinator projection runtime", () => {
     return database;
   }
 
-  it("projects retained settlement, delivery-ready and final evidence", { timeout: 60_000 }, async () => {
+  it.each([false, true])("projects retained settlement, delivery-ready and final evidence (phaseOneWire=%s)", { timeout: 60_000 }, async (phaseOneWire) => {
+    const build = await loadBuild(phaseOneWire);
+    const { fixedPriceX402OrderBindingHash, fixedPriceX402OrderLocalBindingHash } = await import("@kynesyslabs/dacs/commerce");
+    const { putDacsLiveOrderInputV1 } = await import("../src/orderInput.js");
     const database = await open();
-    const sellerOrder = order();
+    const sellerOrder = await order();
     await database.createLiveCoordinatorStore("seller").create({
       role: "seller",
       order: sellerOrder,
@@ -199,7 +205,7 @@ describe("seller x402 coordinator projection runtime", () => {
     const exactAuthorization = authorization();
     const dir = join(dirname(database.databasePath), "x402-seller-settlements");
     const settlementStore = {
-      ...await createFsX402PaywallSettlementStore({ dir }),
+      ...(phaseOneWire ? await build.createFsX402PaywallSettlementStore({ dir }) : {}),
       load: vi.fn(async () => ({
         status: "settled" as const,
         intent: {},
@@ -305,7 +311,7 @@ describe("seller x402 coordinator projection runtime", () => {
       .mockRejectedValueOnce(new Error("fixture authority temporarily unavailable"))
       .mockReturnValueOnce({ paymentPhaseIndex: 2, deliveryPhaseIndex: 2 })
       .mockReturnValue({ paymentPhaseIndex: 2, deliveryPhaseIndex: 3 });
-    const createRuntime = () => createDacsSellerX402RuntimeV1({
+    const createRuntime = (selected = build) => selected.createDacsSellerX402RuntimeV1({
       context,
       workerId: "seller-worker",
       paywall: {
@@ -351,24 +357,6 @@ describe("seller x402 coordinator projection runtime", () => {
       disposition: "authorized",
     });
     expect(capturedSpineOptions).toBeDefined();
-    const save = capturedSpineOptions!.saveOpenOrderReason as X402SellerSpineOptions["saveOpenOrderReason"];
-    expect(save).toBeTypeOf("function");
-    const code = "access-term-passed-while-waiting";
-    for (const observedAt of [200, 300, 100, 200]) {
-      await save!({ jobId: JOB_ID, code, observedAt, reasons: ["request text"] });
-    }
-    const path = join(dir, JOB_ID + "." + code + ".json");
-    const reason = readFileSync(path, "utf8");
-    expect(JSON.parse(reason)).toEqual({
-      jobId: JOB_ID, code, reasons: ["the access term passed while waiting"],
-      firstObservedAt: 100, lastObservedAt: 300,
-    });
-    for (const text of [reason + " ", reason.replace("{", '{"extra":true,'), reason.replace("access term", "term")]) {
-      writeFileSync(path, text);
-      await expect(save!({ jobId: JOB_ID, code, observedAt: 400, reasons: [] })).rejects.toThrow("invalid open order record");
-      expect(readFileSync(path, "utf8")).toBe(text);
-    }
-    writeFileSync(path, reason);
     const deliveryReadyRenderer = (capturedSpineOptions!.deliveryReady as {
       renderResponse(input: unknown): Promise<unknown>;
     }).renderResponse;
@@ -401,8 +389,37 @@ describe("seller x402 coordinator projection runtime", () => {
     });
     expect(runDeliveryReady).toHaveBeenCalledOnce();
     expect(resumeFinalisation).toHaveBeenCalledOnce();
+    if (!phaseOneWire) return;
+
+    const save = capturedSpineOptions!.saveOpenOrderReason as X402SellerSpineOptions["saveOpenOrderReason"];
+    expect(save).toBeTypeOf("function");
+    const code = "access-term-passed-while-waiting";
+    for (const observedAt of [200, 300, 100, 200]) {
+      await save!({ jobId: JOB_ID, code, observedAt, reasons: ["request text"] });
+    }
+    const path = join(dir, JOB_ID + "." + code + ".json");
+    const reason = readFileSync(path, "utf8");
+    expect(JSON.parse(reason)).toEqual({
+      jobId: JOB_ID, code, reasons: ["the access term passed while waiting"],
+      firstObservedAt: 100, lastObservedAt: 300,
+    });
+    for (const text of [reason + " ", reason.replace("{", '{"extra":true,'), reason.replace("access term", "term")]) {
+      writeFileSync(path, text);
+      await expect(save!({ jobId: JOB_ID, code, observedAt: 400, reasons: [] })).rejects.toThrow("invalid open order record");
+      expect(readFileSync(path, "utf8")).toBe(text);
+    }
+    writeFileSync(path, reason);
     Object.assign(settlementStore, { saveOpenOrderReason: false });
     await createRuntime();
     expect(capturedSpineOptions!.saveOpenOrderReason).toBeUndefined();
+    // Without the two-sided profile the store is not asked, and the spine has nothing to report as missing.
+    const ordinaryBuild = await loadBuild(false);
+    const saveReason = vi.fn();
+    Object.assign(settlementStore, { saveOpenOrderReason: saveReason });
+    await createRuntime(ordinaryBuild);
+    const ordinary = capturedSpineOptions!.saveOpenOrderReason as X402SellerSpineOptions["saveOpenOrderReason"];
+    await ordinary!({ jobId: JOB_ID, code, observedAt: 500, reasons: [] });
+    expect(saveReason).not.toHaveBeenCalled();
+    expect(readFileSync(path, "utf8")).toBe(reason);
   });
 });

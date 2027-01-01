@@ -1,11 +1,25 @@
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { canonicalize } from "../../src/canonical/jcs.js";
-import { assertCombiningMarkLimit, assertNewText } from "../../src/canonical/combining.js";
+import { assertCombiningMarkLimit, assertNewText, isNfc, normalizeNfc, tryNormalizeNfc } from "../../src/canonical/combining.js";
 import { listingAddress } from "../../src/canonical/addressing.js";
 import { contentHash, sha256Hex } from "../../src/canonical/hash.js";
 import { ranges } from "../../src/canonical/combiningData.js";
 
+// The build switch: off is an ordinary build, on is a two-sided one.
+const build = vi.hoisted(() => ({ twoSided: false }));
+vi.mock("../../src/wire/revision.js", () => ({ get phaseOneWire() { return build.twoSided; } }));
+afterEach(() => { build.twoSided = false; });
+
 const marks = (count: number) => "\u0300".repeat(count);
+
+it("limits the marks of an identifier only in a two-sided build", () => {
+  const name = "x" + marks(31);
+  expect([normalizeNfc(name), tryNormalizeNfc(name), isNfc(name)]).toEqual([name, name, true]);
+  expect(isNfc("e\u0301")).toBe(false);
+  build.twoSided = true;
+  expect(() => normalizeNfc(name)).toThrow(expect.objectContaining({ code: "canonical.combining_mark_limit" }));
+  expect([tryNormalizeNfc(name), isNfc(name), isNfc("x" + marks(30))]).toEqual([null, false, true]);
+});
 
 const cases: [string, string, string][] = [
   ["simple", marks(30), marks(31)],
@@ -314,10 +328,11 @@ it("waits for owner history matching the complete Listing before repeating a ver
   }
 });
 
-
-
-
-it("refuses a 256 KiB string promptly in a wire response below its byte limit", async () => {
+it.each([
+  ["Phase 1 refuses", true],
+  ["TP-1 reads as in Phase 0", false],
+])("%s a 256 KiB string promptly in a wire response below its byte limit", async (_rule, twoSided) => {
+  build.twoSided = twoSided;
   const { DacsError } = await import("../../src/errors.js");
   const { admitWireResponseBody, DACS_SELLER_HTTP_LIMITS } = await import("../../src/wire/index.js");
   const text = marks(131072);
@@ -328,9 +343,14 @@ it("refuses a 256 KiB string promptly in a wire response below its byte limit", 
   try {
     const read = vi.fn(() => admitWireResponseBody(bytes));
     const start = performance.now();
-    expect(read).toThrow(DacsError);
+    if (twoSided) expect(read).toThrow(DacsError);
+    else expect(read()).toEqual({ note: text });
     expect(performance.now() - start).toBeLessThan(800);
-    expect(read.mock.results[0]?.value).toMatchObject({ code: "canonical.combining_mark_limit" });
+    if (twoSided) {
+      expect(read.mock.results[0]?.value).toMatchObject({
+        code: "response_json_rejected", status: 502, cause: { code: "canonical.combining_mark_limit" },
+      });
+    }
     expect(spy).not.toHaveBeenCalled();
   } finally {
     spy.mockRestore();

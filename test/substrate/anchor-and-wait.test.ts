@@ -1772,6 +1772,11 @@ describe("DemosAdapter.anchorAndWait", () => {
       { value: 1 },
       { timeoutMs: 1_000, pollMs: 1, feeBudget },
     )).rejects.toMatchObject({ code: "demos-write-unresolved" });
+    // Why: the first writer keeps its lease while its write is unresolved, so a second lease needs the end of that process.
+    const owner = adapter["activeWriteLease"]!;
+    await owner.assertCurrent();
+    await owner.release();
+    const { adapter: next } = await makeAdapter({ wallet, maximumFeeOs: 3n });
     const lease = await writeJournal.acquire({ chainIdentity: "test-chain", wallet: wallet.toLowerCase() });
     try {
       expect(lease.snapshot.records).toMatchObject([{
@@ -1780,11 +1785,11 @@ describe("DemosAdapter.anchorAndWait", () => {
           budgetId: feeBudget.budgetId, maximumPerWriteFeeOs: "3", maximumTotalFeeOs: "3", reservedFeeOs: "3",
         },
       }]);
-      adapter["activeWriteLease"] = lease;
-      expect(() => adapter["reserveAggregateFeeBudget"](feeBudget, 1n))
+      next["activeWriteLease"] = lease;
+      expect(() => next["reserveAggregateFeeBudget"](feeBudget, 1n))
         .toThrow(/aggregate confirmed fee exceeds purchase budget/);
     } finally {
-      adapter["activeWriteLease"] = undefined;
+      next["activeWriteLease"] = undefined;
       await lease.release();
     }
     expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
@@ -2962,11 +2967,15 @@ describe("DemosAdapter storage write failed row verification", () => {
     expect(next.receipt.state).not.toBe("failed");
     expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
 
-    raw.nodeCall.mockResolvedValue(laterStatus);
-    raw.getTxByHash.mockImplementation(async (hash: string) => ({ ...(await rowOf(hash)), status: rowStatus }));
+    // Why: the writer keeps its lease and its own rechecks, so this recheck needs the end of that process before the row appears.
+    const owner = adapter["activeWriteLease"]!;
+    await owner.assertCurrent();
+    await owner.release();
     const lease = await writeJournal.acquire({ chainIdentity: "test-chain", wallet: wallet.toLowerCase() });
     try {
       expect(lease.snapshot.records).toMatchObject([{ txRef, stage: "broadcast-intent" }]);
+      raw.nodeCall.mockResolvedValue(laterStatus);
+      raw.getTxByHash.mockImplementation(async (hash: string) => ({ ...(await rowOf(hash)), status: rowStatus }));
       const recovery = adapter.reconcileWalletJournal(lease, 1_000, { pollMs: 1, requireNonceVisibility: false });
       if (rowStatus === "failed") await expect(recovery).rejects.toMatchObject({ code: "demos-write-unresolved" });
       else await recovery;

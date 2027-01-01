@@ -226,6 +226,7 @@ const CHECK_UNCLEAR: ReadonlySet<string> = new Set(["check-unclear", "seller-che
 const SELLER_PAYMENT_CAUSES: ReadonlySet<string> = new Set([
   "payment_belongs_to_another_order",
   "demos-transfer-party-or-identity-mismatch",
+  "demos-transfer-payee-mismatch",
 ]);
 const PAYMENT_INTAKE_CAUSES: ReadonlySet<string> = new Set([
   "agreement-listing-conformance-failed",

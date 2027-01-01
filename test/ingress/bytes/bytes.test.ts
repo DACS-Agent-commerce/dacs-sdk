@@ -333,6 +333,7 @@ describe("without Node modules", () => {
     for (const file of ["combining.ts", "combiningData.ts", "retainedNfc.ts"]) {
       expect(seen.delete(new URL("../../../src/canonical/" + file, import.meta.url).href)).toBe(true);
     }
+    expect(seen.delete(new URL("../../../src/wire/revision.ts", import.meta.url).href)).toBe(true);
     expect(seen.size).toBe(15);
   });
 });

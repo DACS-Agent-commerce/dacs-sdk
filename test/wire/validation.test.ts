@@ -1,11 +1,17 @@
 import * as wireValidate from "../../src/wire/validate.js";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { canonicalize } from "../../src/canonical/jcs.js";
+import { RawJsonAdmissionError } from "../../src/canonical/rawJson.js";
 import { ed25519Sign, privateKeyFromSeed, publicKeyFromSeed, rawPublicKey } from "../../src/crypto/ed25519.js";
 import { DacsError, faultCategory } from "../../src/errors.js";
 import * as wire from "../../src/wire/index.js";
+
+// The build switch: off is an ordinary build, on is a two-sided one.
+const build = vi.hoisted(() => ({ twoSided: false }));
+vi.mock("../../src/wire/revision.js", () => ({ get phaseOneWire() { return build.twoSided; } }));
+afterEach(() => { build.twoSided = false; });
 
 interface RawVector {
   name: string;
@@ -37,6 +43,11 @@ describe("wire CF-5 admission", () => {
       if (vector.expected === "reject") {
         expect(refusal(() => admit(bytes))).toMatchObject({
           code: "bad_json", status: 400, detail: vector.expectedErrorCode,
+          cause: { name: "RawJsonAdmissionError", code: vector.expectedErrorCode },
+        });
+        build.twoSided = true;
+        expect(refusal(() => admit(bytes))).toMatchObject({
+          code: "bad_json", status: 400, detail: vector.expectedErrorCode,
           cause: { code: vector.expectedErrorCode, cause: "invalid", effect: "none", next: "stop" },
         });
       } else {
@@ -49,6 +60,39 @@ describe("wire CF-5 admission", () => {
     const wrapped = Buffer.from("xnullx");
     expect(admit(wrapped.subarray(1, 5), 4)).toBeNull();
     expect(refusal(() => admit(wrapped.subarray(1, 5), 3))).toMatchObject({ detail: "BYTE-LIMIT-EXCEEDED" });
+  });
+
+  it("preserves the admission stage and original error", () => {
+    const error = refusal(() => admit(Buffer.from('{"x":1,"x":2}')));
+    expect(error.cause).toBeInstanceOf(RawJsonAdmissionError);
+    expect(error.cause).toMatchObject({ stage: "profile", code: "DUPLICATE-MEMBER" });
+  });
+
+  it("limits combining marks and the byte budget only in a two-sided build", () => {
+    const text = Buffer.from(JSON.stringify({ ["a" + "\u0315".repeat(31)]: "a" + "\u0315".repeat(31) }));
+    expect(admit(text, 2_000_000)).toEqual(JSON.parse(text.toString()));
+    build.twoSided = true;
+    expect(refusal(() => admit(text))).toMatchObject({ cause: { code: "canonical.combining_mark_limit" } });
+    expect(() => admit(text, 2_000_000)).toThrow(TypeError);
+  });
+
+  describe("in a two-sided build", () => {
+  beforeEach(() => { build.twoSided = true; });
+  it.each([
+    ["wire_json_rejected", 401], ["explicit_resume_invalid", 401], ["bad_json", 400], ["response_json_rejected", 502],
+    ["discovery_json_rejected", 502], ["wire_artifact_rejected", 500], ["peer_delegation_invalid", 401],
+  ] as const)("refuses 31 combining marks in a row as %s with status %i", (code, status) => {
+    const text = (count: number) => Buffer.from(JSON.stringify({ list: [{ note: "a" + "\u0315".repeat(count) }] }));
+    expect(refusal(() => wire.admitWireJson(text(31), 65_536, code, status)))
+      .toMatchObject({ code, status, cause: { code: "canonical.combining_mark_limit" } });
+    expect(wire.admitWireJson(text(30), 65_536, code, status)).toEqual(JSON.parse(text(30).toString()));
+  });
+
+  it("applies the combining mark limit to member names at every level", () => {
+    const named = (count: number) => Buffer.from(JSON.stringify({ list: [{ ["a" + "\u0315".repeat(count)]: "ok" }] }));
+    expect(refusal(() => admit(named(31)))).toMatchObject({ code: "bad_json", status: 400, cause: { code: "canonical.combining_mark_limit" } });
+    expect(admit(named(30))).toEqual(JSON.parse(named(30).toString()));
+  });
   });
 
   it("only byte admission can grant the recursively frozen admission marker", () => {

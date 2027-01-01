@@ -10,10 +10,14 @@ vi.mock("node:child_process", async (original) => ({ ...await original<typeof im
 import * as child from "node:child_process";
 import { qualifyJournalRestart } from "../../src/wire/journalRestart.js";
 
+// The build switch: off is an ordinary build, on is a two-sided one.
+const build = vi.hoisted(() => ({ twoSided: false }));
+vi.mock("../../src/wire/revision.js", () => ({ get phaseOneWire() { return build.twoSided; } }));
+
 const directories: string[] = [];
 const directory = () => { const path = mkdtempSync(join(tmpdir(), "dacs-restart-")); directories.push(path); return path; };
 const refused = expect.objectContaining({ code: "seller_replay_guard_invalid", status: 500, detail: "RESTART-NOT-QUALIFIED" });
-afterEach(() => { vi.restoreAllMocks(); for (const path of directories.splice(0)) rmSync(path, { recursive: true, force: true }); });
+afterEach(() => { build.twoSided = false; vi.restoreAllMocks(); for (const path of directories.splice(0)) rmSync(path, { recursive: true, force: true }); });
 
 it("qualifies only after the publisher exits and a separate process checks the publication once", () => {
   const path = directory(), actual = child.spawnSync, phases: string[] = [];
@@ -31,7 +35,8 @@ it("qualifies only after the publisher exits and a separate process checks the p
   expect(phases).toEqual(["publish", "verify", "publish", "verify"]);
 });
 
-it("does not hand the host's NODE_OPTIONS to the probe", () => {
+it.each([false, true])("keeps the host's NODE_OPTIONS out of the probe (twoSided=%s)", (twoSided) => {
+  build.twoSided = twoSided;
   const path = directory(), actual = child.spawnSync, before = process.env.NODE_OPTIONS;
   const spawned = vi.spyOn(child, "spawnSync").mockImplementation((...args: Parameters<typeof child.spawnSync>) => actual(...args));
   // An option that ends every Node process that reads it.

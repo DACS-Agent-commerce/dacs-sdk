@@ -1,3 +1,4 @@
+import "../wire/private/revision.js";
 import {
   generateKeyPairSync,
   sign as ed25519Sign,

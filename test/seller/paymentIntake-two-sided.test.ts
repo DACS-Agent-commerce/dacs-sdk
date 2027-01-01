@@ -10,7 +10,6 @@ import {
   canonicalSellerSettlementId,
   createInMemorySellerReceiptStore,
   isValidSellerReceiptClaim,
-  isSellerFulfilmentHandoff,
   observePayDemTransferCore,
   sellerFulfilmentCandidateHash,
   sellerFulfilmentAuditSourceHash,
@@ -30,6 +29,7 @@ import {
   type SellerSupportedRailDefinition,
   type X402TransferObservation,
 } from "../../src/seller/index.js";
+import { nativeSendEdits } from "../support/payDemEdits.js";
 import { getNetworkInfo, payDemSigner } from "../support/payDemSigner.js";
 
 const BUYER_DEMOS = `did:demos:agent:${"aa".repeat(32)}`;
@@ -1024,6 +1024,7 @@ describe("verifySellerPaymentIntake", () => {
       from_ed25519_address: buyer.address,
       to: "bb".repeat(32),
       amount: projectedAmount,
+      gcr_edits: nativeSendEdits({ payer: buyer.address, payee: "bb".repeat(32), amount: String(sendAmount) }),
       data: ["native", { nativeOperation: "send", args: ["bb".repeat(32), sendAmount] }],
     });
     ctx.input.receipt = { kind: "pay-dem", txHash: `0x${payment.hash}` };
@@ -1695,15 +1696,24 @@ describe("verifySellerPaymentIntake", () => {
     expect(requestedVersion).toBe(7);
   });
 
-  it("rejects a transaction included before commitment even if finalized later", async () => {
+  it("rejects an unbound transaction included before commitment even if finalized later", async () => {
     const ctx = makeContext("pay-x402");
     if (ctx.x402Observation.status !== "finalized") throw new Error("fixture");
     ctx.x402Observation.includedAt = 500;
     ctx.x402Observation.finalityObservedAt = 5_000;
+    // An established binding ties the payment to its order without the clocks of two chains.
+    const bound = structuredClone(ctx.x402Observation);
+    ctx.x402Observation.sessionBinding = { kind: "absent" };
 
     await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toMatchObject({
       disposition: "rejected",
       reason: "payment-before-finalized-commitment",
+    });
+
+    ctx.x402Observation = bound;
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toMatchObject({
+      disposition: "verified",
+      sessionBinding: "established",
     });
   });
 

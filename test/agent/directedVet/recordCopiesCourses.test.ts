@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { keepCopy, otherSide, UNPROVEN_LIMIT, type CopyList } from "../../../src/agent/directedVet/recordCopies.js";
+import { isAnchorReceipt } from "../../../src/artifacts/validators.js";
 import { contentHash } from "../../../src/canonical/index.js";
 import { DIRECTIONS } from "../../../src/identity/presentationContract.js";
 import { OTHER_JOB } from "../../identity/presentationCases.js";
@@ -211,7 +212,9 @@ describe.each(DIRECTIONS)("concurrent arrivals and a restart, %s", (direction) =
     const next = numbersFrom(SEED + stop);
     const base = world.receiptOf(first.record, world.question, { finalityProfile: "" });
     const minimum = Buffer.byteLength(JSON.stringify(base));
-    const sizes = [minimum, minimum + Math.floor(next() * 120_000), 129_987, 129_988, 129_989, 262_144, 262_145];
+    // A receipt without a finality profile is not a receipt, so the smallest one is a byte longer.
+    expect(isAnchorReceipt(base)).toBe(false);
+    const sizes = [minimum + 1, minimum + 1 + Math.floor(next() * 120_000), 129_987, 129_988, 129_989, 262_144, 262_145];
     for (const from of ["evaluator", "chain"] as const) {
       for (const bytes of sizes) {
         const model = new CopiesModel();

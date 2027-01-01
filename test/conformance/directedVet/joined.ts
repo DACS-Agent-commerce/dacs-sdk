@@ -174,7 +174,7 @@ function writer(run: Run, direction: Direction, evaluation: Evaluation) {
           }
           // The table supplies an already completed Vet result, including decisions for
           // which its illustrative CVRs have no recipe or VerifyResult attachments.
-          rows.update<OwnRecordRow>(key, previous => {
+          await rows.update<OwnRecordRow>(key, previous => {
             if (previous) throw new Error("second decision");
             count.checks++;
             mark = "vet-signature-" + sha256Hex(signedBytes(separator, contentHash({ ...body })));
@@ -355,7 +355,9 @@ export const joined: Vet = async (run, records) => {
       // cannot reproduce LEI verification. Require the exact signed fixture and
       // its original bindings before supplying the fixture's check verdict.
       const digest = contentHash({ ...copy.signed });
-      const candidate = offered.find(({ record }) => record && contentHash({ ...record }) === digest)?.record;
+      // The hash leaves out the signature: a stranger can have signed the same text.
+      const candidate = offered.find(({ record }) => record && contentHash({ ...record }) === digest &&
+        same(record.signature.signer, evaluation.evaluator))?.record;
       if (!candidate || candidate.requirementHash !== evaluation.requirement ||
           candidate.bundleHash !== identityBundleHash(shown[direction].bundle) ||
           candidate.evaluatedParty !== evaluation.subject || !same(candidate.signature.signer, evaluation.evaluator)) {

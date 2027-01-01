@@ -820,6 +820,7 @@ describe("demosSource", () => {
       [503, '{"error":"busy"}'],
       [503, '{"error":"node_not_synced"}'],
       [404, '{"error":"not_found"}'],
+      [200, segmentReplyJson(10, 9, 9)],
       [500, '{"error":"content_unrecoverable"}'],
       [400, '{"error":"invalid_range"}'],
       [400, '{"error":"range_too_large"}'],

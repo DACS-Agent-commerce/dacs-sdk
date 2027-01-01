@@ -10,7 +10,8 @@ export const fixtureBinder = (wire: typeof WireModule) => (options: Options): Pr
   const record = descriptors.record?.value;
   const field = (key: string) => record && typeof record === "object" && !types.isProxy(record) ? Object.getOwnPropertyDescriptor(record, key)?.value : undefined;
   const profile = { id: wire.TP1_PROFILE_ID, revision: wire.TP1_PROFILE_REVISION, base: wire.TP1_BASE_REVISION,
-    chainIdentity: field("chainIdentity"), pinVersion: field("pinVersion") };
+    chainIdentity: field("chainIdentity"), pinVersion: field("pinVersion"),
+    ...(wire.TP1_PROFILE_REVISION === "TP-1" ? {} : { recordWrites: (wire.TESTNET_PROFILE_TP1 as { recordWrites?: string }).recordWrites }) };
   const readAuthority: WireModule.Tp1AuthorityReader = (scope) => ({
     local: { ...scope.local }, chainIdentity: profile.chainIdentity, provenance: "test-only-independent-authority/v1",
     sessionId: scope.sessionId, participants: scope.participants.map((claim) => ({ claim, profile, modules: wire.TESTNET_PROFILE_TP1.tuple })),

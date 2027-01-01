@@ -199,7 +199,7 @@ describe("dacs bin", () => {
       stderr: (chunk) => {
         stderr += chunk;
       },
-    });
+    }, { profile: {} });
 
     expect(code).toBe(2);
     expect(stderr).toContain("unknown option");
@@ -248,8 +248,7 @@ describe("dacs bin", () => {
     });
 
     expect(code).toBe(2);
-    expect(stderr).toContain("--wallet-secret-env variable is not set");
-    expect(stderr).not.toContain("DACS_DOCTOR_MISSING");
+    expect(stderr).toContain("DACS_DOCTOR_MISSING is not set");
   });
 
   it("returns usage error for missing RPC env", async () => {
@@ -260,6 +259,33 @@ describe("dacs bin", () => {
         stderr += chunk;
       },
     });
+
+    expect(code).toBe(2);
+    expect(stderr).toContain("DACS_RPC_MISSING is not set");
+  });
+
+  it("returns usage error for missing secret env with a profile", async () => {
+    let stderr = "";
+    const code = await runCli(["doctor", "--offline", "--wallet-secret-env", "DACS_DOCTOR_MISSING"], {
+      stdout: () => {},
+      stderr: (chunk) => {
+        stderr += chunk;
+      },
+    }, { profile: {} });
+
+    expect(code).toBe(2);
+    expect(stderr).toContain("--wallet-secret-env variable is not set");
+    expect(stderr).not.toContain("DACS_DOCTOR_MISSING");
+  });
+
+  it("returns usage error for missing RPC env with a profile", async () => {
+    let stderr = "";
+    const code = await runCli(["doctor", "--rpc-env", "DACS_RPC_MISSING"], {
+      stdout: () => {},
+      stderr: (chunk) => {
+        stderr += chunk;
+      },
+    }, { profile: {} });
 
     expect(code).toBe(2);
     expect(stderr).toContain("--rpc-env variable is not set");
@@ -279,7 +305,7 @@ describe("dacs bin", () => {
         stderr: (chunk) => {
           stderr += chunk;
         },
-      });
+      }, { profile: {} });
       expect(code).toBe(2);
       expect(stderr).toContain(expected);
       expect(stderr).not.toContain(path);

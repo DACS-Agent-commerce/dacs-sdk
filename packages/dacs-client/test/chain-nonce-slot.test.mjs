@@ -176,6 +176,18 @@ test('nonce slot: a failed row at the slot is never proof', async () => {
   assert.deepEqual(await read([tx(9), tx(7, { status: 'failed' }), tx(6)]), unknown);
 });
 
+test('nonce slot: a caller that asks for failed rows is given the one own failed row, and only where no confirmed row stands', async () => {
+  const options = { failed: true }, failed = tx(7, { status: 'failed' });
+  assert.deepEqual(await read([tx(9), failed, tx(6)], 7, options), { status: 'failed', hash: failed.hash });
+  assert.deepEqual(await read([tx(9), failed, tx(7), tx(6)], 7, options), found(tx(7)), 'the confirmed row wins');
+  assert.deepEqual(await read([tx(9), failed, { ...failed, hash: 'b'.repeat(64) }, tx(6)], 7, options), unknown, 'two failed rows');
+  for (const row of [tx(8, { status: 'failed' }), { ...failed, hash: ' ' }, { ...failed, content: null }, { ...failed, blockNumber: undefined }, withContent(failed, { nonce: '07' }),
+    tx(7, { signer: OTHER, status: 'failed' }), tx(7, { signer: ALT, payer: WALLET, status: 'failed' }), unreadablePayer(7, 'failed')]) {
+    assert.deepEqual(await read([tx(9), row, tx(6)], 7, options), unknown, JSON.stringify(row));
+  }
+  assert.deepEqual(await read([tx(9), failed, { ...tx(7), status: 'pending' }, tx(6)], 7, options), unknown, 'an unreadable row beside it');
+});
+
 // Live shapes (testnet, 2026-10-31): the page is ordered by signed timestamp, not nonce, so the two orders can disagree.
 test('nonce slot: own rows not newest first by nonce make the slot unknown', async () => {
   for (const history of [[tx(6), tx(7), tx(9)], [tx(9), tx(6), tx(7)], [tx(8), tx(9), tx(7)]]) assert.deepEqual(await read(history), unknown, JSON.stringify(history.map((row) => row.content.nonce)));

@@ -6,7 +6,7 @@ const digest = value => sha256Hex(canonicalize(value));
 
 /** Reads the current purchase, approval and withdrawal together on the buyer's connection. */
 export function fixtureApproval({ db, binding, control = { calls: [] }, approvedAt = null }) {
-  db.exec('CREATE TABLE IF NOT EXISTS approval_withdrawals(operation_id TEXT PRIMARY KEY REFERENCES operations(id), withdrawn_at TEXT NOT NULL)');
+  db.exec('CREATE TEMP TABLE IF NOT EXISTS approval_withdrawals(operation_id TEXT PRIMARY KEY, withdrawn_at TEXT NOT NULL)');
   const lookup = db.prepare(`SELECT o.*, w.withdrawn_at, a.approved_at FROM operations o
     LEFT JOIN approval_withdrawals w ON w.operation_id=o.id
     LEFT JOIN approvals a ON a.operation_id=o.id AND a.terms_hash=o.terms_hash

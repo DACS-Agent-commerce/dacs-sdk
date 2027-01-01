@@ -1,3 +1,4 @@
+import "../wire/private/revision.js";
 import { describe, expect, test, vi } from "vitest";
 import { RUNS } from "../ingress/signing/signer-runs.js";
 import * as signing from "../../src/ingress/v1/signing/record-signing-bytes.js";
@@ -12,7 +13,7 @@ import {
   verifyComponentSignature,
 } from "../../src/artifacts/signatures.js";
 import type { ListingDraft } from "../../src/artifacts/types.js";
-import { isListing, readListingArtifact } from "../../src/artifacts/validators.js";
+import { hasListingDraftShape, isListing, isListingDraft, readListingArtifact } from "../../src/artifacts/validators.js";
 import {
   canonicalize,
   contentHash,
@@ -1252,6 +1253,32 @@ describe("publishListingCore (§6.3.4 versioned + write-once — #29/#46)", () =
     );
     expect(calls).toEqual({ sign: 0, scan: 0, rail: 0 });
     expect(deps.stats.creates).toBe(0);
+  });
+
+  test("a value without a canonical form is no Listing draft, whatever its size", () => {
+    for (const length of [0, 20_000]) {
+      const draft = listing({ futureOptionalMetadata: "\ud800" + "x".repeat(length) });
+      expect(hasListingDraftShape(draft)).toBe(true);
+      expect(isListingDraft(draft)).toBe(false);
+    }
+    expect([16_384, 16_385].map((bytes) => isListingDraft(draftOf(bytes)))).toEqual([true, false]);
+  });
+
+  test("a repeat of version 2 after an oversized version 1 writes nothing new, and other content is refused", async () => {
+    const { deps, calls } = countingDeps();
+    await publishListingCore(listing(), deps);
+    const [address] = [...deps.store.keys()];
+    deps.store.set(address!, { ...deps.store.get(address!)!, futureOptionalMetadata: "x".repeat(17_000) });
+    const second = listing({ listingVersion: 2 });
+    const { ref, listingPin } = await publishListingCore(second, deps);
+    expect(await publishListingCore(second, deps)).toMatchObject({ ref, listingPin });
+    expect(deps.stats.creates).toBe(2);
+    await expect(publishListingCore(listing({ listingVersion: 2, description: "other" }), deps)).rejects.toThrow(/different/);
+    // The oversized version itself stays closed.
+    const signed = calls.sign;
+    await expect(publishListingCore(listing(), deps)).rejects.toThrow(/not a readable signed Listing/);
+    expect(calls.sign).toBe(signed);
+    expect(deps.stats.creates).toBe(2);
   });
 
   test("names the shape of an oversized value that is no Listing draft", async () => {

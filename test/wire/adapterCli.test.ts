@@ -41,13 +41,13 @@ it("generates a signed revision adaptation and refuses a repeat without changing
   }
   const undo = (value: unknown): unknown => typeof value === "string" ? restore.get(value) ?? value
     : Array.isArray(value) ? value.map(undo) : value && typeof value === "object"
-      ? Object.fromEntries(Object.entries(value).filter(([key]) => key !== "revision" && (!phaseOneWire || key !== "modules")).map(([key, v]) => [key, key === "requestHash" ? null : undo(v)])) : value;
+      ? Object.fromEntries(Object.entries(value).filter(([key]) => key !== "revision" && (!phaseOneWire || (key !== "modules" && key !== "recordWrites"))).map(([key, v]) => [key, key === "requestHash" ? null : undo(v)])) : value;
   const verify = (payload: unknown, signature: unknown, claim: string, domain: string, fixed = false) => {
     expect(verifyEd25519(Buffer.from(fixed ? "x" : domain + canonicalize(payload)), envelopeSignatureBytes(signature), claim.slice(-64))).toBe(true);
   };
   const header = (text: string, oldText: string, signer: string, fixed = false) => {
     const envelope = decode(text), old = decode(oldText), payload = captureRecord(envelope.payload);
-    if (phaseOneWire) expect(captureRecord(payload.profile)).toMatchObject({ revision: TESTNET_PROFILE_TP1.revision, modules: TESTNET_PROFILE_TP1.tuple });
+    if (phaseOneWire) expect(captureRecord(payload.profile)).toMatchObject({ revision: TESTNET_PROFILE_TP1.revision, modules: TESTNET_PROFILE_TP1.tuple, recordWrites: TESTNET_PROFILE_TP1.recordWrites });
     else expect(captureRecord(payload.profile).revision).toBe("TP-1");
     expect(undo(payload)).toEqual(undo(old.payload));
     const domain = payload.kind === "response" ? domains.response : domains.request;

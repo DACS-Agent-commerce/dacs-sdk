@@ -1,3 +1,4 @@
+import { TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
@@ -32,7 +33,7 @@ const savedSession = (directory, job) => JSON.parse(retainedRows(directory).jobs
 const SENT_AND_UNREAD = 'its payment evidence is sent and unread';
 // Payment claims cut off with work left over: what stays unfinished, the lifecycle readings and
 // restarts to cover, and the fault that leaves it so.
-const UNFINISHED_PAYMENTS = [
+const unfinishedPayments = (twoSided) => [
   ['its payment evidence is unsigned', ['finalised'], [false, true], async (w, first, claim) => {
     w.faults.signCreate.push('throw');
     assert.equal((await claim()).status, 'held');
@@ -41,9 +42,10 @@ const UNFINISHED_PAYMENTS = [
   [SENT_AND_UNREAD,['aborted-by-other', 'finalised'], [false, true], async (w, first, claim) => {
     w.faults.broadcast.push('drop');
     const held = await claim();
-    assert.deepEqual([held.status, held.readback], ['held', 'indeterminate'], JSON.stringify(held));
+    if (twoSided) assert.deepEqual([held.status, held.reason], ['held', 'payment_evidence_pending'], JSON.stringify(held));
+    else assert.deepEqual([held.status, held.readback], ['held', 'indeterminate'], JSON.stringify(held));
     const session = savedSession(w.dataDirectory, first.jobId);
-    assert.deepEqual([session.stage, session.nativeEvidenceWork.anchorOutcome], ['native-payment-evidence-held', 'sent']);
+    assert.deepEqual([session.stage, session.nativeEvidenceWork.anchorOutcome], [twoSided ? 'delivery-ready' : 'native-payment-evidence-held', 'sent']);
   }],
   ['its verified payment has no evidence yet', ['aborted-by-other'], [true], async (w, first, claim) => {
     w.faults.sign.push('throw-evidence');
@@ -58,11 +60,14 @@ const UNFINISHED_PAYMENTS = [
   }],
   ['its delivery is unsubmitted', ['finalised'], [true], async (w, first, claim) => {
     w.faults.deliverySubmit.push('fail');
-    assert.equal((await claim()).error, 'seller_unavailable');
+    const answer = await claim();
+    if (twoSided) assert.deepEqual([answer.status, answer.delivery?.status], ['payment-evidenced', 'held'], answer.delivery?.reason);
+    else assert.equal(answer.error, 'seller_unavailable');
   }],
 ];
 
-export function hostJobCapacityTests(world) {
+export function hostJobCapacityTests(world, { twoSided = TP1_PROFILE_REVISION !== 'TP-1' } = {}) {
+  const UNFINISHED_PAYMENTS = unfinishedPayments(twoSided);
   for (const restart of [false, true]) test(`the shipped host admits a new job after paid work retires (restart=${restart})`, async t => {
     const ended = new Set();
     const w = await world(t, { maxJobs: 1, deliveryEvidenceEnabled: true,

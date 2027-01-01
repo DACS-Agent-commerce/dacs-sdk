@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import {
   canonicalize,
@@ -99,8 +99,9 @@ function listing(): Listing {
   };
 }
 
-function draft() {
+function draft(payeeBound = false) {
   const value = listing();
+  if (payeeBound) value.pipeline[1] = { kind: "commit-payee-bound-agreement" };
   return deriveFixedPriceAgreement({
     jobId: JOB_ID,
     verifiedListing: {
@@ -115,6 +116,7 @@ function draft() {
     buyer: { identityBundle: identity(BUYER), vetRecordRef: vetRef("buyer") },
     seller: { identityBundle: identity(SELLER), vetRecordRef: vetRef("seller") },
     selectedRail: rail,
+    ...(payeeBound && { payoutBindings: [{ phaseIndex: 2, railId: rail.railId, payeeAddress: "test-payee" }] }),
     generatedAt: NOW,
   });
 }
@@ -162,7 +164,23 @@ async function contributions() {
   };
 }
 
+const revision = vi.hoisted(() => ({ phaseOneWire: false }));
+vi.mock("../../src/wire/revision.js", () => revision);
+
 describe("role-owned fixed-price agreement exchange", () => {
+  test("payee-bound drafts keep the original hash outside Phase 1", () => {
+    const input = draft(true);
+    input.terms.additionalTerms = { note: "x".repeat(1_048_576) };
+    const plan = createFixedPriceAgreementSigningPlan(input);
+    expect(plan.agreementHash).toBe(contentHash({ ...input }));
+    revision.phaseOneWire = true;
+    try {
+      expect(() => createFixedPriceAgreementSigningPlan(input)).toThrow(/agreement draft cannot be signed/);
+    } finally {
+      revision.phaseOneWire = false;
+    }
+  });
+
   test("independent buyer and seller contributions assemble one verified agreement", async () => {
     const { plan, buyer, seller } = await contributions();
     const agreement = await finalizeFixedPriceAgreementContributions(

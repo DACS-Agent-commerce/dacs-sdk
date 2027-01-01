@@ -13,6 +13,9 @@ import {
 } from "../../src/agent/verifySettlementEvidence.js";
 import { ed25519Verify, publicKeyFromRaw } from "../../src/crypto/index.js";
 
+const revision = vi.hoisted(() => ({ phaseOneWire: false }));
+vi.mock("../../src/wire/revision.js", () => revision);
+
 const CONF = join(
   dirname(fileURLToPath(import.meta.url)),
   "../../vendor/DACS-Standard/conformance",
@@ -470,16 +473,18 @@ describe.skipIf(!haveVectors)("verifySettlementEvidence — settlement decision 
   });
 
   // Key-dependent verdicts (error / indeterminate / signature-fail).
-  test("malformed evidence stops before key resolution and signature verification", async () => {
+  test.each([false, true])("malformed evidence and signature callbacks with phaseOneWire=%s", async (active) => {
+    revision.phaseOneWire = active;
     const ev = payment();
     ev.phaseIndex = 0;
     const resolvePublicKey = vi.fn(async () => new Uint8Array(32));
     const verify = vi.fn(() => { throw new Error("verifier unavailable"); });
     const result = await verifySettlementEvidence(ev, paymentAuthenticatedContext(), { resolvePublicKey, verify });
-    expect(result.decision).toBe("fail");
-    expect(result.reasons).toContain("evidence has no bytes that a signature could cover");
-    expect(resolvePublicKey).not.toHaveBeenCalled();
-    expect(verify).not.toHaveBeenCalled();
+    revision.phaseOneWire = false;
+    expect(result.decision).toBe(active ? "fail" : "error");
+    expect(result.reasons.includes("evidence has no bytes that a signature could cover")).toBe(active);
+    expect(resolvePublicKey).toHaveBeenCalledTimes(active ? 0 : 1);
+    expect(verify).toHaveBeenCalledTimes(active ? 0 : 1);
   });
 
   test("unresolvableKey → indeterminate", async () => {

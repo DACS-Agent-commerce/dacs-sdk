@@ -16,6 +16,7 @@ const READS = {
   observeTransfer: { args: [HASH], request: 'getTransactionStatus', signal: true },
   getTransaction: { args: [HASH], request: 'getTxByHash', signal: true },
   findTransferAtNonce: { args: [WALLET, 7], request: 'getTransactionHistory', signal: true },
+  getIdentities: { args: [WALLET], request: 'getIdentities' },
 };
 const requestOf = ({ message, path }) => (path ? `GET ${path}` : message);
 const settle = (promise) => promise.then((value) => ({ value }), (error) => ({ error }));

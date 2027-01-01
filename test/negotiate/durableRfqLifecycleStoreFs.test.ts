@@ -35,6 +35,10 @@ import {
 import type { NegotiationSignature } from "../../src/negotiate/index.js";
 import { channelSigner, party } from "../support/negotiationTalk.js";
 
+// The build switch: off is an ordinary build, on is a two-sided one.
+const build = vi.hoisted(() => ({ twoSided: false }));
+vi.mock("../../src/wire/revision.js", () => ({ get phaseOneWire() { return build.twoSided; } }));
+
 const NOW = 1_780_000_000_000;
 const JOB_ID = "01J8ME0SXKQ4T9V2RC5HJ6WX7E";
 const buyerAgent = party(61);
@@ -77,6 +81,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 });
 
 afterEach(async () => {
+  build.twoSided = false;
   lockHook.path = "";
   lockHook.lockAttempts = 0;
   lockHook.afterStaleUnlink = undefined;
@@ -383,13 +388,14 @@ describe("keyed durable RFQ filesystem store", () => {
     120_000,
   );
 
-  boundaryTest(
-    "record size boundary: saves an oversized transport rejection with the fixed sentence",
-    async () => {
+  boundaryTest.each([true, false])(
+    "record size boundary: saves an oversized transport rejection with the fixed sentence only when two-sided: %s",
+    async (twoSided) => {
+      build.twoSided = twoSided;
       const parent = await root();
       const dir = join(parent, "oversized-transport-rejection");
       const integrityKey = randomBytes(32);
-      const rejectionReason = "x".repeat(MAX_RECORD_BYTES);
+      const rejectionReason = "x".repeat(twoSided ? MAX_RECORD_BYTES : MAX_RECORD_BYTES / 2);
       const publish = vi.fn(async () => ({
         disposition: "rejected" as const,
         reason: rejectionReason,
@@ -408,13 +414,13 @@ describe("keyed durable RFQ filesystem store", () => {
       const client = createDurableRfqLifecycleClient(clientOptions(store, transport));
       await expect(client.open(openInput())).resolves.toMatchObject({ status: "ready" });
 
-      const fixedReason =
-        "The transport reported that delivery was refused. Nothing was bought or paid.";
+      const fixedReason = "The transport reported that delivery was refused. Nothing was bought or paid.";
       const answer = await client.sendOffer(JOB_ID, {
         rfqProposalVersion: "1",
         price: { amount: "9", currency: "DEM" },
       });
-      expect(answer).toMatchObject({ status: "rejected", reason: fixedReason });
+      if (twoSided) expect(answer).toMatchObject({ status: "rejected", reason: fixedReason });
+      else expect(answer).toEqual({ status: "indeterminate", reason: "RFQ filesystem CAS failed" });
       expect(publish).toHaveBeenCalledTimes(1);
       expect(JSON.stringify(answer)).not.toContain(rejectionReason);
 
@@ -423,11 +429,15 @@ describe("keyed durable RFQ filesystem store", () => {
       if (loaded.status !== "ok") return;
       expect(loaded.record.failure).toBeUndefined();
       expect(loaded.record.outbox).toHaveLength(1);
-      expect(loaded.record.outbox[0]).toMatchObject({
-        state: "rejected",
-        attempts: 1,
-        reason: fixedReason,
-      });
+      if (twoSided) {
+        expect(loaded.record.outbox[0]).toMatchObject({
+          state: "rejected",
+          attempts: 1,
+          reason: fixedReason,
+        });
+      } else {
+        expect(loaded.record.outbox[0]).toMatchObject({ state: "pending", attempts: 0 });
+      }
       expect(JSON.stringify(loaded.record)).not.toContain(rejectionReason);
     },
     60_000,
@@ -998,7 +1008,8 @@ async function writeStaleLockFile(
 }
 
 describe("stale lock reclaim at the lock deadline", () => {
-  test("succeeds with one immediate retry after reclaiming a stale lock past the deadline", async () => {
+  test.each([false, true])("retries once after reclaiming a stale lock past the deadline only when two-sided: %s", async (twoSided) => {
+    build.twoSided = twoSided;
     const dir = join(await root(), "buyer-rfq");
     const store = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
       dir,
@@ -1017,11 +1028,11 @@ describe("stale lock reclaim at the lock deadline", () => {
     lockHook.lockAttempts = 0;
     lockHook.afterStaleUnlink = async () => { now += 200; };
     try {
-      await expect(
-        createDurableRfqLifecycleClient(clientOptions(store, ackTransport)).open(openInput()),
-      ).resolves.toMatchObject({ status: "ready" });
-      await expect(store.load("buyer", JOB_ID)).resolves.toMatchObject({ status: "ok" });
-      expect(lockHook.lockAttempts).toBe(2);
+      const opened = await createDurableRfqLifecycleClient(clientOptions(store, ackTransport)).open(openInput());
+      if (twoSided) expect(opened).toMatchObject({ status: "ready" });
+      else expect(opened).toEqual(LOCK_TIMEOUT_RESULT);
+      await expect(store.load("buyer", JOB_ID)).resolves.toMatchObject({ status: twoSided ? "ok" : "missing" });
+      expect(lockHook.lockAttempts).toBe(twoSided ? 2 : 1);
       expect(sleepSpy.mock.calls.filter(([, delay]) => delay === 50)).toHaveLength(0);
     } finally {
       sleepSpy.mockRestore();
@@ -1030,6 +1041,7 @@ describe("stale lock reclaim at the lock deadline", () => {
   });
 
   test("times out without a second reclaim or wait when a live owner takes the lock after reclaim past the deadline", async () => {
+    build.twoSided = true;
     const dir = join(await root(), "buyer-rfq");
     const store = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
       dir,
@@ -1068,6 +1080,7 @@ describe("stale lock reclaim at the lock deadline", () => {
   });
 
   test("times out after one try when a live owner prevents reclaim past the deadline", async () => {
+    build.twoSided = true;
     const dir = join(await root(), "buyer-rfq");
     const store = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
       dir,

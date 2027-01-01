@@ -354,7 +354,7 @@ describe("dacs-seller-http/v1 vectors", () => {
     const revisionVectors = vectors.filter((v) => /profile-(?:revision|identifier-and-base)/.test(v.id) && !v.id.includes("purchase") && v.id !== "request/profile-revision-duplicate-member");
     expect(revisionVectors.length).toBe(27);
     for (const v of revisionVectors) expect(v.expect.code, v.id).toMatch(/^tp1_profile_(?:revision_missing|revision_unknown|mismatch)$/);
-    expect(file.identity.profile).toEqual({ id: "dacs-testnet-tp1", revision: expectedRevision, ...(phaseOneWire ? { modules: wire.TESTNET_PROFILE_TP1.tuple } : {}), base: "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20", chainIdentity: file.identity.record.chainIdentity, pinVersion: file.identity.record.pinVersion });
+    expect(file.identity.profile).toEqual({ id: "dacs-testnet-tp1", revision: expectedRevision, ...(phaseOneWire ? { modules: wire.TESTNET_PROFILE_TP1.tuple, recordWrites: wire.TESTNET_PROFILE_TP1.recordWrites } : {}), base: "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20", chainIdentity: file.identity.record.chainIdentity, pinVersion: file.identity.record.pinVersion });
     // Each received one is correctly signed by its party, under its own domain, over the tuple it names.
     const received = revisionVectors.filter((v) => v.kind !== "signing");
     expect(received.length).toBe(24);

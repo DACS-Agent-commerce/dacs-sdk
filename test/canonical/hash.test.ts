@@ -74,6 +74,21 @@ describe("signed-scope hashing", () => {
     }
   });
 
+  test("answers as node:crypto does for a detached view and for a value that is no text", () => {
+    const answer = (hash: (input: Uint8Array) => string, input: unknown) => {
+      try { return hash(input as Uint8Array); } catch (error) {
+        const { name, code, message } = error as Error & { code?: string };
+        return { name, code, message };
+      }
+    };
+    const node = (input: Uint8Array) => createHash("sha256").update(input).digest("hex");
+    const detached = new Uint8Array(8);
+    structuredClone(detached.buffer, { transfer: [detached.buffer] });
+    for (const input of [detached, undefined, null, 3, [1, 2], {}, new String("a"), new ArrayBuffer(2)]) {
+      expect(answer(sha256Hex, input)).toEqual(answer(node, input));
+    }
+  });
+
   test("matches node:crypto SHA-256 above 512 MiB", () => {
     const bytes = new Uint8Array(0x2000_0000 + 3);
     bytes[bytes.length - 1] = 1;

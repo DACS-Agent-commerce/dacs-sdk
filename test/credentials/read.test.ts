@@ -1436,6 +1436,27 @@ describe("readCredentials", () => {
     );
     expect(otherPresented.verdict).toBe("pass");
     expect(otherPresented.diagnostic.code).toBe("authenticated");
+
+    // The claim that carries presentedBy follows the profile too, with and without a selection.
+    for (const [profile, carrier, code] of [
+      ["canonical-domain-v0.6", "web2:domain:other.org", "legacy-alias-forbidden"],
+      ["historical-domain-alias", "domain:Other.org", "current-domain-noncanonical"],
+      ["historical-domain-alias", "web2:domain:other.org", "authenticated"],
+    ] as const) {
+      const claims = [{ ref: carrier }, { ref: "domain:good.org", metadata: { demosGcrDomain: goodMeta } }];
+      const deps = {
+        requiredMethod: "demos-gcr-domain",
+        recipeDefaultMaxAgeSec: 365 * DAY_SEC,
+        evaluatedAt: LINK_AT + 2 * DAY_MS,
+        authenticateArtifact: () => ({
+          status: "authenticated" as const, profile, signingPublicKey: owner.hex, contentHash: "a".repeat(64),
+        }),
+        resolveGcr: async () => authenticatedResolution(owner, goodMeta),
+      };
+      const chosen = await verifyDemosGcrDomainClaims({ presentedBy: "domain:other.org", claims }, { ...deps, selectedClaim: "domain:good.org" });
+      const whole = await verifyDemosGcrDomainClaims({ presentedBy: "domain:other.org", claims }, { ...deps, evaluationScope: "semantic-claim-set" });
+      expect([chosen.diagnostic.code, whole.diagnostic.code]).toEqual([code, code]);
+    }
   });
 
   test("returns indeterminate and keeps nothing when recordedAt is after evaluatedAt", async () => {
@@ -2076,11 +2097,11 @@ describe("readCredentials", () => {
     const other = makeKeypair();
     const goodMeta = domainMetadata("good.org", owner.hex);
 
-    // selectedClaim is ignored when evaluationScope is semantic-claim-set.
-    const setScope = await verifyDemosGcrDomainClaims(
+    // A selection within the semantic-claim-set scope is refused, never dropped. The set is checked first.
+    const setScopeOf = (ref: string) => verifyDemosGcrDomainClaims(
       {
         claims: [
-          { ref: "domain:Bad.org" },
+          { ref },
           { ref: "domain:good.org", metadata: { demosGcrDomain: goodMeta } },
         ],
       },
@@ -2099,8 +2120,8 @@ describe("readCredentials", () => {
         resolveGcr: async () => authenticatedResolution(owner, goodMeta),
       },
     );
-    expect(setScope.verdict).toBe("fail");
-    expect(setScope.diagnostic.code).toBe("current-domain-noncanonical");
+    expect(await setScopeOf("domain:Bad.org")).toMatchObject({ verdict: "fail", diagnostic: { code: "current-domain-noncanonical" } });
+    expect(await setScopeOf("domain:other.org")).toMatchObject({ verdict: "error", diagnostic: { code: "source-malformed" } });
 
     // presentedBy naming a domain not carried by the bundle fails before resolution.
     let resolveCalls = 0;

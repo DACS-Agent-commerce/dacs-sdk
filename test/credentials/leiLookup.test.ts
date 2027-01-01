@@ -30,15 +30,16 @@ const input: CredentialReadInput = {
   evaluatedAt: at, earlier: null, acceptInCode: false,
 };
 function record(status = "ISSUED", number = id) {
-  return { id: number, attributes: {
+  return { type: "lei-records", id: number, attributes: {
     lei: number, registration: { status },
     entity: { status: "INACTIVE", legalName: { name: "Cafe\u0301" }, jurisdiction: "DE" },
   } };
 }
-const body = JSON.stringify({ data: [record()] });
+// The JSON:API form of an answer about one record. Not a recorded answer of the register.
+const body = JSON.stringify({ data: record() });
 function local(reply = () => new Response(body)) {
-  const request = vi.fn(async (_: Readonly<DacsPublicHttpsRequestV1>) => reply());
-  const resolveHost = vi.fn(async (_: string) => ["8.8.8.8"]);
+  const request = vi.fn<(options: Readonly<DacsPublicHttpsRequestV1>) => Promise<Response>>(async () => reply());
+  const resolveHost = vi.fn<(hostname: string) => Promise<string[]>>(async () => ["8.8.8.8"]);
   const proveRead = vi.fn(() => true);
   const savedPass = vi.fn((): SavedPass | null => null);
   const leiRegistry = {
@@ -62,7 +63,7 @@ function local(reply = () => new Response(body)) {
 test("only the side demanding verification looks up the LEI, including on fallback", async () => {
   const localRead = local();
   const { deps, request, resolveHost, proveRead, savedPass } = localRead;
-  const { requiredLei: _omitted, ...legacy } = input;
+  const legacy = Object.fromEntries(Object.entries(input).filter(([name]) => name !== "requiredLei")) as Omit<typeof input, "requiredLei">;
   expect((await readCredentials(legacy, deps)).read.credentials[0]?.standing).toBe("claimed");
   for (const requiredLei of [null, { scheme: "lei", verificationRequired: false }]) {
     const optional = { ...input, requiredLei };
@@ -95,14 +96,17 @@ test("only the side demanding verification looks up the LEI, including on fallba
 
 test.each([
   [404, "", "fail", "not-in-register"],
-  [200, JSON.stringify({ data: [record("LAPSED")] }), "indeterminate", "not-current"],
-  [200, JSON.stringify({ data: [record("MERGED")] }), "fail", "invalid-or-replaced"],
-  [200, JSON.stringify({ data: [record("ISSUED", "Z".repeat(20))] }), "error", "answer-unreadable"],
+  [200, JSON.stringify({ data: record("LAPSED") }), "indeterminate", "not-current"],
+  [200, JSON.stringify({ data: record("MERGED") }), "fail", "invalid-or-replaced"],
+  [200, JSON.stringify({ data: record("ISSUED", "Z".repeat(20)) }), "error", "answer-unreadable"],
+  [200, JSON.stringify({ data: { ...record(), id: "Z".repeat(20) } }), "error", "answer-unreadable"],
   [200, JSON.stringify({ data: [{ ...record(), id: "Z".repeat(20) }] }), "error", "answer-unreadable"],
   [200, JSON.stringify({ data: [record(), record("LAPSED")] }), "error", "answer-unreadable"],
-  [200, JSON.stringify({ data: [record()], errors: [] }), "error", "answer-unreadable"],
-  [200, JSON.stringify({ data: [record(" ISSUED ")] }), "error", "answer-unreadable"],
+  [200, JSON.stringify({ data: [[record()]] }), "error", "answer-unreadable"],
+  [200, JSON.stringify({ data: record(), errors: [] }), "error", "answer-unreadable"],
+  [200, JSON.stringify({ data: record(" ISSUED ") }), "error", "answer-unreadable"],
   [200, '{"data":[]}', "error", "answer-unreadable"],
+  [200, '{"data":null}', "error", "answer-unreadable"],
   [200, '{"data":[],' + body.slice(1), "error", "answer-unreadable"],
   [200, "not JSON", "error", "answer-unreadable"],
   [503, body, "error", "register-unavailable"],
@@ -121,6 +125,12 @@ test.each([
   expect(result.keep).toEqual([]);
   expect(result.reused).toEqual([]);
   expect(requiredStanding({ requirementVersion: "1", required: [demand] }, result.read, at)).not.toBe("current");
+});
+
+test("a list of one record, as in the example of DACS-2 §7.4.1, gives the same pass", async () => {
+  const listed = await readCredentials(input, local(() => new Response(JSON.stringify({ data: [record()] }))).deps);
+  expect(listed.read).toEqual((await readCredentials(input, local().deps)).read);
+  expect(listed.read.credentials[0]).toMatchObject({ decision: "pass", reason: "current" });
 });
 
 test("no public connection for a mixed address set and no pass from an unproved or oversized answer", async () => {
@@ -184,7 +194,9 @@ test("repeat, restart and next purchase only reuse a referenced pass within both
   expect(reused.read).toMatchObject({ jobId: "job-b", credentials: [{ readFor: "job-a", countsUntil: at + 60_000 }] });
   expect(reused.reused).toEqual([signed]);
   const optional = { ...next, requiredLei: null, earlier: reused.read };
-  expect((await readCredentials(optional, restart.deps)).read.credentials[0]?.standing).toBe("claimed");
+  // The same job keeps its earlier answer through the last moment it counts.
+  expect((await readCredentials(optional, restart.deps)).read).toEqual(reused.read);
+  expect((await readCredentials({ ...optional, evaluatedAt: at + 60_001 }, restart.deps)).read.credentials[0]?.standing).toBe("claimed");
   expect(restart.savedPass).toHaveBeenCalledTimes(2);
   expect(restart.request).not.toHaveBeenCalled();
   for (const change of [

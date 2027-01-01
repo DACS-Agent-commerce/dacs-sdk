@@ -31,6 +31,7 @@ const COMMAND_TIMEOUT_MS = 180_000;
 const INGRESS_SPECIFIER = "@kynesyslabs/dacs/ingress/v1";
 const INGRESS_ENTRY = "dist/ingress/v1/index.js";
 const EXPECTED_INGRESS_EXPORTS = [
+  "CREDENTIAL_AGE_DAYS",
   "MAX_INPUT_BYTES",
   "MODULE_NAMES",
   "PHASE1_MODULE_VERSIONS",

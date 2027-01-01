@@ -250,6 +250,7 @@ export const WEIGHTS = {
     "listing-create-pass-check.test.mjs": 0.5,
     "listing-deadline.test.mjs": 2.5,
     "listing-history-lanes.test.mjs": 2.5,
+    "listing-history-shape-two-sided.test.mjs": 1,
     "listing-publication-agreement.test.mjs": 5.5,
     "listing-publish-session.test.mjs": 1.1,
     "listing-publish-stop.test.mjs": 3.2,
@@ -531,6 +532,7 @@ export const WEIGHTS = {
     "write-exclusion-window.test.mjs": 2.1,
     "seller-share-inputs.test.mjs": 4,
     // Files both lines timed carry the larger of the two weights.
+    "ordinary-seller-format.test.mjs": 2.5,
     // One local run, rounded up: one case asks a failing first question again until its real 240 seconds are over.
     // The first weight is one local run; the other two are estimates from ordinary-order-as-before.test.mjs.
     // One local run each.
@@ -545,10 +547,27 @@ export const WEIGHTS = {
     "testnet-buy-readiness.test.mjs": 2,
     "acceptance-observer.test.mjs": 2,
     "block-clock.test.mjs": 89,
+    "buyer-begin-gates.test.mjs": 11,
+    "buyer-peer-wait.test.mjs": 7,
+    "buyer-saved-verdict.test.mjs": 42,
+    "buyer-step-binding.test.mjs": 7,
+    "buyer-step-context.test.mjs": 11,
+    "buyer-step-copies.test.mjs": 18,
+    "buyer-step-evidence.test.mjs": 11,
+    "buyer-step-identity.test.mjs": 7,
+    "buyer-step-local.test.mjs": 11,
+    "buyer-step-payment.test.mjs": 4,
+    "buyer-step-records.test.mjs": 11,
+    "buyer-step-recovery.test.mjs": 39,
+    "buyer-step-refresh.test.mjs": 7,
+    "buyer-step-service.test.mjs": 4,
+    "buyer-step-signature.test.mjs": 11,
+    "buyer-step-stop.test.mjs": 4,
     "classification.test.mjs": 1,
     "completed-purchase-record.test.mjs": 70,
     "completed-purchase-recovery.test.mjs": 357,
     "delegated-seller-start.test.mjs": 7,
+    "display-start.test.mjs": 11,
     "disposition-ledger.test.mjs": 3,
     "disposition-progress.test.mjs": 3,
     "domains.test.mjs": 3,
@@ -560,6 +579,7 @@ export const WEIGHTS = {
     "nonce.test.mjs": 2,
     "off-state.test.mjs": 6,
     "paid-delivery-resend.test.mjs": 70,
+    "payment-result-boundary.test.mjs": 5,
     "payment-signing-time.test.mjs": 349,
     "preagreement.test.mjs": 4,
     "prepayment-text.test.mjs": 10,
@@ -568,6 +588,7 @@ export const WEIGHTS = {
     "purchase-signature-domain.test.mjs": 119,
     "purchase-world.test.mjs": 92,
     "purchase.test.mjs": 155,
+    "release-door.test.mjs": 45,
     "restart-approval-scope.test.mjs": 96,
     "restart-approved-values.test.mjs": 43,
     "restart-before-payment.test.mjs": 341,
@@ -581,6 +602,7 @@ export const WEIGHTS = {
     "seller-lock-fence.test.mjs": 119,
     "seller-producers.test.mjs": 84,
     "stored-request.test.mjs": 1,
+    "stored-result-retry.test.mjs": 5,
     "testnet-buy-buyer.test.mjs": 5,
     // Cancel, guard, orders, proof, recovery and transfer use estimates based on a later
     // complete hosted run and a local run. The guard weight includes extra time for CI.
@@ -614,7 +636,10 @@ export const WEIGHTS = {
     // An estimate until a complete run is available: 17 purchases, some of them started twice.
     "testnet-buy-world-resume.test.mjs": 120,
     // An estimate: 52 before, plus the two waits for an unanswered first question measured in one local run.
+    "vet-rows-deadline.test.mjs": 7,
     "vet-signer.test.mjs": 30,
+    "buyer-step-job-deadline.test.mjs": 8,
+    "mutual-approval-count.test.mjs": 8,
     // Each file timed once on a shared server with node 22, two files at a time, rounded up to whole seconds.
   },
   client: {
@@ -628,6 +653,7 @@ export const WEIGHTS = {
     "test/delegated-final-refusal.test.mjs": 75,
     "test/give-back-lease.test.mjs": 3,
     "test/held-paid-text.test.mjs": 46,
+    "test/ingress-directory.test.mjs": 3,
     "test/issuance-handoff.test.mjs": 40,
     "test/issued-payment-observation.test.mjs": 1,
     "test/join-holds-and-settlement.test.mjs": 9,
@@ -787,7 +813,9 @@ export const WEIGHTS = {
     "test/keystore-wallet-session.test.mjs": 4,
     "test/late-payment-answer.test.mjs": 78,
     "test/late-payment-report.test.mjs": 94,
+    "test/listing-draft-shape.test.mjs": 1,
     "test/listing-eligibility-reader.test.mjs": 1,
+    "test/listing-session-nonce.test.mjs": 1,
     "test/native-acknowledged-confirmation.test.mjs": 1,
     "test/native-adapter-auth.test.mjs": 1,
     "test/native-broadcast-answer-split-record-cuts.test.mjs": 1,
@@ -1001,6 +1029,7 @@ export const WEIGHTS = {
     "test/verified-enrollment-reader-subpath.test.mjs": 1,
     "test/wallet-lane-view.test.mjs": 1,
     "test/wallet-nonce-lane.test.mjs": 7,
+    "test/wallet-release-decision.test.mjs": 8,
     "test/wallet-release.test.mjs": 20,
     "test/wire-authentication.test.mjs": 1,
     "test/wire-bootstrap-context-time.test.mjs": 5,
@@ -1010,6 +1039,8 @@ export const WEIGHTS = {
     "test/wire-continuation.test.mjs": 28,
     "test/wire-delegation.test.mjs": 5,
     "test/wire-purchase-format.test.mjs": 1,
+    "test/credential-list.test.mjs": 2,
+    "test/two-sided-bootstrap-time.test.mjs": 1,
     // Each file timed once on a shared server with node 22, two files at a time, rounded up to whole seconds.
     // Estimate: seven of its eight cases took 115 s when the timing stopped.
     // Estimate: 54 cases took 120 s when the timing stopped, and some were left.
@@ -1018,6 +1049,8 @@ export const WEIGHTS = {
   // Duration per file in the Vitest report of `npm test` in a node 22 build-test-main job (merge queue, 2026-12-02),
   // for files of at least one second; every other file gets DEFAULT_WEIGHTS.unit.
   unit: {
+    "test/ingress/cross-consumer.test.ts": 25,
+    "test/integration/purchase-acceptance.test.ts": 4.1,
     "test/agent/directedVet/recordCopies.test.ts": 32.2,
     "test/agent/directedVet/recordCopiesCourses.test.ts": 101.4,
     "test/agent/durableBuyerBundleFinalization.test.ts": 1.5,

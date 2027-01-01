@@ -1,6 +1,6 @@
 import { generateKeyPairSync, sign } from "node:crypto";
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const authenticated = vi.hoisted(() => ({ value: true }));
 vi.mock("@kynesyslabs/dacs", async (importOriginal) => ({
@@ -8,6 +8,10 @@ vi.mock("@kynesyslabs/dacs", async (importOriginal) => ({
   isAuthenticatedRailDefinition: () => authenticated.value,
   getAuthenticatedRailProvenance: () => authenticated.value ? { registryVersion: 1 } : null,
 }));
+// The size limit of a draft is a rule of the two-sided build; an ordinary build has none, as in Phase 0.
+const wire = vi.hoisted(() => ({ twoSided: false }));
+vi.mock("../src/twoSidedBuild.js", () => ({ get TWO_SIDED_BUILD() { return wire.twoSided; } }));
+vi.mock("../../../src/wire/revision.js", () => ({ get phaseOneWire() { return wire.twoSided; } }));
 
 import { ARTIFACT_SEPARATORS, signComponentArtifact } from "@kynesyslabs/dacs/artifacts";
 import { canonicalize, contentHash, listingAddress, sha256Hex } from "@kynesyslabs/dacs/canonical";
@@ -28,7 +32,7 @@ const PAYEE = `0x${"2".repeat(40)}`;
 const ASSET = `0x${"3".repeat(40)}`;
 const RESOURCE = "https://seller.example/buy";
 
-function fixture() {
+function fixture(sessionNonce?: string) {
   const keys = generateKeyPairSync("ed25519");
   const publicKey = rawPublicKey(keys.publicKey);
   const authority = demosAgentClaimRef(publicKey);
@@ -36,6 +40,7 @@ function fixture() {
     bundleVersion: "1" as const,
     presentedBy: authority,
     presentedAt: 1_000,
+    ...(sessionNonce === undefined ? {} : { sessionNonce }),
     claims: [{ ref: authority }],
     presentation: {
       kind: "per-claim" as const,
@@ -251,19 +256,28 @@ describe("x402 Listing candidate doctor", () => {
     );
   });
 
-  it("fails a candidate of either rail whose identity carries a session nonce", () => {
-    const expected = { status: "fail", reasonCode: "listing-candidate-session-nonce" };
-    for (const sessionNonce of ["ab".repeat(32), "", "a".repeat(128)]) {
-      const x402 = fixture();
-      Object.assign(x402.draft.seller.identity, { sessionNonce });
-      expect(inspectDacsX402ListingDraftV1(x402.options as never)).toEqual(expected);
-      Object.assign(x402.draft, { futureOptionalMetadata: "x".repeat(16_385) });
-      expect(inspectDacsX402ListingDraftV1(x402.options as never)).toEqual(expected);
-      const payDem = payDemFixture();
-      Object.assign(payDem.draft.seller.identity, { sessionNonce });
-      expect(inspectDacsPayDemListingDraftV1(payDem.options as never)).toEqual(expected);
-      Object.assign(payDem.draft, { futureOptionalMetadata: "x".repeat(16_385) });
-      expect(inspectDacsPayDemListingDraftV1(payDem.options as never)).toEqual(expected);
+  it("judges an ordinary candidate with a session nonce by its schema, as before", () => {
+    expect(inspectDacsX402ListingDraftV1(fixture("ab".repeat(32)).options as never)).toMatchObject({ status: "pass" });
+  });
+
+  it("fails a two-sided candidate of either rail whose identity carries a session nonce", async () => {
+    wire.twoSided = true;
+    try {
+      const expected = { status: "fail", reasonCode: "listing-candidate-session-nonce" };
+      for (const sessionNonce of ["ab".repeat(32), "", "a".repeat(128)]) {
+        const x402 = fixture();
+        Object.assign(x402.draft.seller.identity, { sessionNonce });
+        expect(inspectDacsX402ListingDraftV1(x402.options as never)).toEqual(expected);
+        Object.assign(x402.draft, { futureOptionalMetadata: "x".repeat(16_385) });
+        expect(inspectDacsX402ListingDraftV1(x402.options as never)).toEqual(expected);
+        const payDem = payDemFixture();
+        Object.assign(payDem.draft.seller.identity, { sessionNonce });
+        expect(inspectDacsPayDemListingDraftV1(payDem.options as never)).toEqual(expected);
+        Object.assign(payDem.draft, { futureOptionalMetadata: "x".repeat(16_385) });
+        expect(inspectDacsPayDemListingDraftV1(payDem.options as never)).toEqual(expected);
+      }
+    } finally {
+      wire.twoSided = false;
     }
   });
 
@@ -326,7 +340,8 @@ describe("pay-dem Listing candidate doctor", () => {
 });
 
 describe("Listing candidate size", () => {
-  beforeEach(() => { authenticated.value = true; });
+  beforeEach(() => { authenticated.value = true; wire.twoSided = true; });
+  afterEach(() => { wire.twoSided = false; });
 
   it.each([
     ["x402", fixture, inspectDacsX402ListingDraftV1],
@@ -337,6 +352,9 @@ describe("Listing candidate size", () => {
     const padding = 16_384 - Buffer.byteLength(canonicalize(padded("")), "utf8");
     const answer = (candidate: object) => inspect({ ...options, draft: candidate } as never);
 
+    wire.twoSided = false;
+    expect(answer(padded("x".repeat(padding + 1)))).toMatchObject({ status: "pass" });
+    wire.twoSided = true;
     expect(answer(padded("x".repeat(padding)))).toMatchObject({ status: "pass" });
     expect(answer(padded("x".repeat(padding + 1)))).toEqual({
       status: "fail",

@@ -433,6 +433,25 @@ test("The Agreement time falls between preparation and the last proposal time", 
   }
 });
 
+test("Only the seller allows an Agreement generated shortly before it saved the accept", async () => {
+  for (const delay of [5_000, rfq.GENERATED_AT_SKEW_MS, rfq.GENERATED_AT_SKEW_MS + 1]) {
+    const f = fixture("seller");
+    f.job.lifecycle.session.awaitingSince = generatedAt + delay;
+    f.value.rfqSession = structuredClone(f.job.lifecycle.session);
+    // Keep arrival within the window so only the saved accept can cause a refusal.
+    f.job.arrivedAt = generatedAt + Math.min(delay, rfq.GENERATED_AT_SKEW_MS);
+    f.job.talk.closedAt = generatedAt + delay;
+    f.job.admission!.admittedAt = end;
+    f.clock.wall = end;
+    if (delay <= rfq.GENERATED_AT_SKEW_MS) await adopted(f);
+    else await f.refused("agreement");
+  }
+  const buyer = fixture("buyer");
+  buyer.job.lifecycle.session.awaitingSince = generatedAt + 1;
+  buyer.value.rfqSession = structuredClone(buyer.job.lifecycle.session);
+  await buyer.refused("agreement");
+});
+
 test("The skew window uses first seller arrival and allows later buyer adoption", async () => {
   for (const delta of margins) {
     const buyer = fixture();

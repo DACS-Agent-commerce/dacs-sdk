@@ -13,3 +13,17 @@ it("checks the draft shape before measuring an oversized value", () => {
     measure.mockRestore();
   }
 });
+
+it("returns schema-invalid for an oversized draft when TWO_SIDED_BUILD is false", () => {
+  const shape = vi.spyOn(reader, "hasListingDraftShape").mockReturnValue(true);
+  const measure = vi.spyOn(reader, "oversizedListingOctets").mockReturnValue(16_385);
+  try {
+    expect(listingDraftRefusal({ listingId: "x" })).toEqual({
+      status: "fail",
+      reasonCode: "listing-candidate-schema-invalid",
+    });
+  } finally {
+    measure.mockRestore();
+    shape.mockRestore();
+  }
+});

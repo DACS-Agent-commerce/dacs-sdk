@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import { isNfc, normalizeNfc, tryNormalizeNfc } from "../../src/canonical/combining.js";
+import { assertNewListingText } from "../../src/agent/newListingText.js";
 import { isIdentityBundle, isListingDraft } from "../../src/artifacts/validators.js";
 import {
   createDurableRfqLifecycleClient,
@@ -13,15 +15,27 @@ import { NOW, openTalk } from "../support/negotiationTalk.js";
 import * as wire from "../../src/wire/index.js";
 import { fixtureBinder } from "../wire/authorityFixture.js";
 
+// Phase 1 bounds the marks in every text it normalizes. TP-1 bounds only new text; the last case shows it.
+const revision = vi.hoisted(() => ({ phaseOneWire: true }));
+vi.mock("../../src/wire/revision.js", () => revision);
+afterEach(() => { revision.phaseOneWire = true; });
+
 const text = (length: number) => "x" + "\u0300".repeat(length);
 
-it("checks the listing title before measuring its normalized length", () => {
+it("refuses a long run in a new listing title and still reads a retained one", async () => {
   const file = "vendor/DACS-Standard/conformance/vectors/security/listing-preserve-unknown-v0.1.json";
   const { listing } = JSON.parse(readFileSync(file, "utf8")).fixtures["listing-with-inert-extension"];
   delete listing.signature;
+  const publishNew = () => assertNewListingText(listing, async () => ({ status: "ok", anchors: [] }));
   listing.offering.title = text(30);
   expect(isListingDraft(listing)).toBe(true);
+  await expect(publishNew()).resolves.toBeUndefined();
+  // The shape check also reads Listings published before the limit; only new text is refused.
   listing.offering.title = text(31);
+  expect(isListingDraft(listing)).toBe(true);
+  await expect(publishNew()).rejects.toMatchObject({ code: "canonical.combining_mark_limit" });
+  // A retained title keeps its limit of 200 characters.
+  listing.offering.title = text(200);
   expect(isListingDraft(listing)).toBe(false);
 });
 
@@ -71,4 +85,15 @@ it("bounds combining marks in a stored RFQ channel name", async () => {
   const { session } = await buyer.record();
   expect(validateStoredState({ ...session, channelId: text(30) })).toBe(true);
   expect(validateStoredState({ ...session, channelId: text(31) })).toBe(false);
+});
+
+it("normalizes a long run of an ordinary order as in Phase 0", async () => {
+  const { buyer } = await openTalk();
+  const { session } = await buyer.record();
+  revision.phaseOneWire = false;
+  const long = "e" + "\u0301".repeat(200);
+  expect(normalizeNfc(long)).toBe(long.normalize("NFC"));
+  expect(tryNormalizeNfc(long)).toBe(long.normalize("NFC"));
+  expect([isNfc(long), isNfc(text(200))]).toEqual([false, true]);
+  expect(validateStoredState({ ...session, channelId: text(31) })).toBe(true);
 });

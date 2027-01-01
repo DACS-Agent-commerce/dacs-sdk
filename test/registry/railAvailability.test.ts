@@ -2,7 +2,11 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { contentHash, stripSignature } from "../../src/canonical/index.js";
+
+const revision = vi.hoisted(() => ({ phaseOneWire: false }));
+vi.mock("../../src/wire/revision.js", () => revision);
 
 import {
   evaluateRailAvailabilitySelection,
@@ -36,6 +40,17 @@ const authority = (ctx: Record<string, unknown>): RailAvailabilityAuthority => (
 });
 
 describe("DACS-4 RAV-R1..RAV-R5 rail availability", () => {
+  it.each([false, true])("rail digest above the wire byte limit with phaseOneWire=%s", (active) => {
+    const { rail, ctx } = fixture.vectors.find((item) => item.name === "live-signed-pinned")!;
+    const large = { ...rail, parameters: { note: "x".repeat(1_048_576) } };
+    revision.phaseOneWire = active;
+    const result = evaluateRailAvailabilitySelection(large, { ...authority(ctx), stewardClaim: null, stewardPublicKey: null });
+    revision.phaseOneWire = false;
+    expect(result).toEqual(active
+      ? { decision: "error", reason: "malformed-rail" }
+      : { decision: "indeterminate", reason: "steward-unavailable", railDigest: contentHash(stripSignature(large)) });
+  });
+
   it("replays every adopted Standard security vector", () => {
     expect(fixture.count).toBe(28);
     expect(fixture.vectors).toHaveLength(28);

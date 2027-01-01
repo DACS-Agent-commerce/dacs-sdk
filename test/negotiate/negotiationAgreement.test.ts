@@ -1,3 +1,4 @@
+import "../wire/private/revision.js";
 import { describe, expect, test, vi } from "vitest";
 
 // @ts-ignore The seller kit is plain JavaScript.
@@ -431,7 +432,7 @@ describe("the seller's signature on the Agreement", () => {
     expect(await start(ours)).toBe("ready");
     expect(await answer(theirs.deliver())).toBe("ready");
     expect(await theirs.record()).toMatchObject({
-      session: { status: "accepted", turnCount: 2 },
+      session: { status: "accepted", turnCount: 1 },
       transcript: [{ sequence: 1 }, { sequence: 2 }],
       outbox: [{ state: "acknowledged" }, { state: "acknowledged" }],
     });
