@@ -19,6 +19,7 @@ import {
   readPrivateFile,
 } from "../filesystem/privateStore.js";
 import {
+  DEMOS_WRITE_LEASE_LOST,
   DEMOS_WRITE_JOURNAL_VERSION,
   type DemosWriteJournal,
   type DemosWriteJournalKey,
@@ -836,18 +837,22 @@ export async function createFsDemosWriteJournal(
 
         const assertCurrent = async (): Promise<void> => {
           if (released) {
-            throw new DacsError(
-              `Demos write journal fence ${generation} was released`,
-            );
+            const error = new DacsError(`Demos write journal fence ${generation} was released`);
+            throw Object.assign(error, { code: DEMOS_WRITE_LEASE_LOST });
           }
           const [disk, lockText] = await Promise.all([
             readState(),
             readLockOwner(lockPath),
           ]);
           if (disk?.generation !== generation || !sameOwner(lockText, owner)) {
-            throw new DacsError(
-              `Demos write journal fence ${generation} is no longer current`,
-            );
+            const error = new DacsError(`Demos write journal fence ${generation} is no longer current`);
+            // A newer generation, another owner or an absent lock is final: this lock is never
+            // published again. An owner file that could not be read is not.
+            const lost = (disk !== undefined && disk.generation > generation) ||
+              (lockText === null
+                ? await lockAvailability(lockPath) === "absent"
+                : !sameOwner(lockText, owner));
+            throw lost ? Object.assign(error, { code: DEMOS_WRITE_LEASE_LOST }) : error;
           }
         };
 
