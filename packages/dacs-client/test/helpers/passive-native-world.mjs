@@ -35,11 +35,11 @@ function abortHonouring(signal, work) {
 // request or return a Response to answer it; onFence() may hold the fence.
 // payer, payee and amount set the retained transfer and its wallet lane; pinVersion is the pin label of the source, and pins
 // replaces any of its other pins.
-export function passiveNativeWorld({ change, onFetch = () => {}, onFence = () => {}, status = 'confirmed', state = status === 'failed' ? 'failed' : 'included', journal: durableJournal, signer = sender, payer = signer.address, payee = PAYEE, amount = '1000000000', pinVersion = 'TEST-pin', pins = {} } = {}) {
+export function passiveNativeWorld({ transport = createDevnetAgreementTransport, change, onFetch = () => {}, onFence = () => {}, status = 'confirmed', state = status === 'failed' ? 'failed' : 'included', journal: durableJournal, signer = sender, payer = signer.address, payee = PAYEE, amount = '1000000000', pinVersion = 'TEST-pin', pins = {} } = {}) {
   const expected = { network: 'testnet', chainIdentity: IDENTITY, pinVersion,endpoint: 'https://rpc.invalid/', transportAuthority: 'TEST-owner', ...pins };
   const context = { network: expected.network, endpoint: expected.endpoint, transportAuthority: expected.transportAuthority, connectionId: 'TEST-connection' };
   const records = new Map(), writes = [], calls = [], lockKeys = [], locks = new Map(), fences = { acquired: 0, released: 0 };
-  const memory = { get: async key => structuredClone(records.get(key)), entries: async () => structuredClone([...records]),
+  const memory = { entriesSync: () => structuredClone([...records]), get: async key => structuredClone(records.get(key)), entries: async () => structuredClone([...records]),
     put: async (key, value) => { writes.push(key); records.set(key, structuredClone(value)); }, withWalletLock: async (key, fn) => {
       lockKeys.push(key);
       const prior = locks.get(key) ?? Promise.resolve(); let release;
@@ -63,7 +63,7 @@ export function passiveNativeWorld({ change, onFetch = () => {}, onFence = () =>
       writes.length = 0; calls.length = 0; lockKeys.length = 0; fences.acquired = fences.released = 0;
     } };
   let held = false;
-  world.source = createDevnetAgreementTransport({ boundary: readOnlyBoundary, expected, journal, now: () => NOW,
+  world.source = transport({ boundary: readOnlyBoundary, expected, journal, now: () => NOW,
     transportOwner: { getContext: () => ({ ...context }), acquireConnectionFence: async () => {
       await onFence();
       if (held) throw new Error('TEST-double-fence');

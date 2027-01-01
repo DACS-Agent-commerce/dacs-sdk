@@ -44,6 +44,16 @@ test('extracted digest matches the SDK serializer byte contract', async () => {
  const signed=JSON.parse(serializeTransactionContent({...content,transaction_fee:{network_fee:1,rpc_fee:1,additional_fee:0},gcr_edits:[]},true));
  assert.equal(await helpers.nativePayloadDigest(signed),await helpers.nativePayloadDigest(content));
 });
+test('page and program name one payment alike with 30 and 31 combining marks; only the strict form refuses 31', async () => {
+ const text=count=>'a'+'\u0301'.repeat(count);
+ for (const count of [30,31]) {
+  const digest=await wallet.nativePayloadDigest({data:text(count).normalize('NFC')});
+  for (const { nativePayloadDigest } of [wallet, helpers]) assert.equal(await nativePayloadDigest({data:text(count)}),digest);
+ }
+ assert.equal(helpers.anchorJson([text(31)]),JSON.stringify([text(31).normalize('NFC')]));
+ assert.equal(helpers.anchorJson([text(30)],0,new Set(),true),JSON.stringify([text(30).normalize('NFC')]));
+ assert.throws(()=>helpers.anchorJson([text(31)],0,new Set(),true),{code:'invalid_params'});
+});
 test('standalone provider helpers are generated from their maintained source', async () => {
  const { payloadHelpersSource } = await import('../scripts/generate-payload-helpers.mjs');
  const source=readFileSync(new URL('../src/public/portal/embedded-wallet/sdk-provider.mjs',import.meta.url),'utf8');
