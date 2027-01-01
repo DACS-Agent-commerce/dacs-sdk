@@ -39,7 +39,7 @@ function namedFunction(node, name) {
   if (ts.isFunctionDeclaration(node) && node.name?.text === name) return node;
   return ts.forEachChild(node, child => namedFunction(child, name));
 }
-const paymentFunctions = ['submitNativePaymentEvidence', 'advanceNativePayment', 'readOrEnsurePaymentEvidence', 'reduceNativeEvidenceWork',
+const paymentFunctions = ['submitNativePaymentEvidence', 'keepSentDeliveryOpen', 'advanceNativePayment', 'readOrEnsurePaymentEvidence', 'reduceNativeEvidenceWork',
   'advanceAuthenticatedNativeDelivery', 'readPersistedNativeDelivery'].map(name =>
   namedFunction(agentBody, name).getText(source)).join('\n');
 
