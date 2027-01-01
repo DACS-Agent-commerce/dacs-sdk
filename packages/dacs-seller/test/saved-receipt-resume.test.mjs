@@ -27,6 +27,9 @@ const { paymentEvidenceProblem } = await import('../src/dacs/payment-evidence-re
 const { PASSIVE_RETAINED_READ } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
 const { hasEveryPaymentRecord, missingDeliveryRecords } = await import('../src/dacs/payment-phase.mjs');
 const { withDeliveryCheck } = await import('../src/dacs/seller-payment-resume.mjs');
+const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
+const { sellerDiagnostic, writeDiagnosticLine } = await import('../src/seller-diagnostics.mjs');
+const { default: paymentReviewCodes } = await import('../src/dacs/payment-evidence-review-codes.mjs');
 hook.deregister();
 
 // As in native-payment-stage, run the agent functions with counted capabilities.
@@ -35,14 +38,18 @@ const source = ts.createSourceFile('agent.mjs', readFileSync(new URL('../src/dac
 const body = source.statements.find(node => node.name?.text === 'createSellerAgent').body;
 const functions = ['recoveryCall', 'resume', 'openProblem', 'readOpenDelivery', 'readDeliveryFirst', 'finishOpenDelivery',
   'submitPayment', 'submitNativePaymentEvidence', 'finishPaidDelivery', 'reduceNativeEvidenceWork', 'drivesDeliveryEvidence', 'finishDeliveryEvidence',
-  'advanceNativePayment', 'recoverPaidDelivery', 'readsDiffered', 'paymentRecheck', 'candidateMatches', 'sameNativeDeliveryReceipt',
-  'sameNativeEvidenceProjection', 'retainedNativeEvidenceProjection'];
+  'advanceNativePayment', 'recoverPaidDelivery', 'paymentRecheck', 'candidateMatches', 'sameNativeDeliveryReceipt',
+  'sameNativeEvidenceProjection', 'retainedNativeEvidenceProjection', 'keepSentDeliveryOpen', 'differingEvidence', 'unresolvedDelivery',
+  'paymentWarning', 'tellOnce', 'linesBeingWritten', 'firstDiagnostic', 'localDiagnostics'];
 function find(node, name) {
   if ((ts.isFunctionDeclaration(node) && node.name?.text === name) ||
       (ts.isVariableStatement(node) && node.declarationList.declarations.some(d => d.name.getText(source) === name))) return node;
   return ts.forEachChild(node, child => find(child, name));
 }
 const code = functions.map(name => find(body, name).getText(source)).join("\n");
+// These two stand outside createSellerAgent. They compare sessions by their real hash, not by this world's fixed one.
+const sweepReportProblem = compileFunction(['sessionFingerprint', 'sweepReportProblem'].map(name => find(source, name).getText(source)).join("\n") +
+  '\nreturn sweepReportProblem;', ['sha256Hex', 'canonicalize'])(sha256Hex, canonicalize);
 
 const EVIDENCE = { deliverableContentHash: 'hash', signature: { value: 'signature' } };
 const deliveryReceipt = jobId => ({ job: jobId, transactionRef: { value: 'delivery ' + jobId } });
@@ -131,7 +138,7 @@ async function world(t, enabled) {
         events.push(['evidence read', mode.resend]);
         return { status: 'present', artifact: EVIDENCE, receipt: { job: query.logicalAddress } };
       },
-      readAdmissionCapability: () => 'valid',
+      readAdmissionCapability: () => 'valid', sweepReportProblem, sellerDiagnostic, writeDiagnosticLine, paymentReviewCodes,
     };
     const agent = compileFunction(code + `
       const settlementOperations = { payment: submitNativePaymentEvidence };
