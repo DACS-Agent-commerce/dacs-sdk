@@ -1,13 +1,13 @@
 import { signedBuyerCreate } from '../wallet/buyer-record-create.mjs';
-import { validClosing } from '../wallet/native-dispatch-history.mjs';
+import { provenEnd, validClosing } from '../wallet/native-dispatch-history.mjs';
 import { endedCall } from '../wallet/create-end.mjs';
 import { isDacs5SessionTransitionAllowed } from '@kynesyslabs/dacs';
-import { isTp1WireProfile, TP1_APPROVED_IDENTITY_RECORD as identity, TP1_BASE_REVISION, TP1_PROFILE_ID } from '@kynesyslabs/dacs/wire';
+import { isTp1WireProfile, TP1_BASE_REVISION, TP1_PROFILE_ID } from '@kynesyslabs/dacs/wire';
 import { STORAGE_WRITE_SUBMISSION_PROFILE, storageWriteAccountNonce } from '../devnet-demo/storage-write-recovery.mjs';
 import { OperationError } from '../client-errors.mjs';
 import { verifyDemosSignature } from '../signatures.mjs';
 import { sha256Hex } from '../util/ids.mjs';
-import { activeRig, selectedNodeEndpoint } from '../util/network-selection.mjs';
+import { activeRig, networkIdentityRecord, selectedNodeEndpoint } from '../util/network-selection.mjs';
 import { isNativeWalletLaneKey, nativeWalletLaneKey } from '../wallet/effect-history.mjs';
 import { hasKeys } from '../wallet/payload-helpers.mjs';
 import { FEE_MEMBERS, signedFeeOs, signedFeesOs } from '../wallet/signed-write-fees.mjs';
@@ -96,7 +96,7 @@ const storageFields = new Set(['storageWriteGas', 'storageWriteReferenceBlock', 
 const whole = value => Number.isSafeInteger(value) && value >= 0;
 const hashText = value => text(value) && /^[0-9a-f]{64}$/.test(value);
 
-const nativeClosingFields = new Set(['block', 'build', 'stage', 'failure']);
+const nativeClosingFields = new Set(['block', 'build', 'stage', 'failure', 'head']);
 function consistentNativeReleaseFailure(failure, nonce) {
   return hasKeys(failure, ['blockNumber', 'blockHash', 'nonceFence', 'usedByFailure'])
     && whole(failure.blockNumber) && hashText(failure.blockHash)
@@ -104,11 +104,24 @@ function consistentNativeReleaseFailure(failure, nonce) {
     && typeof failure.usedByFailure === 'boolean';
 }
 
-function consistentNativeClosing(closing, nonce) {
+// `head` is the first confirmed head of a payment whose confirmation was never answered. Its window closes at or above that head. The block
+// of the payment's own failure can be lower.
+function consistentNativeClosing(closing, nonce, ownFailure = false) {
   if (!isRecord(closing) || !validClosing(closing) || Object.keys(closing).some(key => !nativeClosingFields.has(key))) return false;
   if (Object.hasOwn(closing, 'stage') && !activeStages.has(closing.stage)) return false;
   if (Object.hasOwn(closing, 'failure') && !consistentNativeReleaseFailure(closing.failure, nonce)) return false;
+  if (Object.hasOwn(closing, 'head') && (!whole(closing.head) || Object.hasOwn(closing, 'stage')
+    || !(ownFailure || closing.block === null || closing.block.number >= closing.head))) return false;
   return true;
+}
+
+// The form the transport saves once a payment's own exact transaction is proven failed in a final block: the failure and the closing name
+// that one block, read on a known node build. The end of a window, a used number or any other closing is not this proof.
+function failedInFinalBlock(record) {
+  const { closing, failure, networkBinding, nonce, signedTransaction } = record;
+  return signedTransaction.content.type === 'native' && isRecord(networkBinding) && isRecord(closing)
+    && (hasKeys(closing, ['block', 'build']) || hasKeys(closing, ['block', 'build', 'stage']) || hasKeys(closing, ['block', 'build', 'head']))
+    && consistentNativeReleaseFailure(failure, nonce) && provenEnd(record, signedTransaction, networkBinding, nonce);
 }
 
 function consistentFailure({ stage, failure, hash }, type, lateInclusion = false) {
@@ -216,7 +229,7 @@ function consistentTransfer(key, record, content, lateInclusion = false, allowRo
   }
   if (Object.keys(record).some(field => !transferFields.has(field) && !(storage && storageFields.has(field)))) return false;
   if (allowNativeClosing) {
-    if (Object.hasOwn(record, 'closing') && !consistentNativeClosing(record.closing, nonce)) return false;
+    if (Object.hasOwn(record, 'closing') && !consistentNativeClosing(record.closing, nonce, failedInFinalBlock(record))) return false;
     if (Object.hasOwn(record, 'storageWriteReferenceBlock')
       && record.storageWriteReferenceBlock !== null && !whole(record.storageWriteReferenceBlock)) return false;
   }
@@ -268,7 +281,7 @@ function signedFact(key, record, wallet, rig, domains, lateInclusion = false, al
   if (!isRecord(record) || !isRecord(record.signedTransaction) || !isRecord(content)
     || !text(content.from) || content.from.trim() !== content.from || !['native', 'storageProgram'].includes(content.type)
     || !rule || !rule.fields.every(field => Object.hasOwn(record, field))
-    || !consistentTransfer(key, record, content, lateInclusion, allowRotatedEndpoint)) return 'unknown';
+    || !consistentTransfer(key, record, content, lateInclusion || failedInFinalBlock(record), allowRotatedEndpoint)) return 'unknown';
   if (!signedBySender(record, content.from, record.signedTransaction.signature.data, rig, domains)) return 'unknown';
   if (Object.hasOwn(record, 'signatureChainId')) noteDomain(domains, record.networkBinding.chainIdentity, record.signatureChainId);
   return content.type === 'storageProgram' || content.from !== wallet ? 'none' : rule.signed(record.failure);
@@ -359,6 +372,7 @@ function readPurchase(db, id) {
 }
 
 export function releasedProfile(profile) {
+  const identity = networkIdentityRecord();
   return profile?.revision === 'TP-1' && !Object.hasOwn(profile, 'modules') && isTp1WireProfile(profile) &&
     profile.id === TP1_PROFILE_ID && profile.base === TP1_BASE_REVISION &&
     profile.chainIdentity === identity.chainIdentity && profile.pinVersion === identity.pinVersion;
@@ -372,8 +386,8 @@ export function ordinaryOrder(terms, protocol) {
   return releasedProfile(terms?.protocol?.wireProfile) && isRecord(protocol) &&
     !hasAny(terms.protocol, LATER_TERMS) && !hasAny(protocol, LATER_ROWS);
 }
-/** The same rule over a stored row: true for a TP-1 order that does not have the form phase 0 saved. */
-export const HELD_TP1_ROW = `CASE WHEN json_valid(terms) THEN json_extract(terms, '$.protocol.wireProfile.revision') IS 'TP-1' AND (NOT json_valid(state)
+/** The same rule over a stored row, on the network selected now: true for a TP-1 order that does not have the form phase 0 saved. */
+export const heldTp1Row = (identity = networkIdentityRecord()) => `CASE WHEN json_valid(terms) THEN json_extract(terms, '$.protocol.wireProfile.revision') IS 'TP-1' AND (NOT json_valid(state)
   OR json_type(CASE WHEN json_valid(state) THEN state END, '$.protocol') IS NOT 'object' OR json_type(terms, '$.protocol.wireProfile.modules') IS NOT NULL
   ${Object.entries({ id: TP1_PROFILE_ID, base: TP1_BASE_REVISION, chainIdentity: identity.chainIdentity, pinVersion: identity.pinVersion })
     .map(([key, value]) => `OR json_extract(terms, '$.protocol.wireProfile.${key}') IS NOT '${value}'`).join(' ')}
@@ -383,17 +397,38 @@ export const HELD_TP1_ROW = `CASE WHEN json_valid(terms) THEN json_extract(terms
 // Phase 0 saved the coordinates and the handoff event together. It never wrote a request mark.
 export function releasedUnmarked(terms, protocol) {
   return terms?.protocol?.partyCheck !== 'two-sided' && releasedProfile(terms?.protocol?.wireProfile) &&
-    terms.domain?.chainIdentity === terms.protocol.wireProfile.chainIdentity && isRecord(protocol) &&
-    !Object.hasOwn(protocol, 'paymentRequest') && !protocol.transfer && !protocol.claim &&
-    !protocol.paymentEvidence && !protocol.nativeEvidence && (!Object.hasOwn(protocol, 'nativePaymentLaneIssued') || protocol.nativePaymentLaneIssued === false);
+    terms.domain?.chainIdentity === terms.protocol.wireProfile.chainIdentity && unmarkedUnpaid(protocol);
+}
+const unmarkedUnpaid = protocol => isRecord(protocol) &&
+  !Object.hasOwn(protocol, 'paymentRequest') && !protocol.transfer && !protocol.claim &&
+  !protocol.paymentEvidence && !protocol.nativeEvidence && (!Object.hasOwn(protocol, 'nativePaymentLaneIssued') || protocol.nativePaymentLaneIssued === false);
+
+/**
+ * Whether an unpaid order was prepared without the two-sided check while the wire profile already names its modules. It has the
+ * form of an ordinary order, so it carries no request mark either. Only the start check asks: the order may go on, nothing is freed.
+ */
+export function unmarkedWithModules(terms, protocol) {
+  const profile = terms?.protocol?.wireProfile;
+  return isTp1WireProfile(profile) && profile.revision !== 'TP-1' && Object.hasOwn(profile, 'modules') &&
+    terms.domain?.chainIdentity === profile.chainIdentity && unmarkedUnpaid(protocol) &&
+    !hasAny(terms.protocol, LATER_TERMS) && !hasAny(protocol, [...LATER_ROWS, 'session']);
 }
 
-export function unmarkedApprovalHeld(operation, provenUnpaid) {
+export function unmarkedApprovalHeld(operation, provenUnpaid, actionDb) {
   const protocol = operation?.state?.protocol;
   if (operation?.terms?.protocol?.wireProfile?.revision !== 'TP-1' ||
       !['awaiting_approval', 'approved'].includes(operation.status) || Object.hasOwn(protocol ?? {}, 'paymentRequest')) return false;
-  try { return !releasedUnmarked(operation.terms, protocol) || (!ordinaryOrder(operation.terms, protocol) && provenUnpaid?.(operation) !== true); }
-  catch { return true; }
+  try {
+    const { terms } = operation, chain = terms.domain?.chainIdentity;
+    // Let the action reach the Phase 0 network or approval refusal. A
+    // different saved chain is never proof for expiry or wallet release.
+    if (actionDb && typeof chain === 'string' && /^[0-9a-f]{64}$/.test(chain)
+      && chain !== terms.protocol.wireProfile.chainIdentity && ordinaryOrder(terms, protocol) && unmarkedUnpaid(protocol)) {
+      const row = readPurchase(actionDb, operation.id);
+      return !row || row.status !== operation.status || Boolean(row.coordinates || row.paymentEvent);
+    }
+    return !releasedUnmarked(terms, protocol) || (!ordinaryOrder(terms, protocol) && provenUnpaid?.(operation) !== true);
+  } catch { return true; }
 }
 
 function handoffOf(row, retiring = false) {
@@ -435,15 +470,23 @@ export function unpaidAtStart(inputs, operation) {
   return { proven, canRefresh: !proven && handoffOf(readPurchase(inputs.db, operation.id)) === 'none' };
 }
 
+// Whether the failure kept on an observed payment names the block of the closing beside it, or the transaction that took its place after the
+// closing had its own failure. Any other failure contradicts the closing, so that payment does not count as settled.
+const failureFitsClosing = ({ closing, failure }) => isRecord(failure) && (closing.failure ? Object.hasOwn(failure, 'supersededByHash')
+  : failure.nonceFence !== undefined && failure.blockNumber === closing.block?.number
+    && (failure.blockHash === undefined || failure.blockHash === closing.block.hash));
+
 function proofFor({ db, journal, claimsKey, now }, statuses, retiring) {
   if (!db || typeof claimsKey !== 'function' || typeof now !== 'function') throw new TypeError('database, claimsKey and now are required');
   return function provenUnpaid(operation) {
     try {
       if (!text(operation?.id) || !statuses.has(operation.status)) return false;
       const row = readPurchase(db, operation.id);
-      const wallet = JSON.parse(row.terms)?.buyer?.wallet;
+      const terms = JSON.parse(row.terms), wallet = terms?.buyer?.wallet;
       if (row.status !== operation.status || !text(wallet) || wallet !== operation.terms?.buyer?.wallet) return false;
-      return unpaid({ handoff: handoffOf(row, retiring), ...readWallet({ journal, claimsKey, now }, wallet, retiring ? undefined : record => isSettledOrUsed(db, record, operation.id)) });
+      const resolved = record => (!retiring || (terms.protocol?.partyCheck === 'two-sided' && record.stage === 'observed' && record.closing && failureFitsClosing(record)))
+        && isSettledOrUsed(db, record, operation.id);
+      return unpaid({ handoff: handoffOf(row, retiring), ...readWallet({ journal, claimsKey, now }, wallet, resolved) });
     } catch { return false; }
   };
 }

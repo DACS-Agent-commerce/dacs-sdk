@@ -6,13 +6,14 @@ import { nativeTransferTerms, nativeWalletLaneKey } from './devnet-native-transp
 import { retireKeyCall, uncalledRequest } from './key-calls.mjs';
 
 export const REFUSED = 'payment_refused_before_signature';
+export const PAYMENT_KEY_PREFIX = 'devnet/payment-key/';
 
 // Settlement identifies the transfer across encodings and timestamps. Only the exact prepared payload can own its key row.
 export function paymentLane({ pins }, content) {
   const terms = nativeTransferTerms(content);
   if (!terms?.payer || !terms.to || !terms.amountOs || !Number.isSafeInteger(terms.nonce) || terms.nonce < 1) return null;
   const lane = nativeWalletLaneKey(pins, terms.payer);
-  return { lane, key: 'devnet/payment-key/' + requestHashOf([lane, terms.nonce, terms.to, terms.amountOs]) };
+  return { lane, key: PAYMENT_KEY_PREFIX + requestHashOf([lane, terms.nonce, terms.to, terms.amountOs]) };
 }
 
 const sameTransfer = (payload, content) => same(nativeTransferTerms(content), nativeTransferTerms(payload.content));

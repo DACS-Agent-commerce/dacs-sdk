@@ -13,25 +13,24 @@ import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 import { storageWriteRpcSigner } from '../devnet-demo/storage-write-recovery.mjs';
 import { OPERATOR_CLOSING } from '../devnet-demo/operator-approval.mjs';
 import { nativeWalletLaneKey } from '../wallet/effect-history.mjs';
-import { hasSignedCopy, namesAddress, namesLogicalAddress, namesPlan, signedCreateRecords, signedTransactionOf } from './sr2-signed-history.mjs';
+import { conflictsWithPlan, signedCreateRecords, signedTransactionOf } from './sr2-signed-history.mjs';
 import { finishFailedAgreement } from './failed-agreement.mjs';
 import { createJournals } from '../wallet/journal-identity.mjs';
 import { savedCreateCall } from './create-call-journal.mjs';
-import { closeCreateRow, closeUncalledCreate } from './uncalled-create.mjs';
-import { SIGNED_MEMBERS, ownWalletCall } from './own-wallet-delivery.mjs';
+import { hasUncalledCopy } from './uncalled-create.mjs';
 export { agreementRequestHash } from './agreement-create-delivery.mjs';
 import { agreementRequestHash, planRequestHash, sendRequest, hostSignedCreate, preparedRequest, preparedRetirement, signedCreateChargeMatches, verificationPlan } from './agreement-create-delivery.mjs';
-import { retireSignedCreate } from '../wallet/signed-create-retirement.mjs';
 import { endedWrite } from '../wallet/create-end.mjs';
-import { closedCreate, closeKeyCall, createNonceRefusal, retireKeyCall } from '../wallet/key-calls.mjs';
-import { createWalletLaneView, keyCallLane, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
+import { closeKeyCall, createNonceRefusal } from '../wallet/key-calls.mjs';
+import { createWalletLaneView, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 import { deepFreeze } from '../util/deep-freeze.mjs';
-import { DemosSr2Error, createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2Contradiction, demosSr2LookupCause, isDemosSr2Contradiction, signedCreateMatchesPlan, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
+import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2Contradiction, demosSr2LookupCause, isDemosSr2Contradiction, signedCreateMatchesPlan, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
 import { OS_DENOMINATION_REQUIRED, requireOsDenominationActive } from './os-denomination.mjs';
-import { holdsSignedCreate } from './sr2-signed-create.mjs';
 import { BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo, signatureDomainFromSavedRecord } from './transaction-signature-domain.mjs';
 import { isDevnetAgreementTransport, isDevnetSettlementTransport, isDevnetDeliveryTransport, DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_PROFILE, DEVNET_SETTLEMENT_KIND, DEVNET_DELIVERY_KIND } from '../wallet/devnet-native-transport.mjs';
-import { clone, object, exactKeys, snapshot } from './sr2-artifact-snapshot.mjs';
+import { object, exactKeys, snapshot } from './sr2-artifact-snapshot.mjs';
+import { planLane, unprovenRefusals, fail, DemosSr2BridgeError, issuedPermits } from './demos-sr2-lane.mjs';
+export { DemosSr2BridgeError } from './demos-sr2-lane.mjs';
 
 export const SR2_WALLET_KIND = 'dacs-storage-anchor-create';
 
@@ -52,11 +51,6 @@ function keptSignatureDomain(record) {
   return signatureDomainFromSavedRecord(kept);
 }
 
-export class DemosSr2BridgeError extends Error {
-  constructor(code, message, options) { super(message, options); this.code = code; }
-}
-const fail = (code, message, options) => { throw new DemosSr2BridgeError(code, message, options); };
-
 /**
  * The `anchor` and `resume` refusal codes that mean no wallet handoff was issued for the plan, so nothing was handed
  * to the wallet, signed or sent. A caller may drop a retained intent on one of them and anchor afresh later.
@@ -71,196 +65,18 @@ const REFUSED_BEFORE_KEY_CODES = Object.freeze(['write-fee-cap', 'paid_approval_
 const needsRequestProof = code => typeof code === 'string' && (code === 'upstream_unavailable' || code === 'payload_mismatch' || code.startsWith('network_binding_'));
 const needsPermitProof = code => typeof code === 'string' && (code === 'paid_approval_not_taken' || code === 'create_number_held' || /^journal[-_]/.test(code));
 
-// The refused CREATEs whose proof did not pass in the call that saw the refusal, by journal: plan id -> the call that asks for the whole
-// proof again. Later bridge calls can retry it in this process. After restart the next purchase can retire an ended purchase
-// using its saved claim and the wallet's unsigned row.
-const unprovenRefusals = new WeakMap();
-// Each issued Agreement can still have a live permit in the session that approved it, even when another bridge proves its number has passed.
-const issuedPermits = new WeakMap();
-
-// The members of a key-call row at each of its stages, as the paid-write approval and a retirement save them.
-const KEY_CALL_ROWS = { 'request-taken': ['stage', 'requestHash', 'nonce', 'requestId'], 'key-called': ['stage', 'requestHash', 'requestId', 'hash', 'nonce', 'referenceBlock'], 'key-closed': ['stage', 'requestHash'] };
-
 // The locked CREATE path of each bridge built here, by the bridge object itself. The purchase service takes a first CREATE only
 // through this path, so a bridge that would ignore the purchase's claim is never asked. Not reachable from the package's exports.
 const createPaths = new WeakMap();
 /**
  * Registers `path` as the CREATE path of `bridge` and returns `bridge`. `anchor(input, claim, feeCeilingOs)` calls `claim(create)` under
  * the wallet lock right before it issues, and issues nothing when that throws; without `feeCeilingOs` the limit bound to `input` counts.
+ * `resumeCheck(input, claim, feeCeilingOs)` is `anchor` for a stopped buyer check: it issues only while the journal proves that nothing was handed out.
  * `observe(planId, input)` only reads that plan's CREATE back; before that it asks again for the proof of a refusal this process has seen.
  */
 export const registerCreatePath = (bridge, path) => { createPaths.set(bridge, path); return bridge; };
 /** The CREATE path registered for `bridge`, or undefined. */
 export const createPathOf = (bridge) => createPaths.get(bridge);
-
-// Planning, handoff and retirement must all see the same records under the same wallet lock.
-function planLane({ network, journal, sourceCapability, retryUnfetched = false, ownClosed = false }) {
-  const adapterPrefix = 'sr2/adapter/';
-  if (!issuedPermits.has(journal)) issuedPermits.set(journal, new Map());
-  const permits = issuedPermits.get(journal);
-  const lane = (address) => walletLane({ network, chainIdentity: sourceCapability.pins.chainIdentity, address });
-  const laneKey = (address) => walletLaneKey(lane(address));
-  async function exactPut(key, record) {
-    await journal.put(key, clone(record));
-    const issued = record.stage === 'handoff-issued' && permits.get(record.planId);
-    if (issued) issued.saved = true;
-    const retained = await journal.get(key);
-    if (!retained || canonicalize(retained) !== canonicalize(record)) fail('journal-error', 'the exact issued stage was not retained');
-  }
-  const adapterJournal = {
-    wallet: journal,
-    get: async (id) => clone(await journal.get(adapterPrefix + id)),
-    put: async (record) => {
-      // Both non-inclusion proofs keep the called key's row and close any unused permit.
-      if (record.stage === 'never-included') closeKeyCall(permits.get(record.planId)?.permit, record.nativeAddress);
-      await exactPut(adapterPrefix + record.planId, record);
-      if (record.stage !== 'handoff-issued') {
-        permits.delete(record.planId);
-        unprovenRefusals.get(journal)?.delete(record.planId);
-      }
-    },
-    records: async () => (await journal.entries()).filter(([key]) => key.startsWith(adapterPrefix)).map(([, value]) => clone(value)),
-    withWalletLock: (key, work) => {
-      const [, writer] = JSON.parse(key);
-      return journal.withWalletLock(laneKey(addressForClaim(writer)), work);
-    },
-  };
-  const requestHash = plan => planRequestHash(network, plan);
-  const rowKey = plan => walletLaneKey(keyCallLane({ network, chainIdentity: sourceCapability.pins.chainIdentity, address: plan.owner, nativeAddress: plan.nativeAddress }));
-  const closedRow = plan => ({ stage: 'key-closed', requestHash: requestHash(plan) });
-  async function retireCall(plan, call, request) {
-    try { return await retireKeyCall(call.calls, sourceCapability, call.key, { ...request, requestId: call.row.requestId, hash: call.row.hash }, hash => signedForCall(plan, hash)); }
-    catch (cause) {
-      if (cause?.code !== 'agreement_handoff_issued') throw cause;
-      throw new DemosSr2Error(cause.code, cause.message, { cause: cause.cause });
-    }
-  }
-  // Retirement can resume after saving the stop mark but before saving its block.
-  function retirementCall(row, signed = false) {
-    const mark = Object.getOwnPropertyDescriptor(row, 'closing')?.value;
-    if (object(mark) && Object.getPrototypeOf(mark) === Object.prototype && Reflect.ownKeys(mark).length === 0) {
-      const fields = Object.getOwnPropertyDescriptors(row);
-      delete fields.closing;
-      row = Object.create(null, fields);
-    }
-    return ownWalletCall(row, KEY_CALL_ROWS['key-called'], signed, signed);
-  }
-  function callRequest(plan, checkDelivery, signed = false) {
-    const request = { from: plan.owner, to: plan.nativeAddress, nonce: plan.nonce, requestHash: requestHash(plan),
-      matches: content => signedCreateMatchesPlan(content, plan) };
-    if (checkDelivery) request.checkDelivery = (current, confirmed) => retirementCall(current, signed)
-      && checkDelivery(plan, false, confirmed, true);
-    return request;
-  }
-  const seen = new WeakMap();
-  const closure = plan => ({ plan, journal, sourceCapability, expected: seen.get(plan), write: () => exactPut(rowKey(plan), closedRow(plan)) });
-  const keyCallRow = {
-    // `called` holds for any request. A row that was never called proves something only for the plan whose request hash it carries.
-    async read(plan, signed = false, saved, refusal) {
-      if (plan.stage === 'prepared') {
-        const call = await savedCreateCall(plan, journal, sourceCapability);
-        if (call && (call.direct || call.store !== journal)) return 'unknown';
-      }
-      const row = saved ?? await journal.get(rowKey(plan)) ?? null;
-      if (!saved) seen.set(plan, canonicalize(row));
-      if (retryUnfetched && plan.stage === 'handoff-issued' && (ownClosed || row !== null)
-        && !closedCreate(row, requestHash(plan))) throw new DemosSr2Error('agreement_handoff_issued', 'The saved purchase outcome needs its exact closed request.');
-      if (row === null) return 'none';
-      if (refusal && (refusal.row.requestHash !== requestHash(plan)
-        || (row.stage !== 'key-closed' && (refusal.mustBeClosed || canonicalize(row) !== canonicalize(refusal.row))))) return 'unknown';
-      if (!Object.hasOwn(KEY_CALL_ROWS, row.stage) || typeof row.requestHash !== 'string' || !/^[0-9a-f]{64}$/.test(row.requestHash)) return 'unknown';
-      const fields = [...KEY_CALL_ROWS[row.stage]];
-      if (row.stage === 'key-closed' && row.reason === 'key-never-called') fields.push('reason');
-      if (row.stage === 'key-called') {
-        // An earlier release did not save every member. The signed bytes that the row's hash names then supply it.
-        for (const name of signed ? SIGNED_MEMBERS : []) if (!Object.hasOwn(row, name)) fields.splice(fields.indexOf(name), 1);
-        for (const name of ['contentJson', 'closing']) if (Object.hasOwn(row, name)) fields.push(name);
-      }
-      if (!exactKeys(row, fields)) return 'unknown';
-      if (row.stage === 'key-called') return 'called';
-      if (row.requestHash !== requestHash(plan)) return 'none';
-      if (row.stage === 'request-taken' && (row.nonce !== plan.nonce || !Number.isSafeInteger(row.nonce)
-        || row.nonce <= 0 || typeof row.requestId !== 'string' || !row.requestId)) return 'unknown';
-      if (await signedAtAddress(plan) || await signedInJournal(plan)) return 'called';
-      // An unfetched request needs the host's proof again until its plan is saved.
-      if (retryUnfetched && !ownClosed && row.stage === 'key-closed') return keyCallRow.keyless ? 'none' : 'closed';
-      return 'never-called';
-    },
-    missing: async plan => (await journal.get(rowKey(plan))) == null,
-    keyless: typeof sourceCapability.rpc !== 'function',
-    closeUncalled: (plan, record, retirement, persist) =>
-      closeUncalledCreate({ ...closure(plan), requestHash: requestHash(plan), record, ownClosed, retirement, persist }),
-    // A repeat on a retired, unissued purchase can address the exact direct call that blocked it.
-    async retireBlocker(plan) {
-      const { key, hash, requestHash, requestId } = plan.blockedBy;
-      let direct;
-      try {
-        const store = plan.blockedBy.journalId ? sourceCapability.journal : journal;
-        const row = await store.get(key);
-        if ((plan.blockedBy.journalId && store.journalId !== plan.blockedBy.journalId)
-          || !row || row.hash !== hash || row.requestId !== requestId || row.requestHash !== requestHash || typeof row.contentJson !== 'string') {
-          throw new Error('The saved call does not match the direct request.');
-        }
-        const { to, data } = JSON.parse(row.contentJson), logicalAddress = data?.[1]?.metadata?.logicalAddress;
-        if (typeof to !== 'string' || !to) throw new DemosSr2Error('agreement_handoff_issued', 'The original direct call has no storage address. Keep the wallet on hold and check its transaction history.');
-        direct = { ...plan, nativeAddress: to, logicalAddress };
-      } catch (cause) {
-        if (cause instanceof DemosSr2Error) throw cause;
-        throw new DemosSr2Error('agreement_handoff_issued', 'The original direct call or its signing content is missing or unreadable. Keep the wallet on hold and check its transaction history.', { cause });
-      }
-      const { nativeAddress: to } = direct;
-      const request = { from: plan.owner, nonce: plan.nonce, to, requestHash,
-        matches: content => key === keyCallLane({ ...sourceCapability.pins, address: plan.owner, nativeAddress: to })
-          && content.data[1].storageAddress === to && content.data[1].operation === 'CREATE_STORAGE_PROGRAM' };
-      const call = await savedCreateCall(direct, journal, sourceCapability);
-      if (!call?.direct || call.key !== key || call.row.hash !== hash || call.row.requestId !== requestId
-        || call.store !== (plan.blockedBy.journalId ? sourceCapability.journal : journal)) {
-        throw new DemosSr2Error('agreement_handoff_issued', 'The direct request changed.');
-      }
-      await retireCall(direct, call, request);
-    },
-    async retireSigned(plan, checkDelivery) {
-      const call = await savedCreateCall(plan, journal, sourceCapability);
-      const { row, key, store = journal } = call ?? {};
-      if (checkDelivery && (row?.stage !== 'key-called' || !retirementCall(row, true))) return null;
-      if (row && (row.stage !== 'key-called' || await keyCallRow.read(plan, true, row) !== 'called')) return null;
-      return retireSignedCreate({ source: sourceCapability, journal: store, plan, walletKey: call?.direct ? lane(plan.owner) : laneKey(plan.owner), row, key,
-        direct: call?.direct && { calls: call.calls, scoped: () => journal.get(laneKey(plan.owner)) },
-        request: callRequest(plan, checkDelivery, true),
-        records: signedCreateRecords({ journal, sourceCapability }, plan.owner), namesAddress });
-    },
-    async retire(plan, checkDelivery) {
-      const call = await savedCreateCall(plan, journal, sourceCapability);
-      if (!call) return null;
-      if (call.direct && (!checkDelivery || call.row.stage !== 'key-called' || !retirementCall(call.row))) {
-        throw new DemosSr2Error('agreement_handoff_issued', 'The direct CREATE needs its own delivery and signing record.');
-      }
-      if (call.row.stage !== 'key-called' || (checkDelivery && !retirementCall(call.row))) return null;
-      return retireCall(plan, call, callRequest(plan, checkDelivery));
-    },
-    // The row of a request the key was not called for, and never will be.
-    async isClosed(plan) { return closedCreate(await journal.get(rowKey(plan)), requestHash(plan)); },
-    beforeHandoff: (plan, record) => closeCreateRow({ ...closure(plan), before: record }),
-    close: (plan, before) => closeCreateRow({ ...closure(plan), closed: closedRow(plan), before }),
-  };
-  async function signedForCall(plan, hash) {
-    const laneName = lane(plan.owner);
-    for (const store of new Set([journal, sourceCapability.journal])) {
-      if (await store.get('devnet/native-transfer/' + hash)) return true;
-      for (const key of [laneName, walletLaneKey(laneName), nativeWalletLaneKey(sourceCapability.pins, plan.owner)]) {
-        const kept = await store.get(key);
-        if (kept && (kept.hash === hash || namesLogicalAddress(kept.approved, plan)
-          || !kept.signedTransaction || namesAddress(kept.signedTransaction, plan))) return true;
-      }
-    }
-    return signedAtAddress(plan);
-  }
-  const signedAtAddress = plan => hasSignedCopy({ journal, sourceCapability }, plan, namesAddress);
-  const signedInJournal = plan => hasSignedCopy({ journal, sourceCapability }, plan, holdsSignedCreate(sourceCapability));
-  // Only a sending source can use the absence of signed bytes as part of the wallet's own proof; for it any CREATE at the plan's nonce counts.
-  const signedInHistory = plan => typeof sourceCapability.rpc !== 'function' || hasSignedCopy({ journal, sourceCapability }, plan, namesPlan);
-  return { lane, laneKey, adapterJournal, exactPut, requestHash, keyCallRow, signedInJournal, signedInHistory };
-}
 
 /**
  * Returns the retirement result without opening a wallet; throws the adapter or journal error on refusal. `recordNotIssued` gets the request hash
@@ -268,17 +84,18 @@ function planLane({ network, journal, sourceCapability, retryUnfetched = false, 
  * journal and the chain confirmed a fetched one.
  */
 export function retireUnsentAgreementCreate({ rpcUrl, network, journal, sourceCapability, readAgreementDelivery }, proof, recordNotIssued) {
-  const { laneKey, adapterJournal, requestHash, keyCallRow, signedInJournal, signedInHistory } = planLane({ network, journal, sourceCapability, retryUnfetched: proof.unfetched, ownClosed: proof.ownClosed });
+  const { laneKey, adapterJournal, requestHash, keyCallRow, signedInJournal, signedInHistory } = planLane({ network, journal, sourceCapability, retryUnfetched: proof.unfetched, ownClosed: proof.ownClosed, twoSided: proof.twoSided });
   const adapter = createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability });
   const prepared = preparedRetirement(proof.hostClaim, { source: sourceCapability, requestHash, keyCallRow, signedInJournal, laneRecord: address => journal.get(laneKey(address)) });
-  return adapter.retireUnsentPlan({ ...proof, keyCallRow, signedInJournal, signedInHistory, walletRecord: prepared.walletRecord, uncalled: prepared.uncalled, proveEnd: prepared.proveEnd, hostRecord: readAgreementDelivery !== undefined || Boolean(proof.hostClaim),
+  const signedForUncalled = plan => (!proof.twoSided ? signedInHistory(plan) : typeof sourceCapability.rpc !== 'function' || hasUncalledCopy({ journal, sourceCapability, sending: true }, plan));
+  return adapter.retireUnsentPlan({ ...proof, keyCallRow, signedInJournal, signedForUncalled, walletRecord: prepared.walletRecord, uncalled: prepared.uncalled, proveEnd: prepared.proveEnd, hostRecord: readAgreementDelivery !== undefined || Boolean(proof.hostClaim),
     recordNotIssued: prepared.recordWith(recordNotIssued) });
 }
 
 // The key call fixes the hash even if the process never got the signature back.
 // No wallet, permit, plan creation, confirmation or dispatch is reachable here.
 export async function recoverBuyerRecord(config, raw) {
-  const { network, journal, sourceCapability: source, rpcUrl, now } = config;
+  const { journal, sourceCapability: source, rpcUrl, now } = config;
   const input = snapshot(raw, fail), { writer, logicalAddress } = input;
   if (input.artifactKind !== BUYER_RECORD || !isDevnetAgreementTransport(source)) fail('invalid', 'expected a buyer record');
   const { adapterJournal, laneKey, exactPut, keyCallRow, requestHash } = planLane(config);
@@ -411,7 +228,7 @@ async function retainedCreate({ rpcUrl, network, journal, sourceCapability }, in
   const artifacts = new Map();
   for await (const record of signedCreateRecords({ journal, sourceCapability }, plan.owner)) {
     const signed = signedTransactionOf(record);
-    if (!namesPlan(signed, plan) || (signed.hash !== keepHash && await endedWrite(sourceCapability, signed, record))) continue;
+    if (!conflictsWithPlan(signed, plan) || (signed.hash !== keepHash && await endedWrite(sourceCapability, signed, record))) continue;
     if (sha256Hex(Buffer.from(record.bytes, 'base64')) !== record.artifactHash || record.pinVersion !== sourceCapability.pins.pinVersion
       || !signedCreateMatchesPlan(signed.content, plan) || !signedCreateChargeMatches(signed.content, plan, claim.feeCeilingOs)) return null;
     artifacts.set(record.artifactHash, signed);
@@ -574,7 +391,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
   if (typeof walletFactory !== 'function') fail('wallet-required', 'an explicit packaged-wallet factory is required');
   if (typeof network !== 'string' || !/^[a-z0-9._-]{1,64}$/.test(network)) fail('invalid', 'an explicit fixture network label is required');
   if (obtainPaidWritePermit !== undefined && typeof obtainPaidWritePermit !== 'function') fail('invalid', 'obtainPaidWritePermit must be a function when it is given');
-  const { laneKey, adapterJournal, exactPut, keyCallRow, signedInHistory } = planLane({ network, journal, sourceCapability });
+  const { laneKey, adapterJournal, exactPut, keyCallRow, signedInHistory, neverHandedOut } = planLane({ network, journal, sourceCapability });
   // The limited CREATEs the wallet is asked for now, by logical address. A wallet saves its signed CREATE in this journal
   // before it sends it, so one above its limit is refused here, whatever the wallet says about keeping the limit.
   const limitedCreates = new Map();
@@ -671,9 +488,9 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
   // and a failed source read follow the readback rule above: rejected only for
   // a marked contradiction, otherwise indeterminate. Its other refusals still
   // throw to the caller.
-  async function planned(input) {
+  async function planned(input, unused) {
     await retryUnproven();
-    try { return { plan: await adapter.planWrite(input) }; }
+    try { return { plan: await adapter.planWrite(input, unused) }; }
     catch (error) { if (error?.code === 'invalid' || demosSr2LookupCause(error) !== undefined) return { refused: observationError(error) }; throw error; }
   }
 
@@ -707,8 +524,8 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
 
   // The host approves a read-only preview while the plan is still prepared, so a refusal burns nothing. The handoff is
   // issued only after that, and the previewed object is sent only when the issued handoff yields the same request.
-  async function sendWithPermit(input, kind, target, feeCeilingOs, claim, hostDelivery) {
-    const request = deepFreeze(limitedRequest(input, kind, await adapter.previewStorageAnchorHandoff(target), feeCeilingOs));
+  async function sendWithPermit(input, kind, target, feeCeilingOs, claim, hostDelivery, unused) {
+    const request = deepFreeze(limitedRequest(input, kind, await adapter.previewStorageAnchorHandoff(target, unused), feeCeilingOs));
     const permit = await permitFor(request, feeCeilingOs);
     const assertApproved = (handoff) => { if (canonicalize(sendRequest(network, input, kind, handoff)) !== canonicalize(request)) fail('paid-write-request-changed', 'the issued handoff differs from the request the host approved'); };
     const permits = issuedPermits.get(journal);
@@ -723,7 +540,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
           permits.set(candidate.planId, issued);
         }
         return identity;
-      });
+      }, unused);
     } catch (error) {
       // Only this call's completed write can need a retry. Neither readback failure hands the request to the wallet.
       if (issued && permits.get(target.planId) === issued) {
@@ -751,7 +568,8 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
   }
 
   // `claim`, given only through the registered CREATE path, is the caller's one-use decision under the wallet lock.
-  async function anchor(raw, givenCeilingOs, claim, hostClaim) {
+  // `unused` is given only for a buyer check that stopped before the wallet: the proof that nothing was handed out.
+  async function anchor(raw, givenCeilingOs, claim, hostClaim, unused) {
     // A wallet refusal cannot speak for a request retained by the host. Only retirement checks its delivery record.
     const hostDelivery = hostClaim || readAgreementDelivery !== undefined;
     // A host bridge that passes on only the input still carries the limit bound to it.
@@ -760,14 +578,14 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
     if (input.artifactKind === BUYER_RECORD || isBuyerClaim(claim)) {
       if (!paidApprovalView || !obtainPaidWritePermit) fail('paid-write-callback-required', 'buyer records require paid approval');
       return withBuyerRecord(walletJournal, claim, input, feeCeilingOs, fail,
-        () => issue(input, feeCeilingOs, claim, hostDelivery));
+        () => issue(input, feeCeilingOs, claim, hostDelivery, unused));
     }
     return issue(input, feeCeilingOs, claim, hostDelivery);
   }
-  async function issue(input, feeCeilingOs, claim, hostDelivery) {
+  async function issue(input, feeCeilingOs, claim, hostDelivery, unused) {
     const kind=kindFor(input);
     const address = owner(input);
-    const { plan, refused } = await planned(input);
+    const { plan, refused } = await planned(input, unused);
     if (refused) return refused;
     if (plan.stage !== 'prepared') {
       // A retry only reconciles the retained record. It does not call request.
@@ -787,7 +605,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
     if (feeCeilingOs !== undefined) limitedCreates.set(input.logicalAddress, limited);
     let handoff, permit, answer;
     try {
-      if (obtainPaidWritePermit) ({ handoff, permit, answer } = await sendWithPermit(input, kind, target, feeCeilingOs, claim, hostDelivery));
+      if (obtainPaidWritePermit) ({ handoff, permit, answer } = await sendWithPermit(input, kind, target, feeCeilingOs, claim, hostDelivery, unused));
       else {
         const requestOf = (issued) => limitedRequest(input, kind, issued, feeCeilingOs);
         await checkBeforeHandoff(target);
@@ -898,5 +716,6 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
 
   return registerCreatePath({ wallet, evidenceMode: mode, keepsFeeLimit, anchor: (raw, feeCeilingOs) => anchor(raw, feeCeilingOs), resume, retireDenied,
     read: (logicalAddress, options) => adapter.read(logicalAddress, options),
-    verifyReceipt: (input) => adapter.verifyReceipt(input) }, { anchor: (raw, claim, feeCeilingOs, hostClaim) => anchor(raw, feeCeilingOs, claim, hostClaim), observe });
+    verifyReceipt: (input) => adapter.verifyReceipt(input) }, { anchor: (raw, claim, feeCeilingOs, hostClaim) => anchor(raw, feeCeilingOs, claim, hostClaim),
+    resumeCheck: (raw, claim, feeCeilingOs) => anchor(raw, feeCeilingOs, claim, undefined, neverHandedOut), observe });
 }

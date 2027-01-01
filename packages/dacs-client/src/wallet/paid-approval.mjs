@@ -122,7 +122,7 @@ async function refuseUncertainLanes({ transport, anchorJournal, address, create 
 const isHeight = value => Number.isSafeInteger(value) && value >= 0;
 const readNonce = (transport, address) => nodeValue(transport, 'getAddressNonce', { address }, isHeight);
 export const readableFees = value => Number.isFinite(value?.networkFee) && Number.isFinite(value?.rpcFee);
-const readFees = transport => nodeValue(transport, 'getNetworkParameters', {}, readableFees);
+export const readFees = transport => nodeValue(transport, 'getNetworkParameters', {}, readableFees);
 const readHeight = transport => nodeValue(transport, 'getLastBlockNumber', {}, isHeight);
 const inactiveFork = error => error?.code === OS_DENOMINATION_REQUIRED && error.cause === undefined;
 
@@ -332,13 +332,13 @@ export function createPaidApproval({ session, gate, transport, transactionTransp
     } catch (error) { return refusalEnvelope(error, native); }
     // Entered synchronously, so a concurrent or nested request cannot borrow the permit; every exit retires it.
     record.state = 'inFlight';
-    const outcome = await runEntered(record, native, anchorJournal, send).then(value => () => value, error => () => { throw error; });
+    const outcome = await runEntered(record, native, anchorJournal, send, options[0].paidApproval).then(value => () => value, error => () => { throw error; });
     // The permit is closed. Only its own take and the flag set before saving key-called prove the key never ran. A row that
     // cannot be closed stays as it is and holds the wallet; the answer stays the request's own.
     if (record.row && !record.keyCallBegun) await closeUnread(record, anchorJournal, JSON.parse(record.signedCanonical)).catch(() => {});
     return outcome();
   }
-  async function runEntered(record, native, anchorJournal, send) {
+  async function runEntered(record, native, anchorJournal, send, permit) {
     try {
       // Without a pass boundary the reads can still run immediately before the take.
       const refused = gate ? record.earlyRefusal ?? gate.takeRefusal() : await preflight(record);
@@ -346,7 +346,8 @@ export function createPaidApproval({ session, gate, transport, transactionTransp
         const answer = refusalEnvelope(refused, native);
         return gate && refused.code === 'paid_approval_not_taken' ? await gate.reportRefusal(answer, refused) : answer;
       }
-      try { refuseExpired(record); } catch (error) { return refusalEnvelope(error, native); }
+      // A buyer check is asked after its row is saved: that row proves that the key never ran, so its plan can end.
+      try { if (!record.buyerCheck) refuseExpired(record); } catch (error) { return refusalEnvelope(error, native); }
       const content = JSON.parse(record.signedCanonical);
       if (content.type === 'storageProgram') {
         try { await takeRow(record, anchorJournal, content, gate?.takeRefusal); } catch (error) { return refusalEnvelope({ code: error?.code ?? 'journal_error', message: String(error?.message) }); }
@@ -363,7 +364,7 @@ export function createPaidApproval({ session, gate, transport, transactionTransp
       return await requestScope.run(record, () => duringPaidRequest(record, () => send(JSON.parse(record.requestCanonical))));
     } finally {
       if (record.buyerCheck && record.row && record.state !== 'signed') {
-        uncalledBuyerRequests.set(options[0].paidApproval, { row: record.row, mustBeClosed: !!record.keyCallBegun });
+        uncalledBuyerRequests.set(permit, { row: record.row, mustBeClosed: !!record.keyCallBegun });
       }
       record.state = 'closed';
     }
