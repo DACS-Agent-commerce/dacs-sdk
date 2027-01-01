@@ -22,4 +22,5 @@ const withRequirement = makeDraft => input => {
 
 export const buildListingDraft = withRequirement(listing.buildListingDraft);
 export const rebuildListingDraft = withRequirement(listing.rebuildListingDraft);
+export const draftFromTerms = withRequirement(listing.draftFromTerms);
 export const listingDraftTerms = withRequirement(listing.listingDraftTerms);
