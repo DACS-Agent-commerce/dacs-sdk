@@ -1,3 +1,4 @@
+import { validStart } from './payment-inclusion.mjs';
 import { isDeepStrictEqual as same } from 'node:util';
 import { contentHash, createFixedPriceAgreementSigningPlan, finalityCommitmentAddress, fixedPriceAgreementSignedBytes } from '@kynesyslabs/dacs';
 import { agreementTerms, contributionVerifier } from './purchase-protocol.mjs';
@@ -8,6 +9,34 @@ import { PAYMENT_SIGN_MIN_LEFT_MS } from '../wallet/approval-hold.mjs';
 import { paymentKeyState, paymentLane, REFUSED } from '../wallet/payment-key-end.mjs';
 import { checkPaymentEvents, noCopies } from '../wallet/payment-proof.mjs';
 import { nativeTransferTerms } from '../wallet/devnet-native-transport.mjs';
+
+import { bindPaymentLane, paymentStoreBound } from '../wallet/payment-proof-lane.mjs';
+import { bindPaymentStore } from '../wallet/payment-time.mjs';
+import { OperationError } from '../client-errors.mjs';
+import { twoSidedOrder } from '../host/purchase-ops.mjs';
+
+// Registered writers still need the store for two-sided payments kept across restarts.
+export function bindIssuanceLane(protocol, source, db, passiveOnly, checksBothSides) {
+  bindPaymentLane(protocol, source, db, passiveOnly || !checksBothSides);
+  if (!passiveOnly && paymentStoreBound(source) && source.journal) bindPaymentStore(source.journal, db);
+}
+
+// The ordinary guard runs synchronously. A two-sided guard also needs the live request and cancellation check.
+export function paymentLaneRequest(current, coordinates, source) {
+  if (current?.state.protocol.nativePaymentLaneIssued) throw new OperationError('native_payment_already_issued', 'the wallet guard was delivered once; readback only, never resend');
+  if (!current || !twoSidedOrder(current)) {
+    if (current?.status !== 'payment_handoff') throw new OperationError('native_payment_lane_held', 'a normal approved, one-time native handoff is required; CREATE authority is not payment authority');
+    return null;
+  }
+  return checkedRequest(current, coordinates.get(current.id), source);
+}
+
+async function checkedRequest(current, coords, source) {
+  if (current.status !== 'payment_handoff' || !coords || (source && await source.nativeTransferCancelled(current.terms.buyer.wallet, coords.payload) !== false)) {
+    throw new OperationError('native_payment_lane_held', 'a normal approved, one-time native handoff is required, CREATE authority is not payment authority');
+  }
+  return coords;
+}
 
 const readers = new WeakMap();
 export function shareIssuanceReader(wrapper, protocol) {
@@ -81,7 +110,10 @@ function unpaidEvents(operation, events, coords, committed, approved) {
         break;
       case 'payment_handoff':
         // assertHandoff below verifies the recheck and both commitments.
-        if (!approval || !handed || handoff || Object.keys(data).length !== 6) return false;
+        if (!approval || !handed || handoff) return false;
+        if (Object.hasOwn(data, 'proofStart')) {
+          if (terms.protocol?.partyCheck !== 'two-sided' || !validStart(data.proofStart) || Object.keys(data).length !== 7) return false;
+        } else if (Object.keys(data).length !== 6) return false;
         handoff = true;
         break;
       case 'handoff_readback_only':

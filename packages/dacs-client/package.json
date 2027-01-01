@@ -23,8 +23,11 @@
   },
   "type": "module",
   "files": [
+    "src/dacs/payment-proof-display.mjs",
+    "src/host/payment-proof-checks.mjs",
     "src/dacs/seller-replies.mjs",
     "src/dacs/payment-inclusion.mjs",
+    "src/dacs/payment-proof-lookups.mjs",
     "src/wallet/payment-proof-lane.mjs",
     "src/dacs/unpaid-closing.mjs",
     "src/dacs/wallet-release-decision.mjs",
