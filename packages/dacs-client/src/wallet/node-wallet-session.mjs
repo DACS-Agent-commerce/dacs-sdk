@@ -6,7 +6,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { assertTp1Binding, bindTp1Profile } from '@kynesyslabs/dacs/wire';
-import { activeRig, rememberNetwork, selectedNodeEndpoint, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
+import { activeRig, rememberNetwork, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
 import { isTp1AuthorityLabel } from '../dacs/tp1-authority-label.mjs';
 import { assertPurchaseActionsAdmitted } from '../dacs/action-admission.mjs';
 import { authorityLabel, isTp1AuthorityToken, registerTp1Token, tp1AdmissionOf } from '../dacs/tp1-authority-token.mjs';
@@ -38,6 +38,8 @@ import { createKeystoreWalletOpener } from './keystore-wallet-opener.mjs';
 import { createPaidApproval, createRequestFeeLimit, readableFees, readSigningHead, startApprovalTimer } from './paid-approval.mjs';
 import { confirmationTransaction as projectConfirmationTransaction } from './payload-helpers.mjs';
 import { createDevnetAgreementWalletTransport, createRigAgreementWalletTransport, createSdkWalletSession, EmbeddedWalletError, normalizeMnemonic, projectPaidWrite } from '../public/portal/embedded-wallet/sdk-provider.mjs';
+import { NodeRpcFailure, readCanonicalRoot, createRpcStampSource } from './node-rpc-stamp-source.mjs';
+export { createRpcStampSource } from './node-rpc-stamp-source.mjs';
 
 // A comparison value inside the descriptor only: `_doPost` checks the URL it is given equals the
 // descriptor's `rpcUrl` and never fetches it, and `bindingRelay` replaces the binding fetches.
@@ -45,7 +47,6 @@ const NODE_WALLET_RELAY_ORIGIN = 'https://node-wallet.invalid';
 const TRANSPORT_AUTHORITY = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/, BUYER_CLAIM = /^did:demos:agent:[0-9a-f]{64}$/;
 const PASSIVE_METHODS = ['getPublicAccount', 'getWriteProfile', 'isLocked', 'lock'];
 const PAYMENT_EVIDENCE_APPROVAL_MEMBERS = ['prepare', 'open', 'reopen', 'confirm', 'settle'];
-const RPC_FAILED = 'node_wallet_rpc_failed';
 const RPC_INVALID = 'node_wallet_rpc_invalid';
 const STAGE_BEFORE_TAKE = 'before_take';
 const STAGE_NOT_DISPATCHED = 'not_dispatched';
@@ -107,27 +108,6 @@ export { bindingId as demosNetworkBindingId } from '../dacs/network-binding.mjs'
 function createHeldAdapter(admission, adapter) {
   const wrapped = admitPublicFactory(() => adapter, { passive: ['readAccountNonce', 'readTransactionState'], purchase: true })({ admission });
   return Object.freeze(Object.fromEntries(Object.entries(wrapped).filter(([name]) => name !== 'actionsAdmitted')));
-}
-
-/**
- * Returns `{next(identity)}`: a stamp source whose stamps for one identity are strictly increasing
- * milliseconds, also when the clock repeats a millisecond or steps backward. `next` throws
- * OperationError(invalid_clock) when the clock gives a value that is not a positive safe integer.
- */
-export function createRpcStampSource(clock) {
-  const last = new Map();
-  return Object.freeze({ next(identity) {
-    const at = clock.now(), stamp = Math.max(at, (last.get(identity) ?? 0) + 1);
-    if (!Number.isSafeInteger(at) || at < 1 || !Number.isSafeInteger(stamp)) fail('invalid_clock');
-    last.set(identity, stamp);
-    return stamp;
-  } });
-}
-
-function readCanonicalRoot(endpoint, chainIdentity) {
-  const root = selectedNodeEndpoint(endpoint, { chainIdentity });
-  if (root === null) fail('transport_mismatch');
-  return new URL(root);
 }
 
 /**
@@ -255,15 +235,6 @@ export function authorityLabelOf(value) {
   if (isTp1AuthorityToken(value)) return value.label;
   if (typeof value === 'string' && (isTp1AuthorityLabel(value) || value.startsWith('TEST-'))) return value;
   return fail('authority_unbound');
-}
-
-// A transport failure seen by the SDK: a closed public message, the transport's own error as `cause`,
-// and whether the request reached the network (`stage`).
-class NodeRpcFailure extends Error {
-  constructor(cause, stage) {
-    super(RPC_FAILED, { cause });
-    this.code = RPC_FAILED; this.stage = stage;
-  }
 }
 
 const isOsAmount =value => typeof value === 'string' && OS_AMOUNT.test(value);
@@ -433,10 +404,14 @@ function guardedCrypto(inner, signScope, gate, approvedContent = (_content, debi
     }
     const { signing, transaction: { content } } = scope;
     // Both read the transaction again in the gate's synchronous run: the pass's checks get its numbers, then its whole content is compared with the message.
-    const askedTransaction = () => ({ nonce: scope.transaction.content?.nonce, referenceBlock: scope.transaction.content?.reference_block });
+    // `keyUnused()` answers true only once this signature was refused without its key call; while it runs, or after the call, false.
+    let called = false, refused = false;
+    const keyUnused = () => refused && !called;
+    const askedTransaction = () => ({ nonce: scope.transaction.content?.nonce, referenceBlock: scope.transaction.content?.reference_block, keyUnused });
     const approved = head => { const { transaction } = scope, debit = approvedContent(transaction.content, checkFinalContent(scope, message, refuseForm)); return signing ? signing.checkContent(transaction.content, debit, head, { hash: transaction.hash, message }) : debit; };
     const checkContent = head => { try { return approved(head); } catch (cause) { throw cause instanceof EmbeddedWalletError ? cause : refuseContent(cause); } };
-    return gate.pass({ phase: 'sign', askedTransaction, checkContent, signing, content }, () => { signing?.keyCallStarts(); keyCallStarts(scope.transaction.content); return inner.sign(algorithm, message); });
+    return gate.pass({ phase: 'sign', askedTransaction, checkContent, signing, content }, () => { signing?.keyCallStarts(); keyCallStarts(scope.transaction.content); called = true; return inner.sign(algorithm, message); })
+      .catch(error => { refused = true; throw error; });
   };
   const wrapper = new Proxy(inner, { get(target, key) {
     if (key === 'sign') return sign;
