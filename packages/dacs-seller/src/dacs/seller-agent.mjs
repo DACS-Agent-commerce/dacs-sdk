@@ -1,3 +1,11 @@
+import { checkPreCommitmentGate, PROFILE_JOB_HELD, heldJobRefusal } from "./seller-saved-request.mjs";
+import { signedBytes } from "@kynesyslabs/dacs";
+import { BASE_REQUIREMENT } from "@kynesyslabs/dacs";
+import { capture, profileGate, stillAdmitted } from "@kynesyslabs/dacs/ingress/v1";
+import { decidePair as decideDirectedPair, requirementHash } from "@kynesyslabs/dacs";
+import { identityPresentationValid, vetRecordBinding } from './session-admission.mjs';
+import { sellerPairReader, sellerPolicyDigest } from './two-sided-host.mjs';
+import { matchesProfileMark } from "./seller-start.mjs";
 import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { createFixtureSettlement } from './fixture-settlement.mjs';
 import { operatorBuyerAccessConfig } from '../devnet-demo/buyer-access.mjs';
@@ -30,7 +38,7 @@ import { heldNativeEvidence } from './payment-evidence-refusal.mjs';
 import { isEvidenceMissing, readUnsignedStep } from './seller-unsigned-step.mjs';
 import { commitOnSignatureConfig, verifySignatureAgreement, verifyAgreementCreateAuthorization } from './commit-on-signature.mjs';
 import { BARE_HASH_DOMAIN, createSignatureDomainLatch } from './signature-domain.mjs';
-import { canonicalize, paymentEvidenceAddress, verifySellerPaymentIntake, commitFixedPriceAgreement, contentHash, isListing, createInMemoryFencedSessionStore, createInMemorySellerReceiptStore, fixedPriceAgreementLogicalAddress, finalizeFixedPriceAgreementContributions, finalityCommitmentAddress, identityBundleHash, isCanonicalJobId, isVerifiedListingAdmission, sameCanonicalClaimIdentity, isIdentityBundle, respondToFixedPriceAgreementProposalDurable, sellerFulfilmentVetModeOf, sellerFulfilmentVetRequirementsViolation, sha256Hex, signComponentArtifact, ARTIFACT_SEPARATORS, canonicalSellerSettlementId, compositeVerificationAddress, createFsFencedSessionStore, runDurableFulfilmentToDeliveryReady, verifySettlementEvidence, signedBytes, deriveFixedPriceAgreement, createFixedPriceAgreementSigningPlan, fixedPriceAgreementSignedBytes } from '@kynesyslabs/dacs';
+import { signComponentArtifact, ARTIFACT_SEPARATORS, canonicalize, paymentEvidenceAddress, verifySellerPaymentIntake, commitFixedPriceAgreement, contentHash, isListing, createInMemoryFencedSessionStore, createInMemorySellerReceiptStore, fixedPriceAgreementLogicalAddress, finalizeFixedPriceAgreementContributions, finalityCommitmentAddress, identityBundleHash, isCanonicalJobId, isVerifiedListingAdmission, sameCanonicalClaimIdentity, isIdentityBundle, respondToFixedPriceAgreementProposalDurable, sellerFulfilmentVetModeOf, sellerFulfilmentVetRequirementsViolation, sha256Hex, canonicalSellerSettlementId, compositeVerificationAddress, createFsFencedSessionStore, runDurableFulfilmentToDeliveryReady, verifySettlementEvidence, deriveFixedPriceAgreement, createFixedPriceAgreementSigningPlan, fixedPriceAgreementSignedBytes } from '@kynesyslabs/dacs';
 import { isNativeDeliveryEvidence } from './delivery-evidence.mjs';
 import { inlineDeliverySizeProblem } from './inline-delivery.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -42,7 +50,7 @@ import { railAuthorityConfig, intakeRailDefinition, validateSellerListing } from
 import { deliverySweep } from '../devnet-demo/delivery-sweep.mjs';
 import { unsignedDeliveryEvidence } from './delivery-evidence-retry.mjs';
 import { readRetainedBounded, readFailureCode } from './bounded-reads.mjs';
-import { listingRevocationProblem, sessionAdmissionConfig, sessionAdmissionProblem, readAdmissionCapability, vetAnchorReceiptProblem, vetRecordProblem, SELLER_PROFILE } from './session-admission.mjs';
+import { isOrchestratorVetMode, listingRevocationProblem, sessionAdmissionConfig, sessionAdmissionProblem, readAdmissionCapability, sellerBundleProblem, sellerRecordVerifier, vetAnchorReceiptProblem, vetRecordProblem, SELLER_PROFILE, twoSidedProfile } from './session-admission.mjs';
 import { anchorWriteMessage, fixtureRef, signAnchorWrite, verifyFixtureRecord, writeFixtureAnchor, fixtureTxRef, canonicalSignature } from './fixture-anchors.mjs';
 import { createSellerDurableState } from './seller-durable-state.mjs';
 import { agentEffectOperation, createAgentEffectSigner } from './agent-effect-signer.mjs';
@@ -52,7 +60,6 @@ import { isResumeAnswer, refuseResume, resumeRequired, resumeRouteKinds, resumeR
 import { DEFAULT_SELLER_MAX_JOBS } from './seller-capacity-defaults.mjs';
 import { NATIVE_PAYMENT_EVIDENCE, NATIVE_READ_MISSES, nativePaymentEvidenceConfig, checkNativePaymentEvidence } from './native-payment-evidence-consumer.mjs';
 import { isPaymentEvidenceWalletJournalPair, paymentEvidenceWalletJournalOf } from './payment-evidence-wallet-journal.mjs';
-import { sellerBundleProblem, sellerRecordVerifier } from './session-admission.mjs';
 import { demDeliveryContextConfig, demDeliveryContextVetMode, resolveDemDeliverySellerContext } from './dem-delivery-context-consumer.mjs';
 import { nativeDemDeliveryConfig, hasGuardedNativeDemDelivery, submitNativeDemDelivery, reconcileNativeDemDelivery, readNativeDemDelivery, verifyNativeDemDeliveryReceipt, isDeadRefusedCreate, isProvenUnsignedAbsence, mayPublishAgain, PASSIVE_RETAINED_READ } from './native-dem-delivery-consumer.mjs';
 import { preparedDelivery } from './prepared-delivery.mjs';
@@ -74,6 +81,8 @@ import { assertNewText } from '../util/combining.mjs';
 import { printable } from '../util/printable.mjs';
 import { cutText } from '../util/text.mjs';
 import { assertUnsavedText, savedAgreementOf } from '../util/saved-text.mjs';
+import { proposalTimeProblem } from './seller-proposal-time.mjs';
+import { SellerTransportError } from './seller-transport-auth.mjs';
 /** A seller refusal with its stable code and HTTP status (422 by default). */
 export class SellerAgentError extends Error {
   constructor(code, message, status = 422, options = {}) {
@@ -85,6 +94,61 @@ export class SellerAgentError extends Error {
 
 class OpenCommitmentError extends SellerAgentError {}
 export class LatePaymentRefusal extends SellerAgentError {}
+
+// Only a proven unsigned attempt with no payment can give up its reservation.
+export function clearUnsignedCommitmentMark({
+  session, commitmentProvenUnsigned, retainsPaymentWork, holdsRecordedPayment,
+  refusalCode, releaseSignatureCommitment = () => {}, persist,
+}) {
+  if (!session || session.commitment || session.signatureCommitmentHeld) return false;
+  if (commitmentProvenUnsigned !== true) return false;
+  if (refusalCode === 'PROFILE-JOB-HELD') return false;
+  let hasPayment;
+  try { hasPayment = retainsPaymentWork() !== false || holdsRecordedPayment() !== false; }
+  catch { return false; }
+  if (hasPayment) return false;
+  if (session.commitCreatedAt === undefined && !session.commitmentPublishAsked && !session.signatureCommitmentAttempt) return false;
+  delete session.commitCreatedAt;
+  delete session.commitmentPublishAsked;
+  if (session.signatureCommitmentAttempt) {
+    delete session.signatureCommitmentAttempt;
+    releaseSignatureCommitment();
+  }
+  persist(session);
+  return true;
+}
+
+export function verifyAgreementAgainstMutual({
+  agreement, vetRequirements, listingBuyerRequirement, sellerRequirement,
+  mutual, buyerBundle, sellerBundle, buyerClaim, sellerClaim,
+}) {
+  if (mutual === null || mutual === undefined) {
+    return Object.freeze({ ok: false, reason: 'both Vet checks have not passed' });
+  }
+  if (canonicalize(agreement.buyer.vetRecordRef) !== canonicalize(mutual.sellerAboutBuyer.receipt)) {
+    return Object.freeze({ ok: false, reason: 'Agreement buyer Vet reference differs from mutual' });
+  }
+  if (canonicalize(agreement.seller.vetRecordRef) !== canonicalize(mutual.buyerAboutSeller.receipt)) {
+    return Object.freeze({ ok: false, reason: 'Agreement seller Vet reference differs from mutual' });
+  }
+  const pairs = [
+    ['buyer', agreement.buyer.vetRecordRef, listingBuyerRequirement, buyerClaim, identityBundleHash(buyerBundle), mutual.sellerAboutBuyer.record],
+    ['seller', agreement.seller.vetRecordRef, sellerRequirement, sellerClaim, identityBundleHash(sellerBundle), mutual.buyerAboutSeller.record],
+  ];
+  for (const [role, ref, expectedReq, primaryClaim, bundleHash, record] of pairs) {
+    const entry = vetRequirements.find((item) => canonicalize(item.vetRecordRef) === canonicalize(ref));
+    if (!entry || entry.freshness.length !== 0 || entry.dealSpecific.length !== 0) {
+      return Object.freeze({ ok: false, reason: `${role} Vet requirement entry is missing or carries results` });
+    }
+    if (canonicalize(entry.requirement) !== canonicalize(expectedReq)) {
+      return Object.freeze({ ok: false, reason: `${role} Vet requirement differs from decided requirement` });
+    }
+    if (record.evaluatedParty !== primaryClaim || record.bundleHash !== bundleHash) {
+      return Object.freeze({ ok: false, reason: `${role} Vet record party or bundle hash differs from Agreement` });
+    }
+  }
+  return Object.freeze({ ok: true });
+}
 
 // What the native profile reads and writes instead of a fixture substrate.
 const fixtureDisabled = async () => { throw new SellerAgentError('fixture_substrate_disabled', 'the native seller profile has no fixture substrate', 503); };
@@ -101,6 +165,10 @@ const PLACEHOLDER_AGREEMENT_SIGNATURE = Buffer.alloc(64, 0).toString('base64url'
 // effect in the journal, so a request refused while the operator's
 // configuration was incomplete runs once it is complete. A new gate goes here.
 export const SELLER_PRE_EFFECT_REFUSALS = Object.freeze(['vet_context_required', 'session_admission_required', 'settlement_profile_unavailable', 'rail_unavailable', 'native_evidence_required', 'bundle_finalization_unavailable']);
+// These refusals precede an effect. An OpenCommitmentError carries the same
+// deadline code for the caller while publication still needs readback.
+// A commitment_failed result can also follow a write and stays uncertain.
+const purchaseRefusals = ['PROFILE-JOB-MISSING', 'PROFILE-JOB-POLICY-CHANGED', 'VET_RECORD_REFUSED'];
 // These refusals precede an effect. An OpenCommitmentError carries the same
 // deadline code for the caller while publication still needs readback.
 // A commitment_failed result can also follow a write and stays uncertain.
@@ -164,8 +232,6 @@ export function transportOutcome(path, result = {}, { retained = true, recoverin
   return { disposition: noEffect ? 'no-effect' : retry ? 'retry' : 'present', status: refusal ? error.status : 200,
     value: refusal ? { error: error.code, message: error.message } : answer, settle: true, retry, noEffect };
 }
-import { proposalTimeProblem } from './seller-proposal-time.mjs';
-import { SellerTransportError } from './seller-transport-auth.mjs';
 // Readback failures of retained native evidence work (the commitment and
 // Agreement readback): a retry answers them as held, with the cause.
 const RETAINED_READBACK_FAILURES = new Set(['commitment_failed', 'commitment_readback_required', 'substrate_unavailable', 'agreement_not_anchored', 'agreement_anchor_invalid', 'agreement_substituted', 'seller_agreement_readback_required']);
@@ -284,7 +350,7 @@ const CHALLENGE_LEDGER_METHODS = Object.freeze(['retained', 'jobBinding']);
 export async function createSellerAgent(options) {
   // Before the options are read, so a call without any is refused by the guard too.
   assertKitOperationAdmitted('createSellerAgent');
-  let { effectSigner, integritySigner, readOnlyAnswerSigner, effectBoundary, listing, anchors, observeDemosTransfer, afterPaymentObservation = null, now = () => Date.now(), durableDirectory, agreementAnchor = null, nativePaymentEvidence = null, demDeliveryContext = null, nativeDemDelivery = null, nativeArtifactAnchor = null, deliverableProducer = null, deliverySchemaVerifier = null, maxJobs = DEFAULT_SELLER_MAX_JOBS, jobSlotReleased, deliveryEvidenceEnabled = false, buyerAccess = null, readIssued = null, vetMode: vetModeOption, commitOnSignature = false, signatureBuyer = null, signatureCommitmentReady = null, contextRequest = null, closedBootstrapGate = null, railAuthority = null, sessionAdmission = null, challengeLedger = null, reconcilePaymentEvidence = null, resumeDeliverableCreate = null, simulatedFixture = false, receiptFeeCeilings = null } = options;
+  let { effectSigner, integritySigner, readOnlyAnswerSigner, effectBoundary, listing, anchors, observeDemosTransfer, afterPaymentObservation = null, now = () => Date.now(), durableDirectory, agreementAnchor = null, nativePaymentEvidence = null, demDeliveryContext = null, nativeDemDelivery = null, nativeArtifactAnchor = null, deliverableProducer = null, deliverySchemaVerifier = null, maxJobs = DEFAULT_SELLER_MAX_JOBS, jobSlotReleased, deliveryEvidenceEnabled = false, buyerAccess = null, readIssued = null, vetMode: vetModeOption, commitOnSignature = false, signatureBuyer = null, signatureCommitmentReady = null, contextRequest = null, closedBootstrapGate = null, railAuthority = null, sessionAdmission = null, challengeLedger = null, reconcilePaymentEvidence = null, resumeDeliverableCreate = null, simulatedFixture = false, receiptFeeCeilings = null, twoSided: hostChecks = null, purchaseProfile = null, recordWait = null } = options;
   const network = rememberNetwork();
   if (!Number.isSafeInteger(maxJobs) || maxJobs < 1) throw new TypeError('maxJobs must be a positive safe integer');
   commitOnSignature = commitOnSignatureConfig(commitOnSignature);
@@ -337,6 +403,9 @@ export async function createSellerAgent(options) {
         : null;
   const nativeEvidence = nativePaymentEvidenceConfig(nativePaymentEvidence);
   const deliveryContext = demDeliveryContextConfig(demDeliveryContext);
+  // Capture the provider before the host transfers its inputs to the stores.
+  // Only the purchase's saved profile may select this reader.
+  const directedReader = sellerPairReader(deliveryContext);
   // The agent's one Vet mode (default counterparty): the host composes it, and it
   // must be the mode its DEM context capability was built in (none: the default).
   const vetMode = sellerFulfilmentVetModeOf(vetModeOption);
@@ -358,6 +427,35 @@ export async function createSellerAgent(options) {
   // submit is the capability's, so that every signed Deliverable CREATE is kept.
   const deliverableJournal = deliverableJournalFor(nativeDelivery, resumeDeliverableCreate);
   if(typeof deliveryEvidenceEnabled!=='boolean'||(deliveryEvidenceEnabled&&(!nativeArtifactAnchor||!nativeDelivery)))throw new TypeError('delivery evidence publication requires the explicit native demo delivery profile');
+  function heldProfile(jobId) { return new SellerAgentError(PROFILE_JOB_HELD, heldJobRefusal(jobId).message, 503); }
+  const sessions = new Map(), restoredMarks = new Map(); // A refused restore leaves the session cache empty.
+  const stepVetReads = new AsyncLocalStorage();
+  const runVetStep = (fn) => stepVetReads.run(new Map(), fn);
+  function twoSidedOrder(jobId) {
+    try { const profile = (purchaseProfile ?? challengeLedger?.purchaseProfile)?.(jobId), mark = sessions.get(jobId)?.twoSidedProfile ?? restoredMarks.get(jobId);
+      if (mark !== undefined && !matchesProfileMark(profile, mark)) throw heldProfile(jobId);
+      return twoSidedProfile(profile);
+    }
+    catch { throw heldProfile(jobId); }
+  }
+  // Called only after this job selected the two-sided path. Direct agents may supply the ports on admission.
+  // The host wires its stores after agent construction. Resolve them on each question, including the last
+  // synchronous check before signing. Never mix a partial host pair with readers from another source.
+  function savedPorts(jobId) {
+    try {
+      const host = hostChecks?.();
+      return host && ['readSavedRequest', 'ownList', 'readVetPair'].some(name => name in host) ? host : admission;
+    } catch { throw heldProfile(jobId); }
+  }
+  // Without the host's own ports, a saved two-sided job reads its pair through the context provider.
+  function providerPair(jobId) {
+    return Boolean(directedReader) && twoSidedOrder(jobId) && savedPorts(jobId) === admission;
+  }
+  const savedLocal = jobId => savedPorts(jobId)?.local ?? admissionLocal();
+  function sellerRequirement(context) {
+    const ref = canonicalize(context.input.seller.vetRecordRef);
+    return context.vetRequirements.find(item => canonicalize(item.vetRecordRef) === ref)?.requirement;
+  }
   const nativeProfile = agreementAnchor !== null || nativeArtifactAnchor !== null || nativeEvidence !== null || deliveryContext !== null || nativeDelivery !== null;
   if (nativeProfile && (agreementAnchor === null || nativeArtifactAnchor === null)) throw new TypeError('the native seller profile needs both agreementAnchor and nativeArtifactAnchor; it never falls back to the fixture substrate');
   if (nativeProfile && anchors != null) throw new TypeError('the native seller profile takes no fixture substrate (anchors)');
@@ -377,6 +475,13 @@ export async function createSellerAgent(options) {
   if (rail && !nativeProfile) throw new TypeError('the simulated fixture profile takes no railAuthority; it uses only the simulated fixture rail');
   if (nativeProfile && !rail) throw new TypeError(`the native seller profile needs railAuthority: it selects ${DEM_RAIL.railId} only from its steward-signed definition`);
   const admission = sessionAdmissionConfig(sessionAdmission);
+  // The wallet supplies no local policy. Use the same binding and digest as
+  // the wire, never the profile or policy digest from the saved request.
+  const admissionLocal = () => {
+    if (!hostChecks || admission?.local !== undefined) return admission?.local;
+    const profile = boundaryBinding.profile, policyDigest = sellerPolicyDigest(demDeliveryContext);
+    return profile.modules && policyDigest ? { profile, policyDigest } : undefined;
+  };
   if (admission && !nativeProfile) throw new TypeError('the simulated fixture profile takes no sessionAdmission');
   if (challengeLedger !== null && !CHALLENGE_LEDGER_METHODS.every(name => typeof challengeLedger[name] === 'function')) throw new TypeError(`challengeLedger must provide ${CHALLENGE_LEDGER_METHODS.join(', ')}`);
   if (admission && challengeLedger === null) throw new TypeError('sessionAdmission needs the challengeLedger that issues and admits its nonces');
@@ -1386,6 +1491,225 @@ export async function createSellerAgent(options) {
     // An unsigned margin refusal releases it inside the session transaction.
     if (commitOnSignature || session.signatureCommitmentAttempt) durable.releaseSignatureCommitment(session.buyerBundle.presentedBy, jobId);
   }
+
+  const gate = admission?.profileGate ?? profileGate;
+  const profileInput = ({ jobId, buyerBundle }) => ({ jobId, role: 'seller', buyer: buyerBundle.presentedBy, seller: claim, local: savedLocal(jobId) });
+  const unpaid = payment => payment?.started === null && payment.proof === null;
+  function enablePurchase(session, facts) {
+    const { jobId } = session;
+    if (!unpaid(facts.payment) || facts.jobSaved === undefined || facts.saved === undefined) throw heldProfile(jobId);
+    if (savedPorts(jobId) !== admission && (!facts.jobSaved || !facts.saved || !facts.admission)) throw heldProfile(jobId);
+    if (facts.jobSaved === false || facts.saved === null) throw new SellerAgentError('PROFILE-JOB-MISSING', 'the saved opening request is missing', 409);
+    const input = checkAdmission(session, facts);
+    input.peer = capture(facts.saved.bytes, { expectedHash: facts.saved.hash }).value;
+    const enabled = checkPreCommitmentGate({ facts, profileGate: gate, input });
+    if (!enabled.ok) {
+      if (enabled.code === PROFILE_JOB_HELD || enabled.code === 'PROFILE-NO-NEW-PURCHASE') throw heldProfile(jobId);
+      throw new SellerAgentError(enabled.code, 'the saved opening request does not match this purchase', 409);
+    }
+  }
+  function currentOpening(jobId, facts) {
+    let current;
+    try { current = savedPorts(jobId).readSavedRequest(jobId); }
+    catch { throw heldProfile(jobId); }
+    if (current?.saved?.hash !== facts.saved.hash || current.saved.policyDigest !== facts.saved.policyDigest ||
+        current.jobSaved !== true || current.admission === undefined || canonicalize(current.admission) !== canonicalize(facts.admission)) throw heldProfile(jobId);
+    return { ...current, payment: facts.payment };
+  }
+  function checkAdmission(session, facts) {
+    const input = profileInput(session), { jobId } = input;
+    if (facts.admission === undefined) throw heldProfile(jobId);
+    let admitted;
+    try {
+      const { base, revision, modules } = input.local.profile;
+      admitted = stillAdmitted(facts.admission, savedPorts(jobId).ownList.read(), { base, revision, modules }, { jobId, role: 'buyer', party: input.buyer });
+    } catch { throw heldProfile(jobId); }
+    if (!admitted.ok) {
+      const code = admitted.error.code;
+      if (!['ADMISSION-NOT-LISTED', 'ADMISSION-OTHER-VERSION', 'ADMISSION-MISSING', 'ADMISSION-OTHER-SESSION', 'ADMISSION-OTHER-PARTY'].includes(code)) throw heldProfile(jobId);
+      writeDiagnosticLine(`seller-admission: ${jobId} ${code}`);
+      throw new SellerAgentError('buyer_access_closed', 'the buyer is not admitted', 403);
+    }
+    return input;
+  }
+
+  // The provider strictly verifies each record with control of the exact
+  // presentation and a shared recovered job pin. Independently check the
+  // signed bytes and references against the agent's admitted parties.
+  async function readDirectedPair(session, context, signal) {
+    const { jobId, buyerBundle } = session;
+    if (context.input.jobId !== jobId || isOrchestratorVetMode(vetMode) ||
+        canonicalize(context.input.buyer.identityBundle) !== canonicalize(buyerBundle)) throw heldProfile(jobId);
+    const pair = await directedReader.readPair(context, signal);
+    signal.throwIfAborted();
+    if (canonicalize(pair.requirements.sellerAboutBuyer) !== canonicalize(listing.buyerRequirement)) throw heldProfile(jobId);
+    for (const [role, direction, party, verifier] of [
+      ['buyer', 'sellerAboutBuyer', buyerBundle.presentedBy, claim],
+      ['seller', 'buyerAboutSeller', claim, buyerBundle.presentedBy],
+    ]) {
+      const { identityBundle: bundle, vetRecordRef: ref } = context.input[role];
+      const { verification, receipt } = pair.sides[direction].copies[0];
+      const bundleHash = identityBundleHash(bundle);
+      const record = vetRecordBinding(verification.record, { ref, jobId, role, party, bundleHash, verifier, vetMode });
+      if (typeof record === 'string' || record.requirementHash !== requirementHash(pair.requirements[direction]) ||
+          !identityPresentationValid(bundle, bundleHash) || bundle.claims.some(c => c.expiresAt !== undefined) ||
+          receipt.state !== 'finalized' || vetAnchorReceiptProblem(receipt, { ref, jobId, party, vetMode })) throw heldProfile(jobId);
+    }
+    return pair;
+  }
+
+  // Both directions use the same registry snapshot. The receipt reader supplies authenticated write proofs.
+  // Within one step, a finalized passing pair may be reused for the same refs and hashes; fresh callers always read again.
+  async function checkPair(session, context, agreement, deadline, { fresh = false } = {}) {
+    const { jobId, buyerBundle } = session, buyer = buyerBundle.presentedBy;
+    const parties = { buyer, seller: claim }, purchase = { job: jobId, parties };
+    const ports = savedPorts(jobId), directed = ports !== admission;
+    let requirements = { sellerAboutBuyer: listing.buyerRequirement,
+      buyerAboutSeller: directed ? sellerRequirement(context) : SELLER_REQUIREMENT };
+    const { expectedEvaluations, otherSide, ownSide, decidePair } = ports;
+    let decision, invariantRefusal;
+    const readDirectedChallenge = () => {
+      const bound = challengeLedger.jobBinding(jobId);
+      if (bound?.nonce !== buyerBundle.sessionNonce || canonicalize(requirements.buyerAboutSeller) !== canonicalize(BASE_REQUIREMENT) ||
+          [buyerBundle, context.input.seller.identityBundle].some(bundle => bundle.claims.some(c => c.expiresAt !== undefined))) {
+        invariantRefusal = heldProfile(jobId);
+        throw invariantRefusal;
+      }
+      return { nonce: bound.nonce, until: challengeLedger.retained(bound.nonce).expiresAt };
+    };
+    const stepCache = !fresh ? stepVetReads.getStore() : undefined;
+    let cacheKey = null;
+    if (stepCache && agreement?.buyer?.vetRecordRef && agreement?.seller?.vetRecordRef && context?.input?.seller?.identityBundle) {
+      let buyerChallenge = null;
+      if (directed) {
+        try { buyerChallenge = readDirectedChallenge(); }
+        catch (cause) {
+          if (invariantRefusal && cause === invariantRefusal) throw cause;
+          throw new SellerAgentError('VET_RECORD_UNVERIFIED', 'Vet records are unavailable', 503, { cause });
+        }
+      }
+      cacheKey = canonicalize({
+        jobId,
+        directed,
+        buyerRef: agreement.buyer.vetRecordRef,
+        sellerRef: agreement.seller.vetRecordRef,
+        buyerBundleHash: identityBundleHash(buyerBundle),
+        sellerBundleHash: identityBundleHash(context.input.seller.identityBundle),
+        requirements,
+        vetRequirements: context.vetRequirements,
+        deadline,
+        buyerChallenge,
+        // The provider's pair is checked against the whole input, so another input is read again.
+        ...(providerPair(jobId) && { input: context.input }),
+      });
+      if (stepCache.get(cacheKey) === ports) return;
+    }
+    try {
+      // The pair includes local reader functions. Keep them inside one bounded call.
+      await readAdmissionCapability({ read: async (_, limits) => {
+        if (providerPair(jobId)) {
+          const pair = await readDirectedPair(session, context, limits.signal);
+          requirements = pair.requirements;
+          decision = decideDirectedPair({ session: purchase, requirements, sides: pair.sides, time: { now: now(), uncertainty: 0 }, deadline });
+          return true;
+        }
+        const buyerChallenge = directed ? readDirectedChallenge() : undefined;
+        const { evaluations } = expectedEvaluations(purchase, requirements);
+        const { vetRows, arrived, presented, row, deps, receiptOf, sessionRecipeRegistrySnapshotHash = null } = await ports.readVetPair({
+          jobId, evaluations, agreement, buyerBundle, sellerBundle: context.input.seller.identityBundle, ...(directed && { context, buyerChallenge }),
+        }, limits);
+        const question = direction => ({ evaluation: evaluations[direction], requirement: requirements[direction], presented: presented[direction], sessionRecipeRegistrySnapshotHash });
+        limits.signal.throwIfAborted();
+        const [otherResult, ownResult] = await Promise.allSettled([
+          Promise.resolve().then(() => otherSide(vetRows, arrived, question('buyerAboutSeller'), deps, receiptOf)),
+          Promise.resolve().then(() => ownSide(row, question('sellerAboutBuyer'), deps)),
+        ]);
+        limits.signal.throwIfAborted();
+        if (ownResult.status === 'rejected') throw ownResult.reason;
+        if (otherResult.status === 'rejected') throw otherResult.reason;
+        const buyerAboutSeller = otherResult.value;
+        const sellerAboutBuyer = ownResult.value;
+        for (const side of [sellerAboutBuyer, buyerAboutSeller]) {
+          if (side.state === 'fetched' && side.copies.some(copy => copy.receipt !== null && copy.receipt.state !== 'finalized')) throw new Error('Vet write is not final');
+        }
+        if (directed) for (const [role, party, side] of [['buyer', buyer, sellerAboutBuyer], ['seller', claim, buyerAboutSeller]]) {
+          const copy = side.copies?.[0], ref = agreement[role].vetRecordRef, record = copy?.verification?.record;
+          if (side.copies?.length !== 1 || copy.verification?.status !== 'valid' || !record ||
+              record.jobId !== jobId || !sameCanonicalClaimIdentity(record.evaluatedParty, party) ||
+              vetAnchorReceiptProblem(copy.receipt, { ref, jobId, party, vetMode })) {
+            throw new SellerAgentError('VET_RECORD_UNVERIFIED', 'Vet records are unavailable', 503);
+          }
+        }
+        decision = decidePair({ session: purchase, requirements, sides: { buyerAboutSeller, sellerAboutBuyer }, time: { now: now(), uncertainty: 0 }, deadline });
+        return true;
+      } }, 'read', null);
+    } catch (cause) {
+      // The Vet reader can also throw PROFILE-JOB-HELD. Preserve only this check's refusal.
+      if (invariantRefusal && cause === invariantRefusal) throw cause;
+      throw new SellerAgentError('VET_RECORD_UNVERIFIED', 'Vet records are unavailable', 503, { cause });
+    }
+    const result = verifyAgreementAgainstMutual({ agreement, vetRequirements: context.vetRequirements, mutual: decision.mutual,
+      listingBuyerRequirement: requirements.sellerAboutBuyer, sellerRequirement: requirements.buyerAboutSeller,
+      buyerBundle, sellerBundle: context.input.seller.identityBundle, buyerClaim: buyer, sellerClaim: claim });
+    // Decides proven failed vs not proven for a directed order: only a valid, finalized record for this job/party with overallDecision !== 'pass' may end an unpaid order.
+    const provenFailed = [decision.pair?.sellerAboutBuyer, decision.pair?.buyerAboutSeller]
+      .some(side => side?.state === 'recorded' && side.receipt !== null && side.record?.overallDecision !== 'pass');
+    if (directed && !provenFailed && (!result.ok || decision.job !== 'goes-on')) {
+      throw new SellerAgentError('VET_RECORD_UNVERIFIED', result.reason ?? 'both Vet checks have not passed', 503);
+    }
+    if (decision.job === 'ends-if-unpaid' && !session.payment && !session.paymentWork && !session.nativeEvidenceWork) {
+      const refusal = [['buyer', decision.pair?.sellerAboutBuyer], ['seller', decision.pair?.buyerAboutSeller]].find(([, side]) => side?.state === 'refused');
+      const code = decision.refusal || refusal?.[1]?.why || result.reason;
+      const PAIR_REFUSAL_TEXT = {
+        'receipt-wrong': 'the Vet record SR-2 receipt is for another address or hash (receipt-wrong)',
+        'record-other-job': 'the Vet record evaluates another job, party or bundle (record-other-job)',
+        'record-wrong-signer': 'the Vet record is not signed by its counterparty verifier (record-wrong-signer)',
+        'record-wrong-subject': 'the Vet record evaluates another job, party or bundle (record-wrong-subject)',
+        'record-other-presentation': 'the Vet record evaluates another job, party or bundle (record-other-presentation)',
+        'record-other-requirement': 'the Vet record does not verify against its requirement (invalid: requirement-hash-mismatch) (record-other-requirement)',
+      };
+      const text = Object.hasOwn(PAIR_REFUSAL_TEXT, code) ? (refusal && !decision.refusal ? `${refusal[0]}: ` : '') + PAIR_REFUSAL_TEXT[code] : code;
+      throw Object.assign(new SellerAgentError('VET_RECORD_REFUSED', text, 409), code ? { pairedCode: code } : {});
+    }
+    if (!result.ok || decision.job !== 'goes-on') throw new SellerAgentError('VET_RECORD_UNVERIFIED', result.reason ?? 'both Vet checks have not passed', 503);
+    if (stepCache && cacheKey) stepCache.set(cacheKey, ports);
+  }
+
+  // ---- DACS-3: finalized commitment (orchestrator) ----
+  // Check only the previous holder. Reserving the buyer for the new job still needs its own fenced write.
+  async function checkSignaturePlace(buyer, jobId) {
+    const holder = durable.pendingSignatureCommitment(buyer);
+    if (!holder || holder === jobId) return;
+    // An ordinary holder is released only by its own recovery.
+    if (!twoSidedOrder(holder)) throw unresolvedBuyer();
+    try {
+      await durable.withJob(holder, async old => runVetStep(async () => {
+        if (old?.buyerBundle.presentedBy !== buyer || durable.pendingSignatureCommitment(buyer) !== holder) return;
+        await restore(old);
+        try {
+          await commit({ jobId: holder }, { readbackOnly: true, adopt: true, pending: true, checkReport: false });
+        } catch (error) {
+          if (error.code !== 'agreement_not_anchored' || !old.signatureCommitmentAttempt || old.commitment) throw error;
+          const proof = await nativeArtifactAnchor?.agreementExclusion?.(structuredClone(old.agreementSignedProjection));
+          const signed = old.agreementSignedProjection;
+          const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+          if (!Number.isSafeInteger(proof?.blockNumber) || proof.blockNumber < 0 || !hash(proof.hash)) return;
+          if (!hash(signed?.hash)) return;
+          if (proof.kind !== 'room-10' || proof.hash !== signed.hash || !hash(proof.blockHash)
+            || !Number.isSafeInteger(signed.content?.reference_block) || signed.content.reference_block < 0
+            || !Number.isSafeInteger(signed.content.reference_block + 16)
+            || proof.blockNumber < signed.content.reference_block + 16
+            || !Number.isSafeInteger(proof.checkedThroughBlock) || proof.checkedThroughBlock < proof.blockNumber) return;
+          const closed = { ...old, signatureCommitmentClosed: proof };
+          persist(closed);
+          sessions.set(holder, closed);
+        }
+      }));
+    } catch { /* A busy job or incomplete proof leaves the place with its holder. */ }
+    if (durable.pendingSignatureCommitment(buyer)) throw unresolvedBuyer();
+  }
+
+  const unresolvedBuyer = () => new SellerAgentError('seller_signature_buyer_unresolved', 'this buyer already has an unresolved early commitment', 409);
 
   // ---- DACS-3: finalized commitment (orchestrator) ----
   // `readbackOnly` is internal (never an HTTP body field): a retained
