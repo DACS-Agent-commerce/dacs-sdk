@@ -1,11 +1,14 @@
 import timers from 'node:timers/promises';
+import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { dirname } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   BASE_REQUIREMENT, DACS_STANDARD_PIN, NO_CHOICE, ageLimits, canonicalize, contentHash, inCodeDomainRecipe, readAgeSetting, readCredentials,
   identityBundleHash, isIdentityBundle, requiredStanding, requirementFor, requirementHash, sha256Hex,
   unprovenDomainLink as nodeCannotProveDomainLink,
 } from '@kynesyslabs/dacs';
-import { EVIDENCE_HARD_LIMITS, provePayment, readRecordReceipt, startFor, trustFrom } from "@kynesyslabs/dacs/evidence";
+import { catchUp, EVIDENCE_HARD_LIMITS, provePayment, readRecordReceipt, startFor, trustFrom } from '@kynesyslabs/dacs/evidence';
 import { PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION, expectParticipant, profileGate, stillAdmitted } from '@kynesyslabs/dacs/ingress/v1';
 import { OperationError } from '../client-errors.mjs';
 import { purchaseStore } from '../seams/purchase-store-not-wired.mjs';
@@ -247,12 +250,25 @@ export function buyerRelease(chain, signing) {
   return start;
 }
 
+const refreshTable = `CREATE TABLE IF NOT EXISTS checked_block_refresh (
+  genesis_hash TEXT PRIMARY KEY, height INTEGER NOT NULL, hash TEXT NOT NULL, pairs TEXT NOT NULL)`;
+
 // Only the bare genesis key can start a payment. A record can also use earlier checked segments.
 const blockRows = `SELECT CAST(height AS TEXT) AS height, hash, pairs FROM checked_blocks
   LEFT JOIN checked_block_refresh USING (genesis_hash, height, hash)`;
 
 function blockRow(db, genesis) {
   return db.prepare(blockRows + ' WHERE genesis_hash = ?').get(genesis);
+}
+
+function recordBlock(db, genesis, through) {
+  const rows = db.prepare(blockRows + ` WHERE genesis_hash IN (?, ? || '/' || height)
+    AND height <= ? ORDER BY checked_blocks.height DESC`);
+  for (const row of rows.iterate(genesis, genesis, through)) {
+    const saved = checkedBlock(row, genesis);
+    if (saved) return saved;
+  }
+  return null;
 }
 
 function checkedBlock(row, genesisHash) {
@@ -262,6 +278,91 @@ function checkedBlock(row, genesisHash) {
     if (validStart(block, { genesisHash }) && String(block.height) === row.height && block.hash === row.hash) return block;
   } catch { /* Ignore damaged cache entries. */ }
   return null;
+}
+
+const pendingRecords = `CREATE TABLE IF NOT EXISTS checked_record_starts (
+  genesis_hash TEXT NOT NULL, address TEXT NOT NULL, through_height INTEGER NOT NULL,
+  PRIMARY KEY (genesis_hash, address)); CREATE TABLE IF NOT EXISTS checked_record_proofs (genesis TEXT, job TEXT, mask INTEGER, PRIMARY KEY (genesis, job))`;
+function recordTable(db) {
+  db.exec(pendingRecords);
+}
+
+const unsaved = new WeakMap();
+
+export function recordHolds(db, genesis, release, ended) {
+  if (!unsaved.has(db)) unsaved.set(db, new Map());
+  const waiting = Object.assign(unsaved.get(db), { ended });
+  return (address, mask = 0, height = release, required = false) => {
+    const prev = waiting.get(address);
+    waiting.set(address, { genesis, address, height: prev?.height ?? height, mask: (prev?.mask ?? 0) | mask });
+    (required ? saveCache : cacheWrite)(db, () => {});
+  };
+}
+
+function saveCache(db, save) {
+  const waiting = unsaved.get(db);
+  immediate(db, () => {
+    if (waiting?.size) recordTable(db);
+    for (const { genesis, address, height, mask } of waiting?.values() ?? []) {
+      const row = db.prepare('INSERT INTO checked_record_proofs VALUES (?,?,?) ON CONFLICT DO UPDATE SET mask=mask|excluded.mask RETURNING mask').get(genesis, address, mask);
+      if (row.mask === 3) db.prepare('DELETE FROM checked_record_starts WHERE genesis_hash = ? AND address = ?').run(genesis, address);
+      else db.prepare('INSERT OR IGNORE INTO checked_record_starts (genesis_hash,address,through_height) VALUES (?,?,?)').run(genesis, address, height);
+    }
+    save();
+  });
+  waiting?.clear();
+}
+
+function prune(db, genesis, height) {
+  const limit = height - (EVIDENCE_HARD_LIMITS.maxHistoryBlocks - 1);
+  const anchor = recordBlock(db, genesis, limit);
+  if (!anchor) return;
+  recordTable(db);
+  for (const { job } of db.prepare('SELECT job FROM checked_record_proofs WHERE genesis=?').all(genesis)) {
+    if (!unsaved.get(db)?.ended(job)) continue;
+    db.prepare('DELETE FROM checked_record_starts WHERE genesis_hash = ? AND address = ?').run(genesis, job);
+    db.prepare('DELETE FROM checked_record_proofs WHERE genesis=? AND job=?').run(genesis, job);
+  }
+  const { floor } = db.prepare('SELECT min(through_height) AS floor FROM checked_record_starts WHERE genesis_hash=?').get(genesis);
+  let keep = floor === null ? Infinity : recordBlock(db, genesis, floor)?.height ?? 0;
+  const older = db.prepare(`SELECT genesis_hash, height FROM checked_blocks
+    WHERE genesis_hash = ? || '/' || height AND height < ? ORDER BY height`).all(genesis, anchor.height);
+  const remove = db.prepare('DELETE FROM checked_blocks WHERE genesis_hash = ?');
+  const clear = db.prepare('DELETE FROM checked_block_refresh WHERE genesis_hash = ?');
+  for (const row of older) {
+    if (row.height >= keep) {
+      if (older.length > 128) keep = recordBlock(db, genesis, Math.min(Number.MAX_SAFE_INTEGER, row.height + EVIDENCE_HARD_LIMITS.maxHistoryBlocks - 1))?.height ?? row.height;
+      continue;
+    }
+    clear.run(row.genesis_hash);
+    remove.run(row.genesis_hash);
+  }
+}
+
+// If another writer holds the cache, this walk can still use the blocks it verified.
+function cacheWrite(db, save) {
+  try { saveCache(db, save); }
+  catch (error) {
+    if (error.code !== 'ERR_SQLITE_ERROR' || (error.errcode & 255) !== 5) throw error;
+  }
+}
+
+export function recordProgress(db, release, signal) {
+  const { chain, signing } = release;
+  return {
+    startAt(execution) {
+      db.exec(refreshTable);
+      const saved = recordBlock(db, chain.genesisHash, execution);
+      return saved ? startFor(chain, signing, saved) : release;
+    },
+    onReached(block) {
+      signal?.throwIfAborted();
+      cacheWrite(db, () => {
+        saveSegment(db, chain.genesisHash, block);
+        prune(db, chain.genesisHash, block.height);
+      });
+    },
+  };
 }
 
 function paymentPorts(db, chain, signing, nodeSource, finalResultFrom) {
@@ -346,4 +447,164 @@ function historyReader(nodeSource, signal, refresh, onWait = null) {
     }
     return { blocks, validatorLists: [...lists.values()], refreshBlocks, reachedTip: segment.reachedTip };
   };
+}
+
+function immediate(db, fn) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = fn();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+// The lease follows the original owner fields so all readers can compare process starts.
+function busy(dir, held, retry) {
+  const { OS_IDENTITY, START_UNREADABLE, UUID, leaseState } = require('../wallet/holder-incarnation.mjs');
+  const { self, runningStart } = OS_IDENTITY;
+  const pattern = new RegExp(`^${UUID}:(${UUID}|bt\\d{1,20}):(\\d{1,20}):(\\d{1,20})(?::(${UUID}))?$`);
+  const match = pattern.exec(held.owner);
+  if (!match || !Number.isSafeInteger(held.pid) || held.pid < 1) throw new Error('process_identity_unavailable');
+  const [, boot, ns, start, lease] = match;
+  const state = lease && dir ? leaseState(dir, lease) : null;
+  if (state === 'held') return true;
+  if (lease && (state !== 'free' || !Number.isSafeInteger(held.started_at))) throw new Error('process_lease_unavailable');
+  // After one interval the same free lease and process identity can be checked independently of wall time.
+  if (lease && held.started_at > Date.now() && (retry.owner !== held.owner || retry.pid !== held.pid || retry.started_at !== held.started_at)) {
+    Object.assign(retry, held);
+    throw new Error('process_lease_unavailable');
+  }
+  if (boot !== self.boot) return false;
+  if (ns !== self.ns) {
+    // Only the kernel lease crosses PID namespaces on this boot.
+    if (!lease) throw new Error('process_lease_unavailable');
+    return false;
+  }
+  const current = runningStart(held.pid);
+  if (current === START_UNREADABLE) throw new Error('process_identity_unavailable');
+  return current === start;
+}
+
+function acquire(db, retry) {
+  const { OS_IDENTITY: { self }, PROCESS_LEASE_ID, takeLease } = require('../wallet/holder-incarnation.mjs');
+  if (!self?.pids) throw new Error('process_identity_unavailable');
+  const { file } = db.prepare('PRAGMA database_list').get();
+  const dir = file && dirname(file);
+  if (dir) takeLease(dir);
+  return immediate(db, () => {
+    db.exec(`CREATE TABLE IF NOT EXISTS block_catch_up (
+      slot INTEGER PRIMARY KEY, owner TEXT NOT NULL, pid INTEGER NOT NULL, started_at INTEGER NOT NULL);
+      ${refreshTable}`);
+    const held = db.prepare('SELECT owner, pid, started_at FROM block_catch_up WHERE slot = 1').get();
+    if (held && busy(dir, held, retry)) return null;
+    const fields = [randomUUID(), self.boot, self.ns, self.start];
+    if (dir) fields.push(PROCESS_LEASE_ID);
+    const owner = fields.join(':');
+    db.prepare('INSERT OR REPLACE INTO block_catch_up VALUES (1, ?, ?, ?)').run(owner, process.pid, Date.now());
+    return owner;
+  });
+}
+
+function putBlock(db, key, block, replace) {
+  const { height, hash } = block;
+  const saved = db.prepare(`INSERT INTO checked_blocks (genesis_hash, height, hash, checked_at) VALUES (?, ?, ?, ?)
+    ON CONFLICT(genesis_hash) DO UPDATE SET height = excluded.height, hash = excluded.hash,
+    checked_at = excluded.checked_at WHERE height < ? OR ?`).run(key, height, hash, Date.now(), height, replace ? 1 : 0);
+  if (saved.changes !== 1) throw new Error('checkpoint_not_advanced');
+  db.prepare('INSERT OR REPLACE INTO checked_block_refresh VALUES (?, ?, ?, ?)').run(key, height, hash, JSON.stringify(block));
+}
+
+function saveSegment(db, genesis, block) {
+  if (!validStart(block, { genesisHash: genesis })) throw new Error('invalid_checkpoint');
+  putBlock(db, genesis + '/' + block.height, block, true);
+}
+
+function saveBlock(db, genesis, block, damaged) {
+  saveCache(db, () => {
+    // The first verified segment from the release may be below a damaged index.
+    // Replace only the exact bad row we read, never a concurrent repair.
+    const current = blockRow(db, genesis);
+    const previous = checkedBlock(current, genesis);
+    putBlock(db, genesis, block, damaged && isDeepStrictEqual(current, damaged));
+    // The hourly walk may have just passed another order's record.
+    if (previous) saveSegment(db, genesis, previous);
+    prune(db, genesis, block.height);
+  });
+}
+
+/** Read verified walks in the background. stop() releases the database before the host closes it. */
+export function startBlockCatchUp({ db, chain, nodeSource, signing, log, everyMs = 3_600_000 }) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const retry = {};
+  let active = false, owner = null, height = null, reachedTip = false, stopped = null;
+
+  function release() {
+    if (!owner) return;
+    db.prepare('DELETE FROM block_catch_up WHERE owner = ?').run(owner);
+    owner = null;
+  }
+  function report(reason) {
+    try {
+      if (typeof log === 'function') log(reason);
+      else log?.error(reason);
+    } catch { /* Logging cannot change the purchase or the checkpoint. */ }
+  }
+  function failed(reason) {
+    stopped = reason;
+    report(reason);
+  }
+  async function run() {
+    if (active || signal.aborted) return;
+    active = true;
+    try {
+      release();
+      owner = acquire(db, retry);
+      if (!owner) return;
+      const genesis = chain.genesisHash.toLowerCase();
+      const row = blockRow(db, genesis);
+      const saved = checkedBlock(row, genesis);
+      let damaged = saved ? null : row;
+      const start = startFor(chain, signing, saved);
+      height = start.checkpoint?.height ?? null;
+      reachedTip = false;
+      stopped = null;
+      let refresh = start.refreshBlocks ?? [];
+      const result = await catchUp({
+        start, signal, read: historyReader(nodeSource, signal, () => refresh,
+          () => report({ verdict: 'unknown', reason: 'node-starting' })),
+        async save(block) {
+          signal.throwIfAborted();
+          saveBlock(db, genesis, block, damaged);
+          damaged = null;
+          height = block.height;
+          refresh = block.refreshBlocks;
+        },
+      });
+      if (signal.aborted) return;
+      reachedTip = result.reachedTip;
+      if (result.stopped) failed(result.stopped);
+    } catch {
+      if (!signal.aborted) failed({ verdict: 'unknown', reason: 'evidence-unavailable' });
+    } finally {
+      active = false;
+      try { release(); }
+      catch { failed({ verdict: 'unknown', reason: 'evidence-unavailable' }); }
+    }
+  }
+
+  const timer = setInterval(run, everyMs);
+  timer.unref();
+  queueMicrotask(run);
+  return Object.freeze({
+    stop() {
+      clearInterval(timer);
+      controller.abort();
+      release();
+    },
+    state: () => deepFreeze({ height, reachedTip, stopped }),
+  });
 }

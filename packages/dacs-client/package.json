@@ -31,6 +31,7 @@
     "src/host/age-setting-store.mjs",
     "src/dacs/buyer-directed-vet.mjs",
     "src/dacs/seller-replies.mjs",
+    "src/host/purchase-checks.mjs",
     "src/dacs/continue-request.mjs",
     "src/dacs/two-sided-vet.mjs",
     "src/dacs/two-sided-vet-decision.mjs",
