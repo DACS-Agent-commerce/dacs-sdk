@@ -104,6 +104,16 @@ test('each interrupted read keeps only the contiguous checked numbers for the ne
   assert.equal(saved.length, 2);
 });
 
+test('a failed transaction leaves its number unexplained for an ordinary order and explains it for a two-sided one', async () => {
+  for (const twoSided of [undefined, false, true]) {
+    const { input } = history(), read = input.read;
+    input.unpaid.twoSided = twoSided;
+    input.read = async nonce => ({ ...await read(nonce), ...(nonce === 3 ? { content: transfer('seller'), failed: true } : {}) });
+    const result = await checkUnpaidHistory(input);
+    assert.deepEqual([result.proven, result.historyMissing], twoSided ? [true, undefined] : [undefined, true]);
+  }
+});
+
 test('the checkpoint needs its confirmed block and a matching account range', async () => {
   const { input, seen, saved } = history();
   input.confirm = async () => seen.length < 2;

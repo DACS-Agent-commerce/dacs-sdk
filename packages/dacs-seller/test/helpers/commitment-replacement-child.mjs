@@ -6,10 +6,10 @@
 import { once } from 'node:events';
 import { durableJournals, replacementWorld } from './commitment-replacement-world.mjs';
 
-// A fifth argument `recorded` opens the world with its recorded approvals.
-const [directory, time, mode, stop, recorded] = process.argv.slice(2);
+// A fifth argument `recorded` opens the world with its recorded approvals, `policy` as a seller in policy mode, `counterparty` as a two-sided one.
+const [directory, time, mode, stop, kind] = process.argv.slice(2);
 const { journals, close } = await durableJournals(directory, 'open');
-const w = await replacementWorld({ journals, directory, time: Number(time), recorded: recorded === 'recorded', stop: () => { process.kill(process.pid, 'SIGKILL'); } });
+const w = await replacementWorld({ journals, directory, time: Number(time), recorded: kind === 'recorded', policy: kind === 'policy', vetMode: kind === 'counterparty' ? kind : undefined, stop: () => { process.kill(process.pid, 'SIGKILL'); } });
 if (stop) {
   const refusal = { success: false, error: { code: stop } };
   if (stop === 'wallet-refused') w.controls.request = async () => refusal;
@@ -18,7 +18,7 @@ if (stop) {
     w.controls.readNetworkInfo = async () => ({ chainId: 42, forks: {
       osDenomination: { activated: true }, signatureDomain: { activated: ++reads > 1, activationHeight: 1 },
     } });
-  } else if (stop === 'nonce-lane-changed') w.controls.approval = async () => { w.controls.nonce = 2; };
+  } else if (stop === 'nonce-lane-changed') w.controls.approval = async () => { w.use(1); };
   else w.controls.approvalAnswer = refusal;
 }
 if (mode === 'race') {

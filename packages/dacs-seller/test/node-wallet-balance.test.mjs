@@ -12,6 +12,9 @@ test('readBalance is a bounded read; a stall or malformed answer returns its cau
   replyTo(world.node, 'getAddressInfo', row => jsonResponse(ok({ address: row.body.params[0].data.address, balance: '12500000000', nonce: 0 })));
   assert.deepEqual(await world.wallet.readBalance(), { address: world.wallet.address, balanceOs: '12500000000' });
 
+  const buyer = '0x' + 'ab'.repeat(32);
+  assert.deepEqual(await world.wallet.readBalance(buyer), { address: buyer, balanceOs: '12500000000' });
+
   for (const [label, response] of Object.entries({ 'a number': ok({ balance: 12.5 }), 'a negative amount': ok({ balance: '-1' }), 'a refusal': { result: 400, response: 'TEST-refused', require_reply: false, extra: null } })) {
     replyTo(world.node, 'getAddressInfo', () => jsonResponse(response));
     await assert.rejects(world.wallet.readBalance(), { code: 'seller_balance_invalid' }, label);

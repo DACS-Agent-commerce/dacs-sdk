@@ -581,6 +581,19 @@ async function watchOrder(t, source) {
   assert.equal(watch.ended(jobId), true);
   assert.equal(watch.ended(otherJob), false);
   assert.equal(watch.lineFor(jobId).proven(), false);
+  // Only a two-sided order stays verified into the next sweep and ends a late report that the full proof does not find.
+  const twoSided = Boolean(source), lateTx = sha256Hex('never landed');
+  watch.begin([[key, structuredClone(row)]]);
+  assert.equal(watch.ended(jobId), twoSided);
+  db.prepare('INSERT INTO kit_payment_transactions VALUES (?, ?, ?)').run(lateTx, jobId, wireOperationId({ jobId, seller, path: paths.payments }));
+  db.prepare('INSERT INTO kit_late_payment_reports SELECT ?, ?, ?, NULL').run(jobId, lateTx, binding);
+  await check();
+  assert.equal(watch.ended(jobId), twoSided);
+  assert.equal(db.prepare('SELECT reason FROM kit_late_payment_reports').pluck().get(), twoSided ? 'payment-absent-in-window' : null);
+  db.exec('DELETE FROM kit_late_payment_reports');
+  db.prepare('DELETE FROM kit_payment_transactions WHERE tx = ?').run(lateTx);
+  await check();
+  assert.equal(watch.ended(jobId), true);
   retire();
   assert.deepEqual(state(), held);
   sellerStoreInternals(store).closeUnpaidOrder(watch.lineFor);
