@@ -25,6 +25,8 @@
   "files": [
     "src/dacs/payment-proof-display.mjs",
     "src/host/payment-proof-checks.mjs",
+    "src/public/ingress/check.mjs",
+    "src/public/ingress/network.mjs",
     "src/dacs/seller-replies.mjs",
     "src/dacs/payment-inclusion.mjs",
     "src/dacs/payment-proof-lookups.mjs",
