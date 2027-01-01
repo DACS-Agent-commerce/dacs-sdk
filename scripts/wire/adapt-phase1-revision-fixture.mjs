@@ -17,7 +17,7 @@
 // synthetic identity record and local bindings. The original module is not
 // run here, so the output records no original verdicts.
 //
-// Usage: node scripts/wire/adapt-tp1-revision-fixture.mjs --sdk-dist dist --fixtures test/wire/fixtures --out <file>
+// Usage: node scripts/wire/adapt-phase1-revision-fixture.mjs --sdk-dist dist --fixtures test/wire/fixtures --out <file>
 import { createPublicKey, verify } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -56,7 +56,7 @@ const substitute = (v) => (typeof v === "string" ? substitutes.get(v) ?? v
 const revise = (p) => {
   const { id, ...rest } = p.profile;
   if ("revision" in rest) throw new Error("the pre-revision adaptation has no revision");
-  return { ...p, profile: { id, revision: wire.TP1_PROFILE_REVISION, ...rest, modules: wire.TESTNET_PROFILE_TP1.tuple } };
+  return { ...p, profile: { id, revision: wire.TP1_PROFILE_REVISION, ...rest, modules: wire.TESTNET_PROFILE_TP1.tuple, recordWrites: wire.TESTNET_PROFILE_TP1.recordWrites } };
 };
 const requestOf = (p) => revise(substitute(p));
 // A response binds the canonical request: its new requestHash is the new request's.
@@ -142,7 +142,7 @@ writeJson(resolve(args.out), {
   nature: "Second adaptation of plugin-wire-82bf8c4.original for testnet profile TP-1, derived from plugin-wire-82bf8c4.tp1-adapted. NOT verbatim: every message differs from the original by exactly the changes listed and the key substitution K-1, and was re-signed in one run.",
   publicationNote: "Metadata redacted for publication on 2026-10-18; the same cases were re-signed with fresh test keys by the pinned adapter.",
   derivedFrom: [ORIGINAL, ADAPTED],
-  generator: { path: "scripts/wire/adapt-tp1-revision-fixture.mjs", sha256: sha256Hex(readFileSync(self)) },
+  generator: { path: "scripts/wire/adapt-phase1-revision-fixture.mjs", sha256: sha256Hex(readFileSync(self)) },
   changes: [
     ...adapted.changes,
     { id: "D6-5", what: "exact revision and module versions in every profile member", from: null, to: "profile.revision" },

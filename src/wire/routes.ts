@@ -9,6 +9,8 @@
 // Paths are matched exactly against the raw request target: no query string,
 // alternate spelling or encoded alias reaches a handler.
 
+import { phaseOneWire } from "./revision.js";
+
 export const DACS_SELLER_HTTP_V1 = "dacs-seller-http/v1";
 /** Header carrying the base64url signed envelope (the plugin's header name). */
 export const DACS_SELLER_HTTP_HEADER = "x-dacs-seller-peer";
@@ -113,7 +115,8 @@ export const DACS_SELLER_HTTP_ROUTES: readonly DacsSellerHttpRoute[] = Object.fr
   sessionRoute(DACS_SELLER_SESSION_PATHS.bootstrap),
   sessionRoute(DACS_SELLER_SESSION_PATHS.identity),
   sessionRoute(DACS_SELLER_SESSION_PATHS.commands),
-  sessionRoute(DACS_SELLER_SESSION_PATHS.replies),
+  // Only a two-sided purchase asks this route. The table names it once the Phase 1 revision is selected.
+  ...(phaseOneWire ? [sessionRoute(DACS_SELLER_SESSION_PATHS.replies)] : []),
 ]);
 
 /** Find the route for an exact method and raw request target, or null. */

@@ -63,6 +63,8 @@ function bytesOf(view: ArrayBufferView): Uint8Array {
 /** sha256 hex of a UTF-8 string or raw bytes. */
 export function sha256Hex(input: string | Uint8Array): string {
   if (typeof input !== "string" && !ArrayBuffer.isView(input)) {
+    // Node words its own refusal, with a code. A browser has no such call.
+    globalThis.process?.getBuiltinModule?.("node:crypto")?.createHash("sha256").update(input);
     throw new TypeError("sha256Hex takes text, a typed array or a DataView");
   }
   const bytes = typeof input === "string" ? new TextEncoder().encode(input) : bytesOf(input);

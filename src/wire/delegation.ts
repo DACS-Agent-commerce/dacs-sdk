@@ -9,6 +9,7 @@
 // `dacs-chatgpt-plugin:seller-session-delegation:v1:`, the payload carries the
 // TP-1 `profile`, and the bytes are produced and verified only under a current
 // TP-1 binding.
+import { phaseOneWire } from "./revision.js";
 import { types } from "node:util";
 import { assertNewText } from "../canonical/combining.js";
 import { canonicalize } from "../canonical/jcs.js";
@@ -16,7 +17,7 @@ import { isCanonicalJobId } from "../negotiate/jobId.js";
 import { assertPeerProfile, assertTp1Binding, assertTp1Authority, isTp1WireProfile, type Tp1Binding, type Tp1WireProfile } from "./profile.js";
 import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS } from "./routes.js";
 import {
-  admitWireJson, isAdmittedValue, ownedBytes, claimKey, cloneJson, fail, hasKeys, HASH, isClaim, isListingPin, isUint, lacksProfile, ownedArtifact, ownedConfig, ownedFields, withCanonicalClaims,
+  admitWireJson, ownedBytes, claimKey, cloneJson, fail, hasKeys, HASH, isAdmittedValue, isClaim, isListingPin, isUint, lacksProfile, ownedArtifact, ownedConfig, ownedFields, withCanonicalClaims,
   sameCanonical, verifyEd25519, walletSignatureBytes, type JsonRecord, type ListingPin, type WireSigner,
 } from "./validate.js";
 
@@ -103,7 +104,9 @@ export interface DelegationScope {
   allowExpired?: boolean;
 }
 
-const SCOPE_KEYS = ["binding", "local", "profile", "buyer", "seller", "listingPin", "jobId", "time", "deadline", "allowExpired"] as const;
+const BASE_SCOPE_KEYS = ["binding", "local", "buyer", "seller", "listingPin", "jobId", "time", "deadline", "allowExpired"] as const;
+
+const SCOPE_KEYS = phaseOneWire ? [...BASE_SCOPE_KEYS, "profile"] as const : BASE_SCOPE_KEYS;
 
 /** Refuses a scope that leaves out a check or sets one to undefined: a skipped check must never read as a pass. */
 function assertCompleteScope(scope: unknown, fields: Partial<DelegationScope>): void {

@@ -39,7 +39,7 @@ export {
   type SavedRequest,
   type Session,
 } from "./profile/gate.js";
-export { approvedPolicy, onePolicy, type LocalPolicy, type Policy } from "./contract/compatibility.js";
+export { approvedPolicy, CREDENTIAL_AGE_DAYS, onePolicy, type LocalPolicy, type Policy } from "./contract/compatibility.js";
 export {
   admissionRefusal,
   admitParticipant,

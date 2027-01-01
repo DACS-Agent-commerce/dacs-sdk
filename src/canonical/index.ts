@@ -5,6 +5,7 @@ export {
   type RawJsonAdmissionStage,
 } from "./rawJson.js";
 export { canonicalize } from "./jcs.js";
+export { normalizeNfc } from "./combining.js";
 export { canonicalizeDecimal, assertPositiveAmount, baseUnits } from "./decimal.js";
 export {
   encodeAddressSegment,

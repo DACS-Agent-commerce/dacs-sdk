@@ -25,6 +25,7 @@ import {
 } from "../canonical/snapshot.js";
 import { DacsError, SubstrateError } from "../errors.js";
 import { signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
+import { phaseOneWire } from "../wire/revision.js";
 import type { OwnedAnchorScan } from "../substrate/anchorResolution.js";
 import type { AnchorWriteOnceOptions } from "../substrate/SubstrateAdapter.js";
 import type { Signer } from "../crypto/byteSignerTypes.js";
@@ -334,7 +335,6 @@ function assertContiguousHistory(
   }
 
   const versions = new Set<number>();
-  let hasOversizedPredecessor = false;
   for (const anchor of scan.anchors) {
     if (!anchor.programName.startsWith(prefix)) continue;
     const suffix = anchor.programName.slice(prefix.length);
@@ -351,18 +351,17 @@ function assertContiguousHistory(
       );
     }
 
-    // An oversized predecessor occupies its version. The target still requires a readable envelope.
+    // In Phase 1 an oversized predecessor occupies its version. The target still requires a readable envelope.
     let stored: ListingDraft | ListingEnvelope | undefined = readListingArtifact(anchor.value)?.listing;
     if (!stored) {
       const body = { ...anchor.value };
       delete body.signature;
-      if (version >= listing.listingVersion || !hasListingDraftShape(body) || oversizedListingOctets(body) === null ||
+      if (!phaseOneWire || version >= listing.listingVersion || !hasListingDraftShape(body) || oversizedListingOctets(body) === null ||
           listingEnvelopeShapeRefusal(anchor.value) !== null) {
         throw new DacsError(
           `listing history anchor ${anchor.address} is not a readable signed Listing`,
         );
       }
-      hasOversizedPredecessor = true;
       stored = body;
     }
     if (
@@ -386,9 +385,6 @@ function assertContiguousHistory(
         `listing version history has a gap: expected v${expected}, found v${ordered[index]}`,
       );
     }
-  }
-  if (hasOversizedPredecessor && versions.has(listing.listingVersion)) {
-    throw new DacsError("a history with an oversized Listing requires a new version");
   }
   return versions;
 }
@@ -421,13 +417,13 @@ export async function publishListingCore(
       "publishListing requires a normative unsigned DACS-1 §6.3.4 Listing",
     );
   }
-  // DACS-1 §6.3.2: a session nonce belongs to a session, and a Listing to none.
-  if (listing.seller.identity.sessionNonce !== undefined) {
+  // DACS-1 §6.3.2: a session nonce belongs to a session, and a Listing to none. Phase 0 Listings have one.
+  if (phaseOneWire && listing.seller.identity.sessionNonce !== undefined) {
     throw new DacsError("A Listing's identity must not carry a session nonce.", {
       code: "listing.identity_session_nonce",
     });
   }
-  const oversized = oversizedListingOctets(listing);
+  const oversized = phaseOneWire ? oversizedListingOctets(listing) : null;
   if (oversized !== null) {
     throw new DacsError(
       `the Listing draft has ${oversized} canonical bytes without its signature, over the ` +
@@ -562,7 +558,7 @@ export async function publishListingCore(
     }
   }
 
-  if (!signingBytesFor(listing, "Listing", isListingDraft).ok) {
+  if (phaseOneWire && !signingBytesFor(listing, "Listing", isListingDraft).ok) {
     throw new DacsError("Listing draft cannot be signed");
   }
   const signed = await signComponentArtifact(

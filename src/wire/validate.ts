@@ -7,7 +7,8 @@
 import { types } from "node:util";
 
 import type { ListingPin } from "../artifacts/types.js";
-import { assertCombiningMarkLimit } from "../canonical/combining.js";
+import { isAgreementArtifact, isListing, isReadableFinalityCommitmentRecord } from "../artifacts/validators.js";
+import { assertNewText } from "../canonical/combining.js";
 import { canonicalize } from "../canonical/jcs.js";
 import {
   admitRawJson,
@@ -20,6 +21,7 @@ import { publicKeyFromRaw, ed25519Verify } from "../crypto/ed25519.js";
 import { DacsError, type FaultCategory } from "../errors.js";
 import { hasExactModules } from "../ingress/v1/profile/exactModules.js";
 import { refusal } from "../ingress/v1/contract/refusals.js";
+import { phaseOneWire } from "./revision.js";
 
 /**
  * Who a refusal blames follows its status: 500 is this host's own
@@ -240,9 +242,73 @@ const sealed = new WeakSet<object>();
 const sealedHas = uncurry(WeakSet.prototype.has) as (set: WeakSet<object>, value: object) => boolean;
 const sealedAdd = uncurry(WeakSet.prototype.add) as (set: WeakSet<object>, value: object) => unknown;
 
+// A retained document is still authenticated by its consumer. Its original
+// text must survive admission, including keys within signed metadata.
+function retainedDocument(value: unknown): boolean {
+  return isListing(value) || isAgreementArtifact(value) || isReadableFinalityCommitmentRecord(value);
+}
+
+// Check new siblings of retained fields too. Only the text check sees this
+// view. Admission, hashing and signature checks always use the original.
+function newReplyText(body: unknown): unknown {
+  if (!isRecord(body)) return body;
+  const result = isRecord(body.result) ? body.result : undefined;
+  const answer = result && isRecord(result.answer) ? result.answer : body;
+  if (retainedDocument(answer)) {
+    return answer === body ? null : { ...body, result: { ...result, answer: null } };
+  }
+  const checked = { ...answer };
+  for (const key of ["listing", "signedListing", "agreement", "commitment"]) {
+    if (retainedDocument(answer[key])) checked[key] = null;
+  }
+  // A state reply repeats the saved plan alongside the buyer's contribution.
+  // The client compares that plan with its own copy before using the answer.
+  const proposal = answer.proposal;
+  if (isRecord(proposal) && isRecord(proposal.plan) && isRecord(proposal.buyerContribution) &&
+      isHash(proposal.plan.planHash) && proposal.plan.planHash === proposal.buyerContribution.planHash &&
+      isRecord(proposal.buyerContribution.signature)) {
+    checked.proposal = { ...proposal, plan: null };
+  }
+  const value = answer.value;
+  if (isRecord(value) && isRecord(value.input)) {
+    const input = value.input;
+    const verified = input.verifiedListing;
+    if (isRecord(verified) && isListing(verified.listing)) {
+      const seller = input.seller;
+      const sameIdentity = isRecord(seller) && isRecord(seller.identityBundle) &&
+        sameCanonical(seller.identityBundle, verified.listing.seller.identity);
+      checked.value = { ...value, input: {
+        ...input, verifiedListing: { ...verified, listing: null },
+        seller: sameIdentity ? { ...seller, identityBundle: null } : seller,
+      } };
+    }
+  }
+  // A direct reply carries CREATE objects. A delegated reply carries
+  // their exact JSON texts. Keep checking the address keys in both forms.
+  if (isRecord(answer.publicSignedCreates)) {
+    checked.publicSignedCreates = Object.fromEntries(Object.entries(answer.publicSignedCreates)
+      .map(([address, create]) => [address, isSignedCreate(create, address) ? null : create]));
+  }
+  if (isSignedCreate(answer.signedProjection)) checked.signedProjection = null;
+  return answer === body ? checked : { ...body, result: { ...result, answer: checked } };
+}
+
+function isSignedCreate(value: unknown, address?: string): boolean {
+  let create = value;
+  if (typeof value === "string") {
+    try { create = admitRawJson(Buffer.from(value, "utf8")); }
+    catch { return false; }
+  }
+  if (!isRecord(create) || !isHash(create.hash) || !isRecord(create.signature) ||
+      !isRecord(create.content) || !Array.isArray(create.content.data)) return false;
+  const operation: unknown = create.content.data[1];
+  return isRecord(operation) && isRecord(operation.metadata) &&
+    typeof operation.metadata.logicalAddress === "string" &&
+    (address === undefined || operation.metadata.logicalAddress === address);
+}
+
 /** Freeze an admitted value and record every container in it: what isAdmittedValue checks later. */
 function sealAdmitted<T>(value: T): T {
-  if (typeof value === "string") assertCombiningMarkLimit(value);
   if (value !== null && typeof value === "object") {
     for (const item of Object.values(value)) sealAdmitted(item);
     Object.freeze(value);
@@ -266,12 +332,37 @@ export function isAdmittedValue(value: unknown): boolean {
  * malformed UTF-8, BOMs, duplicate member names, out-of-profile numbers and
  * deep nesting without writing canonical text. CF-1 NFC-normalizes values
  * (never member names) later, when canonicalizing the admitted value for
- * hashing or verification. Whitespace and member order need not be canonical
- * except in the module versions of a signed profile.
+ * hashing or verification. Whitespace and member order need not be canonical.
+ *
+ * Under the Phase 1 revision the module versions of a signed profile must also
+ * be in canonical form, text keeps the limit on combining marks, and
  * `maxBytes` is a whole number from 1 to 1,048,576 (1 MiB); any other value
  * throws a `TypeError`, whatever the input is.
  */
 export function admitWireJson(bytes: Uint8Array, maxBytes: number, code: string, status = 400): unknown {
+  return readOrderJson(bytes, maxBytes, code, status, "new");
+}
+
+/**
+ * Reader of every received wire input. TP-1 admits raw JSON without the text and
+ * module checks of the Phase 1 revision, so text it saved stays readable.
+ */
+export function readOrderJson(
+  bytes: Uint8Array, maxBytes: number, code: string, status: number, source: "new" | "artifact" | "reply",
+): unknown {
+  if (phaseOneWire) return readWireJson(bytes, maxBytes, code, status, source);
+  try {
+    return sealAdmitted(admitRawJson(bytes, { maxBytes }));
+  } catch (error) {
+    if (error instanceof RawJsonAdmissionError) return fail(code, status, error.code, error);
+    throw error;
+  }
+}
+
+/** Internal admission contexts. The public JSON reader always treats input as new. */
+function readWireJson(
+  bytes: Uint8Array, maxBytes: number, code: string, status: number, source: "new" | "artifact" | "reply",
+): unknown {
   if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > DEFAULT_RAW_JSON_MAX_BYTES) {
     throw new TypeError(`maxBytes must be a whole number from 1 to ${DEFAULT_RAW_JSON_MAX_BYTES}`);
   }
@@ -279,9 +370,16 @@ export function admitWireJson(bytes: Uint8Array, maxBytes: number, code: string,
     const original = copyRawBytes(bytes, { maxBytes });
     const value = admitRawJson(original, { maxBytes });
     if (!hasExactModules({ original: () => original })) return fail(code, status, "MODULES-NOT-EXACT");
+    try {
+      assertNewText(value);
+    } catch (error) {
+      if (!(error instanceof DacsError) || error.code !== "canonical.combining_mark_limit") throw error;
+      if (source === "reply") assertNewText(newReplyText(value));
+      else if (source !== "artifact" || !retainedDocument(value)) throw error;
+    }
     return sealAdmitted(value);
   } catch (error) {
-    if (code === "peer_delegation_invalid" && error instanceof DacsError && error.code === "canonical.combining_mark_limit") {
+    if (error instanceof DacsError && error.code === "canonical.combining_mark_limit") {
       return fail(code, status, undefined, error);
     }
     if (error instanceof DacsError && error.code === "canonical.unicode_invalid") return fail(code, status);

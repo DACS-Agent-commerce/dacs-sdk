@@ -6,7 +6,7 @@ import { validatePricingBinding } from "../negotiate/commitment.js";
 import type { DurableRfqAgreementAuthority } from "../negotiate/durableRfqLifecycle.js";
 import { isCanonicalJobId } from "../negotiate/jobId.js";
 import type { RfqSessionState } from "../negotiate/rfq.js";
-import { deriveRfqAgreement, GENERATED_AT_SKEW_MS } from "../negotiate/rfqAgreement.js";
+import { deriveProposedRfqAgreement, deriveRfqAgreement, GENERATED_AT_SKEW_MS } from "../negotiate/rfqAgreement.js";
 import { amountOs, classifyPurchase } from "./negotiatedListing.js";
 import { hasKeys, isHash, isUint, sameCanonical } from "./validate.js";
 
@@ -84,12 +84,13 @@ const hasTalk = (job: Job): job is RfqJob => isUint(job.lifecycle?.revision) && 
 function matchesFinal(job: RfqJob, value: Resolved): boolean {
   const { session, finalized } = job.lifecycle;
   const { signatures, ...draft } = value.agreement;
+  const derive = job.role === "seller" ? deriveProposedRfqAgreement : deriveRfqAgreement;
   try {
     return sameCanonical(finalized, value.agreement) && sameCanonical(session, value.rfqSession) &&
       session.jobId === job.jobId && session.status === "accepted" &&
       signatures.length === 2 && signatures[0]?.party === session.buyer.primaryClaim &&
       signatures[1]?.party === session.seller.primaryClaim &&
-      sameCanonical(draft, deriveRfqAgreement({ ...job.authority, session, generatedAt: draft.generatedAt }));
+      sameCanonical(draft, derive({ ...job.authority, session, generatedAt: draft.generatedAt }));
   } catch {
     return false;
   }

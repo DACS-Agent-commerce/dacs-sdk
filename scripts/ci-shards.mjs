@@ -32,7 +32,7 @@ import { listTests } from "./ci-test-names.mjs";
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 export const NODE_LEGS = ["22", "24"];
-export const SHARDS = { seller: 14, client: 8, unit: 2, "kit-client": 4 };
+export const SHARDS = { seller: 16, client: 13, unit: 2, "kit-client": 8 };
 export const DEFAULT_WEIGHT = 30;
 // unit: most root Vitest files take well under a second, so a file with no weight counts as the mean of those that do.
 export const DEFAULT_WEIGHTS = { unit: 0.2 };
@@ -529,10 +529,19 @@ export const WEIGHTS = {
     "withheld-vet.test.mjs": 6,
     "write-ceiling-agreement.test.mjs": 1.2,
     "write-exclusion-window.test.mjs": 2.1,
+    // Files both lines timed carry the larger of the two weights.
+    // One local run, rounded up: one case asks a failing first question again until its real 240 seconds are over.
+    // The first weight is one local run; the other two are estimates from ordinary-order-as-before.test.mjs.
+    // One local run each.
   },
   // Node 22, slow hosted run. Match top-level TAP names to files in the glob's
   // order. Count from TAP start or the previous file's last "ok" to this file's last "ok", including startup.
   "kit-client": {
+    "commitment-send.test.mjs": 4,
+    "testnet-buy-context.test.mjs": 2,
+    // Estimate: two of its five cases took 100 s when the timing stopped.
+    "testnet-buy-paid-stop.test.mjs": 2,
+    "testnet-buy-readiness.test.mjs": 2,
     "acceptance-observer.test.mjs": 2,
     "block-clock.test.mjs": 89,
     "classification.test.mjs": 1,
@@ -603,9 +612,65 @@ export const WEIGHTS = {
     "testnet-buy-transfer.test.mjs": 20,
     // An estimate until a complete run is available: 17 purchases, some of them started twice.
     "testnet-buy-world-resume.test.mjs": 120,
+    // An estimate: 52 before, plus the two waits for an unanswered first question measured in one local run.
     "vet-signer.test.mjs": 30,
+    // Each file timed once on a shared server with node 22, two files at a time, rounded up to whole seconds.
   },
   client: {
+    "test/agreement-create-withdrawn.test.mjs": 57,
+    "test/agreement-host-hold.test.mjs": 4,
+    "test/broadcast-answer-resend.test.mjs": 3,
+    "test/buyer-funds-read.test.mjs": 1,
+    "test/buyer-owner-plan.test.mjs": 4,
+    "test/committed-inclusion-readback.test.mjs": 8,
+    "test/delegated-command-reask.test.mjs": 1,
+    "test/delegated-final-refusal.test.mjs": 75,
+    "test/give-back-lease.test.mjs": 3,
+    "test/held-paid-text.test.mjs": 46,
+    "test/issuance-handoff.test.mjs": 40,
+    "test/issued-payment-observation.test.mjs": 1,
+    "test/join-holds-and-settlement.test.mjs": 9,
+    "test/kept-payment-readback.test.mjs": 1,
+    "test/late-and-failed-reads.test.mjs": 150,
+    "test/late-payment-recovery.test.mjs": 53,
+    "test/native-resend-spacing.test.mjs": 95,
+    "test/node-wallet-network-profile.test.mjs": 4,
+    "test/observed-create-reread.test.mjs": 3,
+    "test/open-paid-orders.test.mjs": 71,
+    "test/other-key-payments.test.mjs": 4,
+    "test/paid-receipt-clock.test.mjs": 27,
+    "test/passive-anchor-reader.test.mjs": 14,
+    "test/proposal-wait.test.mjs": 14,
+    "test/protocol-service-layer.test.mjs": 1,
+    "test/purchase-admission-call.test.mjs": 2,
+    "test/purchase-issuance.test.mjs": 17,
+    "test/purchase-node-answers.test.mjs": 13,
+    "test/purchase-nonce-race.test.mjs": 3,
+    "test/purchase-rail.test.mjs": 2,
+    "test/purchase-used-numbers.test.mjs": 10,
+    "test/purchase-wallet-bridge-input.test.mjs": 1,
+    "test/qualification-driver-approval.test.mjs": 2,
+    "test/reference-block-readback.test.mjs": 11,
+    "test/reference-block-window.test.mjs": 1,
+    "test/retained-body.test.mjs": 2,
+    "test/seller-answer-text.test.mjs": 2,
+    "test/sqlite-statement-empty-text.test.mjs": 2,
+    "test/unconfirmed-payment.test.mjs": 4,
+    "test/unknown-transaction-status.test.mjs": 2,
+    "test/unreadable-transfer-amount.test.mjs": 2,
+    "test/wallet-payment-readback.test.mjs": 3,
+    "test/wallet-release-after-proof.test.mjs": 42,
+    "test/accepted-payment-missing-answer.test.mjs": 9,
+    "test/agreement-create-closed-unused.test.mjs": 35,
+    "test/agreement-create-delivery-retry.test.mjs": 5,
+    "test/agreement-create-late-receipt.test.mjs": 34,
+    "test/late-payment-retry.test.mjs": 39,
+    "test/late-payment-review.test.mjs": 36,
+    "test/native-answer-row-pair.test.mjs": 2,
+    "test/older-observed-create.test.mjs": 3,
+    "test/paid-create-deadline.test.mjs": 70,
+    "test/paid-effect-pass.test.mjs": 9,
+    "test/payment-pair-writes.test.mjs": 1,
     "test/cancel-confirm-order.test.mjs": 32.2,
     "test/paid-create-retirement.test.mjs": 5.8,
     "test/agreement-create-delivery.test.mjs": 30,
@@ -758,6 +823,7 @@ export const WEIGHTS = {
     "test/negotiation-buyer-rules.test.mjs": 2.5,
     "test/network-binding.test.mjs": 1,
     "test/new-purchase-text.test.mjs": 3,
+    "test/new-text.test.mjs": 5,
     "test/node-demos-loading.test.mjs": 8,
     "test/node-endpoint.test.mjs": 1,
     "test/node-payment-evidence-adapter.test.mjs": 17,
@@ -943,6 +1009,10 @@ export const WEIGHTS = {
     "test/wire-continuation.test.mjs": 28,
     "test/wire-delegation.test.mjs": 5,
     "test/wire-purchase-format.test.mjs": 1,
+    // Each file timed once on a shared server with node 22, two files at a time, rounded up to whole seconds.
+    // Estimate: seven of its eight cases took 115 s when the timing stopped.
+    // Estimate: 54 cases took 120 s when the timing stopped, and some were left.
+    "test/seller-durable-state-errors.test.mjs": 1,
   },
   // Duration per file in the Vitest report of `npm test` in a node 22 build-test-main job (merge queue, 2026-12-02),
   // for files of at least one second; every other file gets DEFAULT_WEIGHTS.unit.

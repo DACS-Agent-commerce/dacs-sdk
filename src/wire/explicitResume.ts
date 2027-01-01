@@ -15,6 +15,7 @@ import { isCanonicalJobId } from "../negotiate/jobId.js";
 import type { SellerSessionDelegationPayload } from "./delegation.js";
 import { wireRequestHash, type WireRequestPayload } from "./envelope.js";
 import { assertPeerProfile, assertPurchaseProfile, assertTp1Authority, assertTp1Binding, isTp1WireProfile, type Tp1Binding, type Tp1WireProfile } from "./profile.js";
+import { phaseOneWire } from "./revision.js";
 import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_ROUTES } from "./routes.js";
 import {
   admitWireJson, claimKey, cloneJson, envelopeSignatureBytes, fail, hasKeys, isClaim, isHash, isListingPin, isUint, NONCE, ownedArtifact, ownedConfig,
@@ -112,7 +113,8 @@ export async function signExplicitCreateResume(supplied: ExplicitCreateResumePay
   const payload = ownedArtifact(supplied, INVALID, 500) as ExplicitCreateResumePayload;
   await assertTp1Binding(binding, local);
   const bytes = resumeBytes(payload, 500);
-  await assertPurchaseProfile(payload.profile, binding, 500);
+  if (phaseOneWire) await assertPurchaseProfile(payload.profile, binding, 500);
+  else await assertPeerProfile(payload.profile, binding, 500);
   if (signer.claim !== payload.buyer) fail(INVALID, 500, "SIGNER");
   if (!isUint(now) || payload.expiresAt <= now || payload.expiresAt - now > DACS_SELLER_HTTP_LIMITS.maxSignedLifetimeMs) fail(INVALID, 500, "LIFETIME");
   const participants = [payload.buyer, payload.seller];
@@ -248,7 +250,7 @@ export async function verifyExplicitCreateResume(header: unknown, scope: Explici
   const received = admitHeader(header);
   try { assertNewText(received); } catch (cause) { fail(INVALID, 401, undefined, cause); }
   const p = received.payload as JsonRecord;
-  if (hasKeys(p, FIELDS)) await assertPeerProfile(p.profile, binding, 409, request.profile);
+  if (hasKeys(p, FIELDS)) await assertPeerProfile(p.profile, binding, 409, phaseOneWire ? request.profile : undefined);
   if (!isResumePayload(p)) return fail(INVALID);
   const signature = envelopeSignatureBytes(received.signature, SIGNATURE_INVALID);
   if (encodeHeader(p, signature.toString("base64url")) !== header) fail(INVALID);

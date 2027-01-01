@@ -18,6 +18,8 @@
 // bytes. Nothing marks a value as verified, so there is nothing to forge.
 import { types } from "node:util";
 
+import { ARTIFACT_SEPARATORS } from "../artifacts/registry.js";
+import { phaseOneWire } from "./revision.js";
 import { signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
 import type { AgreementArtifact, Listing } from "../artifacts/types.js";
 import { isPayeeBoundAgreementDocument, isChainTxRef, isListing, isReadableAnchorReceipt, isReadableFinalityCommitmentRecord } from "../artifacts/validators.js";
@@ -30,7 +32,7 @@ import { isCanonicalJobId } from "../negotiate/jobId.js";
 import { assertTp1Binding, type Tp1Binding } from "./profile.js";
 import { DACS_SELLER_HTTP_LIMITS } from "./routes.js";
 import {
-  admitWireJson, cloneJson, fail, hasKeys, isAdmittedValue, isClaim, isHash, isListingPin, isRecord, isUint, ownedArtifact, ownedBytes,
+  readOrderJson, cloneJson, fail, hasKeys, isAdmittedValue, isClaim, isHash, isListingPin, isRecord, isUint, ownedArtifact, ownedBytes,
   sameCanonical, verifyEd25519, type JsonRecord, type ListingPin,
 } from "./validate.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
@@ -47,13 +49,13 @@ export const MAX_WIRE_ARTIFACT_BYTES = DACS_SELLER_HTTP_LIMITS.maxResponseBodyBy
  */
 export function admitWireArtifact(bytes: Uint8Array): unknown {
   const owned = ownedBytes(bytes, "wire_input_invalid", 500, { maxBytes: MAX_WIRE_ARTIFACT_BYTES, code: "wire_artifact_rejected", status: 500 });
-  return admitWireJson(owned, MAX_WIRE_ARTIFACT_BYTES, "wire_artifact_rejected", 500);
+  return readOrderJson(owned, MAX_WIRE_ARTIFACT_BYTES, "wire_artifact_rejected", 500, "artifact");
 }
 
 /** The admitted value of a continuation input: exact bytes, admitted now, or a value the wire admitted. Anything else is refused as `code`. */
 function admittedInput(value: unknown, code: string): unknown {
   if (types.isUint8Array(value)) {
-    return admitWireJson(ownedBytes(value, code, 500, { maxBytes: MAX_WIRE_ARTIFACT_BYTES, code, status: 500 }), MAX_WIRE_ARTIFACT_BYTES, code, 500);
+    return readOrderJson(ownedBytes(value, code, 500, { maxBytes: MAX_WIRE_ARTIFACT_BYTES, code, status: 500 }), MAX_WIRE_ARTIFACT_BYTES, code, 500, "artifact");
   }
   return isAdmittedValue(value) ? value : fail(code, 500, "ARTIFACT-NOT-ADMITTED");
 }
@@ -122,6 +124,16 @@ const TP1_DELIVERY_PHASE = "deliver-storage-program";
 const TP1_DELIVERABLE_KIND = "storage-program";
 const TP1_PHASE_SEQUENCE = ["negotiate-fixed-price", TP1_COMMIT_PHASE, TP1_PAY_PHASE, TP1_DELIVERY_PHASE];
 
+function signatureInput(
+  record: unknown, kind: "Listing" | "PayeeBoundAgreementDocument" | "FinalityCommitmentRecord",
+  check: (value: unknown) => boolean,
+) {
+  if (phaseOneWire) return signingBytesFor(record, kind, check);
+  const domain = kind === "FinalityCommitmentRecord" ? FINALITY_COMMITMENT_DOMAIN : ARTIFACT_SEPARATORS[kind];
+  const recordHash = contentHash(record as JsonRecord);
+  return { ok: true as const, value: { recordHash, bytes: Buffer.from(domain + recordHash, "utf8") } };
+}
+
 /**
  * DACS-1 §6.3.4: a Listing verifier reconstructs `dacs-listing:v1:` followed
  * by the Listing's content hash and verifies `signature.value` against it
@@ -139,7 +151,7 @@ function assertListingSignature(listing: Listing): void {
   if (signature.algorithm !== "ed25519" || key === null ||
       !carriesClaim(listing.seller.identity.claims, signature.signer) || typeof signature.value !== "string" || !SIGNATURE.test(signature.value) ||
       Buffer.from(signature.value, "base64url").toString("base64url") !== signature.value) fail("continuation_listing_invalid", 500, "LISTING-SIGNATURE");
-  const input = signingBytesFor(listing, "Listing", isListing);
+  const input = signatureInput(listing, "Listing", isListing);
   if (!input.ok || !verifyEd25519(input.value.bytes, Buffer.from(signature.value, "base64url"), Buffer.from(key).toString("hex"))) fail("continuation_listing_invalid", 500, "LISTING-SIGNATURE");
 }
 
@@ -241,7 +253,7 @@ function assertCommittedAgreement(value: unknown, record: JsonRecord): { agreeme
   // no `priorPaymentDispositionRef` unless the Listing has a `pay-alternative` phase, and TP-1 has none.
   if (OTHER_DISCRIMINATORS.some((name) => name in agreement)) fail("continuation_agreement_invalid", 500, "DISCRIMINATOR");
   if ("priorPaymentDispositionRef" in (agreement.terms as JsonRecord)) fail("continuation_agreement_invalid", 500, "PRIOR-DISPOSITION");
-  const input = signingBytesFor(agreement, "PayeeBoundAgreementDocument", isPayeeBoundAgreementDocument);
+  const input = signatureInput(agreement, "PayeeBoundAgreementDocument", isPayeeBoundAgreementDocument);
   if (!input.ok || input.value.recordHash !== record.agreementHash || agreement.jobId !== record.jobId || !sameCanonical(agreement.listingRef, record.listingRef)) return agreementInvalid();
   const parties = agreement.parties as JsonRecord[];
   const claims = [parties.find((p) => p.role === "buyer")?.primaryClaim, parties.find((p) => p.role === "seller")?.primaryClaim];
@@ -316,7 +328,7 @@ export async function commitmentReceiptTime(value: unknown, agreement: unknown, 
   if (!hasKeys(signature, ["algorithm", "signer", "value"]) || signature.algorithm !== "ed25519" || !sameCanonicalClaimIdentity(signature.signer, scope.seller) ||
       typeof signature.value !== "string" || !SIGNATURE.test(signature.value) ||
       Buffer.from(signature.value, "base64url").toString("base64url") !== signature.value) invalid();
-  const input = signingBytesFor(record, "FinalityCommitmentRecord", isReadableFinalityCommitmentRecord);
+  const input = signatureInput(record, "FinalityCommitmentRecord", isReadableFinalityCommitmentRecord);
   const sellerKey = canonicalDemosAgentPublicKey(scope.seller);
   if (!input.ok || sellerKey === null || !verifyEd25519(input.value.bytes, Buffer.from(signature.value as string, "base64url"), Buffer.from(sellerKey).toString("hex"))) return invalid();
   // CA-6 says who committed; CA-7 that both parties agreed to what was committed.

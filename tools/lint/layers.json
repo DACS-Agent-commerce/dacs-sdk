@@ -3,6 +3,7 @@
   "units": [
     { "name": "errors", "layer": "kernel", "files": ["src/errors.ts", "src/version.ts"] },
     { "name": "job-id", "layer": "kernel", "files": ["src/negotiate/jobId.ts"] },
+    { "name": "wire-revision", "layer": "kernel", "files": ["src/wire/revision.ts"] },
     { "name": "internal", "layer": "kernel", "folders": ["src/internal/"] },
     { "name": "canonical", "layer": "kernel", "folders": ["src/canonical/"] },
     { "name": "crypto", "layer": "kernel", "folders": ["src/crypto/"] },
