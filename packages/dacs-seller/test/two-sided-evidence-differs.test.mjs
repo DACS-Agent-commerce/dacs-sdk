@@ -4,7 +4,7 @@ import { twoSidedHostSource as hostSource } from './helpers/two-sided-own-run.mj
 import { approved, digestOf, policy } from '../../dacs-client/test/helpers/approved-policy.mjs';
 import './helpers/kit-guard-fixture.mjs';
 import assert from 'node:assert/strict';
-import { cpSync, renameSync, rmSync } from 'node:fs';
+import { chmodSync, cpSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
@@ -208,6 +208,8 @@ for (const [place, { withheld, control }] of Object.entries(PLACES)) {
     t.after(() => rmSync(untouched, { recursive: true, force: true }));
     renameSync(directory, untouched);
     cpSync(untouched, directory, { recursive: true, preserveTimestamps: true });
+    // Node 22.24 gives the copied folder the default mode. The seller only opens one that is closed to others.
+    chmodSync(directory, 0o700);
     const store = await createSellerDurableState({ dir: directory, integritySigner, listingPin: listingPin(w.native.listing) });
     try {
       await store.withJob(jobId, (saved) => {
