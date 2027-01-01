@@ -3,7 +3,8 @@ import { dirname, join } from 'node:path';
 import { DURABLE_SYNC, publishFileExclusive, syncDirectory, syncFile } from '../devnet-demo/durable-file.mjs';
 import { createPrivateDirectory } from '../private-directory.mjs';
 import { SELLER_KEY_ALGORITHM, SELLER_KEY_FORMAT, SellerKeyError, loadKeyFile, parseSellerKeyRecord } from '../seller-key.mjs';
-import { SELLER_CONFIG_FILE, SELLER_CONFIG_FORMAT, SELLER_KEY_FILE, readBoundSellerConfig } from './config.mjs';
+import { SELLER_CONFIG_FILE, SELLER_CONFIG_FORMAT, SELLER_KEY_FILE, SellerConfigError, commandProfileRefusal, readBoundSellerConfig } from './config.mjs';
+import { LISTING_WITHOUT_NONCE } from '../dacs/listing.mjs';
 
 const CLAIM_PATTERN = /^did:demos:agent:[0-9a-f]{64}$/;
 const ADDRESS_PATTERN = /^(?:0x)?[0-9a-f]{1,128}$/;
@@ -94,10 +95,16 @@ const syncBarrier = (keyPath, configPath, dataDirectory) => durably(async () => 
  * `seller_data_directory_unavailable` (a filesystem failure, with its cause), `init_durability_failed` (a sync failure,
  * with its cause), `seller_key_*` and SellerConfigError refusals.
  */
-export async function runInit({ dataDirectory, identity, stdout }) {
+export async function runInit({ dataDirectory, identity, stdout }, testDependencies = {}) {
+  const profileRefusal = await commandProfileRefusal(testDependencies.profilePath);
+  if (profileRefusal !== null) throw new SellerConfigError(profileRefusal.code, profileRefusal.field);
   if (identity === undefined) throw refusal('seller_identity_unavailable');
   await createPrivateDirectory(dataDirectory);
   const keyPath = join(dataDirectory, SELLER_KEY_FILE), configPath = join(dataDirectory, SELLER_CONFIG_FILE);
+  // An ordinary seller.json is judged below, once the key is stored. Only a mismatched profile block is refused before that.
+  if (await lstatOrNull(configPath) !== null) await readBoundSellerConfig(dataDirectory).catch(error => {
+    if (LISTING_WITHOUT_NONCE || /^profile\b/.test(error.field)) throw error;
+  });
   await publishIfAbsent(keyPath, () => generatedKeyRecordText(identity));
   const { claim, address } = await readStoredIdentity(keyPath, identity);
   await publishIfAbsent(configPath, () => configTemplateText(dataDirectory));
