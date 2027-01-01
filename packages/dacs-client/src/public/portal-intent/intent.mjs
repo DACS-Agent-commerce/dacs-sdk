@@ -1,20 +1,12 @@
-// Bounded purchase intent for the embedded wallet's one Start approval
-// (DACS_INTENT_APPROVAL=on; default off). Pure and DOM-free so the wallet gate
-// (gate.mjs) and Node tests share it.
-//
-// The buyer approves an intent once: the Listing, seller, price, deliverable,
-// delivery deadline term, network, the app session key and its window, the
-// signatures and wallet writes it covers, a fee ceiling and an expiry. After
-// that the wallet signs nothing the server hands it as bytes. For each later
-// step it takes the server's structured draft (identity bundle, seller session
-// delegation, Agreement draft, broker challenge, Agreement CREATE), rebuilds
-// what it may sign from the intent, fixed protocol rules and the pinned
-// Listing it hash-checked itself, and signs only those bytes, with the same
-// separators and hashes as the server and the DACS SDK. Any mismatch throws
-// IntentMismatch before anything is signed.
-//
-// Signed formats and hash domains are unchanged: these functions only
-// re-derive what the server already asks the wallet to sign today.
+// Start approval for the embedded wallet, off by default. Fixed purchases bind
+// the draft and planned writes. A range binds only identity and delegation.
+// Rebuild a range on reload from the retained unpriced view, Start record and
+// original approval time. The private page clock gates each later action.
+
+import { baseUnits } from '@kynesyslabs/dacs/canonical';
+import { capture, MAX_INPUT_BYTES, signingBytes } from '@kynesyslabs/dacs/ingress/v1';
+import { checkListing, CLOCK_SKEW_MS, DEM_RAIL, PAYMENT_SIGN_MIN_LEFT_MS, PURCHASE_PROFILE } from '../ingress/check.mjs';
+import { OWN_NETWORK_NOTICE, PAGE_NETWORK, validatePageNetwork } from '../ingress/network.mjs';
 
 export const INTENT_VERSION = 'dacs-chatgpt-plugin/start-intent/v1';
 // Longest life of one approved intent; the server's own record expires too.
@@ -23,8 +15,6 @@ const OS_PER_DEM = 1_000_000_000n;
 // Per wallet write: storage fee, SDK gas and node fees together (the wallet fee
 // policy bound of at most 4 DEM in fees per CREATE).
 export const FEE_CEILING_PER_WRITE_OS = 4n * OS_PER_DEM;
-// How far a server timestamp may lie ahead of this browser's clock.
-const CLOCK_SKEW_MS = 5 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PAYMENT_PHASE_INDEX = 2;
 
@@ -32,6 +22,7 @@ export const FIXTURE_PROFILE = 'dacs-chatgpt-plugin/fixed-price-pay-dem/v1';
 export const OFFLINE_PROFILE = 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1';
 export const DEVNET_SOURCE = 'devnet-agreement-transport/v1';
 export const DEM_DELIVERY_CONTEXT = 'dacs-chatgpt-plugin/dem-delivery-context/v1';
+const OPERATOR_CONTEXT = 'dacs-chatgpt-plugin/operator-agreement-context/v1';
 const VET_NOT_PERFORMED = 'dacs-chatgpt-plugin/vet-not-performed/v1';
 const PRESENTATION_SEPARATOR = 'dacs-bundle-presentation:v1:';
 const AGREEMENT_SEPARATOR = 'dacs-payee-bound-agreement:v1:';
@@ -41,7 +32,6 @@ export const DEVNET_CREATE_KIND = 'devnet-agreement-storage-create';
 const BROKER_PURPOSE = 'offline-agreement-browser-session';
 const BROKER_STATEMENT = 'Authenticate this linked wallet for one exact SIMULATED Agreement CREATE in this operation. This is not payment approval. The packaged wallet must separately show and approve the complete CREATE debit. No payment or completion is enabled.';
 const BROKER_AUTHORIZATION = 'one immutable Agreement CREATE; no payment or completion';
-const DEM_RAIL = 'demos-native:DEM';
 
 const DID_PREFIX = 'did:demos:agent:';
 const DID = /^did:demos:agent:[0-9a-f]{64}$/;
@@ -104,6 +94,7 @@ export function canonicalJson(value, depth = 0, seen = new Set()) {
   const bad = () => refuse('canonical', 'the server sent data that has no canonical form');
   const str = (s, normalize) => {
     if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(s)) bad();
+    if (normalize) { try { assertCombiningMarkLimit(s); } catch { bad(); } }
     return JSON.stringify(normalize ? s.normalize('NFC') : s);
   };
   if (value === null || typeof value === 'boolean') return JSON.stringify(value);
@@ -162,14 +153,8 @@ export function formatDem(os) {
   return fraction ? `${whole}.${fraction}` : `${whole}`;
 }
 
-// ---------------------------------------------------------------------------
-// The intent
-// ---------------------------------------------------------------------------
-
-// What the profile in the signed purchase terms needs, or null when this
-// purchase is not one the intent covers (it then keeps the per-step flow).
-// An Agreement context (operator or DEM-delivery) is not covered: its Vet
-// references name records the wallet can neither verify nor rebuild itself.
+// Fixed Start cannot rebuild retained Vet records. Only a private range
+// intent can use them, with no Agreement or wallet write approved at Start.
 export function intentProfile(terms) {
   const p = terms?.protocol;
   if (!p || !JOB.test(p.jobId ?? '') || p.agreementContext !== undefined) return null;
@@ -187,17 +172,35 @@ export function intentProfile(terms) {
 // Agreement material derived from it exactly as the SDK's
 // deriveFixedPriceAgreement does: deliverable, price, rail, deadline term,
 // validity window and the seller identity hash.
-async function listingTerms(listing, t, seller) {
+async function listingTerms(input, t, seller, verify, privateDeal, ordinary) {
   const bad = (reason) => refuse('listing', `the pinned Listing ${reason}`);
-  if (!plain(listing)) bad('is missing from the purchase start');
-  if (await sha256Hex(canonicalJson(withoutKeys(listing, ['signature', 'signatures']))) !== t.listing.contentHash) bad('does not match the Listing hash of this purchase');
+  if (!plain(input)) bad('is missing from the purchase start');
+  // An ordinary fixed purchase checks only the Listing hash, as in Phase 0. Any other one also needs the seller's signature.
+  const checked = ordinary ? { ok: true, value: { value: input, hash: await sha256Hex(canonicalJson(withoutKeys(input, ['signature', 'signatures']))) } }
+    : await checkListing(new TextEncoder().encode(canonicalJson(input)), verify);
+  if (!checked.ok) refuse('listing', 'the seller’s signature on the Listing could not be confirmed in this browser');
+  const { value: listing, hash } = checked.value;
+  if (hash !== t.listing.contentHash) bad('does not match the Listing hash of this purchase');
   if (listing.listingId !== t.listing.listingId || listing.listingVersion !== t.listing.version) bad('is another Listing or version');
   const identity = listing.seller?.identity;
   if (!plain(identity) || identity.presentedBy !== seller) bad('belongs to another seller');
-  const pipeline = listing.pipeline;
-  if (!Array.isArray(pipeline) || canonicalJson(pipeline.map((x) => x?.kind ?? null)) !== canonicalJson(SUPPORTED_PIPELINE) || pipeline[PAYMENT_PHASE_INDEX].parameters?.rail !== DEM_RAIL) bad('is not the fixed-price pay-dem pipeline');
-  const price = listing.pricing?.price;
-  if (listing.pricing?.kind !== 'fixed' || !exactKeys(price, ['amount', 'currency']) || price.currency !== 'DEM' || price.amount !== t.price.amount) bad('price is not the purchase price');
+  let pricing;
+  if (listing.pricing?.kind === 'negotiable') {
+    const pin = { listingId: listing.listingId, version: listing.listingVersion, contentHash: hash };
+    let selection;
+    try { selection = privateDeal?.classifyPurchase?.({ disposition: 'verified', listing, pin }); }
+    catch { refuse('listing', 'This talk is unavailable.'); }
+    if (selection?.kind !== 'rfq') refuse('listing', 'This talk is unavailable.');
+    const { lower, upper } = selection.range;
+    pricing = { range: { lower, upper, centre: listing.pricing.bandCenter.amount }, timeoutMs: selection.timeoutSec * 1000,
+      operatorVet: t.protocol.agreementContext === OPERATOR_CONTEXT };
+  } else {
+    const pipeline = listing.pipeline;
+    if (!Array.isArray(pipeline) || canonicalJson(pipeline.map((x) => x?.kind ?? null)) !== canonicalJson(SUPPORTED_PIPELINE) || pipeline[PAYMENT_PHASE_INDEX].parameters?.rail !== DEM_RAIL) bad('is not the fixed-price pay-dem pipeline');
+    const price = listing.pricing?.price;
+    if (listing.pricing?.kind !== 'fixed' || !exactKeys(price, ['amount', 'currency']) || price.currency !== 'DEM' || price.amount !== t.price?.amount) bad('price is not the purchase price');
+    pricing = { price: { amount: price.amount, currency: 'DEM' } };
+  }
   const rail = { railId: DEM_RAIL, railVersion: 1 };
   if (!Array.isArray(listing.acceptedRails) || !listing.acceptedRails.some((r) => plain(r) && canonicalJson(r) === canonicalJson(rail))) bad('does not accept the DEM rail');
   const deliverable = listing.offering?.deliverable;
@@ -209,7 +212,7 @@ async function listingTerms(listing, t, seller) {
   if (!plain(validity) || !safeInt(validity.notBefore) || (validity.notAfter !== undefined && !safeInt(validity.notAfter))) bad('validity window is malformed');
   return deepFreeze({
     deliverable: { deliverableType: deliverable.kind, hash: await sha256Hex(canonicalJson(deliverable)), ...(deliverable.schemaUrl === undefined ? {} : { schemaUrl: deliverable.schemaUrl }) },
-    price: { amount: price.amount, currency: 'DEM' },
+    ...pricing,
     rail,
     deadlineAfterMs: seconds * 1000,
     validity: { notBefore: validity.notBefore, ...(validity.notAfter === undefined ? {} : { notAfter: validity.notAfter }) },
@@ -217,9 +220,6 @@ async function listingTerms(listing, t, seller) {
   });
 }
 
-// The exact seller session delegation the dialog shows (the payload of
-// seller-session-delegation.mjs). Its key is the plugin's app session key,
-// held server-side, so the wallet binds and shows it rather than making it.
 function boundDelegation(payload, { buyer, seller, listing, job, now, expiresAt }) {
   const bad = (reason) => refuse('delegation', `the app-session authorization ${reason}`);
   if (!exactKeys(payload, DELEGATION_KEYS) || payload.version !== '1' || payload.kind !== 'seller-session-delegation') bad('is missing or has an unexpected shape');
@@ -233,14 +233,17 @@ function boundDelegation(payload, { buyer, seller, listing, job, now, expiresAt 
   return deepFreeze(copy(payload));
 }
 
-// Builds the intent from the purchase view and the server's Start facts, or
-// throws when the terms are not coherent enough to state in plain words.
-// view: {id, termsHash, expiresAt, terms}; start: {intent: {id, expiresAt},
-// listing, delegation: {payload} | null, wallet: {plannedNonce}}; wallet: the
-// connected embedded wallet address.
-export async function buildIntent({ view, start, wallet, now }) {
-  const t = view?.terms;
-  const profile = intentProfile(t);
+// The page supplies the connected wallet, local approval time and Listing verifier.
+// Check the original terms digest, including the source of any retained Vet records.
+export async function buildIntent({ view, start, wallet, now, verify, privateDeal }) {
+  const t = view?.terms, rfq = start?.listing?.pricing?.kind === 'negotiable';
+  // An ordinary fixed purchase keeps the Phase 0 rules. A two-sided purchase or a price talk is held to this page's own network.
+  const strict = rfq || t?.protocol?.partyCheck !== undefined;
+  if (strict && t?.profile !== PURCHASE_PROFILE) refuse('profile', 'this page does not know this kind of purchase');
+  const binding = t?.protocol?.transportBinding;
+  if (strict && !binding) refuse('network', 'this purchase names another network than this page accepts');
+  const retained = rfq && privateDeal && [DEM_DELIVERY_CONTEXT, OPERATOR_CONTEXT].includes(t.protocol.agreementContext);
+  const profile = intentProfile(retained ? { ...t, protocol: withoutKeys(t.protocol, ['agreementContext']) } : t);
   if (!profile) refuse('profile', 'this purchase profile is not covered by a Start approval');
   const address = String(wallet ?? '').toLowerCase();
   if (!ADDRESS.test(address) || t.buyer?.wallet !== address) refuse('wallet', 'the connected wallet is not the wallet bound to this purchase');
@@ -250,26 +253,33 @@ export async function buildIntent({ view, start, wallet, now }) {
   if (t.seller.payee !== addressOf(seller)) refuse('seller', 'the payee is not the seller DID’s own address');
   const listing = t.listing;
   if (typeof listing?.listingId !== 'string' || !LISTING_ID.test(listing.listingId) || !safeInt(listing.version) || listing.version < 1 || !HEX64.test(listing.contentHash ?? '')) refuse('listing', 'the Listing reference is malformed');
-  const amountOs = decimalToOs(t.price?.amount);
-  if (amountOs === null || amountOs <= 0n || !OS.test(t.price.amountOs ?? '') || BigInt(t.price.amountOs) !== amountOs) refuse('price', 'the price is malformed');
-  if (typeof t.network !== 'string' || !NETWORK.test(t.network) || t.rail !== DEM_RAIL || t.domain?.rail !== DEM_RAIL || t.domain.network !== t.network) refuse('network', 'the network or payment rail is malformed');
-  let chainIdentity = null;
-  if (profile.kind === 'devnet') {
-    chainIdentity = t.domain.chainIdentity;
-    if (!HEX64.test(chainIdentity ?? '') || t.protocol.transportBinding.chainIdentity !== chainIdentity || t.protocol.transportBinding.network !== t.network) refuse('network', 'the chain identity is not the pinned transport’s');
-  }
+  const amountOs = rfq ? null : decimalToOs(t.price?.amount);
+  if (rfq) {
+    if (!privateDeal || ['price', 'amountOs', 'agreementHash', 'deadline', 'generatedAt'].some(key => Object.hasOwn(t, key))
+      || Object.hasOwn(start, 'agreement') || Object.hasOwn(start.wallet ?? {}, 'plannedNonce')) refuse('agreement', 'This talk is unavailable.');
+    profile.steps = profile.steps.filter(step => step === 'identity' || step === 'delegation');
+    profile.writes = [];
+  } else if (amountOs === null || amountOs <= 0n || !OS.test(t.price.amountOs ?? '') || BigInt(t.price.amountOs) !== amountOs) refuse('price', 'the price is malformed');
+  const pageNetwork = validatePageNetwork(PAGE_NETWORK);
+  if (!pageNetwork) refuse('network', 'this page network record is invalid');
+  const pinned = strict || pageNetwork.profileHash !== 'public', chained = pinned || profile.kind === 'devnet';
+  const name = pinned ? pageNetwork.name : t.network, chainIdentity = pinned ? pageNetwork.chainIdentity : chained ? t.domain.chainIdentity : null;
+  if (typeof name !== 'string' || !NETWORK.test(name) || t.network !== name || t.domain?.network !== name || (chained && (binding?.network !== name
+    || !HEX64.test(chainIdentity ?? '') || t.domain.chainIdentity !== chainIdentity || binding.chainIdentity !== chainIdentity))) refuse('network', 'this purchase names another network than this page accepts');
+  if (t.rail !== DEM_RAIL || t.domain.rail !== DEM_RAIL) refuse('network', 'the network or payment rail is malformed');
   if (!HEX64.test(view.termsHash ?? '') || typeof view.id !== 'string' || !PURCHASE_ID.test(view.id)) refuse('purchase', 'the purchase reference is malformed');
   // The terms hash every later server binding names (purchases.mjs contentHash(terms)).
   if (await sha256Hex(canonicalJson(t)) !== view.termsHash) refuse('terms', 'the purchase terms do not match their terms hash');
   const server = start?.intent;
   if (typeof server?.id !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(server.id)) refuse('purchase', 'the server issued no Start record');
-  const material = await listingTerms(start?.listing, t, seller);
+  const material = await listingTerms(start?.listing, t, seller, verify, privateDeal, !strict);
+  if (rfq !== Boolean(material.range)) refuse('listing', 'This talk is unavailable.');
   const generatedAt = start?.agreement?.generatedAt;
-  if (!safeInt(generatedAt) || generatedAt > now + CLOCK_SKEW_MS || generatedAt < now - DAY_MS) refuse('agreement', 'the approved Agreement generation time is out of range');
-  if (generatedAt < material.validity.notBefore || (material.validity.notAfter !== undefined && generatedAt > material.validity.notAfter)) refuse('agreement', 'the approved Agreement generation time is outside the Listing validity window');
+  if (!rfq && (!safeInt(generatedAt) || generatedAt > now + CLOCK_SKEW_MS || generatedAt < now - DAY_MS)) refuse('agreement', 'the approved Agreement generation time is out of range');
+  if (!rfq && (generatedAt < material.validity.notBefore || (material.validity.notAfter !== undefined && generatedAt > material.validity.notAfter))) refuse('agreement', 'the approved Agreement generation time is outside the Listing validity window');
   const identity = await identityMessage({ buyer: didOf(address), purchase: view.id, job: t.protocol.jobId }, start?.identity?.bundle, { now });
-  if (generatedAt < identity.presentedAt) refuse('agreement', 'the Agreement generation time precedes its identity presentation');
-  const agreement = deepFreeze({ ...material, generatedAt, deadline: generatedAt + material.deadlineAfterMs });
+  if (!rfq && generatedAt < identity.presentedAt) refuse('agreement', 'the Agreement generation time precedes its identity presentation');
+  const agreement = rfq ? material : deepFreeze({ ...material, generatedAt, deadline: generatedAt + material.deadlineAfterMs });
   const plannedNonce = profile.writes.length ? start?.wallet?.plannedNonce : null;
   if (profile.writes.length && (!safeInt(plannedNonce) || plannedNonce < 1)) refuse('nonce', 'the server did not plan a nonce for the wallet write');
   const expiresAt = Math.min(Date.parse(server.expiresAt), Date.parse(view.expiresAt), now + INTENT_MAX_TTL_MS);
@@ -278,67 +288,90 @@ export async function buildIntent({ view, start, wallet, now }) {
   const pin = { listingId: listing.listingId, version: listing.version, contentHash: listing.contentHash };
   const delegation = profile.delegation ? boundDelegation(start?.delegation?.payload, { buyer: didOf(address), seller, listing: pin, job, now, expiresAt }) : null;
   const perWrite = profile.writes.length ? FEE_CEILING_PER_WRITE_OS : 0n;
-  return Object.freeze({
-    version: INTENT_VERSION,
-    record: server.id,
-    purchase: view.id,
-    account: t.buyer.accountId,
-    wallet: address,
-    buyer: didOf(address),
-    termsHash: view.termsHash,
-    profile: profile.kind,
-    job,
+  const intent = {
+    version: INTENT_VERSION, record: server.id, purchase: view.id, account: t.buyer.accountId,
+    wallet: address, buyer: didOf(address), termsHash: view.termsHash, profile: profile.kind, job,
+    ...(t.protocol.partyCheck === undefined ? {} : { partyCheck: t.protocol.partyCheck }),
     listing: Object.freeze(pin),
     seller: Object.freeze({ did: seller, address: t.seller.payee }),
-    price: Object.freeze({ amount: t.price.amount, amountOs: amountOs.toString(), asset: 'DEM' }),
+    ...(rfq ? {} : { price: Object.freeze({ amount: t.price.amount, amountOs: amountOs.toString(), asset: 'DEM' }) }),
     network: Object.freeze({ name: t.network, rail: DEM_RAIL, mode: t.domain.mode, chainIdentity }),
     agreement,
     identity: Object.freeze(identity),
     delegation,
-    vet: Object.freeze({ mode: 'placeholder' }),
+    vet: Object.freeze({ mode: rfq ? 'retained' : 'placeholder' }),
     steps: Object.freeze([...profile.steps]),
     // Planned wallet writes, at back-to-back nonces in this order.
     writes: Object.freeze(profile.writes.map((step, i) => Object.freeze({ step, nonce: plannedNonce + i }))),
     fees: Object.freeze({ perWriteOs: perWrite.toString(), totalOs: (perWrite * BigInt(profile.writes.length)).toString() }),
     approvedAt: now,
     expiresAt,
-  });
+  };
+  if (rfq) return rangeIntent(intent, view, privateDeal);
+  const draft = await derivedAgreement(intent, generatedAt, identity.bundleHash);
+  const captured = capture(new TextEncoder().encode(canonicalJson(draft)));
+  if (!captured.ok) refuse('agreement', 'the Agreement could not be read safely');
+  return Object.freeze({ ...intent, draft: captured.value });
 }
 
 const duration = (ms) => (ms % DAY_MS === 0 ? `${ms / DAY_MS} day(s)` : ms % 3_600_000 === 0 ? `${ms / 3_600_000} hour(s)` : ms % 60_000 === 0 ? `${ms / 60_000} minute(s)` : `${ms / 1000} second(s)`);
 
-// The Agreement CREATE's operator RPC auth signatures, by request: the source
-// bind and signature phases (sdk-provider.mjs sourceAuthHeaders, through the
-// SDK's signMessage), then the node's confirmTx before the record is issued
-// and its broadcastTx after (the SDK's Demos.call signs those itself). The gate
-// allows exactly these (gate.mjs holdCreate), and the dialog lists them.
+// The operator RPC authorizations covered by a fixed Agreement CREATE.
 export const OPERATOR_AUTH_SIGNATURES = Object.freeze({ source: 2, confirmTx: 1, broadcastTx: 1 });
 export const OPERATOR_AUTH_TOTAL = Object.values(OPERATOR_AUTH_SIGNATURES).reduce((a, b) => a + b, 0);
 export const operatorAuthLine = (wallet) => `   With the Agreement record the wallet also makes ${OPERATOR_AUTH_TOTAL} operator RPC auth signatures: ${OPERATOR_AUTH_SIGNATURES.source} for the source bind and signature requests, ${OPERATOR_AUTH_SIGNATURES.confirmTx} when the node validates the record (confirmTx) and ${OPERATOR_AUTH_SIGNATURES.broadcastTx} when it broadcasts it (broadcastTx). Each signs only SHA-256 of "ed25519:${wallet}:<current time>": no transaction, no funds moved. If this start is replaced, locked or expires before the record is issued, the wallet stops: no more of these signatures and no new operator or node request, except freeing the source lease. A request already sent, including the SDK's automatic retries of it, cannot be recalled; its answer is discarded.`;
 
 // The one dialog: plain words, every value the later checks hold to.
 export function describeIntent(intent) {
-  const a = intent.agreement;
-  const d = intent.delegation;
+  const pageNetwork = validatePageNetwork(PAGE_NETWORK);
+  if (!pageNetwork) refuse('network', 'this page network record is invalid');
+  const ownLine = pageNetwork.profileHash !== 'public' ? [OWN_NETWORK_NOTICE] : [];
+  if (intent.agreement.range) {
+    const { range, deliverable } = intent.agreement, { listing, delegation } = intent;
+    const iso = at => new Date(at).toISOString();
+    return [...ownLine, `Start a price talk for purchase ${intent.purchase}, job ${intent.job}.`,
+      `Listing ${listing.listingId}, version ${listing.version}, hash ${listing.contentHash}`,
+      `Seller ${intent.seller.did}, payee ${intent.seller.address}`,
+      `Deliverable ${deliverable.deliverableType}${deliverable.schemaUrl ? ' (' + deliverable.schemaUrl + ')' : ''}, hash ${deliverable.hash}`,
+      `Centre ${range.centre} DEM. Price range ${range.lower} to ${range.upper} DEM inclusive. The buyer makes the first offer.`,
+      `Last offer time ${iso(intent.offerEnd)}. Talk ends ${iso(intent.talkEnd)}. Session ends ${iso(intent.sessionEnd)}.`,
+      `Network ${pageNetwork.name}, ${DEM_RAIL}, chain ${pageNetwork.chainIdentity}`,
+      `Wallet ${intent.wallet}, account ${intent.account}. Terms hash ${intent.termsHash}`,
+      ...(delegation ? [`App session key ${delegation.sessionPublicKey}, from ${iso(delegation.notBefore)} until ${iso(delegation.expiresAt)}`] : []),
+      'This approval lets your wallet sign each of these once, in order.',
+      ...intent.steps.map((step, i) => `${i + 1}. ${STEPS[step]}`),
+      `Valid until ${iso(intent.expiresAt)}. No price is agreed. Nothing is paid. This approval covers no fees or wallet writes.`].join('\n');
+  }
+  const { listingRef, parties: [buyer, seller], generatedAt, terms, jobId } = intent.draft.value;
+  const { price, deliverable, deadline, payoutBindings } = terms;
+  const d = intent.delegation, { network, partyCheck } = intent, twoSided = partyCheck !== undefined;
+  const supplied = ['the purchase number', 'account', 'job'];
+  if (d) supplied.push('the app’s session key');
+  if (intent.writes.length) supplied.push('the planned wallet write number');
+  const last = supplied.pop();
   const lines = [
+    ...ownLine,
     `Start this purchase with one approval (purchase ${intent.purchase}).`,
     '',
-    `Listing: ${intent.listing.listingId}, version ${intent.listing.version}`,
-    `Listing hash: ${intent.listing.contentHash}`,
-    `Seller: ${intent.seller.address}`,
-    `Seller DID: ${intent.seller.did}`,
-    `Price: ${intent.price.amount} ${intent.price.asset} (${intent.price.amountOs} OS), paid later in a separate approval`,
-    `Deliverable: ${a.deliverable.deliverableType}${a.deliverable.schemaUrl === undefined ? '' : ` (schema ${a.deliverable.schemaUrl})`}, hash ${a.deliverable.hash}`,
-    `Agreement generated at: ${new Date(a.generatedAt).toISOString()}`,
-    `Delivery deadline: ${new Date(a.deadline).toISOString()} (${duration(a.deadlineAfterMs)} after generation, from the Listing)`,
-    `Buyer identity: hash ${intent.identity.bundleHash}, presented ${new Date(intent.identity.presentedAt).toISOString()}`,
-    `Seller identity: hash ${a.sellerBundleHash}`,
-    `Network: ${intent.network.name} · ${intent.network.rail}${intent.network.chainIdentity ? ` · chain ${intent.network.chainIdentity} (explicit independently supplied source pin; single node, finality not established)` : ' (SIMULATED fixture chain)'}`,
+    `Listing: ${listingRef.listingId}, version ${listingRef.version}${twoSided ? ' (signed by the seller below; this does not show who the seller is)' : ''}`,
+    `Listing hash: ${listingRef.contentHash}`,
+    `Seller: ${payoutBindings[0].payeeAddress}`,
+    `Seller DID: ${seller.primaryClaim}`,
+    `Price: ${price.amount} ${price.currency} (${baseUnits(price.amount, 9)} OS), paid later in a separate approval`,
+    `Deliverable: ${deliverable.deliverableType}${deliverable.schemaUrl === undefined ? '' : ` (schema ${deliverable.schemaUrl})`}, hash ${deliverable.hash}`,
+    `Agreement generated at: ${new Date(generatedAt).toISOString()}`,
+    `Delivery deadline: ${new Date(deadline).toISOString()} (${duration(deadline - generatedAt)} after generation, from the Listing)`,
+    `Buyer identity: hash ${buyer.bundleHash}, presented ${new Date(intent.identity.presentedAt).toISOString()}`,
+    `Seller identity: hash ${seller.bundleHash}`,
+    twoSided ? `Network: ${pageNetwork.name} · ${DEM_RAIL} · chain ${pageNetwork.chainIdentity} (fixed in this page; the current state of the chain is not checked here)`
+      : `Network: ${network.name} · ${network.rail}${network.chainIdentity ? ` · chain ${network.chainIdentity} (explicit independently supplied source pin; single node, finality not established)` : ' (SIMULATED fixture chain)'}`,
     `Your wallet: ${intent.wallet}`,
     `Account: ${intent.account}`,
-    `Job: ${intent.job}`,
+    `Job: ${jobId}`,
     `Terms hash: ${intent.termsHash}`,
     ...(d ? [`App session key: ${d.sessionPublicKey}, for this seller, Listing and job only, from ${new Date(d.notBefore).toISOString()} until ${new Date(d.expiresAt).toISOString()}`] : []),
+    ...(twoSided ? [`The site supplies ${supplied.join(', ')} and ${last}. This page cannot independently confirm these details or whether the Listing is still offered.`,
+    'This page cannot check the seller’s credentials or whether the seller is on your list for this version. Before you pay, confirm that both checks passed.'] : []),
     '',
     `This approval lets the wallet sign, in order and once each:`,
     ...intent.steps.map((step, i) => `${i + 1}. ${STEPS[step]}`),
@@ -355,11 +388,6 @@ export function describeIntent(intent) {
   return lines.join('\n');
 }
 
-// ---------------------------------------------------------------------------
-// Per-step checks. Each returns the exact message the wallet signs.
-// ---------------------------------------------------------------------------
-
-// DACS-1 identity presentation (listing.mjs buildUnsignedIdentityBundle).
 export async function identityMessage(intent, bundle, { now }) {
   if (!exactKeys(bundle, ['bundleVersion', 'presentedBy', 'presentedAt', 'sessionNonce', 'claims']) || bundle.bundleVersion !== '1') refuse('identity', 'the identity bundle has an unexpected shape');
   if (bundle.presentedBy !== intent.buyer || JSON.stringify(bundle.claims) !== JSON.stringify([{ ref: intent.buyer }])) refuse('parties', 'the identity bundle presents a different party than this wallet');
@@ -371,9 +399,6 @@ export async function identityMessage(intent, bundle, { now }) {
   return { message: `${PRESENTATION_SEPARATOR}${bundleHash}`, bundleHash, presentedAt: bundle.presentedAt };
 }
 
-// Seller session delegation (seller-session-delegation.mjs): exactly the
-// payload the intent shows, still valid now; check is the portal's existing
-// checker, injected.
 export function delegationMessage(intent, payload, { now, check }) {
   if (typeof check !== 'function') refuse('delegation', 'no delegation checker is available');
   if (!intent.delegation) refuse('delegation', 'this purchase start shows no app-session authorization');
@@ -389,11 +414,113 @@ const AGREEMENT_KEYS = ['payeeBoundAgreementVersion', 'jobId', 'listingRef', 'pa
 const TERMS_KEYS = ['deliverable', 'price', 'rail', 'deadline', 'payoutBindings'];
 const PARTY_KEYS = ['role', 'bundleHash', 'primaryClaim', 'vetRecordRef'];
 
-// The Agreement the wallet will sign: everything from the intent, the fixed
-// protocol rules and the hash-checked Listing; from the server only the
-// generation time, within [identity presentation, now + skew] and the
-// Listing's validity window.
+const localDeals = new WeakMap();
+const matches = (left, right) => canonicalJson(left) === canonicalJson(right);
+const refusalCodes = new Set(['invalid', 'listing', 'transcript', 'runtime', 'size', 'denied', 'limits', 'budget', 'busy', 'missing', 'store',
+  'changed', 'proof', 'agreement', 'commitment', 'payment', 'unknown', 'offline', 'paused', 'stopped', 'expired', 'late']);
+const held = (code, fallback = 'changed') => ({ ok: false, code: refusalCodes.has(code) ? code : fallback });
+
+async function retainedVet(intent, party) {
+  const ref = party.vetRecordRef;
+  if (!exactKeys(ref, ['anchor', 'contentHash', 'signer']) || !exactKeys(ref.anchor, ['kind', 'locator'])
+    || ref.anchor.kind !== 'storage-program' || ref.anchor.locator !== compositeAddress(intent.job, party.primaryClaim)
+    || typeof ref.contentHash !== 'string' || !HEX64.test(ref.contentHash) || typeof ref.signer !== 'string' || !DID.test(ref.signer)
+    || (intent.agreement.operatorVet ? ref.signer === party.primaryClaim : ref.signer !== intent.seller.did)) return false;
+  return ref.contentHash !== (await vetPlaceholder(intent.job, party.primaryClaim)).contentHash;
+}
+
+async function checkedProjection(intent, draft) {
+  const { range, deadlineAfterMs, validity, deliverable, rail, sellerBundleHash } = intent.agreement;
+  if (!exactKeys(draft?.terms, TERMS_KEYS) || !Array.isArray(draft.parties) || draft.parties.length !== 2
+    || !draft.parties.every(party => exactKeys(party, PARTY_KEYS))) refuse('agreement', 'Check the saved job.');
+  const { generatedAt, terms: { price, deadline }, parties: [buyer, seller] } = draft;
+  const payee = intent.seller.address;
+  const os = decimalToOs(price?.amount);
+  if (!exactKeys(draft, [...AGREEMENT_KEYS, 'derivedFromChannel']) || draft.derivedFromPattern !== 'rfq' || draft.payeeBoundAgreementVersion !== '1'
+    || !exactKeys(draft.derivedFromChannel, ['subnet', 'lastMessageHash']) || typeof draft.derivedFromChannel.subnet !== 'string'
+    || !draft.derivedFromChannel.subnet || typeof draft.derivedFromChannel.lastMessageHash !== 'string' || !HEX64.test(draft.derivedFromChannel.lastMessageHash)
+    || draft.jobId !== intent.job || !matches(draft.listingRef, intent.listing)
+    || buyer.role !== 'buyer' || buyer.primaryClaim !== intent.buyer || buyer.bundleHash !== intent.identity.bundleHash
+    || seller.role !== 'seller' || seller.primaryClaim !== intent.seller.did || seller.bundleHash !== sellerBundleHash
+    || !await retainedVet(intent, buyer) || !await retainedVet(intent, seller)
+    || !safeInt(generatedAt) || generatedAt < Math.max(intent.preparedAt, intent.identity.presentedAt, validity.notBefore)
+    || generatedAt > intent.offerEnd || generatedAt > validity.notAfter || !safeInt(deadline) || deadline !== generatedAt + deadlineAfterMs || deadline <= intent.sessionEnd
+    || !exactKeys(price, ['amount', 'currency']) || price.currency !== 'DEM' || !os || os > BigInt(Number.MAX_SAFE_INTEGER)
+    || os < decimalToOs(range.lower) || os > decimalToOs(range.upper)
+    || !matches(draft.terms, { deliverable, rail, price, deadline, payoutBindings: [{ railId: DEM_RAIL, phaseIndex: PAYMENT_PHASE_INDEX, payeeAddress: payee }] })) {
+    refuse('agreement', 'Check the saved job.');
+  }
+  const agreementHash = await sha256Hex(canonicalJson(draft));
+  return deepFreeze({ jobId: intent.job, agreementHash, price: { amount: price.amount, currency: 'DEM' }, payee, deadline });
+}
+
+function rangeIntent(start, view, local) {
+  const preparedAt = Date.parse(view.terms.preparedAt), sessionEnd = Date.parse(view.expiresAt);
+  const talkEnd = sessionEnd - 1800000, offerEnd = talkEnd - start.agreement.timeoutMs - 30000;
+  const latest = Math.min(Date.parse(view.terms.approvalExpiresAt), preparedAt + 7200000, preparedAt + start.agreement.deadlineAfterMs, start.agreement.validity.notAfter ?? Infinity);
+  if (![sessionEnd, preparedAt, offerEnd, latest].every(safeInt) || sessionEnd > latest || offerEnd < Math.max(preparedAt, start.approvedAt)
+    || (start.delegation && start.delegation.expiresAt !== sessionEnd)) refuse('deadline', 'Too little time was left to finish the purchase.');
+  const intent = Object.freeze({ ...start, preparedAt, sessionEnd, talkEnd, offerEnd, project, checkPayment });
+  localDeals.set(intent, local);
+  return intent;
+
+  async function resolve(hash, purpose) {
+    if (typeof hash !== 'string' || !HEX64.test(hash)) return held();
+    const result = await local.resolve(intent.job, hash, purpose);
+    if (result?.ok !== true) return held(result?.code);
+    if (result.value.agreementHash !== hash || (purpose === 'adopt' && result.value.live !== true)) return held();
+    const agreement = copy(result.value.agreement);
+    const { signatures, ...draft } = agreement;
+    const session = result.value.rfqSession;
+    if (!Array.isArray(signatures) || signatures.length !== 2 || signatures[0].party !== intent.buyer || signatures[1].party !== intent.seller.did
+      || !signatures.every(sig => exactKeys(sig, ['party', 'algorithm', 'value']) && typeof sig.algorithm === 'string' && sig.algorithm
+        && typeof sig.value === 'string' && sig.value)) return held('agreement');
+    if (draft.derivedFromChannel?.subnet !== session?.channelId || draft.derivedFromChannel?.lastMessageHash !== session?.lastMessageHash) return held('agreement');
+    const projection = await checkedProjection(intent, draft);
+    return projection.agreementHash === hash ? { projection, agreement } : held();
+  }
+  async function project(hash) {
+    try {
+      const deal = await resolve(hash, 'adopt');
+      if (!deal.projection) return deal;
+      const now = local.clock();
+      if (!safeInt(now) || now > talkEnd) return held('late');
+      try {
+        const result = await local.project(deal.projection);
+        return result?.ok === true ? { ok: true, value: deal.projection } : held(result?.code, 'unknown');
+      } catch (error) { return held(error?.code === 'offline' ? 'offline' : 'unknown'); }
+    } catch { return held(); }
+  }
+  async function checkPayment(adopted) {
+    try {
+      const { id, termsHash, terms, sellerReceipt } = copy(adopted);
+      const { agreementHash, price, deadline, ...original } = terms;
+      const deal = await resolve(agreementHash, 'pay'), projection = deal.projection;
+      if (!projection) return deal;
+      if (id !== intent.purchase || terms.seller.payee !== projection.payee || deadline !== projection.deadline
+        || !matches(price, { ...projection.price, amountOs: decimalToOs(projection.price.amount).toString() })
+        || await sha256Hex(canonicalJson(original)) !== intent.termsHash || await sha256Hex(canonicalJson(terms)) !== termsHash) return held();
+      const verified = await local.verifyCommitment(deal.agreement, agreementHash);
+      if (verified?.ok !== true) return held(verified?.code, 'commitment');
+      if (!exactKeys(sellerReceipt, ['agreementHash', 'reservedMaximumOs']) || sellerReceipt.agreementHash !== agreementHash
+        || !matches(verified.value, sellerReceipt) || typeof sellerReceipt.reservedMaximumOs !== 'string'
+        || sellerReceipt.reservedMaximumOs.length > 78 || !OS.test(sellerReceipt.reservedMaximumOs)) return held('commitment');
+      if (BigInt(sellerReceipt.reservedMaximumOs) < BigInt(price.amountOs)) return held('budget');
+      const now = local.clock();
+      // The host keeps its longer limit for starting a payment. One already handed over can be signed up to this time.
+      if (!safeInt(now) || now > sessionEnd - PAYMENT_SIGN_MIN_LEFT_MS) return { ok: false, code: 'late' };
+      return { ok: true, value: projection };
+    } catch { return held(); }
+  }
+}
+
+// Only fixed drafts take their generation time from the server.
 async function derivedAgreement(intent, generatedAt, bundleHash) {
+  if (intent.agreement.range) {
+    const plan = await localDeals.get(intent)?.plan(intent.job);
+    if (plan?.ok !== true) refuse('agreement', 'Check the saved job.');
+    return plan.value;
+  }
   const a = intent.agreement;
   return {
     payeeBoundAgreementVersion: '1',
@@ -415,11 +542,19 @@ async function derivedAgreement(intent, generatedAt, bundleHash) {
   };
 }
 
-// DACS-3 payee-bound Agreement (SDK createFixedPriceAgreementSigningPlan):
-// separator || sha256(JCS(agreement)), over the Agreement the wallet derived
-// itself. The server draft must equal it exactly; each check below names the
-// first field that differs.
+// Compare the entire local draft before returning its signing message.
 export async function agreementMessage(intent, draft, { bundleHash, presentedAt, now }) {
+  if (intent.agreement.range) {
+    try {
+      if (!safeInt(now) || now < intent.preparedAt || now > intent.offerEnd || now + intent.agreement.deadlineAfterMs <= intent.sessionEnd) throw new Error();
+      const local = copy(await derivedAgreement(intent));
+      if (canonicalJson(local) !== canonicalJson(draft) || local.generatedAt > now || bundleHash !== intent.identity.bundleHash) throw new Error();
+      const { agreementHash } = await checkedProjection(intent, local);
+      const at = localDeals.get(intent).clock();
+      if (!safeInt(at) || at < now || at > intent.offerEnd || at - local.generatedAt > 600000) throw new Error();
+      return { message: AGREEMENT_SEPARATOR + agreementHash, agreementHash };
+    } catch { refuse('agreement', 'Check the saved job.'); }
+  }
   if (!exactKeys(draft, AGREEMENT_KEYS) || draft.payeeBoundAgreementVersion !== '1' || draft.derivedFromPattern !== 'fixed-price') refuse('agreement', 'the Agreement draft has an unexpected shape');
   if (draft.jobId !== intent.job) refuse('job', `the Agreement is for job ${draft.jobId}, not ${intent.job}`);
   const ref = draft.listingRef;
@@ -448,14 +583,16 @@ export async function agreementMessage(intent, draft, { bundleHash, presentedAt,
   if (seller.primaryClaim !== intent.seller.did) refuse('seller', `the Agreement names seller ${seller.primaryClaim}, not ${intent.seller.did}`);
   if (buyer.bundleHash !== bundleHash) refuse('parties', 'the Agreement binds a different buyer identity presentation');
   if (seller.bundleHash !== intent.agreement.sellerBundleHash) refuse('parties', 'the Agreement binds a different seller identity than the pinned Listing’s');
-  const expected = await derivedAgreement(intent, intent.agreement.generatedAt, bundleHash);
+  const expected = intent.draft.value;
   for (const [i, role] of [[0, 'buyer'], [1, 'seller']]) {
     if (canonicalJson(parties[i].vetRecordRef ?? null) !== canonicalJson(expected.parties[i].vetRecordRef)) refuse('vet', `the ${role} vet record reference is not the fixed not-performed placeholder`);
   }
-  const bytes = canonicalJson(expected);
-  if (canonicalJson(draft) !== bytes) refuse('agreement', 'the Agreement differs from the one the wallet derived from the approved start and the pinned Listing');
-  const agreementHash = await sha256Hex(bytes);
-  return { message: `${AGREEMENT_SEPARATOR}${agreementHash}`, agreementHash };
+  const bytes = new TextEncoder().encode(canonicalJson(draft));
+  const approved = intent.draft.canonical();
+  if (bytes.length !== approved.length || bytes.some((b, i) => b !== approved[i])) refuse('agreement', 'the Agreement differs from the one the wallet derived from the approved start and the pinned Listing');
+  const signed = signingBytes(intent.draft, AGREEMENT_SEPARATOR, 'PayeeBoundAgreementDocument');
+  if (!signed.ok) refuse('agreement', 'the Agreement could not be read safely');
+  return { message: new TextDecoder().decode(signed.value.bytes), agreementHash: signed.value.recordHash };
 }
 
 // Fixture SR-2 write authorization (fixture-anchors.mjs anchorWriteMessage).
@@ -468,6 +605,7 @@ export function anchorAuthorizationMessage(intent, agreementHash) {
 // with the devnet broker's scope). Re-rendered from the intent; only the
 // server's nonce and times are taken from the message, after format checks.
 export function brokerChallengeMessage(intent, message, { origin, agreementHash, now }) {
+  if (intent.agreement?.range) refuse('broker', 'This action is blocked.');
   if (typeof message !== 'string' || typeof origin !== 'string' || !HEX64.test(agreementHash ?? '')) refuse('broker', 'the browser session challenge is malformed');
   const field = (name) => new RegExp(`^${name}: (.+)$`, 'm').exec(message)?.[1];
   const nonce = field('nonce'), issuedAt = field('issued-at'), expiresAt = field('expires-at');
@@ -494,11 +632,12 @@ export async function checkAgreementCreate(intent, content, { agreementHash, spe
   if (content.jobId !== intent.job || content.logicalAddress !== `dacs3:agreement:${intent.job}`) refuse('job', 'the Agreement CREATE is for a different job');
   if (content.owner !== intent.buyer || content.wallet !== intent.wallet) refuse('parties', 'the Agreement CREATE is owned by a different wallet');
   if (content.contentHash !== agreementHash) refuse('agreement', 'the Agreement CREATE carries a different Agreement than the one checked');
-  let stored;
-  try { stored = JSON.parse(content.exactStorageBytes); } catch { refuse('agreement', 'the Agreement CREATE bytes are not JSON'); }
-  if (!plain(stored)) refuse('agreement', 'the Agreement CREATE bytes are not an Agreement');
-  const scope = Object.fromEntries(Object.entries(stored).filter(([k]) => k !== 'signature' && k !== 'signatures'));
-  if (await sha256Hex(canonicalJson(scope)) !== agreementHash) refuse('agreement', 'the stored Agreement differs from the one checked');
+  const stored = content.exactStorageBytes;
+  if (typeof stored !== 'string' || stored.length > MAX_INPUT_BYTES) refuse('agreement', 'the Agreement CREATE bytes are not an Agreement');
+  const captured = capture(new TextEncoder().encode(stored));
+  if (!captured.ok) refuse('agreement', 'the Agreement CREATE bytes could not be read safely');
+  const signed = signingBytes(captured.value, AGREEMENT_SEPARATOR, 'PayeeBoundAgreementDocument');
+  if (!signed.ok || signed.value.recordHash !== agreementHash) refuse('agreement', 'the stored Agreement differs from the one checked');
   if (content.network !== intent.network.name || content.chainIdentity !== intent.network.chainIdentity) refuse('network', `the Agreement CREATE targets ${content.network} (${content.chainIdentity}), not ${intent.network.name}`);
   if (content.nonce !== write.nonce) refuse('nonce', `the Agreement CREATE uses nonce ${content.nonce}, not the planned ${write.nonce}`);
   const total = typeof content.debit?.totalOs === 'string' && /^(0|[1-9][0-9]*)$/.test(content.debit.totalOs) ? BigInt(content.debit.totalOs) : null;
@@ -629,6 +768,19 @@ const ranges = [
 // Local guard against slow input. Negative counts extend the run, positive
 // counts start a new one with the trailing non-starters of a decomposition.
 const contributions = new Int8Array(0x110000);
+for (const [count, group] of ranges) {
+    for (const range of group.split(" ")) {
+        const [start, end = start] = range.split("-").map((hex) => parseInt(hex, 16));
+        // A code point unknown to the table or runtime extends the run by one.
+        contributions.fill(count === 31 ? -1 : count, start, end + 1);
+        if (count === 31)
+            continue;
+        for (let point = start; point <= end; point++) {
+            if (/\p{Cn}/u.test(String.fromCodePoint(point)))
+                contributions[point] = -1;
+        }
+    }
+}
 function assertCombiningMarkLimit(text) {
     let run = 0;
     for (let i = 0; i < text.length; i++) {
