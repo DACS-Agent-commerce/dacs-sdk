@@ -4585,7 +4585,7 @@ function nativeCciTlsnEvidenceFromDisposition(
     subject: request.evaluatedParty,
     claimRef: expectedRef,
     jobId: request.jobId,
-    ...(!phaseOneWire && { sessionNonce: input.sessionNonce }),
+    ...(phaseOneWire ? {} : { sessionNonce: input.sessionNonce }),
     expectedServer: input.expectedServer,
     bundleHash: expectedBundleHash,
     proofHash: input.proofHash,

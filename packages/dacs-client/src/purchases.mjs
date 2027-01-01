@@ -77,7 +77,7 @@ import { readCheck, readDisplayFacts, readHeld } from './dacs/purchase-display-f
 import { unconfirmedPayment } from './dacs/delivery-deadline-watch.mjs';
 import { assertRetainedProofUnchanged, purchaseCommitment, readRetainedNativeLaneProof, sellerCommitmentWitness } from './dacs/retained-native-lane-proof.mjs';
 import { PURCHASE_LIMITS } from './purchase-limits.mjs';
-import { PURCHASE_STATUS_HELP, PURCHASE_TERMINAL_STATUSES as TERMINAL } from './purchase-status.mjs';
+import { openPaymentHelp, PURCHASE_STATUS_HELP, PURCHASE_TERMINAL_STATUSES as TERMINAL } from './purchase-status.mjs';
 import { buyerFundingError } from './buyer-funding.mjs';
 import { assertPurchaseActionsAdmitted } from './dacs/action-admission.mjs';
 import { purchaseActionsAdmitted, assertWithinFeeCeiling, assertWriteWithinFeeCeiling, expectedPurchaseChargeOs, paymentFeeCeilingOs } from './public-admission.mjs';
@@ -157,7 +157,6 @@ const RECOVERED_SOURCE = 'retained-native-journal';
 export const SEND_FOUND_PAYMENT_CLAIM = false;
 // Statuses of an approved payment whose coordinates an older copy of the database can lack.
 const HANDED_OUT = new Set(['approved', 'payment_handoff', 'payment_uncertain']);
-const EARLIER_HANDOFF_HELD = 'Not cancelled: this payment was already handed to your wallet, or the wallet\'s own store cannot show that it was not. It may have been sent. The order is only read back; do not pay again.';
 const HANDED_DETAILS_LOST = 'Not cancelled: this payment was already handed to your wallet and its saved details are missing, so nothing shows that it was never sent. Do not pay again. The order stays held until it is proven that the payment was never signed.';
 const recoveryUncertain = (message) => new OperationError('payment_recovery_uncertain', `the wallet's payment cannot be recovered: ${message}; this step wrote and sent nothing, and the payment may have been sent: do not pay again`);
 const UNPROVEN_MISMATCH_REASON = 'another transfer used the approved nonce slot, which does not show that the approved payment can never land';
@@ -273,10 +272,8 @@ export function purchaseNext(operation, chainMode, guidance = null) {
 
 function nextAt(operation, chainMode, now, held) {
   if ((held === true && isTwoSided(operation)) || (held !== false && unmarkedApprovalHeld(operation))) return PURCHASE_HELD;
-  if (isTwoSided(operation)) {
-    if (operation.status === 'payment_handoff') return 'The payment was handed to your wallet once. If the page got no answer, open it again to look for this payment. Do not pay again.';
-    if (operation.status === 'payment_uncertain') return 'The payment outcome is uncertain. This wallet stays locked for new purchases here until the payment is resolved. Check this purchase and your wallet. Do not pay again.';
-  }
+  const open = openPaymentHelp(operation);
+  if (open) return open;
   if (operation?.terms?.protocol && (['agreement_pending', 'agreement_rejected', 'settled_verified'].includes(operation.status)
     || (operation.status === 'expired' && operation.state?.protocol?.sessionBegin))) {
     const stage = operation.state?.protocol?.stage;
@@ -430,9 +427,6 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
           AND min(lower(trim(raw))) = max(lower(trim(raw))) FROM (${unpaidWalletRecords}))
       THEN (SELECT trim(raw) FROM (${unpaidWalletRecords}) LIMIT 1)
       ELSE json_extract(terms, '$.buyer.wallet') END) = lower(?)`);
-  // A purchase handed to this wallet whose saved coordinates are gone. Over a host that closes payments it stays held.
-  const withoutCoordinates = db.prepare(`SELECT id AS operationId, status FROM operations WHERE kind = 'purchase' AND status IN ('payment_handoff', 'payment_uncertain')
-    AND id != ? AND CASE WHEN id NOT IN (SELECT operation_id FROM write_coordinates) AND json_valid(terms) THEN json_extract(terms, '$.buyer.wallet') END = ?`);
   // Whether another operation of this store names the transaction, as its reported hash or in any of its events, and may own it: its saved
   // coordinates are gone, or they are those of the same transfer. One that saved another transfer named it by mistake.
   const namedElsewhere = db.prepare(`WITH named (id) AS (SELECT operation_id FROM write_coordinates WHERE reported_tx_hash = @hash
@@ -675,14 +669,12 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   const closingText = row => readCheck(() => purchaseChecks.closingText(row.state?.protocol))?.trim?.();
   function assertNoUnresolved(operation) {
     const { id: exceptOperationId, terms: { buyer: { wallet } } } = operation;
-    const blocking = paidOrders.readStore(() => [...coordinates.unresolvedForSender(wallet, exceptOperationId ?? '', BLOCKS_PURCHASE)]);
-    if (closesPayments(protocol)) blocking.push(...paidOrders.readStore(() => withoutCoordinates.all(exceptOperationId ?? '', wallet)));
+    const blocking = paidOrders.readStore(() => [...coordinates.unresolvedForSender(wallet, exceptOperationId ?? '', BLOCKS_PURCHASE, true)]);
     requireProofLane(wallet, exceptOperationId, blocking);
     if (blocking.length) paidOrders.laneRefusal(operation, new OperationError('unresolved_payment', 'another wallet operation from this wallet has an unresolved outcome; resolve it before starting a new one', { operationId: blocking[0].operationId, status: blocking[0].status }));
   }
   function blockers(wallet, exceptOperationId) {
-    const blocking = paidOrders.readStore(() => [...coordinates.unresolvedForSender(wallet, exceptOperationId ?? '', BLOCKS_PURCHASE)]);
-    if (closesPayments(protocol)) blocking.push(...paidOrders.readStore(() => withoutCoordinates.all(exceptOperationId ?? '', wallet)));
+    const blocking = paidOrders.readStore(() => [...coordinates.unresolvedForSender(wallet, exceptOperationId ?? '', BLOCKS_PURCHASE, true)]);
     return blocking;
   }
   const { proofMissing, lookForProof, afterProof, askForMissingProofs, assertNoUnresolved: requireProofLane, requireCompletionProof } =
@@ -857,7 +849,17 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const neverPaid = !isTwoSided(operation) && operation.status === 'payment_handoff' && ops.history(operation.id).some((event) => event.type === 'handoff_not_issued');
     return neverPaid ? HANDOFF_NOT_ISSUED_HELP : paymentHold(operation, coords) ?? nextAt(operation, coords?.observation?.chainMode, now, held);
   };
+  function missingPayment(operation, coords) {
+    if (coords || !RECOVERABLE.has(operation.status)) return null;
+    return {
+      reasonCode: 'payment_details_missing',
+      next: `Do not pay again. The saved details of this payment are missing, so it can't be checked here. It may have been sent. Your wallet stays held for this order. Contact the seller and give them this purchase ID: ${operation.id}.`,
+    };
+  }
+  const missingError = ({ next, reasonCode }) => new OperationError('invalid_state', next, { reasonCode });
   const guidanceFor = (operation, coords, held) => {
+    const missing = !diagnostic() && missingPayment(operation, coords);
+    if (missing) return { ...(held ? { held: true, actionable: false } : {}), ...missing };
     if (held) return { held: true, actionable: false, next: nextFor(operation, null, held) };
     const alternate = !diagnostic() && alternatePaymentMessage(operation, coords?.reportedTxHash);
     if (alternate) return { next: alternate };
@@ -867,6 +869,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   };
   const protocolFor = (operation, coords, held) => {
     const view = (diagnostic() ? diagnosticProtocolView : protocolView)(operation, { now, approvalHeld: held, enabled: config.deliveryDeadlineWatch === 'on' });
+    const missing = view && !diagnostic() && missingPayment(operation, coords);
+    if (missing) return { ...view, ...missing };
     const hold = !diagnostic() && paymentHold(operation, coords);
     return view && hold ? { ...view, next: hold } : view;
   };
@@ -985,7 +989,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       if (result.stoppedAfterRestart) return result;
       ({ guidance } = restartReview(operation, result.history ? result.coordinates : coordinates.get(operation.id), result.history ?? ops.history(operation.id), restart));
     } catch { guidance = lookAgain; }
-    if (!guidance) return result;
+    if (!guidance || result?.reasonCode === 'payment_details_missing') return result;
     return { ...result, ...guidance, ...(result?.protocol && { protocol: { ...result.protocol, next: guidance.next } }),
       ...(result?.operation ? { approvalUrl: null } : { actionable: false }) };
   }
@@ -1185,6 +1189,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   function continuing(operationId, token) {
     assertPurchaseOpen();
     const current = portalOperation(operationId, token);
+    const missing = RECOVERABLE.has(current.status) && missingPayment(current, coordinates.get(current.id));
+    if (missing) throw missingError(missing);
     if (!isTwoSided(current) || current.status !== 'agreement_pending') throw new OperationError('invalid_state', `purchase is ${current.status}`);
     if (paymentHeld(current)) throw new OperationError('payment_state_unknown', PURCHASE_HELD);
     const next = continuationOf(protocol, current);
@@ -1289,6 +1295,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   function readbackOnly(operation) {
     assertPurchaseOpen();
     const saved = coordinates.get(operation.id);
+    const missing = missingPayment(operation, saved);
+    if (missing) {
+      const result = isTwoSided(operation) ? unknownHandoff(operation) : { operation, payload: null, refused: 'native_payment_already_issued' };
+      return { ...result, refusal: missing.next, reasonCode: missing.reasonCode };
+    }
     if (!saved && isTwoSided(operation)) return unknownHandoff(operation);
     ops.record(operation.id, 'handoff_readback_only', { reason: 'native payment delivery already issued', payloadHash: saved?.payloadHash ?? null });
     return { operation, payload: null, refused: 'native_payment_already_issued' };
@@ -1300,7 +1311,13 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // A two-sided order is never paid or cancelled without provenUnpaid, which reads the wallet's own store itself.
   async function earlierHandoff(operation, statuses = HANDED_OUT) {
     if (isTwoSided(operation) || !statuses.has(operation.status) || !usesNativeAgreementPayment(operation) || coordinates.get(operation.id)) return null;
-    const found = await earlierHandoffOf(protocol, operation);
+    let found;
+    try { found = await earlierHandoffOf(protocol, operation); }
+    catch (error) {
+      const missing = error?.code === 'paid_approval_used' && missingPayment(operation, coordinates.get(operation.id));
+      if (!missing) throw error;
+      throw new OperationError(error.code, missing.next, { ...error.details, reasonCode: missing.reasonCode }, { cause: error });
+    }
     if (!found) return null;
     const { payload, requestHash } = found, { id, accountId, terms: t } = operation;
     return transaction(db, () => {
@@ -1385,6 +1402,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     // Under the payer's lane lock, before a number is read or coordinates are saved.
     const earlier = await earlierHandoff(operation);
     if (earlier) return readbackOnly(earlier.operation);
+    const missing = RECOVERABLE.has(operation.status) && missingPayment(operation, coordinates.get(operation.id));
+    if (missing && operation.status !== 'payment_handoff') throw missingError(missing);
     if (operation.status === 'payment_handoff') return readbackOnly(operation);
     if (operation.status !== 'approved') throw new OperationError('invalid_state', `purchase is ${operation.status}`);
     if (config.demAmountEncoding !== 'os-string') {
@@ -1821,6 +1840,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       throw new OperationError('invalid_state', `purchase is ${operation.status}; there is no transaction to verify`);
     }
     const pointer = coordinates.get(operation.id);
+    const missing = missingPayment(operation, pointer);
+    if (missing) throw missingError(missing);
     if (!pointer) throw new OperationError('invalid_state', 'nothing was handed to the wallet for this purchase');
     const previous = pointer.reportedTxHash ?? pointer.observation?.txHash;
     if (isTwoSided(operation) && pointer.reportedTxHash !== hash) {
@@ -2731,7 +2752,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       return stoppedReadback(found, stop);
     }
     let operation = expireIfNeeded(found);
-    operation = (await earlierHandoff(operation))?.operation ?? operation;
+    try { operation = (await earlierHandoff(operation))?.operation ?? operation; }
+    catch (error) {
+      if (txHash || error?.details?.reasonCode !== 'payment_details_missing') throw error;
+    }
     if (txHash) {
       assertAgreementPaymentHeld(operation);
       const attached = await attachHashAndVerify(operation, txHash, 'verify_deal', { attachOnly });
@@ -2744,8 +2768,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       }
       return checked;
     }
+    const coords = RECOVERABLE.has(operation.status) && coordinates.get(operation.id);
+    const missing = missingPayment(operation, coords);
+    if (missing) return { operation, verification: { outcome: 'chain_unavailable', reason: missing.next, reasonCode: missing.reasonCode } };
     if (operation.status === 'payment_handoff') {
-      const coords = coordinates.get(operation.id);
       // A nonce read from another network proves nothing about this handoff.
       try {
         await assertBoundDomain(operation);
@@ -3326,6 +3352,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     let operation = expireIfNeeded(found);
     if (reviewsRestart(operation)) return reviewRestart(operation, true);
     await protocol?.retryRejectedAgreement?.(operation);
+    if (operation.status === 'broadcast_reported') {
+      const missing = missingPayment(operation, coordsForCancel(operation.id));
+      if (missing) throw missingError(missing);
+    }
     if (!CANCELLABLE.has(operation.status)) throw new OperationError('invalid_state', `purchase is ${operation.status} and cannot be cancelled`);
     let coords = coordsForCancel(operation.id);
     if (!coords && !isTwoSided(operation)) {
@@ -3340,18 +3370,23 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       } catch (error) {
         if (isPurchaseStoreFailure(error)) throw error;
         logger?.warn('wallet_store_unreadable', { operationId: operation.id, errorCode: error?.code ?? null });
-        return stillHeld(operation);
+        const current = purchaseForCancel(accountId, operationId);
+        const missing = missingPayment(current, coordsForCancel(operationId));
+        if (missing) return { operation: current, cancelled: false, message: missing.next, reasonCode: missing.reasonCode };
+        return stillHeld(current);
       }
       if (earlier) operation = earlier.operation;
       coords = coordsForCancel(operation.id);
       if (closed && !coords) {
         return cancelUnchangedOrdinary(operation, null, { reason: CANCELLED_BEFORE_SIGNATURE, nonceFence: null });
       }
-      if (!coords && (earlier || ['payment_handoff', 'payment_uncertain'].includes(operation.status))) return stillHeld(operation, closing ? undefined : HANDED_DETAILS_LOST);
+      if (!coords && earlier && !RECOVERABLE.has(operation.status)) return stillHeld(operation, closing ? undefined : HANDED_DETAILS_LOST);
     }
+    const missing = missingPayment(operation, coords);
+    if (missing) return { operation, cancelled: false, message: missing.next, reasonCode: missing.reasonCode };
     const moveOnCancel = (status, data) => move(operation, status, data, getForCancel);
     if (isTwoSided(operation) && RECOVERABLE.has(operation.status) && !hasCompleteCoords(coords)) {
-      return stillHeld(operation, !coords && !closing && !separateStart(operation) ? EARLIER_HANDOFF_HELD : undefined);
+      return stillHeld(operation);
     }
     if (coords) {
       if (usesNativeAgreementPayment(operation)) {

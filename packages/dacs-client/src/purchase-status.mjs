@@ -18,3 +18,11 @@ export const PURCHASE_STATUS_HELP = Object.freeze({
 });
 
 export const PURCHASE_TERMINAL_STATUSES = new Set(['settled_verified', 'payment_failed', 'payment_mismatch', 'expired', 'terms_changed', 'cancelled', 'superseded', 'agreement_rejected']);
+
+export function openPaymentHelp(operation) {
+  if (operation?.terms?.protocol?.partyCheck === 'two-sided') {
+    if (operation.status === 'payment_handoff') return 'The payment was handed to your wallet once. If the page got no answer, open it again to look for this payment. Do not pay again.';
+    if (operation.status === 'payment_uncertain') return 'The payment outcome is uncertain. This wallet stays locked for new purchases here until the payment is resolved. Check this purchase and your wallet. Do not pay again.';
+  }
+  return null;
+}

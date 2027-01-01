@@ -1,3 +1,4 @@
+import { openPaymentHelp, PURCHASE_STATUS_HELP } from '../purchase-status.mjs';
 import { readAlternateDeliveryRecords } from './alternate-payment.mjs';
 import { separateStart, restartHelp } from './restart-stop.mjs';
 import { BEGIN_REQUEST_MISSING, refusalErrorFor, savedRefusalError } from './delegated-commands.mjs';
@@ -449,6 +450,7 @@ export function protocolStageHelp(operation, { now = () => Date.now(), approvalH
   if (shownStage(operation?.state?.protocol) === 'awaiting-countersignature' && operation.state.protocol.bundle?.buyerSignature) return COUNTERSIGNED_HELP;
   if (pendingProposal && operation.status === 'agreement_pending') return 'Your Agreement signature is saved, the seller’s answer is still pending and nothing was paid, so use “Re-check DACS steps” or call verify_deal on this purchase.';
   if (p?.stage === 'agreement-signing' && p.walletAnchorClaimed === true) return CLAIMED_CREATE_HELP;
+  if (p?.stage === 'seller-committed' && ['payment_handoff', 'broadcast_reported', 'payment_uncertain'].includes(operation.status)) return openPaymentHelp(operation) ?? PURCHASE_STATUS_HELP[operation.status];
   if(operation.terms?.protocol?.transportBinding?.source==='devnet-agreement-transport/v1'){
     if(operation.state?.protocol?.stage==='payment-observed')return 'One source-pinned RPC reports the approved native DEM tuple. The Agreement and seller commitment CREATEs used the same explicit transport. Finality is not independently established; unknown writes are readback-only and no payment is resent.';
     if(operation.state?.protocol?.stage==='seller-committed')return 'The two-party signed Agreement and seller FinalityCommitmentRecord both verify on the explicit source-pinned transport. Separately approve the exact native DEM debit; one-node inclusion is not independent finality.';

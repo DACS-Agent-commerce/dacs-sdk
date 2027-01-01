@@ -205,6 +205,8 @@ const READ_BACK = { handoff: 'no payload', lane: 'native_payment_already_issued'
 const NAMED = /^This payment is still unresolved\. The wallet remains held\.$/;
 // The same hold, told for an order whose saved payment details are missing.
 const DETAILS_LOST = /^Not cancelled: this payment was already handed to your wallet and its saved details are missing, .* Do not pay again\. The order stays held until it is proven that the payment was never signed\.$/;
+// The warning for an order that was handed out and whose saved payment details are missing, with its own purchase ID.
+const detailsMissing = (id) => `Do not pay again. The saved details of this payment are missing, so it can't be checked here. It may have been sent. Your wallet stays held for this order. Contact the seller and give them this purchase ID: ${id}.`;
 
 // An approved order whose files are copied with the client closed. It is then handed off and paid as far as `mode` says: `signed` (the wallet
 // stops before it sends), `pending`, `included`, or `settled` (included, reported and read back); after `guarded` the wallet is never asked. Last
@@ -407,7 +409,7 @@ for (const shape of ['older', 'no coordinates']) {
       const p = await reopened(t, 'guarded', shape), [[key, prepared]] = await keyRows(p);
       assert.equal((await p.goOn()).handoff, 'no payload');
       await p.restart();
-      assert.equal(await p.buy(where), 'prepare: unpaid_purchase_account_limit');
+      assert.equal(await p.buy(where), shape === 'no coordinates' ? 'prepare: unresolved_payment' : 'prepare: unpaid_purchase_account_limit');
       assert.equal((await p.cancel()).cancelled, true);
       const { stage, ...own } = prepared;
       assert.equal(stage, 'prepared');
@@ -446,7 +448,7 @@ for (const [name, change] of [['key-called', (row) => ({ ...row, stage: 'key-cal
     const p = await reopened(t, 'guarded', 'no coordinates'), [[key, row]] = await keyRows(p);
     await p.w.open.journal.put(key, change(row));
     const rows = await p.w.open.journal.entries();
-    assert.match((await p.cancel()).message, name === 'damaged' ? NAMED : DETAILS_LOST);
+    assert.equal((await p.cancel()).message, detailsMissing(p.order.operationId));
     assert.deepEqual(await p.w.open.journal.entries(), rows);
     assert.deepEqual([p.status(), p.counts()], ['payment_handoff', [0, 0]]);
   });
@@ -619,7 +621,7 @@ for (const mode of ['signed', 'pending', 'included']) {
   test(`(v) handoff event without its coordinates, payment ${mode}: no second payment, and once it is included its own hash settles it`, async (t) => {
     const p = await reopened(t, mode, 'no coordinates'), { status, next } = p.show();
     assert.equal(status, 'payment_handoff');
-    assert.match(next, /^The exact transfer was handed to your wallet once\./);
+    assert.equal(next, detailsMissing(p.order.operationId));
     assert.deepEqual(await p.goOn(), READ_BACK);
     await p.restart();
     assert.deepEqual(await p.goOn(), READ_BACK);
