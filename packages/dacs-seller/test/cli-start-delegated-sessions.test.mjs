@@ -9,6 +9,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { join } from 'node:path';
 import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { callbackSink, fixtureIdentity, hostStarts, routeAnswer, runStartOver, startEvidence } from './helpers/cli-start-run.mjs';
+import { START_AGE_REPORT } from './helpers/credential-age-report.mjs';
 
 // Loaded after the harness has installed its test hooks, so the client's purchase hold and the seller's test stand-ins apply.
 const { SELLER_CONFIG_FILE, SELLER_SESSION_KEY_FILE } = await import('../src/cli/config.mjs');
@@ -93,7 +94,7 @@ test('start with delegatedSessions in seller.json gives the host the key from th
   assert.notEqual((await postRoute(run.host, DACS_SELLER_SESSION_PATHS.begin, {})).status, 404, 'the begin route is served');
   const direct = await postRoute(run.host, DACS_SELLER_HTTP_PATHS.payments, {});
   assert.deepEqual([direct.status, direct.body?.error], [403, 'seller_session_identity_required']);
-  assert.equal(run.stdout.text, `listening: ${run.host.url}\npublic origin: ${world.config.publicOrigin}\n`);
+  assert.equal(run.stdout.text, `listening: ${run.host.url}\npublic origin: ${world.config.publicOrigin}\n${START_AGE_REPORT}`);
   await run.stop();
 });
 
@@ -390,8 +391,18 @@ test('start with default limits returns committed orders to capacity on complete
   assert.deepEqual(taken(), shortened);
   assert.ok(room().ordersFit > 0);
   assert.deepEqual(writes(), before);
+  const journalSnapshot = async () => {
+    const rows = session().artifactJournal.usage(() => null).rows;
+    const active = rows.filter(row => !row.archived).length;
+    const filed = rows.filter(row => row.archived).length;
+    const entries = (await session().artifactJournal.entries()).sort(([a], [b]) => a.localeCompare(b));
+    return { active, filed, total: rows.length, entries };
+  };
+  const beforeFiling = await journalSnapshot();
   await sweep();
+  // An ordinary order that ended unpaid keeps its rows in the active budget, as in Phase 0: none is filed, and every entry stays readable.
   assert.deepEqual(taken(), { ...shortened, places: 0, live: 0, kept: 0, charged: 0, stored: 0 });
+  assert.deepEqual(await journalSnapshot(), beforeFiling);
   assert.equal(count('kit_slot_retirements WHERE job_retired = 1 AND context_retired = 1'), n);
   assert.deepEqual(writes(), before);
   assert.ok(room().ordersFit > 0);

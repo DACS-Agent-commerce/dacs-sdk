@@ -4,16 +4,17 @@
 // Signals run in child processes, because the stop flag lasts for the whole process; every rerun runs in this process, which
 // was never stopped. The world that builds the client wallet is imported first, as in cli-listing-publish-stages.test.mjs.
 import test from 'node:test';
+import { twoSidedTest } from './helpers/two-sided-cases.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chainFile, commandWorld, fixtureIdentity, openedPublication, storeDraft, storeIntent } from './helpers/listing-publish-command-world.mjs';
+import { chainFile, commandWorld, fixtureIdentity, openedPublication, serveDomainLinks, storeDraft, storeIntent } from './helpers/listing-publish-command-world.mjs';
 
 const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
 const { TP1_APPROVED_IDENTITY_RECORD, WireError } = await import('@kynesyslabs/dacs/wire');
-const { sink } = await import('./helpers/listing-publish-world.mjs');
+const { sink, writeConfig } = await import('./helpers/listing-publish-world.mjs');
 const { readListingPublication } = await import('../src/cli/listing-publication-record.mjs');
 const { runListingPublish } = await import('../src/cli/listing-publish.mjs');
 const { main } = await import('../src/cli/main.mjs');
@@ -27,6 +28,8 @@ const { createRetainedCreateRecovery, recoveryKeyOf } = await import('../src/dev
 const { HOST_CLOSED } = await import('../src/host-effect-gate.mjs');
 const { createStopCheck } = await import('../src/kill-switch.mjs');
 
+// Only the two-sided build takes `ownCredentials` in seller.json.
+const testTwoSided = twoSidedTest(import.meta.url);
 const stopChild = fileURLToPath(new URL('./helpers/listing-operator-stop-child.mjs', import.meta.url));
 const CHILD_TIMEOUT_MS = 120_000;
 // The microtask, after a stop read answered false, at which a stop lands after the boundary's post-await admission check and
@@ -212,6 +215,64 @@ test('SIGINT and SIGTERM make the Listing kit stopCheck answer false, then the l
   const [intent, , { draft }] = await storedStages(wallet.w);
   const logicalAddress = logicalListingAddress(attachListingSignature(draft, (await storedStages(wallet.w))[3].signature.value));
   await assertNoSuspension(wallet.w, [presentationOperation(intent), listingOperation(draft), createOperation(wallet.w, logicalAddress)], 'wallet final stop');
+});
+
+testTwoSided('a Listing interrupted after signing and again at broadcast keeps one CREATE and its signed claims', async (t) => {
+  const child = fileURLToPath(new URL('./helpers/listing-publish-command-child.mjs', import.meta.url));
+  const link = { username: 'a.example.com', recordedAt: 1_700_000_000_000, sourceTransaction: { txHash: '1'.repeat(64), blockNumber: 10 } };
+  for (const changed of [[{ ...link, recordedAt: link.recordedAt + 1 }], [], null]) {
+    const first = await commandWorld(t);
+    const { dataDirectory, config } = first;
+    writeConfig(dataDirectory, { ...config, ownCredentials: ['domain:a.example.com'] });
+    const interrupt = (at) => {
+      const options = { at, requests: 4, links: [link] };
+      const result = spawnSync(process.execPath, [child, 'kill', dataDirectory, JSON.stringify(options)], { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
+      assert.equal(result.signal, 'SIGKILL', result.stderr + result.stdout);
+    };
+    interrupt('signed-create');
+    assert.deepEqual(effectsOf(first), NOTHING);
+    const signed = await storedStages(first);
+    assert.equal(signed.length, 4);
+    const { signed: { tx } } = await createHistory(t, first);
+    interrupt('broadcast-applied');
+    const again = await commandWorld(t, { dataDirectory });
+    const account = serveDomainLinks(again.node, changed);
+    const sent = { ...NOTHING, confirms: 1, broadcasts: 1 };
+    assert.deepEqual(effectsOf(again), sent);
+    assert.equal(again.node.broadcasts[0].hash, tx.hash);
+    for (let run = 0; run < 2; run++) {
+      assert.match(await again.run(), /^listing: /);
+      const published = await storedStages(again);
+      assert.deepEqual(published.slice(0, 4), signed);
+      assert.deepEqual(published[4].listing.seller.identity.claims, signed[0].unsignedIdentityBundle.claims);
+      assert.equal(account.reads, 0);
+      assert.deepEqual(effectsOf(again), sent);
+    }
+  }
+});
+
+testTwoSided('a stop before saving publication preserves the sent claims through readback and repeat publication', async (t) => {
+  const { dataDirectory, config } = await commandWorld(t);
+  const links = [{ username: 'a.example.com', recordedAt: 1_700_000_000_000, sourceTransaction: { txHash: '1'.repeat(64), blockNumber: 10 } }];
+  writeConfig(dataDirectory, { ...config, ownCredentials: ['domain:a.example.com'] });
+  const child = fileURLToPath(new URL('./helpers/listing-publish-command-child.mjs', import.meta.url));
+  const result = spawnSync(process.execPath, [child, 'kill', dataDirectory, JSON.stringify({ at: 'stage5', links })],
+    { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
+  assert.equal(result.signal, 'SIGKILL', result.stderr);
+  const again = await commandWorld(t, { dataDirectory });
+  const account = serveDomainLinks(again.node, null), stages = await storedStages(again);
+  assert.equal(stages.length, 4);
+  const sent = effectsOf(again);
+  assert.deepEqual(sent, { ...NOTHING, confirms: 1, broadcasts: 1 });
+  for (let run = 0; run < 2; run++) {
+    assert.match(await again.run(), /^listing: /);
+    const published = await storedStages(again);
+    assert.deepEqual(published.slice(0, 4), stages);
+    assert.deepEqual(published[4].listing.seller.identity.claims, stages[0].unsignedIdentityBundle.claims);
+    assert.equal(account.reads, 0);
+    assert.deepEqual(again.asked, []);
+    assert.deepEqual(effectsOf(again), sent);
+  }
 });
 
 test('a Listing publish stopped by the command resumes once from retained stages and lane history in a new process without another signature or an unsafe resend', async (t) => {

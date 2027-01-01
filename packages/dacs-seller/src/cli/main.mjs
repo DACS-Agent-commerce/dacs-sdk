@@ -2,9 +2,10 @@ import { lstat, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { sellerDiagnostic } from '../seller-diagnostics.mjs';
-import { SellerConfigError } from './config-error.mjs';
+import { PROFILE_FILE_HINT, SellerConfigError } from './config-error.mjs';
 import { filesystemCause, readBoundedFile } from './report-limits.mjs';
 import { usageError } from './usage-error.mjs';
+import { TwoSidedStartError } from '../dacs/two-sided-start-error.mjs';
 
 const EXIT_OK = 0, EXIT_REFUSED = 1, EXIT_USAGE = 2;
 const MAX_REPORTED_FIELD_LENGTH = 128;
@@ -27,6 +28,11 @@ async function runDoctorCommand(input) {
 async function runStatusCommand(input) {
   const { runStatus } = await import('./status.mjs');
   return runStatus(input);
+}
+
+async function runBuyersCommand(input) {
+  const { runBuyers } = await import('./buyers.mjs');
+  return runBuyers(input);
 }
 
 // `approvals`, whose modules, which open the ledger, load only when it runs.
@@ -70,6 +76,7 @@ const COMMANDS = Object.freeze({ init: Object.freeze({ run: runInitCommand }),
   start: Object.freeze({ run: runStartCommand }),
   'session-key': Object.freeze({ run: runSessionKeyCommand }),
   status: Object.freeze({ run: runStatusCommand }),
+  buyers: Object.freeze({ run: runBuyersCommand, operands: true }),
   approvals: Object.freeze({ run: runApprovalsCommand, operands: true }),
   backup: Object.freeze({ run: runBackupCommand, options: Object.freeze(['--output']) }) });
 const MAX_COMMAND_WORDS = 2;
@@ -77,6 +84,7 @@ const MAX_COMMAND_WORDS = 2;
 const RUNNING_OPTION = '--running', RUNNING_COMMAND = 'doctor';
 // The error fields a refusal report forwards to the diagnostic, which keeps only their allowlisted values.
 const FORWARDED_FIELDS = ['step', 'cause', 'reason', 'hint'];
+const BUYERS_USAGE = '  buyers           list | add <account claim> | remove <account claim>\n';
 const USAGE = 'Usage: dacs-seller <command> --data-dir <absolute canonical path>\n'
   + '       dacs-seller doctor --data-dir <absolute canonical path> [--running]\n'
   + '       dacs-seller --help\nCommands:\n'
@@ -87,6 +95,7 @@ const USAGE = 'Usage: dacs-seller <command> --data-dir <absolute canonical path>
   + '  start            run the seller from seller.json until SIGTERM or SIGINT\n'
   + '  session-key      create the key that seals delegated session keys, or keep the one already there\n'
   + '  status           print the seller\'s state, read-only\n'
+  + BUYERS_USAGE
   + '  approvals        list | approve <approvalHash|approvalId> | decline <approvalHash|approvalId> | abort <jobId>\n'
   + '  backup           copy the allowlisted stores to a new private directory (--output <absolute new dir>)\n';
 
@@ -142,6 +151,17 @@ async function withSellerProfile(dataDirectory, run, stderr, passive) {
     stderr.write(JSON.stringify({ code: error.code, reason: error.reason, message: error.message }) + '\n');
     return EXIT_REFUSED;
   }
+}
+
+// Loaded only when a command needs it, as the commands' own modules are.
+const twoSidedBuild = async () => (await import('../dacs/listing.mjs')).LISTING_WITHOUT_NONCE;
+// The list of admitted buyers belongs to two-sided orders, so an ordinary seller's usage doesn't name it.
+const usage = async () => (await twoSidedBuild().catch(() => false) ? USAGE : USAGE.replace(BUYERS_USAGE, ''));
+
+async function sellerRuns(dataDirectory) {
+  const { SELLER_STATE_LOCK_FILE, sellerStateHolderState } = await import('../devnet-demo/seller-state-lock.mjs');
+  const lock = await readBoundedFile(join(dataDirectory, SELLER_STATE_LOCK_FILE));
+  return lock.state === 'ok' && sellerStateHolderState(dataDirectory, lock.bytes.toString('utf8')).state === 'held';
 }
 
 function parseSyntax(argv) {
@@ -208,8 +228,88 @@ const ownString = (error, name) => {
   return typeof value === 'string' ? value : undefined;
 };
 
-function refusalReport(error) {
-  if (error instanceof SellerConfigError) return { code: error.code, field: error.field.slice(0, MAX_REPORTED_FIELD_LENGTH), ...(error.hint ? { hint: error.hint } : {}) };
+const PROFILE_REFUSAL_META = Object.freeze({
+  'PROFILE-LOCAL-MISSING': Object.freeze({ cause: 'missing', next: 'operator' }),
+  'PROFILE-LOCAL-UNKNOWN': Object.freeze({ cause: 'unsupported', next: 'operator' }),
+  'PROFILE-LOCAL-OLDER': Object.freeze({ cause: 'conflict', next: 'operator' }),
+  'PROFILE-LOCAL-NEWER': Object.freeze({ cause: 'unsupported', next: 'operator' }),
+  'PROFILE-LOCAL-CONTRADICTORY': Object.freeze({ cause: 'conflict', next: 'operator' }),
+  'PROFILE-PARTIES-INVALID': Object.freeze({ cause: 'invalid', next: 'stop' }),
+  'PROFILE-PEER-MISSING': Object.freeze({ cause: 'missing', next: 'stop' }),
+  'PROFILE-PEER-REVISION-OLD': Object.freeze({ cause: 'unsupported', next: 'stop' }),
+  'PROFILE-PEER-OLDER': Object.freeze({ cause: 'conflict', next: 'stop' }),
+  'PROFILE-PEER-NEWER': Object.freeze({ cause: 'unsupported', next: 'stop' }),
+  'PROFILE-PEER-CONTRADICTORY': Object.freeze({ cause: 'conflict', next: 'stop' }),
+  'PROFILE-PEER-UNKNOWN': Object.freeze({ cause: 'unsupported', next: 'stop' }),
+  'PROFILE-CHAIN-MISMATCH': Object.freeze({ cause: 'conflict', next: 'stop' }),
+  'PROFILE-JOB-MISSING': Object.freeze({ cause: 'missing', next: 'new-unpaid-job' }),
+  'PROFILE-JOB-CONTRADICTORY': Object.freeze({ cause: 'conflict', next: 'new-unpaid-job' }),
+  'PROFILE-JOB-POLICY-CHANGED': Object.freeze({ cause: 'conflict', next: 'new-unpaid-job' }),
+  'PROFILE-JOB-HELD': Object.freeze({ cause: 'unsupported', next: 'operator' }),
+  'PROFILE-CANDIDATE-NOT-ENABLED': Object.freeze({ cause: 'denied', next: 'stop' }),
+  'PROFILE-NO-NEW-PURCHASE': Object.freeze({ cause: 'denied', next: 'read-only' }),
+  'PROFILE-ACT-NOT-ALLOWED': Object.freeze({ cause: 'denied', next: 'read-only' }),
+  profile_id_mismatch: Object.freeze({ cause: 'conflict', next: 'stop' }),
+  profile_revision_mismatch: Object.freeze({ cause: 'conflict', next: 'stop' }),
+  profile_standard_revision_mismatch: Object.freeze({ cause: 'conflict', next: 'stop', packagedNext: 'operator' }),
+  profile_versions_mismatch: Object.freeze({ cause: 'conflict', next: 'stop', packagedNext: 'operator' }),
+  profile_chain_mismatch: Object.freeze({ cause: 'conflict', next: 'stop' }),
+  profile_policy_mismatch: Object.freeze({ cause: 'conflict', next: 'operator' }),
+  profile_candidate_not_enabled: Object.freeze({ cause: 'denied', next: 'stop' }),
+  profile_file_unavailable: Object.freeze({ cause: 'unavailable', next: 'operator' }),
+  profile_file_invalid: Object.freeze({ cause: 'invalid', next: 'operator' }),
+});
+const ALLOWED_CONFIG_FIELDS = new Set([
+  '$', 'PROFILE.json', 'format', 'dataDirectory', 'keyPath', 'rpcUrl', 'rpcChainIdentity', 'publicOrigin', 'directoryOrigin',
+  'listener', 'listener.mode', 'listener.host', 'listener.port', 'listener.certificatePath', 'listener.privateKeyPath',
+  'listing', 'listing.listingId', 'listing.displayName', 'listing.title', 'listing.description', 'listing.category', 'listing.tags', 'listing.priceDem', 'listing.deadlineSecAfterCommit',
+  'service', 'service.kind', 'service.text', 'service.modulePath', 'service.expectedSizeBytes',
+  'sellerApproval', 'sellerApproval.mode', 'sellerApproval.maxWriteTotalOs', 'sellerApproval.maxWritesPerHour', 'sellerApproval.maxTotalOsPerHour',
+  'enrollmentAttestationKey', 'receiptFeeCeilings', 'receiptFeeCeilings.payFeeCeilingOs', 'receiptFeeCeilings.anchorFeeCeilingOs',
+  'delegatedSessions', 'delegatedSessions.encryptionKeyPath', 'maxRecords', 'maxJobs',
+  'negotiation', 'negotiation.relay',
+  'ownCredentials', 'credentialAges', 'clockUncertaintyMs', 'maxFutureSkewMs',
+  'networkProfile', 'networkProfile.kind', 'networkProfile.file',
+  'profile', 'profile.id', 'profile.revision', 'profile.standardRevision', 'profile.documentVersions', 'profile.chainIdentity', 'profile.policyDigest', 'profile.enabled',
+]);
+
+function safeConfigField(code, rawField) {
+  if (typeof rawField !== 'string' || rawField.length === 0) return '$';
+  if (ALLOWED_CONFIG_FIELDS.has(rawField)) return rawField;
+  if (code === 'seller_config_incomplete' || code === 'seller_config_listing_mismatch') {
+    const parts = rawField.split(',');
+    if (parts.every((part) => ALLOWED_CONFIG_FIELDS.has(part))) {
+      const kept = [];
+      let length = 0;
+      for (const part of parts) {
+        const added = (kept.length === 0 ? 0 : 1) + part.length;
+        if (length + added > MAX_REPORTED_FIELD_LENGTH) break;
+        kept.push(part);
+        length += added;
+      }
+      if (kept.length > 0) return kept.join(',');
+    }
+  }
+  return '$';
+}
+
+// `twoSided`: whether this is the two-sided build. An ordinary refusal names the field as config.mjs gave it.
+function formatSellerConfigRefusal(error, twoSided) {
+  const listed = Object.hasOwn(PROFILE_REFUSAL_META, error.code);
+  const code = !listed && (error.code.startsWith('profile_') || error.code.startsWith('PROFILE-')) ? 'seller_config_invalid' : error.code;
+  const field = safeConfigField(code, error.field);
+  if (code === 'own_credentials_unavailable') return { code, field, reason: ownString(error, 'reason') };
+  if (code === 'credential_age_not_offered') return { code, field, reason: error.cause.reason };
+  if (!listed) return { code, field: twoSided || code !== error.code || /^negotiation\b/.test(error.field) ? field : error.field.slice(0, MAX_REPORTED_FIELD_LENGTH), ...(error.hint ? { hint: error.hint } : {}) };
+  const meta = PROFILE_REFUSAL_META[code];
+  const next = field === 'PROFILE.json' && meta.packagedNext ? meta.packagedNext : meta.next;
+  return { code, field, cause: meta.cause, effect: 'none', next, ...(field === 'PROFILE.json' ? { hint: PROFILE_FILE_HINT } : {}) };
+}
+
+function refusalReport(error, twoSided) {
+  if (['terminal_required', 'buyer_claim_invalid', 'buyer_not_confirmed', 'buyer_already_listed',
+    'seller_store_busy', 'seller_store_unavailable'].includes(error.code)) return { code: error.code };
+  if (error instanceof SellerConfigError) return formatSellerConfigRefusal(error, twoSided);
   if (FILESYSTEM_REFUSAL_CODES.includes(error.code)) {
     return { code: error.code, reason: filesystemCause(error.cause) };
   }
@@ -232,21 +332,31 @@ function refusalReport(error) {
 export async function main(argv, { stdout = process.stdout, stderr = process.stderr, commands = COMMANDS, identity } = {}) {
   try {
     const parsed = parseSyntax(argv);
-    if (parsed.help) { stdout.write(USAGE); return EXIT_OK; }
+    if (parsed.help) { stdout.write(await usage()); return EXIT_OK; }
     const { command, operands } = resolveCommand(commands, parsed);
     assertCommandOptions(commands[command], parsed);
     // While the operation guard is off, `listing publish` is refused before its data directory, node or stages are read.
     if (command === 'listing publish') assertKitOperationAdmitted('runListingPublish');
     const dataDirectory = await canonicalDirectory(parsed.dataDirectory);
-    const run = () => commands[command].run({ dataDirectory, stdout, identity, operands, output: parsed.output,
-      ...(parsed.running ? { running: true } : {}) });
     const passive = ['status', 'backup', 'doctor'].includes(command) ||
       (command === 'approvals' && operands.length === 1 && operands[0] === 'list');
+    // `start` and `listing publish` take the seller's state lock, which makes this check itself.
+    const checkedElsewhere = passive || ['approvals', 'start', 'listing publish'].includes(command);
+    const run = async () => {
+      // `approvals` changes no store, and a running seller has already made this check for `buyers`.
+      if (!checkedElsewhere && !(command === 'buyers' && await sellerRuns(dataDirectory))) (await import('../dacs/seller-start.mjs')).checkStoredOrders(dataDirectory);
+      return commands[command].run({ dataDirectory, stdout, identity, operands, output: parsed.output, ...(parsed.running ? { running: true } : {}) });
+    };
     const status = await withSellerProfile(dataDirectory, run, stderr, passive);
     return status === EXIT_REFUSED ? EXIT_REFUSED : EXIT_OK;
   } catch (error) {
-    if (error?.code === 'cli_usage') { stderr.write(error.message + '\n' + USAGE); return EXIT_USAGE; }
-    stderr.write(JSON.stringify(refusalReport(error ?? {})) + '\n');
+    if (error?.code === 'previous_purchase_open' || error instanceof TwoSidedStartError) {
+      stderr.write(error.message + '\n');
+      if (error.cause) stderr.write('The check itself failed: ' + (error.cause.code ?? error.cause.name ?? 'unknown') + '\n');
+      return EXIT_REFUSED;
+    }
+    if (error?.code === 'cli_usage') { stderr.write(error.message + '\n' + await usage()); return EXIT_USAGE; }
+    stderr.write(JSON.stringify(refusalReport(error ?? {}, error instanceof SellerConfigError && await twoSidedBuild())) + '\n');
     return EXIT_REFUSED;
   }
 }

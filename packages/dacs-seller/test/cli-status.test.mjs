@@ -44,9 +44,11 @@ const CHILD_TIMEOUT_MS = 60_000;
 const LOCK_FORMAT = 'dacs-seller-state-lock/v2';
 // A read that returns at most this many bytes, standing for a file system that answers short reads.
 const SHORT_READ_BYTES = 64;
+// An ordinary report has no line for profile holds or domain links while there are none.
+const NO_HOLDS = [];
 const NO_PAYMENTS = ['payments-to-check: ok', '  none'];
 const NO_WALLET = 'wallet: closed';
-const FRESH = ['guard: on', 'kill: absent', 'suspensions: ok', '  none', 'lock: absent', 'approvals: ok', '  none', ...NO_PAYMENTS, NO_WALLET];
+const FRESH = ['guard: on', 'kill: absent', 'suspensions: ok', '  none', 'lock: absent', 'approvals: ok', '  none', ...NO_HOLDS, ...NO_PAYMENTS, NO_WALLET];
 const host = /^[A-Za-z0-9._:/-]{1,128}$/.test(hostname()) ? hostname() : JSON.stringify(hostname());
 
 const sink = () => { const out = { text: '' }; out.write = (chunk) => { out.text += chunk; return true; }; return out; };
@@ -125,7 +127,7 @@ test('status reports guard, KILL, lock holder and pending asks, while start runs
 
   const running = await status(world.dataDirectory);
   assert.equal(running.status, 0, running.stderr);
-  assert.deepEqual(running.lines.filter((line) => !line.startsWith('lock: ')), ['guard: on', 'kill: present{kill-present}', 'suspensions: ok', '  none', 'approvals: ok', ...askRows, ...NO_PAYMENTS, 'wallet: free']);
+  assert.deepEqual(running.lines.filter((line) => !line.startsWith('lock: ')), ['guard: on', 'kill: present{kill-present}', 'suspensions: ok', '  none', 'approvals: ok', ...askRows, ...NO_HOLDS, ...NO_PAYMENTS, 'wallet: free']);
   assert.equal(running.lines[4].replace(/ age=\d+s /, ' age=<n>s '), `lock: held host=${host} pid=${child.pid} age=<n>s liveness=live`);
   assert.notEqual(child.pid, process.pid, 'the holder is the start child, not this process');
 
@@ -135,7 +137,7 @@ test('status reports guard, KILL, lock holder and pending asks, while start runs
   await suspend(world.dataDirectory, 'TEST-operation');
   const stopped = await status(world.dataDirectory);
   assert.equal(stopped.status, 0, stopped.stderr);
-  assert.deepEqual(stopped.lines, ['guard: on', 'kill: present{kill-present}', 'suspensions: ok', suspensionRow('TEST-operation'), 'lock: absent', 'approvals: ok', ...askRows, ...NO_PAYMENTS, NO_WALLET]);
+  assert.deepEqual(stopped.lines, ['guard: on', 'kill: present{kill-present}', 'suspensions: ok', suspensionRow('TEST-operation'), 'lock: absent', 'approvals: ok', ...askRows, ...NO_HOLDS, ...NO_PAYMENTS, NO_WALLET]);
 });
 
 test('status opens every store read-only and creates no file, before init too', async (t) => {
@@ -160,7 +162,7 @@ test('status opens every store read-only and creates no file, before init too', 
   const used = await readOnlyStatus(t, parent, dataDirectory);
   assert.equal(used.run.status, 0, used.run.stderr);
   assert.deepEqual(used.run.lines, ['guard: on', 'kill: present{kill-present}', 'suspensions: ok', suspensionRow('TEST-operation'), 'lock: absent', 'approvals: ok',
-    `  ask ${ask.slice(0, -'.json'.length)} age=0s`, ...NO_PAYMENTS, NO_WALLET]);
+    `  ask ${ask.slice(0, -'.json'.length)} age=0s`, ...NO_HOLDS, ...NO_PAYMENTS, NO_WALLET]);
   assert.deepEqual(used.spy.sqliteOpens(), [], 'no lock file, so no lease was probed');
 
   const unguarded = snapshotTree(parent);
@@ -191,7 +193,7 @@ test('status shows at most STATUS_ROW_LIMIT rows per section with an elided coun
   const at = (name) => rows.lines.indexOf(`${name}: ok`);
   assert.equal(rows.lines[at('suspensions') + STATUS_ROW_LIMIT + 1], '  ... and 2 more');
   assert.equal(rows.lines[at('approvals') + STATUS_ROW_LIMIT + 1], '  ... and 3 more');
-  assert.equal(rows.lines.length, 3 + 2 * (STATUS_ROW_LIMIT + 2) + NO_PAYMENTS.length + 1, 'guard, kill, lock, two full sections, each with its count, no payment, and the wallet');
+  assert.equal(rows.lines.length, 3 + 2 * (STATUS_ROW_LIMIT + 2) + NO_HOLDS.length + NO_PAYMENTS.length + 1, 'guard, kill, lock, two full sections, each with its count, no payment, and the wallet');
 
   const lockPath = join(dataDirectory, SELLER_STATE_LOCK_FILE);
   writeFileSync(lockPath, 'x'.repeat(REPORT_FILE_MAX_BYTES + 1));
@@ -203,7 +205,7 @@ test('status shows at most STATUS_ROW_LIMIT rows per section with an elided coun
     mkdirSync(join(suspensionsRoot(dataDirectory), createHash('sha256').update(`TEST-empty-lane-${index}`).digest('hex')), { mode: 0o700 });
   }
   const over = await status(dataDirectory);
-  assert.deepEqual(over.lines, ['guard: on', 'kill: absent', 'suspensions: incomplete{report_limit_exceeded}', 'lock: absent', 'approvals: incomplete{report_limit_exceeded}', ...NO_PAYMENTS, NO_WALLET]);
+  assert.deepEqual(over.lines, ['guard: on', 'kill: absent', 'suspensions: incomplete{report_limit_exceeded}', 'lock: absent', 'approvals: incomplete{report_limit_exceeded}', ...NO_HOLDS, ...NO_PAYMENTS, NO_WALLET]);
 
   assert(PROCESS_NAMESPACE?.boot && PROCESS_NAMESPACE.start, 'TEST requires Linux boot identity');
   const leaseId = randomUUID(), lease = leaseFile(dataDirectory, leaseId);
@@ -366,10 +368,10 @@ const paymentsOf = ({ lines }) => lines.slice(lines.findIndex((line) => line.sta
 
 test('status lists the payments to check oldest first with their order, transfer, code and ages, and only reads them', async (t) => {
   const { parent, dataDirectory } = await seller(t);
-  assert.deepEqual(paymentsOf(await status(dataDirectory)), NO_PAYMENTS, 'no directory is no payment');
+  assert.deepEqual(paymentsOf(await status(dataDirectory)), ['payments-to-check: ok', '  none'], 'no directory is no payment');
   const directory = paymentsDirectory(dataDirectory), now = Date.now();
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  assert.deepEqual(paymentsOf(await status(dataDirectory)), NO_PAYMENTS, 'an empty directory is no payment');
+  assert.deepEqual(paymentsOf(await status(dataDirectory)), ['payments-to-check: ok', '  none'], 'an empty directory is no payment');
   t.mock.timers.enable({ apis: ['Date'], now });
   await recordPaymentToCheck({ directory, jobId: jobIdAt(1), txHash: txHashAt(1), at: now - 90_500 });
   await recordPaymentToCheck({ directory, jobId: jobIdAt(2), txHash: txHashAt(2), at: now - 7_200_500 });
@@ -576,4 +578,23 @@ test('preloading count-database-opens with --import records static node:sqlite a
       { path: ':memory:', readonly: false },
     ],
   });
+});
+
+test('status lists held jobs from a read-only store and bounds the report', async (t) => {
+  const { dataDirectory } = await seller(t);
+  const { default: Database } = await import('better-sqlite3');
+  const path = join(dataDirectory, 'transport', 'transport.sqlite');
+  mkdirSync(join(dataDirectory, 'transport'), { mode: 0o700, recursive: true });
+  const db = new Database(path);
+  t.after(() => db.close());
+  db.exec('CREATE TABLE kit_profile_holds (job TEXT PRIMARY KEY, held_at INTEGER NOT NULL)');
+  const job = '01ARZ3NDEKTSV4RRFFQ69G5FAV';
+  for (let i = 0; i <= STATUS_ROW_LIMIT; i++) db.prepare('INSERT INTO kit_profile_holds VALUES (?, ?)').run(i === 0 ? job : String(i).padStart(26, '0'), i);
+  const { run, spy } = await readOnlyStatus(t, dataDirectory);
+  assert.deepEqual(spy.sqliteOpens(), [{ path, readonly: true }]);
+  const start = run.lines.indexOf('profile-holds: ok');
+  assert.equal(run.lines[start + 1], '  ' + job + ' PROFILE-JOB-HELD');
+  assert.equal(run.lines[start + STATUS_ROW_LIMIT + 1], '  ... and 1 more');
+  db.prepare('INSERT INTO kit_profile_holds VALUES (?, ?)').run('bad', 1);
+  assert.ok((await status(dataDirectory)).lines.includes('profile-holds: unreadable{record-invalid}'));
 });
