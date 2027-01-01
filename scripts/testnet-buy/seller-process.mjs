@@ -246,10 +246,21 @@ async function waitReady(state, { fetchImpl, listener, origin, deadline }) {
 }
 
 /**
+ * Checks a seller that already runs on this machine, with the same config and address checks and the same readiness wait as a start.
+ * Resolves `{ listening, publicOrigin }`. It starts no process and has no `stop()`: that seller ends in its own terminal.
+ */
+export async function attachSellerProcess({ sellerDataDir, listening, publicOrigin, clock = realClock, fetchImpl = fetchSellerReady }) {
+  readStartupModes(sellerDataDir);
+  const { listener, origin } = checkReportedUrls(listening, publicOrigin);
+  await waitReady({ clock, exited: false }, { fetchImpl, listener, origin, deadline: clock.now() + SELLER_READY_DEADLINE_MS });
+  return Object.freeze({ listening, publicOrigin });
+}
+
+/**
  * Starts the packaged seller as its own process for one run. The config checks in `readStartupModes` run before anything opens;
  * the child then runs with stdin ignored, stdout piped and stderr in `<stateDir>/seller-stderr.log` (0600). It must report
  * both startup lines and answer `/ready` 200 with the public origin's `Host` within 60 seconds. Resolves
- * `{ listening, publicOrigin, stop() }` once that answer arrives. Every post-spawn refusal reaps the child and closes the
+ * `{ listening, publicOrigin, ended(), stop() }` once that answer arrives; `ended()` resolves when the child has exited. Every post-spawn refusal reaps the child and closes the
  * log before rejecting with the primary code plus `{ exitCode, signal }`. `stop()` sends SIGTERM, waits
  * `START_DRAIN_DEADLINE_MS + 10_000`, then SIGKILLs, waits for the child's exit and reports `seller_stop_timeout`; a
  * second call shares the first termination and its outcome.
@@ -276,6 +287,7 @@ export async function startSellerProcess({ sellerDataDir, stateDir, spawnImpl = 
     return Object.freeze({
       listening: reported.listening,
       publicOrigin: reported.publicOrigin,
+      ended: () => waitForExit(state),
       stop: async () => {
         const outcome = await terminate(state);
         const result = { exitCode: outcome.exitCode, signal: outcome.signal };

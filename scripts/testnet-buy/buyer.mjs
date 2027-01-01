@@ -2,26 +2,28 @@
 // selection binder that pins the one chain-verified Listing and its seller, the readers the keystore session asks, the
 // bounded read and check of the seller's signed discovery document, and the live-testnet composition over the client's
 // package entries. `composeTestnetBuyer` builds the active purchase; `createInRunPassiveReadback` reuses that live
-// composition's passive-only service; `openBuyerReadback` opens the retained purchase through a new passive-only service. The helpers read and write only the run's state directory and the enrollment file;
-// the composition makes the network reads its SDK constructors make.
+// composition's passive-only service; `openBuyerReadback` opens the retained purchase through a new passive-only service.
+// Only a buy reads the enrollment file. Readback uses the retained state on the selected network.
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { constants } from 'node:fs';
+import { constants, existsSync, lstatSync } from 'node:fs';
 import * as nodeFs from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { canonicalize, parseDemosAgentClaimReference, sha256Hex } from '@kynesyslabs/dacs';
 import { contentHash } from '@kynesyslabs/dacs/canonical';
 import { activeRig, assertRigWrite, networkIdentityRecord } from '@kynesyslabs/dacs/rig';
-import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_LIMITS, TESTNET_PROFILE_TP1, isPublicEndpoint, isTp1WireProfile, verifyEndpointProof } from '@kynesyslabs/dacs/wire';
-import { PAID_WRITE_FEE_CEILING_OS, PURCHASE_STATE_SCHEMA, createCoordinateStore, createDelegatedPurchaseApprovalReader, createDemDeliveryContextRouteCaller, createDevnetNativeCommitmentCapability,
+import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_LIMITS, TESTNET_PROFILE_TP1, TP1_WIRE_PROFILE_KEYS, isPublicEndpoint, isTp1WireProfile, verifyEndpointProof } from '@kynesyslabs/dacs/wire';
+import { PAID_WRITE_FEE_CEILING_OS, PURCHASE_STATE_SCHEMA, composePurchaseChecks, createAgeSettingStore, transferClaimsKey,
+  createCoordinateStore, createDelegatedPurchaseApprovalReader, createDemDeliveryContextRouteCaller, createDevnetNativeCommitmentCapability,
   createDirectoryClient, createListingVerifier, createLocalPurchaseAccount, createNativeDemDeliveryCapability, createNativePaymentEvidenceConsumer,
   createProtocolPurchases, createPurchaseChallenges, createPurchaseOperations, createPurchaseService, createSourceDemoSellerTransport, createSqlitePurchaseStore }
   from '@kynesyslabs/dacs-client';
 import { createDemosPublicChainReader } from '@kynesyslabs/dacs-client/substrate/demos';
 import { createAuthenticatedReceiptReader } from '@kynesyslabs/dacs-client/dacs/sr2-receipts';
 import { TP1_DELIVERY_SOURCE_OPTIONS } from '@kynesyslabs/dacs-client/wallet/devnet-delivery-transport';
-import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
+import { assertBuyerStoreReady, openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
 import { DEVNET_DELIVERY_POLICY, DEVNET_SETTLEMENT_POLICY, createNodeTransportOwner, openKeystoreWalletSession } from '@kynesyslabs/dacs-client/node-wallet';
 import { checkSqlitePurchaseDatabase, stampSqlitePurchaseDatabase } from '../../packages/dacs-client/src/util/sqlite-purchase-admission.mjs';
 import { usesNativeAgreementPayment } from '../../packages/dacs-client/src/dacs/native-agreement-payment-consumer.mjs';
@@ -81,12 +83,14 @@ async function readHandoffSecret(fsOps, stateDir) {
 }
 
 // The client's purchase store admits a rollback-journal database only with synchronous EXTRA, a per-connection setting.
-function openDatabase(stateDir, mode) {
+function openDatabase(stateDir, mode, begin, fresh = false) {
   let db;
+  const file = join(stateDir, DATABASE_FILE);
   try {
-    db = new DatabaseSync(join(stateDir, DATABASE_FILE), { readOnly: mode === 'readback' });
+    db = new DatabaseSync(fresh ? ':memory:' : mode === 'buy' && begin ? pathToFileURL(file).href + '?mode=rw' : file, { readOnly: mode === 'readback' });
     db.exec('PRAGMA synchronous = EXTRA');
     if (mode === 'buy') {
+      begin?.(db);
       // A database left by another network is refused here, before its tables are touched.
       stampSqlitePurchaseDatabase(db);
       checkSqlitePurchaseDatabase(db);
@@ -95,6 +99,7 @@ function openDatabase(stateDir, mode) {
     return db;
   } catch (cause) {
     db?.close();
+    if (cause.code === 'previous_purchase_open') throw cause;
     throw refusal('state_dir_invalid', 'the purchase database could not be opened', { cause });
   }
 }
@@ -128,12 +133,26 @@ export function soleRetainedPurchase({ db, ops }) {
  * the cause of `state_dir_invalid`), the profile's own refusal when its scope may not write, or the file system's error
  * when the `buy` secret cannot be created.
  */
-export async function openBuyerState({ stateDir, mode, validatedPolicy, fsOps = nodeFs, now }) {
+export async function openBuyerState({ stateDir, mode, validatedPolicy, fsOps = nodeFs, now, twoSided = false }) {
   if (mode !== 'buy' && mode !== 'resume' && mode !== 'readback') throw refusal('state_dir_invalid', 'the state mode must be buy, resume or readback');
   if (mode === 'buy' || mode === 'resume') assertRigWrite();
-  const handoffSecret = mode === 'buy' ? await createHandoffSecret(fsOps, stateDir) : await readHandoffSecret(fsOps, stateDir);
-  const db = openDatabase(stateDir, mode);
+  // Only a two-sided run asks the start check. An ordinary run opens its state as before.
+  let recheck;
+  if (mode === 'buy' && twoSided) {
+    try { recheck = await checkBuyerDirectory(stateDir); }
+    catch (cause) {
+      if (cause.code !== 'purchase_store_profile_mismatch') throw cause;
+      // A direct buy leaves its exclusive handoff secret on a network refusal, as on database open.
+      if (!existsSync(join(stateDir, SECRET_FILE))) await createHandoffSecret(fsOps, stateDir);
+      throw refusal('state_dir_invalid', 'the purchase database could not be opened', { cause });
+    }
+  }
+  let handoffSecret = mode !== 'buy' ? await readHandoffSecret(fsOps, stateDir) : recheck ? null : await createHandoffSecret(fsOps, stateDir);
+  const file = join(stateDir, DATABASE_FILE), fresh = Boolean(mode === 'buy' && recheck && !existsSync(file));
+  let db = openDatabase(stateDir, mode, recheck?.(), fresh);
   try {
+    if (recheck) { handoffSecret = await createHandoffSecret(fsOps, stateDir); db.exec('COMMIT'); }
+    if (fresh) { db.prepare('VACUUM INTO ?').run(file); const next = openDatabase(stateDir, mode); db.close(); db = next; }
     if (mode === 'resume') {
       const emptiness = classifyPurchaseStoreEmptiness(db);
       if (emptiness !== 'non-empty') {
@@ -171,7 +190,7 @@ function enrollmentEntry(entry, refuse) {
   if (!hasExactKeys(entry, ENROLLMENT_KEYS)) throw refuse(`entries must have exactly the fields ${ENROLLMENT_KEYS.join(', ')}`);
   const { claim, profile, modules, evidence, revoked } = entry;
   if (parseDemosAgentClaimReference(claim)?.canonicalIdentity !== claim) throw refuse('claim must be a canonical did:demos:agent claim');
-  if (!isTp1WireProfile(profile)) throw refuse('profile must be a TP-1 wire profile');
+  if (!isTp1WireProfile(TP1_WIRE_PROFILE_KEYS.includes('modules') ? { ...profile, modules } : profile)) throw refuse('profile must be a TP-1 wire profile');
   const rig = activeRig();
   if (rig && (profile.chainIdentity !== rig.record.chainIdentity || profile.pinVersion !== rig.record.pinVersion)) throw refuse('profile must name the selected network');
   if (canonicalize(modules) !== canonicalize(TESTNET_PROFILE_TP1.tuple)) throw refuse('modules must be the TP-1 module tuple');
@@ -374,6 +393,28 @@ const SOURCE_OPTION_KEYS = ['fallback', 'blockZeroErrorEnvelope', 'blockOneLayou
 const EPOCH_MESSAGE = 'the epoch clock must give a positive whole number of milliseconds';
 const WINDOW_MESSAGE = 'the retained purchase has no valid prepare time to bound its token window';
 const JOURNAL_FILE = 'wallet-journal.sqlite';
+export async function checkBuyerDirectory(dir) {
+  const file = join(dir, DATABASE_FILE);
+  // Diagnose a foreign store before the start check can report an unfinished purchase.
+  // Leave recovery of side files to the start check. Never stamp or open a writer here.
+  let db;
+  try {
+    if (lstatSync(file, { throwIfNoEntry: false })?.isFile()
+      && !['-journal', '-wal', '-shm'].some(suffix => existsSync(file + suffix))) {
+      db = new DatabaseSync(pathToFileURL(file).href + '?immutable=1', { readOnly: true });
+      const table = name => db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(name);
+      // Only a private profile can conflict with an unstamped store, and only after a purchase.
+      if (table('dacs_purchase_network') || (activeRig() && table('operations') && db.prepare('SELECT 1 FROM operations LIMIT 1').get())) {
+        db.exec('PRAGMA synchronous = EXTRA');
+        checkSqlitePurchaseDatabase(db);
+      }
+    }
+  } catch (error) {
+    if (error.code === 'purchase_store_profile_mismatch') throw error;
+    // All other store problems still go through normal startup admission.
+  } finally { db?.close(); }
+  return assertBuyerStoreReady(file, join(dir, JOURNAL_FILE));
+}
 
 const isEpoch = (value) => Number.isSafeInteger(value) && value >= 1;
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -518,11 +559,12 @@ function readFeeAnswer({ chain, clock }) {
 
 // The one passive construction both `openPassiveService()` and `openBuyerReadback` use: a passive-only protocol and
 // service over the caller's held source, the existing state and buyer access, with no dacsProtocol and no receipt options.
-function buildPassiveService({ held, db, ops, coordinates, store, buyerAccess, admission, stopped, now, purposes, config }) {
+function buildPassiveService({ held, db, ops, coordinates, store, buyerAccess, admission, stopped, now, purposes, config, purchaseChecks }) {
   const chain = held.chainReader();
   const feeCeilingOs = PAID_WRITE_FEE_CEILING_OS;
   const protocol = createProtocolPurchases({ db, ops, coordinates, store, buyerAccess, admission, stopped, chain, feeCeilingOs, now, passiveOnly: true });
-  return createPurchaseService({ db, ops, coordinates, store, admission, stopped, chain, now, purposes, config, protocol, passiveOnly: true });
+  return createPurchaseService({ db, ops, coordinates, store, admission, stopped, chain, now, purposes, config, protocol, passiveOnly: true,
+    ...(purchaseChecks && { purchaseChecks, networkName: 'testnet' }) });
 }
 
 /**
@@ -530,15 +572,21 @@ function buildPassiveService({ held, db, ops, coordinates, store, buyerAccess, a
  * selection binder and keystore readers, the real keystore session, the Listing verifier, the one delivery source, the
  * active protocol and service, and the paid wallet the caller transfers with. Returns `{ service, protocol, verifier,
  * wallet, binding, accountId, walletAddress, registerVerifiedSeller, soleRetainedPurchase, readTransactionFees,
- * openPassiveService, close }`. `clock` is the monotonic run timer; `now` is the separate positive epoch clock. Refuses
- * Error `invalid_clock` before anything opens when `now` is not a positive safe integer. Construction makes no purchase
+ * openPassiveService, close }`. `clock` is the monotonic run timer; `now` is the separate positive epoch clock;
+ * `paymentInclusionMarginMs` is the network's measured payment inclusion margin (1 through 419999). With `twoSided`, the values
+ * of `privateBuyerRelease`, both sides check each other before the Agreement and the buyer also has `ownList`. Refuses
+ * Error `invalid_clock` when `now` is not a positive safe integer, or `payment_margin_unmeasured` when
+ * `paymentInclusionMarginMs` is outside 1 through 419999, or missing for a two-sided purchase, before anything opens. Construction makes no purchase
  * effect; a failure closes what it opened in reverse order and rethrows the error unchanged.
  */
 export async function composeTestnetBuyer(options) {
   const { stateDir, mode = 'buy', rpcUrl, transportAuthority, keystorePath, passphrase, buyerAddress, feeCeilingOs,
     latch, approval, clock, now, fetchImpl = globalThis.fetch, fsOps = nodeFs, directoryOrigin, purchasePolicy,
-    sellerEnrollmentFile, selection } = options;
+    sellerEnrollmentFile, selection, paymentInclusionMarginMs, twoSided = null } = options;
   if (typeof now !== 'function' || !isEpoch(now())) throw refusal('invalid_clock', EPOCH_MESSAGE);
+  if ((twoSided || paymentInclusionMarginMs !== undefined) && (!Number.isSafeInteger(paymentInclusionMarginMs) || paymentInclusionMarginMs <= 0 || paymentInclusionMarginMs >= 420_000)) {
+    throw refusal('payment_margin_unmeasured', 'this network needs a measured payment inclusion margin (1 through 419999); pass paymentInclusionMarginMs to composeTestnetBuyer');
+  }
   const closers = [];
   let closed = false;
   const close = async () => {
@@ -549,10 +597,13 @@ export async function composeTestnetBuyer(options) {
     if (first) throw first;
   };
   try {
+    if (mode === 'readback' && twoSided) await checkBuyerDirectory(stateDir);
     const isResume = mode === 'resume';
-    const state = await openBuyerState({ stateDir, mode, validatedPolicy: purchasePolicy, fsOps, now });
+    const state = await openBuyerState({ stateDir, mode, validatedPolicy: purchasePolicy, fsOps, now, twoSided: Boolean(twoSided) });
     closers.push(() => state.close());
     const { db, store, ops } = state;
+    const twoSidedPart = twoSided && await import('./two-sided.mjs');
+    if (mode !== 'readback') twoSidedPart?.prepareTwoSidedStore(db); // a readback opens the database read-only
     const isEmptyResume = isResume && state.emptyPurchase === true;
     const isNewPurchase = mode === 'buy' || isEmptyResume;
     const retained = isResume && !isEmptyResume ? soleRetainedPurchase({ db, ops }) : null;
@@ -614,7 +665,7 @@ export async function composeTestnetBuyer(options) {
     const approvedCommandsFor = (operation) => ({ ...sellerCommandsResolver(binder)(operation),
       approval: createDelegatedPurchaseApprovalReader({ db, accountId, purchaseId: operation.id, binding }) });
     const sellerTransport = createSourceDemoSellerTransport({ authority: token, binding, sessionPolicyFor, endpointProofFor: binder.endpointProofFor,
-      effectBoundary: composition.effectBoundary, delegatedCommandsFor: sellerCommandsResolver(binder), ...(activeRig() && { delegatedCommandsFor: approvedCommandsFor }) });
+      effectBoundary: composition.effectBoundary, delegatedCommandsFor: sellerCommandsResolver(binder), ...((activeRig() || twoSided) && { delegatedCommandsFor: approvedCommandsFor }) });
     const buyerAccess = Object.freeze({ assertWallet(wallet) {
       if (wallet !== walletAddress || (localAccounts && localAccounts.accountId !== `local:${wallet}`)) {
         throw refusal('buyer_access_mismatch', 'the purchase wallet is not the buyer account');
@@ -632,15 +683,31 @@ export async function composeTestnetBuyer(options) {
     const receiptFeeCeilings = Object.freeze({ payFeeCeilingOs: feeCeilingOs, anchorFeeCeilingOs: feeCeilingOs });
     const purposes = { APPROVE_PURCHASE: purchasePolicy.purpose };
     const config = { demAmountEncoding: 'os-string', publicOrigin: purchasePolicy.origin };
+    const walletAgreement = { rpcUrl, network: networkIdentityRecord().network, sourceCapability, journal, walletFactory: paidFactory };
+    // The two-sided payment check is bound to one reader, so its protocol and service share it.
+    const sharedChain = twoSided ? sourceCapability.chainReader() : null;
+    const joined = twoSidedPart && await twoSidedPart.joinTwoSidedBuyer({ release: twoSided, approval, session: composition, owner, binding, listingChain,
+      chainOptions: { rpcUrl, network: 'testnet', pinnedIdentity: networkIdentityRecord().chainIdentity, fetchImpl },
+      db, store, ops, journal, now, accountId, directory: stateDir, paymentChain: sharedChain, walletAgreement,
+      delegatedCommandsFor: approvedCommandsFor, protocolFor: () => protocol });
+    if (joined) closers.push(() => joined.stop());
     const protocol = createProtocolPurchases({ db, ops, coordinates, store, admission, stopped: latch.stopped, fetchImpl, now, feeCeilingOs,
-      receiptFeeCeilings, buyerMandateCapOs: BUYER_MANDATE_CAP_OS, chain: sourceCapability.chainReader(), listingVerifier: verifier,
+      receiptFeeCeilings, buyerMandateCapOs: BUYER_MANDATE_CAP_OS, chain: sharedChain ?? sourceCapability.chainReader(), listingVerifier: verifier,
       service: { kind: 'fixed-text' }, buyerAccess,
-      dacsProtocol: { walletAgreement: { rpcUrl, network: networkIdentityRecord().network, sourceCapability, journal, walletFactory: paidFactory },
+      dacsProtocol: { ...(joined && { twoSidedVet: joined.twoSidedVet }), walletAgreement,
         nativeSellerCommitment, nativeAgreementPayment: sourceCapability, nativePaymentEvidence, sellerTransport, demDeliveryContext, nativeDemDelivery } });
     // A resumed purchase's account was checked against the wallet above; its late payment readback is addressed by that account.
     const accounts = localAccounts ?? createLocalPurchaseAccount({ db, store, wallet: buyerAddress, now });
+    joined?.start();
+    // Use the same capability test as createPurchaseService. TP-1 keeps its existing inputs.
+    const purchaseChecks = joined ? joined.purchaseChecks : typeof protocol.vetStep === 'function' ? composePurchaseChecks({
+      db, store, ops, journal, now, accountId, chain: listingChain, networkName: 'testnet',
+      claimsKey: address => transferClaimsKey(sourceCapability.pins, address), currentProfile: binding.profile,
+      credentialAges: createAgeSettingStore({ db, accountId }).read,
+    }).purchaseChecks : null;
     const service = createPurchaseService({ db, ops, coordinates, store, accounts, challenges, config, purposes, verifier,
-      chain: sourceCapability.chainReader(), protocol, admission, stopped: latch.stopped, feeCeilingOs, now });
+      chain: sharedChain ?? sourceCapability.chainReader(), protocol, admission, stopped: latch.stopped, feeCeilingOs, paymentInclusionMarginMs, now,
+      ...(purchaseChecks && { purchaseChecks, networkName: 'testnet' }) });
     const innerWallet = paidFactory();
     const wallet = Object.freeze({ ...innerWallet, request(call, callOptions) {
       if (call?.method === 'sendTransaction' && call?.params?.[0]?.content?.type === 'native') {
@@ -649,7 +716,7 @@ export async function composeTestnetBuyer(options) {
       return innerWallet.request(call, callOptions);
     } });
     return Object.freeze({
-      service, protocol, verifier, wallet, binding, accountId, walletAddress,
+      service, protocol, verifier, wallet, binding, accountId, walletAddress, ...(joined && { ownList: joined.ownList }),
       registerVerifiedSeller: binder.registerVerifiedSeller, retainPaidSeller: binder.retainPaidSeller,
       ...(retained && paidRecovery({ service, protocol, accountId, operationId: retained.operationId, db, ops, coordinates, sourceCapability })),
       soleRetainedPurchase: () => soleRetainedPurchase({ db, ops }),
@@ -663,7 +730,7 @@ export async function composeTestnetBuyer(options) {
       },
       openPassiveService: () => {
         if (closed) throw refusal('buyer_passive_closed', 'the buyer composition is closed');
-        return buildPassiveService({ held: sourceCapability, db, ops, coordinates, store, buyerAccess, admission, stopped: () => closed, now, purposes, config });
+        return buildPassiveService({ held: sourceCapability, db, ops, coordinates, store, buyerAccess, admission, stopped: () => closed, now, purposes, config, purchaseChecks });
       },
       close,
     });
@@ -690,11 +757,12 @@ export function createInRunPassiveReadback(buyer) {
  * monotonic `clock` (equal to `clock.now()` once the 14-minute window has ended), opens the keystore session and builds the
  * passive-only service over the session's own held transport. Returns `{ service, accountId, operationId, token,
  * tokenWindowEnd, close }`; `service` exposes only `status` and `verifyDeal`, whose post-read epoch recheck rejects an
- * `AbortError` after the window. `close()` is idempotent and closes in reverse opening order.
+ * `AbortError` after the window. With `twoSided` the saved purchase and wallet journal pass the start check before either is opened.
+ * `close()` is idempotent and closes in reverse opening order.
  */
 export async function openBuyerReadback(options) {
   const { stateDir, validatedPolicy, keystorePath, passphrase, buyerAddress, rpcUrl, transportAuthority, sellerEnrollmentFile,
-    fetchImpl = globalThis.fetch, clock, now, fsOps = nodeFs } = options;
+    fetchImpl = globalThis.fetch, clock, now, fsOps = nodeFs, twoSided = null } = options;
   const closers = [];
   let closed = false;
   const close = async () => {
@@ -705,7 +773,8 @@ export async function openBuyerReadback(options) {
     if (first) throw first;
   };
   try {
-    const state = await openBuyerState({ stateDir, mode: 'readback', validatedPolicy, fsOps, now });
+    if (twoSided) await checkBuyerDirectory(stateDir);
+    const state = await openBuyerState({ stateDir, mode: 'readback', validatedPolicy, fsOps, now, twoSided: Boolean(twoSided) });
     closers.push(() => state.close());
     const { accountId, operationId, token } = soleRetainedPurchase({ db: state.db, ops: state.ops });
     const preparedAt = state.ops.get(accountId, operationId)?.terms?.preparedAt;
@@ -713,7 +782,7 @@ export async function openBuyerReadback(options) {
     if (!isEpoch(epoch) || !isCanonicalIso(preparedAt) || Date.parse(preparedAt) > epoch) throw refusal('buyer_readback_window_invalid', WINDOW_MESSAGE);
     const remainingMs = TOKEN_WINDOW_MS - (epoch - Date.parse(preparedAt));
     const tokenWindowEnd = remainingMs <= 0 ? clock.now() : clock.now() + remainingMs;
-    const sellerEnrollment = await readSellerEnrollment({ file: sellerEnrollmentFile, fsOps });
+    const sellerEnrollment = sellerEnrollmentFile === undefined ? { entriesFor: () => [] } : await readSellerEnrollment({ file: sellerEnrollmentFile, fsOps });
     const owner = createNodeTransportOwner({ endpoint: rpcUrl, transportAuthority, fetchImpl });
     closers.push(() => owner.close());
     const journal = openDurableWalletJournal({ path: join(stateDir, JOURNAL_FILE), mode: 'open' });

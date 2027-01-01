@@ -61,6 +61,14 @@ test('buy verifies delivery, writes one record, stops the seller and disarms the
   assert.equal(before.operations.length, 1);
   assert.ok(before.journal.length > 0);
 
+  await t.test('a restart after interruption during passive readback keeps one payment and the same journal', async () => {
+    await restart('cut', preparedAt + 780_000, retained);
+    assert.deepEqual(snapshot(), before);
+    const result = await restart('admitted', preparedAt + 780_000, retained);
+    assert.deepEqual(result.readback, record.readback);
+    assert.deepEqual(snapshot(), before);
+  });
+
   await t.test('restarted readback preserves the paid purchase and journal with admission held or enabled', async () => {
     for (const admission of ['held', 'admitted']) {
       const result = await restart(admission, preparedAt + 780_000, retained);
@@ -152,6 +160,10 @@ async function restart(mode, epoch, retained) {
   const args = ['--experimental-test-module-mocks', '--import', file('./paid-world-child-preload.mjs'),
     file('./testnet-buy-readback-child.mjs'), ...argumentsFor('readback', result)];
   const failure = await promisify(execFile)(process.execPath, args, { env, timeout: 60_000 }).then(() => null, (error) => error);
+  if (mode === 'cut') {
+    assert.equal(failure?.signal, 'SIGKILL', failure?.stderr);
+    return;
+  }
   assert.equal(failure?.code, 1, failure?.stderr);
   assert.match(failure.stdout, /passive readback checked/);
   const record = JSON.parse(await readFile(result, 'utf8'));

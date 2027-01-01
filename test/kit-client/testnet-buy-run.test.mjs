@@ -1,3 +1,4 @@
+import { driveTwoSidedVetStep } from '../../scripts/testnet-buy/steps.mjs';
 // The testnet buy runner over an in-process scripted buyer: the closed status/stage table, the retained token source,
 // the injected monotonic clock and its 14-minute token window, the bounded active poll, and the passive readback it hands
 // to `readbackPurchase`. The scripted buyer records every call; no network, child process or wall clock is used.
@@ -64,7 +65,7 @@ function scriptedBuyer({ retained = () => ({ accountId: ACCOUNT, operationId: RE
   const calls = [], handlers = new Map(), tokenReads = { count: 0 };
   const record = (name, args) => calls.push({ name, args });
   const service = {};
-  for (const name of [...METHOD_NAMES, 'protocolRecheck']) {
+  for (const name of [...METHOD_NAMES, 'protocolRecheck', 'vetStep']) {
     service[name] = async (...args) => {
       record(name, args);
       const handler = handlers.get(name);
@@ -102,7 +103,7 @@ function scriptedBuyer({ retained = () => ({ accountId: ACCOUNT, operationId: RE
 // identity refuses `invalid_state` until the begin exchange is accepted, and the plan refuses until the seller context is
 // accepted or when its signature is not the identity accept's presentation. `prepareHook` can change the clock as prepare is
 // entered, so the 14-minute window starts at a known reading.
-function happyBuyer({ prepareHook = () => {}, verifyAnswers } = {}) {
+function happyBuyer({ prepareHook = () => {}, verifyAnswers, partyCheck } = {}) {
   const buyer = scriptedBuyer();
   const invalidState = (message) => Object.assign(new Error(message), { code: 'invalid_state' });
   const session = { begun: false, presentationSignature: null, contextAccepted: false };
@@ -118,7 +119,12 @@ function happyBuyer({ prepareHook = () => {}, verifyAnswers } = {}) {
     session.presentationSignature = presentationSignature;
     return { operation: operation('agreement_pending', 'identity') };
   });
-  buyer.on('agreementContextAccept', () => { session.contextAccepted = true; return { operation: operation('agreement_pending', 'identity') }; });
+  buyer.on('agreementContextAccept', () => {
+    session.contextAccepted = true;
+    const accepted = operation('agreement_pending', 'identity');
+    if (partyCheck) accepted.terms.protocol = { partyCheck };
+    return { operation: accepted };
+  });
   buyer.on('agreementPlan', ({ signature }) => {
     if (!session.contextAccepted) throw invalidState('accept the seller context first');
     if (signature !== session.presentationSignature) throw invalidState('the plan presentation is not the accepted one');
@@ -1064,4 +1070,91 @@ test('agreementCommitPending reports token_window_elapsed instead of agreement_c
   assert.equal(record.success, false);
   assert.equal(buyer.requestCount('sendTransaction'), 0);
   assert.deepEqual(record.stop, { reason: 'unknown-outcome', code: 'token_window_elapsed' });
+});
+
+
+
+
+test('a two-sided purchase signs the exact Vet message between context acceptance and the Agreement plan', async () => {
+  const buyer = happyBuyer({ partyCheck: 'two-sided' });
+  const message = '  Vet\r\nα\u0301\n';
+  buyer.on('vetStep', ({ signature }) => signature ? { operation: operation('agreement_pending', 'identity') } : { message });
+  await drive({ buyer });
+  const start = buyer.calls.findIndex(({ name }) => name === 'agreementContextAccept');
+  const calls = buyer.calls.slice(start, start + 5);
+  assert.deepEqual(calls.map(({ name }) => name), ['agreementContextAccept', 'vetStep', 'wallet', 'vetStep', 'agreementPlan']);
+  assert.deepEqual(calls[1].args, calls[0].args);
+  assert.deepEqual(calls[2].args.request, { method: 'sign', params: [message] });
+  assert.deepEqual(calls[3].args, [{ ...calls[0].args[0], signature: `TEST-signature-${start + 3}` }]);
+  assert.equal(buyer.count('vetStep'), 2);
+});
+
+test('a refused Vet answer stops a two-sided purchase before the Agreement plan', async () => {
+  const buyer = happyBuyer({ partyCheck: 'two-sided' });
+  buyer.on('vetStep', ({ signature }) => {
+    if (signature) throw Object.assign(new Error('Vet refused'), { code: 'invalid_state' });
+    return { message: 'TEST-Vet' };
+  });
+  const { record } = await drive({ buyer });
+  assert.equal(record.stop.reason, 'refused');
+  assert.equal(buyer.count('vetStep'), 2);
+  assert.equal(buyer.count('agreementPlan'), 0);
+  assert.equal(buyer.count('agreementSubmit'), 0);
+  assert.equal(buyer.requestCount('sendTransaction'), 0);
+});
+
+test('a saved Vet answer supplies the operation without asking for a signature', async () => {
+  const buyer = scriptedBuyer();
+  const saved = operation('agreement_pending', 'identity');
+  buyer.on('vetStep', () => ({ message: null, operation: saved }));
+  assert.equal(await driveTwoSidedVetStep({ operation: { terms: { protocol: { partyCheck: 'two-sided' } } },
+    vetStep: buyer.service.vetStep, sign: buyer.wallet.request }), saved);
+  assert.equal(buyer.count('vetStep'), 1);
+  assert.equal(buyer.count('wallet'), 0);
+});
+
+test('a one-sided purchase proceeds without a Vet request or signature', async () => {
+  const buyer = scriptedBuyer();
+  const accepted = operation('agreement_pending', 'identity');
+  assert.equal(await driveTwoSidedVetStep({ operation: accepted, vetStep: buyer.service.vetStep, sign: buyer.wallet.request }), accepted);
+  assert.equal(buyer.calls.length, 0);
+});
+
+test('delivered-evidence-pending keeps polling without sending and reports itself at the token window limit', async () => {
+  const clock = testClock(1_000);
+  const setTimer = clock.setTimer;
+  clock.setTimer = (fire, ms) => {
+    if (ms === 2_000) { clock.setNow(clock.now() + ms); fire(); return 0; }
+    return setTimer(fire, ms);
+  };
+  const buyer = happyBuyer({ prepareHook: () => {} });
+  buyer.on('verifyDeal', () => ({ operation: operation('settled_verified', 'delivered-evidence-pending'), verification: { outcome: 'pending' } }));
+  const { record, latch } = await drive({ buyer, clock });
+  assert.equal(latch.reason(), 'unknown-outcome');
+  assert.ok(buyer.count('verifyDeal') > 1);
+  assert.equal(buyer.count('reportWalletResult'), 1);
+  assert.equal(buyer.requestCount('sendTransaction'), 1);
+  assert.deepEqual(record.steps.find((row) => row.step === 'verify-deal-poll'), { step: 'verify-deal-poll', outcome: 'incomplete', code: 'delivered_evidence_pending' });
+});
+
+test('delivered-evidence-pending is reported when verifyDeal itself crosses the token window deadline', async () => {
+  const clock = testClock(1_000);
+  const setTimer = clock.setTimer;
+  clock.setTimer = (fire, ms) => {
+    if (ms === 2_000) { clock.setNow(clock.now() + ms); fire(); return 0; }
+    return setTimer(fire, ms);
+  };
+  const buyer = happyBuyer({ prepareHook: () => {} });
+  let calls = 0;
+  buyer.on('verifyDeal', () => {
+    calls++;
+    if (calls === 2) clock.setNow(1_000 + 840_000);
+    return { operation: operation('settled_verified', 'delivered-evidence-pending'), verification: { outcome: 'pending' } };
+  });
+  const { record, latch } = await drive({ buyer, clock });
+  assert.equal(latch.reason(), 'unknown-outcome');
+  assert.equal(buyer.count('verifyDeal'), 2);
+  assert.equal(buyer.count('reportWalletResult'), 1);
+  assert.equal(buyer.requestCount('sendTransaction'), 1);
+  assert.deepEqual(record.steps.find((row) => row.step === 'verify-deal-poll'), { step: 'verify-deal-poll', outcome: 'incomplete', code: 'delivered_evidence_pending' });
 });

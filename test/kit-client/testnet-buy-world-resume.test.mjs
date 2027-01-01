@@ -35,8 +35,8 @@ registerHooks({
     const out = next(url, ctx);
     if (url.endsWith('/dacs-seller/src/dacs/seller-http.mjs')) {
       out.source = hooked(out.source,
-        'if (commandRoute) return await asOneRequest(() => delegated.serve(res, rawBody, body, { explicitResumeScope, replayOnly }));',
-        'if (commandRoute) { await globalThis.__testnetBuyPause?.(body.body.route, res); if (res.writableEnded) return; return await asOneRequest(() => delegated.serve(res, rawBody, body, { explicitResumeScope, replayOnly })); }',
+        'const shareCommand = commandRoute ?',
+        'if (commandRoute) { await globalThis.__testnetBuyPause?.(body.body.route, res); if (res.writableEnded) return; } const shareCommand = commandRoute ?',
       );
     }
     if (url.endsWith('/completed-purchase-world.mjs')) {

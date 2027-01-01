@@ -6,18 +6,13 @@ import { join } from 'node:path';
 import { readDurableWalletJournalUsage } from '@kynesyslabs/dacs-client/wallet/durable-journal';
 
 const JOURNAL_FILE = 'wallet-journal.sqlite';
-const SCHEMA_TABLES = new Set([
-  'dacs_purchase_network',
-  'accounts',
-  'challenges',
-  'operations',
-  'operation_events',
-  'approvals',
-  'write_coordinates',
-  'wallet_nonce_consumptions',
-]);
 const PRE_OPERATIONS_TABLES = new Set(['dacs_purchase_network', 'accounts', 'challenges']);
-const PURCHASE_DATA_TABLES = ['operations', 'operation_events', 'approvals', 'write_coordinates', 'wallet_nonce_consumptions'];
+const PURCHASE_DATA_TABLES = [
+  'operations', 'operation_events', 'approvals', 'write_coordinates', 'wallet_nonce_consumptions',
+  'directed_vet_rows', 'identity_challenges', 'identity_refusals', 'credential_reads',
+  'credential_passes', 'checked_blocks', 'block_catch_up', 'checked_block_refresh', 'own_list', 'credential_ages',
+];
+const SCHEMA_TABLES = new Set([...PRE_OPERATIONS_TABLES, ...PURCHASE_DATA_TABLES]);
 const ISSUED_OR_SENT_PREFIXES = ['devnet/native-transfer/', 'devnet/native-wallet/', 'sr2/wallet/', 'sr2/adapter/', 'eb/'];
 
 const refusal = (code, message, options) => Object.assign(new Error(message, options), { code });
