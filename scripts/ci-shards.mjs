@@ -891,6 +891,7 @@ export const WEIGHTS = {
     "test/paid-receipt-recovery.test.mjs": 300,
     "test/request-chain-check.test.mjs": 30,
     "test/own-record-never-run.test.mjs": 3,
+    "test/own-side-readback.test.mjs": 4,
     "test/package-contents-two-sided.test.mjs": 15,
     "test/package-contents.test.mjs": 268,
     "test/packed-consumer.test.mjs": 230,

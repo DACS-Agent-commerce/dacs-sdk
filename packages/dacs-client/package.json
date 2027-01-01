@@ -32,6 +32,7 @@
     "src/dacs/buyer-directed-vet.mjs",
     "src/dacs/seller-replies.mjs",
     "src/dacs/continue-request.mjs",
+    "src/dacs/two-sided-vet-decision.mjs",
     "src/dacs/buyer-presentation.mjs",
     "src/dacs/payment-inclusion.mjs",
     "src/dacs/payment-proof-lookups.mjs",
