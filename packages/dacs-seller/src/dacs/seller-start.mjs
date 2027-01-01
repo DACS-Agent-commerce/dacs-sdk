@@ -4,14 +4,11 @@ import { basename, dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { canonicalize, contentHash, isCanonicalJobId, isSellerFulfilmentHandoff, isValidSellerReceiptClaim, sha256Hex } from '@kynesyslabs/dacs';
 import { PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION } from '@kynesyslabs/dacs/ingress/v1';
-import { readEvidence } from "@kynesyslabs/dacs/rig";
-import {
-  DACS_SELLER_HTTP_PATHS, isTp1WireProfile, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_PROFILE_ID,
-  wireOperationBinding, wireOperationId,
-} from "@kynesyslabs/dacs/wire";
-import { isSellerLockText } from "../devnet-demo/seller-state-lock.mjs";
-import { PROCESS_NAMESPACE } from "./process-lease.mjs";
-import { requestsOf, UNPAID_LINE_TABLES, UNPAID_ROUTES } from "./unpaid-order-line.mjs";
+import { networkIdentityRecord, readEvidence } from '@kynesyslabs/dacs/rig';
+import { DACS_SELLER_HTTP_PATHS, isTp1WireProfile, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION, TP1_PROFILE_REVISIONS, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
+import { isSellerLockText, sellerStateHolderState } from '../devnet-demo/seller-state-lock.mjs';
+import { leaseHolderState, PROCESS_NAMESPACE } from './process-lease.mjs';
+import { requestsOf, retiredReports, UNPAID_LINE_TABLES, UNPAID_ROUTES } from './unpaid-order-line.mjs';
 import { hasEveryPaymentRecord } from './payment-phase.mjs';
 import { releasedDelivery } from './released-payment.mjs';
 import { deliveryEvidenceAddress } from './purchase-protocol.mjs';
@@ -22,9 +19,15 @@ export const PAYMENT_ATTEMPTS_TABLE = `kit_payment_attempts (key TEXT PRIMARY KE
 // These are the session stages persisted by the ordinary TP-1 seller.
 const sessionStages = new Set(['proposed', 'committed', 'settlement-indeterminate', 'native-payment-evidence-held',
   'native-payment-evidenced', 'delivery-ready', 'delivered']);
+const transportTables = `peer_meta peer_jobs peer_effects peer_effect_jobs peer_context_admissions kit_purchase_profiles kit_slot_retirements kit_job_owners
+  kit_context_admissions kit_job_holds kit_reservations kit_payment_attempts kit_payment_requests kit_payment_transactions kit_terminal_closures kit_challenges kit_job_bindings kit_accepted_challenges
+  kit_allocations kit_capacity_exhaustion kit_reservation_results kit_accounting_reconciliation kit_saved_requests kit_ordinary_completions kit_profile_holds
+  kit_unpaid_order_lines kit_unpaid_keys kit_unpaid_totals kit_unpaid_reports kit_late_payment_reports kit_refused_messages sqlite_sequence own_list credential_passes checked_blocks checked_record_starts checked_record_proofs
+  seller_delegated_keys seller_delegated_retirement_reports seller_delegated_answers seller_delegated_challenge_use seller_replies seller_delegated_capabilities delegated_command_requests`;
 export const PREVIOUS_PURCHASE = 'An open purchase has to be finished with the previous version first. Nothing was changed.';
 // `cause` keeps what stopped the check when it was not an open purchase, such as a file that cannot be read.
 const refuse = (job, cause) => { throw Object.assign(new Error(PREVIOUS_PURCHASE + (isCanonicalJobId(job) ? ` Purchase: ${job.slice(0, 10)}...` : ''), cause && { cause }), { code: 'previous_purchase_open' }); };
+const checkTables = (db, list) => { if (db?.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().some(row => !list.split(/\s+/).includes(row.name))) refuse(); };
 
 const hash = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 function hasTable(db, definition) {
@@ -189,6 +192,8 @@ function open({ file, copied }) {
     return db;
   } catch (error) { db.close(); if (error?.code === 'previous_purchase_open') throw error; refuse(undefined, error); }
 }
+export const hasCommitmentWork = session => Boolean(session && (session.commitCreatedAt !== undefined || session.commitment ||
+  session.signatureCommitmentAttempt || session.commitmentPublishAsked));
 function permit(root, intake, explain) {
   const file = join(root, 'seller/sdk-receipts/seller-receipts');
   if (stat(file + '.lock') || stat(file + '.reclaim') || text(file + '.initialized') !== '{"markerVersion":1,"stateFile":"seller-receipts.json"}') refuse();
@@ -267,6 +272,18 @@ function finished(root, seller, session, settlement, explain) {
     (session.stage === 'delivery-ready' && !publication ||
       session.stage === 'delivered' && publication.receipt.contentHash === ready.evidenceHash && contentHash(ready.evidence) === ready.evidenceHash);
 }
+// Journal holders require a comparable PID namespace and clock as well as a free lease.
+// Only inspect here. The journal owns the fenced replacement of an exited holder.
+function journalHolderExited(root, { instance, pid, acquired_at: acquiredAt }) {
+  if (!PROCESS_NAMESPACE?.pids || typeof instance !== 'string' || typeof acquiredAt !== 'string') return false;
+  const match = /^[a-f0-9]{32}:([1-9]\d{0,14}):([a-f0-9-]{36}):(\d{1,20})\.([a-f0-9-]{36}|bt\d{1,20})\.(\d{1,20})$/.exec(instance);
+  if (!match) return false;
+  const [, owner, lease, ns, boot, start] = match;
+  if (Number(owner) !== pid || ns !== PROCESS_NAMESPACE.ns || boot !== PROCESS_NAMESPACE.boot) return false;
+  const now = Date.now();
+  if (!Number.isFinite(now) || !(Date.parse(acquiredAt) <= now) || pid === process.pid) return false;
+  return leaseHolderState(root, { process: lease, pid, namespace: { ns, boot, start } }) === 'exited';
+}
 // A signed seller session can outlive the transport snapshot. Older sessions
 // first identify themselves when the host saves its commitment proof start.
 function sessionMarks(state) {
@@ -325,4 +342,269 @@ function twoSidedProfiles(db, marks) {
     profiles.set(job, parsed);
   }
   return profiles;
+}
+
+// The live orders with no saved profile at all. The transport store holds the same ones when it opens.
+function ordersWithoutProfile(db) {
+  const has = name => Boolean(db?.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(name));
+  if (!has('peer_jobs')) return [];
+  return db.prepare(`SELECT job FROM peer_jobs WHERE
+    ${has('kit_purchase_profiles') ? 'job NOT IN (SELECT job FROM kit_purchase_profiles)' : '1'} AND
+    ${has('kit_slot_retirements') ? 'job NOT IN (SELECT job FROM kit_slot_retirements WHERE job_retired = 1)' : '1'}`).pluck().all();
+}
+
+// The parts of a session that carry a signature of the seller, each saved as an effect too.
+const signedParts = session => [session?.sellerContribution, session?.commitment?.record, session?.nativeEvidenceWork?.evidence, session?.deliveryReady?.evidence];
+
+const OTHER_VERSION = 'it was saved under another base or pin version', UNREADABLE = 'one of its saved records cannot be read';
+// The live two-sided orders whose profile names another base or pin version than this seller works with.
+function otherVersionOrders(db, profiles) {
+  const { pinVersion } = networkIdentityRecord();
+  const other = [...profiles].filter(([, profile]) => profile.base !== TP1_BASE_REVISION || profile.pinVersion !== pinVersion);
+  if (!other.length || !db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'kit_slot_retirements'").get()) return other.map(([job]) => job);
+  const retired = db.prepare('SELECT 1 FROM kit_slot_retirements WHERE job = ? AND job_retired = 1');
+  return other.map(([job]) => job).filter(job => !retired.get(job));
+}
+
+/** Returns the orders to hold. `onHeld(job, reason)` hears of each order set aside for its version or an unreadable record,
+ * and `onHeld(null, id)` of an unreadable record that belongs to no known order. Throws when the seller itself cannot start. */
+export function checkSellerStart(root, kept = TP1_PROFILE_REVISIONS, { now = Date.now, path, statePath, readPaymentState, onHeld } = {}) {
+  // While TP-1 is the revision new orders get, its open orders continue here. Once a later one is, TP-1 orders end first.
+  if (TP1_PROFILE_REVISION !== 'TP-1') kept = kept.filter(rev => rev !== 'TP-1');
+  let transport, state; const dirs = [];
+  try {
+    const transportCopy = restoredCopy(path ?? join(root, 'transport/transport.sqlite'), dirs, true);
+    transport = open(transportCopy);
+    const stateCopy = restoredCopy(statePath ?? join(root, 'seller/seller-state.sqlite'), dirs, true);
+    state = open(stateCopy);
+    const marks = sessionMarks(state), profiles = twoSidedProfiles(transport, marks);
+    // Phase 0 reopens ordinary stores in DELETE mode. Keep the existing journal
+    // restriction for stores that carry two-sided orders.
+    if ((transportCopy.wal || stateCopy.wal) && (marks.size || profiles.size)) refuse();
+    const held = new Set(), retired = new Set();
+    // One order that this version cannot use is held alone. The checks below go on with the others.
+    let aside = false;
+    const setAside = (job, reason) => { aside = true; held.add(job); profiles.delete(job); retired.delete(job); onHeld?.(job, reason); };
+    for (const job of otherVersionOrders(transport, profiles)) setAside(job, OTHER_VERSION);
+    for (const [job, mark] of marks) {
+      if (held.has(job)) continue;
+      const profile = profiles.get(job);
+      if (matchesProfileMark(profile, mark)) {
+        // A live peer needs its own opening. Direct sessions and retired peers can have neither row.
+        try {
+          if (transport.prepare('SELECT 1 FROM peer_jobs WHERE job = ?').get(job) &&
+              !transport.prepare('SELECT 1 FROM kit_saved_requests WHERE job = ?').get(job)) held.add(job);
+        } catch { held.add(job); }
+        continue;
+      }
+      held.add(job);
+      profiles.delete(job);
+    }
+    for (const job of ordersWithoutProfile(transport)) held.add(job);
+    // An order set aside leaves the stores to be checked like any other.
+    if (!profiles.size && !aside) return held;
+    const lock = join(root, 'seller-state.lock');
+    if (stat(lock)) { const s = sellerStateHolderState(root, text(lock)); if (s.liveness !== 'this-process' && s.state !== 'exited') refuse(); }
+    if (!stat(lock) || !path && !statePath) for (const [name, tables] of [['seller-party-vet', 'meta jobs'], ['seller-payment-evidence', 'journal_meta evidence_creates'],
+      ['node2-transport', 'meta records locks'], ['seller-artifacts', 'meta records locks']]) {
+      // Read a private copy, so opening a journal never adds a file beside the original.
+      const copy = restoredCopy(join(root, name + '.sqlite'), dirs, false, true); if (!copy.file) continue;
+      const db = new Database(copy.file, { fileMustExist: true, timeout: 0 });
+      try {
+        db.exec('BEGIN IMMEDIATE');
+        checkTables(db, tables);
+        if (db.prepare('PRAGMA quick_check').get().quick_check !== 'ok') refuse();
+        if (tables.includes('locks')) for (const row of db.prepare('SELECT instance, pid, acquired_at FROM locks').iterate()) {
+          if (!journalHolderExited(root, row)) refuse();
+        }
+      } finally { db.close(); }
+    }
+    checkTables(transport, transportTables); checkTables(state, 'seller_meta seller_locks seller_jobs seller_effects seller_settlements seller_anchors');
+    if (!Number.isSafeInteger(now())) refuse();
+    const config = transport?.prepare("SELECT value FROM peer_meta WHERE key='config'").get();
+    if (config) {
+      const binding = JSON.parse(config.value);
+      if (canonicalize(binding) !== config.value || readEvidence(binding).storeVersion !== '1') refuse();
+    }
+    // A remaining profile cannot by itself account for unfinished retired work.
+    const locked = new Set();
+    const invalid = transport?.prepare(`SELECT job FROM kit_slot_retirements
+      WHERE typeof(job_retired) <> 'integer' OR job_retired NOT IN (0, 1)`).all().find(({ job }) => profiles.has(job));
+    if (invalid) refuse(invalid.job);
+    const retirement = transport?.prepare('SELECT job_retired FROM kit_slot_retirements WHERE job = ?');
+    const known = job => retired.has(job) || (retirement?.get(job)?.job_retired === 1 && Boolean(retired.add(job))) || profiles.has(job);
+    for (const job of profiles.keys()) known(job);
+    const storedProfile = profile => isTp1WireProfile(profile) && profile.id === TP1_PROFILE_ID &&
+      (Object.hasOwn(profile, 'modules') || (profile.revision === 'TP-1' && profile.base === TP1_BASE_REVISION &&
+        profile.chainIdentity === TP1_APPROVED_IDENTITY_RECORD.chainIdentity && profile.pinVersion === TP1_APPROVED_IDENTITY_RECORD.pinVersion));
+    const currentProfile = job => {
+      const profile = profiles.get(job);
+      return !retired.has(job) && kept.includes(profile?.revision) && storedProfile(profile);
+    };
+    for (const profile of profiles.values()) {
+      if (profile?.revision === 'TP-1' && kept.includes('TP-1') && Object.hasOwn(profile, 'modules')) refuse();
+    }
+    const hold = job => refuse(job !== undefined && known(job) && retired.has(job) ? job : undefined);
+    for (const { job } of state?.prepare('SELECT job FROM seller_locks').all() ?? []) {
+      if (!profiles.has(job)) continue;
+      if (!known(job) || profiles.has(job) && !currentProfile(job)) hold(job);
+      locked.add(job);
+    }
+    checkPaymentAttempts(transport, known, profiles);
+    const unpaidLines = checkUnpaidLines(transport, retired, profiles);
+    // An order proven unpaid has ended and does not stop the seller. A payment report without its own refusal holds that order alone.
+    const endedUnpaid = job => {
+      if (!unpaidLines.has(job)) return false;
+      let refused = false;
+      try {
+        const { seller } = transport.prepare('SELECT seller FROM kit_job_owners WHERE job = ?').get(job);
+        refused = retiredReports(transport, job, seller) !== false
+          && !transport.prepare('SELECT 1 FROM kit_reservations WHERE jobId = ? AND route = ?').get(job, DACS_SELLER_HTTP_PATHS.payments);
+      } catch { /* a report that can't be read proves nothing */ }
+      if (!refused) held.add(job);
+      return true;
+    };
+    const sessions = new Map(), settlements = new Map(), effects = new Set(), signatures = new Set();
+    const owners = new Map();
+    const explain = (signature, job) => {
+      const owner = owners.get(signature);
+      if (owner !== undefined && owner !== job || !known(job)) hold(job);
+      // Phase 0 saved a signature without its job. The signed record of an order with its profile accounts for it.
+      if (!currentProfile(job) || owner === undefined && !Object.hasOwn(profiles.get(job), 'modules')) signatures.delete(signature);
+    };
+    if (state) {
+      const context = state.prepare("SELECT value FROM seller_meta WHERE key='context'").get().value;
+      const { seller, listingPin } = JSON.parse(context).payload;
+      const reader = sellerRecordReader(seller, listingPin); reader(context, 'context', 'context');
+      const verified = (value, kind, id, job) => { try { return reader(value, kind, id); } catch { hold(job); } };
+      const releasedSignatures = new Map(), lost = [], present = new Set();
+      const unnamedSignatures = new Set();
+      const jobs = new Set([...profiles.keys(), ...held, ...state.prepare('SELECT job FROM seller_jobs').pluck().all()]);
+      for (const { id, value } of state.prepare('SELECT * FROM seller_effects').all()) {
+        // Unlike the other tables, effects have no separate job column.
+        // Use the hint only for selection. Authenticate before using any fact.
+        let job, effect;
+        try { job = JSON.parse(value).payload.body.jobId; }
+        // Cut text can still name its order. Without a name the sessions below show which order misses it.
+        catch { job = [...jobs].find(known => String(value).includes(JSON.stringify(known))); }
+        if (!profiles.has(job) && jobs.has(job)) continue;
+        try { effect = reader(value, 'effect', id); }
+        catch { if (jobs.has(job)) setAside(job, UNREADABLE); else lost.push(id); continue; }
+        // Only a record that was read counts as present.
+        present.add(effect.signature);
+        if (effect.kind === 'signature' && effect.jobId === undefined && typeof effect.signature === 'string') unnamedSignatures.add(effect.signature);
+        if (!profiles.has(job)) continue;
+        const { kind, jobId, pending, state, bytesHash, signature } = effect;
+        if (kind === 'signature') {
+          if (jobId !== undefined && !known(jobId) || id !== 'signature:' + bytesHash || !/^[a-f0-9]{64}$/.test(bytesHash)) refuse();
+          const retained = currentProfile(jobId);
+          if (retained && state === 'intent' && signature === undefined) continue;
+          if (state !== 'complete' || typeof signature !== 'string' || !/^[\w-]{86}$/.test(signature) || owners.has(signature)) hold(jobId);
+          owners.set(signature, jobId);
+          if (Object.keys(effect).sort().join() === 'bytesHash,kind,signature,state') releasedSignatures.set(signature, bytesHash);
+          if (!retained) signatures.add(signature);
+        } else if (!known(jobId) || id.startsWith('signature-buyer:') !== (kind === 'signature-buyer')) refuse();
+        else if (kind !== 'signature-buyer') effects.add(jobId);
+        else if (pending !== false && !currentProfile(jobId)) hold(jobId);
+      }
+      for (const { job, revision, value } of state.prepare('SELECT * FROM seller_jobs').all()) {
+        if (!profiles.has(job)) continue;
+        const saved = verified(value, 'session', job, job);
+        if (!known(job) || JSON.stringify(JSON.parse(value)) !== value || saved.revision !== revision || saved.session.jobId !== job) hold(job);
+        if (currentProfile(job) && profiles.get(job).revision === 'TP-1' && !sessionStages.has(saved.session.stage)) hold(job);
+        sessions.set(job, saved.session);
+      }
+      if (lost.length) {
+        let missing = 0;
+        for (const [job, session] of sessions) {
+          const count = signedParts(session).filter(part => part?.signature?.value !== undefined && !present.has(part.signature.value)).length;
+          if (count) { missing += count; setAside(job, UNREADABLE); }
+        }
+        if (lost.length > missing) for (const id of lost) onHeld?.(null, id);
+      }
+      for (const { address, job, value } of state.prepare('SELECT * FROM seller_anchors').all()) {
+        if (!profiles.has(job)) continue;
+        const anchor = verified(value, 'anchor', address, job);
+        explain(anchor.writerSignature, job);
+        if (anchor.logicalAddress !== address || anchor.jobId !== job || (anchor.state !== 'complete' || !sessions.get(job)?.nativeEvidenceWork && !unpaidLines.has(job)) && !currentProfile(job)) hold(job);
+      }
+      for (const { job, id, value } of state.prepare('SELECT * FROM seller_settlements').all()) {
+        if (!profiles.has(job)) continue;
+        if (sessions.get(job)?.nativeEvidenceWork?.intake?.settlementId !== id && !currentProfile(job)) hold(job);
+        settlements.set(job, verified(value, 'settlement', id, job));
+      }
+      const checkJob = (job, profile) => {
+        const isRetired = retired.has(job), session = sessions.get(job);
+        if (!isCanonicalJobId(job) || !isRetired && !storedProfile(profile)) refuse();
+        const work = session?.nativeEvidenceWork;
+        const missingFlow = work && (typeof work.deliveryFirst !== 'boolean' || typeof work.deliveryEvidenceRequired !== 'boolean');
+        // The released host kept the committed purchase's five-field profile
+        // after removing its peer job. Neither absent flow flag is evidence.
+        const stored = profiles.get(job);
+        const closure = isRetired ? transport.prepare('SELECT state FROM kit_terminal_closures WHERE jobId = ?').get(job)?.state : 'finalised';
+        const released = missingFlow && storedProfile(stored) && stored.revision === 'TP-1' &&
+          !Object.hasOwn(stored, 'modules') && closure === 'finalised' && settlements.has(job) &&
+          (isRetired || retainedPurchase(transport, job, seller, work)) &&
+          delivered(root, seller, session, settlements.get(job), explain,
+            { released: { seller, listingPin, signatures: releasedSignatures, transport } });
+        if (missingFlow && !released) refuse(job);
+        const recorded = released || (isRetired && work && hasEveryPaymentRecord(session));
+        // A transport reopening an unfinished payment after retirement needs its payment reader.
+        if (isRetired && path && readPaymentState === null && work && !recorded) refuse(job);
+        if (released || currentProfile(job) || (closure === 'finalised' && work &&
+            (!isRetired || (settlements.has(job) && recorded)) && delivered(root, seller, session, settlements.get(job), explain,
+              { twoSided: marks.has(job) || Object.hasOwn(stored ?? {}, 'modules') }))) {
+          for (const part of signedParts(session)) {
+            const signature = part?.signature?.value;
+            // An unnamed Phase 0 signature can stay unless this kept session needs it.
+            if (unnamedSignatures.has(signature) && !owners.has(signature) && currentProfile(job)) hold(job);
+            explain(signature, job);
+          }
+          return;
+        }
+        if (isRetired && closure !== undefined && !locked.has(job) && !effects.has(job)
+            && !(session?.payment || session?.paymentWork || work || session?.deliveryReady) && endedUnpaid(job)) {
+          for (const part of signedParts(session)) explain(part?.signature?.value, job);
+          return;
+        }
+        if (locked.has(job) || effects.has(job) || hasCommitmentWork(session) || session && (!session.buyerBundle || session.stage !== 'proposed' || session.payment || session.paymentWork ||
+            session.nativeEvidenceWork || session.deliveryReady) || transport.prepare('SELECT 1 FROM kit_payment_transactions WHERE jobId=? UNION ALL SELECT 1 FROM kit_reservations WHERE jobId=? AND route=?').get(job, job, DACS_SELLER_HTTP_PATHS.payments)) refuse();
+        // An unpaid purchase was retired with its closure, and its signed proposal is the only signature it may leave.
+        if (!isRetired || closure === undefined || transport.prepare(`SELECT 1 FROM kit_reservations
+          WHERE jobId = ? AND route IN (?, ?) AND state = 'completed'`).get(job, DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.commitmentSignature)) refuse();
+        if (isRetired) explain(session?.sellerContribution?.signature?.value, job);
+      };
+      for (const [job, profile] of profiles) if (!retired.has(job)) checkJob(job, profile);
+      // A record of a retired job that is missing or can't be read refuses with the job's name.
+      for (const job of retired) try { checkJob(job); } catch (error) { refuse(job, error?.code === 'previous_purchase_open' ? error.cause : error); }
+      for (const signature of signatures) if (profiles.has(owners.get(signature))) hold(owners.get(signature));
+    } else {
+      for (const job of retired) {
+        if (endedUnpaid(job)) continue;
+        if (!closedTransportJob(transport, job, profiles.get(job))) refuse(job);
+        if (transport.prepare(`SELECT 1 FROM kit_payment_transactions WHERE jobId=?
+          UNION ALL SELECT 1 FROM kit_reservations WHERE jobId=? AND route=?`).get(job, job, DACS_SELLER_HTTP_PATHS.payments)) refuse(job);
+      }
+      for (const [job, profile] of profiles) if (!isCanonicalJobId(job) || !storedProfile(profile) || !kept.includes(profile.revision)) refuse();
+    }
+    return held;
+  } catch (error) { if (error?.code === 'previous_purchase_open') throw error; refuse(undefined, error); }
+  finally { state?.close(); transport?.close(); for (const d of dirs) try { rmSync(d, { recursive: true, force: true }); } catch { /* keep check answer */ } }
+}
+
+// What only two-sided orders leave in the stored bytes: the profile's own members and the marks of the seller's session.
+const TWO_SIDED_MARKS = ['"modules":', '"recordWrites":', '"twoSidedProfile":', '"proofStart":'];
+
+/** `checkSellerStart` for the lock and the seller's commands. An ordinary seller goes on as before this check was made: a store that
+ * can't be checked stops it only if two-sided orders are in it. */
+export function checkStoredOrders(root, kept, options) {
+  try { return checkSellerStart(root, kept, options); } catch (error) {
+    if (error?.code !== 'previous_purchase_open' || TP1_PROFILE_REVISION === PHASE1_PROFILE_REVISION) throw error;
+    for (const name of ['transport/transport.sqlite', 'transport/transport.sqlite-wal', 'seller/seller-state.sqlite', 'seller/seller-state.sqlite-wal']) {
+      let bytes = null;
+      try { bytes = readFileSync(join(root, name)); } catch (readError) { if (readError?.code !== 'ENOENT') throw error; }
+      if (TWO_SIDED_MARKS.some(mark => bytes?.includes(mark))) throw error;
+    }
+    return new Set();
+  }
 }
