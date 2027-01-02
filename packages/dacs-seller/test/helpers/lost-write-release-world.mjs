@@ -26,7 +26,7 @@ export const active = { resend: true, authorizeResend: () => true };
 export function lostDeployment(t, scripted) {
   if (!deployments.has(t)) deployments.set(t, windowDeployment(t));
   if (scripted) {
-    scripted.version = '1.0.0-rc.33';
+    scripted.version = '1.0.0-rc.35';
     scripted.room10 ??= true;
   }
   return deployments.get(t);

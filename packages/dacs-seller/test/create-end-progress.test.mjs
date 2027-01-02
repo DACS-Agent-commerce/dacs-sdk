@@ -121,14 +121,25 @@ for (const change of ['hash', 'closing height', 'closing hash', 'build', 'commit
     }
     if (different) {
       const signed = structuredClone(s.signed);
-      await assert.rejects(s.tryProof(), {
+      const unreviewed = ['build', 'commit'].includes(change);
+      const reason = change === 'build' ? 'only the reviewed clean rc.35 build can prove the end of a write'
+        : change === 'commit' ? 'The closing block needs a known node build with an execution window'
+          : 'the saved seller scan belongs to a different proof context';
+      const expected = {
         code: 'indeterminate',
-        message: `the chain does not prove that the CREATE ${signed.hash} can never run (the saved seller scan belongs to a different proof context); it stays held and nothing was signed`,
-      });
+        message: `the chain does not prove that the CREATE ${signed.hash} can never run (${reason}); it stays held and nothing was signed`,
+      };
+      await assert.rejects(s.tryProof(), expected);
       assert.deepEqual(s.blocks, []);
       assert.deepEqual(s.signed, signed);
-      assert.deepEqual([...s.rows.values()], [{}]);
+      assert.deepEqual([...s.rows.values()], unreviewed ? [saved] : [{}]);
       if (restart) s.restart();
+      if (unreviewed) {
+        await assert.rejects(s.tryProof(), expected);
+        assert.deepEqual(s.blocks, []);
+        assert.deepEqual([...s.rows.values()], [saved]);
+        return;
+      }
     }
     await timedOut(s);
     assert.equal(s.blocks[0], first);

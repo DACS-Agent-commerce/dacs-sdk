@@ -564,7 +564,9 @@ async function watchOrder(t, source) {
   const closingBlock = { number: 200, hash: node.blockHash(200), account: 2, time: deadline, build: WINDOW_BUILD };
   assert.deepEqual(row.unpaidClose, { scope, closingBlock });
   node.head += 16;
-  const proof = { scope, closingBlock, head: node.head, first: 1, last: 2 };
+  // A complete proof names the blocks that were read for the payment and the two fork facts they were read under.
+  const blocks = { scope: 'TEST-blocks', number: closingBlock.number, hash: closingBlock.hash, forks: { l2psSettlement: 0, referenceBlockRoom10: true } };
+  const proof = { scope, closingBlock, blocks, head: node.head, first: 1, last: 2 };
   row.unpaidClose = { ...proof, digest: digest(proof) };
   if (report) {
     // The seller has this money: a full, unwritable or missing review list keeps the order although its unpaid proof is complete.

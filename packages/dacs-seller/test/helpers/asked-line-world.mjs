@@ -1,4 +1,3 @@
-const reviewed = { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false };
 // Unshipped test helper: an open sign line whose key was asked and whose signature nobody saved, as a process that is gone left it,
 // over the real policy ledger and the real seller lock, and a scripted chain that answers the reads of its proof.
 import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
@@ -7,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { nativePaymentContent, nodeTransactionAnswer, signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { RC35_COMMIT, RC35_VERSION, rc35NetworkInfo, rc35NodeVersion } from '../../../../test/helpers/rc35-node-answer.mjs';
 import { runAheadOperation } from '../../src/devnet-demo/create-operation.mjs';
 import { createNeverSignedProof } from '../../src/devnet-demo/never-signed-line.mjs';
 import { createExactOperatorApproval, parsePolicyLedger } from '../../src/devnet-demo/operator-approval.mjs';
@@ -17,10 +17,10 @@ import { JOBS, PAYMENT_TX_REF, T0, artifactAuthority, buyer, confirmationFor, pi
 export const NONCE = 1, REFERENCE_BLOCK = 100;
 const inOperation = (work, operationId) => runAheadOperation({ operationId, operationClass: 'job-create', currentAuthorization: () => true }, work);
 const RECEIVER = `0x${'5'.repeat(64)}`;
-const FATE_FORKS = Object.freeze({ l2psSettlement: { activated: true, activationHeight: 0 }, l2psGate: { activated: true, activationHeight: 0 }, osDenomination: { activated: true }, signatureDomain: { activated: false }, referenceBlockRoom10: { activated: true } });
-export const windowNetworkInfo = () => ({ chainId: 1, forks: FATE_FORKS, nodeVersion: { ...reviewed } });
-/** The build the seller saves of a node that answers windowNetworkInfo(). */
-export const WINDOW_BUILD = '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a [[true,null],[null,null]]';
+const FATE_FORKS = Object.freeze(rc35NetworkInfo().forks);
+export const windowNetworkInfo = () => rc35NetworkInfo();
+/** The build the seller saves of a node that answers windowNetworkInfo(): its version, its commit and the two forks the window rests on. */
+export const WINDOW_BUILD = `${RC35_VERSION}@${RC35_COMMIT} [[true,0],[true,0]]`;
 /** Makes `version` one more known build with the rules of 1.0.0-rc.33 until the test ends. */
 export function knownVersion(t, version) {
   const { get } = Map.prototype;
@@ -55,7 +55,7 @@ export function scriptedChain({ head = REFERENCE_BLOCK, number = NONCE - 1, sear
     getLastBlockNumber: () => chain.head,
     getBlockByNumber: ({ blockNumber }) => block(blockNumber),
     getNetworkInfo: () => ({ forks: chain.forks, chainId: 1,
-      nodeVersion: Object.hasOwn(chain.forks, 'referenceBlockRoom10') ? { ...reviewed } : { version: '0.9.8' } }),
+      nodeVersion: Object.hasOwn(chain.forks, 'referenceBlockRoom10') ? rc35NodeVersion() : { version: '0.9.8' } }),
     getTransactionHistory: ({ start, limit }) => [...included.values()].sort((left, right) => right.tx.content.nonce - left.tx.content.nonce).map(shown).slice(start, start + limit),
     getTransactionStatus: ({ hash }) => (included.has(hash) ? { state: 'included', blockNumber: included.get(hash).block } : { state: 'unknown' }),
     getTxByHash: ({ hash }) => shown(included.get(hash)),

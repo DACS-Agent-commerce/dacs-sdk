@@ -154,7 +154,7 @@ async function savedCreate(t, kind, artifactKind) {
     open: true, deliveryEvidence: kind === 'evidence', deployment: windowDeployment(t),
     now: () => T0 + 600_000, decided: () => { asked++; },
     script(node) {
-      Object.assign(node, { version: '1.0.0-rc.33', room10: true });
+      Object.assign(node, { version: '1.0.0-rc.35', room10: true });
       losingNode({ node }, { next: 'lands', unsent: tx.hash });
     },
   });
@@ -193,7 +193,7 @@ for (const [kind, artifactKind] of [
       await held();
       const saved = () => seller.world.session.transport.journal.get('devnet/native-transfer/' + tx.hash);
       const closing = (await saved()).closing;
-      assert.deepEqual([closing.block.number, closing.block.hash, closing.build], [CLOSES_AT, node.blockHash(CLOSES_AT), node.version]);
+      assert.deepEqual([closing.block.number, closing.block.hash, closing.build], [CLOSES_AT, node.blockHash(CLOSES_AT), `${node.version}@6efbaae1d337adc89009955b59585dc25bee568a`]);
       await seller.world.restart();
       node.head = OVER_AT - 1;
       await held();

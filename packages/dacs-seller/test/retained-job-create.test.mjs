@@ -392,7 +392,7 @@ for (const windowed of [false, true]) {
 
     // Older journals can lack both transport rows even though the node included these bytes.
     const signatures = await spyTransactionSignatures(t.mock);
-    const seller = await (windowed ? openSeller : openSignLineWorld)(t, files, { open: true });
+    const seller = await (windowed ? openSeller : openSignLineWorld)(t, files, { open: true, ...(windowed ? { script: (node) => { node.version = version; } } : {}) });
     const { node } = seller;
     assert.equal(node.version, version);
     node.applied.set(first.hash, first);

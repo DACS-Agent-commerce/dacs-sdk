@@ -5,7 +5,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 const selected = new AsyncLocalStorage();
-export const windowBuild = Object.freeze({ reportedVersion: '1.0.0-rc.33' });
+export const windowBuild = Object.freeze({ reportedVersion: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false });
 
 export function onWindowDeployment(start, ...args) {
   return selected.run(selected.getStore() ?? 'window', start, ...args);

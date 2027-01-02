@@ -39,7 +39,7 @@ export function openEvidenceJournal({ directory, wallet, operations = [], readTi
 
 // The scripted chain never applies a hash again that already stands in a block; its network answer names the fork for that rule too.
 function chainOfSeller() {
-  const chain = evidenceChain({ head: FIRST_BLOCK }), { handle } = chain;
+  const chain = evidenceChain({ reviewed: true, head: FIRST_BLOCK }), { handle } = chain;
   chain.handle = async (body) => {
     const answer = await handle(body);
     if (body.params[0].message === 'getNetworkInfo' && answer?.response?.forks) answer.response.forks.nonceEnforcement ??= { activated: true, activationHeight: 0 };

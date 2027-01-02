@@ -25,7 +25,7 @@ const [directory, stateFile, cut, kind, windowed] = process.argv.slice(2);
 // The child is killed or exits by itself, so its worlds' cleanups never run: a test context whose after() keeps nothing.
 const noCleanup = { after() {} };
 const listed = windowed !== 'windowed' ? null : { deployment: (await import('./asked-line-deployment.mjs')).windowDeployment(noCleanup),
-  script: (node) => { Object.assign(node, { version: '1.0.0-rc.33', room10: true }); } };
+  script: (node) => { Object.assign(node, { version: '1.0.0-rc.35', room10: true }); } };
 const killNow = () => process.kill(process.pid, 'SIGKILL');
 const say = (message) => new Promise((resolve) => process.send(message, resolve));
 
@@ -65,7 +65,7 @@ if (cut === 'saved') {
   options.deliveryEvidence = kind === 'evidence';
   options.deployment = windowDeployment(noCleanup);
   options.script = node => {
-    Object.assign(node, { version: '1.0.0-rc.33', room10: true });
+    Object.assign(node, { version: '1.0.0-rc.35', room10: true });
     losingNode({ node }, { next: 'lands' });
   };
   options.stopped = () => {

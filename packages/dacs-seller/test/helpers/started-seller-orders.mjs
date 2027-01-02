@@ -64,7 +64,7 @@ function advancingChain(world) {
       return answer;
     }
     // A node of the build with the execution window also names the fork that never applies a listed hash again.
-    if (call?.message === 'getNetworkInfo' && node.version === '1.0.0-rc.33') return jsonResponse(networkInfo(node, { nonceEnforcement: { activated: true, activationHeight: 0 } }));
+    if (call?.message === 'getNetworkInfo' && node.version === '1.0.0-rc.35') return jsonResponse(networkInfo(node, { nonceEnforcement: { activated: true, activationHeight: 0 } }));
     if (call?.message === 'getLastBlockNumber') return jsonResponse(ok(chain.head));
     if (call?.message === 'getBlockByNumber' && (failedIn(call.data.blockNumber).length > 0 || (call.data.blockNumber > PAYMENT_PHASE && call.data.blockNumber <= chain.head))) return jsonResponse(ok(block(call.data.blockNumber)));
     // A write the node did not find, searched through its head.
@@ -81,7 +81,7 @@ function advancingChain(world) {
 
 /**
  * Starts a seller with an empty order book. `deployment` (asked-line-deployment.mjs `windowDeployment(t)`), when given, is the endpoint
- * and evidence reader of a node that reports 1.0.0-rc.33 with the referenceBlockRoom10 fork before the seller's first start. Resolves:
+ * and evidence reader of a node that reports 1.0.0-rc.35 with the referenceBlockRoom10 fork before the seller's first start. Resolves:
  * - `committed()`: a new order with its Agreement committed, ready to be paid; resolves its job id;
  * - `pay(order, blocks)`: the buyer's payment request for the order, over its one transfer, after the chain confirmed more blocks (20 by default); resolves the
  *   host's `{ status, body }`;
@@ -95,7 +95,7 @@ function advancingChain(world) {
  */
 export async function startedSeller(t, { deployment = null, onSigned } = {}) {
   const world = await purchaseWorld(t, { deployment, onSigned }), chain = advancingChain(world), transfers = new Map();
-  if (deployment) Object.assign(world.node, { version: '1.0.0-rc.33', room10: true });
+  if (deployment) Object.assign(world.node, { version: '1.0.0-rc.35', room10: true });
   const executedAt = (address) => [...world.node.applied.values()].filter((transaction) => addressOf(transaction) === address).length;
   let payments = 0;
   let seller = await world.start();

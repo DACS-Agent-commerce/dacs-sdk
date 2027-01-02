@@ -1047,6 +1047,12 @@ for (const { title, ...state } of [
   }
   test(`at ${(state.readMs ?? 1_400) / 1_000} s per read a claim over a record replaced twice ends inside its lease and the time kept after the operator's answer: ${title}`, async (t) => {
     const { s, claim } = await claimsBeforeRelease(t, state);
+    if (state.readMs === 1_200) {
+      // With one extra getAddressNonce read per proof, the live proof crosses readTimeoutMs / 2 (22.5 s) and finishes on the next claim.
+      const first = await claim();
+      assert.deepEqual([first.answer, first.afterAskMs, s.counts()], [HELD, null, THREE_SIGNED]);
+      assert.ok(first.ms <= LEASE_MS, `first claim: ${first.ms} ms in all`);
+    }
     const { answer, ms, afterAskMs } = await claim();
     assert.equal(answer, 'submitted');
     assert.ok(afterAskMs !== null && afterAskMs <= ASK_MARGIN_MS, `${afterAskMs} ms after the operator's answer`);

@@ -70,7 +70,7 @@ async function refusedWorld(outcomes,{resendLands=false,restamped=false}={}){
  w.source.binding=async({hash})=>({disposition:included.has(hash)?'included':'pending'});
  // A resend that lands uses its account number.
  w.source.recoverStorageWrite=async({signedTransaction})=>{resends.push(structuredClone(signedTransaction));if(resendLands){included.add(signedTransaction.hash);w.controls.nonce=signedTransaction.content.nonce;}};
- const tries=countTries(w.source),{use,over}=provableEnds(w);
+ const tries=countTries(w.source),{use,over}=provableEnds(w,{identifyUsed:true});
  w.controls.reader.read=async address=>{
   const row=[...w.journal.rows.values()].find(r=>r.input?.logicalAddress===address);
   return {status:'present',artifact:row.input.artifact,receipt:{contentHash:row.input.receiptContentHash,transactionRef:{value:'a'.repeat(64)}},demosEvidence:{}};

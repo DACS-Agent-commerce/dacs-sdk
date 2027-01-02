@@ -3,6 +3,7 @@ import test from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import { completeWireEffect, DACS_SELLER_HTTP_PATHS, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
 import { journalStore } from '../../../dist/wire/journal.js';
 import { reserveEffectRequest } from '../../../dist/wire/envelope.js';
@@ -204,6 +205,9 @@ test('a route check that answers another connection ends no CREATE and starts no
   }
   w.unchanged();
   w.node.route = undefined;
+  w.version = reviewed;
+  await assert.rejects(w.check(), { code: 'indeterminate', message: /whole window/ });
+  w.node.head = 156;
   await w.check();
 });
 
@@ -243,7 +247,7 @@ test('the seller retries a delivery CREATE after discarding a partial scan on an
   const node = scriptedChain({ head: 216, searched: true });
   const row = { stage: 'failed', hash, signedTransaction: transaction, nonce: NONCE, storageWriteReferenceBlock: REFERENCE_BLOCK,
     storageWriteTries: { count: 0, lastAt: now }, failure: { blockNumber: 200, nonceFence: 0 },
-    closing: { build: '1.0.0-rc.33', block: { number: 200, hash: node.blockHash(200) } } };
+    closing: { build: reviewedBuild, block: { number: 200, hash: node.blockHash(200) } } };
   assert.ok(isReleasedRow(row));
   const key = 'devnet/native-transfer/' + hash, cache = 'dacs/block-progress/v1/' + hash;
   const rows = new Map([[key, structuredClone(row)]]);
@@ -261,7 +265,14 @@ test('the seller retries a delivery CREATE after discarding a partial scan on an
     pins: { ...sourceBinding }, checkRoute: node.proof.checkRoute, observeBinding: async () => ({ connectionId: node.connectionId }),
     sign: forbidden('signatures'), send: forbidden('sends'),
     readRpc: async (url, request, { signal }) => (await node.proof.source.fetchImpl(url, { signal, body: JSON.stringify(request) })).json(),
-    journal: { get: async k => structuredClone(rows.get(k)), put: async (k, value) => rows.set(k, structuredClone(value)) },
+    journal: {
+      get: async k => structuredClone(rows.get(k)),
+      put: async (k, value) => rows.set(k, structuredClone(value)),
+      async compareAndPut(k, expected, value) {
+        if (!isDeepStrictEqual(rows.get(k), expected)) throw Object.assign(new Error('the record changed before this write'), { code: 'journal-fenced' });
+        rows.set(k, structuredClone(value));
+      },
+    },
   };
   const retained = { input, inputHash: sha256Hex(canonicalize(input)), transaction };
   const anchor = { retainedHash: async () => hash, projectionAuthentic: signed => signed === transaction };
@@ -274,7 +285,7 @@ test('the seller retries a delivery CREATE after discarding a partial scan on an
     openDeliveryProblem: () => deliverySweep.run(session, () => false, async () => {
       blocks = [];
       const read = await deliverySweep.review(anchor, retained, deadRefusedCreate('TEST retained', logicalAddress), async prior => {
-        try { await requireStillReleased(prior, anchor, snapshot, observed, source, address); }
+        try { await requireStillReleased(prior, anchor, snapshot, observed, source, address); return prior.transaction.content.nonce; }
         catch (error) { failures.push(error); throw error; }
       });
       attempts.push({ at: now, blocks, read });

@@ -141,6 +141,8 @@ test('a seller checkpoint of e796241c stays held and gives no credit while its r
 
 test('a node change inside a long commitment window frees nothing, and the new node reads the whole window', async () => {
   const w = longCommitment(undefined), commit = '6efbaae1d337adc89009955b59585dc25bee568a';
+  w.nodeVersion = { version: '1.0.0-rc.33' };
+  w.closing = { ...w.closing, build: WINDOW_BUILD.replace('1.0.0-rc.35@' + commit, '1.0.0-rc.33') };
   assert.equal((await w.turn()).proven, undefined);
   assert.equal(w.row.number, 299);
   w.nodeVersion = { version: '1.0.0-rc.35', commit, dirty: false };
@@ -159,7 +161,8 @@ test('the seller starts over on a different endpoint or chain', async () => {
 });
 
 test('the seller resumes on the same signed profile and starts over on a new profile hash', async t => {
-  const profile = await windowProfiles(t, sourceBinding.chainIdentity);
+  const { version, commit } = windowNetworkInfo().nodeVersion;
+  const profile = await windowProfiles(t, sourceBinding.chainIdentity, { reportedVersion: version, commit });
   const turn = (saved, alternate) => profile(rig => commitmentTurn(saved,
     { ...sourceBinding, endpoint: rig.deployment.payload.endpoint }, rig), alternate);
   const first = await turn();

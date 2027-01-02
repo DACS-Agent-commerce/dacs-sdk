@@ -98,7 +98,7 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  * `contextSessionState` and `newOrdersUntil`, when given, are the host's own options; `producedText()` gives the report text at each call.
  * `keyed`, when given, is the host world's own option.
  * `deployment` (asked-line-deployment.mjs `windowDeployment(t)`), when given, is the endpoint and evidence reader of a node that reports
- * 1.0.0-rc.33 with the referenceBlockRoom10 fork from its start; without it the node reports the recorded testnet version.
+ * 1.0.0-rc.35 with the referenceBlockRoom10 fork from its start; without it the node reports the recorded testnet version.
  */
 export async function resumeHostWorld(t, { approval = 'manual', operator = async () => true, files: given = null, stateFile = undefined, kept = null, vetResume = false, prePaymentOpen = true,
   priceDem, deadlineSecAfterCommit, deadlineBlock = null, startHost = undefined, afterFinalize = null, manualAuthorize = null, contextSessionState = undefined, newOrdersUntil = undefined, producedText = undefined, keyed = undefined, deployment = null } = {}) {
@@ -107,7 +107,7 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
   t.after(() => world?.close());
   const files = given ?? { dataDirectory: directoryFor(t), vetDirectory: directoryFor(t) };
   const node = replayNode(stateFile), clock = { now: () => at, advance: (ms) => { at += ms; } };
-  if (deployment) Object.assign(node, { version: '1.0.0-rc.33', room10: true });
+  if (deployment) Object.assign(node, { version: '1.0.0-rc.35', room10: true });
   if (deadlineBlock) Object.assign(node, deadlineBlock);
   // The buyer's anchored Agreements, which the host reads back; `onAgreementRead` (when set) runs as each one is read.
   const anchored = new (class extends Map { get(key) { r?.onAgreementRead?.(); return super.get(key); } })(kept?.anchored ?? []);

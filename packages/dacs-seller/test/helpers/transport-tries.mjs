@@ -40,9 +40,10 @@ const reply = (response, { result = 200, extra = null } = {}) => ({ result, resp
  * in its place unless it returns undefined. `use(nonce)` lets another transaction use that account number and names it in the wallet's
  * history, which ends no write; a test that only sets `controls.nonce` leaves it unnamed. Call it after `source.binding` and countTries.
  */
-export function provableEnds({ source, sourceJournal, journal, controls }) {
+export function provableEnds({ source, sourceJournal, journal, controls }, { identifyUsed = false } = {}) {
   // The proof keeps the blocks and the build it read of a connection, so each double is a connection of its own.
   const { binding, observeBinding, readRpc } = source, ended = new Map(), ownConnection = `TEST-connection-${randomUUID()}`;
+  let lastHistoryAddress = null;
   source.observeBinding = async (...args) => ({ ...await observeBinding?.(...args), connectionId: controls.connectionId ?? ownConnection });
   // As the transport's own: the route check answers the connection, and its durable journal answers undefined for a row it does not hold.
   source.checkRoute ??= async () => (await source.observeBinding()).connectionId;
@@ -60,7 +61,26 @@ export function provableEnds({ source, sourceJournal, journal, controls }) {
     if (message === 'getLastBlockNumber') return reply(HEAD);
     if (message === 'getBlockByNumber' && data.blockNumber > 0) {
       const { blockNumber: number } = data;
-      return reply({ number, status: 'confirmed', hash: blockHash(number), content: { previousHash: blockHash(number - 1), ordered_transactions: [] } });
+      const ordered_transactions = identifyUsed && number === CLOSING ? [...controls.usedBy.values()].filter((hash) => !ended.has(hash)) : [];
+      return reply({ number, status: 'confirmed', hash: blockHash(number), content: { previousHash: blockHash(number - 1), ordered_transactions } });
+    }
+    if (identifyUsed && message === 'getTransactionHistory' && typeof data?.address === 'string' && controls.usedBy.size > 0) {
+      lastHistoryAddress = data.address;
+      const rows = [];
+      for (const [nonce, hash] of controls.usedBy) {
+        if (!ended.has(hash)) rows.push({ hash, status: 'confirmed', content: { from: data.address, from_ed25519_address: data.address, nonce } });
+      }
+      return reply(rows);
+    }
+    const used = identifyUsed && lastHistoryAddress !== null && typeof data?.hash === 'string' && !ended.has(data.hash)
+      ? [...controls.usedBy].find(([, hash]) => hash === data.hash) : undefined;
+    if (used && message === 'getTransactionStatus') return reply({ state: 'included', blockNumber: CLOSING });
+    if (used && message === 'getTxByHash') {
+      const [nonce, hash] = used;
+      return reply({ hash, status: 'confirmed', blockNumber: CLOSING, content: {
+        from: lastHistoryAddress, from_ed25519_address: lastHistoryAddress, nonce,
+        gcr_edits: [{ type: 'nonce', operation: 'add', amount: 1, account: lastHistoryAddress }],
+      } });
     }
     if (ended.has(data?.hash) && message === 'getTransactionStatus') return reply({ state: 'unknown', checkedThroughBlock: HEAD }, { result: 404, extra: { reason: 'not_found' } });
     if (ended.has(data?.hash) && message === 'getTxByHash') return reply(null, { result: 404, extra: { reason: 'not_found', checkedThroughBlock: HEAD } });
