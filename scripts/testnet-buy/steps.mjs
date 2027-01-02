@@ -1,6 +1,7 @@
 // The testnet buy driver's passive readback: one bounded `verifyDeal` then `status` read of the retained purchase through
 // a passive-only purchase service, mapped to the result record's closed readback rows. A stored status alone never
 // reports a payment as verified, and a verified row covers the reported payment only.
+import { DELIVERY_STAGES, purchaseDelivered } from '../../packages/dacs-client/src/dacs/purchase-protocol.mjs';
 import { OFFLINE_AGREEMENT_MODE, canonicalize } from '@kynesyslabs/dacs-client';
 import { DACS_SELLER_HTTP_PATHS, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
 import { REASK_GAP_MS, refusedWithoutResult, routeEntries, stillUndecided } from '../../packages/dacs-client/src/dacs/delegated-commands.mjs';
@@ -134,7 +135,7 @@ export const PURCHASE_STEPS = Object.freeze([
     'native-payment-evidence-held', 'delivery-ready', 'delivered'], completed: ['reportWalletResult', 'verify-deal-poll'], next: 'poll' }),
   Object.freeze({ status: 'settled_verified', stage: ['seller-committed', 'payment-observed', 'payment-evidenced', 'native-payment-evidence-held', 'delivered-evidence-pending'],
     completed: ['reportWalletResult', 'verify-deal-poll'], next: 'poll' }),
-  Object.freeze({ status: 'settled_verified', stage: ['delivery-ready', 'delivered'], completed: ['reportWalletResult', 'verify-deal-poll'], next: 'success' }),
+  Object.freeze({ status: 'settled_verified', stage: DELIVERY_STAGES, completed: ['reportWalletResult', 'verify-deal-poll'], next: 'success' }),
   Object.freeze({ status: '*', stage: 'bootstrap-failed', completed: '*', next: 'bootstrapFailed' }),
   Object.freeze({ status: 'agreement_rejected', stage: '*', completed: '*', next: 'agreementRejected' }),
 ]);
@@ -153,8 +154,9 @@ const RECORD_STEP_OF = Object.freeze({
  */
 export function resolveNextStep(operation, completedStep) {
   const status = operation?.status, stage = operation?.state?.protocol?.stage;
-  return PURCHASE_STEPS.find((row) => cellMatches(status, row.status) && cellMatches(stage, row.stage)
+  const next = PURCHASE_STEPS.find((row) => cellMatches(status, row.status) && cellMatches(stage, row.stage)
     && cellMatches(completedStep, row.completed))?.next ?? null;
+  return next === 'success' && !purchaseDelivered(operation) ? 'poll' : next;
 }
 
 export async function driveTwoSidedVetStep({ operation, operationId, token, vetStep, sign }) {
@@ -543,8 +545,7 @@ async function drivePurchase({ buyer, paymentGuard, passiveReadback, latch, reco
       pollLiftTried = true; stopSuspended(); return { done: true };
     }
     const verification = answer?.verification;
-    if (operation?.status === 'settled_verified' && verification?.outcome === 'verified'
-      && ['delivery-ready', 'delivered'].includes(operation?.state?.protocol?.stage)) {
+    if (verification?.outcome === 'verified' && purchaseDelivered(operation)) {
       stepOf('payment-report');
       acceptDelivery();
       return { done: true };

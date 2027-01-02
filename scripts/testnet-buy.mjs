@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { isAbsolute, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseDemosAgentClaimReference } from '@kynesyslabs/dacs';
-import { OFFLINE_AGREEMENT_MODE, isPurchaseInProgress } from '@kynesyslabs/dacs-client';
+import { OFFLINE_AGREEMENT_MODE, PAID_WRITE_FEE_CEILING_OS, isPurchaseInProgress } from '@kynesyslabs/dacs-client';
 import { assertFeeCeiling, assertListingWithinLimit, classifyStepError, createRunLatch, armRunDeadline, openPurchasePolicy, validatePurchasePolicy, originProblem } from './testnet-buy/limits.mjs';
 import { writeResultRecord } from './testnet-buy/result-record.mjs';
 import { startSellerProcess, fetchSellerReady } from './testnet-buy/seller-process.mjs';
@@ -49,6 +49,12 @@ const USAGE_LINES = [
   '    --fee-ceiling-os <decimal OS> --purchase-policy <absolute config file> --result <new file>',
   '  testnet-buy.mjs readback --state-dir <existing dir> --rpc <https root> --transport-authority <token> --keystore <file>',
   '    --buyer-address <Demos address> --seller-enrollment-file <absolute file> --purchase-policy <absolute config file> --result <new file>',
+  '  testnet-buy.mjs limits --config <absolute client config file> [--day <DEM> --purchase <DEM> --fees <DEM>]',
+  '  testnet-buy.mjs talk --config <absolute client config file> --seller-claim <did:demos:agent claim> --listing-version <positive integer>',
+  '    --seller-enrollment-file <absolute file>',
+  '',
+  'limits saves spending limits beside the wallet file. They apply to talk only, not buy.',
+  'talk negotiates a price with a running seller and completes the purchase at the agreed price.',
   '',
   'Before buying, run dacs-seller session-key --data-dir <seller-data-dir> and set this member in seller.json',
   'using the absolute path to the key in that directory.',
@@ -163,7 +169,7 @@ async function readPurchasePolicy(path) {
 }
 
 // Reads one passphrase from the terminal with echo off; the typed characters are never written back.
-function readPassphrase({ input, output, latch }) {
+export function readPassphrase({ input, output, latch }) {
   return new Promise((resolvePromise) => {
     let text = '', settled = false, unsubscribe;
     const finish = (value) => {
@@ -555,6 +561,12 @@ async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNo
 export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalThis.fetch, spawnImpl = spawn, privateRun = null }) {
   const wallNow = io.now ?? Date.now;
   const input = io.stdin ?? process.stdin, screen = io.stdout ?? process.stdout, errorOutput = io.stderr ?? process.stderr;
+  if (argv?.[0] === 'talk' || argv?.[0] === 'limits') {
+    const { runTalk } = await import('./testnet-buy/talk.mjs');
+    // talk has no fee option. The client's own ceiling stands in, and the saved owner limits still count for every write.
+    return runTalk({ argv, io: { stdin: input, stdout: screen, stderr: errorOutput, now: wallNow }, readPassphrase,
+      release: async () => switched ? releaseOfStart({ 'fee-ceiling-os': PAID_WRITE_FEE_CEILING_OS }) : null });
+  }
   const output = { isTTY: screen.isTTY, told: false, write(text) { this.told ||= /pay again|new purchase|continues this purchase|To order anew|Purchase complete/.test(text); return screen.write(text); } };
   let parsed;
   try {

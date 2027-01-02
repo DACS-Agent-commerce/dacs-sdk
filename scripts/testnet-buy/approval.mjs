@@ -20,7 +20,7 @@ const DECLINED_MESSAGE = 'the paid write was not approved; nothing was signed or
 const AMOUNT_MISMATCH_MESSAGE = 'the payment amount does not equal the agreed price; nothing was signed or sent';
 
 // Every UTF-16 unit outside printable ASCII is shown as \uXXXX, so shown text cannot move the cursor or reorder the display.
-const escapeForTerminal = (text) => text.replace(/[^\x20-\x7e]/g, (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`);
+export const escapeForTerminal = (text) => text.replace(/[^\x20-\x7e]/g, (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`);
 const sha256Hex = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
 const refusal = (code, message) => ({ success: false, data: null, error: { code, message } });
 const refusedEnvelope = () => refusal('paid_approval_unavailable', REFUSAL_MESSAGE);

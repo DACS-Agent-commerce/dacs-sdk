@@ -4,7 +4,8 @@ import { isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { admitRawJson, canonicalize, sha256Hex } from "@kynesyslabs/dacs";
-import { assertTp1Binding, TP1_APPROVED_IDENTITY_RECORD, TP1_CAPABILITIES } from "@kynesyslabs/dacs/wire";
+import { activeRig, networkIdentityRecord } from "@kynesyslabs/dacs/rig";
+import { assertTp1Binding, TP1_CAPABILITIES } from "@kynesyslabs/dacs/wire";
 import {
   BUYER_HOST_TRANSPORT_AUTHORITY, PAID_WRITE_FEE_CEILING_OS, PURCHASE_STATE_SCHEMA, TWO_SIDED_PURCHASE_SCHEMA, createBuyerHostInputs,
   composePurchaseChecks, createAgeSettingStore, transferClaimsKey,
@@ -24,6 +25,8 @@ import { assertBuyerStoreReady, openDurableWalletJournal } from "@kynesyslabs/da
 const PASSPHRASE_CHILD_FD = 3, APPROVAL_CHILD_FD = 4, PASSPHRASE_LIMIT = 1024;
 const CONFIG_LIMIT = 64 * 1024, INPUT_LIMIT = 16 * 1024, EVENT_LIMIT = 4096;
 const TWO_PROCESS_RUN_TIMEOUT_MS = 1_800_000, PAID_PASS_WINDOW_MS = 10_000, PURCHASE_CHALLENGE_TTL_MS = 300_000;
+// The longest a purchase with a price talk can last (preparedEnd in rfq-window.mjs). The Listing can only make it shorter.
+const PRICE_TALK_MAX_MS = 7_200_000;
 const GAS_FEE_OS = 1_000_000_000n;
 const CLIENT_CONFIG_KEYS = ["buyerKeystorePath", "buyerAddress", "buyerPassphraseFd", "durableStoreDir",
   "chainRpcOrigin", "directoryOrigin", "publicOrigin", "listingId", "trustedNode", "buyerMandateCapOs"];
@@ -34,7 +37,9 @@ const PROTOCOL_INPUT_KEYS = ["authority", "sourceCapability", "nativePaymentEvid
   "directory", "receiptFeeCeilings", "buyerMandateCapOs", "close", "nativeSellerCommitment", "buyerAccess"];
 const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const exact = (value, names) => record(value) && Object.keys(value).length === names.length && names.every(key => Object.hasOwn(value, key));
-const origin = value => typeof value === "string" && value.startsWith("https://") && new URL(value).origin === value;
+// Under a network profile only an address in its `list` counts, as for `buy`. Without one only https counts.
+const origin = (value, list) => activeRig() ? activeRig()[list].includes(value)
+  : typeof value === "string" && value.startsWith("https://") && new URL(value).origin === value;
 const hex = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 function refuse(code, cause) { throw Object.assign(new Error(code, { cause }), { code }); }
 // The composition errors raised while no stop was requested. A stop that arrives during their cleanup must not report them as a clean stop.
@@ -63,19 +68,22 @@ function readFile(path, limit) {
 
 const isTwoSided = input => input.terms?.protocol?.partyCheck === "two-sided";
 
-// Only a two-sided purchase needs the margin. An ordinary one may leave it out.
-function readClientConfig(path, input) {
+/**
+ * Reads and checks the client configuration file. `input` is the selected Listing, or absent before a price talk read one.
+ * Only a two-sided purchase and a price talk need the margin. An ordinary purchase may leave it out.
+ */
+export function readClientConfig(path, input) {
   try {
     const config = admitRawJson(readFile(path, CONFIG_LIMIT), { maxBytes: CONFIG_LIMIT });
-    const withMargin = isTwoSided(input);
+    const withMargin = !input || isTwoSided(input);
     if (withMargin && (!record(config) || !Number.isSafeInteger(config.paymentInclusionMarginMs) || config.paymentInclusionMarginMs <= 0 || config.paymentInclusionMarginMs >= 420_000)) {
       throw Object.assign(new Error("this network needs a measured payment inclusion margin (1 through 419999); set paymentInclusionMarginMs in the client configuration file"), { code: "payment_margin_unmeasured" });
     }
     const { buyerPassphraseFd, buyerMandateCapOs, listingId, publicOrigin } = config;
     parseTrustedNodePin(config.trustedNode);
     if (exact(config, withMargin ? [...CLIENT_CONFIG_KEYS, "paymentInclusionMarginMs"] : CLIENT_CONFIG_KEYS) && isAbsolute(config.buyerKeystorePath) && isAbsolute(config.durableStoreDir) &&
-        [config.chainRpcOrigin, config.directoryOrigin, publicOrigin].every(origin) && publicOrigin === input.buyerPublicOrigin &&
-        typeof listingId === "string" && listingId.length > 0 && listingId.length <= 256 && listingId === input.listing.listingId &&
+        origin(config.chainRpcOrigin, "rpcOrigins") && origin(config.directoryOrigin, "directoryOrigins") && origin(publicOrigin, "policyOrigins") && (!input || publicOrigin === input.buyerPublicOrigin) &&
+        typeof listingId === "string" && listingId.length > 0 && listingId.length <= 256 && (!input || listingId === input.listing.listingId) &&
         typeof buyerPassphraseFd === "string" && /^[1-9]\d*$/.test(buyerPassphraseFd) && +buyerPassphraseFd >= 3 && +buyerPassphraseFd <= 1023 &&
         typeof buyerMandateCapOs === "string" && /^[1-9]\d*$/.test(buyerMandateCapOs)) return config;
   } catch (cause) { if (cause?.code === "payment_margin_unmeasured") throw cause; refuse("client_config_invalid", cause); }
@@ -254,7 +262,7 @@ function paidAdapters({ session, owner, approval, stopped, db }) {
   } });
   const walletFactoryForBridge = options => paidView(session.walletFactory(options), false);
   const walletFactoryForVet = (options, guard) => paidView(session.walletFactory(options), false, guard);
-  return { authorizeForCall, obtainPaidWritePermit, walletFactoryForBridge, walletFactoryForVet, walletForCall: paidView(session.wallet, true) };
+  return { authorizeForCall, obtainPaidWritePermit, walletFactoryForBridge, walletFactoryForVet, refreshAuthority, walletForCall: paidView(session.wallet, true) };
 }
 
 async function dispose(closers) {
@@ -275,13 +283,20 @@ function savesOtherOrder(file) {
   } finally { db.close(); }
 }
 
-/** Opens the installed buyer and returns its purchase inputs and close function. Rejects invalid files or refused admission. */
-export async function composeBuyer({ configPath, input, approval, stopped, twoSided }) {
+/**
+ * Opens the installed buyer and returns its purchase inputs and close function. Rejects invalid files or refused admission.
+ * `passphrase` replaces the one read from the passed file descriptor. With `priceTalk` the buyer's access to a purchase lasts as long
+ * as the purchase itself: the talk that the Listing allows and the time to finish it.
+ */
+export async function composeBuyer({ configPath, input, approval, stopped, twoSided, priceTalk, passphrase: given, sellerEnrollment }) {
   const config = readClientConfig(configPath, input);
   const checksBoth = isTwoSided(input);
+  // Under a network profile: its mark in the purchase store and its source settings, by the same two functions as `buy`.
+  const stampStore = activeRig() && (await import("../packages/dacs-client/src/util/sqlite-purchase-admission.mjs")).stampSqlitePurchaseDatabase;
+  const sourceOptions = activeRig() ? (await import("./testnet-buy/buyer.mjs")).networkSourceOptions() : TP1_DELIVERY_SOURCE_OPTIONS;
   const startCheck = () => assertBuyerStoreReady(join(config.durableStoreDir, "purchases.sqlite"), join(config.durableStoreDir, "wallet.journal"));
   let recheck = checksBoth ? await startCheck() : undefined;
-  let passphrase = readPassphrase();
+  let passphrase = given ?? readPassphrase();
   const closers = [], close = () => dispose(closers);
   const own = resource => { closers.push(() => resource.close()); return resource; };
   try {
@@ -298,6 +313,7 @@ export async function composeBuyer({ configPath, input, approval, stopped, twoSi
     const pragmas = "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;";
     db.exec(begin ? "PRAGMA synchronous=FULL;" : pragmas);
     begin?.(db);
+    stampStore?.(db);
     db.exec(checksBoth ? TWO_SIDED_PURCHASE_SCHEMA : PURCHASE_STATE_SCHEMA);
     if (checksBoth
       && !db.prepare("PRAGMA table_info(operations)").all().some(column => column.name === "vet_operation_id")) {
@@ -309,22 +325,23 @@ export async function composeBuyer({ configPath, input, approval, stopped, twoSi
     const store = createSqlitePurchaseStore(), coordinates = createCoordinateStore({ db });
     const accounts = createLocalPurchaseAccount({ db, store, wallet: buyerAddress });
     const handoffSecret = obtainHandoffSecret({ directory, db });
-    const ops = createPurchaseOperations({ db, store, handoffSecret, handoffTtlMs: TWO_PROCESS_RUN_TIMEOUT_MS });
+    const ops = createPurchaseOperations({ db, store, handoffSecret, handoffTtlMs: priceTalk ? PRICE_TALK_MAX_MS : TWO_PROCESS_RUN_TIMEOUT_MS,
+      handoffEndsWithPurchase: Boolean(priceTalk) });
     verifyHandoffSecret({ db, ops });
     const path = join(directory, "wallet.journal");
     const journal = own(openDurableWalletJournal({ path, mode: existsSync(path) ? "open" : "create" }));
     const endpoint = chainRpcOrigin + "/", transportAuthority = BUYER_HOST_TRANSPORT_AUTHORITY;
     const feeCeilingOs = PAID_WRITE_FEE_CEILING_OS;
-    const enrollment = own(await openBuyerEnrollment({ endpoint, transportAuthority, claim: listing.seller,
+    const enrollment = sellerEnrollment ?? own(await openBuyerEnrollment({ endpoint, transportAuthority, claim: listing.seller,
       listingPin: { listingId, version, contentHash }, trustedNode }));
     const hostInputs = createBuyerHostInputs({ db, ops, selection: { listingId }, publicOrigin: config.publicOrigin,
       feeCeilingOs, stopped, approval, enrollment });
     if (hostInputs.transportAuthority !== transportAuthority) refuse("driver_input_missing");
     const owner = own(createNodeTransportOwner({ endpoint, transportAuthority }));
     const session = own(await openKeystoreWalletSession({ keystorePath: config.buyerKeystorePath, passphrase,
-      expectedAddress: buyerAddress, stopped, feeCeilingOs, journal, owner, identityRecord: TP1_APPROVED_IDENTITY_RECORD,
+      expectedAddress: buyerAddress, stopped, feeCeilingOs, journal, owner, identityRecord: networkIdentityRecord(),
       // The signed Agreement binds both publication declarations from the protocol source.
-      deliverySource: { ...TP1_DELIVERY_SOURCE_OPTIONS,
+      deliverySource: { ...sourceOptions,
         settlementPublication: { policy: DEVNET_SETTLEMENT_POLICY, artifactKind: "SettlementEvidence", phase: "pay-dem",
           phaseIndex: 2, railId: "demos-native:DEM" },
         deliveryPublication: { policy: DEVNET_DELIVERY_POLICY, artifactKind: "Deliverable", phase: "deliver-storage-program", phaseIndex: 3 } },
@@ -342,7 +359,7 @@ export async function composeBuyer({ configPath, input, approval, stopped, twoSi
     if (typeof inputs.close === "function") own(inputs);
     const keys = Reflect.ownKeys(inputs);
     if (keys.length !== PROTOCOL_INPUT_KEYS.length || keys.some((key, index) => key !== PROTOCOL_INPUT_KEYS[index])) refuse("driver_input_missing");
-    const { walletFactoryForVet, ...adapters } = paidAdapters({ session, owner, approval, stopped, db });
+    const { walletFactoryForVet, refreshAuthority, ...adapters } = paidAdapters({ session, owner, approval, stopped, db });
     const admission = { binding: session.binding, currentLocal: owner.currentLocal };
     const feeChain = recordingChain(createDemosPublicChainReader({ rpcUrl: chainRpcOrigin, network: "testnet", pinnedIdentity }));
     const chain = recordingChain(inputs.sourceCapability.chainReader(), feeChain);
@@ -375,12 +392,18 @@ export async function composeBuyer({ configPath, input, approval, stopped, twoSi
         credentialAges: createAgeSettingStore({ db, accountId: accounts.accountId }).read,
         walletAgreement, walletFactoryForVet, vetFeeCeilingOs, maxEncodedWriteBytes, delegatedCommandsFor,
         signal: controller.signal, protocolFor: () => protocolPurchases,
+        // Local input only, like twoSided. The build's own switch still decides whether a talk can start.
+        // The wallet of a talked price is this buyer's own session. `spend`, what the owner still allows, comes with priceTalk.
+        ...(priceTalk && { priceTalk: { ...priceTalk, buyerAddress, stopped, rpcUrl: endpoint,
+          wallet: { session, owner, refreshAuthority, approval, stopped, now: Date.now },
+          receiptFeeCeilings: inputs.receiptFeeCeilings, buyerMandateCapOs: inputs.buyerMandateCapOs } }),
       });
       own(selected);
     }
     const protocolPurchases = createProtocolPurchases({ ...common, buyerAccess: inputs.buyerAccess,
       receiptFeeCeilings: inputs.receiptFeeCeilings, buyerMandateCapOs: inputs.buyerMandateCapOs, listingVerifier: verifier,
-      service, dacsProtocol: { ...(selected && { twoSidedVet: selected.twoSidedVet }), walletAgreement, nativeSellerCommitment: inputs.nativeSellerCommitment,
+      service, dacsProtocol: { ...(selected && { twoSidedVet: selected.twoSidedVet }),
+        ...selected?.priceTalk, walletAgreement, nativeSellerCommitment: inputs.nativeSellerCommitment,
         nativeAgreementPayment: inputs.sourceCapability, nativePaymentEvidence: inputs.nativePaymentEvidence,
         sellerTransport, demDeliveryContext: inputs.demDeliveryContext, nativeDemDelivery } });
     if (selected) {
@@ -401,7 +424,7 @@ export async function composeBuyer({ configPath, input, approval, stopped, twoSi
       ...(purchaseChecks && { purchaseChecks, networkName: "testnet" }) });
     const purchase = { sellerOrigin: input.sellerOrigin, purchaseService, protocolPurchases, wallet: adapters.walletForCall,
       chain, listing, accountId: accounts.accountId, handoffTokenFor: ops.handoffTokenFor, authorizePaidSend: adapters.authorizeForCall };
-    return { purchase, feeChain, session, owner, journal, ...adapters, close };
+    return { purchase, feeChain, session, owner, journal, ...adapters, ...(priceTalk && { verifier, db, ops }), close };
   } catch (error) {
     if (!stopped()) failedBeforeStop.add(error);
     await close().catch(() => {});

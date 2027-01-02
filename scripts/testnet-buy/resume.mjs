@@ -1,4 +1,5 @@
 // Continuation checks and exclusive run lock for `testnet-buy.mjs buy` on an existing state directory.
+import { purchaseDelivered } from '../../packages/dacs-client/src/dacs/purchase-protocol.mjs';
 import { createHash } from 'node:crypto';
 import { constants, realpathSync } from 'node:fs';
 import * as nodeFs from 'node:fs/promises';
@@ -15,7 +16,6 @@ export function buyerWallet(value) {
 const LOCK_FILE = 'run.lock.sqlite';
 const DATABASE_FILE = 'purchases.sqlite';
 const POSITIVE_OS = /^[1-9][0-9]*$/;
-const FINAL_DELIVERY_STAGES = new Set(['delivery-ready', 'delivered']);
 /** PAID_PURCHASE_STATUSES names saved statuses at or past the payment handoff. */
 export const PAID_PURCHASE_STATUSES = new Set(['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'settled_verified']);
 export const paymentPending = status => PAID_PURCHASE_STATUSES.has(status) && status !== 'settled_verified';
@@ -263,7 +263,7 @@ export async function finishPaidResume({ stateDir, keystore, retained, record })
       const [row, extra] = store.prepare("SELECT id, account_id, status, state, terms FROM operations WHERE kind = 'purchase' LIMIT 2").all();
       if (!row || extra || row.id !== retained.id || row.account_id !== retained.accountId
         || !isDeepStrictEqual(JSON.parse(row.terms), retained.terms)
-        || classifySavedPurchase({ status: row.status, state: JSON.parse(row.state) }).code !== 'purchase_already_delivered') return false;
+        || classifySavedPurchase({ status: row.status, state: JSON.parse(row.state), terms: JSON.parse(row.terms) }).code !== 'purchase_already_delivered') return false;
       db.prepare('DELETE FROM purchases WHERE dir = ? AND id = ?').run(dir, retained.id);
       db.exec('COMMIT');
       return true;
@@ -292,9 +292,8 @@ export function hasNonHostSuspension(operation) {
  */
 export function classifySavedPurchase(operation) {
   const status = operation?.status;
-  const stage = operation?.state?.protocol?.stage;
   if (status === 'settled_verified') {
-    if (FINAL_DELIVERY_STAGES.has(stage)) {
+    if (purchaseDelivered(operation)) {
       return {
         state: 'ended',
         code: 'purchase_already_delivered',

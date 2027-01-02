@@ -492,7 +492,7 @@ export function deliverySourceOptions(options) {
 }
 
 // The source settings of the selected network: a rig profile brings its own block two hash and genesis note, all else is the same.
-function networkSourceOptions() {
+export function networkSourceOptions() {
   const rig = activeRig();
   if (!rig) return TP1_DELIVERY_SOURCE_OPTIONS;
   return Object.freeze({ ...TP1_DELIVERY_SOURCE_OPTIONS, reviewedBlockTwoHash: rig.blockTwoHash,

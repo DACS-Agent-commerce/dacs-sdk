@@ -9,11 +9,12 @@ import { readStartupModes } from '../testnet-buy/seller-process.mjs';
 
 const USAGE = [
   'Usage:',
-  '  rig/testnet-buy.mjs --network-profile <absolute file> --profile-sha256 <64 lowercase hex> <buy|readback> <its options>',
+  '  rig/testnet-buy.mjs --network-profile <absolute file> --profile-sha256 <64 lowercase hex> <buy|readback|talk|limits> <its options>',
   '  rig/testnet-buy.mjs --help',
   '',
   'DACS_RIG_OPERATOR_PUBLIC_KEY must hold the operator public key. --rpc is an RPC origin of the profile followed by "/".',
-  'The options of buy and readback are those of scripts/testnet-buy.mjs --help.',
+  'talk and limits take the addresses from their client config file. Each must be listed in the profile.',
+  'The options of each command are those of scripts/testnet-buy.mjs --help.',
   '',
 ].join('\n');
 
@@ -35,7 +36,7 @@ function checkSelection({ profilePath, expected, args }) {
 }
 
 /**
- * runRigTestnetBuy({ argv, io, clock, fetchImpl, spawnImpl }) runs `buy` or `readback` of the driver inside `withRigProfile` and
+ * runRigTestnetBuy({ argv, io, clock, fetchImpl, spawnImpl }) runs one command of the driver inside `withRigProfile` and
  * resolves the driver's exit code. It resolves 2, with one line on stderr, when the profile, its hash, the RPC origin or the
  * seller's configuration is refused; the driver has not started then, so nothing was created, asked, signed or sent.
  */
