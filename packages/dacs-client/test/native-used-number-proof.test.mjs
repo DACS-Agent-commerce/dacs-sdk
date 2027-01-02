@@ -137,8 +137,8 @@ test('every block of the lost write is read, then the write itself, then the las
   assert.deepEqual(await prove(c, tx, again.hash), released(tx));
   const blocks = Array.from({ length: PROVEN - REFERENCE + 1 }, (_, index) => `block ${REFERENCE + index}`);
   const from = again.requests.indexOf(blocks[0]);
-  assert.deepEqual(again.requests.slice(from), [...blocks, 'status own', 'body own', 'head', 'network', 'history', 'identity']);
-  for (const name of ['status other', 'body other', 'number']) assert.equal(again.requests.includes(name), false, name);
+  assert.deepEqual(again.requests.slice(from), [...blocks, 'status own', 'body own', 'head', 'history', 'number', 'status other', 'body other', `block ${BLOCK}`, 'network', 'identity']);
+  assert.deepEqual(again.requests.filter(name => ['status other', 'body other', 'number'].includes(name)), ['number', 'status other', 'body other']);
 });
 
 test('a history naming the closed CREATE keeps both rows held across reopening the wallet', async t => {
@@ -300,7 +300,7 @@ test('a payment changing during the dropped proof stays on both rows through the
   }
 });
 
-test('the payment proof reads the payment itself and its blocks, and neither the other transaction nor the account number', async (t) => {
+test('the payment proof reads the payment itself, its blocks, the account number and the other transaction that used it', async (t) => {
   const { c, tx, node } = await retainedPayment(t);
   Object.assign(node, { number: 0 });
   delete node.content.gcr_edits;
@@ -322,7 +322,16 @@ test('the payment proof reads the payment itself and its blocks, and neither the
   }
   const other = usedNumber(alternate.c, { named: true });
   other.content.from = STRANGER;
-  await assertReleased(alternate.c, alternate.tx, other, 'another signing key of the account');
+  // Another sender with the wallet's own key leaves open who used the number, also once the payment's last block has passed.
+  const sign = t.mock.method(alternate.c.world.wallet, 'signHex');
+  await assertHeld(alternate.c, alternate.tx, other.hash, 'another signing key of the account');
+  for (const head of [LAST_RUN, PROVEN - 1, PROVEN, PROVEN + 50]) {
+    other.head = head;
+    assert.equal((await prove(alternate.c, alternate.tx, other.hash)).disposition, 'pending', `another signing key of the account: block ${head}`);
+    for (const row of await rowsOf(alternate.c, alternate.tx)) assert.deepEqual([row.stage, row.failure, row.signedTransaction.hash], ['broadcast-accepted', undefined, alternate.tx.hash]);
+  }
+  assert.equal(sign.mock.callCount(), 0);
+  assert.deepEqual(alternate.c.calls, { confirmTx: 0, broadcastTx: 0 });
 });
 
 test('unknown status must cover the write’s own proof before release', async (t) => {

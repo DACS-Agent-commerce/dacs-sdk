@@ -188,7 +188,7 @@ for (const used of [true, false]) {
 
 const body = (request, status) => ({ ...structuredClone(request.tx ?? request), status, blockNumber: 105 });
 for (const [label, says] of Object.entries({
-  dropped: () => message => (message === 'getTransactionStatus' ? json({ state: 'dropped' }) : undefined),
+  'dropped with a block': () => message => (message === 'getTransactionStatus' ? json({ state: 'dropped', blockNumber: 105 }) : undefined),
   pending: () => message => (message === 'getTransactionStatus' ? json({ state: 'pending' }) : undefined),
   'failed without a block': () => message => (message === 'getTransactionStatus' ? json({ state: 'failed' }) : undefined),
   'failed in a block': request => message => (message === 'getTransactionStatus'
@@ -201,11 +201,15 @@ for (const [label, says] of Object.entries({
   const text = await world.text();
   assert.ok(ended(JSON.parse(text)));
   w.says = says(world.request);
+  const signer = t.mock.method(w.wallet, 'signHex');
   for (const again of [false, true]) {
     if (again) await w.restart();
     const answer = await world.read();
     assert.deepEqual([answer.disposition, answer.resolved], ['pending', undefined]);
     assert.equal(await world.text(), text);
+    assert.equal(signer.mock.callCount(), 0);
+    await staysHeld(world, text);
+    signer.mock.resetCalls();
   }
   assert.equal(w.sends(), 0);
   w.says = undefined;

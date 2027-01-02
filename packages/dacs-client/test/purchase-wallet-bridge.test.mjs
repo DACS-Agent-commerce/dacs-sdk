@@ -13,7 +13,7 @@ import { setTimeout } from 'node:timers/promises';
 import { join } from 'node:path';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { scriptedNode as agreementNode } from './helpers/agreement-create-node.mjs';
-import { agreementConfiguration, agreementInput, listedBuild, readableNode, reply, SECOND_JOB } from './helpers/agreement-bridge-world.mjs';
+import { agreementConfiguration, agreementInput, readableNode, reply, SECOND_JOB } from './helpers/agreement-bridge-world.mjs';
 import { finalizedWorld } from './helpers/finalized-node-world.mjs';
 import { gateWorld } from './helpers/effect-gate-world.mjs';
 import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
@@ -22,6 +22,7 @@ import { agreementRequest, ok, T0 } from './helpers/tp1-node-fixture.mjs';
 import { installPackedPair } from './helpers/packed-install.mjs';
 import { resolve } from './helpers/stored-request-flow-loader.mjs';
 import { nodeTransactionAnswer, signedCreateContent, unprovedReferenceBlocks } from '../../../test/helpers/node-transaction-answer.mjs';
+import { RC35_COMMIT, RC35_VERSION } from '../../../test/helpers/rc35-node-answer.mjs';
 
 // The purchase-admission test hook (installed by the fixtures above) must see every src module, so these load after it.
 registerHooks({ resolve });
@@ -2867,12 +2868,15 @@ async function sendWithNewPermit(p, request) {
 }
 const heldPermitCode = async p => { const answer = await p.operation.sends[0](); return answer.success ? 'sent' : answer.error.code; };
 
+// The only build whose node can close a signed request. With this version the scripted node names its commit and its forks too.
+const reviewedBuild = Object.freeze({ version: RC35_VERSION, room10: true });
+
 // A cancelled purchase whose CREATE a buyer in another process anchors over the same journal, up to the point `at` of `issued-handoff-child.mjs`.
 // There the other process dies or waits; `go(message)` lets it go on and returns how it ended. This process signs and sends nothing itself.
 async function childPurchase(t, at, then) {
   const world = await paidWalletWorld(t), seen = [];
-  Object.assign(world.w.node, listedBuild);
-  const { child } = childProcess(t, 'issued-handoff-child.mjs', [world.w.path, '0', keystoreDir(t).file(), world.w.session.wallet.getPublicAccount().address, at]);
+  Object.assign(world.w.node, reviewedBuild);
+  const { child } = childProcess(t, 'issued-handoff-child.mjs', [world.w.path, '0', keystoreDir(t).file(), world.w.session.wallet.getPublicAccount().address, at, reviewedBuild.version]);
   const gone = once(child, 'exit');
   child.on('message', message => seen.push(message));
   const event = async name => {
@@ -2907,7 +2911,7 @@ async function childPurchase(t, at, then) {
 // real one last. `enter(send, world)` runs in the place of the one send, which runs in a pass with `checks`.
 async function hookedPurchase(t, { enter = send => send(), checks = [] } = {}) {
   const world = await paidWalletWorld(t), hooks = {}, real = world.w.journal;
-  Object.assign(world.w.node, listedBuild);
+  Object.assign(world.w.node, reviewedBuild);
   const hooked = Object.fromEntries(['get', 'put', 'withWalletLock'].map(name => [name, (...args) => (hooks[name] ?? ((...rest) => rest.pop()(...rest)))(...args, real[name])]));
   const walletAgreement = { ...world.walletAgreement, journal: { ...real, ...hooked } };
   const isKeyRow = key => key.startsWith('sr2/wallet/') && JSON.parse(key.slice('sr2/wallet/'.length)).length === 4;
@@ -3215,7 +3219,7 @@ async function heldKeyCall(t, p, host) {
   }
   const row = await keyRow(p), key = keyRowKey(p, await p.plan());
   p.w.node.head = row.referenceBlock + 11;
-  const before = p.marks(), closing = { build: listedBuild.version, block: { number: p.w.node.head, hash: p.w.node.blockHash(p.w.node.head) } };
+  const before = p.marks(), closing = { build: `${RC35_VERSION}@${RC35_COMMIT}`, block: { number: p.w.node.head, hash: p.w.node.blockHash(p.w.node.head) } };
   const expected = canonicalize([p.purchase.get(), p.purchase.ops.history(p.request.operationId),
     (await p.w.journal.entries()).map(([id, value]) => [id, id === key ? { ...value, closing } : value])]);
   await assert.rejects(hostedRetire(t, p, host.none)(), error => {
