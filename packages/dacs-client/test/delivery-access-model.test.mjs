@@ -4,11 +4,12 @@
 // of such a deliverable is indeterminate (confidentiality downgrade), never
 // delivery-ready or delivered. An absent accessModel is public.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { contentHash } from '@kynesyslabs/dacs';
 import { readDemDeliveryReady } from '../src/dacs/dem-delivery-consumer.mjs';
 import { createNativeDemDeliveryCapability } from '../src/dacs/native-dem-delivery-consumer.mjs';
-import { deliverableAddress, listingPin, protocolSupport, SUPPORTED_PIPELINE } from '../src/dacs/purchase-protocol.mjs';
+import { deliverableAddress, deliveryEvidenceAddress, listingPin, protocolSupport, SUPPORTED_PIPELINE } from '../src/dacs/purchase-protocol.mjs';
 import { deliverableAccessModel, purchaseSupport } from '../src/dacs/listing.mjs';
 import { DEVNET_PURCHASED_REPORT_KIND } from '../src/devnet-demo/deliverable.mjs';
 
@@ -25,7 +26,7 @@ function listingWith(accessModel) {
 }
 
 // A verified public readback of the bound Deliverable (the client's only read path).
-function deliveryWorld(listing, { tamper = false } = {}) {
+function deliveryWorld(listing, { tamper = false, offered } = {}) {
   const agreement = { jobId, listingRef: listingPin(listing), parties: [{ role: 'buyer', primaryClaim: buyer }, { role: 'seller', primaryClaim: seller }],
     terms: { price: { amount: '2.5', currency: 'DEM' }, payoutBindings: [{ railId: 'demos-native:DEM', phaseIndex: 2, payeeAddress: '0x' + 'a'.repeat(64) }], deadline: 1 } };
   const report = { reportVersion: '1', kind: DEVNET_PURCHASED_REPORT_KIND, jobId, agreementHash: contentHash(agreement), listing: listingPin(listing), producer: seller,
@@ -37,13 +38,44 @@ function deliveryWorld(listing, { tamper = false } = {}) {
     fulfilmentId: 'TEST-fulfilment', anchorReceipt: receipt } };
   const unused = async () => { throw new Error('not used'); };
   const nativeDemDelivery = createNativeDemDeliveryCapability({ authority: 'TEST-dv2', submit: unused, reconcile: unused, read: unused, verifyReceipt: unused });
-  const reads = [];
+  if (offered) {
+    answer.publicSignedCreates = offered;
+    answer.delivery.evidencePublication = 'deferred-to-explicit-sdk-finaliser';
+  }
+  const reads = [], projections = [];
   const read = { ...structuredClone(report), ...(tamper ? { title: 'TEST other report' } : {}) };
   const chainReadback = {
-    readDeliverable: async () => { reads.push('deliverable'); return { status: 'present', artifact: read, receipt: structuredClone(receipt), signedProjection: {} }; },
-    readDeliveryEvidence: async () => { reads.push('evidence'); return { status: 'indeterminate', reason: 'TEST evidence later' }; },
+    readDeliverable: async ({ signedProjection }) => {
+      reads.push('deliverable');
+      projections.push(signedProjection);
+      return { status: 'present', artifact: read, receipt: structuredClone(receipt), signedProjection: signedProjection ?? {} };
+    },
+    readDeliveryEvidence: async ({ signedProjection }) => {
+      reads.push('evidence');
+      projections.push(signedProjection);
+      return { status: 'indeterminate', reason: 'TEST evidence later' };
+    },
   };
-  return { reads, check: () => readDemDeliveryReady({ anchors: null, nativeDemDelivery, agreement, listing, seller, answer, chainReadback }) };
+  return { reads, projections, check: options => readDemDeliveryReady({ anchors: null, nativeDemDelivery, agreement, listing, seller, answer, chainReadback, ...options }) };
+}
+
+const creates = source => ({ [deliverableAddress(jobId)]: { source, kind: 'report' }, [deliveryEvidenceAddress(jobId)]: { source, kind: 'evidence' } });
+const offered = creates('offered'), retained = creates('retained');
+const cases = [
+  ['absent', {}, offered],
+  ['null', { retainedSignedCreates: null }, offered],
+  ['empty', { retainedSignedCreates: {} }, offered],
+  ['populated', { retainedSignedCreates: retained }, retained],
+];
+// Baseline serialized check(options) outputs in case order (fixture fixed-delivery-phase1.jsonl).
+const bytes = readFileSync(new URL('./fixtures/fixed-delivery-phase1.jsonl', import.meta.url), 'utf8').trimEnd().split('\n');
+for (const [index, [name, options, expected]] of cases.entries()) {
+  test(`fixed delivery retains baseline response bytes with ${name} retainedSignedCreates`, async () => {
+    const { check, projections } = deliveryWorld(listingWith('public'), { offered });
+    const result = await check(options);
+    assert.deepEqual(projections, [expected[deliverableAddress(jobId)], expected[deliveryEvidenceAddress(jobId)]]);
+    assert.equal(JSON.stringify(result), bytes[index]);
+  });
 }
 
 test('an absent deliverable accessModel is public; any other value is returned as declared', () => {

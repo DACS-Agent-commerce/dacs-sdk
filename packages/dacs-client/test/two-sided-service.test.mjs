@@ -156,6 +156,30 @@ test('a held purchase stays open, non-actionable and counted at every unpaid sta
   }
 });
 
+test('an ordinary fixed price skips the two-sided handoff check', async t => {
+  const w = world(t, ':memory:', { single: true });
+  w.seed();
+  w.vetRefusal = 'vet_not_passed';
+  assert.ok((await w.handout()).payload);
+  assert.equal(names(w).includes('step'), false);
+  assert.equal(count(w), 1);
+});
+
+test('retrying the checks cannot extend an unpaid fixed price beyond 30 minutes', async t => {
+  t.mock.method(performance, 'now', () => 0);
+  const w = world(t);
+  const { expiresAt } = w.seed('awaiting_approval');
+  assert.equal(api.PURCHASE_APPROVAL_TTL_MS, 30 * 60 * 1000);
+  w.vetRefusal = 'vet_not_passed';
+  await assert.rejects(w.issue(), refuse('vet_not_passed'));
+  w.time = at + api.PURCHASE_APPROVAL_TTL_MS - 1;
+  assert.equal(w.status().operation.status, 'awaiting_approval');
+  assert.equal(w.get().expiresAt, expiresAt);
+  w.time++;
+  assert.equal(w.status().operation.status, 'expired');
+  assert.equal(count(w), 0);
+});
+
 test('approval expiry frees both places at the earlier deadline unless coordinates exist', async t => {
   t.mock.method(performance, 'now', () => 0);
   for (const end of [at + 50000, at + 1800000]) {

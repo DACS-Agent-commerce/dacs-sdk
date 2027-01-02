@@ -220,6 +220,12 @@ for (const side of ['buyer', 'seller']) {
     const expected = name === 'purchases' ? { ...refusal, message: 'Unknown or changed purchase table "other_work". Nothing was changed.' } : refusal;
     assert.throws(check, expected);
   });
+  if (side === 'buyer') test('buyer starts again over the tables of its price talks and their payments', async t => {
+    const dir = directory(t);
+    cpSync(await save('unpaid'), dir, { recursive: true });
+    for (const name of ['buyer_talks', 'buyer_payments']) edit(paths(dir)[0], db => db.exec('CREATE TABLE IF NOT EXISTS ' + name + ' (job_id TEXT)'));
+    inspectLaterBuyer(dir);
+  });
   test(side + ' admits no unreadable record, missing profile or damaged file set', async t => {
     for (const fault of ['record', 'version', 'missing', 'wal']) {
       const dir = directory(t);

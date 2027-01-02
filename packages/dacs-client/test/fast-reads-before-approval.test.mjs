@@ -16,7 +16,7 @@ registerHooks({
     if (from.endsWith('/evidence/start.js') && name === './releaseBlocks.js')
       return moduleOf('export const RELEASE_BLOCKS = [globalThis.fastReadsFixture.release]');
     if (from.endsWith('/evidence/recordReceipt.js') && name === './stored.js')
-      return moduleOf('export const readStoredWrite = () => ({ state: "stored", block: globalThis.fastReadsFixture.block })');
+      return moduleOf('export const readStoredWrite = () => ({ state: "stored", block: globalThis.fastReadsFixture.block }); export const writeGone = async () => false;');
     if (from.endsWith('/host/two-sided-composition.mjs') && name.endsWith('/sr2-receipts.mjs'))
       return moduleOf('export const createAuthenticatedReceiptReader = () => globalThis.fastReadsFixture.reader');
     return next(name, context);

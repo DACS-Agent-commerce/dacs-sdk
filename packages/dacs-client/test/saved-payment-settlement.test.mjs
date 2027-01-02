@@ -319,6 +319,7 @@ test('the go-ahead sets the time of exactly this payment, and one refused for it
   hold.release();
   await assert.rejects(pending, over);
   assert.equal(w.operation(p).state.protocol.nativePaymentLaneIssued, undefined);
+  assert.equal(w.history(p).some(row => row.type === 'protocol_native_wallet_guard_issued'), false);
   sourceTime = w.clock;
   assert.equal(msLeft(w, request), 0);
   assert.equal((await ask()).hash, p.txHash);

@@ -9,10 +9,8 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 await import('./helpers/wire-client-fixture.mjs');
-const { ageLimits, BASE_REQUIREMENT, contentHash, DEFAULT_AGES, requiredStanding, requirementHash, sha256Hex } = await import('@kynesyslabs/dacs');
-const { admitParticipant, expectParticipant, stillAdmitted } = await import('@kynesyslabs/dacs/ingress/v1');
+const { contentHash, sha256Hex } = await import('@kynesyslabs/dacs');
 const { TESTNET_PROFILE_TP1 } = await import('@kynesyslabs/dacs/wire');
-const { LOCAL } = await import('./fixtures/tp1-authority-reader.mjs');
 const { withTransaction } = await import('../src/dacs/transfer-record.mjs');
 const { installRetainedReadbackStandIns } = await import('./helpers/retained-native-readback-stand-ins.mjs');
 
@@ -20,103 +18,25 @@ const standIns = installRetainedReadbackStandIns();
 const { BOUND_PIN_VERSION, NOW, signPayment } = await import('./helpers/native-payment-relay.mjs');
 const { retainedLaneWorld } = await import('./helpers/retained-native-lane-world-two-sided.mjs');
 const { walletPaymentContent } = await import('./helpers/signed-transfer.mjs');
+const { prepareRetainedOrders, twoSidedHost } = await import('./helpers/retained-two-sided-host.mjs');
 const { paymentResults } = await import('../../../test/kit-client/payment-results.mjs');
-const { bindIssuanceLane } = await import('../src/dacs/purchase-issuance.mjs');
 const { bindPaymentStore } = await import('../src/wallet/payment-time.mjs');
-const { advanceStart } = await import('../../../dist/substrate/evidence/start.js');
-const { bindBuyerPayments } = await import('../src/dacs/wallet-release-reader.mjs');
-const { createOwnListStore, OWN_LIST_TABLE } = await import('../src/host/own-list-store.mjs');
-const { bindHostStop, hostStopSourceOf } = await import('../src/host-stop.mjs');
-const { registerPlanFlightReader, unpaidProofOf } = await import('../src/dacs/protocol-purchases.mjs');
-const client = await import('../src/index.mjs');
 const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
 const { BLOCKS_PURCHASE, purchaseNext } = await import('../src/purchases.mjs');
 
 const CHILD = fileURLToPath(new URL('./fixtures/alternate-payment-child.mjs', import.meta.url));
+// The alternate-payment fixtures predate result activation. The result-proof case installs its own rule.
+const finalResultFrom = 'not-active';
 const verify = (w, p, txHash) => w.service.verifyDeal({ accountId: w.accountId, operationId: p.operationId, ...(txHash ? { txHash } : {}) });
 const status = (w, p) => w.service.status(w.accountId, p.operationId);
 const laneOf = (w) => nativeWalletLaneKey(w.native.source.pins, w.wallet.address);
 const intentOf = (hash) => `devnet/native-transfer/${hash}`;
 const blocksWallet = (w, p) => w.coordinates.unresolvedForSender(w.wallet.address, '', BLOCKS_PURCHASE).some((row) => row.operationId === p.operationId);
 
-// Supply the two-sided host reads around the retained world's real challenge, approval,
-// handoff and guard. No seller calls, proof of payment or release are supplied here.
-function twoSidedHost(w, results, { walletReader = false } = {}) {
-  const { db, accountId, ops, coordinates, verifier, chain } = w;
-  const store = client.createSqlitePurchaseStore(), now = () => w.clock;
-  db.exec(OWN_LIST_TABLE);
-  const list = createOwnListStore({ db, accountId });
-  list.add(w.seller.claim, now());
-  const entries = () => list.read(accountId), pin = entries()[0].pin;
-  const seller = row => ({ jobId: row.terms.protocol.jobId, party: row.terms.seller.claim, role: 'seller' });
-  const unused = () => assert.fail('unexpected vet or closing action');
-  const checks = {
-    provenUnpaid: unpaidProofOf(w.protocol),
-    admission: row => ({ status: stillAdmitted(row.state.protocol.versionAdmission, entries(), pin, seller(row)).ok ? 'ok' : 'ended' }),
-    requiredCredentials: (row, time) => requiredStanding(row.terms.protocol.requirement, null, time),
-    finalResultFrom: 'not-active',
-    proofStart() {
-      const checkpoint = { height: 6, hash: 'c'.repeat(64) };
-      return advanceStart({ chain: { genesisHash: chain.pinnedIdentity }, checkpoint }, [{ number: 6, hash: checkpoint.hash }]);
-    },
-    provePayment: () => ({ state: 'not-checked', reason: 'evidence-unavailable' }),
-    ...results, walletFactsSync: unused, closeUnpaid: unused, closingText: unused,
-  };
-  const stopped = hostStopSourceOf(w.protocol);
-  let clock;
-  const protocol = bindHostStop({ ...w.protocol, vetStep: unused, usePaymentClock(fn) { clock = fn; },
-    refreshCredentials: (row, { signal }) => !signal.aborted && checks.requiredCredentials(row, clock()) === 'current',
-    twoSidedStep: (row, save, { signal }) => store.transaction(db, () => {
-      signal.throwIfAborted();
-      assert.equal(checks.provenUnpaid(row), true);
-      assert.equal(checks.admission(row).status, 'ok');
-      assert.equal(checks.requiredCredentials(row, clock()), 'current');
-      return save();
-    }),
-  }, stopped);
-  registerPlanFlightReader(protocol, w.protocol);
-  let purchaseChecks = checks;
-  if (walletReader) {
-    bindIssuanceLane(protocol, w.native.source, db, false, true);
-    const node = async (message, data, signal) => {
-      const reply = await w.native.source.readRpc('/', { method: 'nodeCall', params: [{ message, data }] }, { signal });
-      return reply?.result === 200 ? reply.response : null;
-    };
-    purchaseChecks = bindBuyerPayments(chain, checks, node, accountId, { chainIdentity: chain.pinnedIdentity, network: chain.network });
-  }
-  const origin = 'https://portal.example.invalid', purpose = 'approve-purchase';
-  w.service = client.createPurchaseService({ db, ops, coordinates, verifier, chain, store, now, stopped, protocol, purchaseChecks,
-    admission: { binding: w.binding, currentLocal: () => ({ ...LOCAL }) },
-    accounts: client.createLocalPurchaseAccount({ db, store, wallet: w.wallet.address, now }),
-    challenges: client.createPurchaseChallenges({ db, store, origin, purpose, ttlMs: 300_000, now }),
-    purposes: { APPROVE_PURCHASE: purpose }, config: { demAmountEncoding: 'os-string', publicOrigin: origin },
-    paymentInclusionMarginMs: 180_000, feeCeilingOs: client.PAID_WRITE_FEE_CEILING_OS });
-  return row => {
-    const party = seller(row), expected = expectParticipant(entries(), pin, party);
-    const admitted = admitParticipant(expected.value, party, now());
-    assert.equal(admitted.ok, true);
-    Object.assign(row.terms.protocol, { partyCheck: 'two-sided', requirement: BASE_REQUIREMENT,
-      requirementHash: requirementHash(BASE_REQUIREMENT), credentialLimits: ageLimits(DEFAULT_AGES) });
-    Object.assign(row.state.protocol, { versionAdmission: admitted.value, recipeSnapshotHash: null, session: 'settle-pending', attempts: [] });
-  };
-}
 
 async function issued(t, name, { twoSided = true } = {}) {
   const w = await retainedLaneWorld(t, standIns, { fileBacked: true, pinVersion: BOUND_PIN_VERSION });
-  const prepare = twoSided && twoSidedHost(w);
-  // Complete the seeded order before approval so the signed challenge, approval,
-  // handoff commitment and guard all refer to the same stored terms.
-  const seed = w.seedCommitted;
-  w.seedCommitted = async (...args) => {
-    const purchase = await seed(...args);
-    const row = w.ops.get(w.accountId, purchase.operationId);
-    row.terms.protocol.wireProfile.modules = TESTNET_PROFILE_TP1.tuple;
-    row.terms.protocol.wireProfile.recordWrites = 'before-agreement/v1';
-    if (twoSided) prepare(row);
-    w.db.prepare('UPDATE operations SET terms = ?, terms_hash = ?, state = ? WHERE id = ?')
-      .run(JSON.stringify(row.terms), contentHash(row.terms), JSON.stringify(row.state), row.id);
-    return purchase;
-  };
+  prepareRetainedOrders(w, twoSided, { finalResultFrom });
   const p = await w.issue(name);
   const handoff = w.ops.history(p.operationId).find(event => event.type === 'payment_handoff');
   assert.equal(Object.hasOwn(handoff.data, 'proofStart'), twoSided);
@@ -175,6 +95,7 @@ function killAfterVerify(w, p, txHash, nodeAnswer) {
     operationId: p.operationId,
     txHash,
     nodeAnswer,
+    finalResultFrom,
     chainNonce: p.expectedNonce,
     killAfter: true,
   })], { encoding: 'utf8', env: { ...process.env, NODE_TEST_CONTEXT: '' } });
@@ -339,6 +260,35 @@ test('reported hash never signed by the wallet is refused as hash_conflict, and 
   assert.equal(s.alternatePayment.txHash, alt.hash);
   assert.match(s.next, new RegExp(approved.hash));
   assert.match(s.next, new RegExp(alt.hash));
+  assert.equal(w.sends(), 0);
+});
+
+test('both payments without a proof: the node-only reason stands beside both hashes, and the time of the check is saved', async (t) => {
+  const { w, p } = await issued(t, 'TEST-both-land-node-only');
+  const alt = variantTx(w, p, { from: w.seller.address, sign: w.seller.signHex });
+  const approved = await signPayment(w, p);
+  w.chainNonce = p.expectedNonce;
+  w.node.answer(alt.hash, nodeAnswerFor(w, p, alt.hash, alt.tx.content, { signature: alt.tx.signature }));
+  assert.equal((await verify(w, p, alt.hash)).operation.status, 'payment_uncertain');
+
+  await putIntent(w, approved, 'observed');
+  w.node.set(p, { hash: approved.hash, mode: 'executed', content: approved.tx.content, signature: approved.tx.signature });
+  w.node.answer(approved.hash, nodeAnswerFor(w, p, approved.hash, approved.tx.content, { signature: approved.tx.signature }));
+  const { operation, verification } = await verify(w, p, approved.hash);
+  assert.equal(operation.status, 'settled_verified');
+  assert.equal(verification.outcome, 'not-proven');
+  assert.match(verification.reason, /^One node has shown your payment\. This program hasn't found it in the signed blocks yet\./);
+  assert.match(verification.reason, /Don't pay again\.$/);
+  assert.deepEqual([verification.bothPaymentsLanded, verification.approvedTxHash, verification.alternatePayment.txHash],
+    [true, approved.hash, alt.hash]);
+
+  await w.restart();
+  const saved = w.coordinates.get(p.operationId), shown = status(w, p);
+  assert.equal(saved.reportedTxHash, approved.hash);
+  assert.equal(saved.verifiedAt, new Date(NOW).toISOString());
+  assert.equal(verification.verifiedAt, saved.verifiedAt);
+  assert.equal(shown.bothPaymentsLanded, true);
+  assert.equal(shown.protocol.next, verification.reason);
   assert.equal(w.sends(), 0);
 });
 

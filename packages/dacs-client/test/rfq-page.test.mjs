@@ -12,7 +12,7 @@ import { bootstrapOutcomeOf } from '../src/dacs/bootstrap-outcome.mjs';
 import { PAYMENT_START_MIN_LEFT_MS } from '../src/dacs/protocol-purchases.mjs';
 import { PAYMENT_SIGN_MIN_LEFT_MS } from '../src/wallet/approval-hold.mjs';
 import { SellerRefusedError, SellerUnavailableError } from '../src/dacs/seller-http.mjs';
-import { createDemosSr2WalletBridge, readClaimedAgreementCreate } from '../src/dacs/demos-sr2-wallet-bridge.mjs';
+import { createDemosSr2WalletBridge, createPathOf, readClaimedAgreementCreate } from '../src/dacs/demos-sr2-wallet-bridge.mjs';
 import { createDevnetAgreementTransport, DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_PROFILE } from '../src/wallet/devnet-native-transport.mjs';
 import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
 import * as host from '../../dacs-seller/src/dacs/dem-delivery-context-consumer.mjs';
@@ -507,30 +507,52 @@ test('Page and planned reader use the same local final and retained Vet referenc
   assert.doesNotMatch(JSON.stringify(failed), /private-marker/);
 });
 
+const privatePriceMessage = 'This record is marked as part of a price discussion. This attempt did not write it to the public network. Check the purchase status.';
+
 test('Page Agreements remain private at the storage bridge', async () => {
   const { agreement } = await fixture();
   await assert.rejects(readClaimedAgreementCreate({}, { artifactKind: 'Agreement', artifact: agreement }, {}),
-    { code: 'invalid', message: 'explicit Agreement kind and exact normative job address are required' });
+    { code: 'invalid', message: privatePriceMessage });
 });
 
-test('Range Agreement CREATE stops before the bridge requests a write', async () => {
+test('Range Agreement CREATE stops before the bridge requests a write', async t => {
   const { agreement } = await fixture();
   const { pins } = JSON.parse(readFileSync(new URL('./fixtures/sr2-public-creates.json', import.meta.url)));
   const { network, endpoint, transportAuthority } = pins;
   const context = { network, endpoint, transportAuthority, connectionId: 'TEST-page' };
   let calls = 0;
   const unexpected = () => { calls++; assert.fail('Unexpected write or network request'); };
-  const journal = { get: async () => null, put: unexpected, entries: async () => [], withWalletLock: (_, work) => work() };
+  const sign = t.mock.fn(unexpected), access = t.mock.fn(unexpected), transport = t.mock.fn(unexpected);
+  const journal = { get: access, put: access, entries: access, withWalletLock: access };
   const sourceCapability = createDevnetAgreementTransport({
-    boundary: readOnlyBoundary, expected: pins, now: () => generated, fetchImpl: unexpected, journal,
+    boundary: readOnlyBoundary, expected: pins, now: () => generated, fetchImpl: transport, journal,
     transportOwner: { getContext: () => context, acquireConnectionFence: () => ({ context, release() {} }) },
   });
   try {
-    const bridge = createDemosSr2WalletBridge({ network, rpcUrl: endpoint, journal, sourceCapability, now: () => generated,
-      fetchImpl: unexpected, walletFactory: () => ({ request: unexpected, getPublicAccount: () => ({ address: wallet }),
+    const config = { network, rpcUrl: endpoint, journal, sourceCapability, now: () => generated };
+    const bridge = createDemosSr2WalletBridge({ ...config, signer: { claim: buyer, sign },
+      fetchImpl: transport, walletFactory: () => ({ request: sign, getPublicAccount: () => ({ address: wallet }),
         getWriteProfile: () => ({ profile: DEVNET_AGREEMENT_PROFILE, network, transactionKinds: [DEVNET_AGREEMENT_KIND] }) }) });
     await assert.rejects(bridge.anchor({ artifactKind: 'Agreement', artifact: agreement, writer: buyer, logicalAddress: 'dacs3:agreement:' + jobId }),
-      { code: 'invalid', message: 'explicit Agreement kind and exact normative job address are required' });
+      { code: 'invalid', message: privatePriceMessage });
+    const typed = { ...agreement, artifactType: 'Agreement' };
+    for (const record of [
+      { artifact: typed },
+      { artifact: agreement, artifactKind: 'SettlementEvidence' },
+      { artifact: typed, artifactKind: 'Deliverable' },
+    ]) {
+      const input = { ...record, writer: buyer, logicalAddress: 'dacs3:agreement:' + jobId };
+      // A record sent as settlement evidence is refused for its form, before its content is read.
+      const refusal = { code: 'invalid', message: record.artifactKind === 'SettlementEvidence' ? 'SettlementEvidence must be a stable signed record' : privatePriceMessage };
+      await assert.rejects(readClaimedAgreementCreate(config, input, {}), refusal);
+      await assert.rejects(bridge.anchor(input), refusal);
+      await assert.rejects(bridge.resume(input), refusal);
+      await assert.rejects(createPathOf(bridge).observe('plan', input), refusal);
+      await assert.rejects(bridge.retireDenied(input), refusal);
+      assert.equal(sign.mock.callCount(), 0);
+      assert.equal(access.mock.callCount(), 0);
+      assert.equal(transport.mock.callCount(), 0);
+    }
     assert.equal(calls, 0);
   } finally { await sourceCapability.close(); }
 });

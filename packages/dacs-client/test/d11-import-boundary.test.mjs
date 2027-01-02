@@ -22,6 +22,12 @@ test('buyer modules avoid seller state, portal, wallet seams and eager SQLite', 
  await import(${JSON.stringify(new URL('../src/wallet/devnet-native-transport.mjs',import.meta.url).href)});
  await assert.rejects(import(${JSON.stringify(new URL('../src/seams/wallet-actions-not-wired.mjs',import.meta.url).href)}), /forbidden buyer dependency/);`);
 });
+test('the session end checks of every purchase load without the wallet transport', () => {
+ fresh(`import {registerHooks} from 'node:module';
+ registerHooks({resolve(specifier,context,next){const result=next(specifier,context);
+ if(/devnet-native-transport\\.mjs/.test(result.url))throw Error('forbidden wallet transport '+result.url);return result;}});
+ await import(${JSON.stringify(new URL('../src/dacs/seller-session-lifecycle.mjs',import.meta.url).href)});`);
+});
 test('served provider loads as a standalone data module', async () => {
  const source=readFileSync(new URL('../src/public/portal/embedded-wallet/sdk-provider.mjs',import.meta.url),'utf8');
  const served=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));

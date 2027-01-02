@@ -9,7 +9,7 @@ const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld } = await import('../helpers/retained-native-lane-world-two-sided.mjs');
 const { BOUND_PIN_VERSION } = await import('../helpers/native-payment-relay.mjs');
 
-const { directory, wallet, seller, operationId, txHash, nodeAnswer, chainNonce, killAfter } = JSON.parse(process.argv[2]);
+const { directory, wallet, seller, operationId, txHash, nodeAnswer, finalResultFrom, chainNonce, killAfter } = JSON.parse(process.argv[2]);
 const world = await retainedLaneWorld(
   { after: () => {} },
   standIns,
@@ -20,6 +20,6 @@ world.chainNonce = chainNonce;
 withTransaction(nodeAnswer.observation, nodeAnswer.body);
 world.node.answer(txHash, nodeAnswer);
 // Reopen with the same result policy as the parent that issued this handoff.
-const service = world.serviceWith(world.protocol, { purchaseChecks: { finalResultFrom: 'not-active' } });
+const service = world.serviceWith(world.protocol, { purchaseChecks: { finalResultFrom } });
 await service.verifyDeal({ accountId: world.accountId, operationId, txHash });
 if (killAfter) process.kill(process.pid, 'SIGKILL');

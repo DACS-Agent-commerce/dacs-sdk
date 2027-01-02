@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { sent, world } from './helpers/rfq-payment-world.mjs';
+import { PAGE, lane, cancel, CANCELLED, report, handed, pageWallet } from './helpers/rfq-page-wallet.mjs';
+
+test('After a guarded decline and cancellation the same price and number need a new approval and pay once', async t => {
+  const first = await world(t), { w, proof, request } = await handed(first);
+  await lane(first, w);
+  first.s.preview = false;
+  await assert.rejects(pageWallet(first, w, request, { guard: false }), { code: 'paid_send_declined' });
+  await report(first, w, { walletError: 'closed', walletErrorCode: 'user_rejected' });
+  assert.equal((await cancel(first, w)).cancelled, true);
+  assert.deepEqual(await w.step('recover'), CANCELLED);
+  assert.deepEqual(sent(first), [0, 0, 0]);
+  const next = await w.agreeAgain('01M5YKPJG0248H248H248H248J'), second = await next.open(PAGE);
+  const fresh = await second.approved();
+  assert.notEqual(fresh.challengeId, proof.challengeId);
+  assert.notEqual(fresh.approvalHash, proof.approvalHash);
+  assert.equal((await second.step('pay', proof)).ok, false);
+  assert.equal(second.coords(), null);
+  const paid = await second.step('pay', fresh);
+  assert.equal(paid.value?.stage, 'handed', JSON.stringify(paid));
+  const terms = ({ from, to, nonce, amount }) => [from, to, nonce, amount];
+  assert.deepEqual(terms(paid.value.request.payload.content), terms(request.payload.content));
+  const answer = await pageWallet(next, second, paid.value.request);
+  assert.equal(answer.success, true, JSON.stringify(answer.error));
+  assert.deepEqual(sent(next), [1, 1, 1]);
+  const txHash = next.node.broadcasts[0].hash;
+  assert.equal((await report(next, second, { txHash })).operation.status, 'settled_verified');
+  assert.equal(second.ops.get(first.accountId, first.operationId).status, 'cancelled');
+  assert.deepEqual(sent(next), [1, 1, 1]);
+});

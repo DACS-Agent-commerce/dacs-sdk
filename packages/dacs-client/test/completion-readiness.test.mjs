@@ -301,6 +301,7 @@ test('a different SDK Standard pin refuses profile admission', async () => {
   const relocated = changed
     .replace("from '@kynesyslabs/dacs'", `from '${import.meta.resolve('@kynesyslabs/dacs')}'`)
     .replace("from '@kynesyslabs/dacs/ingress/v1'", `from '${import.meta.resolve('@kynesyslabs/dacs/ingress/v1')}'`)
+    .replace("from './purchase-protocol.mjs'", `from '${new URL('../src/dacs/purchase-protocol.mjs', import.meta.url).href}'`)
     .replace("from '../signatures.mjs'", `from '${new URL('../src/signatures.mjs', import.meta.url).href}'`);
   assert.notEqual(relocated, changed);
   const folder = mkdtempSync(join(tmpdir(), 'completion-readiness-pin-'));

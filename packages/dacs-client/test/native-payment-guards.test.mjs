@@ -23,7 +23,7 @@ async function payment(t, extra = {}) {
   return { w, tx, transfer, reads, lane: nativeWalletLaneKey(PINS, w.address), binding: await w.bind() };
 }
 
-test('an answer for a different pass cannot clear an unanswered dispatch of this transfer', async t => {
+test('an answer for a different pass cannot clear an unanswered dispatch of a saved two-sided transfer', async t => {
   const state = await payment(t), { w, tx, transfer, lane, binding } = state;
   await bindHandoff(t, state, true);
   const bytes = Buffer.from(JSON.stringify(tx)), artifactHash = createHash('sha256').update(bytes).digest('hex');
@@ -35,6 +35,8 @@ test('an answer for a different pass cannot clear an unanswered dispatch of this
   const held = await w.transport().cancelNativeTransfer({ address: w.address, operationId: record.operationId, payload: tx,
     unissued: () => assert.fail('an open dispatch prevents cancellation before any proof request') });
   assert.deepEqual(held, { cancelled: false, claimed: 'dispatch-started' });
+  // Asked directly, the named lease is refused without setting a payment clock.
+  await assert.rejects(w.transport().binding({ phase: 'signature', address: w.address, binding, transfer }), { code: 'outcome_unknown' });
   await assert.rejects(w.signature(binding, w.address, transfer), { code: 'outcome_unknown' });
   // The refused named lease set the payment clock, which refuses an unnamed lease earlier. Without it the confirmation's own check is reached.
   clearPaymentTime(w.journal(), w.address, transfer.payloadDigest);
@@ -86,10 +88,11 @@ async function bindHandoff(t, { w, tx }, twoSided) {
   const { operation } = ops.createIdempotent({ accountId: 'local', kind: 'purchase', request: {}, idempotencyKey: 'payment-guard-1', status: 'approved',
     terms, termsHash: contentHash(terms), state: { protocol: { stage: 'seller-committed' } }, jobId, expiresAt: new Date(nowMs + 3600_000).toISOString() });
   savePaymentApproval(db, operation, nowMs);
-  const { payloadHash } = coordinates.save({ operationId: operation.id, kind: 'dem-transfer', network: 'testnet', from: tx.content.from, nonceFence: tx.content.nonce - 1,
+  const { nonceFence, expectedNonce, payloadHash } = coordinates.save({ operationId: operation.id, kind: 'dem-transfer', network: 'testnet', from: tx.content.from, nonceFence: tx.content.nonce - 1,
     expectedNonce: tx.content.nonce, target: tx.content.to, amountOs: String(tx.content.amount), payload: { content: tx.content } });
-  ops.transition(operation.id, 'approved', 'payment_handoff', { data: twoSided
-    ? { expectedNonce: tx.content.nonce, nonceFence: tx.content.nonce - 1, payloadHash, proofStart: checkpoint(0) } : {} });
+  ops.transition(operation.id, 'approved', 'payment_handoff', {
+    data: { nonceFence, expectedNonce, payloadHash, ...(twoSided ? { proofStart: checkpoint(0) } : {}) },
+  });
   bindPaymentLane({}, w.transport(), db);
 }
 

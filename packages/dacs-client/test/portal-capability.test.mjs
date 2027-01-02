@@ -428,7 +428,9 @@ test('a late first report holds its hash through an unavailable read and refuses
   w.coordinates.save({ operationId, kind: 'native-dem-transfer', network: 'testnet', from: WALLET,
     nonceFence: 6, expectedNonce: 7, target: WALLET, amountOs: '2500000000', payload: {} });
   w.clock(Date.parse(LIFETIME));
+  const readsBefore = w.calls.coordinates;
   const result = await w.purchases().reportWalletResult({ ...request, txHash: HASH });
+  assert.equal(w.calls.coordinates - readsBefore, 4, 'a fixed price makes no read for a talked one');
   assert.equal(result.operation.status, 'broadcast_reported');
   assert.equal(result.verification.outcome, 'chain_unavailable');
   await assert.rejects(w.purchases().reportWalletResult({ ...request, txHash: 'f'.repeat(64) }), { code: 'hash_conflict' });

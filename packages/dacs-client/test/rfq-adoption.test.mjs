@@ -11,7 +11,7 @@ const { DACS_SELLER_HTTP_PATHS: paths, wireOperationId, wireOperationBinding } =
 const { AGREEMENT_CONTEXT_SOURCE, RFQ_CHALLENGE_SCOPE_KEYS, RFQ_WIRE_SCOPE_KEYS, WIRE_SCOPE_KEYS, agreementChallengeScope,
   agreementContextScope, captureAuthenticatedAgreementContextAnswer, contextWireScope, resolveAgreementContext } = await import('../src/dacs/agreement-context-consumer.mjs');
 const { createAgreementContextResolver } = await import('../src/dacs/agreement-context-resolver.mjs');
-const { FIXTURE_PROFILE: profile } = await import('../../dacs-seller/test/helpers/wire-authority-fixture.mjs');
+const { FIXTURE_PROFILE: profile, PUBLIC_PROFILE } = await import('../../dacs-seller/test/helpers/wire-authority-fixture.mjs');
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 
 const entry = '/dacs/v1/negotiations/entry';
@@ -21,7 +21,7 @@ const ports = {
   './seller-saved-request.mjs': 'export const savedRequestFor = () => null;',
   './seller-transport-auth.mjs': 'import { sellerStoreInternals as real } from ' + JSON.stringify('__AUTH__') + '; export const sellerStoreInternals = s => { try { return real(s); } catch { return { buyerAdmission: null }; } };',
   '@kynesyslabs/dacs/wire': 'export const inspectWireOperation = journal => journal.view; export const admitPreAgreementRequest = (_, { rawBody }) => ({ body: JSON.parse(rawBody), delegationExpiresAt: null });',
-  '@kynesyslabs/dacs/ingress/v1': 'export const signingBytesFor = () => ({ ok: true, value: { bytes: [] } });',
+  '@kynesyslabs/dacs/ingress/v1': 'export const signingBytesFor = (record) => ({ ok: true, value: { bytes: [], record } });',
   './listing.mjs': 'export const verifyComponent = () => true;',
   './demos-claims.mjs': 'export const isCanonicalEd25519Signature = () => true;',
 };
@@ -55,6 +55,8 @@ hook.deregister();
 
 const time = 1793102400000, now = () => time, jobId = '01M5YKPJG0248H248H248H248H';
 const buyer = 'did:demos:agent:' + 'cd'.repeat(32), seller = 'did:demos:agent:' + 'ab'.repeat(32);
+// A store bound to a range keeps the end of its Listing.
+const endOf = kind => kind === 'rfq' ? { notAfter: time + 86400000 } : {};
 const wallet = '0x' + 'cd'.repeat(32), payee = '0x' + 'ab'.repeat(32);
 const rail = { railId: 'demos-native:DEM', railVersion: 1 };
 const price = { amount: '2', currency: 'DEM' };
@@ -68,7 +70,7 @@ const buyerBundle = { ...identity(buyer), sessionNonce: 'trial' };
 const buyerBundleHash = identityBundleHash(buyerBundle);
 const vet = (party, signer) => ({ anchor: { kind: 'storage-program', locator: compositeVerificationAddress(jobId, party) }, signer, contentHash: digest(party) });
 
-function fixture(kind = 'rfq') {
+function fixture(kind = 'rfq', wireProfile = profile) {
   const rfq = kind === 'rfq';
   const listing = {
     dacsVersion: '1', listingId: 'report', listingVersion: 1,
@@ -92,7 +94,7 @@ function fixture(kind = 'rfq') {
     buyer: { identityBundle: buyerBundle, vetRecordRef: vet(buyer, seller) }, seller: { identityBundle: listing.seller.identity, vetRecordRef: vet(seller, buyer) },
     payoutBindings: [{ railId: rail.railId, phaseIndex: 2, payeeAddress: payee }], ...(rfq ? {} : { generatedAt: time }) };
   const answer = { disposition: 'present', value: { scope, input } };
-  const payload = (path, value) => ({ path, jobId, buyer, seller, listingPin: pin, agreementHash: digest(value), expiresAt: time + 5000, profile });
+  const payload = (path, value) => ({ path, jobId, buyer, seller, listingPin: pin, agreementHash: digest(value), expiresAt: time + 5000, profile: wireProfile });
   return { listing, pin, options, challenge, scope, answer, payload };
 }
 
@@ -171,8 +173,9 @@ test('Scope requires pinned terms, an exact echo and the matching party and paym
 function request(f, challenge = false, scope = challenge ? f.challenge : f.scope) {
   const path = challenge ? paths.contextChallenge : paths.context;
   const body = challenge ? { scope } : { scope, buyerIdentityBundle: buyerBundle };
-  const header = { ...f.payload(path, scope), version: '1', kind: 'request', method: 'POST', bodyHash: digest(body), nonce: 'A'.repeat(22) };
-  return { path, header, body, rawBody: Buffer.from(canonicalize(body)), method: 'POST' };
+  const header = { ...f.payload(path, scope), version: '1', kind: 'request', method: 'POST',
+    nonce: Buffer.alloc(18, challenge ? 1 : 2).toString('base64url'), bodyHash: digest(body) };
+  return { path, header, body, rawBody: Buffer.from(canonicalize(body)), method: header.method };
 }
 
 test('Scope validates each pinned challenge and context before issue', async () => {
@@ -286,7 +289,7 @@ async function sessionModules(kind) {
       }
       if (session && specifier === './listing.mjs') {
         source = 'export { contextSupport as purchaseSupport } from ' + JSON.stringify(next('./seller-context-route.mjs', context).url)
-          + '; export const verifyComponent = () => true;';
+          + '; export { normalizeDemAmount } from ' + JSON.stringify(next(specifier, context).url) + '; export const verifyComponent = () => true;';
       }
       if (session && specifier === './seller-session-answer.mjs') {
         source = 'export const completeSessionAnswer = ({ internals, requestId }) => internals.finish(requestId);';
@@ -308,8 +311,8 @@ async function sessionModules(kind) {
 async function beginSession(t, kind) {
   const { createDelegatedSessionRoutes, sellerSessionStore, sellerCapabilityStore } = await sessionModules(kind);
   const f = fixture(kind), transport = storeFile(t, true)(), lease = {};
-  transport.bind({ seller, kind, listingPin: f.pin });
-  const { db, transaction } = sellerStoreInternals(transport);
+  transport.bind({ seller, kind, listingPin: f.pin, ...endOf(kind) });
+  const { db, transaction, range } = sellerStoreInternals(transport);
   const claim = 'did:demos:agent:' + 'ef'.repeat(32), expiresAt = time + 3600000;
   let at = time;
   const session = { buyer, seller, listingPin: f.pin, jobId, contextScopeHash: digest(f.challenge), agreementHash: null, route: paths.context, expiresAt };
@@ -320,7 +323,7 @@ async function beginSession(t, kind) {
       return row && { ...row, scope: session };
     },
   };
-  const internals = { ...tx, now: () => at, registerSchema: (_, sql) => db.exec(sql), transaction: work => transaction(() => work(tx)),
+  const internals = { ...tx, range, now: () => at, registerSchema: (_, sql) => db.exec(sql), transaction: work => transaction(() => work(tx)),
     seal: bytes => ({ ciphertext: Buffer.from(bytes), nonce: Buffer.alloc(1) }), open: row => Buffer.from(row.ciphertext),
     finish(requestId) {
       const { revision } = store.readAnswerRow({ seller, requestId, lease });
@@ -333,7 +336,7 @@ async function beginSession(t, kind) {
       .run(jobId, buyer, seller, canonicalize(f.pin), claim, expiresAt);
     return { claim };
   } };
-  const { handlers } = createDelegatedSessionRoutes({ listing: f.listing, store, sessions, internals, capabilityStore, wire: { store: transport, stopped: () => false },
+  const { handlers } = createDelegatedSessionRoutes({ listing: f.listing, store, sessions, internals, capabilityStore, wire: { store: transport, range, stopped: () => false },
     publicEndpoint: f.listing.seller.publicEndpoint, hostLease: lease, now: internals.now, maxStartsPerHour: 10,
     context: { orderRefusal: null } }); // as the host on a deployment with a proven window
   const send = (route, body) => handlers['/dacs/v1/sessions/' + route]({ body, rawBody: Buffer.from(canonicalize(body)), signal: new AbortController().signal });
@@ -385,8 +388,10 @@ test('Session begin and command creation bind each pinned challenge and require 
 });
 
 function host(t, kind, { missing = false, expiresAt = time + 1, storeKind = kind, reserve, clock = now, newOrdersUntil, stopped = () => false, acceptedAt } = {}) {
-  const f = fixture(kind), store = storeFile(t)(), calls = [];
-  store.bind({ seller, listingPin: f.pin, kind: storeKind });
+  // The released TP-1 request signs five fields. Participant admission still carries the module tuple.
+  const profile = PUBLIC_PROFILE.revision === 'TP-1' ? PUBLIC_PROFILE : { ...PUBLIC_PROFILE, modules: SELLER_PROFILE.documentVersions };
+  const f = fixture(kind, profile), store = storeFile(t)(), calls = [];
+  store.bind({ seller, listingPin: f.pin, kind: storeKind, ...endOf(storeKind) });
   let row = null, reservation = null;
   const ledger = {
     retained: () => row ? { state: 'accepted', nonce: 'trial', presentationHash: row.presentationHash, accepted: row.accepted } : { nonce: 'trial', expiresAt },
@@ -549,10 +554,10 @@ function accounting(open, f) {
 
 test('A reopened store retains the purchase kind and requires its bound final readers', async t => {
   for (const kind of ['rfq', 'fixed']) {
-    const f = fixture(kind), reopen = storeFile(t), binding = { seller, listingPin: f.pin, kind };
+    const f = fixture(kind), reopen = storeFile(t), binding = { seller, listingPin: f.pin, kind, ...endOf(kind) };
     reopen().bind(binding);
     const store = reopen(), charge = accounting(() => store, f);
-    assert.throws(() => store.bind({ ...binding, kind: kind === 'rfq' ? 'fixed' : 'rfq' }), /another seller, Listing or schema/);
+    assert.throws(() => store.bind({ ...binding, ...endOf('rfq'), kind: kind === 'rfq' ? 'fixed' : 'rfq' }), /another seller, Listing or schema/);
     if (kind === 'rfq') {
       await assert.rejects(charge(paths.proposals, digest('proposal')), { code: 'peer_unknown_job' });
       await assert.rejects(charge(paths.commitments, digest('final')), { code: 'peer_unknown_job' });
@@ -569,7 +574,7 @@ test('Scope counts entry against settled context and creates the job for the exa
   const draft = { jobId, listingRef: f.pin, derivedFromPattern: 'rfq', parties };
   const signatures = [buyer, seller].map((party, index) => ({ party, algorithm: 'ed25519', value: Buffer.alloc(64, index + 1).toString('base64url') }));
   const final = { ...draft, signatures }, hash = contentHash(final);
-  const binding = { seller, listingPin: f.pin, kind: 'rfq', transportAgreementOf: id => id === jobId ? retained : null,
+  const binding = { seller, listingPin: f.pin, kind: 'rfq', ...endOf('rfq'), transportAgreementOf: id => id === jobId ? retained : null,
     boundAgreementHashOf: id => id === jobId ? bound : null };
   store.bind(binding);
   const { db, transaction, keepPurchaseProfileWithin } = sellerStoreInternals(store);

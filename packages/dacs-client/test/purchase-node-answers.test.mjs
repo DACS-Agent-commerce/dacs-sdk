@@ -183,16 +183,37 @@ test('a settlement saved without its block stays paid after a restart, whatever 
   assert.equal(w.rows(), rows);
 });
 
+function otherTransferAtSlot(world, operation, blockNumber) {
+  const { from, expectedNonce } = world.coordinates.get(operation.id);
+  Object.assign(world.chain, { getAddressNonce: async () => expectedNonce, findTransferAtNonce: async () => ({ status: 'found', hash: B }),
+    observeTransfer: async () => ({ status: 'included', txHash: B, payer: from, payee: OTHER, amountOs: '5', blockNumber: BLOCK }),
+    getTransaction: async () => ({ hash: B, status: 'confirmed', ...(blockNumber === undefined ? {} : { blockNumber }), content: { from, from_ed25519_address: from, nonce: expectedNonce } }) });
+}
+
+for (const missing of ['profile', 'nativePayment']) {
+  test(`A negotiated handoff with incomplete terms stays held at a used slot without ${missing}`, async t => {
+    setPurchaseAdmission('testnet-tp1');
+    t.after(() => setPurchaseAdmission('held'));
+    const world = await compositionWorld(t, { nonceSlotProof: 'account' });
+    const { operation } = world.seed({ status: 'payment_handoff', key: 'TEST-range', handoff: true,
+      protocolTerms: { ...world.nativeTerms, substrate: 'source-pinned-native-rfq' },
+      state: { protocol: { listing: { pricing: { kind: 'negotiable' } } } } });
+    world.db.prepare('UPDATE operations SET terms = json_remove(terms, ?) WHERE id = ?').run(`$.protocol.${missing}`, operation.id);
+    otherTransferAtSlot(world, operation, BLOCK);
+    const before = world.rows();
+    const result = await world.service.cancel({ accountId: operation.accountId, operationId: operation.id });
+    assert.deepEqual([result.cancelled, result.operation.status], [false, 'payment_handoff']);
+    assert.equal(world.rows(), before);
+  });
+}
+
 // Another confirmed transaction at the reserved number ends no purchase, also where the network counts one number per account.
 for (const [label, blockNumber] of [['the observed block', BLOCK], ['another block', 9], ['no block', undefined]]) {
   test(`cancel keeps a purchase whose number is held by a transaction with ${label} in its body`, async (t) => {
     setPurchaseAdmission('testnet-tp1');
     t.after(() => setPurchaseAdmission('held'));
     const world = await compositionWorld(t, { nonceSlotProof: 'account' }), { operation } = world.seed({ status: 'payment_handoff', key: 'TEST-cancel', handoff: true });
-    const { from, expectedNonce } = world.coordinates.get(operation.id);
-    Object.assign(world.chain, { getAddressNonce: async () => expectedNonce, findTransferAtNonce: async () => ({ status: 'found', hash: B }),
-      observeTransfer: async () => ({ status: 'included', txHash: B, payer: from, payee: OTHER, amountOs: '5', blockNumber: BLOCK }),
-      getTransaction: async () => ({ hash: B, status: 'confirmed', ...(blockNumber === undefined ? {} : { blockNumber }), content: { from, from_ed25519_address: from, nonce: expectedNonce } }) });
+    otherTransferAtSlot(world, operation, blockNumber);
     const result = await world.service.cancel({ accountId: operation.accountId, operationId: operation.id });
     assert.deepEqual([result.cancelled, result.operation.status], [false, 'payment_uncertain']);
   });

@@ -33,7 +33,8 @@ export async function saveBuyer(root, stages, wireProfile = FIXTURE_PROFILE) {
     for (const stage of stages) {
       const jobId = generateCanonicalJobId();
       const terms = { domain, network: domain.network, buyer: { accountId, wallet }, seller: { payee: target, claim: seller.claim },
-        price: { amountOs: '1' }, protocol: { jobId, wireProfile } };
+        // Every release saved an ordinary order with this kind.
+        price: { amountOs: '1' }, protocol: { jobId, wireProfile, substrate: 'source-pinned-native-fixed-price-demo; finality-held' } };
       const protocol = { stage: 'identity', paymentRequest: 'no payment request yet' };
       const { operation: { id } } = ops.createIdempotent({ accountId, kind: 'purchase', status: 'agreement_pending',
         idempotencyKey: jobId, request: { jobId }, jobId, terms, termsHash: contentHash(terms), state: { protocol },

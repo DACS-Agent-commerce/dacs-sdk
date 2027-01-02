@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { payOnce } from './helpers/ordinary-payment.mjs';
+import { offerPayment, payOnce } from './helpers/ordinary-payment.mjs';
 import { ordersForReview } from './helpers/order-review.mjs';
 import { agreementCreateWorld } from './helpers/agreement-create-world.mjs';
 
@@ -44,4 +44,29 @@ test('ordinary Pay after wallet CREATE and restart survives an unreadable journa
   assert.equal((await w.planOf(next)).stage, 'verified');
   assert.equal(w.row(id).status, 'settled_verified');
   assert.deepEqual([w.wallet.requests, w.node.broadcasts, transfers.length], [2, 2, 1]);
+});
+
+test('A fixed-price cancellation still gives the original refusal, text and rows', async t => {
+  const w = agreementCreateWorld(t), id = w.purchase();
+  await w.submit(id);
+  w.reopen();
+  await w.submit(id);
+  const nonce = w.node.nonce + 1;
+  let records;
+  w.protocol.nativePaymentTermsCancelled = async (_, payload) => {
+    assert.equal(payload.content.nonce, nonce);
+    records = await w.journal.entries();
+    return true;
+  };
+  const { offer } = await offerPayment(w, id);
+  assert.deepEqual(offer, {
+    operation: w.row(id), payload: null, refused: 'payment_terms_cancelled',
+    refusal: "This payment would carry the same terms as a cancelled purchase's payment (this wallet, its nonce, the payee and the amount), so it was not offered to your wallet for signing and nothing was sent. Cancel this purchase (cancel_wallet_handoff) and prepare it again: the new purchase pays at a new nonce.",
+  });
+  assert.equal(offer.operation.status, 'approved');
+  assert.equal(w.coordinates.get(id), null);
+  assert.deepEqual(w.ops.history(id).filter(e => e.type === 'handoff_refused').map(e => e.data),
+    [{ reason: 'payment_terms_cancelled', expectedNonce: nonce }]);
+  assert.deepEqual(await w.journal.entries(), records);
+  assert.deepEqual([w.wallet.requests, w.node.broadcasts], [1, 1]);
 });

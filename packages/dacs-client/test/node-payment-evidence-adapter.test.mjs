@@ -22,6 +22,7 @@ const { rpcEnvelope, storageWriteConfirmationMatches } = await import('../src/de
 const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
 const { loadNodeDemos } = await import('../src/wallet/node-demos-loading.mjs');
 const { createSignerReservations, signerReservationKey } = await import('../src/wallet/signer-reservation.mjs');
+const { passContext, runInPassContext } = await import('../src/wallet/pass-context.mjs');
 const { spawnJournalChild } = await import('./helpers/journal-child-process.mjs');
 
 // The kit journal refuses every send while the kit's operation guard is off. This test-only loader hook admits it in this process, so it is
@@ -751,6 +752,28 @@ test("a native write's readback leaves a live holder's signer reservation lock a
   assert.deepEqual(await recordOf(w), recordBefore, 'the reservation record is unchanged');
   await holder.request('release', { key });
   assert.deepEqual((await held).result, { released: key }, 'the holder released its own lock');
+});
+
+test("only for a talked price can a write that holds the signer's reservation lock for its own send read an earlier write back", async t => {
+  const w = await adapterWorld(t), key = signerReservationKey(TP1_APPROVED_IDENTITY_RECORD, signerOf(w));
+  const sent = await inPass(w, () => w.send());
+  assert.equal(sent.success, true, JSON.stringify(sent));
+  await w.journal().withWalletLock(key, async () => {
+    const before = lockRows(w);
+    assert.deepEqual(before.map(lock => [lock.key, lock.holder]), [[key, 'this-process']]);
+    const read = () => readbackOf(w, w.node.broadcasts[0].hash);
+    // An ordinary write refuses unchanged, with or without a pass; so does a talk pass on a non-talk step.
+    await assert.rejects(read(), { code: 'journal-reentrant' });
+    for (const context of [passContext(), passContext({ talked: () => false })]) {
+      await assert.rejects(runInPassContext(context, read), { code: 'journal-reentrant' });
+    }
+    for (const talked of [true, () => true]) {
+      assert.equal((await runInPassContext(passContext({ talked }), read)).disposition, 'included');
+      // A pass inside that pass, such as the one of a reopened write, keeps the mark.
+      assert.equal((await runInPassContext(passContext({ talked }), () => runInPassContext(passContext(), read))).disposition, 'included');
+    }
+    assert.deepEqual(lockRows(w), before, 'the send keeps its lock row');
+  });
 });
 
 test("after a process died holding the signer's reservation lock, a native write's readback clears that lock and an evidence CREATE then claims the next nonce the chain gives", async t => {

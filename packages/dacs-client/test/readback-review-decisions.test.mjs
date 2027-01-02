@@ -1,4 +1,3 @@
-import { fixtureApproval, offlineBinding, seedApproval } from './helpers/approval-reader.mjs';
 // Isolate the retained readers and coordinator from transport and handshake.
 // Fakes provide data at those boundaries; all decisions and durable writes are real.
 import assert from 'node:assert/strict';
@@ -8,13 +7,15 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ARTIFACT_SEPARATORS, canonicalize, contentHash, demosSignedTransactionProofHash, ed25519Sign, finalityCommitmentAddress, fixedPriceAgreementLogicalAddress, logicalToStorageProgramName, paymentEvidenceAddress, privateKeyFromSeed, publicKeyFromSeed, rawPublicKey, sha256Hex, signComponentArtifact } from '@kynesyslabs/dacs';
-import { openDatabase, transaction, isUniqueViolation } from './helpers/purchase-integrity-database.mjs';
-import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
 import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
-const store={transaction,isUniqueViolation},buyerAccess={assertWallet(){}};
 const state=globalThis[Symbol.for('d15.review.readers')]={};
 // Loader modules run in a separate thread; returned fakes execute in this test's realm.
+// Install the loader before importing helpers that pull in devnet-native-transport.mjs and chain.mjs.
 register(new URL('./helpers/readback-review-loader.mjs', import.meta.url), import.meta.url);
+const { fixtureApproval, offlineBinding, seedApproval } = await import('./helpers/approval-reader.mjs');
+const { openDatabase, transaction, isUniqueViolation } = await import('./helpers/purchase-integrity-database.mjs');
+const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
+const store={transaction,isUniqueViolation},buyerAccess={assertWallet(){}};
 const { DemosSr2Error, demosSr2Contradiction }=await import('../src/dacs/demos-sr2-adapter.mjs?actual');
 const { createBuyerChainReadback }=await import('../src/dacs/buyer-chain-readback.mjs');
 const { createSellerSr2AgreementAnchor }=await import('../src/dacs/seller-sr2-agreement-consumer.mjs');

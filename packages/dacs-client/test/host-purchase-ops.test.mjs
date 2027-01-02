@@ -60,6 +60,14 @@ test('createIdempotent mints an id isPurchaseOperationId accepts, writes job_id 
   assert.deepEqual(ops.history(first.operation.id).map((event) => event.type), ['created']);
 });
 
+test('the access to a price talk ends with the purchase and never later than the given lifetime', (t) => {
+  for (const [handoffTtlMs, end] of [[DAY_MS, 3_600_000], [60_000, 60_000]]) {
+    const { db, ops } = adapter(t, { handoffTtlMs, handoffEndsWithPurchase: true });
+    const { operation } = ops.createIdempotent(purchase());
+    assert.equal(savedRow(db, operation.id).handoff_expires_at, new Date(NOW + end).toISOString());
+  }
+});
+
 test('the same key with another request refuses idempotency_conflict, a used job id refuses job_id_collision, and neither writes a row', (t) => {
   const { db, ops } = adapter(t);
   ops.createIdempotent(purchase({ jobId: 'TEST-job-1' }));

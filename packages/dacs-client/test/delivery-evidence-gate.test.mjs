@@ -51,6 +51,33 @@ function check(evidence, { writer = seller, evidenceHash = contentHash(evidence)
   return readDemDeliveryReady({ anchors: null, nativeDemDelivery, agreement, listing, seller, answer, chainReadback });
 }
 
+test('ordinary deferred publication keeps baseline bytes, command result and pending SDK evidence', async () => {
+  const unused = () => assert.fail('unexpected write');
+  const nativeDemDelivery = createNativeDemDeliveryCapability({ authority: 'TEST-dv1', submit: unused, reconcile: unused, read: unused, verifyReceipt: unused });
+  const evidenceHash = 'a'.repeat(64), payloadHash = contentHash(report), address = deliverableAddress(jobId);
+  const answer = { settlementId: report.settlementId, delivery: { status: 'delivery-ready', logicalAddress: address,
+    contentHash: payloadHash, evidenceHash, fulfilmentId: 'one', anchorReceipt: receipt, evidencePublication: 'deferred-to-explicit-sdk-finaliser' } };
+  const chainReadback = {
+    readDeliverable: () => ({ status: 'present', artifact: report, receipt, signedProjection: {} }),
+    readDeliveryEvidence: () => ({ status: 'indeterminate', reason: 'no receipt' }),
+  };
+  const result = await readDemDeliveryReady({ nativeDemDelivery, agreement, listing, seller, answer, chainReadback });
+  const delivery = { status: 'delivery-ready', fulfilmentId: 'one',
+    deliverableRef: { anchor: { kind: 'storage-program', locator: address }, contentHash: payloadHash },
+    anchorReceipt: receipt, payloadHash, evidenceHash, evidencePublication: 'pending-readback',
+    evidenceHold: { status: 'pending', logicalAddress: deliveryEvidenceAddress(jobId), reason: 'no receipt' },
+    deliveredAt: receipt.blockRef.timestamp, substrate: 'source-native-one-node-delivery', report };
+  assert.equal(JSON.stringify(result), JSON.stringify({ disposition: 'present', delivery, chainSignedCreates: { [address]: {} } }));
+  const protocol = { stage: 'delivery-ready', delivery: result.delivery };
+  assertHeldText(result.delivery);
+  const operation = { status: 'settled_verified', state: { protocol } };
+  const { classifySavedPurchase } = await import('../../../scripts/testnet-buy/resume.mjs');
+  assert.deepEqual(classifySavedPurchase(operation), { state: 'ended', code: 'purchase_already_delivered', status: 'delivered',
+    message: 'The saved purchase is already delivered; a new purchase needs a new state directory.' });
+  const { purchaseDelivered } = await import('../src/dacs/purchase-protocol.mjs');
+  assert.equal(purchaseDelivered(operation), true);
+});
+
 test('DV-1 control: seller-signed evidence over the exact Deliverable bytes reaches delivered', async () => {
   const evidence = await signedEvidence();
   const result = await check(evidence);
@@ -84,6 +111,11 @@ function assertHeldText(delivery) {
   assert.doesNotMatch(text, /not delivered/i);
   assert.equal(deliveryIsFinal(protocol), false);
 }
+
+test('a fixed-price purchase that reached delivered stays final beside a kept evidence hold', () => {
+  const delivery = { status: 'delivered', report, evidenceHold: { status: 'pending' } };
+  for (const extra of [{}, { listing }]) assert.equal(deliveryIsFinal({ stage: 'delivered', delivery, ...extra }), true);
+});
 
 test('a report receipt without a readable block time leaves the evidence pending, then the same evidence passes', async () => {
   const evidence = await signedEvidence();

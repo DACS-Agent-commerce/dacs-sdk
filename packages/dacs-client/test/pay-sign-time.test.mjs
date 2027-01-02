@@ -136,6 +136,7 @@ test('a lease that names no payment carries no time', async t => {
 });
 
 const purchase = t => retainedLaneWorld(t, standIns, { fileBacked: true, pinVersion: BOUND_PIN_VERSION });
+const repeated = { code: 'native_payment_already_issued' };
 const auth = ({ operationId, token, key }) => ({ operationId, token, key });
 const issue = (w, p, left) => w.protocol.readNativePaymentLane(w.operation(p), p.key, left);
 const requestLease = async (t, w, { address, transfer }) => {
@@ -176,6 +177,8 @@ test("an unchanged buyer nonce leaves a handed-out Agreement payment open for re
   const { verification } = await w.service.verifyDeal(owned(w, p));
   assert.deepEqual(verification, { outcome: 'not_broadcast', detail: 'the buyer nonce is unchanged since the handoff, so no payment has taken it yet; a payment that was sent may still be on its way: do not pay again' });
   assert.equal(w.operation(p).status, 'payment_handoff');
+  await assert.rejects(w.service.nativePaymentLane(auth(p)), repeated);
+  assert.equal(w.sends(), 0);
 });
 
 test('a false pay_time_over never lets a payment that was sent be cancelled', async t => {
@@ -227,6 +230,7 @@ test('a payment found on the chain after the cancel was asked settles this purch
   }
   await blocked(w, p);
   await settle(w, p, tx);
+  // A settled order releases the lane but requires review before another purchase of this Listing.
   assert.ok((await w.handOff('TEST-free', { createNonce: p.expectedNonce }, p)).operationId);
 });
 

@@ -22,7 +22,9 @@ const SERVICE_HELD = ['prepare', 'acknowledgePaidOrders', 'issueApprovalChalleng
   'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept', 'agreementContextAccept', 'agreementPlan',
   'agreementSubmit', 'completionRequest', 'completionCountersign', 'settleRetainedAgreement', 'settleRetainedPayment',
   // Documented in the README. `closeBeforePayment` never ends an ordinary order: it answers `{ closed: false }`. For an ordinary order the other two only refuse.
-  'closeBeforePayment', 'sendApprovedStep', 'vetStep'];
+  'closeBeforePayment', 'sendApprovedStep', 'vetStep',
+  // Only the package's own service has it: the end of a price talk. The public service is built without it.
+  'setTalkEnd'];
 const SERVICE_OPEN = ['status', 'reportWalletResult', 'verifyDeal', 'cancel', 'portalOperation', 'portalEvidence', 'planRunning', 'protocolRecheck', 'nativePaymentLaneRead', 'verifyDealPassive',
   // Both only read what is saved: the text of an approval prompt and a delivery that was kept.
   'readApprovalPrompt', 'readSavedDelivery'];

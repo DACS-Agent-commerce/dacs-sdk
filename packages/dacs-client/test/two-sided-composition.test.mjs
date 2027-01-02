@@ -29,7 +29,7 @@ registerHooks({
     if (context.parentURL?.endsWith('/evidence/start.js') && name === './releaseBlocks.js')
       return moduleOf('export const RELEASE_BLOCKS = [globalThis.compositionFixture.release]');
     if (context.parentURL?.endsWith('/evidence/recordReceipt.js') && name === './stored.js')
-      return moduleOf('export const readStoredWrite = input => globalThis.compositionFixture.stored(input)');
+      return moduleOf('export const readStoredWrite = input => globalThis.compositionFixture.stored(input); export const writeGone = async () => false');
     if (context.parentURL?.endsWith('/host/two-sided-composition.mjs') && name.endsWith('/sr2-receipts.mjs'))
       return moduleOf('export const createAuthenticatedReceiptReader = () => globalThis.compositionFixture.reader');
     if (context.parentURL?.endsWith('/host/two-sided-composition.mjs') && name.endsWith('/demos-sr2-wallet-bridge.mjs')) {

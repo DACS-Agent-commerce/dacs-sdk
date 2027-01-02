@@ -74,8 +74,11 @@ test('a paid report keeps the signed profile and all the other approval checks',
 // Exercise the actual guard with a controlled final read. No signer, network or wallet is needed.
 const { readGuard } = await privateModule(new URL('../src/dacs/protocol-purchases.mjs', import.meta.url), [], source => `
   import { paymentLaneRequest } from './purchase-issuance.mjs';
+  import { isRange } from './rfq-window.mjs';
+  const PAYER_HELD = Symbol('payer locks held');
   export function readGuard({ operation, ops, nativePayment, requireApprovedValues, save, payLeft }) {
     const assertPurchaseOpen = () => {}, assertBuyerAccess = () => {}, usesNativeAgreementPayment = () => true;
+    const requireRangeCheck = () => {};
     const coordinates = { get: () => ({ payload: {} }) }, sourceCapability = null, chain = {}, feeCeilingOs = 5n;
     const assertWriteWithinFeeCeiling = async () => 1n, assertWithinFeeCeiling = () => {}, retainedCreateChargeOs = () => 0n;
     const assertSellerReceiptReservation = () => {}, paidOrders = { check() {} }, now = () => 100;

@@ -7,9 +7,10 @@ import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { createDelegatedPurchaseApprovalReader, PURCHASE_STATE_SCHEMA } from '../src/index.mjs';
 import { copyWithAdmission, installPackedPair } from './helpers/packed-install.mjs';
-import { LOADING_MODULES, closureOf, entryPointClosure, packageDir } from './helpers/entry-point-closure.mjs';
+import { LOADING_MODULES, closureOf, entryPointClosure, ordinaryClosure, packageDir } from './helpers/entry-point-closure.mjs';
 import { validateFiles } from '../../../scripts/release-checks.mjs';
 
+const buyerTalkEntry = 'src/host/buyer-talk.mjs';
 test('npm pack ships every package entry point, their reviewed import closure and the quiet loading hook', t => {
   const directory = mkdtempSync(join(tmpdir(), 'dacs-client-pack-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -33,7 +34,17 @@ test('npm pack ships every package entry point, their reviewed import closure an
     if (['src/public/ingress/check.mjs', 'src/public/ingress/network.mjs'].includes(path)) continue; // the reviewed checks of a peer's answers
     assert.doesNotMatch(path, /(?:^|\/)(?:public|portal|portal-intent|config|seller-agent|seller-durable-state|switch-files|FIX-REPORT|\.fix-tmp|\.rr-tmp|\.stack)(?:[/.]|$)/, path);
   }
-  assert.deepEqual(files, [...entryPointClosure(), ...LOADING_MODULES, 'package.json', 'README.md', 'LICENSE'].sort());
+  const { exports } = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8'));
+  const ordinary = ordinaryClosure();
+  const extra = new Set();
+  for (const [key, entry] of [['./host/buyer-talk', buyerTalkEntry]]) {
+    assert.equal(exports[key], './' + entry);
+    for (const path of closureOf([entry])) {
+      assert.ok(files.includes(path), path);
+      if (!ordinary.includes(path)) extra.add(path);
+    }
+  }
+  assert.deepEqual(files.filter(path => !extra.has(path)), [...ordinary, ...LOADING_MODULES, 'package.json', 'README.md', 'LICENSE'].sort());
   for (const path of ['src/dacs/seller-agent-error.mjs', 'src/dacs/seller-transport-auth.mjs', 'src/dacs/seller-session-limits.mjs',
     'src/dacs/seller-session-keys.mjs', 'src/wallet/keyless-effect-boundary.mjs', 'src/dacs/approval-answer.mjs']) {
     assert.ok(!files.includes(path), `${path} stays outside the buyer closure`);
@@ -48,6 +59,11 @@ test('the client packs the buyer record writer and the lazily required seller re
   const { files } = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
   const required = closureOf(['src/wallet/buyer-record-create.mjs', 'src/dacs/seller-replies.mjs']);
   assert.deepEqual(required.filter(path => !files.includes(path)), []);
+});
+
+test('The client lists each module in its entry point closure', () => {
+  const { files: listed } = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  assert.deepEqual(entryPointClosure().filter(path => !listed.includes(path)), []);
 });
 
 test('the packed client ships the purchase wallet bridge entry and its reviewed closure', () => {
@@ -76,6 +92,7 @@ test('the packed source reader and delivery options are recorded by the client r
   const policy = JSON.parse(readFileSync(join(packageDir, '../../scripts/release-policy.json'), 'utf8'));
   const client = policy.packages.find(entry => entry.name === manifest.name);
   for (const [entry, target] of [['./dacs/sr2-receipts', './src/dacs/sr2-receipts.mjs'], ['./wallet/devnet-delivery-transport', './src/wallet/devnet-delivery-transport.mjs'],
+    ['./host/buyer-talk', './' + buyerTalkEntry],
     ['./host/buyer-protocol-inputs', './src/host/buyer-protocol-inputs.mjs'],
     ['./host/verified-enrollment-reader', './src/host/verified-enrollment-reader.mjs']]) {
     assert.equal(manifest.exports[entry], target);
@@ -286,7 +303,7 @@ test('paired packed artifacts with dacs-node supply the schema needed by every b
   });
   await t.test('installed README example commits or rolls back operation and coordinate writes', () => {
     const readme = readFileSync(join(app, 'node_modules/@kynesyslabs/dacs-client/README.md'), 'utf8');
-    const example = /```js\n([\s\S]*?)```/.exec(readme)?.[1];
+    const example = /```js\n([\s\S]*?)```/.exec(readme.split('## Factory integration')[1])?.[1];
     assert.ok(example, 'README has an executable factory example');
     writeFileSync(join(app, 'readme-example.mjs'), example);
     writeFileSync(join(app, 'readme-harness.mjs'), `

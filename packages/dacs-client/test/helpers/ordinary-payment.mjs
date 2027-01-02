@@ -3,10 +3,9 @@
 import assert from 'node:assert/strict';
 import { nativePaymentContent, signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
 
-export async function payOnce(w, id, afterOffer = () => {}) {
+export async function offerPayment(w, id) {
   const { createPurchaseService } = await import('../../src/purchases.mjs');
   const { withTransaction } = await import('../../src/dacs/transfer-record.mjs');
-  const { walletLane } = await import('../../src/wallet/wallet-lane.mjs');
   const { terms, state: { protocol } } = w.row(id), { price, seller, listing } = terms;
   const sellerReceipt = { agreementHash: protocol.agreement.hash, reservedMaximumOs: String(BigInt(price.amountOs) + 3000n) };
   const at = new Date().toISOString();
@@ -26,6 +25,12 @@ export async function payOnce(w, id, afterOffer = () => {}) {
       } } });
   const request = { operationId: id, token: w.ops.handoffTokenFor(id) };
   const offer = await service.prepareHandoff(request);
+  return { request, offer, service, transfers, blockNumber, terms };
+}
+
+export async function payOnce(w, id, afterOffer = () => {}) {
+  const { walletLane } = await import('../../src/wallet/wallet-lane.mjs');
+  const { request, offer, service, transfers, blockNumber, terms } = await offerPayment(w, id);
   afterOffer();
   assert.equal(offer.operation.status, 'payment_handoff', offer.refused);
   const key = walletLane({ network: terms.network, chainIdentity: terms.domain.chainIdentity, address: w.buyer.address });
