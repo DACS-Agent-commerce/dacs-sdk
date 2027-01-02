@@ -7,15 +7,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { rebuildDemosSignedTransaction } from '@kynesyslabs/dacs';
-import { nativePaymentContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
+import { nativePaymentContent, nodeTransactionAnswer, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { signatureDomainPrefix } from '../src/dacs/transaction-signature-domain.mjs';
 import * as proofs from '../src/wallet/used-number-proof.mjs';
 import { networkIdentityRecord } from '../src/util/network-selection.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { approvedWrite, pins } from './helpers/paid-create-nonce.mjs';
-import { end, fixture as retirement, held } from './helpers/retire-key-call.mjs';
+import { end, first, fixture as retirement, held } from './helpers/retire-key-call.mjs';
 import { createEphemeralWallet } from './fixtures/wallet.mjs';
 import { networkInfo } from './helpers/network-info.mjs';
+import { block, envelope } from './helpers/used-number-node.mjs';
 
 const { provenUsedNumberContent } = proofs;
 
@@ -149,7 +150,7 @@ test('a different transaction at the same number cannot retire a CREATE before i
   t.after(() => journal.close());
   const { address: from, signHex } = createEphemeralWallet();
   assert.equal((await approvedWrite(journal, { name: 'first', from })).calls, 1);
-  const { key, row, node, retire } = await retirement(journal);
+  const { key, row, node, source, retire } = await retirement(journal);
   await assert.rejects(retire(), held(/closing block is saved/));
 
   const other = signedTransaction(nativePaymentContent({
@@ -162,9 +163,31 @@ test('a different transaction at the same number cannot retire a CREATE before i
   marked.closing.proof = { numberUsedBy: other.hash, sameLogicalAddress: false };
   await journal.put(key, marked);
   node.nonce = row.nonce;
+  // The node names the other transaction at the number: in its history, and confirmed in the last block that can run the CREATE.
+  const shown = nodeTransactionAnswer(other, { blockNumber: first }), { readRpc } = source;
+  source.readRpc = async (path, body, ...rest) => {
+    const { message, data } = body.params[0], reply = await readRpc(path, body, ...rest);
+    if (message === 'getTransactionHistory') return envelope(200, [shown], null);
+    if (message === 'getBlockByNumber' && data.blockNumber === first) return envelope(200, block(first, [other.hash]), null);
+    if (message === 'getTransactionStatus' && data.hash === other.hash) return envelope(200, { state: 'included', blockNumber: first }, '');
+    return message === 'getTxByHash' && data.hash === other.hash ? envelope(200, shown, null) : reply;
+  };
+  // A saved proof that is not complete holds the key, also once the last block has passed. Only the node's version is read.
+  for (const head of [end - 1, end]) {
+    node.head = head;
+    node.reads.length = 0;
+    await assert.rejects(retire(), held(/does not name both fork facts/));
+    assert.deepEqual(node.reads, ['getNetworkInfo']);
+    assert.deepEqual(await journal.get(key), marked);
+    assert.equal((await approvedWrite(journal, { from })).calls, 0);
+  }
+  // Without that proof the CREATE ends by its own blocks.
+  const { proof, ...closing } = marked.closing, unproven = { ...marked, closing };
+  assert.equal(proof.numberUsedBy, other.hash);
+  await journal.put(key, unproven);
   node.head = end - 1;
   await assert.rejects(retire(), held(/once block/));
-  assert.deepEqual(await journal.get(key), marked);
+  assert.deepEqual(await journal.get(key), unproven);
   assert.equal((await approvedWrite(journal, { from })).calls, 0);
   node.head++;
   assert.deepEqual(await retire(), { numberUsedBy: null, sameLogicalAddress: false });

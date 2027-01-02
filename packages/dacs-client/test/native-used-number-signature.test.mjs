@@ -58,6 +58,22 @@ async function assertHeld({ c, tx }, consumedByHash, message) {
   await assertPending(c, tx, consumedByHash, message);
   assert.deepEqual(c.world.sent, { confirms: [], broadcasts: [] }, `${message}: nothing is sent`);
 }
+// The account number was used by a transaction with another sender and the wallet's own key. Who used it stays open, so the retained write is
+// held also once its last block has passed: nothing is signed, sent, ended or freed.
+async function assertStaysHeld(t, { c, tx, node }, message) {
+  const sign = t.mock.method(c.world.wallet, 'signHex');
+  for (const head of [LAST_RUN, PROVEN - 1, PROVEN, PROVEN + 50]) {
+    node.head = head;
+    node.requests.length = 0;
+    assert.equal((await prove(c, tx, node.hash)).disposition, 'pending', `${message}: block ${head}`);
+    for (const row of await rowsOf(c, tx)) assert.deepEqual([row.stage, row.failure, row.signedTransaction.hash], ['broadcast-accepted', undefined, tx.hash], `${message}: block ${head}`);
+    const asked = head < PROVEN ? [] : ['number', 'status other', 'body other'];
+    assert.deepEqual(node.requests.filter(name => ['number', 'status other', 'body other'].includes(name)), asked, `${message}: block ${head}`);
+  }
+  assert.equal(sign.mock.callCount(), 0, `${message}: nothing is signed`);
+  assert.deepEqual(c.world.sent, { confirms: [], broadcasts: [] }, `${message}: nothing is sent`);
+  sign.mock.restore();
+}
 
 // The member orders the wallet signs its other writes in: a payment it approved, with its members sorted, and a payment evidence.
 const APPROVED_ORDER = ['amount', 'data', 'from', 'nonce', 'timestamp', 'to', 'transaction_fee', 'type', 'from_ed25519_address', 'gcr_edits', 'reference_block'];
@@ -310,7 +326,8 @@ test('a payment stays held beside one of another signing key, whoever signed tha
     node.serve = (answer) => change(answer, signHex);
     await assertHeld(world, node.hash, name);
     node.serve = (answer) => answer;
-    await assertReleased(c, tx, node, 'the same call after the right answer');
+    await assertStaysHeld(t, world, 'the same call after the right answer');
+    await assertReleased(c, tx, usedNumber(c, { named: true }), 'then a transaction of the wallet at the number');
   });
   for (const [held, other, network] of [[BARE, PREFIXED, activeFrom(BLOCK + 1)], [PREFIXED, BARE, activeFrom(BLOCK)]]) {
     const world = await retained(t, 'a payment', { held, other, network }), { node } = world;

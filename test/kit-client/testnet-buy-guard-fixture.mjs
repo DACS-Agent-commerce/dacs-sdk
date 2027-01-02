@@ -10,6 +10,7 @@ const { boundaryWorld } = await import('../../packages/dacs-client/test/helpers/
 const { createEffectHistory, nativeWalletLaneKey } = await import('../../packages/dacs-client/src/wallet/effect-history.mjs');
 const { AUTHORITY_READ_DEADLINE_MS } = await import('../../packages/dacs-client/src/public-admission.mjs');
 const { block } = await import('../../packages/dacs-client/test/helpers/used-number-node.mjs');
+const { rc35NetworkInfo, rc35UnknownStatus, rc35UnknownTransaction } = await import('../helpers/rc35-node-answer.mjs');
 const client = await import('@kynesyslabs/dacs-client');
 const { hostStopSourceOf } = await import('../../packages/dacs-client/src/host-stop.mjs');
 const { createDevnetNativeCommitmentCapability } = await import('../../packages/dacs-client/src/devnet-demo/commitment-consumer.mjs');
@@ -47,24 +48,26 @@ function compose(w) {
   return { source, protocol, service: w.serviceWith(protocol) };
 }
 
-function proofNode(w, readBlock = value => value) {
+function proofNode(w, readBlock = value => value, rc35 = false) {
   const ok = response => Response.json({ result: 200, response, require_reply: false, extra: null });
   w.readNode = (message, data) => {
     if (message === 'getAddressNonce') return ok(w.chainNonce);
     if (message === 'getLastBlockNumber') return ok(w.head);
-    if (message === 'getNetworkInfo') return ok({ ...w.networkInfo, nodeVersion: { version: '1.0.0-rc.33' },
-      forks: { ...w.networkInfo.forks, referenceBlockRoom10: { activated: true } } });
+    if (message === 'getNetworkInfo') return rc35
+      ? ok(rc35NetworkInfo({ currentHeight: w.head, chainId: w.networkInfo.chainId }))
+      : ok({ ...w.networkInfo, nodeVersion: { version: '1.0.0-rc.33' },
+        forks: { ...w.networkInfo.forks, referenceBlockRoom10: { activated: true } } });
     if (message === 'getBlockByNumber' && data.blockNumber > 0) return ok(readBlock({ ...block(data.blockNumber, []),
       validation_data: { chainIdentity: w.native.source.pins.chainIdentity } }));
     if (message === 'getTransactionHistory') return ok([]);
-    if (message === 'getTransactionStatus') return Response.json({ result: 404, response: { state: 'unknown', checkedThroughBlock: w.head }, require_reply: false, extra: { reason: 'not_found' } });
-    if (message === 'getTxByHash') return Response.json({ result: 404, response: null, require_reply: false, extra: { reason: 'not_found', checkedThroughBlock: w.head } });
+    if (message === 'getTransactionStatus') return Response.json(rc35 ? rc35UnknownStatus(w.head) : { result: 404, response: { state: 'unknown', checkedThroughBlock: w.head }, require_reply: false, extra: { reason: 'not_found' } });
+    if (message === 'getTxByHash') return Response.json(rc35 ? rc35UnknownTransaction(w.head) : { result: 404, response: null, require_reply: false, extra: { reason: 'not_found', checkedThroughBlock: w.head } });
   };
 }
 
 // Start at a committed Agreement and drive the real approval, handoff and guard. Only the
 // fixture wallet signs, with the same admission, key journal and effect boundary as the host.
-export async function driverPayment(t, stop = 'after-key', prior) {
+export async function driverPayment(t, stop = 'after-key', prior, { rc35 = false } = {}) {
   const effect = await boundaryWorld(t);
   const w = prior?.w ?? await retainedLaneWorld(t, standIns, { fileBacked: true, pinVersion: effect.op.pinVersion });
   const bindHistory = () => effect.resetBoundary({ history: createEffectHistory({ journal: w.durable }) });
@@ -158,7 +161,7 @@ export async function driverPayment(t, stop = 'after-key', prior) {
     bindHistory();
   };
   const atHead = async (head, readBlock, call) => {
-    proofNode(w, readBlock);
+    proofNode(w, readBlock, rc35);
     w.head = head;
     try { return await call(); }
     finally { delete w.readNode; delete w.head; }

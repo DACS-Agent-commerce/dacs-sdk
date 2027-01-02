@@ -237,7 +237,7 @@ test('a replacement is signed only right after the chain proved again that the l
         }
         return answer;
       };
-    }, /the node build changed during the proof/],
+    }, /the closing build changed/],
     'a head below the end': [() => { w.node.head -= 1; }, /can be decided once block 28 is confirmed/],
     'a process that ends between two reads': [block(20, () => { throw new TypeError('TEST the process ended'); }), /can never run/],
   };

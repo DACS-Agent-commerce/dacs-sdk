@@ -80,12 +80,13 @@ export function copyCompositionFiles(app, extra = []) {
     mkdirSync(dirname(join(app, path)), { recursive: true });
     cpSync(join(packageDir, path), join(app, path));
   }
-  // The installed app has no monorepo parent. Keep the shared answer helper of the node fixtures inside the app.
-  const answer = 'test/helpers/node-transaction-answer.mjs';
-  cpSync(join(sdkDir, answer), join(app, answer));
-  for (const name of ['tp1-node-fixture.mjs', 'passive-native-world.mjs']) {
-    const fixture = join(app, 'test/helpers', name);
-    writeFileSync(fixture, readFileSync(fixture, 'utf8').replace('../../../../test/helpers/node-transaction-answer.mjs', './node-transaction-answer.mjs'));
+  // The installed app has no monorepo parent. Keep the shared answer helpers of the node fixtures inside the app.
+  for (const [answer, names] of [['node-transaction-answer.mjs', ['tp1-node-fixture.mjs', 'passive-native-world.mjs']], ['rc35-node-answer.mjs', ['network-info.mjs']]]) {
+    cpSync(join(sdkDir, 'test/helpers', answer), join(app, 'test/helpers', answer));
+    for (const name of names) {
+      const fixture = join(app, 'test/helpers', name);
+      writeFileSync(fixture, readFileSync(fixture, 'utf8').replace(`../../../../test/helpers/${answer}`, `./${answer}`));
+    }
   }
   symlinkSync(join(app, 'node_modules/@kynesyslabs/dacs-client/src'), join(app, 'src'));
 }

@@ -28,9 +28,10 @@ const linesOf = async (seller, format) => (await seller.text()).trim().split('\n
 const endsOf = async (seller) => (await seller.text()).trim().split('\n').map((line) => JSON.parse(line)).filter((line) => line.outcome && line.reservationId === seller.reservationId).map(({ outcome, reason }) => ({ outcome, reason }));
 // Whether another write is approved at the line's number.
 const numberFree = async (seller) => (await seller.policy().decide(seller.requestOf({ job: JOBS[1] }))).outcome === 'approved';
-// The seller whose closing block is saved, with its chain at the first block that can prove the line over.
-async function closedSeller(t, options) {
+// The seller whose closing block is saved, with its chain at the first block that can prove the line over. `play` sets its first node.
+async function closedSeller(t, options, play = () => {}) {
   const seller = await askedLineSeller(t, options);
+  play(seller);
   seller.chain.head = CLOSES_AT;
   assert.deepEqual(await seller.reconcile(), { released: [], held: ['wallet-asked'] });
   seller.chain.head = OVER_AT;
@@ -590,8 +591,9 @@ test('a line that ends as spent while its record is asked at another account num
 });
 
 // The line's own transaction, saved as confirmed and not sent, at a number another transaction used.
-async function savedLine(t) {
+async function savedLine(t, play = () => {}) {
   const seller = await askedLineSeller(t), own = seller.ownWrite();
+  play(seller);
   seller.saveSigned(own, 'TEST-operation-delivery', ['confirm-started', 'confirm-unknown']);
   seller.chain.include(seller.otherWrite(), REFERENCE_BLOCK);
   for (const head of [REFERENCE_BLOCK, CLOSES_AT - 1, CLOSES_AT, OVER_AT - 1]) {
@@ -630,33 +632,42 @@ for (const [label, spoil] of [
 
 // Both ways to the end of an asked line: its closing block is saved and its window has passed.
 const signedBuild = (version, room = { activated: true }) => ({ ...windowNetworkInfo(), forks: { ...windowNetworkInfo().forks, referenceBlockRoom10: room }, nodeVersion: { version } });
-for (const [way, used, prepared] of [['an unused number', false, closedSeller], ['its own hash', true, async (t) => (await savedLine(t)).seller]]) {
+// The reviewed rc.35, the release before it with the same window and forks, and what the seller saves of a node of `version`. Only rc.35 proves an end.
+const REVIEWED = windowNetworkInfo().nodeVersion, BEFORE = { version: '1.0.0-rc.33' };
+const sameForksOn = (nodeVersion) => ({ ...windowNetworkInfo(), nodeVersion }), savedBuildOf = (version) => WINDOW_BUILD.replace(/^\S+/, version);
+const otherForks = (room) => ({ ...signedBuild(REVIEWED.version, room), nodeVersion: REVIEWED });
+const ONLY_REVIEWED = /only the reviewed clean rc\.35 build can prove the end of a write/;
+// Counts what the line's key signs and what is given to the node to confirm or send.
+function watchWrites(t, { key, chain }) {
+  const sign = t.mock.method(key, 'signHex'), rpc = t.mock.method(chain.proof.source, 'fetchImpl');
+  return () => ({ signatures: sign.mock.callCount(),
+    sends: rpc.mock.calls.filter(({ arguments: [, { body }] }) => ['confirmTx', 'broadcastTx'].includes(JSON.parse(body).params[0].extra)).length });
+}
+for (const [way, used, prepared] of [['an unused number', false, (t, play) => closedSeller(t, {}, play)], ['its own hash', true, async (t, play) => (await savedLine(t, play)).seller]]) {
   test(`a line that ends by ${way} is saved with its closing block and node build in one line, and only a start on that build ends it`, async (t) => {
     const seller = await prepared(t), { chain } = seller, whole = { ...chain, forks: { ...chain.forks } }, told = toldLines(t);
     const closed = await linesOf(seller, CLOSED_FORMAT);
     assert.deepEqual(closed.map(({ closingBlock }) => closingBlock), [{ number: CLOSES_AT, hash: chain.blockHash(CLOSES_AT), build: WINDOW_BUILD }]);
     assert.equal((await seller.line()).outcome, null, 'a stop directly after the save leaves the line open');
     const other = /the node reports another build than the one its saved closing block was read on/;
-    const sign = t.mock.method(seller.key, 'signHex'), rpc = t.mock.method(chain.proof.source, 'fetchImpl');
-    // A known build cannot replace a closing block ahead of its head.
-    const reviewed = { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false };
+    const writes = watchWrites(t, seller);
+    // Another known build cannot replace a closing block ahead of its head.
     chain.head = CLOSES_AT - 1;
-    reading('getNetworkInfo', { ...windowNetworkInfo(), nodeVersion: reviewed })(seller);
+    reading('getNetworkInfo', sameForksOn(BEFORE))(seller);
     await assertHeld(seller, used ? 'number-used' : 'chain-unproven');
     assert.match(told().at(-1).says, other);
     assert.deepEqual([await endsOf(seller), await linesOf(seller, CLOSED_FORMAT)], [[], closed]);
     for (const [spoil, reason, says] of [
       [reading('getNetworkInfo', signedBuild('1.0.0-rc.36')), 'chain-unproven', /the node version and reference block window do not match a known build/],
-      [reading('getNetworkInfo', signedBuild('1.0.0-rc.33', { activated: false })), 'chain-unproven', other],
-      [reading('getNetworkInfo', signedBuild('1.0.0-rc.33', { activated: true, activationHeight: 5 })), 'chain-unproven', other],
+      [reading('getNetworkInfo', otherForks({ activated: false })), 'chain-unproven', other],
+      [reading('getNetworkInfo', otherForks({ activated: true, activationHeight: 5 })), 'chain-unproven', other],
       [({ chain: node }) => qualifyLegacy(node), 'wallet-asked', /on this node only a person can close it/i],
       [reading('getNetworkInfo', lost), 'chain-unproven', /a read of the chain failed/],
     ]) for (const head of [OVER_AT - 1, OVER_AT, OVER_AT * 10]) {
       Object.assign(chain, whole, { head, forks: { ...whole.forks } });
       spoil(seller);
       await assertHeld(seller, used ? 'number-used' : reason);
-      const sends = rpc.mock.calls.filter(({ arguments: [, { body }] }) => ['confirmTx', 'broadcastTx'].includes(JSON.parse(body).params[0].extra));
-      assert.deepEqual({ signatures: sign.mock.callCount(), sends: sends.length }, { signatures: 0, sends: 0 });
+      assert.deepEqual(writes(), { signatures: 0, sends: 0 });
       assert.match(told().at(-1).says, says);
       assert.deepEqual([await endsOf(seller), await linesOf(seller, CLOSED_FORMAT)], [[], closed], 'the saved block stays');
     }
@@ -665,28 +676,36 @@ for (const [way, used, prepared] of [['an unused number', false, closedSeller], 
   });
 
   test(`a line that ends by ${way} waits a full window on rc.34`, async t => {
-    const seller = await prepared(t), { chain } = seller;
-    knownVersion(t, '1.0.0-rc.34');
-    reading('getNetworkInfo', signedBuild('1.0.0-rc.34'))(seller);
-    for (const head of [OVER_AT, OVER_AT + 15]) {
+    // rc.34 takes a closing block of its own and proves nothing from it. Only the reviewed rc.35 ends the line, after one more whole window.
+    const seller = await prepared(t), { chain } = seller, told = toldLines(t), writes = watchWrites(t, seller), waiting = used ? 'number-used' : 'wallet-asked';
+    const closedAt = (number, build) => ({ number, hash: chain.blockHash(number), build });
+    const blocks = [closedAt(CLOSES_AT, WINDOW_BUILD), closedAt(OVER_AT, savedBuildOf('1.0.0-rc.34'))];
+    const held = async (head, because) => {
       chain.head = head;
-      await assertHeld(seller, used ? 'number-used' : 'wallet-asked');
-      assert.deepEqual(await endsOf(seller), []);
-      assert.deepEqual((await linesOf(seller, CLOSED_FORMAT)).map(row => row.closingBlock), [
-        { number: CLOSES_AT, hash: chain.blockHash(CLOSES_AT), build: WINDOW_BUILD },
-        { number: OVER_AT, hash: chain.blockHash(OVER_AT), build: WINDOW_BUILD.replace('rc.33', 'rc.34') },
-      ]);
-    }
+      await assertHeld(seller, because);
+      assert.deepEqual([await endsOf(seller), (await linesOf(seller, CLOSED_FORMAT)).map(row => row.closingBlock)], [[], blocks], `block ${head}`);
+    };
+    knownVersion(t, '1.0.0-rc.34');
+    reading('getNetworkInfo', sameForksOn({ version: '1.0.0-rc.34' }))(seller);
+    for (const head of [OVER_AT, OVER_AT + 15]) await held(head, waiting);
+    await held(OVER_AT + 16, used ? 'number-used' : 'chain-unproven');
+    assert.match(told().at(-1).says, ONLY_REVIEWED);
+    const again = OVER_AT + 17;
+    chain.answer = () => undefined;
+    blocks.push(closedAt(again, WINDOW_BUILD));
+    for (const head of [again, again + 15]) await held(head, waiting);
     chain.head++;
     await assertEnds(seller);
+    assert.deepEqual(writes(), { signatures: 0, sends: 0 });
   });
 
   // Another reviewed release with the same window rules: the saved block frees nothing there, and a new one needs its own whole window.
   test(`a line that ends by ${way} ends on another known build only after the whole window of a new closing block, and an unknown build starts none`, async (t) => {
-    const seller = await prepared(t), { chain } = seller, commit = '6efbaae1d337adc89009955b59585dc25bee568a', reason = used ? 'number-used' : 'wallet-asked';
-    const node = { version: '1.0.0-rc.35', commit, dirty: false }, on = (nodeVersion) => { chain.answer = (message) => (message === 'getNetworkInfo' ? { ...windowNetworkInfo(), nodeVersion } : undefined); };
-    const old = { number: CLOSES_AT, hash: chain.blockHash(CLOSES_AT), build: WINDOW_BUILD };
-    const next = { number: OVER_AT, hash: chain.blockHash(OVER_AT), build: WINDOW_BUILD.replace('1.0.0-rc.33', `1.0.0-rc.35@${commit}`) };
+    const seller = await prepared(t, reading('getNetworkInfo', sameForksOn(BEFORE))), { chain } = seller, commit = '6efbaae1d337adc89009955b59585dc25bee568a', reason = used ? 'number-used' : 'wallet-asked';
+    const node = { version: '1.0.0-rc.35', commit, dirty: false }, on = (nodeVersion) => reading('getNetworkInfo', sameForksOn(nodeVersion))(seller);
+    const told = toldLines(t), writes = watchWrites(t, seller);
+    const old = { number: CLOSES_AT, hash: chain.blockHash(CLOSES_AT), build: savedBuildOf(BEFORE.version) };
+    const next = { number: OVER_AT, hash: chain.blockHash(OVER_AT), build: savedBuildOf(`1.0.0-rc.35@${commit}`) };
     const held = async (head, because, blocks, label) => {
       chain.head = head;
       await assertHeld(seller, because);
@@ -698,16 +717,19 @@ for (const [way, used, prepared] of [['an unused number', false, closedSeller], 
         await held(head, used ? 'number-used' : 'chain-unproven', blocks, JSON.stringify(info));
       }
     };
+    await held(OVER_AT, used ? 'number-used' : 'chain-unproven', [old], 'the old build proves no end of its own window');
+    assert.match(told().at(-1).says, ONLY_REVIEWED);
     await unknown(OVER_AT, [old]);
     on(node);
     await held(OVER_AT, reason, [old, next], 'the end of the old window');
-    chain.answer = () => undefined;
+    on(BEFORE);
     await held(OVER_AT, used ? 'number-used' : 'chain-unproven', [old, next], 'the old build again');
     on(node);
     await held(OVER_AT + 15, reason, [old, next], 'one block before the end of the new window');
     await unknown(OVER_AT + 16, [old, next]);
     on(node);
     await assertEnds(seller);
+    assert.deepEqual(writes(), { signatures: 0, sends: 0 });
   });
 
   test(`a route check that names another connection ends no line by ${way} and saves no closing block`, async (t) => {

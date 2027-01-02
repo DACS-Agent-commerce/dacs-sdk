@@ -610,6 +610,8 @@ test('an rc.33 closing mark cannot authorize another CREATE signature', async ()
  w.controls.legacyProof=true;
  await w.publish(w.open(),JOBS[0]);w.use(1);
  await w.over();
- assert.equal((await w.publish(w.open(),JOBS[0])).status,'indeterminate');
- assert.equal(w.captured.length,1);
+ const sent=w.resends.length;
+ await assert.rejects(w.publish(w.open(),JOBS[0]),{code:'indeterminate',
+  message:`the chain does not prove that the CREATE ${w.signed[0].hash} can never run (only the reviewed clean rc.35 build can prove the end of a write); it stays held and nothing was signed`});
+ assert.deepEqual([w.captured.length,w.signed.length,w.resends.length],[1,1,sent]);
 });

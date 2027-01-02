@@ -7,7 +7,7 @@ for (const [problem, reply] of [
   ['contradicted', block => ({ ...block, hash: 'd'.repeat(64) })],
 ]) {
   test('an intact key call stays held when the saved closing block is ' + problem, async t => {
-    const p = await driverPayment(t);
+    const p = await driverPayment(t, 'after-key', undefined, { rc35: true });
     assert.equal(await p.cancel(FIRST), false);
     const [, saved] = await p.keyRow();
     assert.equal(saved.hash, p.signatures[0]);
