@@ -1072,9 +1072,10 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // cause the SDK then recovered from by readback is cleared.
   async function produce({job,identityBundle,session,lease,role}) {
     const jobId=job.jobId,requirement=role==='buyer'?listing.buyerRequirement:SELLER_REQUIREMENT,address=compositeVerificationAddress(jobId,identityBundle.presentedBy);
-    let writerCause=null;
+    let writerCause=null,readFailed=false;
     const writerFailed=(error,out)=>{
-      writerCause=writerCode(error,out);
+      writerCause=writerCode(error,out);readFailed=false;
+      for(let link=error,depth=0;link&&depth<8;link=link.cause,depth++)readFailed||=['timeout','unavailable'].includes(link.kind);
       log(`party-vet-writer: ${JSON.stringify(sellerDiagnostic('party_vet_writer_failed',{jobId,role,writerCause}))}\n`);
     };
     // The record time of the step being written ahead, while it runs.
@@ -1193,7 +1194,11 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     }).catch(async(error)=>{
       if(writerCause===null)throw error;
       const failure=new Error(`${role} Vet record write failed (${writerCause}: ${WRITER_CAUSES[writerCause]})`,{cause:error});
-      throw writerCause==='indeterminate'&&await mayHaveLeft(jobId,address)?Object.assign(failure,{vetWriteUnknown:true}):failure;
+      if(writerCause==='indeterminate'&&await mayHaveLeft(jobId,address))throw Object.assign(failure,{vetWriteUnknown:true});
+      // A failed or busy read before the job's first CREATE, with the anchor's proof that nothing was signed for it, refuses nothing.
+      if(writerCause==='indeterminate'&&readFailed&&orchestrator&&role==='seller'
+        &&await anchor.unsignedProof?.({logicalAddress:address,artifactKind:'CompositeVerificationRecord'}).catch(()=>null))failure.vetReadFailed=true;
+      throw failure;
     });
     const strict=await verifyCompositeVerificationRecord(made.record,{jobId,evaluatedParty:identityBundle.presentedBy,bundleHash:identityBundleHash(identityBundle),requirement,verifier:wallet.claim,freshness:[],dealSpecific:[]},{nowMs:now,resolve:async()=>null,resolveRecipe:async()=>null,isRecipeSignerAuthorized:()=>false,isVerifyResultSignerAuthorized:()=>false,resolvePublicKey:verifier.resolvePublicKey,verify:verifier.verify,verifyAuthorityAttestation:()=> 'unresolved'});
     if(strict.status!=='valid')throw new Error(`party Vet closure failed: ${strict.status}:${strict.code}`);

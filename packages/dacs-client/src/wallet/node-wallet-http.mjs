@@ -1,5 +1,6 @@
 // One bounded JSON-RPC read over a node transport owner, for readers outside this package that need a node method the
 // read-only authority capability does not send, and the check of the node's route. It reaches only the owner's own endpoint.
+import { setTimeout as delay } from 'node:timers/promises';
 import { PROOF_CONNECTION_CHANGED } from '@kynesyslabs/dacs/substrate';
 import { AUTHORITY_READ_DEADLINE_MS } from '../public-admission.mjs';
 import { fetchBoundedJson } from '../util/http.mjs';
@@ -19,9 +20,16 @@ export async function readNetworkInfo(endpoint, fetchImpl, signal) {
  * answer arrives after the deadline, with the refusal that `refuseGate` makes. A changed connection says nothing about the node and keeps its name.
  */
 export async function checkSignedRoute(owner, chainIdentity, signal, refuseGate) {
-  try { return await owner.checkRoute({ chainIdentity, signal }); } catch (error) {
-    throw error?.name === 'DacsError' && error.code === undefined && error.message !== PROOF_CONNECTION_CHANGED
-      ? refuseGate('deployment_unqualified', 'the node does not match the signed deployment', error) : error;
+  for (let again = true; ; again = false) {
+    try { return await owner.checkRoute({ chainIdentity, signal }); } catch (error) {
+      // The gate asks this before the key and before the send. A failed or busy read says nothing about the node, so it is asked once more.
+      if (again && !signal?.aborted && ['timeout', 'unavailable'].includes(error?.kind)) {
+        await delay(50);
+        continue;
+      }
+      throw error?.name === 'DacsError' && error.code === undefined && error.message !== PROOF_CONNECTION_CHANGED
+        ? refuseGate('deployment_unqualified', 'the node does not match the signed deployment', error) : error;
+    }
   }
 }
 
