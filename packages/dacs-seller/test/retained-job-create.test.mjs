@@ -868,7 +868,8 @@ for (const kind of ['Listing', 'Deliverable']) {
     complete = true;
     if (kind === 'Deliverable') {
       chain.history = () => jsonResponse(ok([]));
-      await assert.rejects(publish(world, delivery), { code: 'indeterminate' });
+      assert.deepEqual(await publish(world, delivery), { status: 'indeterminate', noResend: true,
+        reason: `the signed CREATE ${signed.hash} awaits chain proof of non-execution on a node with a bounded execution window` });
       assert.deepEqual([decisions, node.confirms, node.broadcasts], [1, [signed], []]);
       chain.history = null;
     }

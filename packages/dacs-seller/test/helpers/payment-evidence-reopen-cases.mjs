@@ -79,7 +79,7 @@ for (const { stop, cut, fresh, refused } of cases) {
   test(`two commands after restart read back one payment record when ${stop}`, { timeout: 60_000 }, async t => {
     const directory = realpathSync(mkdtempSync(join(tmpdir(), 'evidence-reopen-')));
     t.after(() => rmSync(directory, { recursive: true, force: true }));
-    const chain = evidenceChain(), approval = recordingApproval(), path = join(directory, 'reservations.sqlite');
+    const chain = evidenceChain({ reviewed: true }), approval = recordingApproval(), path = join(directory, 'reservations.sqlite');
     const store = openDurableWalletJournal({ path, mode: 'create' });
     const pause = () => { throw new Error('TEST waiting for evidence'); };
     const signer = { address, signHex: cut === 'key' ? pause : signText };
@@ -161,7 +161,7 @@ for (const { stop, cut, fresh, refused } of cases) {
         chain.head = closeAt(active.keyCall.referenceBlock);
         await assert.rejects(owner.adapter.signCreate(order), { code: 'signer_lane_busy' });
         assert.deepEqual((await owner.reservation()).active.keyCall.closing, {
-          block: { number: chain.head, hash: chain.blockHash(chain.head) }, build: '1.0.0-rc.33',
+          block: { number: chain.head, hash: chain.blockHash(chain.head) }, build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a',
         });
         assert.deepEqual([approval.settlements.length, chain.broadcasts.length], [0, 0]);
         chain.head = overAt(chain.head);

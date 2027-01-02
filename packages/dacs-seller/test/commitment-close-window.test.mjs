@@ -62,8 +62,9 @@ for (const fault of ['missing', 'unreadable']) test(`a ${fault} block before the
   useNumber(s.node, 97);
   s.node.blocks.length = 0;
   await s.open()();
-  assert.deepEqual(s.node.blocks.filter(read => !read.locked).map(read => read.number), blocks(89, 116));
-  assert.deepEqual(s.node.blocks.filter(read => read.locked).map(read => read.number), blocks(89, 116));
+  // Each proof reads its whole window, and then the block of the other write at the number.
+  assert.deepEqual(s.node.blocks.filter(read => !read.locked).map(read => read.number), [...blocks(89, 116), 97]);
+  assert.deepEqual(s.node.blocks.filter(read => read.locked).map(read => read.number), [...blocks(89, 116), 97]);
   assert.equal(s.ended(), s.first.intent.input.artifact.agreementHash);
   assert.equal(s.released(), true);
 });
@@ -262,10 +263,12 @@ for (const fault of ['lists the signed hash', 'never answers']) test(`an asked c
   chain.source.fetchImpl = source.fetchImpl;
   node.listedAt = undefined;
   node.blocks.length = 0;
+  node.calls.length = 0;
   const end = await check();
   assert.deepEqual([end.outcome, end.reason], ['released', 'never-executed']);
-  assert.deepEqual(node.blocks.map(read => read.number), blocks(99, 126));
-  assert.equal(node.calls.includes('getAddressNonce'), false);
+  // The whole window, and then the block of the other write at the number, which is asked once.
+  assert.deepEqual(node.blocks.map(read => read.number), [...blocks(99, 126), 103]);
+  assert.equal(node.calls.filter(message => message === 'getAddressNonce').length, 1);
 });
 
 test('a late commitment continues its confirmed blocks across restarts and checks the close under lock', async () => {
@@ -294,14 +297,18 @@ test('a late commitment continues its confirmed blocks across restarts and check
     assert.equal(s.released(), false);
     s.node.unreadable = undefined;
     await s.open()();
-    assert.ok(s.node.blocks.every(read => !read.locked || read.number >= 600));
+    const locked = s.node.blocks.filter(read => read.locked).map(read => read.number);
     if (fault === 'listedAt') {
+      assert.ok(locked.every(number => number >= 600));
       assert.equal(s.ended(), undefined);
       assert.equal(s.released(), false);
       assert.equal(s.saved.filter(name => name === 'approval').length, 0);
       assert.equal(s.artifacts.get('dacs/locked-window/v1/commitment/' + s.first.hash).witness.prefix.listed.number, 398);
       continue;
     }
+    // The proof that ends the commitment reads the whole window once more under the lock.
+    assert.deepEqual(locked.slice(-529), blocks(89, 617));
+    assert.ok(locked.slice(0, -529).every(number => number >= 600));
     assert.equal(s.ended(), s.first.intent.input.artifact.agreementHash);
     assert.equal(s.saved.filter(name => name === 'approval').length, 1);
   }
