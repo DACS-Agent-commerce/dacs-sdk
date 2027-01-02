@@ -63,7 +63,7 @@ const refusedCommitment=async (t,early=false,order={})=>{
  publisher.source.observeBinding=async()=>publisher.source.transportBinding;
  publisher.source.recoverStorageWrite=async({signedTransaction})=>{resends.push(signedTransaction.hash);};
  publisher.source.binding=async({hash})=>({disposition:hash===refusedHash?'pending':'included'});
- const {use,over}=provableEnds(publisher);
+ const {use,over}=provableEnds(publisher,{identifyUsed:true});
  let refusedHash;
  publisher.controls.request=async request=>{
   const signed=signCreate(request);refusedHash=signed.hash;

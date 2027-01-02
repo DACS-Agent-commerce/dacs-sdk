@@ -18,6 +18,7 @@ test('ordinary delegated begin and exact replay leave replies empty while two-si
   const routes = createDelegatedSessionRoutes({
     twoSided: false, listing: order.listing, wire, internals, sessions, hostLease, now, publicEndpoint: ENDPOINT,
     store: sellerSessionStore(internals), capabilityStore: sellerCapabilityStore(internals), maxStartsPerHour: 12,
+    context: { orderRefusal: null }, // as the host on a deployment with a proven window
   });
   const send = body => routes.handlers[BEGIN_PATH]({
     body, rawBody: Buffer.from(canonicalize(body)), signal: new AbortController().signal,

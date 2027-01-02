@@ -485,6 +485,28 @@ test('another order waits for the whole window of a lost delivery and then takes
   assert.deepEqual([w.effects(), chain.broadcasts.map(tx => tx.content.nonce)], [[2, 2], [1, 1]]);
 });
 
+// Another transaction uses the wallet's next number in a new confirmed block, which lists it unless it is hidden. Returns its hash.
+function spendInNextBlock(w, chain) {
+  const spent = w.spend();
+  chain.later(1);
+  const blockOf = w.node.blockOf, spentBlock = chain.head;
+  w.node.blockOf = tx => (tx.hash === spent ? spentBlock : blockOf(tx));
+  const reply = w.node.reply;
+  w.node.reply = async row => {
+    const call = row.body.params[0];
+    if (call.message === 'getBlockByNumber' && call.data.blockNumber === spentBlock) {
+      const answer = await reply(row);
+      const body = await answer.json();
+      if (!w.control.hidden.has(spent)) {
+        body.response.content.ordered_transactions = [...body.response.content.ordered_transactions, spent];
+      }
+      return Response.json(body);
+    }
+    return reply(row);
+  };
+  return spent;
+}
+
 async function lostDeliveryWithProof(t, options) {
   const order = await orders(t, options);
   const { chain, first, publish, read } = order;
@@ -523,7 +545,7 @@ test('a live Deliverable whose number is spent during approval is not signed the
   const approve = Object.assign(async request => { spend?.(); return approval(request); }, approval);
   const { w, chain, first, publish, restart } = await lostDeliveryWithProof(t, { approve });
   const approvals = w.approvals();
-  spend = w.spend;
+  spend = () => spendInNextBlock(w, chain);
   await assert.rejects(publish(first.delivery), { code: 'indeterminate' });
   spend = undefined;
   assert.deepEqual([w.approvals(), w.effects()], [approvals + 1, [1, 1]]);
@@ -604,24 +626,8 @@ test('a saved Listing replacement stays held across restart while the spend of i
   assert.equal(intent.supersedes.hash, first.hash);
   assert.equal(intent.transaction.content.nonce, 1);
   assert.deepEqual(w.effects(), [1, 1]);
-  const spent = w.spend();
+  const spent = spendInNextBlock(w, chain);
   assert.equal(w.node.nonce, 1);
-  chain.later(1);
-  const blockOf = w.node.blockOf, spentBlock = chain.head;
-  w.node.blockOf = tx => (tx.hash === spent ? spentBlock : blockOf(tx));
-  const reply = w.node.reply;
-  w.node.reply = async row => {
-    const call = row.body.params[0];
-    if (call.message === 'getBlockByNumber' && call.data.blockNumber === spentBlock) {
-      const answer = await reply(row);
-      const body = await answer.json();
-      if (!w.control.hidden.has(spent)) {
-        body.response.content.ordered_transactions = [...body.response.content.ordered_transactions, spent];
-      }
-      return Response.json(body);
-    }
-    return reply(row);
-  };
   await w.world.restart();
   w.clock.time++;
   const held = async () => {

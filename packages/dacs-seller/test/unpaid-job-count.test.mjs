@@ -126,7 +126,9 @@ async function shop(t, fixture = accountingPort) {
     const key = commitmentKey(content), input = { writer: seller, logicalAddress, artifact: record, artifactKind: 'FinalityCommitmentRecord' };
     const scope = digest({ jobId, seller, buyer, agreementHash, agreementAnchor, commitment, deadline, admittedAt: T0 });
     const closingBlock = { number: 200, hash: node.blockHash(200), account: 2, time: deadline, build: WINDOW_BUILD };
-    const fields = { scope, closingBlock, head: node.head, first: 1, last: 2 };
+    // A complete proof names the blocks that were read for the payment and the two fork facts they were read under.
+    const blocks = { scope: 'TEST-blocks', number: closingBlock.number, hash: closingBlock.hash, forks: { l2psSettlement: 0, referenceBlockRoom10: true } };
+    const fields = { scope, closingBlock, blocks, head: node.head, first: 1, last: 2 };
     const proof = { ...fields, digest: digest(fields) };
     const row = { stage: 'verified', input, inputHash: digest(input), hash, receipt, signedProjection: { hash, content }, transaction: { content },
       unpaidClose: { ...proof } };
@@ -237,11 +239,12 @@ test('seventeen retired commitments share one place and keep their separate proo
   await turn();
   assert.deepEqual(released(), jobs);
   // One order will not be visited. The fork change also invalidates its old proof.
+  const { nonceEnforcement } = f.node.forks;
   f.node.forks.nonceEnforcement = { activated: true };
   await f.sweep();
   assert.deepEqual(released(), []);
   await assert.rejects(f.next(), { code: 'peer_job_capacity' });
-  delete f.node.forks.nonceEnforcement;
+  f.node.forks.nonceEnforcement = nonceEnforcement;
   await turn();
   assert.equal(released().length, 16);
   await turn();

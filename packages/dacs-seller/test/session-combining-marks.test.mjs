@@ -14,7 +14,8 @@ for (const twoSided of [false, true]) test(`a ${twoSided ? 'two-sided' : 'saved 
   const w = await custodyWorld(t, { listingPin: body.scope.listingPin });
   const { internals, sessions, hostLease } = w.custody;
   const { handlers } = createDelegatedSessionRoutes({ twoSided, listing: order.listing, wire, internals, sessions, hostLease, now: () => w.clock.time,
-    publicEndpoint: ENDPOINT, store: sellerSessionStore(internals), capabilityStore: sellerCapabilityStore(internals), maxStartsPerHour: 12 });
+    publicEndpoint: ENDPOINT, store: sellerSessionStore(internals), capabilityStore: sellerCapabilityStore(internals), maxStartsPerHour: 12,
+    context: { orderRefusal: null } }); // as the host on a deployment with a proven window
   const send = () => handlers[BEGIN_PATH]({ body, rawBody: Buffer.from(canonicalize(body)), signal: new AbortController().signal });
   if (twoSided) await assert.rejects(send(), { status: 400, code: 'seller_session_request_invalid' });
   else {

@@ -731,6 +731,42 @@ for (const change of ['another network', 'another commitment hash', 'missing las
   });
 }
 
+// The window is 211 blocks, from the signed height 89 to the closing block 300. Every block of it is read and none lists the commitment.
+const SIGNED_HEIGHT = 89, LONG_CLOSE = 300;
+async function longWindowTurns(l2psSettlement) {
+  const s = shop(0, true, SIGNED_HEIGHT);
+  s.node.forks = { ...windowNetworkInfo().forks, l2psSettlement };
+  if (!l2psSettlement) delete s.node.forks.l2psSettlement;
+  s.node.head = LONG_CLOSE;
+  await s.open()();
+  s.node.head = LONG_CLOSE + 17;
+  for (let turn = 0; turn < 4; turn++) await s.open()();
+  const read = new Set(s.node.blocks.map(({ number }) => number));
+  for (let number = SIGNED_HEIGHT; number <= LONG_CLOSE + 16; number++) assert.ok(read.has(number), `block ${number} was read`);
+  const { closingBlock, checked } = s.artifacts.get(s.first.key).commitmentClose;
+  assert.deepEqual([closingBlock.number, checked.number], [LONG_CLOSE, LONG_CLOSE]);
+  return s;
+}
+
+for (const [label, l2psSettlement] of [
+  ['is not active', { activated: false, activationHeight: null }],
+  ['is active only from the signed height', { activated: true, activationHeight: SIGNED_HEIGHT }],
+  ['is not named', undefined],
+]) test(`a window of more than 200 blocks frees nothing when l2psSettlement ${label}`, async () => {
+  const s = await longWindowTurns(l2psSettlement);
+  assert.equal(s.held().state, 'held');
+  assert.equal(s.released(), false);
+  assert.equal(s.ended(), undefined);
+  assert.ok(!s.saved.includes('approval'));
+});
+
+for (const activationHeight of [0, SIGNED_HEIGHT - 1]) test(`a window of more than 200 blocks ends the commitment when l2psSettlement is active from block ${activationHeight}`, async () => {
+  const s = await longWindowTurns({ activated: true, activationHeight });
+  assert.equal(s.released(), true);
+  assert.equal(s.ended(), s.first.intent.input.artifact.agreementHash);
+  assert.equal(s.saved.filter(name => name === 'approval').length, 1);
+});
+
 test('neither a late nor a never-transmitted commitment is freed on rc.33', async () => {
   for (const transmitted of [true, false]) {
     const s = shop(0, transmitted);

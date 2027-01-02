@@ -255,7 +255,7 @@ test('a saved write that cannot be built again as it was is held, and a used num
   w.clock.time += HOUR_MS;
   const used = await settled(w.publish());
   assert.equal(used.error?.code, 'indeterminate');
-  assert.match(used.error.message, /the released account number is no longer next/);
+  assert.match(used.error.message, /the account number was used without an identified transaction/);
   assert.deepEqual([w.asked.length, contentsPerNumber(w.keyed), w.chain.length, (await w.row())[1]], [1, { 1: 1 }, 0, saved]);
 });
 
@@ -553,6 +553,7 @@ test('a declined replacement retains the earlier intent and the operator decisio
 
 test('a used number with no named user keeps the CREATE held', async () => {
   const w = await replacementWorld();
+  w.use(1, { named: false });
   w.controls.proofRead = (message) => (message === 'getTransactionHistory'
     ? { result: 200, response: [], require_reply: false, extra: null }
     : undefined);

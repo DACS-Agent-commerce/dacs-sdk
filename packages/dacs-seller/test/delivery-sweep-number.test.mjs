@@ -59,7 +59,7 @@ for (const kind of ['Deliverable', 'SettlementEvidence']) {
         const w = await anchorFixture({ journal, sourceJournal, artifactKinds: ['Deliverable', 'SettlementEvidence'], now: () => now });
         w.source.binding = async () => ({ disposition: 'pending' });
         w.controls.nonce = 6;
-        const { over, use } = provableEnds(w);
+        const { over, use } = provableEnds(w, { identifyUsed: true });
         const reader = w.source.chainReader();
         w.source.chainReader = () => ({ findTransferAtNonce: (...args) => { history++; return reader.findTransferAtNonce(...args); } });
         w.controls.approval = ({ transaction }) => approvals.push(transaction.content.nonce);
