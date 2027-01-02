@@ -20,14 +20,13 @@ import { killState } from '../kill-switch.mjs';
 import { SELLER_APPROVAL_LEDGER_FILE, readBoundSellerConfig } from './config.mjs';
 import { readHeldWrite } from './held-write-report.mjs';
 import { readListingPublication } from './listing-publication-record.mjs';
-import { REPORT_DIRECTORY_MAX_ENTRIES, STATUS_ROW_LIMIT, readBoundedDirectory, readBoundedFile } from './report-limits.mjs';
+import { REPORT_DIRECTORY_MAX_ENTRIES, STATUS_ROW_LIMIT, escapeRawControls, readBoundedDirectory, readBoundedFile } from './report-limits.mjs';
 
 const PUBLISHED_STAGE = 5, DOMAIN = 'domain:';
 const INCOMPLETE = 'incomplete{report_limit_exceeded}';
 // A stored string prints bare only in this form; anything else prints JSON-escaped, so it cannot forge a line or a terminal code.
 const BARE_TEXT = /^[A-Za-z0-9._:/-]{1,128}$/;
 // Characters JSON leaves raw that a terminal may still act on: DEL, the C1 controls and the Unicode line and paragraph separators.
-const rawControl = (code) => (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029;
 const ERROR_CODE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 // The suspension problems that make the section unreadable, in the order the first found is named.
 const UNREADABLE_SUSPENSION_PROBLEMS = ['root-unreadable', 'foreign-entry', 'lane-unreadable', 'lane-invalid', 'sync-failed'];
@@ -41,10 +40,6 @@ const PENDING_ASKS = ['approvals', 'pending'];
 const PAYMENT_RECORDS = ['seller', PAYMENTS_TO_CHECK_DIRECTORY];
 const PAYMENT_TEMPORARY_NAME = /^[0-9a-f]{64}\.json\.\d+\.[0-9a-f]{12}\.tmp$/;
 
-const escapeRawControls = (json) => [...json].map((character) => {
-  const code = character.charCodeAt(0);
-  return rawControl(code) ? `\\u${code.toString(16).padStart(4, '0')}` : character;
-}).join('');
 const text = (value) => (typeof value === 'string' && BARE_TEXT.test(value) ? value : escapeRawControls(JSON.stringify(value) ?? 'unknown'));
 const integer = (value) => (Number.isSafeInteger(value) ? String(value) : 'unknown');
 const ageOf = (now, at) => (Number.isSafeInteger(at) ? `${Math.floor(Math.max(0, now - at) / 1000)}s` : 'unknown');
@@ -223,6 +218,18 @@ async function domainSection(dataDirectory, config, now) {
   return listSection('domain-links', links.map(({ host, date, notice }) => [host, date, notice].filter(Boolean).join(' ')));
 }
 
+async function talksSection(dataDirectory, now, config) {
+  // Without the talk group only saved talks are shown, and a seller that has none loads no talk code.
+  if (!config.negotiation && (await readBoundedDirectory(join(dataDirectory, 'seller', 'negotiation'))).state === 'missing') return [];
+  const report = await (await import('./talk-approvals.mjs')).talkReport(dataDirectory, now, config);
+  if (report.state !== 'ok') return boundedFailure('talks', report);
+  const { open, questions, held, entries } = report;
+  const limit = integer(config.negotiation?.maxOpenTalks);
+  const lines = listSection('talks', entries.slice(0, STATUS_ROW_LIMIT).map(row => escapeRawControls(JSON.stringify(row))), entries.length);
+  lines[0] = header('talks', 'ok', [['open', open], ['questions', questions], ['held', held], ['places', open + ' of ' + limit]]);
+  return lines;
+}
+
 // A section whose source throws despite its contract shows unreadable, and the other sections still print.
 async function section(name, produce) {
   try { return await produce(); } catch (error) {
@@ -240,8 +247,8 @@ async function shownSection(name, produce) {
 
 /**
  * Prints the seller's state in `dataDirectory` (canonical) to `stdout` in one write: the `guard`, `kill`, `suspensions`, `lock`,
- * `deployment-record`, `approvals`, `profile-holds`, `payments-to-check`, `domain-links` and `wallet` sections, each a header `<name>: <state>` and, for a complete list, at most
- * STATUS_ROW_LIMIT rows and an `... and <n> more` count. An ordinary seller's `profile-holds` and `domain-links` stand only with something to show. The `wallet` section is one line: `free`, `held` with the write that
+ * `deployment-record`, `approvals`, `talks`, `profile-holds`, `payments-to-check`, `domain-links` and `wallet` sections, each a header `<name>: <state>` and, for a complete list, at most
+ * STATUS_ROW_LIMIT rows and an `... and <n> more` count. `talks` stands only for a seller of price talks. An ordinary seller's `profile-holds` and `domain-links` stand only with something to show. The `wallet` section is one line: `free`, `held` with the write that
  * holds the wallet, or `closed` while no seller has the wallet journals open (readHeldWrite). The optional orders-to-review
  * section keeps proven delivery ends visible even when the approval ledger is unreadable. A source over its bound shows
  * `incomplete{report_limit_exceeded}` and one that cannot be read `unreadable{<cause>}`, with no rows. It reads only: it creates no file, opens nothing for writing, takes no lock, makes no
@@ -258,6 +265,7 @@ export async function runStatus({ dataDirectory, stdout }) {
     section('lock', () => lockSection(dataDirectory, now)),
     section('deployment-record', () => deploymentRecordSection(now)),
     section('approvals', () => approvalsSection(dataDirectory, now)),
+    section('talks', () => talksSection(dataDirectory, now, config)),
     shownSection('profile-holds', () => profileHoldsSection(dataDirectory)),
     paymentReviewLines(dataDirectory, now),
     shownSection('domain-links', () => domainSection(dataDirectory, config, now)),

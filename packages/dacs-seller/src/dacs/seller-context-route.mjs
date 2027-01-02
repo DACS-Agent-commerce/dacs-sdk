@@ -392,7 +392,7 @@ function providerOutcome(answer, scope) {
  * instance of each: the tuple is kept inside the acceptance, so the construction registers its hook before the first admission, and throws a
  * TypeError for a missing port, an unsupported Listing, a capacity of another store or a provider pinned to another seller presenter.
  */
-export function createWireSellerContextRoute({ listing, wire, store, ledger, admissionTransaction, coordinator, capacity, provider, assertBuyerAccess, knownJob, ready, stopped, now, monotonicNow, trackContextWork, explicitResume = null, newOrdersUntil = Infinity, reserveTalk,
+export function createWireSellerContextRoute({ listing, wire, store, ledger, admissionTransaction, coordinator, capacity, provider, assertBuyerAccess, knownJob, ready, stopped, now, monotonicNow, trackContextWork, explicitResume = null, newOrdersUntil = Infinity, reserveTalk, privateDeal = undefined,
   directedVet: vet = null, savedEvaluation = null, credentials, BASE_REQUIREMENT, registry, checkUnsigned, attemptBuyerAnswer = presentations.attemptBuyerAnswer, checkAnswer = presentations.checkAnswer, challengeOfRow = presentations.challengeOfRow }) {
   const support = contextSupport(listing);
   const ports = [assertBuyerAccess, ready, stopped, now, monotonicNow, trackContextWork, wire?.admitPresentation, wire?.bindPlannedAgreementReader, coordinator?.reserveCoordinated, admissionTransaction?.begin, ledger?.attempt,
@@ -671,7 +671,7 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
     }
   }
 
-  const readPlannedAgreement = wire.bindPlannedAgreementReader(createPlannedAgreementReader({ listing, admissionRecord: admissionTransaction.admissionRecord, completedOutcomeOf: completedContextOutcome(wire.journal, seller), records, revalidate: revalidateContextOutcome }));
+  const readPlannedAgreement = wire.bindPlannedAgreementReader(createPlannedAgreementReader({ listing, admissionRecord: admissionTransaction.admissionRecord, completedOutcomeOf: completedContextOutcome(wire.journal, seller), records, revalidate: revalidateContextOutcome, privateDeal }));
   return Object.freeze({ messageLimit, handleContext, revalidateContextOutcome, readPlannedAgreement, closeJobAttempt: jobId => closeJobAttempt(running, jobId), closeAttempts: (cause) => { for (const attempt of running.keys()) attempt.close(cause); } });
 }
 

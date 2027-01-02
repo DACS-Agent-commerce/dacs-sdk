@@ -17,6 +17,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { types as nodeTypes } from 'node:util';
 import { admitRawJson, canonicalize, isCanonicalJobId, sameCanonicalClaimIdentity, sha256Hex } from '@kynesyslabs/dacs';
+import { classifyPurchase } from '@kynesyslabs/dacs/wire';
 
 // Only a provider constructed here can supply fresh evidence to the seller.
 // A context descriptor or a serialized reply cannot supply the reader.
@@ -457,7 +458,9 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // The retained-scope reader is the one given at construction, or the one bound once before the first request.
   let readRetainedScope=retainedScope,requested=false;
   const sellerPresentedBy=listing.seller.identity.presentedBy;
-  const ownTerms=t=>Boolean((!orchestrator||purchaseSupport(listing).supported)&&t?.listingPin&&t.price&&same(t.listingPin,listingPin(listing))&&t.seller===wallet.claim&&t.payee===addressForClaim(wallet.claim)&&same(t.price,purchaseSupport(listing).price));
+  // A range Listing's context has no price and no time before the parties agree: its scope must carry neither, and its one request is kept under the time null.
+  const range=listing.pricing?.kind==='negotiable'&&classifyPurchase({disposition:'verified',listing,pin:listingPin(listing)}).kind==='rfq',timeOf=scope=>range?null:scope.generatedAt;
+  const ownTerms=t=>Boolean((range||!orchestrator||purchaseSupport(listing).supported)&&t?.listingPin&&(range?!Object.hasOwn(t,'price'):t.price&&same(t.price,purchaseSupport(listing).price))&&same(t.listingPin,listingPin(listing))&&t.seller===wallet.claim&&t.payee===addressForClaim(wallet.claim));
   const contexts=new Map(),invocations=[],vets=new Map(),running=new Map(),drops=new Set(),releasing=new Map();
   // The explicit Vet resumes running now, by job id; a release or sweep of the job revokes them (evict).
   const resumes=new Map();
@@ -1320,7 +1323,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // Admission tickets fence production; membership records only answered times.
   // The orchestrator mode is part of its binding only, so counterparty bindings stay byte-identical.
   const bindingFor=(scope,buyerIdentityBundle)=>{return{scope:without(scope,'generatedAt'),buyerIdentityBundle,sellerRequirement:joined?.BASE_REQUIREMENT??SELLER_REQUIREMENT,...(joined?{directed:true}:{}),...(orchestrator?{vetMode}:{})};};
-  const validate=(scope)=>{requireJobId(scope?.jobId);if(!Number.isSafeInteger(scope.generatedAt)||scope.generatedAt<0)fail('context_time_invalid','context time must be a nonnegative safe integer');};
+  const validate=(scope)=>{requireJobId(scope?.jobId);if(range?scope.generatedAt!==undefined:!Number.isSafeInteger(scope.generatedAt)||scope.generatedAt<0)fail('context_time_invalid','context time must be a nonnegative safe integer');};
   const admissible=(row,ticket)=>Boolean(row?.binding&&same(row.binding,ticket.binding)
     &&row.lifecycle?.incarnation===ticket.incarnation&&row.lifecycle.epoch===ticket.epoch
     &&row.lifecycle.state!=='ended'
@@ -1341,11 +1344,11 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
       const fresh=!current.lifecycle;
       current.lifecycle??={incarnation:randomUUID(),epoch:0,state:'open',times:[]};
       const life=current.lifecycle;
-      if(life.state==='ended'||(life.state==='selected'&&life.selected!==scope.generatedAt))fail('context_released','the context request was released');
-      if(!life.times.includes(scope.generatedAt)&&life.times.length>=CONTEXT_TIMES)fail('context_capacity','no further context request times can be admitted');
+      if(life.state==='ended'||(life.state==='selected'&&life.selected!==timeOf(scope)))fail('context_released','the context request was released');
+      if(!life.times.includes(timeOf(scope))&&life.times.length>=CONTEXT_TIMES)fail('context_capacity','no further context request times can be admitted');
       return fresh?current:undefined;
     });
-    return{ticket:ticketFor(row,scope.generatedAt)};
+    return{ticket:ticketFor(row,timeOf(scope))};
   }
   const descriptor=(input,vetRequirements)=>({input:without(input,'generatedAt'),vetRequirements});
   const checkpointRecord=(row,role)=>{
@@ -1364,7 +1367,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   async function project(row,time,produced){
     if(!ownTerms(row.binding?.scope)||sellerFulfilmentVetModeOf(row.binding?.vetMode)!==vetMode)return null;
     const expected=proofIdentity(row);if(!expected)return null;
-    const buyerIdentityBundle=row.binding.buyerIdentityBundle,scope={...row.binding.scope,generatedAt:time};
+    const buyerIdentityBundle=row.binding.buyerIdentityBundle,timed=time===null?{}:{generatedAt:time},scope={...row.binding.scope,...timed};
     const records=[],requirements=[],verified={};
     const proof=joined?await directedProof(row,expected,produced):null;
     const sellerRequirement=proof?proof.requirement:SELLER_REQUIREMENT;
@@ -1388,7 +1391,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
       records[index]={identityBundle:clone(bundle),vetRecordRef:recordRef};
       requirements[index]={vetRecordRef:clone(recordRef),evaluatedParty:bundle.presentedBy,requirement:clone(requirement),verifier:authority,freshness:[],dealSpecific:[]};
     }
-    const input={jobId:row.jobId,verifiedListing:{disposition:'verified',listing,pin:listingPin(listing)},buyer:records[0],seller:records[1],selectedRail:{...DEM_RAIL},payoutBindings:[{railId:DEM_RAIL.railId,phaseIndex:protocolSupport(listing).phases.payment,payeeAddress:scope.payee}],generatedAt:time};
+    const input={jobId:row.jobId,verifiedListing:{disposition:'verified',listing,pin:listingPin(listing)},buyer:records[0],seller:records[1],selectedRail:{...DEM_RAIL},payoutBindings:[{railId:DEM_RAIL.railId,phaseIndex:protocolSupport(listing).phases.payment,payeeAddress:scope.payee}],...timed};
     const value=descriptor(input,requirements);
     if(row.seller&&(!same(row.seller.input,value.input)||!same(row.seller.vetRequirements,value.vetRequirements)))return null;
     return{scope,input,vetRequirements:requirements,proofs:expected,...(proof?{proof,verified}:{})};
@@ -1435,17 +1438,17 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     if(produced.disposition==='indeterminate')return produced;
     if(produced.refused)return typeof produced.refused==='object'?produced.refused:{disposition:'rejected',reason:'context binding conflict'};
     const row=await state.read(scope.jobId);authorized(row,admitted.ticket,false);
-    const candidate=await project(row,scope.generatedAt,produced);if(joined)guard(job,'context');if(candidate?.refused)return candidate.refused;if(!candidate)fail('party_vet_unavailable','the exact context proofs do not authenticate');
+    const candidate=await project(row,timeOf(scope),produced);if(joined)guard(job,'context');if(candidate?.refused)return candidate.refused;if(!candidate)fail('party_vet_unavailable','the exact context proofs do not authenticate');
     return buyerAnswer(await finish(scope.jobId,admitted.ticket,candidate,true));
   }
   async function readCandidate(scope,buyerIdentityBundle){
     validate(scope);assertAccess(buyerIdentityBundle.presentedBy);
     const row=await state.read(scope.jobId);
     if(!row?.binding||!row.lifecycle||!same(row.binding,bindingFor(scope,buyerIdentityBundle)))return null;
-    const ticket=ticketFor(row,scope.generatedAt);
+    const ticket=ticketFor(row,timeOf(scope));
     // An orchestrator non-pass never retains an answer time, so only the admitted request is checked for it.
     if(!(orchestrator?admissible(row,ticket):eligible(row,ticket)))return null;
-    const candidate=await project(row,scope.generatedAt);
+    const candidate=await project(row,timeOf(scope));
     if(candidate?.refused)return orchestrator&&!admissible(await state.read(scope.jobId),ticket)?null:candidate;
     if(!candidate||!eligible(row,ticket))return null;
     try{return await finish(scope.jobId,ticket,candidate);}catch(error){if(!['context_released','binding-changed','conflict'].includes(error?.code))throw error;return null;}
@@ -1477,7 +1480,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     requested=true;validate({jobId,generatedAt});assertAccess(buyerIdentityBundle.presentedBy);
     const row=await state.read(jobId);
     if(!row?.binding||!row.lifecycle)return{disposition:'indeterminate',reason:'buyer context is not retained'};
-    const ticket=ticketFor(row,generatedAt);
+    const ticket=ticketFor(row,timeOf({generatedAt}));
     if(!eligible(row,ticket))return{disposition:'rejected',reason:'the context request was released'};
     if(!same(row.binding.buyerIdentityBundle,buyerIdentityBundle)||!same(row.binding.scope.listingPin,pin))return{disposition:'rejected',reason:'seller context differs from buyer context'};
     // A completed route can only identify an already admitted candidate.
@@ -1487,7 +1490,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     }
     let candidate;
     // An unavailable readback names its cause class (timeout, damaged journal, ...) and never answers a context.
-    try{candidate=await project(row,generatedAt);}catch(error){if(!orchestrator)throw error;return{disposition:'indeterminate',reason:`party Vet readback failed (${readbackCause(error)})`};}
+    try{candidate=await project(row,ticket.time);}catch(error){if(!orchestrator)throw error;return{disposition:'indeterminate',reason:`party Vet readback failed (${readbackCause(error)})`};}
     if(!candidate||candidate.refused)return{disposition:'indeterminate',reason:'party Vet receipts no longer authenticate'};
     try{await finish(jobId,ticket,candidate);}catch(error){if(!['context_released','binding-changed','conflict'].includes(error?.code))throw error;return{disposition:'indeterminate',reason:'the context lifecycle changed'};}
     return{disposition:'present',value:{input:clone(candidate.input),vetRequirements:clone(candidate.vetRequirements)}};
@@ -1496,7 +1499,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // those two writes), or admitted and not ended. A missing row says nothing: nothing marks an
   // ended job whose row was deleted.
   const resumableRow=(row,scope,buyerIdentityBundle)=>Boolean(row?.binding&&same(row.binding,bindingFor(scope,buyerIdentityBundle))
-    &&(!row.lifecycle||admissible(row,ticketFor(row,scope.generatedAt))));
+    &&(!row.lifecycle||admissible(row,ticketFor(row,timeOf(scope)))));
   const hasOperations=ops=>Object.values(ops??{}).some(entries=>Object.keys(entries??{}).length>0);
   // Whether the row shows any signing started for the party: a retained presentation or Vet
   // record of the seller, or a checkpoint, step or signature of the SDK steps.
@@ -1573,7 +1576,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     const live=resumes.get(job.jobId)??new Set();resumes.set(job.jobId,live.add(job));
     try{
       const row=await state.read(scope.jobId);
-      if(!row?.binding||!row.lifecycle||!admissible(row,ticketFor(row,scope.generatedAt)))return null;
+      if(!row?.binding||!row.lifecycle||!admissible(row,ticketFor(row,timeOf(scope))))return null;
       const [candidate]=(await anchor.withheldCreates({jobId:scope.jobId})).filter(withheld=>withheld.artifactKind==='CompositeVerificationRecord');
       if(!candidate)return null;
       job.incarnation=row.lifecycle.incarnation;

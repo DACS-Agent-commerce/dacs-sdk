@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { authenticateInCodeRecipeSnapshot, createFsFencedSessionStore, ed25519Verify, publicKeyFromRaw, sha256Hex, vetKey, pinSessionRecipeRegistrySnapshot, recoverSessionRecipeRegistrySnapshot, SESSION_RECIPE_REGISTRY_SNAPSHOT_CHECKPOINT_KEY, CONTROL_PROVED, decidePair, evaluationDigest, ownSide, BASE_REQUIREMENT, compositeVerificationAddress, decodeDemosAnchorReceiptProof, expectedEvaluations, otherSide, possibleRequirements, signedRecord, DACS_STANDARD_PIN, DEMOS_CCI_RESPONSE_LIMITS, canonicalDemosAgentPublicKey, canonicalize, contentHash, ageLimits, inCodeDomainRecipe, readAgeSetting, readListedSocialLinks } from '@kynesyslabs/dacs';
 import { PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION, admitParticipant, expectParticipant, stillAdmitted } from '@kynesyslabs/dacs/ingress/v1';
-import { EVIDENCE_HARD_LIMITS, catchUp, paymentProgressStatus, startFor } from '@kynesyslabs/dacs/evidence';
+import { EVIDENCE_HARD_LIMITS, catchUp, paymentProgressStatus, isRecordGone, startFor } from '@kynesyslabs/dacs/evidence';
 import { signRetainedInPass } from '../devnet-demo/wallet-signature-pass.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { writeDiagnosticLine } from '../seller-diagnostics.mjs';
@@ -119,7 +119,7 @@ function identityReader({ node, fetchImpl }) {
 // A state proof reaches back fewer blocks than this. An older record cannot be proven, from any start.
 const RECORD_REACH = EVIDENCE_HARD_LIMITS.maxHistoryBlocks - 1;
 
-function blockChecks({ db, chain, signing, nodeSource, signal, track, log, now, orderEnded, finalResultFrom }, { trustFrom, provePayment, catchUp: walk = catchUp }) {
+function blockChecks({ db, chain, signing, nodeSource, signal, track, log, now, orderEnded, finalResultFrom, talk }, { trustFrom, provePayment, catchUp: walk = catchUp }) {
   db.exec(`CREATE TABLE IF NOT EXISTS checked_blocks (genesis_hash TEXT PRIMARY KEY, height INTEGER NOT NULL,
     hash TEXT NOT NULL, checked_at INTEGER NOT NULL, refresh_blocks TEXT)`);
   const { genesisHash } = chain;
@@ -160,7 +160,8 @@ function blockChecks({ db, chain, signing, nodeSource, signal, track, log, now, 
   const waiting = new Map();
   const write = db.transaction(save => {
     for (const [address, row] of waiting) {
-      if (proof.get(genesisHash, address, row.mask).mask === 3) free.run(genesisHash, address);
+      // An open price talk keeps its orders for renewal. A failed decision has its own row and ends with its proof.
+      if (proof.get(genesisHash, address, row.mask).mask === 3 && !(talk && row.job)) free.run(genesisHash, address);
       else hold.run(genesisHash, address, row.job, row.first);
     }
     save?.();
@@ -269,9 +270,24 @@ function missingProof(part) {
   throw Object.assign(new TypeError('seller record proof missing ' + part), { code: 'two_sided_' + part + '_missing' });
 }
 
+// What the operator reads about the checks of a price talk. A fixed price prints none of it.
+export const TALK_CHECK_AGAIN = 'A check of this price talk could not be read from the network yet. Until it can, no answer and no Agreement is signed for it. The program tries again by itself.';
+export const TALK_CHECK_GONE = 'A check of this price talk was withdrawn or replaced on the network. The talk cannot go on, and no answer and no Agreement is signed for it.';
+// Prints when the state of a record changes, not at every try. A record that is gone stays gone.
+function talkSentences(log) {
+  const told = new Map();
+  return (job, direction, sentence) => {
+    const key = job + '/' + direction, last = told.get(key);
+    if (last === sentence || last === TALK_CHECK_GONE) return;
+    if (!sentence) { told.delete(key); return; }
+    told.set(key, sentence);
+    log(sentence + ' Order: ' + job);
+  };
+}
+
 // Snapshot release policy once. Re-read the clock and the exact durable entry on each check.
 // The release checkpoint must exist. Each read then walks from the newest block proven here at or below the CREATE.
-function recordReaders(inputs, { stored, signing }, { seller, admission, signal, log }) {
+function recordReaders(inputs, { stored, signing }, { seller, admission, signal, log, talk, tell }) {
   const { chain, recordProof: proof } = inputs;
   if (stored !== twoSidedParts.stored) {
     const finalResultFrom = proof?.finalResultFrom;
@@ -297,6 +313,7 @@ function recordReaders(inputs, { stored, signing }, { seller, admission, signal,
   if (typeof proof.readTransaction !== 'function') missingProof('transaction_reader');
   if (typeof proof.journalFor !== 'function') missingProof('journal');
   const readTransaction = (hash, stop) => proof.readTransaction(hash, stop);
+  const renewed = new Map();
   function forSource(source, { recordStart, recordReached }) {
     const bind = direction => async ({ record, receipt, logicalAddress }) => {
       if (signal.aborted) return false;
@@ -312,10 +329,15 @@ function recordReaders(inputs, { stored, signing }, { seller, admission, signal,
         }
         if (signal.aborted) return false;
         let why = 'record-mismatch';
-        const proven = await stored({ record, receipt, logicalAddress, direction, expectedWriter, journal,
+        const request = { record, receipt, logicalAddress, direction, expectedWriter, journal,
           signal, start, startAt: recordStart, onReached: recordReached, onUnknown: reason => { why = reason; },
-          source, clock, maxFutureSkewMs, finalResultFrom, readTransaction });
+          source, clock, maxFutureSkewMs, finalResultFrom, readTransaction, ...(talk && { renewed }) };
+        const proven = await stored(request);
         if (!proven && !signal.aborted) log('two_sided_record_unproven: ' + why);
+        if (talk) {
+          const gone = !proven && await isRecordGone(request);
+          if (!signal.aborted) tell(job, direction, proven ? null : gone ? TALK_CHECK_GONE : TALK_CHECK_AGAIN);
+        }
         return proven;
       } catch { return false; }
     };
@@ -484,7 +506,9 @@ export function wireTwoSidedHost({ context, db, store, dataDirectory, seller, li
   assertTwoSidedParts(parts, { chain: inputs.chain, needsNodeSource: !inputs.nodeSource });
   const ages = readAgeSetting(inputs.credentialAges);
   if (!ages.ok) throw Object.assign(new TypeError(ages.error.reason), { code: ages.error.code });
-  const records = recordReaders(inputs, parts, { seller, admission, signal, log });
+  const talk = listing.pricing?.kind === 'negotiable';
+  const tell = talkSentences(log);
+  const records = recordReaders(inputs, parts, { seller, admission, signal, log, talk, tell });
   providers.set(context, { policyDigest: inputs.policyDigest });
   const { createSellerDirectedVet, createOwnRecord, createSellerReplies, createUnpaidReservation, createSellerVetRowState,
     createCheckEnd, recoverSellerVetAtStartup, requiredStanding, signing } = parts;
@@ -507,7 +531,7 @@ export function wireTwoSidedHost({ context, db, store, dataDirectory, seller, li
     try { return admission().admissionRecord(jobId)?.state === 'aborted' || store.jobSlotReleased(jobId) === true; }
     catch { return false; }
   }
-  const blocks = blockChecks({ ...host, chain, signing, nodeSource, orderEnded, finalResultFrom: records.finalResultFrom }, parts);
+  const blocks = blockChecks({ ...host, chain, signing, nodeSource, orderEnded, finalResultFrom: records.finalResultFrom, talk }, parts);
   const storage = records.forSource(nodeSource, blocks);
   const { recordProven } = blocks;
   const unpaid = jobId => {
@@ -636,7 +660,7 @@ export function wireTwoSidedHost({ context, db, store, dataDirectory, seller, li
     const same = (left, right) => canonicalize(left) === canonicalize(right);
     const key = 'party-vet/' + sha256Hex(canonicalize([seller, jobId]));
     const kept = await vetStore.read(key);
-    const { generatedAt, ...input } = context.input;
+    const { generatedAt = null, ...input } = context.input; // A range context has no Agreement time and keeps null.
     const life = kept?.lifecycle;
     if (kept?.version !== 'dacs-devnet-demo-party-vet-state/v2' || kept.writer !== seller || kept.jobId !== jobId ||
         !life?.times.includes(generatedAt) || !(life.state === 'open' || (life.state === 'selected' && life.selected === generatedAt)) ||
@@ -705,7 +729,14 @@ export function wireTwoSidedHost({ context, db, store, dataDirectory, seller, li
         peerAbort.abort();
         fail();
       }
-      return peerRead;
+      const found = await peerRead;
+      if (!found && talk && !limits.signal.aborted) {
+        // No reading found the record. The saved receipt still names its write, so the operator is told what became of it.
+        const receipt = (await vetStore.read(copies))?.proven?.[0]?.receipt;
+        if (receipt) await storage.peer({ record: copy, receipt, logicalAddress: receipt.logicalAddress });
+        else tell(jobId, 'peer', TALK_CHECK_AGAIN);
+      }
+      return found;
     };
     // Read every saved peer copy. Do not repair a missing copy or cache a receipt during admission.
     const copies = vetKey(buyerBundle.presentedBy, jobId) + '/copies';
@@ -727,5 +758,5 @@ export function wireTwoSidedHost({ context, db, store, dataDirectory, seller, li
   return { bind, recover, buyerAdmission, replies: replies.handler,
     admission: { buyerCredentials, vetRowState: jobId => vetRowState(jobId), paymentExposed: jobId => !unpaid(jobId) },
     agent: { local: { profile, policyDigest: inputs.policyDigest }, expectedEvaluations, otherSide, ownSide, decidePair, readVetPair,
-      commitmentStart, finalResultFrom: records.finalResultFrom, listed: blocks.listed, beforeSigning, ownList, readSavedRequest: id => store.readSavedRequest(id) } };
+      readKept: jobId => vetStore.read('party-vet/' + sha256Hex(canonicalize([seller, jobId]))), commitmentStart, finalResultFrom: records.finalResultFrom, listed: blocks.listed, beforeSigning, ownList, readSavedRequest: id => store.readSavedRequest(id) } };
 }

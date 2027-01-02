@@ -39,6 +39,7 @@ import { createRequestPlaces } from './seller-request-places.mjs';
 import { delegatedCommandRoutes } from './seller-delegated-capabilities.mjs';
 import { createPaymentDispatch, DispatchedAnswer, SELLER_BACKGROUND_PAYMENTS_MAX } from './seller-payment-dispatch.mjs';
 import { commitmentBody } from './commit-on-signature.mjs';
+import { dealOutcome, refuseScope, runEntry, sameDeal, talkRoutes } from './negotiation/http-steps.mjs';
 import { ASK_LEASE_MARGIN_MS, createPaymentAskTurns } from './payment-ask-turns.mjs';
 import { failureCause, SellerRefusedError, SellerUnavailableError } from './seller-client-failures.mjs';
 import { cachedCosignature, PROPOSAL_PATH, routeEvidence, PAYMENT_PATH, COMMITMENT_SIGNATURE_PATH, COMMITMENT_PATH, capacityClassOf, SIGNATURE_ROUTES, ROUTES, POINTED_ROUTES } from './seller-http-routes.mjs';
@@ -202,7 +203,7 @@ export function createCompletedOutcomeReader({ journal, seller }) {
 // `hostClosing()` says whether the host has begun to close; a command then no longer waits for a running payment.
 export function createSellerHttpHandler(agent, options = {}) {
   assertKitOperationAdmitted('createSellerHttpHandler');
-  const { authentication, bodyTimeoutMs = 5000, maxRequestsPerWindow = 120, rateWindowMs = 60000, maxConcurrent = SELLER_HTTP_MAX_CONCURRENT, commitOnSignature = false, publicSignedCreates = null, context = null, wire, listener, now = () => performance.now(), explicitResume = null, publicRoutes = null, sessionRoutes = null, delegatedCommands = null, hostClosing = () => false, trackPaymentWork = (start) => start() } = options;
+  const { authentication, bodyTimeoutMs = 5000, maxRequestsPerWindow = 120, rateWindowMs = 60000, maxConcurrent = SELLER_HTTP_MAX_CONCURRENT, commitOnSignature = false, publicSignedCreates = null, context = null, talkHost = null, wire, listener, now = () => performance.now(), explicitResume = null, publicRoutes = null, sessionRoutes = null, delegatedCommands = null, hostClosing = () => false, trackPaymentWork = (start) => start() } = options;
   if (authentication !== undefined) throw new TypeError('createSellerHttpHandler no longer takes `authentication`: the `wire` context is its only authenticator');
   if (listener !== undefined && (!['proxy', 'tls'].includes(listener?.mode) || typeof listener.expectedHost !== 'string')) throw new TypeError('listener is { mode: "proxy" | "tls", expectedHost }');
   if (typeof now !== 'function') throw new TypeError('now must be a function');
@@ -211,7 +212,8 @@ export function createSellerHttpHandler(agent, options = {}) {
   const twoSided = wire.binding?.profile === undefined ? TP1_PROFILE_REVISION !== 'TP-1' : twoSidedProfile(wire.binding.profile);
   if (![bodyTimeoutMs, maxRequestsPerWindow, rateWindowMs, maxConcurrent].every((n) => Number.isSafeInteger(n) && n > 0)) throw new Error('seller transport limits must be positive integers');
   if (typeof commitOnSignature !== 'boolean') throw new TypeError('commitOnSignature must be boolean');
-  const routes = commitOnSignature ? SIGNATURE_ROUTES : ROUTES;
+  const rfq = Boolean(wire.range && talkHost);
+  const routes = rfq ? talkRoutes(ROUTES, DACS_SELLER_HTTP_PATHS.proposals) : commitOnSignature ? SIGNATURE_ROUTES : ROUTES;
   const effectRoutes = createSellerEffectRoutes({ commitOnSignature });
   const runPaymentClaim = createPaymentAskTurns({ keepMs: ASK_PLACE_KEPT_MS });
   if (wire.signer.claim !== agent.claim) throw new Error('seller transport identity must match the independently configured agent');
@@ -338,18 +340,18 @@ export function createSellerHttpHandler(agent, options = {}) {
   // The public routes, the context challenge and a signed read run no effect, so a resume header there is refused before any work.
   const refuseMisplacedResume = (resumeHeader) => { if (resumeHeader !== null) throw new SellerTransportError('explicit_resume_mismatch', 409); };
   // The Base route of an exact request path, if any: its table entry, or the context challenge or context step.
-  const baseRouteOf = (path, table = routes) => ({ route: table[path], contextChallenge: context !== null && path === DACS_SELLER_HTTP_PATHS.contextChallenge,
+  const baseRouteOf = (path, table = routes) => ({ route: table[path], entry: rfq && path === DACS_SELLER_HTTP_PATHS.entry, contextChallenge: context !== null && path === DACS_SELLER_HTTP_PATHS.contextChallenge,
     contextStep: typeof context?.handleContext === 'function' && path === DACS_SELLER_HTTP_PATHS.context });
   // Runs one admitted request on the Base route of `path` and writes its answer to `res`, an HTTP response or a DispatchedAnswer.
   // `header` is the signed request envelope and `onOpened` receives the request the wire opened, before the answer is written.
   // `beforeReserve(request)` may refuse, by throwing, before anything is reserved; `onReserved(request)` is told once the attempt is, before its work runs.
   const finishingPayments = new Set();
-  const runRoute = async (res, { path, method, header, rawBody, body: admittedBody, resumeHeader, onOpened, beforeReserve = () => {}, onReserved = () => {}, table, accepted = null }) => {
+  const runRoute = async (res, { path, method, header, rawBody, body: admittedBody, resumeHeader, onOpened, beforeReserve = () => {}, onReserved = () => {}, table, accepted = null, command = null, request: dispatchedRequest }) => {
     let request;
     let reservation;
     let body = admittedBody;
     let bootstrapScope;
-    const { route, contextChallenge, contextStep } = baseRouteOf(path, table);
+    const { route, contextChallenge, contextStep, entry } = baseRouteOf(path, table);
     // An attempt is answered once, in this order: sign its exact bytes, await the credit check of a 200, end the attempt
     // through `end` (which first checks the attempt is still current), write. Nothing is awaited between that check and the write.
     // Only the routes the wire serves have table rows, looked up by their exact path.
@@ -435,9 +437,19 @@ export function createSellerHttpHandler(agent, options = {}) {
       if (contextStep) {
         const answer = await context.handleContext({ rawBody, header, method, path, resumeHeader });
         if (answer.request) onOpened(answer.request);
+        if (rfq && answer.status === 200 && answer.request) await talkHost.admit(answer.request.jobId);
         return await send(res, answer.status, null, answer.request, { text: answer.text });
       }
       const opening = (authenticated) => { request = authenticated; onOpened(authenticated); };
+      if (entry) {
+        refuseMisplacedResume(resumeHeader);
+        const { text, check } = await runEntry({ talkHost, now: () => wire.now(), command, opened: () => request,
+          input: { path, method, rawBody, header, onOpened: opening, request: dispatchedRequest } });
+        const headers = await signedHeaders(200, text, signerOf(res, request));
+        await creditHeld(request.jobId, res);
+        check();
+        return write(res, 200, headers, text);
+      }
       if (contextChallenge) {
         refuseMisplacedResume(resumeHeader);
         const answer = await context.challengeOnWire(wire, { header, method, path, rawBody, body, onOpened: opening });
@@ -468,6 +480,9 @@ export function createSellerHttpHandler(agent, options = {}) {
         throw new SellerTransportError('seller_effect_pending', 503);
       }
       beforeReserve(request);
+      // A talk's deal becomes a purchase on its first commitment request, or the request is refused here with nothing reserved for it.
+      const asked = rfq && path === COMMITMENT_PATH ? await talkHost.firstRequest({ request, body, command }) : null;
+      const commitDeal = async () => dealOutcome(await talkHost.commitDeal(request.jobId, asked), UNCERTAIN);
       reservation = await auth.store.reserve(request);
       const readbackOnly = opened.readbackOnly();
       if (reservation.disposition === 'cached') {
@@ -478,7 +493,8 @@ export function createSellerHttpHandler(agent, options = {}) {
           if (!readbackOnly) await opened.recheck();
           if (agent.retainsPaymentWork(request.jobId) && !agent.retainsPaymentClaim(request.jobId, body)) throw new SellerTransportError('payment_already_recorded', 409);
         }
-        await rowOfRoute()?.revalidate({ agent, jobId: request.jobId, outcome: { status: reservation.status, text: reservation.text } });
+        if (asked) sameDeal(await commitDeal(), value => auth.encode(JSON.stringify(value)) === reservation.text);
+        else await rowOfRoute()?.revalidate({ agent, jobId: request.jobId, outcome: { status: reservation.status, text: reservation.text } });
         const text = res instanceof DispatchedAnswer ? reservation.text : await pointed(reservation.status, reservation.text, request.jobId, path);
         return await reply(reservation.status, null, { text, cosignature: cachedCosignature(agent, path, reservation, body) });
       }
@@ -500,7 +516,14 @@ export function createSellerHttpHandler(agent, options = {}) {
             return conclude(outcome, reconcile(outcome), () => claimed.check());
           },
         });
-        if (typeof agent.reconcileTransport === 'function') {
+        if (asked) {
+          if (!readOnly) {
+            transport.claim();
+            claimed.check();
+            const outcome = await commitDeal();
+            if (outcome.disposition !== 'indeterminate') return await transport.settle(outcome);
+          }
+        } else if (typeof agent.reconcileTransport === 'function') {
           // The stored request keeps its body as received; the agent takes a commitment's projection text parsed.
           const row = rowOfRoute(), resume = readOnly ? {} : admitResume();
           await (row === undefined ? agent.reconcileTransport({ request, body: agentBody, rawBody, readOnly, transport, ...resume })
@@ -511,6 +534,10 @@ export function createSellerHttpHandler(agent, options = {}) {
       }
       // One classification (seller-agent.mjs transportOutcome). An agent run checks its reservation inside its job fence before
       // any work and settles there, so the attempt is answered where it is settled.
+      if (asked) {
+        auth.store.assertPending(reservation);
+        return await finishWith(await commitDeal());
+      }
       const classified = (result) => transportOutcome(path, result, { retained: retainedBy(agent, path, request?.jobId ?? body?.jobId) });
       const transport = Object.freeze({ path, check: () => auth.store.assertPending(reservation), settle: finishWith });
       const answer = await asPaymentClaim(() => route(agent, agentBody, { transport, ...admitResume() }));
@@ -549,15 +576,15 @@ export function createSellerHttpHandler(agent, options = {}) {
   // A payment command is answered inside its request's life, and its payment may go on after that (seller-payment-dispatch.mjs).
   const dispatchPayment = delegatedCommands === null ? null : createPaymentDispatch({ agent, now: wire.now, journal: wire.journal, trackWork: trackPaymentWork, runRoute, send, uncertain: UNCERTAIN, stopped: () => hostClosing() || readStopPredicate(wire.stopped).stopped });
   // A dispatched command's Base route: run as a direct request runs it, and its unsigned answer returned (seller-delegated-commands.mjs).
-  const runBaseRoute = async ({ path, header, rawBody, body, request, onOpened }) => {
+  const runBaseRoute = async ({ path, header, rawBody, body, request, command, onOpened }) => {
     const options = { path, method: 'POST', header, rawBody, body, resumeHeader: null, onOpened, table: commandRoutes };
     if (path === PAYMENT_PATH) return dispatchPayment({ ...options, request });
     const answer = new DispatchedAnswer();
-    await runRoute(answer, options);
+    await runRoute(answer, rfq && (path === DACS_SELLER_HTTP_PATHS.entry || path === COMMITMENT_PATH) ? { ...options, request, command } : options);
     return answer;
   };
   const delegated = delegatedCommands === null ? null
-    : createDelegatedCommands({ delegatedCommands, wire, agent, auth, runBaseRoute, assertAnswerable, write, refuseUnsigned, routes: delegatedCommandRoutes(commitOnSignature) });
+    : createDelegatedCommands({ delegatedCommands, wire, agent, auth, runBaseRoute, assertAnswerable, write, refuseUnsigned, routes: delegatedCommandRoutes(commitOnSignature, rfq ? 'rfq' : 'fixed') });
   return Object.assign(async (req, res) => {
     let place = null, awaitingLookup = false, beforeReply = false, limited = false, message = null;
     const rateRefusal = () => send(res, 429, { error: 'seller_rate_limited' }, null, { close: true });
@@ -581,9 +608,9 @@ export function createSellerHttpHandler(agent, options = {}) {
       if (publicRoutes?.serves(req.url)) { refuseMisplacedResume(resumeHeader); return await servePublic(req, res); }
       // Match the raw request target exactly: query strings, alternate paths
       // and encoded aliases cannot evade the path authenticated by the peer.
-      const { route, contextChallenge, contextStep } = baseRouteOf(req.url);
+      const { route, contextChallenge, contextStep, entry } = baseRouteOf(req.url);
       const sessionHandler = sessionRoutes !== null && Object.hasOwn(sessionRoutes.handlers, req.url) && (twoSided || req.url !== DACS_SELLER_SESSION_PATHS.replies) ? sessionRoutes.handlers[req.url] : null;
-      if (!route && !contextChallenge && !contextStep && sessionHandler === null && !commandRoute) return await refuseEarly(404, 'not_found');
+      if (!route && !entry && !contextChallenge && !contextStep && sessionHandler === null && !commandRoute) return await refuseEarly(404, 'not_found');
       beforeReply = twoSided && sessionHandler !== null && req.url === DACS_SELLER_SESSION_PATHS.replies;
       if (req.method !== 'POST') return await refuseEarly(405, 'method_not_allowed');
       limited = twoSided && (context?.messageLimit ?? null) !== null && (contextStep || req.url === DACS_SELLER_SESSION_PATHS.identity);
@@ -596,6 +623,7 @@ export function createSellerHttpHandler(agent, options = {}) {
       }
       // A command's buyer holds no session key to sign a resume proof, so the command path refuses one and reads only the unsigned
       // scope pointer, before the command is admitted.
+      if (entry) refuseScope(req.headers, [REPLAY_ONLY_HEADER, EXPLICIT_RESUME_SCOPE_HEADER]);
       let explicitResumeScope = null, replayOnly = false;
       if (commandRoute) { refuseMisplacedResume(resumeHeader); explicitResumeScope = carryResumeScope(req.headers); replayOnly = carryReplayOnly(req.headers); }
       if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? '')) return await refuseEarly(415, 'json_required');

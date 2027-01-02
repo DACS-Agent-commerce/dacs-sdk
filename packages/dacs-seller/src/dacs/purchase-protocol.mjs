@@ -108,10 +108,11 @@ export function listingPin(listing) {
 }
 
 // Exactly the four-step pipeline this slice implements, on the DEM rail.
-export function protocolSupport(listing) {
-  const { reasons, price } = purchaseSupport(listing);
+export function protocolSupport(listing, mode) {
+  const phases = { commit: 1, payment: 2, delivery: 3 };
+  const { reasons, price } = purchaseSupport(listing, mode);
   if (price && BigInt(price.amountOs) > BigInt(Number.MAX_SAFE_INTEGER)) reasons.push('DEM amount exceeds the node-verifiable safe OS ceiling');
-  return { supported: reasons.length === 0, reasons, phases: { commit: 1, payment: 2, delivery: 3 } };
+  return { supported: reasons.length === 0, reasons, phases };
 }
 
 // DACS-2 Vet is not performed in this slice. The reference names the
@@ -146,6 +147,14 @@ export function agreementTerms(agreement) {
   const seller = agreement.parties.find((p) => p.role === 'seller');
   const payout = agreement.terms.payoutBindings[0];
   const { listingId, version, contentHash: listingHash } = agreement.listingRef;
+  if (agreement.derivedFromPattern === 'rfq') {
+    const { price, rail, payoutBindings } = agreement.terms, amountOs = baseUnits(price.amount, DEM_DECIMALS);
+    if (canonicalize(rail) !== canonicalize(DEM_RAIL) ||
+        canonicalize(payoutBindings) !== canonicalize([{ railId: DEM_RAIL.railId, phaseIndex: 2, payeeAddress: addressForClaim(seller.primaryClaim) }]) ||
+        canonicalize(price) !== canonicalize({ amount: price.amount, currency: 'DEM' }) ||
+        !/^(0|[1-9][0-9]{0,17})(\.[0-9]{0,8}[1-9])?$/.test(price.amount) ||
+        BigInt(amountOs) < 1n || BigInt(amountOs) > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('Invalid RFQ payment terms');
+  }
   return {
     jobId: agreement.jobId,
     listing: { listingId, version, contentHash: listingHash },
@@ -285,6 +294,7 @@ export async function verifyDelivery({ agreement, deliverable, evidenceRecord })
 // The session facts both parties derive independently from their own
 // verified records; the seller proposes only `finalisedAt`.
 export function bundleSession({ agreement, agreementRef, commitmentRef, payment, delivery, observed, finalisedAt }) {
+  if (agreement.derivedFromPattern === 'rfq') throw new Error('RFQ has no portable Agreement reference');
   const terms = agreementTerms(agreement);
   const party = (role) => agreement.parties.find((p) => p.role === role);
   const buyer = party('buyer');

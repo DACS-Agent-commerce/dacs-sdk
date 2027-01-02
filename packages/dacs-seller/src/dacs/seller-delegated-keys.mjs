@@ -16,7 +16,9 @@ import { addressForClaim, claimForAddress, decodeSignature } from './demos-claim
 import { twoSidedChallenge } from './seller-challenge-ledger.mjs';
 import { twoSidedProfile } from './session-admission.mjs';
 import { deepFreeze } from '../util/plain-values.mjs';
-import { SELLER_CONTEXT_SCOPE_KEYS, SellerTransportError, sellerContextScopeHash, sellerStoreInternals } from './seller-transport-auth.mjs';
+import { rangeChallengeFits, scopedRowReader } from './seller-range-rows.mjs';
+import { rangeEndAllowed } from './seller-range-scope.mjs';
+import { SELLER_RFQ_CHALLENGE_SCOPE_KEYS, SELLER_CONTEXT_SCOPE_KEYS, SellerTransportError, sellerContextScopeHash, sellerStoreInternals } from './seller-transport-auth.mjs';
 
 const ENCRYPTION_KEY_BYTES = 32;
 const SEED_BYTES = 32;
@@ -196,17 +198,31 @@ export function sellerDelegatedKeyInternals(keyStore, hostLease) {
     });
   };
   // Every check and the signature run in one synchronous turn; nothing is signed but the request's own signing bytes.
+  // Endpoint proof and wire admission can await after the command gate. Recheck
+  // the exact request synchronously before opening a range command's key.
+  const checks = new WeakMap();
+  const withRequestCheck = async (request, check, sign) => {
+    checks.set(request, check);
+    try { return await sign(); } finally { checks.delete(request); }
+  };
   const signDelegatedRequest = (input) => {
     assertKitOperationAdmitted('sellerDelegatedKey.sign');
     assertLease(input?.lease);
     const { jobId, request, generation } = exactKeys(input, SIGN_KEYS) ? input : requestInvalid();
     if (!isCanonicalJobId(jobId) || !isWirePayload(request, 'request') || !uint(generation)) requestInvalid();
+    if (internals.range && generation !== 0) {
+      const check = checks.get(request);
+      if (!check) conflict();
+      checks.delete(request);
+      check();
+    }
     const signingBytes = wireEnvelopeSigningBytes(request);
     const row = rowOf.get(jobId);
     if (row === undefined) refuse('seller_session_unknown_job', 404);
     if (request.jobId !== jobId || request.buyer !== row.buyer || request.seller !== row.seller || canonicalize(request.listingPin) !== row.listingPin
       || row.status !== 'live') refuse('seller_session_request_conflict', 409);
-    if (row.expiresAt <= clock() || request.expiresAt > row.expiresAt) refuse('seller_session_expired', 408);
+    const time = clock();
+    if (row.expiresAt <= time || request.expiresAt > row.expiresAt || (internals.range && request.expiresAt <= time)) refuse('seller_session_expired', 408);
     if (generation !== row.generation) refuse('seller_session_stale', 409);
     const seed = openSeed(encryptionKey, row);
     try { return Object.freeze({ claim: row.claim, signature: sign(null, signingBytes, privateKeyOf(seed)).toString('base64url') }); } finally { seed.fill(0); }
@@ -221,7 +237,7 @@ export function sellerDelegatedKeyInternals(keyStore, hostLease) {
     if (!exactKeys(sealed, ['ciphertext', 'nonce']) || !(sealed.ciphertext instanceof Uint8Array) || !(sealed.nonce instanceof Uint8Array) || !isMeta(meta)) requestInvalid();
     return openWith(encryptionKey, sealed, meta);
   };
-  const internals = Object.freeze({ db, transaction, registerSchema, assertLease, now: clock, readSession, signDelegatedRequest, reportRetirement, seal, open });
+  const internals = Object.freeze({ get range() { return sellerStoreInternals(keyStore).range; }, withRequestCheck, db, transaction, registerSchema, assertLease, now: clock, readSession, signDelegatedRequest, reportRetirement, seal, open });
   lease.handles.set(keyStore, internals);
   return internals;
 }
@@ -390,6 +406,8 @@ const storedJson = (text) => {
   return rowInvalid();
 };
 
+const scopedRows = scopedRowReader({ storedJson, rowInvalid });
+
 const liveClaim = (session, claim) => session?.status === 'live' && session.claim === claim;
 const delegatedDigest = (bytes) => (bytes instanceof Uint8Array ? sha256Hex(bytes) : requestInvalid());
 // The digest of a wallet delegation `{ payload, signature }`, canonical, with its hex or base64url signature as unpadded base64url.
@@ -501,8 +519,8 @@ function sealedAnswerView(open, row) {
 export function sellerSessionStore(internals) {
   const { db, transaction, registerSchema, assertLease, now, readSession, open } = internals;
   registerSchema('delegated-session-store', SESSION_STORE_TABLES);
-  const answerRow = db.prepare(ANSWER_ROW_SQL);
-  const holdingBegin = db.prepare(HOLDING_BEGIN_SQL);
+  const answerRow = scopedRows(internals, ANSWER_ROW_SQL);
+  const holdingBegin = scopedRows(internals, HOLDING_BEGIN_SQL);
   const releaseHold = db.prepare(`UPDATE seller_delegated_answers SET job_hold = 0
     WHERE seller = ? AND jobId = ? AND route = '${ROUTES.begin}' AND job_hold = 1 AND scope_expires_at <= ?`);
   const insertReserved = db.prepare(`INSERT INTO seller_delegated_answers (seller, requestId, jobId, buyer, route, bodyHash, delegationHash, scope, scopeHash,
@@ -516,7 +534,7 @@ export function sellerSessionStore(internals) {
   const insertUse = db.prepare('INSERT INTO seller_delegated_challenge_use VALUES (?, ?, ?, ?, ?, ?, ?, ?, \'issued\', NULL, 1)');
   const consumeUse = db.prepare(`UPDATE seller_delegated_challenge_use SET state = 'consumed', consumedBy = ?, revision = revision + 1
     WHERE jobId = ? AND nonce = ? AND state = 'issued' AND revision = ?`);
-  const ledgerNonce = db.prepare('SELECT state, jobId, buyer, challengeScopeHash FROM kit_challenges WHERE nonce = ?');
+  const ledgerNonce = db.prepare('SELECT state, jobId, buyer, challengeScopeHash, expiresAt FROM kit_challenges WHERE nonce = ?');
   const insertRefusal = db.prepare(`INSERT INTO seller_delegated_answers (seller, requestId, jobId, buyer, route, bodyHash, reserved_at, state, outcome, status,
     bodyBytes, request, refusal_expires_at, delegation_expires_at, revision) VALUES (?, ?, ?, ?, ?, ?, ?, 'answer-pending', 'refusal', ?, ?, ?, ?, ?, 1)`);
   const stageRefusal = db.prepare(`UPDATE seller_delegated_answers SET state = 'answer-pending', outcome = 'refusal', status = ?, bodyBytes = ?, request = ?,
@@ -575,13 +593,14 @@ export function sellerSessionStore(internals) {
     const begin = route === ROUTES.begin;
     if (!isClaim(seller) || !isCanonicalJobId(jobId) || !isClaim(buyer) || !isRequestId(requestId) || !Object.values(ROUTES).includes(route) || !isHash(bodyHash)
       || !isHash(scopeHash) || (begin ? delegationHash !== null : !isHash(delegationHash)) || !isPlainObject(scope)
-      || !exactKeys(challengeScope, CHALLENGE_SCOPE_KEYS) || !isLeaseToken(lease)) requestInvalid();
+      || !(internals.range ? rangeChallengeFits(internals.range, scope, challengeScope) : exactKeys(challengeScope, CHALLENGE_SCOPE_KEYS)) || !isLeaseToken(lease)) requestInvalid();
     const scopeText = canonicalText(scope), challengeText = canonicalText(challengeScope);
     if (challengeScope.jobId !== jobId || challengeScope.buyer !== buyer || challengeScope.seller !== seller || sha256Hex(scopeText) !== scopeHash
       || sellerContextScopeHash(challengeScope) !== scope.contextScopeHash) conflict();
     return transaction((tx) => {
       tx.assertLease(lease);
       const time = now();
+      if (begin && internals.range && !rangeEndAllowed(internals.range, scope.expiresAt, time)) requestInvalid();
       releasePass(seller, begin ? jobId : null, time);
       const row = answerRow.get(seller, requestId);
       if (row !== undefined) {
@@ -677,12 +696,12 @@ export function sellerSessionStore(internals) {
     if (!isPlainObject(input) || !Object.keys(input).every((key) => FROZEN_KEYS.includes(key))) requestInvalid();
     const { seller, jobId, claim, scope, challengeScope, lease } = input;
     if (!isClaim(seller) || !isCanonicalJobId(jobId) || !isClaim(claim) || !isLeaseToken(lease) || (scope !== undefined && !isPlainObject(scope))
-      || (challengeScope !== undefined && !exactKeys(challengeScope, CHALLENGE_SCOPE_KEYS))) requestInvalid();
+      || (challengeScope !== undefined && !exactKeys(challengeScope, internals.range ? SELLER_RFQ_CHALLENGE_SCOPE_KEYS : CHALLENGE_SCOPE_KEYS))) requestInvalid();
     const [scopeText, challengeText] = [scope, challengeScope].map((value) => (value === undefined ? undefined : canonicalText(value)));
     return transaction((tx) => {
       tx.assertLease(lease);
       const session = tx.readSession(jobId), row = holdingBegin.get(seller, jobId);
-      if (!liveClaim(session, claim) || row?.claim !== claim) return null;
+      if (!liveClaim(session, claim) || row?.claim !== claim || (internals.range && session.expiresAt !== row.scope_expires_at)) return null;
       const storedScope = storedJson(row.scope), storedChallenge = storedJson(row.challengeScope);
       if (!uint(row.scope_expires_at) || storedScope.expiresAt !== row.scope_expires_at) rowInvalid();
       if (storedChallenge.jobId !== row.jobId || sha256Hex(row.scope) !== row.scopeHash || sellerContextScopeHash(storedChallenge) !== storedScope.contextScopeHash) rowInvalid();
@@ -752,13 +771,13 @@ export function sellerSessionStore(internals) {
     if (!isOpenTransaction(tx) || !isCanonicalJobId(jobId) || !isHash(nonce) || !isClaim(seller) || !isClaim(buyer) || !isHash(contextScopeHash)
       || !isRequestId(consumedBy)) requestInvalid();
     const use = useRow.get(jobId, nonce);
-    // The ledger's own state and a readable clock are asked for a two-sided start alone.
-    const twoSided = twoSidedChallenge(db, jobId), issued = ledgerNonce.get(nonce);
-    if (twoSided && (issued?.state !== 'issued' || issued.jobId !== jobId || issued.buyer !== buyer || issued.challengeScopeHash !== contextScopeHash)) conflict();
-    if (use?.state !== 'issued' || use.seller !== seller || use.buyer !== buyer || use.contextScopeHash !== contextScopeHash) conflict();
+    // The ledger's own state and a readable clock are asked for a two-sided start or a price range alone.
+    const strict = twoSidedChallenge(db, jobId) || Boolean(internals.range), issued = ledgerNonce.get(nonce);
+    if (strict && (issued?.state !== 'issued' || issued.jobId !== jobId || issued.buyer !== buyer || issued.challengeScopeHash !== contextScopeHash)) conflict();
+    if (use?.state !== 'issued' || (internals.range && issued.expiresAt !== use.nonceExpiresAt) || use.seller !== seller || use.buyer !== buyer || use.contextScopeHash !== contextScopeHash) conflict();
     if (!liveClaim(tx.readSession(jobId), use.claim)) conflict();
     const time = now();
-    if (twoSided && !uint(time)) refuse('peer_clock_invalid', 503);
+    if (strict && !uint(time)) refuse('peer_clock_invalid', 503);
     if (use.nonceExpiresAt <= time || consumeUse.run(consumedBy, jobId, nonce, use.revision).changes !== 1) conflict();
     return Object.freeze({ nonceExpiresAt: use.nonceExpiresAt, bootstrapRequestId: use.bootstrapRequestId });
   };
@@ -773,5 +792,5 @@ export function sellerSessionStore(internals) {
  * routes (seller-delegated-sessions.mjs) use only its refusal and input checks.
  */
 export const delegatedSessionRows = Object.freeze({ refuse, requestInvalid, rowInvalid, conflict, uint, isPlainObject, exactKeys, isClaim, isHash, isRequestId,
-  isLeaseToken, canonicalText, storedJson, liveClaim, delegatedDigest, delegationDigest, projectionProblem, answerView, openedIdentityBody, capabilityMeta, ROUTES,
+  isLeaseToken, canonicalText, storedJson, scopedRows, liveClaim, delegatedDigest, delegationDigest, projectionProblem, answerView, openedIdentityBody, capabilityMeta, ROUTES,
   REQUEST_KEYS, CLAIM_PREFIX, SESSION_STORE_TABLES, ANSWER_ROW_SQL, HOLDING_BEGIN_SQL, USE_ROW_SQL });

@@ -3,7 +3,7 @@ import { activeRig, matchesRigProfile, networkIdentityRecord } from '@kynesyslab
 import { constants, open } from 'node:fs/promises';
 import { isAbsolute, join, normalize } from 'node:path';
 import { types as nodeTypes } from 'node:util';
-import { DACS_STANDARD_PIN, MAX_DOMAINS, admitRawJson, ageWords, canonicalize, isCanonicalBase64Url, readAgeSetting } from '@kynesyslabs/dacs';
+import { DACS_STANDARD_PIN, MAX_DOMAINS, admitRawJson, ageWords, canonicalize, deriveRfqPriceBand, isCanonicalBase64Url, readAgeSetting, validateRfqProposal } from '@kynesyslabs/dacs';
 import { MODULE_NAMES, PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION, capture, checkClaim } from '@kynesyslabs/dacs/ingress/v1';
 import { TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_REFUSED_CHAIN_IDENTITIES,
   TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES, installedRelays, isPublicEndpoint, parseRelay, selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
@@ -33,7 +33,11 @@ const NULL_IS_A_CHOICE_FIELDS = new Set(['directoryOrigin', 'sellerApproval']);
 const MAX_TAGS = 16, MAX_TAG_LENGTH = 32, MAX_SHORT_TEXT = 200, MAX_DESCRIPTION = 2000;
 const MAX_PRICE_SIGNIFICANT_DIGITS = 15, MAX_PORT = 65535;
 const APPROVAL_MODES = ['manual', 'policy'];
-const LISTING_KEYS =['listingId', 'displayName', 'title', 'description', 'category', 'tags', 'priceDem', 'deadlineSecAfterCommit'];
+const FIXED_LISTING_KEYS = ['listingId', 'displayName', 'title', 'description', 'category', 'tags', 'priceDem', 'deadlineSecAfterCommit'];
+const REQUIRED_LISTING_KEYS = FIXED_LISTING_KEYS.filter(key => key !== 'priceDem');
+const LISTING_KEYS = [...FIXED_LISTING_KEYS, 'band'];
+const BAND_INTEGERS = ['listing.band.maxTurns', 'listing.band.timeoutSec'];
+const BAND_PERCENTAGES = ['listing.band.minPct', 'listing.band.maxPct'];
 const CLOCK_ERRORS = {
   clockUncertaintyMs: 'two_sided_clock_bound_missing',
   maxFutureSkewMs: 'two_sided_future_skew_missing',
@@ -50,6 +54,7 @@ const REFUSED_CHAIN_IDENTITIES = new Set([...TP1_REFUSED_CHAIN_IDENTITIES, ...TP
 const TALK_CAPS = ['negotiation.maxOpenTalks', 'negotiation.maxOpenPerBuyer'];
 const KNOWN_NUMERIC_FIELDS = new Set([
   ...TALK_CAPS,
+  ...BAND_INTEGERS, ...BAND_PERCENTAGES,
   'listing.priceDem', 'listing.deadlineSecAfterCommit', 'listener.port',
   'service.expectedSizeBytes', 'sellerApproval.maxWritesPerHour', 'maxRecords', 'maxJobs',
 ]);
@@ -122,6 +127,31 @@ function wholeNumber(token) {
   const places = fraction.length - Number(exponent);
   return places <= 0 || !/[1-9]/.test((whole + fraction).slice(-places));
 }
+function decimalParts(token) {
+  const unsigned = token.startsWith('-') ? token.slice(1) : token;
+  const [coefficient, exponent = '0'] = unsigned.split(/[eE]/);
+  const [whole, fraction = ''] = coefficient.split('.');
+  const digits = (whole + fraction).replace(/^0+/, '');
+  if (digits === '') return { negative: false, digits: '', exponent: 0n };
+  const trimmed = digits.replace(/0+$/, '');
+  return {
+    negative: token.startsWith('-'),
+    digits: trimmed,
+    exponent: BigInt(exponent) - BigInt(fraction.length) + BigInt(digits.length - trimmed.length),
+  };
+}
+// A decimal percentage token must round-trip numerically through JSON so wire arithmetic matches the written decimal.
+function exactPercentage(token, field) {
+  const value = Number(token);
+  const written = decimalParts(token);
+  const kept = Number.isFinite(value) ? decimalParts(JSON.stringify(value)) : null;
+  if (kept === null || written.negative !== kept.negative || written.digits !== kept.digits || written.exponent !== kept.exponent) {
+    const error = new SellerConfigError('seller_config_invalid', field, new RangeError('percentage cannot be kept exactly'));
+    error.hint = 'Use a percentage that keeps its exact decimal value.';
+    error.message += ' ' + error.hint;
+    throw error;
+  }
+}
 function negotiationConfig(value) {
   closed(value, ['relay', 'maxOpenTalks', 'maxOpenPerBuyer', 'settings'], 'negotiation');
   positiveInteger(value.maxOpenTalks, 'negotiation.maxOpenTalks');
@@ -141,15 +171,33 @@ function negotiationConfig(value) {
   requireValue(relay !== null, 'negotiation.relay');
   return relay;
 }
+const PIN_KEYS = ['chainIdentity', 'chainId', 'relay'];
+const sameRelay = (left, right) => left !== null && right !== null && Object.keys(right).every(key => left[key] === right[key]);
+function checkInstalledPin(pin) {
+  requireValue(pin !== null && typeof pin === 'object' && !Array.isArray(pin) && !nodeTypes.isProxy(pin), '$');
+  requireValue(Reflect.ownKeys(pin).length === PIN_KEYS.length && PIN_KEYS.every(key => {
+    const descriptor = Object.getOwnPropertyDescriptor(pin, key);
+    return descriptor !== undefined && 'value' in descriptor;
+  }), '$');
+  const rig = activeRig();
+  const expectedChainIdentity = rig?.chain.genesisHash ?? TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
+  requireValue(typeof pin.chainIdentity === 'string' && HEX64_RE.test(pin.chainIdentity)
+    && pin.chainIdentity === expectedChainIdentity, '$');
+  requireValue(Number.isSafeInteger(pin.chainId) && pin.chainId >= 0 && !Object.is(pin.chainId, -0)
+    && (!rig || pin.chainId === rig.signatureChainId), '$');
+  const relay = parseRelay(pin.relay);
+  requireValue(relay !== null, '$');
+  return relay;
+}
 function checkNegotiation(value, installation = {}) {
   const { installedRelays: pins, sellerRelay } = installation;
   requireValue(Array.isArray(pins) && pins.length === 1 && typeof sellerRelay === 'function', '$');
+  const pinned = checkInstalledPin(pins[0]);
   const relay = negotiationConfig(value);
-  const matches = pin => pin && Object.keys(relay).every(key => relay[key] === pin[key]);
-  requireValue(matches(parseRelay(pins[0]?.relay)), 'negotiation.relay');
+  requireValue(sameRelay(relay, pinned), 'negotiation.relay');
   let approved;
   try { approved = parseRelay(sellerRelay(relay)); } catch { fail('negotiation.relay'); }
-  requireValue(matches(approved), 'negotiation.relay');
+  requireValue(sameRelay(approved, pinned), 'negotiation.relay');
 }
 function price(value) {
   let result;
@@ -167,7 +215,7 @@ function price(value) {
 // Only inspect grammar already checked by raw admission, including when its
 // numeric profile refused. Keep exact price digits and attach numeric failures
 // to their fields without parsing an inadmissible config into an object.
-function checkRawValues(bytes, numericCause) {
+function checkRawValues(bytes, numericCause, listing) {
   const tokens = new TextDecoder().decode(bytes).match(/"(?:[^"\\]|\\.)*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null|[:{},\[\]]/g);
   let index = 0;
   const text = token => {
@@ -191,7 +239,9 @@ function checkRawValues(bytes, numericCause) {
     if (!/^-?\d/.test(token)) return;
     if (Object.hasOwn(CLOCK_ERRORS, field) && !wholeNumber(token)) fail(field, numericCause, CLOCK_ERRORS[field]);
     if (numericCause) assertNumberAdmitted(token, field, numericCause);
-    if (TALK_CAPS.includes(field)) requireValue(wholeNumber(token), field);
+    if (TALK_CAPS.includes(field) || BAND_INTEGERS.includes(field)
+        || (field === 'listing.deadlineSecAfterCommit' && Object.hasOwn(listing ?? {}, 'band'))) requireValue(wholeNumber(token), field);
+    if (BAND_PERCENTAGES.includes(field)) exactPercentage(token, field);
     if (field === 'listing.priceDem') requireValue(significantDigits(token) <= MAX_PRICE_SIGNIFICANT_DIGITS, field);
   }
   value('');
@@ -204,16 +254,43 @@ function assertNumberAdmitted(token, field, numericCause) {
   }
 }
 const significantDigits = token => token.split(/[eE]/)[0].replace(/[-.]/g, '').replace(/^0+/, '').length;
+function bandConfig(value) {
+  const field = 'listing.band';
+  try {
+    const required = ['bandCenter', 'minPct', 'maxPct', 'maxTurns'];
+    closed(value, [...required, 'timeoutSec', 'rfqInitiator'], field, required);
+    const band = { timeoutSec: 600, rfqInitiator: 'buyer', ...value };
+    const { bandCenter, minPct, maxPct, maxTurns, timeoutSec, rfqInitiator } = band;
+    closed(bandCenter, ['amount', 'currency'], field);
+    requireValue(bandCenter.currency === 'DEM' && rfqInitiator === 'buyer', field);
+    requireValue(Number.isInteger(maxTurns) && maxTurns >= 2 && maxTurns <= 4, field);
+    requireValue(Number.isInteger(timeoutSec) && timeoutSec >= 60 && timeoutSec <= 14_400, field);
+    const pricing = { kind: 'negotiable', bandCenter, minPct, maxPct };
+    const { minimum, maximum } = deriveRfqPriceBand(pricing);
+    for (const { amount } of [bandCenter, minimum, maximum]) {
+      requireValue(typeof amount === 'string' && /^(0|[1-9][0-9]{0,17})(\.[0-9]{0,8}[1-9])?$/.test(amount), field);
+    }
+    for (const price of [minimum, maximum]) validateRfqProposal({ rfqProposalVersion: '1', price }, pricing);
+    return band;
+  } catch (cause) {
+    if (cause instanceof SellerConfigError && cause.field === field) throw cause;
+    fail(field, cause);
+  }
+}
 function listingConfig(value) {
-  closed(value, LISTING_KEYS, 'listing');
+  const range = Object.hasOwn(value ?? {}, 'band');
+  closed(value, LISTING_KEYS, 'listing', range ? REQUIRED_LISTING_KEYS : FIXED_LISTING_KEYS);
+  requireValue(range !== Object.hasOwn(value, 'priceDem'), 'listing.band');
   for (const [key, maximum] of [['displayName', MAX_SHORT_TEXT], ['title', MAX_SHORT_TEXT], ['description', MAX_DESCRIPTION]]) {
     if (value[key] !== null) requireValue(typeof value[key] === 'string' && value[key].length <= maximum, 'listing.' + key);
   }
   if (value.listingId !== null) requireValue(typeof value.listingId === 'string' && /^(?!\.+$)[A-Za-z0-9._~-]{1,128}$/.test(value.listingId), 'listing.listingId');
   if (value.category !== null) requireValue(typeof value.category === 'string' && value.category.split('.').every(part => part.length > 0), 'listing.category');
   if (value.tags !== null) requireValue(Array.isArray(value.tags) && value.tags.length <= MAX_TAGS && value.tags.every(tag => typeof tag === 'string' && tag.length <= MAX_TAG_LENGTH), 'listing.tags');
-  if (value.priceDem !== null) price(value.priceDem);
-  if (value.deadlineSecAfterCommit !== null) positiveInteger(value.deadlineSecAfterCommit, 'listing.deadlineSecAfterCommit');
+  if (!range && value.priceDem !== null) price(value.priceDem);
+  if (range || value.deadlineSecAfterCommit !== null) positiveInteger(value.deadlineSecAfterCommit, 'listing.deadlineSecAfterCommit',
+    range ? Math.floor(Number.MAX_SAFE_INTEGER / 1000) : Number.MAX_SAFE_INTEGER);
+  return range ? { ...value, band: bandConfig(value.band) } : value;
 }
 function listenerConfig(value) {
   requireValue(value !== null && typeof value === 'object' && ['proxy', 'tls'].includes(value.mode), 'listener.mode');
@@ -351,9 +428,18 @@ export async function verifyPackagedProfile(profilePath) {
 /** `verifyPackagedProfile` for a command. An ordinary seller doesn't depend on the packaged file; a test names its own copy. */
 export const commandProfileRefusal = async profilePath => profilePath === undefined && !LISTING_WITHOUT_NONCE ? null : verifyPackagedProfile(profilePath);
 
+// Validate against the single installed pin (chainIdentity, chainId and relay); never echo the input.
+function installedSellerRelay(relay) {
+  requireValue(Array.isArray(installedRelays) && installedRelays.length === 1, '$');
+  const pinned = checkInstalledPin(installedRelays[0]);
+  requireValue(sameRelay(parseRelay(relay), pinned), 'negotiation.relay');
+  return pinned;
+}
+const defaultInstallation = { installedRelays, sellerRelay: installedSellerRelay };
+
 /** Parses bounded closed seller.json bytes, returning validated settings and capacity defaults; throws field refusals with causes. */
 export function parseSellerConfig(bytes) {
-  return parseSellerConfigForInstallation(bytes, { installedRelays });
+  return parseSellerConfigForInstallation(bytes, defaultInstallation);
 }
 
 /** The installation supplies the relay list and its synchronous seller pin check. */
@@ -379,10 +465,10 @@ function readSettings(bytes) {
   if (refusal.code?.startsWith('NUMBER-')) checkRawValues(bytes, refusal);
   return fail('$', refusal);
 }
-function parseSettings(bytes, installation = { installedRelays }) {
+function parseSettings(bytes, installation = defaultInstallation) {
   if (nodeTypes.isUint8Array(bytes)) bytes = Buffer.copyBytesFrom(bytes, 0, CONFIG_MAX_BYTES + 1);
   const config = readSettings(bytes);
-  checkRawValues(bytes);
+  checkRawValues(bytes, undefined, config?.listing);
   closed(config, CONFIG_KEYS, '', CONFIG_KEYS.filter(key => !OPTIONAL_KEYS.includes(key)));
   for (const field of Object.keys(CLOCK_ERRORS)) if (Object.hasOwn(config, field)) clockSetting(config, field);
   if (Object.hasOwn(config, 'negotiation')) checkNegotiation(config.negotiation, installation);
@@ -412,12 +498,13 @@ function parseSettings(bytes, installation = { installedRelays }) {
   if (hasRpcChainIdentity) requireValue(rpcChainIdentity === networkIdentityRecord().chainIdentity, 'rpcChainIdentity');
   for (const key of ['publicOrigin', 'directoryOrigin']) if (config[key] !== null) origin(config[key], key);
   if (config.listener !== null) listenerConfig(config.listener);
-  if (config.listing !== null) listingConfig(config.listing);
+  const listing = config.listing === null ? null : listingConfig(config.listing);
+  if (listing?.band) requireValue(Object.hasOwn(config, 'negotiation'), 'listing.band');
   if (config.service !== null) serviceConfig(config.service);
-  const { listing, service } = config;
+  const { service } = config;
   if (listing?.listingId != null && listing.title !== null && service !== null) {
-    if (service.kind === 'fixed-text' && service.text !== null) expectedReportSize(config, 1);
-    else if (service.kind === 'text-module' && Object.hasOwn(service, 'expectedSizeBytes')) expectedReportSize(config, 1);
+    if (service.kind === 'fixed-text' && service.text !== null) expectedReportSize({ listing, service }, 1);
+    else if (service.kind === 'text-module' && Object.hasOwn(service, 'expectedSizeBytes')) expectedReportSize({ listing, service }, 1);
   }
   const sellerApproval = config.sellerApproval === null ? null : approvalConfig(config.sellerApproval);
   if (hasEnrollmentAttestationKey) attestationKey(enrollmentAttestationKey);
@@ -435,7 +522,7 @@ function parseSettings(bytes, installation = { installedRelays }) {
   }
   credentialAgeReport(config);
   return {
-    ...structuredClone(config),
+    ...structuredClone({ ...config, listing }),
     rpcUrl,
     ...(hasRpcChainIdentity ? { rpcChainIdentity } : {}),
     ...(hasEnrollmentAttestationKey ? { enrollmentAttestationKey } : {}),
@@ -582,7 +669,7 @@ export function listingTermsFromConfig(config, seller, version = 1, resolvedSize
   const { publicOrigin: publicEndpoint } = config;
   const listing = {};
   for (const key of Object.keys(config.listing)) {
-    if (LISTING_KEYS.includes(key) || key === 'band') listing[key] = config.listing[key];
+    if (LISTING_KEYS.includes(key)) listing[key] = config.listing[key];
   }
   let pricing;
   if (Object.hasOwn(listing, 'band')) {

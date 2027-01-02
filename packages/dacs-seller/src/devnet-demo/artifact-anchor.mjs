@@ -37,6 +37,7 @@ import { resumeRouteKinds } from '../dacs/explicit-resume.mjs';
 import { requestChainCheck } from '../dacs/request-chain-check.mjs';
 export { LISTING_RESUME_ACTION, refusedBeforeRegister } from './retained-resume.mjs';
 import { MAX_LISTING_CREATES, NEVER_ASKED, NOT_SAID, answered, askedOf, createRetainedCreateRecovery, endUnanswered, keyMayHaveSigned, operationOf, recoveryKeyOf, signedCreateOf, signedHashOf, unanswered, unansweredHold } from './retained-create-recovery.mjs';
+import { CLOSING_ABSENT, CLOSING_UNSIGNED, NO_INTENT_ABSENT, UNSIGNED_ABSENT } from './absent-create-reasons.mjs';
 import { assertSavedWrite, savedReplacementAnswer, savedReplacementInput, savedWriteTime, signedReplacementReason } from './saved-replacement.mjs';
 import { UNSIGNED, judgeSigned } from './signed-judge.mjs';
 import { blockingSourceRows, isBlockingWalletLaneRow, isReleasedRow } from './wallet-lane-hold.mjs';
@@ -49,13 +50,6 @@ import { DEVNET_AGREEMENT_PROFILE, DEVNET_DEMO_ARTIFACT_KIND, DEVNET_DEMO_ARTIFA
 
 const clone=(v)=>JSON.parse(canonicalize(v));
 const exactHash=(v)=>sha256Hex(canonicalize(v));
-// A retained intent that provably signed nothing (see signedNothing) reads as
-// a proven absence, so callers publish it again, which asks the wallet again;
-// a 'closing' row with a signed CREATE reads as plain absence.
-const NO_INTENT_ABSENT='no seller-owned demo CREATE intent';
-const UNSIGNED_ABSENT='No signed transaction is retained for this CREATE, so publishing it asks again.';
-const CLOSING_ABSENT='A shutdown interrupted this CREATE.';
-const CLOSING_UNSIGNED=CLOSING_ABSENT+' '+UNSIGNED_ABSENT;
 const RESEND_OPTION_REFUSED=Object.freeze({status:'rejected',reason:'the resend option must be a boolean'});
 const RESEND_UNAUTHORIZED=Object.freeze({status:'rejected',reason:'a resend needs the caller\'s authorization check (authorizeResend)'});
 /** The kit effect boundary's lane of every wallet CREATE and resend this anchor runs through runCreate. */

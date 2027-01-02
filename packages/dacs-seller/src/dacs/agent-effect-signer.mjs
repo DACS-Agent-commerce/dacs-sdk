@@ -4,9 +4,9 @@
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 
-/** The boundary operation a job's effect signature (and the answer that carries it) runs under: lane `job-<jobId>`. */
-export const agentEffectOperation = ({ jobId, operationId, k1Rev = null, pinVersion, resumesAfterStop = false }) => ({
-  operationId, lane: `job-${jobId}`, kind: 'wire-request', paidWrite: false, debitOs: null, approvalRef: null, k1Rev, pinVersion, resumesAfterStop,
+/** The boundary operation a job's effect signature (and the answer that carries it) runs under: lane `job-<jobId>` by default. */
+export const agentEffectOperation = ({ jobId, operationId, lane = `job-${jobId}`, k1Rev = null, pinVersion, resumesAfterStop = false }) => ({
+  operationId, lane, kind: 'wire-request', paidWrite: false, debitOs: null, approvalRef: null, k1Rev, pinVersion, resumesAfterStop,
 });
 
 // A signer for one call: it signs `exact` once, only while the pass's inner signer runs, and only with the effect role.
@@ -25,8 +25,8 @@ function passSignerFor(effectSigner, exact) {
  * Builds the agent's signing helper over `effectBoundary` (the host's boundary), `effectSigner` (the key's effect role,
  * `{ sign(bytes) }`), `durable` (the seller's durable state, or null) and `pinVersion` (the boundary binding's).
  * `namesJob(jobId)` says whether the saved signature names its job: an ordinary order keeps the form without it.
- * `sign(bytes, { jobId, recheck, beforeSignature, k1Rev, resumesAfterStop })` runs `recheck()` (the caller's synchronous signing-time checks), then one
- * sign pass for the operation `signature-<sha256 of bytes>` on lane `job-<jobId>`, with `resumesAfterStop: true` for a paid order's
+ * `sign(bytes, { jobId, lane, recheck, beforeSignature, k1Rev, resumesAfterStop })` runs `recheck()` (the caller's synchronous signing-time checks), then one
+ * sign pass for the operation `signature-<sha256 of bytes>` on `lane` (default `job-<jobId>`), with `resumesAfterStop: true` for a paid order's
  * signature, which a stop does not suspend. Its inner signer runs `recheck()`
  * again, then `beforeSignature()` (what the caller keeps before the key signs) and then `durable.signOnce` (or the effect
  * role directly without durable state), with nothing awaited between them. A signature the pass or the durable state already retains is returned without signing again.
@@ -34,7 +34,7 @@ function passSignerFor(effectSigner, exact) {
  */
 export function createAgentEffectSigner({ effectBoundary, effectSigner, durable, pinVersion, namesJob = () => true }) {
   const network = rememberNetwork();
-  return async function sign(bytes, { jobId, recheck = () => {}, beforeSignature = () => {}, k1Rev = null, resumesAfterStop = false }) {
+  return async function sign(bytes, { jobId, lane = `job-${jobId}`, recheck = () => {}, beforeSignature = () => {}, k1Rev = null, resumesAfterStop = false }) {
     const exact = Buffer.from(bytes);
     const bytesHash = sha256Hex(exact);
     network.assertWrite();
@@ -46,7 +46,7 @@ export function createAgentEffectSigner({ effectBoundary, effectSigner, durable,
       beforeSignature();
       return new Uint8Array(durable ? durable.signOnce(`signature:${bytesHash}`, exact, passSigner, namesJob(jobId)) : passSigner(exact));
     });
-    const op = agentEffectOperation({ jobId, operationId: `signature-${bytesHash}`, k1Rev, pinVersion, resumesAfterStop });
+    const op = agentEffectOperation({ jobId, operationId: `signature-${bytesHash}`, lane, k1Rev, pinVersion, resumesAfterStop });
     return (await effectBoundary.signPass(op, innerSign)).bytes;
   };
 }

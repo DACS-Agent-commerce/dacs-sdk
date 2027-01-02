@@ -49,7 +49,7 @@ const stage5Matches = (stage5, listing) => canonicalize(stage5?.listing ?? null)
  * Opens the approval channel with `openChannel` (openApprovalChannel by default, called once with `{ dataDirectory, signal }`), builds
  * the policy approver and the exact manual approver over `<dataDirectory>/seller-approvals.jsonl`, both with the per-write
  * ceiling `config.sellerApproval.maxWriteTotalOs` (the policy default when unset), and resolves frozen
- * `{ approve, bindSourceBinding, bindFinalizedAdmission, stop }`:
+ * `{ approve, bindSourceBinding, bindFinalizedAdmission, talk, stop }`:
  * - The policy decides for the seller `claim` and its address, with `artifactAuthority`, the pin and the payment and delivery phase
  *   indexes of the confirmed `listing`, and a purchase resolver over `sellerSessions.durableSessionOf`, `buyerAccess`, `now` and
  *   `observePayment`. The manual approver asks on the terminal (askTerminalApproval) when stdin and stderr are both interactive,
@@ -70,6 +70,9 @@ const stage5Matches = (stage5, listing) => canonicalize(stage5?.listing ?? null)
  * - While the admission is bound, `approve` fences each job's two pre-payment kinds (TESTNET_ADMISSION_KINDS): a request that
  *   starts while another of the same job is unsettled resolves `false` at once, writes one `seller-testnet-admission refused`
  *   line to stderr and calls nothing else. Every other answer is the composed approval's own.
+ * - `talk` serves the price talks. `talk.bind({ resolveLocalAgreement, talkAllowed, verifyCommitment })` installs their readers once and
+ *   throws seller_capability_unavailable{approval} for a missing reader, a second bind, or a bind after `stop()`. `talk.ready(jobId,
+ *   agreementHash)` tells whether they give this purchase authority now, and `talk.maxWriteTotalOs` is the per-write ceiling.
  * - `stop()` removes the admission, ends the terminal's asks, then stops both approvers and closes the channel, each even when
  *   another fails, and rejects with the first failure.
  * Rejects with the channel's refusals, and with the approvers' own TypeErrors after closing the channel it opened.
@@ -86,14 +89,24 @@ export async function createSellerApprovers({ openChannel = openApprovalChannel,
 
 // Everything `createSellerApprovers` builds over the channel it already holds; a throw leaves the closing to the caller.
 function composeApprovers(channel, { config, dataDirectory, claim, listing, buyerAccess, sellerSessions, observePayment, artifactAuthority, purchaseProfile, vetMode,
-  manualApprovalSignal, now }) {
+  manualApprovalSignal, now, purchaseKind, resolveLocalAgreement, talkAllowed, verifyCommitment }) {
   const { mode } = config.sellerApproval, evidencePath = join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE);
   const maxTotalOs = config.sellerApproval.maxWriteTotalOs ?? SELLER_POLICY_DEFAULTS.maxWriteTotalOs;
   const { phases } = protocolSupport(listing), pin = listingPin(listing);
   const admissionLog = createTestnetListingAdmissionLog({ dataDirectory });
+  const effectivePurchaseKind = purchaseKind !== undefined ? purchaseKind
+    : listing?.pipeline?.[0]?.kind === 'negotiate-rfq' ? 'rfq' : undefined;
+  // The price talks open after the approvers. Until they bind their three readers, an agreed price has no authority here.
+  let talkReaders = null;
+  const readers = effectivePurchaseKind !== 'rfq' ? { resolveLocalAgreement, talkAllowed, verifyCommitment } : {
+    resolveLocalAgreement: resolveLocalAgreement ?? ((jobId) => talkReaders?.resolveLocalAgreement(jobId)),
+    talkAllowed: talkAllowed ?? ((jobId) => talkReaders?.talkAllowed(jobId) === true),
+    verifyCommitment: verifyCommitment ?? ((session) => talkReaders?.verifyCommitment(session)) };
   // The policy reads `sourceBinding` from this object on every decision; until the binding it is an inert frozen value.
   const policyInputs = { purchaseProfile, vetMode, address: addressForClaim(claim), seller: claim, sourceBinding: Object.freeze({}), artifactAuthority, listingPin: () => pin,
-    resolvePurchase: sellerRecordsPurchaseResolver({ sessionOf: sellerSessions.durableSessionOf, buyerAccess: () => buyerAccess, now, observePayment }),
+    ...(effectivePurchaseKind !== undefined ? { purchaseKind: effectivePurchaseKind } : {}),
+    resolvePurchase: sellerRecordsPurchaseResolver({ sessionOf: sellerSessions.durableSessionOf, buyerAccess: () => buyerAccess, now, observePayment,
+      ...readers, liveBinding: () => policyInputs.sourceBinding }),
     paymentPhaseIndex: () => phases.payment, deliveryPhaseIndex: () => phases.delivery };
   // In manual mode the policy approver keeps only the ledger's confirmation and settlement.
   const policy = createExactOperatorApproval({ maxTotalOs, evidencePath, sellerApproval: mode === 'policy' ? config.sellerApproval : { mode: 'policy' }, policy: policyInputs, now });
@@ -147,6 +160,19 @@ function composeApprovers(channel, { config, dataDirectory, claim, listing, buye
     policyInputs.testnetListingAdmission = createTestnetListingAdmission({ stage5, session, binding, observeIdentity, admissionLog,
       keptBy: keptCreatesIn(dataDirectory) });
   };
+  const talk = Object.freeze({ maxWriteTotalOs: maxTotalOs,
+    bind(given) {
+      if (talkReaders !== null || stopped || !['resolveLocalAgreement', 'talkAllowed', 'verifyCommitment'].every((name) => typeof given?.[name] === 'function')) {
+        throw capabilityUnavailable('approval');
+      }
+      talkReaders = { ...given };
+    },
+    // Asked before the write in both modes, because the manual approver never reads the purchase itself. It approves nothing.
+    async ready(jobId, agreementHash) {
+      if (!bound || stopped || talkReaders === null) return false;
+      const purchase = await policyInputs.resolvePurchase(jobId);
+      return Boolean(purchase?.sourceBinding) && purchase.agreementHash === agreementHash;
+    } });
   const stop = async () => {
     stopped = true;
     delete policyInputs.testnetListingAdmission;
@@ -156,5 +182,5 @@ function composeApprovers(channel, { config, dataDirectory, claim, listing, buye
     if (failed) throw failed.reason;
   };
   approve.endSignal = channel.endSignal;
-  return Object.freeze({ approve: Object.freeze(approve), bindSourceBinding, bindFinalizedAdmission, stop });
+  return Object.freeze({ approve: Object.freeze(approve), bindSourceBinding, bindFinalizedAdmission, talk, stop });
 }

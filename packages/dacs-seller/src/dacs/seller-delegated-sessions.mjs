@@ -11,22 +11,23 @@
 import { randomBytes } from 'node:crypto';
 import * as sdk from '@kynesyslabs/dacs';
 import { admitRawJson, canonicalize, isCanonicalClaimReference, isCanonicalJobId, isIdentityBundle, sameCanonicalClaimIdentity, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, WireError, verifySellerSessionDelegation } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, WireError, inspectListingTerms, verifySellerSessionDelegation } from '@kynesyslabs/dacs/wire';
 import { readStopPredicate } from '../kill-switch.mjs';
 import { assertNewText } from '../util/combining.mjs';
 import { addressForClaim } from './demos-claims.mjs';
-import { purchaseSupport, verifyComponent } from './listing.mjs';
+import { normalizeDemAmount, purchaseSupport, verifyComponent } from './listing.mjs';
 import { listingPin } from './purchase-protocol.mjs';
 import { twoSidedChallenge } from './seller-challenge-ledger.mjs';
 import { bundleAuthentic, scopeTermsProblem } from './seller-context-route.mjs';
 import { delegatedCommandRoutes } from './seller-delegated-capabilities.mjs';
 import { delegatedSessionRows } from './seller-delegated-keys.mjs';
+import { matchesRange, rangeEndAllowed, sellerRangeScope } from './seller-range-scope.mjs';
 import { bindSellerReplies, createSellerReplies } from './seller-replies.mjs';
 import { createJobLook } from './seller-request-places.mjs';
 import { twoSidedProfile } from './session-admission.mjs';
 import { createStartShare } from './seller-start-share.mjs';
 import { completeSessionAnswer } from './seller-session-answer.mjs';
-import { SELLER_CONTEXT_SCOPE_KEYS, SellerTransportError, sellerContextScopeHash } from './seller-transport-auth.mjs';
+import { SELLER_CONTEXT_SCOPE_KEYS, SELLER_RFQ_CHALLENGE_SCOPE_KEYS, SellerTransportError, sellerContextScopeHash } from './seller-transport-auth.mjs';
 
 const { refuse: refuseUnsigned, exactKeys, isPlainObject, isRequestId } = delegatedSessionRows;
 // The unsigned 503 for a store or session failure the buyer cannot act on; the failure stays on the error as its cause.
@@ -81,7 +82,7 @@ function claimRequestId(inFlight, requestId) {
 
 // The begin body's forms at clock `time`, or 400 seller_session_request_invalid; then its challenge scope, which must name the scope's
 // job, buyer, seller and Listing pin and hash to its context hash, or 409 peer_context_mismatch.
-function admitBeginBody(rawBody, body, time, twoSided) {
+function admitBeginBody(rawBody, body, time, twoSided, range) {
   const invalid = () => refuseUnsigned('seller_session_request_invalid', 400);
   if (!exactKeys(body, BEGIN_KEYS) || !isCanonicalBody(rawBody, body) || !isRequestId(body.requestId) || !exactKeys(body.scope, SCOPE_KEYS)) invalid();
   // The HTTP handler has refused new text over the limit; an ordinary begin saved before the limit is repeated as it was.
@@ -90,8 +91,9 @@ function admitBeginBody(rawBody, body, time, twoSided) {
   if (!isCanonicalClaimReference(scope.buyer) || !isCanonicalJobId(scope.jobId) || scope.agreementHash !== null || typeof scope.route !== 'string'
     || !SCOPE_ROUTE.test(scope.route) || !Number.isSafeInteger(expiresAt) || expiresAt <= time
     || expiresAt > time + DACS_SELLER_HTTP_LIMITS.maxDelegationLifetimeMs) invalid();
+  if (range && (!matchesRange(range, scope) || !rangeEndAllowed(range, expiresAt, time))) invalid();
   let challengeHash = null;
-  try { challengeHash = exactKeys(challengeScope, CHALLENGE_SCOPE_KEYS) ? sellerContextScopeHash(challengeScope) : null; } catch { /* refused below */ }
+  try { challengeHash = exactKeys(challengeScope, range ? SELLER_RFQ_CHALLENGE_SCOPE_KEYS : CHALLENGE_SCOPE_KEYS) ? sellerContextScopeHash(challengeScope) : null; } catch { /* refused below */ }
   if (challengeHash === null || challengeHash !== scope.contextScopeHash || SHARED_SCOPE_KEYS.some((key) => !sameCanonical(challengeScope[key], scope[key]))) {
     refuseUnsigned('peer_context_mismatch', 409);
   }
@@ -150,14 +152,22 @@ function refusalBinding(path, requestBytes) {
  * each capability with `delegatedCommandRoutes(commitOnSignature)` (default false: the nine routes); a non-boolean
  * `commitOnSignature` throws a TypeError. A begin whose order time is past `newOrdersUntil` (default none) is refused `context_generated_at`.
  * Once `now()` is past it, a begin with a new request ID is refused `seller_not_ready` (503) with nothing stored, and a stored one goes on.
+ * A range has its own routes, and the seller clock takes the place of its order time.
  */
 export function createDelegatedSessionRoutes({ twoSided = false, replies, listing, wire, store, internals, sessions, readBalance, maxStartsPerHour, hostLease, publicEndpoint, now, context, capabilityStore, commitOnSignature = false, newOrdersUntil = Infinity }) {
-  const allowedRoutes = delegatedCommandRoutes(commitOnSignature);
-  const seller = listing.seller.identity.presentedBy, pin = listingPin(listing), support = purchaseSupport(listing);
+  const seller = listing.seller.identity.presentedBy, pin = listingPin(listing), range = sellerRangeScope(listing, seller, pin);
+  if (Boolean(range) !== Boolean(wire.range) || (range && (!matchesRange(range, wire.range)
+    || typeof wire.store?.challenges?.acceptedForEntry !== 'function'))) {
+    throw new TypeError('a seller range needs its pinned transport and challenge ledger');
+  }
+  const support = range ? { kind: 'rfq', payee: addressForClaim(seller) } : purchaseSupport(listing);
+  const allowedRoutes = delegatedCommandRoutes(commitOnSignature, range ? 'rfq' : 'fixed');
+  // Before a price is agreed, the balance must cover the full signed band.
+  const price = range ? normalizeDemAmount(inspectListingTerms(listing).range.upper) : support.price;
   const holdsPrice = async (buyer) => {
     const address = addressForClaim(buyer), balance = await readBalance(address);
     if (balance?.address !== address || typeof balance.balanceOs !== 'string' || !/^(?:0|[1-9][0-9]*)$/.test(balance.balanceOs)) unavailable();
-    return BigInt(balance.balanceOs) >= BigInt(support.price.amountOs);
+    return BigInt(balance.balanceOs) >= BigInt(price.amountOs);
   };
   // Only two-sided starts wait for their share, so an ordinary caller may leave the limit out.
   const starts = twoSided || maxStartsPerHour !== undefined ? createStartShare({ db: internals.db, now, holdsPrice, maxStartsPerHour }) : null;
@@ -248,7 +258,8 @@ export function createDelegatedSessionRoutes({ twoSided = false, replies, listin
   // time for one are refused unsigned.
   const handleBegin = async ({ rawBody, body, signal }) => {
     if (readStopPredicate(wire.stopped).stopped) refuseUnsigned('seller_stopped', 503);
-    admitBeginBody(rawBody, body, now(), twoSided);
+    admitBeginBody(rawBody, body, now(), twoSided, range);
+    if (range && scopeTermsProblem(body.challengeScope, null, { seller, pin, support, now, newOrdersUntil: Infinity })) refuseUnsigned('peer_context_mismatch', 409);
     if (!proofAuthentic(body)) refuseUnsigned('seller_session_proof_invalid', 401);
     assertOpen(signal);
     const { requestId } = body;
@@ -316,7 +327,7 @@ export function createDelegatedSessionRoutes({ twoSided = false, replies, listin
   const verifyDelegationOnce = async (body, frozen) => {
     const verified = await verifySellerSessionDelegation(Buffer.from(canonicalize(body.delegation), 'utf8'), { binding: wire.binding, local: wire.local(),
       buyer: frozen.scope.buyer, seller, listingPin: pin, jobId: frozen.scope.jobId, time: wire.now() });
-    if (verified.sessionPublicKey !== addressForClaim(body.claim).slice(2)) refuseUnsigned('peer_delegation_mismatch', 409);
+    if (verified.sessionPublicKey !== addressForClaim(body.claim).slice(2) || (range && verified.expiresAt !== frozen.expiresAt)) refuseUnsigned('peer_delegation_mismatch', 409);
     return verified;
   };
 
@@ -345,6 +356,7 @@ export function createDelegatedSessionRoutes({ twoSided = false, replies, listin
       const { jobId, buyer } = frozen.scope;
       const issue = async (assertActive) => {
         assertOpen(signal);
+        if (range && readFrozen(body).scopeHash !== frozen.scopeHash) refuseUnsigned('peer_context_mismatch', 409);
         const challenge = internalChallenge(frozen, verified, body.delegation);
         const stageAnswer = store.bootstrapAnswerOnIssue({ seller, requestId: body.requestId, requestBase, delegationExpiresAt: verified.expiresAt,
           expectedRevision: row.revision, lease: hostLease });
@@ -404,7 +416,8 @@ export function createDelegatedSessionRoutes({ twoSided = false, replies, listin
   const resumeIdentity = async (route, row, bound) => {
     const { body, rawBody, signal, frozen } = route, bundle = body.buyerIdentityBundle, held = { ...route, row, delegationExpiresAt: bound.delegationExpiresAt };
     const { sessionNonce: nonce, requestId } = body, ledger = wire.store.challenges;
-    const directed = twoSidedChallenge(internals.db, frozen.scope.jobId);
+    // A price range is checked like a two-sided start; an ordinary order keeps its own form.
+    const directed = twoSidedChallenge(internals.db, frozen.scope.jobId) || Boolean(range);
     if (!directed) {
       if (!bundleAuthentic(bundle)) refuseUnsigned('buyer_bundle_unauthenticated', 409);
       if (!sameCanonicalClaimIdentity(bundle.presentedBy, frozen.scope.buyer)) return stageRefusal('peer_context_mismatch', held);

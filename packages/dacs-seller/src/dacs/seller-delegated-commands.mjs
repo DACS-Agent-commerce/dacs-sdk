@@ -126,7 +126,7 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
   };
 
   // One request's dispatch: at most once, and only after its grant is spent; the handler's `run()` reaches the Base route once.
-  const dispatchSellerCommand = async (state, boundRequestId, { path, jobId, requestId, body, wire: commandWire, agent: commandAgent, request }) => {
+  const dispatchSellerCommand = async (state, boundRequestId, { path, jobId, requestId, body, wire: commandWire, agent: commandAgent, request, command }) => {
     if (state.dispatched) identityRequired();
     state.dispatched = true;
     // The request is read once: the grant is checked against the encoded copy that the Base route then receives.
@@ -140,7 +140,7 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
       if (ran) identityRequired();
       ran = true;
       let settle = null;
-      const answer = await runBaseRoute({ path, header, rawBody, body, request: checked.payload, onOpened: (openedRequest) => {
+      const answer = await runBaseRoute({ path, header, rawBody, body, request: checked.payload, ...(command && { command }), onOpened: (openedRequest) => {
         if (state.openedRequest !== null) throw new Error('a dispatched route opens one request');
         state.openedRequest = openedRequest;
         settle = recordOpened({ record, openedRequest, header });

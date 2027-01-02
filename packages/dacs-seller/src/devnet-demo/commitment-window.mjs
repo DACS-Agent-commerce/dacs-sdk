@@ -16,7 +16,8 @@ export function commitmentWindow(journal, artifact) {
   const host = windows.get(journal);
   const remaining = () => {
     const session = host?.sessionOf(artifact.jobId);
-    const deadline = session?.agreement?.terms?.deadline ?? session?.proposal?.plan?.draft?.terms?.deadline;
+    // The deal of a talk has no Agreement of its own in the session before the commitment. Its adoption saved the deadline.
+    const deadline = session?.agreement?.terms?.deadline ?? session?.proposal?.plan?.draft?.terms?.deadline ?? session?.rangeDeal?.adopted?.deadline;
     const time = host?.now();
     if (!session || !Number.isSafeInteger(time) || !Number.isSafeInteger(deadline) || !artifact.agreementHash
       || session.agreementHash !== artifact.agreementHash) throw unavailable();

@@ -47,6 +47,8 @@ function compileStorePath(path) {
     const name = /^<([^>]+)>$/.exec(part)?.[1];
     if (name === undefined) return escapeRegExp(part);
     if (!Object.hasOwn(PLACEHOLDERS, name)) throw new TypeError(`the start inventory path ${path} has an unknown placeholder <${name}>`);
+    // A lifecycle file belongs only to the job directory with that same key.
+    if (name === 'key' && placeholders.includes(PLACEHOLDERS.key)) return '\\' + (placeholders.indexOf(PLACEHOLDERS.key) + 1);
     placeholders.push(PLACEHOLDERS[name]);
     return `(${PLACEHOLDERS[name].name})`;
   }).join('');
@@ -79,6 +81,9 @@ const BACKUP_NEVER_COPIED = Object.freeze([
   `${escapeRegExp(SELLER_KEY_FILE)}(?:\\..*)?`,
   // The delegated sessions key and every copy or temporary of it.
   `${escapeRegExp(SELLER_SESSION_KEY_FILE)}(?:\\..*)?`,
+  // The two inventory records are evidence. Local keys, requests and unfinished writes stay here.
+  'seller/negotiation/[^/]*integrity\\.key.*',
+  `seller/negotiation/${SHA256_HEX}/(?:secrets\\.json|stop\\.json|decision\\.json|decisions(?:/.*)?|.*\\.(?:tmp|lock))`,
   // The host's state lock, and the process leases beside the data directory and the seller state.
   escapeRegExp(SELLER_STATE_LOCK_FILE), below('holders'), below('seller/holders'),
   // The approval ledger's policy lock, and the files of the approval channel, which belong to one host run.

@@ -85,6 +85,8 @@ const RUNNING_OPTION = '--running', RUNNING_COMMAND = 'doctor';
 // The error fields a refusal report forwards to the diagnostic, which keeps only their allowlisted values.
 const FORWARDED_FIELDS = ['step', 'cause', 'reason', 'hint'];
 const BUYERS_USAGE = '  buyers           list | add <account claim> | remove <account claim>\n';
+const TALK_USAGE = '  approvals talk   <decisionId> offer <amount> | accept | counter <amount> | decline [reason] | approveAgreement <hash>\n'
+  + '  approvals talk   <jobId> stop\n';
 const USAGE = 'Usage: dacs-seller <command> --data-dir <absolute canonical path>\n'
   + '       dacs-seller doctor --data-dir <absolute canonical path> [--running]\n'
   + '       dacs-seller --help\nCommands:\n'
@@ -97,6 +99,7 @@ const USAGE = 'Usage: dacs-seller <command> --data-dir <absolute canonical path>
   + '  status           print the seller\'s state, read-only\n'
   + BUYERS_USAGE
   + '  approvals        list | approve <approvalHash|approvalId> | decline <approvalHash|approvalId> | abort <jobId>\n'
+  + TALK_USAGE
   + '  backup           copy the allowlisted stores to a new private directory (--output <absolute new dir>)\n';
 
 async function canonicalDirectory(value) {
@@ -156,7 +159,11 @@ async function withSellerProfile(dataDirectory, run, stderr, passive) {
 // Loaded only when a command needs it, as the commands' own modules are.
 const twoSidedBuild = async () => (await import('../dacs/listing.mjs')).LISTING_WITHOUT_NONCE;
 // The list of admitted buyers belongs to two-sided orders, so an ordinary seller's usage doesn't name it.
-const usage = async () => (await twoSidedBuild().catch(() => false) ? USAGE : USAGE.replace(BUYERS_USAGE, ''));
+async function usage() {
+  const commands = await twoSidedBuild().catch(() => false) ? USAGE : USAGE.replace(BUYERS_USAGE, '');
+  const wire = await import('@kynesyslabs/dacs/wire').catch(() => null);
+  return wire?.installedRelays?.length === 1 ? commands : commands.replace(TALK_USAGE, '');
+}
 
 async function sellerRuns(dataDirectory) {
   const { SELLER_STATE_LOCK_FILE, sellerStateHolderState } = await import('../devnet-demo/seller-state-lock.mjs');
@@ -262,12 +269,13 @@ const PROFILE_REFUSAL_META = Object.freeze({
 const ALLOWED_CONFIG_FIELDS = new Set([
   '$', 'PROFILE.json', 'format', 'dataDirectory', 'keyPath', 'rpcUrl', 'rpcChainIdentity', 'publicOrigin', 'directoryOrigin',
   'listener', 'listener.mode', 'listener.host', 'listener.port', 'listener.certificatePath', 'listener.privateKeyPath',
-  'listing', 'listing.listingId', 'listing.displayName', 'listing.title', 'listing.description', 'listing.category', 'listing.tags', 'listing.priceDem', 'listing.deadlineSecAfterCommit',
+  'listing', 'listing.listingId', 'listing.displayName', 'listing.title', 'listing.description', 'listing.category', 'listing.tags', 'listing.priceDem', 'listing.band', 'listing.band.minPct', 'listing.band.maxPct', 'listing.band.maxTurns', 'listing.band.timeoutSec', 'listing.deadlineSecAfterCommit',
   'service', 'service.kind', 'service.text', 'service.modulePath', 'service.expectedSizeBytes',
   'sellerApproval', 'sellerApproval.mode', 'sellerApproval.maxWriteTotalOs', 'sellerApproval.maxWritesPerHour', 'sellerApproval.maxTotalOsPerHour',
   'enrollmentAttestationKey', 'receiptFeeCeilings', 'receiptFeeCeilings.payFeeCeilingOs', 'receiptFeeCeilings.anchorFeeCeilingOs',
   'delegatedSessions', 'delegatedSessions.encryptionKeyPath', 'maxRecords', 'maxJobs',
-  'negotiation', 'negotiation.relay',
+  'negotiation', 'negotiation.relay', 'negotiation.maxOpenTalks', 'negotiation.maxOpenPerBuyer',
+  'negotiation.settings', 'negotiation.settings.answerMode', 'negotiation.settings.lowestPrice', 'negotiation.settings.aimPrice',
   'ownCredentials', 'credentialAges', 'clockUncertaintyMs', 'maxFutureSkewMs',
   'networkProfile', 'networkProfile.kind', 'networkProfile.file',
   'profile', 'profile.id', 'profile.revision', 'profile.standardRevision', 'profile.documentVersions', 'profile.chainIdentity', 'profile.policyDigest', 'profile.enabled',
@@ -300,7 +308,10 @@ function formatSellerConfigRefusal(error, twoSided) {
   const field = safeConfigField(code, error.field);
   if (code === 'own_credentials_unavailable') return { code, field, reason: ownString(error, 'reason') };
   if (code === 'credential_age_not_offered') return { code, field, reason: error.cause.reason };
-  if (!listed) return { code, field: twoSided || code !== error.code || /^negotiation\b/.test(error.field) ? field : error.field.slice(0, MAX_REPORTED_FIELD_LENGTH), ...(error.hint ? { hint: error.hint } : {}) };
+  if (!listed) {
+    const hint = ownString(error, 'hint') ?? SellerConfigError.bandReason(code, field);
+    return { code, field: twoSided || code !== error.code || /^negotiation\b/.test(error.field) ? field : error.field.slice(0, MAX_REPORTED_FIELD_LENGTH), ...(hint ? { hint } : {}) };
+  }
   const meta = PROFILE_REFUSAL_META[code];
   const next = field === 'PROFILE.json' && meta.packagedNext ? meta.packagedNext : meta.next;
   return { code, field, cause: meta.cause, effect: 'none', next, ...(field === 'PROFILE.json' ? { hint: PROFILE_FILE_HINT } : {}) };
@@ -308,7 +319,10 @@ function formatSellerConfigRefusal(error, twoSided) {
 
 function refusalReport(error, twoSided) {
   if (['terminal_required', 'buyer_claim_invalid', 'buyer_not_confirmed', 'buyer_already_listed',
-    'seller_store_busy', 'seller_store_unavailable'].includes(error.code)) return { code: error.code };
+    'seller_store_busy', 'seller_store_unavailable', 'changed', 'store'].includes(error.code)) {
+    const sentence = ownString(error, 'sentence');
+    return { code: error.code, ...(sentence && { sentence }) };
+  }
   if (error instanceof SellerConfigError) return formatSellerConfigRefusal(error, twoSided);
   if (FILESYSTEM_REFUSAL_CODES.includes(error.code)) {
     return { code: error.code, reason: filesystemCause(error.cause) };

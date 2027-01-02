@@ -81,7 +81,7 @@ function sampleRfqAgreement(listing, sample, buyer, seller) {
 // Derives a fixed Agreement or constructs an RFQ sample at the selected end of the range.
 function samplePurchaseInput(config, sellerClaim, version, sample, expectedSizeBytes, identity) {
   const sellerAddress = addressForClaim(sellerClaim), notBefore = sample.presentedAt - SAMPLE_LEAD_MS;
-  const withNonce = identity === undefined ? !LISTING_WITHOUT_NONCE : identity.sessionNonce !== undefined;
+  const withNonce = identity === undefined ? !LISTING_WITHOUT_NONCE && !Object.hasOwn(config.listing, 'band') : identity.sessionNonce !== undefined;
   const { bundle: sellerUnsigned } = buildUnsignedIdentityBundle({ address: sellerAddress, presentedAt: sample.presentedAt, sessionNonce: sample.sessionNonce });
   if (!withNonce) delete sellerUnsigned.sessionNonce;
   const terms = listingTermsFromConfig(config, sellerClaim, version, expectedSizeBytes);

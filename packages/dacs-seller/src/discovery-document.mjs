@@ -1,7 +1,7 @@
 // The seller's signed discovery document, kept in memory: signed through the read-only discovery role, signed again when the
 // host's readiness changes or half its lifetime has passed, and never served with another `ready`, issued in the future or
 // close to its expiry. Nothing is persisted, so a restart starts with no document.
-import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_V1, TP1_CAPABILITIES, WireError, assertTp1Authority, assertTp1Binding, signDiscoveryDocument } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_V1, TP1_CAPABILITIES, TP1_RFQ_CAPABILITIES, WireError, assertTp1Authority, assertTp1Binding, signDiscoveryDocument } from '@kynesyslabs/dacs/wire';
 import { boundedCall, isBoundedCallTimeout } from './dacs/bounded-call.mjs';
 import { SellerTransportError } from './dacs/seller-transport-auth.mjs';
 
@@ -36,7 +36,8 @@ function logFailure(failure) {
 /**
  * The host's discovery publisher. `seller` is the seller claim, `readSigner(purpose, body, live)` the host's read-only signing path,
  * `binding` and `local()` the host binding and its current connection, `publicOrigin` the admitted listener origin, `listingPin` the
- * host's pin, `readiness` the host readiness, `now()` the wall clock and `monotonicNow()` the deadline clock.
+ * host's pin, `readiness` the host readiness, `now()` the wall clock and `monotonicNow()` the deadline clock. Only a host that sells a
+ * price range gives `readRange()`, its own Listing as the wire's decision; the document then announces the price talk.
  * Returns a frozen `{ serve(), times(), close() }`. `serve()` checks this GET's binding and discovery authority, then resolves the exact
  * bytes of a document signed for the current readiness: the cached one, or a new one from the one signing attempt in flight. It throws
  * the wire's own refusal with its code and status, or SellerTransportError `discovery_unavailable` 503 whose cause is the failure,
@@ -44,7 +45,7 @@ function logFailure(failure) {
  * frozen `{ issuedAt, expiresAt }`, or null. `close()` settles the attempt in flight as closed and clears its timer; after it `serve()`
  * refuses `discovery_closed`. `close()` is idempotent and never throws.
  */
-export function createDiscoveryPublisher({ seller, readSigner, binding, local, publicOrigin, listingPin, readiness, now, monotonicNow }) {
+export function createDiscoveryPublisher({ seller, readSigner, binding, local, publicOrigin, listingPin, readiness, now, monotonicNow, readRange }) {
   let cached = null, inFlight = null, generation = 0, closed = false;
 
   // Only the in-flight attempt, still running and inside its deadline, may sign, cache or answer.
@@ -71,8 +72,8 @@ export function createDiscoveryPublisher({ seller, readSigner, binding, local, p
         return signature;
       } };
       const payload = { format: DACS_SELLER_DISCOVERY_FORMAT, profile: binding.profile, seller, publicEndpoint: publicOrigin, transport: [DACS_SELLER_HTTP_V1],
-        listings: [listingPin], capabilities: TP1_CAPABILITIES, ready: attempt.ready, issuedAt: attempt.issuedAt, expiresAt: attempt.issuedAt + LIFETIME_MS };
-      const bytes = await signDiscoveryDocument(payload, fenced, binding, local());
+        listings: [listingPin], capabilities: readRange ? TP1_RFQ_CAPABILITIES : TP1_CAPABILITIES, ready: attempt.ready, issuedAt: attempt.issuedAt, expiresAt: attempt.issuedAt + LIFETIME_MS };
+      const bytes = await signDiscoveryDocument(payload, fenced, binding, local(), readRange);
       if (!live()) return;
       const document = Object.freeze({ bytes: Buffer.from(bytes), ready: payload.ready, issuedAt: payload.issuedAt, expiresAt: payload.expiresAt, generation: attempt.generation });
       if (servable(document, readiness.current().ready, now()) && (cached === null || document.generation > cached.generation)) cached = document;

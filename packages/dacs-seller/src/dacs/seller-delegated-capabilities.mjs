@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { canonicalize, isCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { deepFreeze } from '../util/plain-values.mjs';
+import { matchesRange } from './seller-range-scope.mjs';
 import { delegatedSessionRows } from './seller-delegated-keys.mjs';
 
 const { refuse, requestInvalid, rowInvalid, conflict, uint, isPlainObject, exactKeys, isClaim, isHash, isRequestId, isLeaseToken, canonicalText, storedJson,
@@ -14,23 +15,27 @@ const { refuse, requestInvalid, rowInvalid, conflict, uint, isPlainObject, exact
 /**
  * The nine Base paths a delegated capability may call on any host: the seven command routes and the two context routes. A host
  * that commits on signature also delegates the commitment signature route (`delegatedCommandRoutes(true)`). A capability's
- * `allowedRoutes` come only from this frozen array or that one.
+ * `allowedRoutes` come only from this frozen array or that one. For a range, entry takes the place of the public proposal.
  */
 export const DELEGATED_COMMAND_ROUTES = Object.freeze(['proposals', 'state', 'commitments', 'payments', 'bundleRequest', 'bundleCountersignature',
   'bundleBuyerCopy', 'contextChallenge', 'context'].map((name) => DACS_SELLER_HTTP_PATHS[name]));
+const RANGE_ROUTES = Object.freeze([DACS_SELLER_HTTP_PATHS.entry, ...DELEGATED_COMMAND_ROUTES.filter(route => route !== DACS_SELLER_HTTP_PATHS.proposals)]);
 // The nine routes and the commitment signature route, for a host that commits on signature.
 const SIGNATURE_COMMAND_ROUTES = Object.freeze([...DELEGATED_COMMAND_ROUTES, DACS_SELLER_HTTP_PATHS.commitmentSignature]);
 
 /**
  * The routes a delegated host's capabilities name: `DELEGATED_COMMAND_ROUTES` for `commitOnSignature` false, and a frozen list of
  * those nine and the commitment signature route for true. Throws a TypeError unless `commitOnSignature` is a boolean.
+ * A range has its own list. Only a fixed purchase may commit on signature.
  */
-export function delegatedCommandRoutes(commitOnSignature) {
+export function delegatedCommandRoutes(commitOnSignature, kind = 'fixed') {
   if (typeof commitOnSignature !== 'boolean') throw new TypeError('commitOnSignature must be boolean');
+  if (kind === 'rfq') return RANGE_ROUTES;
+  if (kind !== 'fixed') throw new TypeError('unsupported purchase kind');
   return commitOnSignature ? SIGNATURE_COMMAND_ROUTES : DELEGATED_COMMAND_ROUTES;
 }
-// The frozen route list `routes` is canonically equal to, or undefined when it is neither.
-const admittedRoutes = (routes) => [DELEGATED_COMMAND_ROUTES, SIGNATURE_COMMAND_ROUTES].find((list) => canonicalText(routes) === canonicalize(list));
+// A canonical match must be one of the lists for this store.
+const admittedRoutes = (routes, range) => (range ? [RANGE_ROUTES] : [DELEGATED_COMMAND_ROUTES, SIGNATURE_COMMAND_ROUTES]).find((list) => canonicalText(routes) === canonicalize(list));
 // A capability is a bearer of 32 random bytes as unpadded base64url.
 const BEARER_BYTES = 32;
 const BEARER = /^[A-Za-z0-9_-]{43}$/;
@@ -54,11 +59,11 @@ function presentationNonce(bytes) {
     return isPlainObject(value) && canonicalize(value) === text ? value.sessionNonce : undefined;
   } catch { return undefined; }
 }
-// True unless `scope` is a mint's closed scope: two claims, a job ID, a Listing pin record, a context hash, one of the two delegated
+// True unless `scope` is a mint's closed scope: two claims, a job ID, a Listing pin record, a context hash, one of the delegated
 // command route lists and a safe-integer expiry.
-const mintScopeProblem = (scope) => !exactKeys(scope, MINT_SCOPE_KEYS) || !isClaim(scope.buyer) || !isClaim(scope.seller) || !isCanonicalJobId(scope.jobId)
+const mintScopeProblem = (scope, range) => !exactKeys(scope, MINT_SCOPE_KEYS) || !isClaim(scope.buyer) || !isClaim(scope.seller) || !isCanonicalJobId(scope.jobId)
   || !isPlainObject(scope.listingPin) || !isHash(scope.contextScopeHash) || !Number.isSafeInteger(scope.expiresAt)
-  || admittedRoutes(scope.allowedRoutes) === undefined;
+  || admittedRoutes(scope.allowedRoutes, range) === undefined;
 
 /**
  * The capability side of the session routes over `internals`, the handle `openDelegatedCustody` returns, beside `sellerSessionStore`
@@ -73,10 +78,11 @@ const mintScopeProblem = (scope) => !exactKeys(scope, MINT_SCOPE_KEYS) || !isCla
  *   commit: consumes the nonce's challenge use through `store` (the session store), stores the capability with the exact presentation
  *   bytes, `verifiedEndpoint` and the bootstrap's delegation, stages the answer `{ capability, scope, generation, expiresAt, request }`
  *   sealed, and advances the job's generation by one. `scope` is `{ buyer, seller, jobId, listingPin, contextScopeHash, allowedRoutes,
- *   expiresAt }` as the begin row holding the job has them, with `allowedRoutes` one of the two `delegatedCommandRoutes` lists, which
+ *   expiresAt }` as the begin row holding the job has them, with `allowedRoutes` one of the `delegatedCommandRoutes` lists, which
  *   the capability stores; `request` is the fifteen-member request
  *   with `generation` null and `expiresAt` the bootstrap's stored delegation expiry. The answer's expiry is the earliest of the
- *   session, nonce, delegation and scope expiries. A staged row returns its answer without minting again.
+ *   session, nonce, delegation and scope expiries for fixed prices. A range uses the common session and delegation end.
+ * - `readCapabilityJob({ jobId, lease })` reads the unique live range capability's digest, generation, ends and bound hash.
  * - `requireDelegatedCapability({ capability, delegation, requestId, route, bodyHash, now, lease })` -> `{ jobId, scope, generation }`:
  *   the command gate. The capability must be unexpired and of the live session's generation, `route` one of its routes, and the
  *   delegation the one stored at bootstrap, naming the session's key. `scope` is `{ buyer, seller, listingPin, contextScopeHash,
@@ -96,8 +102,11 @@ const mintScopeProblem = (scope) => !exactKeys(scope, MINT_SCOPE_KEYS) || !isCla
 export function sellerCapabilityStore(internals) {
   const { db, transaction, registerSchema, now, seal, open } = internals;
   registerSchema('delegated-session-store', SESSION_STORE_TABLES);
-  const answerRow = db.prepare(ANSWER_ROW_SQL);
-  const holdingBegin = db.prepare(HOLDING_BEGIN_SQL);
+  const answerRow = delegatedSessionRows.scopedRows(internals, ANSWER_ROW_SQL);
+  const holdingBegin = delegatedSessionRows.scopedRows(internals, HOLDING_BEGIN_SQL);
+  // The job hold expires, but payment readback still needs the begin that issued this session.
+  const sessionBegin = delegatedSessionRows.scopedRows(internals, `SELECT * FROM seller_delegated_answers
+    WHERE seller = ? AND jobId = ? AND claim = ? AND route = '${ROUTES.begin}' AND outcome = 'success'`);
   const useRow = db.prepare(USE_ROW_SQL);
   const capabilityOf = db.prepare('SELECT * FROM seller_delegated_capabilities WHERE capabilityDigest = ?');
   const insertCapability = db.prepare('INSERT INTO seller_delegated_capabilities VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 1)');
@@ -144,7 +153,7 @@ export function sellerCapabilityStore(internals) {
   const mintCapability = (input) => {
     if (!exactKeys(input, MINT_KEYS)) requestInvalid();
     const { store, jobId, nonce, presentationHash, presentationBytes, scope, verifiedEndpoint, requestId, request, expectedRevision, lease } = input;
-    if (typeof store?.consumeChallengeUse !== 'function' || !isCanonicalJobId(jobId) || !isHash(nonce) || !isHash(presentationHash) || mintScopeProblem(scope)
+    if (typeof store?.consumeChallengeUse !== 'function' || !isCanonicalJobId(jobId) || !isHash(nonce) || !isHash(presentationHash) || mintScopeProblem(scope, internals.range)
       || !isEndpoint(verifiedEndpoint) || !isRequestId(requestId) || !isPlainObject(request) || !Number.isSafeInteger(request.expiresAt) || !uint(expectedRevision)
       || !isLeaseToken(lease)) requestInvalid();
     if (presentationNonce(presentationBytes) !== nonce || sha256Hex(presentationBytes) !== presentationHash) presentationInvalid();
@@ -155,18 +164,21 @@ export function sellerCapabilityStore(internals) {
       tx.assertLease(lease);
       const session = tx.readSession(jobId), seller = session?.scope.seller ?? null, row = answerRow.get(seller, requestId);
       if (row?.route !== ROUTES.identity || row.jobId !== jobId) conflict();
+      const begin = holdingBegin.get(seller, jobId), range = internals.range;
+      if (range && (!begin || session.scope.buyer !== scope.buyer || scopeConflict(scope, begin) || session.expiresAt !== begin.scope_expires_at
+        || request.expiresAt !== session.expiresAt || !matchesRange(range, session.scope))) conflict();
       if (row.state !== 'reserved') return mintedAnswer(row, input);
-      const begin = holdingBegin.get(seller, jobId);
       if (row.revision !== expectedRevision || !liveClaim(session, begin?.claim) || scopeConflict(scope, begin)) conflict();
       store.consumeChallengeUse({ tx, jobId, nonce, seller, buyer: begin.buyer, contextScopeHash: scope.contextScopeHash, consumedBy: requestId });
       const use = useRow.get(jobId, nonce), bootstrap = bootstrapOf(use);
       if (bootstrap.delegationHash !== row.delegationHash) conflict();
       if (request.expiresAt !== bootstrap.delegation_expires_at) requestInvalid();
-      const expiresAt = Math.min(session.expiresAt, use.nonceExpiresAt, bootstrap.delegation_expires_at, begin.scope_expires_at), generation = session.generation + 1;
+      const expiresAt = range ? session.expiresAt : Math.min(session.expiresAt, use.nonceExpiresAt, bootstrap.delegation_expires_at, begin.scope_expires_at);
+      const generation = session.generation + 1;
       const stored = { ...request, expiresAt, generation };
       if (!exactKeys(request, REQUEST_KEYS) || request.generation !== null
         || projectionProblem({ ...row, nonce, capability_expires_at: expiresAt, capability_generation: generation }, ROUTES.identity, stored)) conflict();
-      const capabilityScope = { buyer: begin.buyer, seller, listingPin: scope.listingPin, contextScopeHash: scope.contextScopeHash, allowedRoutes: admittedRoutes(scope.allowedRoutes),
+      const capabilityScope = { buyer: begin.buyer, seller, listingPin: scope.listingPin, contextScopeHash: scope.contextScopeHash, allowedRoutes: admittedRoutes(scope.allowedRoutes, range),
         identityPresentationHash: presentationHash };
       const bodyBytes = Buffer.from(canonicalize({ capability, scope: { ...capabilityScope, jobId, agreementHash: null, expiresAt, generation,
         delegationHash: bootstrap.delegationHash }, generation, expiresAt, request: stored }), 'utf8');
@@ -186,9 +198,33 @@ export function sellerCapabilityStore(internals) {
     const row = capabilityOf.get(digest);
     return row === undefined ? conflict() : { ...row, scope: storedJson(row.scope) };
   };
-  const liveGeneration = (session, row) => session?.status === 'live' && session.generation === row.generation;
-  const capabilityJobOf = db.prepare('SELECT jobId, generation, expiresAt, delegation_expires_at, agreementHash FROM seller_delegated_capabilities WHERE capabilityDigest = ?');
+  const liveGeneration = (session, row) => {
+    if (session?.status !== 'live' || session.generation !== row.generation) return false;
+    const range = internals.range;
+    if (!range) return true;
+    const scope = typeof row.scope === 'string' ? storedJson(row.scope) : row.scope;
+    const begin = sessionBegin.get(range.seller, row.jobId, session.claim);
+    return begin !== undefined && matchesRange(range, session.scope) && matchesRange(range, scope)
+      && row.expiresAt === session.expiresAt && row.delegation_expires_at === row.expiresAt && begin.scope_expires_at === row.expiresAt
+      && session.scope.jobId === row.jobId && session.scope.buyer === scope.buyer
+      && begin.buyer === scope.buyer && storedJson(begin.scope).contextScopeHash === scope.contextScopeHash
+      && admittedRoutes(scope.allowedRoutes, range) !== undefined;
+  };
+  const capabilityJobOf = db.prepare('SELECT jobId, generation, expiresAt, delegation_expires_at, agreementHash, scope FROM seller_delegated_capabilities WHERE capabilityDigest = ?');
+  const byJob = db.prepare('SELECT * FROM seller_delegated_capabilities WHERE jobId = ? AND generation = ? LIMIT 2');
+  // A range worker has the job and lease, never the buyer's bearer.
   const readCapabilityJob = (digest, { includeEnded = false } = {}) => {
+    if (internals.range && exactKeys(digest, ['jobId', 'lease'])) return transaction(tx => {
+      const { jobId, lease } = digest;
+      tx.assertLease(lease);
+      const session = tx.readSession(jobId);
+      if (!session) return null;
+      const rows = byJob.all(jobId, session.generation), row = rows[0];
+      if (rows.length !== 1 || !liveGeneration(session, row) || row.expiresAt <= now()) return null;
+      if (!presentationIntact({ ...row, scope: storedJson(row.scope) })) rowInvalid();
+      return Object.freeze({ jobId, capabilityDigest: row.capabilityDigest, generation: row.generation, agreementHash: row.agreementHash,
+        expiresAt: row.expiresAt, delegationExpiresAt: row.delegation_expires_at });
+    });
     if (!isHash(digest)) return null;
     const row = capabilityJobOf.get(digest);
     if (row === undefined) return null;
@@ -211,8 +247,10 @@ export function sellerCapabilityStore(internals) {
       const row = capabilityRow(delegatedDigest(Buffer.from(capability, 'utf8'))), { scope } = row, session = tx.readSession(row.jobId);
       if (!liveGeneration(session, row)) conflict();
       if (!ended) assertUnexpired(row);
+      if (internals.range && (!uint(payload.notBefore) || payload.notBefore > now())) conflict();
       // The delegation hash already binds the parties, job, Listing pin and session key; each is still compared with the session's.
-      if (!scope.allowedRoutes.includes(route) || delegationHash !== row.delegationHash || payload.expiresAt !== row.delegation_expires_at || payload.buyer !== scope.buyer
+      const routes = internals.range ? admittedRoutes(scope.allowedRoutes, internals.range) : scope.allowedRoutes;
+      if (!routes?.includes(route) || delegationHash !== row.delegationHash || payload.expiresAt !== row.delegation_expires_at || payload.buyer !== scope.buyer
         || payload.seller !== scope.seller || payload.jobId !== row.jobId || canonicalize(payload.listingPin) !== canonicalize(scope.listingPin)
         || `${CLAIM_PREFIX}${payload.sessionPublicKey}` !== session.claim) conflict();
       if (!presentationIntact(row)) rowInvalid();

@@ -15,11 +15,11 @@ const PROOF_MIN_REMAINING_MS = 30_000;
 // One read and verification of the discovery document settles within this deadline. The read takes no signal, so a timed-out
 // read may still finish through the read-only discovery role; its result answers nothing for the command that timed out.
 const PROOF_READ_TIMEOUT_MS = 10_000;
-const { state, context, contextChallenge, proposals, commitments, commitmentSignature } = DACS_SELLER_HTTP_PATHS;
+const { state, context, contextChallenge, entry, proposals, commitments, commitmentSignature } = DACS_SELLER_HTTP_PATHS;
 // The routes signed with no retained commitment evidence, as a direct buyer signs them.
-const WITHOUT_EVIDENCE = new Set([state, context, contextChallenge]);
+const WITHOUT_EVIDENCE = new Set([state, context, contextChallenge, entry]);
 // The routes whose retained work may continue under a not-ready proof, given a continuation capability.
-const CONTINUATION_ROUTES = new Set([contextChallenge, context, proposals, commitments, commitmentSignature]);
+const CONTINUATION_ROUTES = new Set([contextChallenge, context, entry, proposals, commitments, commitmentSignature]);
 
 // A challenge always needs the live session's frozen begin. It also covers context until the purchase tuple exists.
 function hasRetainedWork(wire, heldSessions, lease, { path, seller, jobId }, claim) {
@@ -30,6 +30,16 @@ function hasRetainedWork(wire, heldSessions, lease, { path, seller, jobId }, cla
 
 const UNAVAILABLE_MESSAGE = 'The seller\'s endpoint proof is not available.';
 const unavailable = (cause) => Object.assign(new SellerTransportError('seller_endpoint_proof_unavailable', 503, { cause }), { message: UNAVAILABLE_MESSAGE });
+
+/** The seller's own admitted Listing as the wire's eligibility decision. Throws TypeError for a Listing the seller cannot sell. */
+export function ownListingDecision({ wire, listing, publicEndpoint }) {
+  if (!purchaseSupport(listing, wire.range ? 'rfq' : undefined).supported) throw new TypeError('the endpoint proof needs a Listing the seller can sell');
+  const pricing = wire.range ? { pricingKind: 'negotiable', negotiation: 'negotiate-rfq' }
+    : { pricingKind: 'fixed', negotiation: 'negotiate-fixed-price' };
+  return Object.freeze({ seller: wire.signer.claim, publicEndpoint, listingPin: listingPin(listing), ...pricing, commitPhase: TP1_COMMIT_PHASE, rail: 'pay-dem',
+    delivery: TP1_CAPABILITIES.delivery, service: { kind: 'fixed-text' }, output: TP1_CAPABILITIES.output, buyerRequestInput: false,
+    notBefore: listing.validity.notBefore, expiresAt: listing.validity.notAfter ?? Number.MAX_SAFE_INTEGER });
+}
 
 /**
  * The endpoint proof of a delegated host. `wire` is the host's wire context, `listing` its admitted Listing, `publicEndpoint` that
@@ -55,12 +65,8 @@ export function createSellerEndpointProof({ wire, listing, publicEndpoint, readD
   if (wire == null || listing == null || typeof publicEndpoint !== 'string' || typeof readDiscovery !== 'function') throw new TypeError('the endpoint proof needs the wire, the Listing, its public endpoint and a discovery source');
   if (typeof handle?.signDelegatedRequest !== 'function') throw new TypeError('the endpoint proof needs the delegated custody handle');
   if (hostLease === null || typeof hostLease !== 'object') throw new TypeError('the endpoint proof needs the host lease');
-  if (!purchaseSupport(listing).supported) throw new TypeError('the endpoint proof needs a Listing the seller can sell');
   const own = Object.freeze({ seller: wire.signer.claim, publicEndpoint, listingPin: listingPin(listing) });
-  const { notBefore } = listing.validity, notAfter = listing.validity.notAfter ?? Number.MAX_SAFE_INTEGER;
-  // The seller's own Listing as the wire's eligibility decision. The agent refuses to open over a Listing it cannot sell.
-  const decision = Object.freeze({ ...own, pricingKind: 'fixed', negotiation: 'negotiate-fixed-price', commitPhase: TP1_COMMIT_PHASE, rail: 'pay-dem',
-    delivery: TP1_CAPABILITIES.delivery, service: { kind: 'fixed-text' }, output: TP1_CAPABILITIES.output, buyerRequestInput: false, notBefore, expiresAt: notAfter });
+  const decision = ownListingDecision({ wire, listing, publicEndpoint }), { notBefore, expiresAt: notAfter } = decision;
   let kept = null, refreshing = null, attempts = 0;
 
   const inWindow = (at) => notBefore <= at && at <= notAfter;

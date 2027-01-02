@@ -10,14 +10,14 @@ import { LISTING_WITHOUT_NONCE, assertNoSessionNonce } from '../dacs/listing.mjs
 // stage 5 it reads the Listing back and reports it; with no stage and the Listing already on chain it adopts it. After the report
 // it posts the unsigned Directory hint (directory-hint.mjs) when seller.json names a Directory, and reports the hint's outcome
 // without changing the command's.
-import { DEMOS_CCI_RESPONSE_LIMITS, DacsError, canonicalize, contentHash, listingAddress, ownCredentialClaims, readListedSocialLinks, sha256Hex } from '@kynesyslabs/dacs';
+import { DEMOS_CCI_RESPONSE_LIMITS, DacsError, canonicalize, contentHash, deriveRfqPriceBand, listingAddress, ownCredentialClaims, readListedSocialLinks, sha256Hex } from '@kynesyslabs/dacs';
 import { fetchBoundedJson } from '../util/http.mjs';
 import { networkIdentityRecord, stampEvidence } from '@kynesyslabs/dacs/rig';
-import { WireError, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
+import { WireError, inspectListingTerms, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { createEffectHistory } from '../dacs/effect-history.mjs';
-import { assertListingFitsStorage, attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle, identityBundleAtSignedSize, isReportableTitle,
-  logicalListingAddress, normalizeDemAmount, purchaseSupport, rebuildListingDraft } from '../dacs/listing.mjs';
+import { assertListingFitsStorage, attachIdentityPresentation, attachListingSignature, buildListingDraft, identityBundleAtSignedSize, isReportableTitle,
+  listingDraftTerms, logicalListingAddress, normalizeDemAmount, purchaseSupport, rebuildListingDraft } from '../dacs/listing.mjs';
 import { SELLER_WALLET_LANE } from '../devnet-demo/artifact-anchor.mjs';
 import { authenticatedListingReadback } from '../devnet-demo/listing.mjs';
 import { createPassiveListingReader } from '../devnet-demo/passive-listing-reader.mjs';
@@ -32,7 +32,7 @@ import { readStoredIdentity } from './init.mjs';
 import { retainedCreateAction } from './listing-create-history.mjs';
 import { createListingHistoryScanner, scanListingHistory } from './listing-history-scan.mjs';
 import { LISTING_COMMAND_STOPPED, earlyPublicationRunning, openListingPublication } from './listing-publish-effects.mjs';
-import { LISTING_HISTORY_SCAN_LIMIT, listingRefusal, publishListingStage, readListingPublication, syncListingStages } from './listing-publication-record.mjs';
+import { LISTING_HISTORY_SCAN_LIMIT, listingRefusal, publishListingStage, readListingPublication, syncListingStages, unsignedListingIdentity } from './listing-publication-record.mjs';
 import { assertRetainedKitSignaturesReusable, readRetainedListingPins, sellerNodeConnection } from './seller-composition.mjs';
 import { resolveServiceReportSize } from './service-producer.mjs';
 
@@ -115,7 +115,7 @@ async function sameTerms(listing, config, claim) {
  * Refuses Listing terms (listingTermsFromConfig's projection) that no TP-1 Listing may carry, before anything is signed:
  * SellerConfigError `seller_config_invalid` at `publicOrigin` for an endpoint that is not a public https origin, at
  * `listing.priceDem` for a price that is not a positive DEM amount of at most 2^53 - 1 OS, and at `listing.title` for a title
- * the purchased report cannot carry (empty or over 200 characters). Returns nothing.
+ * the purchased report cannot carry (empty or over 200 characters). A band returns its checked RFQ terms for preview.
  */
 export function assertTp1ListingTerms(terms) {
   if (!Number.isSafeInteger(terms.deadlineSecAfterCommit) || terms.deadlineSecAfterCommit < 61) {
@@ -124,10 +124,39 @@ export function assertTp1ListingTerms(terms) {
   let origin = null;
   try { origin = new URL(terms.publicEndpoint).origin; } catch { /* refused below */ }
   if (!isPublicEndpoint(terms.publicEndpoint) || origin !== terms.publicEndpoint) throw new SellerConfigError('seller_config_invalid', 'publicOrigin');
+  if (Object.hasOwn(terms, 'band')) {
+    if (!isReportableTitle(terms.title)) throw new SellerConfigError('seller_config_invalid', 'listing.title');
+    if (!Number.isSafeInteger(terms.deadlineSecAfterCommit) || !Number.isSafeInteger(terms.deadlineSecAfterCommit * 1000)
+        || terms.deadlineSecAfterCommit <= 0) throw new SellerConfigError('seller_config_invalid', 'listing.deadlineSecAfterCommit');
+    try {
+      return inspectListingTerms(listingDraftTerms({ ...terms, identityBundle: { presentedBy: terms.seller } }));
+    } catch (cause) { throw new SellerConfigError('seller_config_invalid', 'listing.band', cause); }
+  }
   try {
     if (BigInt(normalizeDemAmount(terms.priceDem).amountOs) > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError('the price is over the bound');
   } catch (cause) { throw new SellerConfigError('seller_config_invalid', 'listing.priceDem', cause); }
   if (!isReportableTitle(terms.title)) throw new SellerConfigError('seller_config_invalid', 'listing.title');
+}
+
+function previewRange(stdout, { band, deadlineSecAfterCommit }, { range, maxTurns, timeoutSec }) {
+  const seconds = value => value.toLocaleString('en-US');
+  stdout.write(`Centre ${band.bandCenter.amount} DEM. Offers from ${range.lower} to ${range.upper} DEM, including both ends. `
+    + `Buyer starts. Up to ${maxTurns} turns, ${seconds(timeoutSec)} seconds per turn. `
+    + `Delivery time ${seconds(deadlineSecAfterCommit)} seconds. No price agreed.\n`);
+  if (deadlineSecAfterCommit === 3600) stdout.write('That delivery time leaves at most 30 minutes for the talk.\n');
+  const need = (maxTurns + 4) * timeoutSec * 1000 + 30_000;
+  if (need > 5_400_000 || need > deadlineSecAfterCommit * 1000 - 1_800_000) {
+    throw new SellerConfigError('talk-too-long', 'listing.band');
+  }
+}
+
+function previewBand(stdout, { listing: { band, deadlineSecAfterCommit } }) {
+  const { minimum, maximum } = deriveRfqPriceBand({ kind: 'negotiable', bandCenter: band.bandCenter, minPct: band.minPct, maxPct: band.maxPct });
+  previewRange(stdout, { band, deadlineSecAfterCommit }, {
+    range: { lower: minimum.amount, upper: maximum.amount },
+    maxTurns: band.maxTurns,
+    timeoutSec: band.timeoutSec,
+  });
 }
 
 // Refuses listing_pin_capacity when a new Listing would take the seller past MAX_RETAINED_LISTING_PINS published ones; an
@@ -174,11 +203,13 @@ async function assertAttemptFitsStorage([intent, , stored, signed], credentialAg
 }
 
 // Refuses a stored, unfinished attempt that this key and seller.json cannot continue: seller_key_claim_mismatch for an intent of
-// another seller, a session nonce in a two-sided Listing's identity, an oversized two-sided Listing or a change in terms. The attempt is kept.
+// another seller, a session nonce in the identity of a two-sided or a price-range Listing, an oversized two-sided Listing or a change in
+// terms. The attempt is kept.
 async function assertSameAttempt(stages, { config, claim, connection }) {
   const [intent] = stages;
   if (intent.terms.seller !== claim) throw listingRefusal('seller_key_claim_mismatch');
   assertNoSessionNonce(intent.unsignedIdentityBundle);
+  if (Object.hasOwn(intent.terms, 'band') && Object.hasOwn(intent.unsignedIdentityBundle, 'sessionNonce')) throw listingRefusal('listing_identity_session_nonce');
   // An ordinary attempt is refused at its publication, as before this check was made.
   if (LISTING_WITHOUT_NONCE) await assertAttemptFitsStorage(stages, config.credentialAges);
   const expectedSizeBytes = await resolveServiceReportSize(config, claim, intent.listingVersion);
@@ -197,7 +228,7 @@ const intentDraft = ({ terms, listingVersion, notBefore, notAfter }, identityBun
 // once signed is refused listing_too_large before stage 1, so no attempt is left that a shortened seller.json would differ from.
 async function publishIntent({ dataDirectory, config, claim, claims }, terms, version) {
   const { listingId } = config.listing, presentedAt = Date.now(), notBefore = presentedAt - NOT_BEFORE_LEAD_MS;
-  const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: addressForClaim(claim), claims, presentedAt, sessionSeed: `dacs-seller-listing:${listingId}:${version}` });
+  const { bundle, bundleHash, message } = unsignedListingIdentity(terms, { address: addressForClaim(claim), claims, presentedAt, sessionSeed: `dacs-seller-listing:${listingId}:${version}` });
   const intent = { listingVersion: version, terms, presentedAt, notBefore, notAfter: notBefore + NEW_LISTING_VALIDITY_MS, unsignedIdentityBundle: bundle, bundleHash, message };
   const draft = buildListingDraft({ ...terms, identityBundle: identityBundleAtSignedSize(bundle), listingVersion: version, notBefore, notAfter: intent.notAfter });
   await assertListingFitsStorage(draft);
@@ -279,7 +310,8 @@ async function publishStoredStages(run, effects) {
     const presentationSignature = await effects.signPresentation(intent);
     const identityBundle = attachIdentityPresentation({ bundle: intent.unsignedIdentityBundle, bundleHash: intent.bundleHash }, presentationSignature);
     const draft = intentDraft(intent, identityBundle, config.credentialAges);
-    if (!purchaseSupport(draft).supported) throw new SellerConfigError('seller_config_invalid', 'listing');
+    const mode = Object.hasOwn(intent.terms, 'band') ? 'rfq' : undefined;
+    if (!purchaseSupport(draft, mode).supported) throw new SellerConfigError('seller_config_invalid', 'listing');
     await publishListingStage(dataDirectory, listingId, 3, { draft });
   }
   const { draft } = await stage(3), signature = await stage(4);
@@ -405,6 +437,7 @@ export async function runListingPublish({ dataDirectory, stdout, identity, autho
   assertSellerConfigComplete(bound);
   // A null approval is the seller policy default; the Listing CREATE itself is always asked manually.
   const config = Object.freeze({ ...bound, sellerApproval: sellerApprovalFromConfig(bound) });
+  if (Object.hasOwn(config.listing, 'band')) previewBand(stdout, config);
   const connection = sellerNodeConnection(config, { fetchImpl });
   for (const signal of STOP_SIGNALS) process.on(signal, requestStop);
   let lock = null, reader = null, published, claim, notSentWallet = 'unknown';

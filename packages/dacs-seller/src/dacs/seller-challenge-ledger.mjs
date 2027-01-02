@@ -19,6 +19,7 @@ export const CHALLENGE_LIMIT_DEFAULTS = Object.freeze({
 });
 const ACCEPTED_KEYS = ['admission', 'admittedAt', 'buyerBundleHash', 'buyerBundleText', 'firstAdmission'];
 const FIRST_ADMISSION_KEYS = ['challengeExpiresAt', 'checkedAt', 'generatedAt'];
+const RFQ_ADMISSION_KEYS = ['challengeExpiresAt', 'checkedAt'];
 const HASH = /^[0-9a-f]{64}$/;
 
 const isHash = (value) => typeof value === 'string' && HASH.test(value);
@@ -69,18 +70,24 @@ function admissionBindsRow(admission, buyerBundleHash, row, buyer, purchaseProfi
   return sessionAdmissionProblem(admission, { jobId: row.jobId, buyer, buyerBundleHash, seller, listingPin: admission.listingPin, purchaseProfile }) === null;
 }
 
-function acceptedIsComplete(accepted, row, purchaseProfile) {
+function acceptedIsComplete(accepted, row, negotiated = false, purchaseProfile) {
+  const keys = negotiated ? RFQ_ADMISSION_KEYS : FIRST_ADMISSION_KEYS;
   if (!hasExactKeys(accepted, ACCEPTED_KEYS) || typeof accepted.buyerBundleText !== 'string' || !isHash(accepted.buyerBundleHash) || !isUint(accepted.admittedAt)
-    || !hasExactKeys(accepted.firstAdmission, FIRST_ADMISSION_KEYS) || !FIRST_ADMISSION_KEYS.every((key) => isUint(accepted.firstAdmission[key]))) return false;
+    || !hasExactKeys(accepted.firstAdmission, keys) || !keys.every((key) => isUint(accepted.firstAdmission[key]))) return false;
+  if (negotiated && (accepted.firstAdmission.challengeExpiresAt !== row.expiresAt
+    || accepted.firstAdmission.checkedAt < row.issuedAt || accepted.firstAdmission.checkedAt >= row.expiresAt)) return false;
+  if (negotiated && (!isHash(row.challengeScopeHash) || (negotiated !== true &&
+    (!Array.isArray(accepted.admission?.participants) || accepted.admission.participants.find(p => p?.role === 'seller')?.claim !== negotiated.seller
+      || canonicalize(accepted.admission.listingPin ?? null) !== canonicalize(negotiated.listingPin))))) return false;
   const presenter = presenterOfRowBundle(accepted, row);
   return presenter !== null && admissionBindsRow(accepted.admission, accepted.buyerBundleHash, row, presenter, purchaseProfile);
 }
 
 // The text to store for `record`: its own JSON form, checked as stored so the caller keeps no handle on it.
-function acceptedText(record, row) {
+function acceptedText(record, row, negotiated) {
   try {
     const text = JSON.stringify(record);
-    return acceptedIsComplete(JSON.parse(text), row) ? text : null;
+    return acceptedIsComplete(JSON.parse(text), row, negotiated) ? text : null;
   } catch { return null; }
 }
 
@@ -124,24 +131,25 @@ const isContinuation = (row, input) => input.path === 'proposal' && CONTINUED_ST
 // Whether a later challenge replaced `row`: one issued at or after its end. `jobRows` are the job's rows in the order they were issued.
 const isReplaced = (jobRows, row) => jobRows.slice(jobRows.findIndex(({ nonce }) => nonce === row.nonce) + 1).some(({ issuedAt }) => issuedAt >= row.expiresAt);
 
-function continuation(row) {
-  return acceptedIsComplete(row.accepted, row) ? Object.freeze({ kind: 'continuation', accepted: row.accepted }) : refused('session_admission_unavailable', 503);
+function continuation(row, negotiated, purchaseProfile) {
+  return acceptedIsComplete(row.accepted, row, negotiated, purchaseProfile) ? Object.freeze({ kind: 'continuation', accepted: row.accepted }) : refused('session_admission_unavailable', 503);
 }
 
 // The stored answer of a row past `issued`, by state. Each receives a row its party has already matched.
 const REPLAY_ANSWERS = Object.freeze({
-  accepted: continuation,
+  accepted: (row, _strict, negotiated, purchaseProfile) => continuation(row, negotiated, purchaseProfile),
   attempted: () => refused('context_attempt_pending', 503),
-  failed: (row, twoSided) => twoSided && row.failure?.code === 'unsupported' ? refused('unsupported') : refused('context_challenge_failed', 409, row.failure?.code),
+  failed: (row, strict) => strict && row.failure?.code === 'unsupported' ? refused('unsupported') : refused('context_challenge_failed', 409, row.failure?.code),
 });
 
 // A row past `issued` answers only its own party presenting the stored presentation hash, on the context path or its one continuation;
-// anyone else, any other path, or a state with no answer, finds it consumed.
-function replayAnswer(row, input, twoSided) {
-  if (twoSided && row.failure?.code === 'context_challenge_mismatch' && input.presentationHash === row.presentationHash) return refused('context_challenge_mismatch');
+// anyone else, any other path, or a state with no answer, finds it consumed. Under the strict rules the presentation a row was refused
+// for as a mismatch gets that refusal again, whoever sends it and on either path.
+function replayAnswer(row, input, strict, negotiated, purchaseProfile) {
+  if (strict && row.failure?.code === 'context_challenge_mismatch' && input.presentationHash === row.presentationHash) return refused('context_challenge_mismatch');
   const matched = isRowParty(row, input) && (onContextPath(input) || isContinuation(row, input))
     && input.presentationHash === row.presentationHash && Object.hasOwn(REPLAY_ANSWERS, row.state);
-  return matched ? REPLAY_ANSWERS[row.state](row, twoSided) : refused('context_challenge_consumed');
+  return matched ? REPLAY_ANSWERS[row.state](row, strict, negotiated, purchaseProfile) : refused('context_challenge_consumed');
 }
 
 /**
@@ -159,7 +167,7 @@ function replayAnswer(row, input, twoSided) {
  * `authorization.evaluationInputs` holds the route's canonical settings for a new challenge.
  * `authorization.assertStillLive()` is the route's final synchronous request and delegation expiry check;
  * it, the guard and the stop check also run before a reused live nonce is returned. Ordinary jobs can hold several issued scopes.
- * For a saved two-sided job, while a challenge is open its buyer gets it again for
+ * For a saved two-sided job or a price range, while a challenge is open its buyer gets it again for
  * the same scope and any other request is refused `context_challenge_mismatch`. Once it has expired only its own buyer may replace it, with
  * a scope the job has not used; a used one is refused `context_challenge_expired`. An answered newest challenge closes the job.
  * `attempt(input)` returns `{ kind: 'validate', owner }`, `{ kind: 'continuation', accepted }` or
@@ -193,7 +201,8 @@ function replayAnswer(row, input, twoSided) {
  * malformed evidence throws `context_challenge_attempt_invalid`, conflicts throw `seller_job_bound`.
  * Construction throws TypeError for an unusable port, generation or limit.
  */
-export function createSellerChallengeLedger({ db, transaction, now, generation, limits = {}, sessionState, admissionCounts, ready, stopped, purchaseProfile }) {
+export function createSellerChallengeLedger({ db, transaction, now, generation, limits = {}, sessionState, admissionCounts, ready, stopped, purchaseProfile, isNegotiated = () => false, rangeOf = () => null }) {
+  const admissionScope = () => rangeOf() ?? (isNegotiated() === true);
   const savedProfile = (jobId) => { try { return purchaseProfile?.(jobId); } catch { return null; } };
   function twoSidedJob(jobId, rows) {
     return usesTwoSides(jobId, rows, savedProfile(jobId));
@@ -206,6 +215,8 @@ export function createSellerChallengeLedger({ db, transaction, now, generation, 
     }
     catch { fail('session_admission_unavailable', 503); }
   }
+  // A price range keeps one open challenge per job, as a two-sided job does.
+  const strictJob = (jobId, rows) => twoSidedJob(jobId, rows) || isNegotiated() === true;
   const capacity = { ...CHALLENGE_LIMIT_DEFAULTS, ...limits };
   const ports = [transaction, now, sessionState, admissionCounts, ready, stopped];
   if (!ports.every((port) => typeof port === 'function' && port.constructor.name !== 'AsyncFunction') || typeof generation !== 'string' || generation === ''
@@ -362,19 +373,19 @@ export function createSellerChallengeLedger({ db, transaction, now, generation, 
   function issueInTransaction({ jobId, buyer }, challengeScopeHash, authorization, time, jobDeadline) {
     if (isTerminal(jobId)) fail('context_session_terminal');
     const jobRows = rowsOfJob(jobId), { evaluationInputs } = authorization;
-    const twoSided = twoSidedJob(jobId, [...jobRows, { buyer, challengeScopeHash, evaluationInputs }]);
-    // Only a two-sided job can leave a superseded failure behind a newer issuance.
-    const closed = twoSided
+    const strict = strictJob(jobId, [...jobRows, { buyer, challengeScopeHash, evaluationInputs }]);
+    // Only a two-sided job or a price range can leave a superseded failure behind a newer issuance.
+    const closed = strict
       ? jobRows.at(-1)?.state === 'failed' || jobRows.some(row => CONTINUED_STATES.includes(row.state))
       : jobRows.some(row => row.state !== 'issued');
     if (closed) fail('context_job_closed');
     const live = jobRows.find((row) => row.state === 'issued' && row.expiresAt > time && row.challengeScopeHash === challengeScopeHash
-      && sameCanonicalClaimIdentity(row.buyer, buyer) && (!twoSided || !isReplaced(jobRows, row)));
+      && sameCanonicalClaimIdentity(row.buyer, buyer) && (!strict || !isReplaced(jobRows, row)));
     const expiresAt = time + SESSION_CHALLENGE_LIFETIME_MS;
     let reclaimed = [];
     if (!live) {
-      if (twoSided) assertReplaceable(jobRows, buyer, challengeScopeHash, time);
-      if (twoSided && jobDeadline !== null) {
+      if (strict) assertReplaceable(jobRows, buyer, challengeScopeHash, time);
+      if (strict && jobDeadline !== null) {
         const refusal = sdk.newChallengeRefusal?.({ until: expiresAt }, { now: time, uncertainty: 0 }, jobDeadline);
         if (refusal === 'ends-after-job') fail('context_challenge_ends_after_job');
         if (refusal === 'already-ended') fail('context_challenge_already_ended', 503);
@@ -427,9 +438,9 @@ export function createSellerChallengeLedger({ db, transaction, now, generation, 
 
   // K1 attempt step 7 on an `issued` row: the refusal the first attempt uses it up with, or null when it may validate. The order is
   // the contract: a stranger learns nothing about the job. Readiness and the stop are read again here, inside the transaction.
-  function firstAttemptRefusal(row, input, time, replaced, twoSided) {
+  function firstAttemptRefusal(row, input, time, replaced, strict) {
     if (!onContextPath(input) || !isRowParty(row, input)) return refused('context_challenge_mismatch');
-    if (twoSided) {
+    if (strict) {
       if (isKnownTerminal(row.jobId)) return refused('context_job_closed');
       if (ready() !== true) return refused('seller_not_ready', 503);
       if (stopped() !== false) return refused('seller_stopped', 503);
@@ -445,26 +456,27 @@ export function createSellerChallengeLedger({ db, transaction, now, generation, 
     if (row === null) return refused('context_challenge_mismatch');
     const profile = savedProfile(row.jobId), jobRows = rowsOfJob(row.jobId);
     const twoSided = usesTwoSides(row.jobId, jobRows, profile);
+    // A price range follows the strict rules of a two-sided job.
+    const strict = twoSided || isNegotiated() === true;
     if (selection) selection.twoSided = twoSided;
-    if (twoSided && row.jobId !== input.jobId) return refused('context_challenge_mismatch');
-    if (!twoSided && !isUint(seen)) fail('peer_clock_invalid', 503);
-    const time = twoSided ? now() : readClock();
-    if (row.state === 'accepted' && isRowParty(row, input) && (onContextPath(input) || isContinuation(row, input)) && input.presentationHash === row.presentationHash) return acceptedIsComplete(row.accepted, row, profile) ? Object.freeze({ kind: 'continuation', accepted: row.accepted }) : refused('session_admission_unavailable', 503);
-    if (row.state !== 'issued') return replayAnswer(row, input, twoSided);
+    if (strict && row.jobId !== input.jobId) return refused('context_challenge_mismatch');
+    if (!strict && !isUint(seen)) fail('peer_clock_invalid', 503);
+    const time = strict ? now() : readClock();
+    if (row.state !== 'issued') return replayAnswer(row, input, strict, admissionScope(), profile);
     // Phase 0 leaves the nonce issued at these three barriers.
-    if (!twoSided) {
+    if (!strict) {
       if (ready() !== true) return refused('seller_not_ready', 503);
       if (stopped() !== false) return refused('seller_stopped', 503);
       if (input.path === 'proposal') return refused('context_challenge_mismatch');
     }
-    const replaced = twoSided && isReplaced(jobRows, row);
-    const refusal = firstAttemptRefusal(row, input, time, replaced, twoSided);
+    const replaced = strict && isReplaced(jobRows, row);
+    const refusal = firstAttemptRefusal(row, input, time, replaced, strict);
     if (refusal !== null) {
       const { code, status } = refusal, at = isUint(time) ? time : null;
       changeOne("UPDATE kit_challenges SET state = 'failed', presentationHash = ?, attemptedAt = ?, failure = ? WHERE nonce = ? AND state = 'issued'",
         input.presentationHash, at, JSON.stringify({ code, status, at }), row.nonce);
       if (code === 'context_job_closed') closeWithin(jobRows.filter(({ nonce, state }) => nonce !== row.nonce && ['issued', 'attempted'].includes(state)), at);
-      else if (twoSided && !replaced) closeWithin(unansweredReplaced(jobRows), at);
+      else if (strict && !replaced) closeWithin(unansweredReplaced(jobRows), at);
       return refusal;
     }
     const owner = Object.freeze({ generation, attemptId: randomUUID() });
@@ -478,7 +490,7 @@ export function createSellerChallengeLedger({ db, transaction, now, generation, 
     const normalised = normaliseAttempt(input), seen = now();
     if (!isUint(seen)) {
       const job = retained(normalised.nonce)?.jobId ?? normalised.jobId;
-      if (!isCanonicalJobId(job) || !twoSidedJob(job, rowsOfJob(job))) fail('peer_clock_invalid', 503);
+      if (!isCanonicalJobId(job) || !strictJob(job, rowsOfJob(job))) fail('peer_clock_invalid', 503);
     }
     return transaction(() => {
       // Share this job's choice under the lock without changing the public ledger answer.
@@ -500,14 +512,14 @@ export function createSellerChallengeLedger({ db, transaction, now, generation, 
     requireOpenTransaction('acceptWithin');
     const row = ownedAttempt(owner, nonce);
     if (row === null) return false;
-    const text = acceptedText(record, row);
+    const text = acceptedText(record, row, admissionScope());
     if (text === null) fail('context_challenge_attempt_invalid');
     if (one('SELECT 1 FROM kit_job_bindings WHERE jobId = ?', row.jobId)) fail('seller_job_bound');
     if (run("UPDATE kit_challenges SET state = 'accepted', accepted = ? WHERE nonce = ? AND state = 'attempted' AND owner = ?", text, nonce, row.owner) !== 1) return false;
     archiveWithin(retained(nonce));
     const { buyerBundleHash, admittedAt } = JSON.parse(text);
     const jobRows = rowsOfJob(row.jobId), stale = unansweredReplaced(jobRows);
-    if (stale.length && twoSidedJob(row.jobId, jobRows)) closeWithin(stale, admittedAt);
+    if (stale.length && strictJob(row.jobId, jobRows)) closeWithin(stale, admittedAt);
     run('INSERT INTO kit_job_bindings (jobId, nonce, buyer, presentationHash, buyerBundleHash, admittedAt) VALUES (?, ?, ?, ?, ?, ?)',
       row.jobId, nonce, row.buyer, row.presentationHash, buyerBundleHash, admittedAt);
     return true;
@@ -516,6 +528,18 @@ export function createSellerChallengeLedger({ db, transaction, now, generation, 
   function jobBinding(jobId) {
     const binding = typeof jobId === 'string' ? one('SELECT * FROM kit_job_bindings WHERE jobId = ?', jobId) : undefined;
     return binding ? deepFreeze({ ...binding }) : null;
+  }
+
+  // Entry requires the active acceptance, its immutable proof and the job's unique binding.
+  function acceptedForEntry(input) {
+    if (isNegotiated() !== true || !isHash(input?.challengeScopeHash) || !isHash(input.presentationHash)) return false;
+    const row = retained(input.nonce);
+    if (row?.state !== 'accepted' || row.buyer !== input.buyer || !isRowParty(row, input)
+        || row.presentationHash !== input.presentationHash || !acceptedIsComplete(row.accepted, row, admissionScope(), savedProfile(row.jobId))) return false;
+    const binding = jobBinding(row.jobId);
+    return binding?.nonce === row.nonce && binding.buyer === row.buyer && binding.presentationHash === row.presentationHash
+      && binding.buyerBundleHash === row.accepted.buyerBundleHash && binding.admittedAt === row.accepted.admittedAt
+      && canonicalize(archived(row.nonce)) === canonicalize(row);
   }
 
   function recordFailedWithin(owner, nonce, code, status = 409) {
@@ -527,7 +551,7 @@ export function createSellerChallengeLedger({ db, transaction, now, generation, 
     if (run("UPDATE kit_challenges SET state = 'failed', failure = ? WHERE nonce = ? AND state = 'attempted' AND owner = ?",
       JSON.stringify({ code, status, at }), nonce, row.owner) !== 1) return false;
     const jobRows = rowsOfJob(row.jobId);
-    if (twoSidedJob(row.jobId, jobRows)) closeWithin(unansweredReplaced(jobRows), at);
+    if (strictJob(row.jobId, jobRows)) closeWithin(unansweredReplaced(jobRows), at);
     return true;
   }
 
@@ -542,6 +566,7 @@ export function createSellerChallengeLedger({ db, transaction, now, generation, 
     attempt,
     accept: (owner, nonce, record) => transaction(() => acceptWithin(owner, nonce, record)),
     acceptWithin,
+    acceptedForEntry,
     recordFailed: (owner, nonce, code, status) => transaction(() => recordFailedWithin(owner, nonce, code, status)),
     recordFailedWithin,
     closeLostValidations,

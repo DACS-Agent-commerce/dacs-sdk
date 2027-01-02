@@ -5,6 +5,7 @@ import { deliveryCheck } from '../dacs/seller-payment-resume.mjs';
 // job's current-authorization check last.
 import { passContext } from '@kynesyslabs/dacs-client/node-wallet';
 import { effectBoundaryBinding, effectPassRemainingMs, jobPassContext } from '../dacs/effect-boundary.mjs';
+import { insideTalkedReadback } from '../dacs/negotiation/talked-readback.mjs';
 import { isHostClosed } from '../host-effect-gate.mjs';
 import { OperationError } from '../operations.mjs';
 import { runCreateOperation } from './create-operation.mjs';
@@ -121,7 +122,7 @@ export function createSellerCreatePass({ effectBoundary, session, stopped, feeCe
         });
       };
       const handle = session.effectPass({ fence: lease, deadline, refreshAuthority: () => effectBoundary.refresh(held),
-        finalStop: checkFinalStop, synchronousChecks: [() => effectBoundary.checkNow(held)], feeCeilingOs, context: passContext({ operationClass, operationId, currentAuthorization }),
+        finalStop: checkFinalStop, synchronousChecks: [() => effectBoundary.checkNow(held)], feeCeilingOs, context: passContext({ operationClass, operationId, currentAuthorization, talked: insideTalkedReadback }),
         onRequestRefusal: (error) => (closedAtFinalStop || hasHostClosedCause(error) ? undefined : effectBoundary.recordClientStop(held, error)) });
       const guardedSigner = (sign) => {
         const signer = effectBoundary.signerFor(held, { sign });

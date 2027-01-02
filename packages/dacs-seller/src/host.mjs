@@ -103,9 +103,12 @@ import { createContextCommandRows } from './dacs/seller-delegated-context.mjs';
 import { createEffectCommandRows } from './dacs/seller-effect-rows.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerSessionStore } from './dacs/seller-delegated-keys.mjs';
 import { createDelegatedSessionRoutes } from './dacs/seller-delegated-sessions.mjs';
-import { createSellerEndpointProof } from './dacs/seller-endpoint-proof.mjs';
+import { createSellerEndpointProof, ownListingDecision } from './dacs/seller-endpoint-proof.mjs';
 import { PROFILE_JOB_HELD } from './dacs/seller-saved-request.mjs';
 import { SellerTransportError, createSellerTransportStore, sellerStoreInternals } from './dacs/seller-transport-auth.mjs';
+import { openSellerNegotiation, sellerNegotiation } from './dacs/negotiation/host.mjs';
+import { hostCommandRows, hostTalkParts, startTalk } from './dacs/negotiation/host-parts.mjs';
+import { deferredStore } from './util/deferred-store.mjs';
 import { createWireContext } from './dacs/seller-wire-requests.mjs';
 import { readOrderDeployment } from './devnet-demo/deployment-qualification.mjs';
 import { orderReadiness, orderWindowOf, refuseUnprovenWindow } from './dacs/order-window.mjs';
@@ -157,21 +160,13 @@ const NO_HOLD_POLICY = Object.freeze({ reserve: async () => null, release: async
 // How often a running host re-runs the admission sweep over unfinished context rows.
 const SWEEP_INTERVAL_MS = 60000;
 // Verify the record at observation so the host can reopen existing orders on any clock.
-// The order clock and the buyer's generatedAt must both respect the earlier cutoff.
+// The order clock and the buyer's generatedAt must both respect the earlier cutoff. A range names its currency at the centre of its band.
 async function lastOrderFor(listing, value) {
-  if (listing.pricing?.price?.currency !== 'DEM') return { newOrdersUntil: newOrdersUntilOption(value), windowProven: false };
+  if ((listing.pricing?.price ?? listing.pricing?.bandCenter)?.currency !== 'DEM') return { newOrdersUntil: newOrdersUntilOption(value), windowProven: false };
   const deadlineSecAfterCommit = listing.terms?.deadlineSecAfterCommit;
   if (!Number.isSafeInteger(deadlineSecAfterCommit) || deadlineSecAfterCommit < 0) throw new TypeError('a DEM Listing needs a deadline in seconds');
   const { build, limit } = await readOrderDeployment({ deadlineSecAfterCommit });
   return { newOrdersUntil: newOrdersUntilOption(value, limit), windowProven: orderWindowOf(build) };
-}
-
-// The session and capability stores register their tables under the host lease, which a host started under KILL or a stop request
-// does not hold, so each store over the custody's handle is made by `make()` for the first request that reaches it (a stopped host
-// refuses before that).
-function deferredStore(make) {
-  let store = null;
-  return new Proxy(Object.freeze({}), { get: (_, member) => (store ??= make())[member] });
 }
 
 // The startup pass over the delegated session keys, before the host listens. Under KILL or a stop request it writes nothing and
@@ -430,9 +425,10 @@ export async function startSellerHost(options) {
     // The store comes first: its one challenge ledger is the agent's only challenge store, and the agent checks the
     // sessions it restores against that ledger.
     mkdirSync(transport, { recursive: true, mode: 0o700 });
+    const negotiation = await sellerNegotiation(signedListing, capabilities.negotiation, binding.profile);
     // Without an operator reader the host reads abandoned purchases itself; the reader is set once the admission records and the journal exist.
-    let abandonedPurchaseState = () => null;
-    const counterparty = KIT_TP1_VET_MODE === SELLER_FULFILMENT_VET_MODES.counterparty;
+    let abandonedPurchaseState = () => null, talkHost = null;
+    const ordinaryState = contextSessionState ?? (target => abandonedPurchaseState(target)), counterparty = KIT_TP1_VET_MODE === SELLER_FULFILMENT_VET_MODES.counterparty;
     const finishedOrder = (jobId) => {
       const session = agent.durableSessionOf(jobId);
       if (session?.settlementBound !== true || !session.deliveryReady) return false;
@@ -481,7 +477,7 @@ export async function startSellerHost(options) {
     const store = createSellerTransportStore({ readPaymentState: jobId => ({ started: orderReaders.retainsCommitmentWork(jobId), paid: orderReaders.holdsPayment(jobId) }),
       buyerAdmission: counterparty ? { expected: (...args) => checks.buyerAdmission.expected(...args), admitted: (...args) => checks.buyerAdmission.admitted(...args) } : null,
       path: join(dataDirectory, TRANSPORT_STORE_FILE), maxJobs, maxRecords, now, generation, stopped: isStopped,
-      contextSessionState: contextSessionState ?? ((target) => abandonedPurchaseState(target)), operatorEndsSessions: contextSessionState !== null,
+      contextSessionState: negotiation ? target => talkHost ? talkHost.places.sessionState(target) : null : ordinaryState, operatorEndsSessions: contextSessionState !== null,
       wireOperationView, retainsUnfinishedWork, ...orderReaders,
       // A proven unpaid order keeps its details: a payment included before the deadline can still be reported late.
       keepsPurchase: (jobId) => !commitmentEnded(jobId) && agent.retainsCommitmentWork(jobId), delegatedKeys: delegatedKey !== null, ...(maxStartsPerHour === undefined ? {} : { contextStartLimits: { maxStartsPerHour, maxStartsPerBuyerPerHour: 5 } }) });
@@ -516,7 +512,7 @@ export async function startSellerHost(options) {
       ? { nativePaymentEvidence: session.nativePaymentEvidence, reconcilePaymentEvidence: session.paymentEvidence.reconcilePaymentEvidence }
       : { nativePaymentEvidence, reconcilePaymentEvidence };
     const durableDirectory = join(dataDirectory, 'seller');
-    const agent = await startup.step('agent', createSellerAgent({ twoSided: counterparty ? () => checks.agent : null, effectSigner: signer, integritySigner: signer.integritySigner, readOnlyAnswerSigner: signer.readOnlyAnswerSigner, effectBoundary, listing, observeDemosTransfer,
+    const agent = await startup.step('agent', createSellerAgent({ negotiationMode: negotiation ? 'rfq' : undefined, rangePayment: negotiation ? () => talkHost?.payment : null, privateDeal: () => talkHost?.privateDeal ?? null, twoSided: counterparty ? () => checks.agent : null, effectSigner: signer, integritySigner: signer.integritySigner, readOnlyAnswerSigner: signer.readOnlyAnswerSigner, effectBoundary, listing, observeDemosTransfer,
       afterPaymentObservation, now, durableDirectory, jobSlotReleased: store.jobSlotReleased, closedBootstrapGate, agreementAnchor, nativeArtifactAnchor: artifact.anchor, deliverableProducer, buyerAccess,
       ...evidencePair, demDeliveryContext, nativeDemDelivery, railAuthority, sessionAdmission, challengeLedger: store.challenges, resumeDeliverableCreate, deliveryEvidenceEnabled, deliverySchemaVerifier, maxJobs, vetMode: KIT_TP1_VET_MODE,
       contextRequest: records.exactRequest, receiptFeeCeilings, commitOnSignature, purchaseProfile: store.challenges.purchaseProfile, recordWait: counterparty ? { signal: lease.closeSignal } : null }), (made) => {
@@ -614,16 +610,18 @@ export async function startSellerHost(options) {
     // read, `tp1_authority_timeout`). A delegated host's requests all come from its own dispatched commands, each signed under the buyer's delegation, so it requires one.
     const wire = createWireContext({ policyDigest: sellerPolicyDigest(demDeliveryContext), binding, tp1Network: { connection: stages.local }, bootstrap: stages.bootstrap, signer, effectBoundary, store, journal, ready: hostReady, stopped: isStopped, now, agent, requireDelegation: delegatedKey !== null, signedListing, readCommitmentReceipt, capacity, reservations, completion });
     // The discovery document is signed through the read-only role and cached; its closer runs on a failed start and in close().
+    if (negotiation) talkHost = await startup.step('negotiation', openSellerNegotiation(hostTalkParts({ lease, config: negotiation, wire, effectBoundary, capabilities, production: productionPort && { session, anchor: artifact.anchor }, agent, listing: signedListing, fees: receiptFeeCeilings, checks, orderReaders,
+      custody: () => custody, capabilityStore: () => capabilityStore, admissionRecord: admission.admissionRecord, inspectOperation: target => inspectWireOperation(journal, target), ordinary: ordinaryState, cleanup: sellerStoreInternals(store).sessionState })));
     const discovery = createDiscoveryPublisher({ seller: signer.claim, readSigner: wire.readSigner, binding, local: stages.local, publicOrigin: listenerPolicy.publicOrigin,
-      listingPin: agent.listingPin, readiness, now, monotonicNow: () => performance.now() });
+      listingPin: agent.listingPin, readiness, now, monotonicNow: () => performance.now(), ...(wire.range && { readRange: () => ownListingDecision({ wire, listing, publicEndpoint: listenerPolicy.publicOrigin }) }) });
     ownership.adopt('readiness', () => discovery.close());
     const buyerWalletAccess = operatorBuyerAccessConfig(buyerAccess);
     const assertBuyerAccess = (buyerClaim) => buyerWalletAccess.assertWallet(addressForClaim(buyerClaim));
     // The route binds the provider's retained-scope reader once, as it is built, before any request or provider work.
     const explicitResume = createExplicitResume({ wire, ledger: resumeProofs });
-    const contextRoute = createWireSellerContextRoute({ ...vet, listing, wire, store, ledger: store.challenges, savedEvaluation: savedEvaluationFor({ store }), admissionTransaction: admission, coordinator: reservations, capacity, provider, assertBuyerAccess,
+    const contextRoute = createWireSellerContextRoute({ ...vet, reserveTalk: talkHost?.places.reserveTalk, privateDeal: talkHost?.privateDeal, listing, wire, store, ledger: store.challenges, savedEvaluation: savedEvaluationFor({ store }), admissionTransaction: admission, coordinator: reservations, capacity, provider, assertBuyerAccess,
       knownJob: null, ready: contextReady, stopped: isStopped, now, monotonicNow: () => performance.now(), trackContextWork: contextWork.track, explicitResume, newOrdersUntil });
-    const context = { ...createSellerContextRoute({ listing, now, assertBuyerAccess, newOrdersUntil }), ...contextRoute, orderRefusal };
+    const context = { ...createSellerContextRoute({ listing, now, assertBuyerAccess, newOrdersUntil, reserveTalk: talkHost?.places.reserveTalk }), ...contextRoute, orderRefusal };
     // A purchase whose session already ended gives its unspent units back before anything is served, unless its job holds a recorded
     // payment and has neither a completed payments answer nor a verified delivery: that job's paid retry still needs its session and
     // allocation. The store itself keeps the units of a committed order until its delivery or the full proof that nothing was paid.
@@ -642,6 +640,7 @@ export async function startSellerHost(options) {
     };
     // Recheck finished proofs before cleanup. Unfinished unpaid marks wait for a timed sweep.
     await startup.step('commitments', checkCommitments(true).catch(() => {}));
+    const resumeJobs = talkHost ? await startup.step('negotiation-recovery', talkHost.jobs()) : [];
     capacity.releaseTerminalAllocations(keepPaidJobOpen);
     // Rows an earlier process left unfinished are settled or fenced before any route is mounted.
     await startup.step('sweep', checks ? checks.recover() : admission.sweep({ startup: true }));
@@ -686,9 +685,9 @@ export async function startSellerHost(options) {
     // The context and effect rows, each effect row joined with the Agreement gates of its label, join the command path and its handlers.
     let delegatedCommands = null, releaseOpenUnits;
     if (custody !== null) {
-      const rows = mergedCommandRows(createContextCommandRows({ context, wire, agent, listing, sessionStore, capabilityStore, lease: custody.hostLease,
+      const rows = hostCommandRows(talkHost, mergedCommandRows(createContextCommandRows({ context, wire, agent, talkAllowed: talkHost?.talkAllowed, listing, sessionStore, capabilityStore, lease: custody.hostLease,
         admissionRecord: (jobId) => admissionRecord(jobId), endpointProof }), createEffectCommandRows({ agent, publicSignedCreates, commitOnSignature,
-        twoSidedOrder: (jobId) => twoSidedProfile(store.challenges.purchaseProfile(jobId)) }));
+        twoSidedOrder: (jobId) => twoSidedProfile(store.challenges.purchaseProfile(jobId)) })));
       // An order that a late payment report finished gives its unspent units back, once.
       const releaseUnits = (jobId) => sellerStoreInternals(store).transaction(() => {
         const held = capacity.allocationWithin(jobId);
@@ -700,7 +699,7 @@ export async function startSellerHost(options) {
       delegatedCommands = { command, handlers: { ...handlers, ...Object.fromEntries(Object.values(rows).map((row) => [row.path, row.handler])) } };
     }
     const hostClosing = () => closeCalled || phases.phase() === 'closed';
-    const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, commitOnSignature, publicSignedCreates, now: () => performance.now(), explicitResume, sessionRoutes,
+    const handler = createSellerHttpHandler(agent, { wire, context, talkHost, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, commitOnSignature, publicSignedCreates, now: () => performance.now(), explicitResume, sessionRoutes,
       delegatedCommands, trackPaymentWork: contextWork.track, hostClosing, publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin, nextStartFreeInMs: sessionRoutes?.nextStartFreeInMs }) });
     const finishOpenPayments = custody === null && !counterparty ? () => {} : createOpenPaymentPass({ agent, wire, direct: counterparty, releaseUnits: releaseOpenUnits, commands: custody === null ? null : keptPaymentCommands(custody.internals), finishAccepted: handler.finishAccepted, trackWork: contextWork.track, hostClosing }); // Runs once the host listens and with every sweep.
     // close()'s serving window, while it is open: called each time dispatched work settles or an owed response is handed off.
@@ -722,6 +721,7 @@ export async function startSellerHost(options) {
     // An abort that arrived as the listen resolved: the abort branch below cleans up instead of returning a running host.
     if (startup.aborted()) throw new Error('startup aborted after listen');
     finishOpenPayments();
+    if (talkHost !== null) startTalk(talkHost, lease, resumeJobs);
     // One sweep at a time: unfinished context rows run again, a row that cannot finish keeps its cause, and ended purchases give their units back.
     const sweepTimer = setInterval(() => {
       sweeping ??= (async () => {

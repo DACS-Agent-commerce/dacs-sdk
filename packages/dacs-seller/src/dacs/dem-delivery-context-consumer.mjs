@@ -4,7 +4,8 @@
 // mode (the buyer verifies the seller's record; a seller presentation of the
 // Listing bundle is accepted) or the TP-1 G3 orchestrator mode "W" (the seller
 // verifies both records; only the exact Listing seller bundle is accepted).
-import { canonicalize, compositeVerificationAddress, contentHash, deriveFixedPriceAgreement, deriveRfqAgreement, isAttestationRef, isPayeeBoundAgreementDocument, requireCanonicalJobId, sameCanonicalClaimIdentity, sellerFulfilmentVetModeOf } from '@kynesyslabs/dacs';
+import { canonicalize, compositeVerificationAddress, contentHash, deriveFixedPriceAgreement, isAttestationRef, isPayeeBoundAgreementDocument, requireCanonicalJobId, sameCanonicalClaimIdentity, sellerFulfilmentVetModeOf } from '@kynesyslabs/dacs';
+import { deriveProposedRfqAgreement } from '@kynesyslabs/dacs/negotiate';
 import { isDemDeliveryContextAuthority } from '@kynesyslabs/dacs-client';
 import { classifyPurchase } from '@kynesyslabs/dacs/wire';
 import { DEM_RAIL } from './listing.mjs';
@@ -150,7 +151,7 @@ export async function resolveRetainedFinal(input, privateDeal) {
   if (signatures.length !== 2 || signatures[0].party !== input.buyer.identityBundle.presentedBy
     || signatures[1].party !== input.seller.identityBundle.presentedBy) return null;
   try {
-    const derived = deriveRfqAgreement({ ...input, session, generatedAt: draft.generatedAt });
+    const derived = deriveProposedRfqAgreement({ ...input, session, generatedAt: draft.generatedAt });
     return canonicalize(derived) === canonicalize(draft) ? agreement : null;
   } catch { return null; }
 }

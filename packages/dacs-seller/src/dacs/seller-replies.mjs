@@ -265,8 +265,12 @@ export function createSellerReplies(options) {
     const { signSessionAnswer } = await import('./seller-session-answer.mjs');
     checkOpen();
     internals.assertLease(hostLease);
-    const proofHeader = await signSessionAnswer({ wire, publicEndpoint, path, requestId, requestBytes: rawBody, status, bodyBytes, jobId, buyer, now });
-    return { status, bodyBytes, proofHeader };
+    // A seller with a price range signs inside the scope of the buyer's delegation.
+    const parties = wire?.range ? wire.bootstrap?.enter(Buffer.from(canonicalize({ delegation }), 'utf8').toString('base64url'), path) : null;
+    try {
+      const proofHeader = await signSessionAnswer({ wire, publicEndpoint, path, requestId, requestBytes: rawBody, status, bodyBytes, jobId, buyer, now });
+      return { status, bodyBytes, proofHeader };
+    } finally { parties?.end(); }
   };
 
   const handler = async (input) => {

@@ -21,6 +21,8 @@ import { recordLateRefusal, startLateReport } from './refused-payment-reports.mj
 import { isFinalPaymentAnswer, LatePaymentRefusal, paymentTxHash } from './seller-agent.mjs';
 import { DELEGATED_COMMANDS_PATH, SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
 import { isPaymentInProgress, PAYMENT_ANSWER_WAIT_MS, paymentProgress, rebuiltEarlyAnswer, sameEarlyAnswer, savedPaymentOutcome } from './seller-payment-dispatch.mjs';
+import { assertEntryRow, replayEntry } from './seller-entry-command.mjs';
+import { COMPLETE_SQL, DISPATCHING_SQL, HOLD_PENDING_SQL, INSERT_SQL, PENDING_SQL, REFUSE_SQL, RESUMED_SQL, RESUSPENDED_SQL, ROW_SQL, SUSPEND_SQL, requireAbortedContext } from './seller-command-sql.mjs';
 import { BIND_SQL, OWNS_PAYMENT_SQL, RESUMING_SQL, REBIND_PROGRESS_SQL } from './seller-resume-rows.mjs';
 import { signSessionAnswer } from './seller-session-answer.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
@@ -230,26 +232,6 @@ async function replayCompleted(agent, row, live, scope, offerDelivery, stored = 
   return answer;
 }
 
-const ROW_SQL = 'SELECT * FROM delegated_command_requests WHERE capabilityDigest = ? AND requestId = ?';
-const INSERT_SQL = `INSERT INTO delegated_command_requests (capabilityDigest, requestId, jobId, route, bodyHash, wireBody, wireBodyHash, generation, nonce,
-  expiresAt, pointer, state, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', 1)`;
-const PENDING_SQL = `UPDATE delegated_command_requests SET state = 'pending', envelope = ?, revision = revision + 1
-  WHERE capabilityDigest = ? AND requestId = ? AND state = 'prepared' AND revision = ?`;
-const finishSql = (state) => `UPDATE delegated_command_requests SET state = '${state}', status = ?, text = ?, derivedHeader = ?, peerHeader = ?, scope = ?,
-  revision = revision + 1 WHERE capabilityDigest = ? AND requestId = ? AND state = 'pending' AND revision = ?`;
-const COMPLETE_SQL = finishSql('completed');
-// A final refusal is kept on its pending row, without a signature, before it is signed; only such a pending row has a `text`.
-const REFUSE_SQL = `UPDATE delegated_command_requests SET status = ?, text = ?, derivedHeader = ?, revision = revision + 1
-  WHERE capabilityDigest = ? AND requestId = ? AND state = 'pending' AND text IS NULL AND revision = ?`;
-const SUSPEND_SQL = finishSql('suspended');
-const HOLD_PENDING_SQL = `UPDATE delegated_command_requests SET resumedBy = ?
-  WHERE capabilityDigest = ? AND requestId = ? AND resumedBy = ? AND scope = ? AND state = 'resuming' AND text IS NULL`;
-const DISPATCHING_SQL = `UPDATE delegated_command_requests SET state = 'resuming'
-  WHERE capabilityDigest = ? AND resumedBy = ? AND state = 'pending' AND text IS NULL AND scope = ?`;
-const heldSql = (set) => `UPDATE delegated_command_requests SET ${set}, revision = revision + 1 WHERE capabilityDigest = ? AND state = 'resuming' AND resumedBy = ?`;
-const RESUMED_SQL = `UPDATE delegated_command_requests SET state = CASE WHEN text IS NULL THEN 'pending' ELSE 'resumed' END,
-  revision = revision + (text IS NOT NULL) WHERE capabilityDigest = ? AND state = 'resuming' AND resumedBy = ?`;
-const RESUSPENDED_SQL = heldSql("state = CASE WHEN text IS NULL THEN 'pending' ELSE 'suspended' END, scope = CASE WHEN text IS NULL THEN NULL ELSE scope END, resumedBy = NULL");
 const pointerMismatch = () => refuse('explicit_resume_mismatch', 409);
 // The canonical scope pointer of a command's context, or null without one.
 const pointerOf = (ctx) => (ctx.explicitResumeScope == null ? null : canonicalize(ctx.explicitResumeScope));
@@ -289,21 +271,6 @@ function insertCommand(tx, row, resume) {
     }
   }
   return readCommand(tx, row);
-}
-// Check the host's saved compensation proof in the transaction that keeps the refusal. Only the host's
-// proof of an unsigned address or a retired CREATE counts. The evidence follows buyer, seller order.
-function requireAbortedContext({ db }, { jobId, buyer, seller, agreementHash }) {
-  try {
-    const saved = db.prepare("SELECT rev, record FROM kit_context_admissions WHERE jobId = ? AND buyer = ? AND state = 'aborted'").get(jobId, buyer);
-    const row = saved && JSON.parse(saved.record);
-    if (row?.state === 'aborted' && row.jobId === jobId && row.buyer === buyer && row.seller === seller && row.contextScopeHash === agreementHash
-      && row.rev === saved.rev && row.compensation?.rev === row.rev - 1 && row.compensation.proof === 'no-effect') {
-      const { evidence } = row.compensation, addresses = [row.vetAddresses.buyer, row.vetAddresses.seller];
-      if (Array.isArray(evidence) && evidence.length === 2 && addresses[0] !== addresses[1] && addresses.every((address, i) =>
-        typeof address === 'string' && address.length && evidence[i]?.address === address && ['proven-unsigned', 'retired'].includes(evidence[i].kind))) return;
-    }
-  } catch { /* Without a readable proof the command stays open. */ }
-  uncertain();
 }
 
 // Moves `row` on with one compare-and-swap of its state and revision, and returns the row as stored.
@@ -459,9 +426,13 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     // The payment's own attempt keeps the outcome for the buyer's next command.
     const refuseExpired = () => { if (row.route === DACS_SELLER_HTTP_PATHS.payments && row.expiresAt <= now()) refuse('peer_expired', 408); };
     if (resent) refuseExpired();
+    hookCtx.checkEntry?.(row);
     const envelope = JSON.parse(row.envelope);
+    // The first commitment request of a talk's deal needs the context its talk is saved under.
+    const command = hookCtx.checkEntry ? hookCtx : handle.range && row.route === DACS_SELLER_HTTP_PATHS.commitments
+      ? Object.freeze({ ...hookCtx, acceptedContextHash: hookRowOf(row.route).acceptedContextHash?.(hookCtx) }) : null;
     const dispatch = () => dispatchSellerCommand({ path: row.route, jobId: row.jobId, requestId: row.requestId, body: JSON.parse(row.wireBody), wire, agent,
-      request: envelope });
+      request: envelope, ...(command && { command }) });
     // A payment runs inside the delegated admission of its job, which its Deliverable CREATE needs (seller-payment-resume.mjs), with the
     // scope its pointer names when it is the buyer's explicit resume.
     const resumed = row.pointer === null ? null : JSON.parse(row.pointer);
@@ -488,6 +459,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
       return signRefusal(signCommandAnswer, kept, hookCtx.scope, dispatched.openedRequest);
     }
     refuseExpired();
+    hookCtx.checkEntry?.(row);
     const sign = () => signCommandAnswer({ openedRequest: dispatched.openedRequest, status: answer.status, text: answer.text });
     if (commitmentReplay.applies(row, answer.status, baseAnswer)) {
       if (!resent) uncertain();
@@ -496,6 +468,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
       if (replay.saved) return replay.saved;
       answer.peerHeader = replay.peerHeader;
     } else answer.peerHeader = await sign();
+    hookCtx.checkEntry?.(row);
     // A signed suspension keeps the scope of its withheld CREATE. In the same transaction, held rows with a signed
     // answer return to suspended and unanswered rows return to pending.
     const suspended = suspends(row.route, answer.status, baseAnswer);
@@ -541,6 +514,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     await hookRowOf(route)?.precheck?.({ ...hookCtx, agreementHash });
     // The seller's endpoint proof is read before any row is written.
     await endpointProof.current({ path: route, jobId, agreementHash, buyer: gate.scope.buyer });
+    if (hookCtx.checkEntry && hookCtx.checkEntry(stored) !== agreementHash) scopeRefused();
     const wireText = canonicalize(wireBody);
     const fresh = { ...key, jobId, route, bodyHash, wireBody: wireText, wireBodyHash: sha256Hex(wireText), generation: gate.generation, pointer: pointerOf(ctx),
       nonce: stored?.nonce ?? commandNonce({ ...key, bodyHash, generation: gate.generation }),
@@ -564,13 +538,16 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     // A row another run already took past prepared is never signed again.
     if (SUSPENSIONS.has(row.state)) return repeatSuspension(row, ctx.agent);
     if (row.state === 'pending') return dispatchStored(ctx, row, hookCtx, row.route === DACS_SELLER_HTTP_PATHS.commitments);
-    if (row.state !== 'prepared') return replay(ctx, row, live, gate.scope);
+    if (row.state !== 'prepared') return hookCtx.checkEntry ? replayEntry(replayCompleted, ctx.agent, row, live, hookCtx.checkEntry) : replay(ctx, row, live, gate.scope);
     if (agreementHash === null) refuse('peer_unknown_job', 404);
     // The handle repeats the live, generation, lease and expiry checks in the same synchronous turn as its signature.
     const liveNow = liveSession(jobId, gate.generation);
     if (row.expiresAt <= now()) refuse('peer_expired', 408);
-    const request = internalRequest(row, gate.scope, agreementHash, delegation.payload.profile);
-    const signed = await endpointProof.signEnvelope({ request, delegation, session: liveNow, retry: stored !== null });
+    if (hookCtx.checkEntry && hookCtx.checkEntry(row) !== agreementHash) scopeRefused();
+    const request = internalRequest(row, gate.scope, agreementHash, hookCtx.checkEntry ? ctx.wire.binding.profile : delegation.payload.profile);
+    const sign = () => endpointProof.signEnvelope({ request, delegation, session: liveNow, retry: stored !== null });
+    const recheck = () => { if (!hookCtx.checkEntry) live(); else if (hookCtx.checkEntry(row) !== agreementHash) scopeRefused(); };
+    const signed = handle.range ? await handle.withRequestCheck(request, recheck, sign) : await sign();
     const envelope = canonicalize(signed.envelope);
     const pending = inStore((tx) => {
       tx.assertLease(hostLease);
@@ -708,6 +685,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
       const gate = capabilities.requirePaymentReadback({ capability, delegation, requestId, route, bodyHash, now: now(), lease: hostLease }), { jobId } = gate;
       assertSuppliedScope(sent, gate);
       if (gate.scope.endpoint !== listing.seller.publicEndpoint || payload.jobId !== jobId || payload.payerPayingKey !== gate.scope.buyer
+        || (listing.pricing?.kind === 'negotiable' && delegation.payload.expiresAt !== sessions.state(jobId).expiresAt)
         || scope.expiresAt !== Math.min(sessions.state(jobId).expiresAt, delegation.payload.expiresAt)) scopeRefused();
       const input = { jobId, txHash: paymentTxHash(payload.txHash), payerPayingKey: payload.payerPayingKey, nativePaymentEvidence: payload.nativePaymentEvidence,
         includedBefore: delegation.payload.expiresAt }, running = lateRuns.get(jobId);
@@ -754,6 +732,8 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
       if (refusal?.code !== 'seller_session_capability_expired' || body.route !== DACS_SELLER_HTTP_PATHS.payments || pointerOf(ctx) !== null) throw refusal;
       return lateReport(ctx, refusal);
     }
+    const entry = body.route === DACS_SELLER_HTTP_PATHS.entry;
+    if (entry) gate = { ...gate, scope: { ...gate.scope, agreementHash: null } };
     assertSuppliedScope(ctx.body, gate);
     if (gate.scope.endpoint !== listing.seller.publicEndpoint) scopeRefused();
     // Only a payment resumes a withheld CREATE.
@@ -769,8 +749,13 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     if (stored !== null && stored.pointer !== pointer && !(stored.pointer === null && signedSuspension(stored))) pointerMismatch();
     // The live check of a replayed co-signature answer whose signature was not yet acknowledged: the capability and its session
     // must still be current when it is written.
-    const live = () => { const current = requireCapability(); liveSession(current.jobId, current.generation); };
-    if (stored?.state === 'completed') {
+    const live = () => {
+      const current = requireCapability();
+      if (handle.range && (current.jobId !== gate.jobId || current.generation !== gate.generation
+        || current.scope.contextScopeHash !== gate.scope.contextScopeHash || (!entry && current.scope.agreementHash !== gate.scope.agreementHash))) scopeRefused();
+      liveSession(current.jobId, current.generation);
+    };
+    if (!entry && stored?.state === 'completed') {
       const answer = storedAnswer(stored);
       if (isFinalRefusal(stored.route, stored.status, answer)) {
         return signRefusal(ctx.signCommandAnswer, stored, gate.scope);
@@ -778,10 +763,29 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
       return replay(ctx, stored, live, gate.scope, answer);
     }
     // A repeat may carry the stored suspension only while the same payment is still withheld.
-    if (SUSPENSIONS.has(stored?.state)) return repeatSuspension(stored, ctx.agent);
+    if (!entry && SUSPENSIONS.has(stored?.state)) return repeatSuspension(stored, ctx.agent);
+    // The command keeps a null Agreement hash even after binding. The inner request always names the full accepted context.
+    const checkEntry = (row) => {
+      live();
+      const { wireBody, agreementHash } = hookRowOf(body.route).rebuild(hookCtx);
+      if (row) assertEntryRow(row, { gate, route: body.route, wireBody, sessionEnd: session.expiresAt, now, delegation,
+        requestOf: (saved) => internalRequest(saved, gate.scope, agreementHash, ctx.wire.binding.profile),
+        derivedOf: (saved, envelope) => encoded({ envelope, request: projectionOf(saved, gate.scope) }) });
+      return agreementHash;
+    };
     const hookCtx = Object.freeze({ jobId: gate.jobId, scope: gate.scope, generation: gate.generation, capabilityDigest: key.capabilityDigest, session,
-      lease: hostLease, payload: body.payload, agreementHash: null, request: null });
+      lease: hostLease, payload: body.payload, agreementHash: null, request: null, ...(entry && { checkEntry }) });
     const rebuild = rebuildOf(body.route, hookCtx) ?? scopeRefused();
+    if (entry && stored) {
+      const agreementHash = checkEntry(stored);
+      await endpointProof.current({ path: body.route, jobId: gate.jobId, agreementHash, buyer: gate.scope.buyer });
+      // A pending dispatch can finish and leave inFlight while the proof is read.
+      const current = stored.state === 'pending' ? inStore((tx) => readCommand(tx, key)) : stored;
+      if (!current || current.bodyHash !== bodyHash || current.pointer !== pointer || current.envelope !== stored.envelope) conflict();
+      if (current.state === 'completed') return replayEntry(replayCompleted, ctx.agent, current, live, checkEntry);
+      if (current.revision !== stored.revision) conflict();
+      checkEntry(stored);
+    }
     const flight = `${key.capabilityDigest}:${requestId}`, joined = inFlight.get(flight);
     // The run in progress is never replaced: an identical request joins it and another body or pointer under the ID is a conflict.
     if (joined !== undefined) return joined.bodyHash === bodyHash && joined.pointer === pointer ? joined.answer : conflict();

@@ -105,9 +105,17 @@ export function createReservationAccounting({ store, now, limits, contextRecords
   // Steps 1 to 6 in one transaction: a refusal at any step, or a failed commit, leaves no hold, row, unit, claim or tuple.
   function chargeWithin(input, key, requestHash) {
     const { payload, route, operationId, paymentTx, keepProfile, savedRequest } = input;
-    const contextStart = route === PATHS.context;
+    const contextStart = route === PATHS.context || route === PATHS.entry;
     const at = now();
     if (!uint(at) || !uint(at + RESERVATION_LEASE_MS)) fail('peer_clock_invalid', 503);
+    // Entry still carries the context hash. Only a settled successful context
+    // can back this hold. The store separately checks ownership and profile.
+    if (route === PATHS.entry) {
+      const saved = get("SELECT record FROM kit_context_admissions WHERE jobId = ? AND state = 'settled'", payload.jobId);
+      let row;
+      try { row = JSON.parse(saved?.record); } catch { fail('peer_job_conflict', 409); }
+      if (row?.state !== 'settled' || row.contextOutcome !== 'success' || row.contextScopeHash !== payload.agreementHash) fail('peer_job_conflict', 409);
+    }
     // A closed owner's bound payment answer needs no new reservation or transaction claim.
     const twoSided = paymentTx !== null && twoSidedRequest(payload);
     const prior = twoSided && input.checked.wireBody !== undefined &&
@@ -208,7 +216,7 @@ export function createReservationAccounting({ store, now, limits, contextRecords
      * checked.reserve and record its result. Returns the wire effect (state new, recover or completed). Throws the
      * reservation's own refusal (a string code and an HTTP status), after recording it as refused{code}; any other
      * failure leaves the charged row `reserving`, never refunded.
-     * The store decides whether the job and its context record are new; the context route is the context start.
+     * The store decides whether the job and its context record are new. Entry continues the context hold.
      * A verified payment for a retired order spends capacity and a nonce without opening a new job.
      * A completed replay on a retired job spends a nonce unit without spending purchase capacity or recreating the purchase.
      * Throws before any row on an absent keepProfile, an unsafe clock, a full store, buyer window, job or context

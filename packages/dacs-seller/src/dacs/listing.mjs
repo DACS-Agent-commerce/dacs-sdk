@@ -32,7 +32,7 @@ import {
 } from '@kynesyslabs/dacs';
 import { PHASE1_PROFILE_REVISION, PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { hasListingDraftShape, oversizedListingOctets } from '@kynesyslabs/dacs/listing/read-only';
-import { TP1_PROFILE_REVISION, inspectListingTerms } from '@kynesyslabs/dacs/wire';
+import { TP1_PROFILE_REVISION, inspectListingTerms, listingExplanation } from '@kynesyslabs/dacs/wire';
 import { addressForClaim, claimForAddress, claimIdentityMatcher, decodeSignature, isCanonicalEd25519Signature, isSmallOrderPublicKey } from './demos-claims.mjs';
 import { OS_INTEGER } from './chain.mjs';
 import { MAX_STORAGE_ARTIFACT_BYTES } from './wallet-transactions.mjs';
@@ -360,8 +360,19 @@ export function isReportableTitle(title) {
 // discoverable but is reported as unsupported for purchase. A Listing whose
 // title the purchased report would refuse is unsupported too: the Standard
 // admits an empty title, but no Deliverable could be produced for that order.
-export function purchaseSupport(listing) {
+// An explicit RFQ check (`mode`) admits a talk without selecting a price.
+export function purchaseSupport(listing, mode) {
   const reasons = [];
+  const pipeline = Array.isArray(listing?.pipeline) ? listing.pipeline : [];
+  if (mode === 'rfq' || listing?.pricing?.kind === 'negotiable' ||
+      (listing?.pricing?.kind === 'fixed' && pipeline.some(step => step?.kind === 'negotiate-rfq'))) {
+    const selection = inspectListingTerms(listing);
+    if (selection.ok === false) reasons.push(listingExplanation(listing, selection.code));
+    else if (selection.kind !== 'rfq') reasons.push('A price range is required.');
+    else if (mode !== 'rfq') reasons.push('A price talk is needed. No price is agreed.');
+    const payee = selection.kind === 'rfq' ? addressForClaim(listing.seller.identity.presentedBy) : null;
+    return { supported: reasons.length === 0, reasons, payee };
+  }
   if (!isReportableTitle(listing?.offering?.title)) reasons.push(`offering title is not 1 to ${MAX_OFFERING_TITLE_LENGTH} characters`);
   if (listing?.pricing?.kind !== 'fixed') reasons.push('pricing is not fixed-price');
   if (listing?.pricing?.price?.currency !== 'DEM') reasons.push('price currency is not DEM');
@@ -373,7 +384,6 @@ export function purchaseSupport(listing) {
   }
   const rails = Array.isArray(listing?.acceptedRails) ? listing.acceptedRails : [];
   if (!rails.some((rail) => rail?.railId === DEM_RAIL.railId && rail.railVersion === DEM_RAIL.railVersion)) reasons.push('listing does not accept demos-native:DEM');
-  const pipeline = Array.isArray(listing?.pipeline) ? listing.pipeline : [];
   if (!pipeline.some((phase) => phase?.kind === 'pay-dem' && phase?.parameters?.rail === DEM_RAIL.railId)) reasons.push('pipeline has no pay-dem phase on demos-native:DEM');
   if (pipeline.length !== SUPPORTED_PHASES.length || !SUPPORTED_PHASES.every((kind, index) => pipeline[index]?.kind === kind)) reasons.push('pipeline is outside the fixed-price DEM storage profile');
   if (listing?.offering?.deliverable?.kind !== 'storage-program' || listing.offering.deliverable.accessModel !== 'public') reasons.push('delivery is not public storage-program');

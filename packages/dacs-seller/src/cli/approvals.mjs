@@ -5,6 +5,7 @@
 import { constants, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isCanonicalJobId } from '@kynesyslabs/dacs';
+import { SELLER_SENTENCES } from '../dacs/negotiation-rules.mjs';
 import { publishFileExclusive, syncDirectory } from '../devnet-demo/durable-file.mjs';
 import { heldPolicyBudget, parsePolicyLedger, withContextHolds } from '../devnet-demo/operator-approval.mjs';
 import { SELLER_STATE_LOCK_FILE, sellerStateHolderState } from '../devnet-demo/seller-state-lock.mjs';
@@ -12,7 +13,9 @@ import { OperationError } from '../operations.mjs';
 import { createPrivateDirectory, isPrivateDirectory } from '../private-directory.mjs';
 import { abortRecord, approvalIdOfName, approvalPaths, decisionRecord, parseAskSummary } from './approval-files.mjs';
 import { SELLER_APPROVAL_LEDGER_FILE, readBoundSellerConfig } from './config.mjs';
-import { APPROVAL_SUMMARY_MAX_BYTES, REPORT_LEDGER_MAX_BYTES, filesystemCause, readBoundedDirectory, readBoundedFile } from './report-limits.mjs';
+import { APPROVAL_SUMMARY_MAX_BYTES, REPORT_LEDGER_MAX_BYTES, escapeRawControls, filesystemCause, readBoundedDirectory, readBoundedFile } from './report-limits.mjs';
+import { installedRelays } from '@kynesyslabs/dacs/wire';
+import { parseTalkAction } from './talk-requests.mjs';
 import { usageError } from './usage-error.mjs';
 
 const REPORT_FORMAT = 'dacs-seller-approvals/v1';
@@ -30,8 +33,9 @@ const unavailable = (cause) => Object.assign(new Error('seller_data_directory_un
 const isApprovalId = (text) => approvalIdOfName(`${text}.json`) === text;
 const okSection = (entries) => ({ state: 'ok', entries });
 
-// The subcommand and its one operand, checked before any file is opened.
+// The subcommand and its operands, checked before any file is opened.
 function parseOperands([action, operand, ...rest] = []) {
+  if (action === 'talk' && installedRelays.length === 1) return { action, operand: parseTalkAction([operand, ...rest]) };
   if (rest.length === 0 && operand === undefined && action === 'list') return { action };
   const valid = rest.length === 0 && ((action === 'abort' && isCanonicalJobId(operand ?? ''))
     || ((action === 'approve' || action === 'decline') && (isApprovalId(operand) || HASH.test(operand ?? ''))));
@@ -124,9 +128,14 @@ async function heldSection(dataDirectory) {
   return { held: okSection([...held.values()]), hourly: { before: usage('before'), after: usage('after') } };
 }
 
-async function list(dataDirectory, paths, stdout) {
-  const [host, asks, { held, hourly }] = await Promise.all([hostState(dataDirectory), asksSection(paths.pending), heldSection(dataDirectory)]);
-  stdout.write(`${JSON.stringify({ format: REPORT_FORMAT, host, complete: asks.state === 'ok' && held.state === 'ok', asks, held, hourly })}\n`);
+async function list(dataDirectory, paths, stdout, config) {
+  const [host, asks, { held, hourly }, talks] = await Promise.all([
+    hostState(dataDirectory), asksSection(paths.pending), heldSection(dataDirectory), config.negotiation && installedRelays.length === 1
+      ? import('./talk-approvals.mjs').then(({ talkReport }) => talkReport(dataDirectory, Date.now(), config)) : null,
+  ]);
+  const complete = asks.state === 'ok' && held.state === 'ok' && (!talks || (talks.state === 'ok' && talks.held === 0));
+  const report = { format: REPORT_FORMAT, host, complete, asks, held, hourly, ...(talks && { talks }) };
+  stdout.write(`${talks ? escapeRawControls(JSON.stringify(report)) : JSON.stringify(report)}\n`);
 }
 
 // The one open ask `operand` (an approvalId or an approval hash) names, else a refusal.
@@ -177,7 +186,8 @@ async function requestAbort(dataDirectory, paths, jobId, stdout) {
  * - `list` prints `{ format: 'dacs-seller-approvals/v1', host, complete, asks, held, hourly }`: `host` is the state lock's holder state
  *   (`absent`, `held`, `exited`, `doubt`, or `incomplete`/`unreadable` for a lock it could not read); `asks` and `held` are each
  *   `{ state: 'ok', entries }`, `{ state: 'incomplete', cause: 'report_limit_exceeded' }` or `{ state: 'unreadable', cause }`, and
- *   `complete` is true only when both are `ok`. `hourly` shows writes and totalOs before and after payment, or null without a readable ledger.
+ *   `complete` also requires a readable talk report without held jobs when present. `hourly` shows writes and totalOs before and after payment, or null without a readable ledger.
+ * - `talk` publishes a local decision or job Stop separately from the write approval channel.
  * - `approve|decline <approvalId|approvalHash>` publishes the decision of the one open ask it names and prints it, only while a
  *   running host holds the state lock;
  * - `abort <jobId>` publishes the request that the host compensate that job's context admission and prints `{ jobId, requested:
@@ -189,9 +199,20 @@ async function requestAbort(dataDirectory, paths, jobId, stdout) {
  */
 export async function runApprovals({ dataDirectory, stdout, operands }) {
   const { action, operand } = parseOperands(operands);
-  await readBoundSellerConfig(dataDirectory);
+  const config = await readBoundSellerConfig(dataDirectory);
+  if (action === 'talk') {
+    if (!config.negotiation) throw usageError(USAGE);
+    const { requestTalkAction } = await import('./talk-approvals.mjs');
+    const result = await requestTalkAction(dataDirectory, operand);
+    // A repeated answer that the worker already refused says why once more.
+    const sentence = result.ok !== true && Object.hasOwn(SELLER_SENTENCES, result.code) && SELLER_SENTENCES[result.code];
+    if (sentence) throw Object.assign(refusal('changed'), { sentence });
+    if (result.ok !== true) throw refusal('store');
+    stdout.write(JSON.stringify({ requested: true }) + '\n');
+    return;
+  }
   const paths = approvalPaths(dataDirectory);
-  if (action === 'list') return list(dataDirectory, paths, stdout);
+  if (action === 'list') return list(dataDirectory, paths, stdout, config);
   if (action === 'abort') return requestAbort(dataDirectory, paths, operand, stdout);
   return decide(dataDirectory, paths, action, operand, stdout);
 }

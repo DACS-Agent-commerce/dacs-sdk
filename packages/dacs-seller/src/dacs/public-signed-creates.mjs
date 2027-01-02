@@ -1,4 +1,4 @@
-// The signed CREATEs an answer offers the buyer: the seller's own retained signed CREATE of the job's commitment (in the commit answer)
+// The seller offers the retained signed CREATE of a fixed-price commitment
 // and of the job's Deliverable and delivery evidence (in a payments answer that says its delivery is ready), each read from its artifact
 // anchor's journal. The buyer authenticates those bytes on chain itself (dacs-client buyer-chain-readback.mjs); with them it can confirm
 // the commitment and read the Deliverable and its evidence without asking the seller again.
@@ -28,7 +28,7 @@ async function withRetainedCreate(anchor, answer, logicalAddress, artifactKind) 
 /**
  * Returns the handler's `publicSignedCreates` callback over `anchor`, an artifact anchor with `retainedSignedCreate`. The callback
  * `(jobId, answer, path)` resolves with a copy of `answer` whose `publicSignedCreates` names each address the anchor holds a signed
- * CREATE for, its value the projection exactly as the anchor returned it: on the commit route the job's commitment; on the payments
+ * CREATE for, its value the projection exactly as the anchor returned it: on the commit route the fixed-price commitment; on the payments
  * route, when `answer.delivery` is `delivery-ready` or `delivered` for the job's Deliverable address, the job's Deliverable and then its
  * delivery evidence, looked up in that order. It resolves with `answer` itself on every other route and answer, and when the anchor holds
  * no signed CREATE for any looked-up address (`null`). It rejects with the lookup's own error when a lookup throws (a failed Deliverable
@@ -37,7 +37,10 @@ async function withRetainedCreate(anchor, answer, logicalAddress, artifactKind) 
  */
 export function publicSignedCreatesFor(anchor) {
   return async (jobId, answer, path) => {
-    if (path === DACS_SELLER_HTTP_PATHS.commitments) return withRetainedCreate(anchor, answer, finalityCommitmentAddress(jobId), COMMITMENT_KIND);
+    if (path === DACS_SELLER_HTTP_PATHS.commitments) {
+      if (answer?.commitment?.record?.pattern === 'rfq') return answer;
+      return withRetainedCreate(anchor, answer, finalityCommitmentAddress(jobId), COMMITMENT_KIND);
+    }
     if (path !== DACS_SELLER_HTTP_PATHS.payments) return answer;
     const pending = answer?.status === 'held' && answer.reason === 'payment_evidence_pending';
     const delivery = pending ? answer.deliveredEvidencePending?.delivery : answer?.delivery;

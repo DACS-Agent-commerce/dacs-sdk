@@ -8,7 +8,7 @@ import { assertRigWrite, readEvidence, stampEvidence } from '@kynesyslabs/dacs/r
 import { initHistory } from '../dacs/effect-history.mjs';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle,
-  identityBundleAtSignedSize, isOversizedListingDraft, logicalListingAddress, draftFromTerms } from '../dacs/listing.mjs';
+  identityBundleAtSignedSize, identityPresentationInput, isOversizedListingDraft, logicalListingAddress, draftFromTerms, utf8 } from '../dacs/listing.mjs';
 import { publishFileExclusive, readFileUpTo, syncDirectory } from '../devnet-demo/durable-file.mjs';
 import { OperationError } from '../operations.mjs';
 import { listingTermsFromListing } from './config.mjs';
@@ -55,6 +55,19 @@ function rangeDraft({ terms, listingVersion, notBefore, notAfter }, identityBund
   return buildListingDraft({ ...terms, identityBundle, listingVersion, notBefore, notAfter });
 }
 
+/**
+ * buildUnsignedIdentityBundle for a Listing with `terms`. A price-range Listing belongs to no session, so without a given
+ * `sessionNonce` its identity has none under any profile. An ordinary Listing's identity is the builder's own.
+ */
+export function unsignedListingIdentity(terms, input) {
+  const unsigned = buildUnsignedIdentityBundle(input);
+  if (!Object.hasOwn(terms, 'band') || input.sessionNonce !== undefined) return unsigned;
+  const { ...bundle } = unsigned.bundle;
+  delete bundle.sessionNonce;
+  const { recordHash: bundleHash, bytes } = identityPresentationInput(bundle);
+  return { bundle, bundleHash, message: utf8(bytes) };
+}
+
 // Stage 1's message must be the presentation message the kit builds for its bundle.
 function intentValid(record) {
   if (!isPlainRecord(record.terms)) return false;
@@ -65,7 +78,7 @@ function intentValid(record) {
     || (hasKeys(record.terms, [...keys, 'expectedSizeBytes']) && Number.isSafeInteger(record.terms.expectedSizeBytes) && record.terms.expectedSizeBytes > 0);
   if (!Number.isSafeInteger(record.listingVersion) || record.listingVersion < 1 || !knownTerms || !isPlainRecord(bundle) || !HASH.test(record.bundleHash)
       || ![record.presentedAt, record.notBefore, record.notAfter].every(Number.isSafeInteger) || bundle.presentedAt !== record.presentedAt) return false;
-  const rebuilt = buildUnsignedIdentityBundle({ address: addressForClaim(bundle.presentedBy), presentedAt: bundle.presentedAt,
+  const rebuilt = unsignedListingIdentity(record.terms, { address: addressForClaim(bundle.presentedBy), presentedAt: bundle.presentedAt,
     sessionNonce: bundle.sessionNonce, claims: bundle.claims.slice(1) });
   if (range) {
     const { seller, listingId, band } = record.terms;

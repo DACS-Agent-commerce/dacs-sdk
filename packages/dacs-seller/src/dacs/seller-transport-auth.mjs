@@ -9,6 +9,7 @@ import { DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_HTTP_LIMITS, isTp1WireProf
 import { createOrderProof } from './abandoned-purchase.mjs';
 import { STORE_VERSION, holdDamagedOrders, openTransportDatabase } from './seller-transport-file.mjs';
 import { CHALLENGE_RATE_WINDOW_MS, RESERVATION_LEDGER, boundFinal, createLedgerSources, createOrderReads, createReclaimPlans, orderKindOf } from './seller-transport-reads.mjs';
+import { sellerRangeEnd } from './seller-range-scope.mjs';
 import { createSellerChallengeLedger } from './seller-challenge-ledger.mjs';
 import { assertKitOperationAdmitted, kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { bindPaymentAttempts } from './payment-attempts.mjs';
@@ -539,7 +540,11 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     // Only the first proposal, the first payment and a context start make a job; any other route needs its job row.
     // An ordinary order is known by its job row alone, as in phase 0.
     unknownJobWithin: (p) => {
-      if (preAgreement(p) || (orderKind(p.jobId) === 'ordinary' ? get('SELECT 1 FROM peer_jobs WHERE job = ?', p.jobId) : reservationLedger.purchaseWithin(p.jobId))) return false;
+      if (preAgreement(p)) return false;
+      if (range && p.path === PAYMENT && !get('SELECT 1 FROM peer_jobs WHERE job = ?', p.jobId)) {
+        return !reservationLedger.retiredPaymentWithin(p);
+      }
+      if (!range && orderKind(p.jobId) === 'ordinary' ? get('SELECT 1 FROM peer_jobs WHERE job = ?', p.jobId) : reservationLedger.purchaseWithin(p.jobId)) return false;
       if (!range) return p.path !== PROPOSAL && p.path !== PAYMENT;
       return p.path !== PATHS.commitments || !settledContext(p) || !boundFinal(range, p);
     },
@@ -663,7 +668,8 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
       starts: starts(since), buyerStarts: buyer => starts(since, buyer) };
   }
   const { maxStartsPerHour, maxStartsPerBuyerPerHour } = contextStartLimits;
-  const ledger = createSellerChallengeLedger({ db, transaction, now, generation, ready, stopped, sessionState: contextSessionState, admissionCounts: input => {
+  const ledger = createSellerChallengeLedger({ db, transaction, now, generation, ready, stopped, isNegotiated: () => range !== null, rangeOf: () => range,
+    sessionState: contextSessionState, admissionCounts: input => {
       retireSlotsWithin(now(), undefined, { capacity: true, jobs: [] }); return admissionCounts(input);
     },
     limits: { maxChallenges, maxContextRecords, maxPerHour: maxStartsPerHour, maxPerBuyerPerHour: maxStartsPerBuyerPerHour, maxStartsPerHour, maxStartsPerBuyerPerHour }, purchaseProfile: storedProfile });
@@ -692,17 +698,25 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     challenges,
     // A marker alone is insufficient while any transport source still holds the job.
     jobSlotReleased: jobId => reservationLedger.jobRetiredWithin(jobId) && !reservationLedger.jobHeldWithin(jobId),
-    bind({ seller, listingPin, kind = 'fixed', transportAgreementOf, boundAgreementHashOf }, profile) {
+    bind({ seller, listingPin, kind = 'fixed', notAfter, signedListing, transportAgreementOf, boundAgreementHashOf }, profile) {
       network.assertWrite();
       if (kind !== 'fixed' && kind !== 'rfq') throw new TypeError('unsupported purchase kind');
-      const config = canonicalize(stampEvidence({ storeVersion: STORE_VERSION, seller, listingPin, ...(kind === 'rfq' ? { kind } : {}) }));
+      const identity = { storeVersion: STORE_VERSION, seller, listingPin, ...(kind === 'rfq' ? { kind } : {}) };
+      const end = kind === 'rfq' ? sellerRangeEnd({ signedListing, seller, listingPin, notAfter }) : {};
+      const config = canonicalize(stampEvidence({ ...identity, ...end }));
       transaction(() => {
         const stored = get('SELECT value FROM peer_meta WHERE key = ?', 'config');
-        if (stored && stored.value !== config) throw new Error('transport store belongs to another seller, Listing or schema');
+        if (stored && stored.value !== config) {
+          // A legacy range has only a pin. Restore the end from that exact Listing before admitting a session.
+          if (kind !== 'rfq' || !signedListing || stored.value !== canonicalize(stampEvidence(identity))) {
+            throw new Error('transport store belongs to another seller, Listing or schema');
+          }
+          run('UPDATE peer_meta SET value = ? WHERE key = ?', config, 'config');
+        }
         if (!stored) run('INSERT INTO peer_meta VALUES (?, ?)', 'config', config);
       });
       boundProfile = profile;
-      if (kind === 'rfq') range = { seller, listingPin: structuredClone(listingPin), transportAgreementOf, boundAgreementHashOf };
+      if (kind === 'rfq') range = { seller, listingPin: structuredClone(listingPin), ...end, transportAgreementOf, boundAgreementHashOf };
     },
     // The TP-1 tuple kept for a job, or null when none was kept.
     purchaseProfile(jobId) {
@@ -745,7 +759,10 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   const slotReleasedForReplay = jobId => readPaymentState === null
     ? reservationLedger.jobRetiredWithin(jobId) && !get('SELECT 1 FROM peer_jobs WHERE job = ?', jobId)
     : store.jobSlotReleased(jobId);
-  storeInternals.set(store, Object.freeze({ get kind() { return range ? 'rfq' : 'fixed'; }, finishedOrUnpaid, paymentMayBeOpen, heldWithoutProfile, orderKind, slotReleasedForReplay, readSavedRequest, readProfileFacts, countProfileHolds, buyerAdmission, db, transaction, challenges, admissionCounts, keepPurchaseProfileWithin, reserveAdmissionWithin, retireSlotsWithin, retireSlots, closeUnpaidOrder, retainedReservationCount, limits: Object.freeze({ maxContextRecords, maxStartsPerHour, maxStartsPerBuyerPerHour }),
+  storeInternals.set(store, Object.freeze({
+    get range() { return range && { seller: range.seller, listingPin: structuredClone(range.listingPin),
+      ...(range.openEnded ? { openEnded: true } : { notAfter: range.notAfter }) }; },
+    get kind() { return range ? 'rfq' : 'fixed'; }, finishedOrUnpaid, paymentMayBeOpen, heldWithoutProfile, orderKind, slotReleasedForReplay, readSavedRequest, readProfileFacts, countProfileHolds, buyerAdmission, db, transaction, challenges, admissionCounts, keepPurchaseProfileWithin, reserveAdmissionWithin, retireSlotsWithin, retireSlots, closeUnpaidOrder, retainedReservationCount, limits: Object.freeze({ maxContextRecords, maxStartsPerHour, maxStartsPerBuyerPerHour }),
     terminalSession, sessionState: contextSessionState, bindTerminalCleanup, flushTerminalObservations,
     // A failed start has no watcher proof, so only an absent payment can release it.
     neverPaid: (jobId, seller) => neverPaid({ jobId, seller }), neverCommitted, delegatedKeys }));

@@ -81,3 +81,9 @@ export async function readBoundedDirectory(path) {
     return failed(error);
   }
 }
+
+const rawControl = (code) => (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029;
+export const escapeRawControls = (json) => [...json].map((character) => {
+  const code = character.charCodeAt(0);
+  return rawControl(code) ? `\\u${code.toString(16).padStart(4, '0')}` : character;
+}).join('');

@@ -1537,7 +1537,8 @@ const WRITE_KINDS=new Map([
     bound:(a,p)=>[p.buyer,p.seller].includes(a.evaluatedParty)?null:'evaluated-party',
     address:(c,a)=>compositeVerificationAddress(c.jobId,a.evaluatedParty)}],
   ['FinalityCommitmentRecord',{kind:DEVNET_DEMO_ARTIFACT_KIND,
-    artifact:(a,c,policy)=>isFinalityCommitmentRecord(a)&&a.pattern==='fixed-price'&&a.signature.signer===policy.seller,
+    artifact:(a,c,{purchaseKind='fixed-price',seller})=>isFinalityCommitmentRecord(a)
+      &&(purchaseKind==='fixed-price'||purchaseKind==='rfq')&&a.pattern===purchaseKind&&a.signature.signer===seller,
     bound:(a,p)=>!same(a.listingRef,p.listingPin)?'listing':a.agreementHash!==p.agreementHash?'agreement':same([...a.parties].sort(),[p.buyer,p.seller].sort())?null:'parties',
     address:c=>finalityCommitmentAddress(c.jobId)}],
   ['Deliverable',{kind:DEVNET_DEMO_ARTIFACT_KIND,

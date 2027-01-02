@@ -22,6 +22,7 @@ import { endWireAttempt } from './seller-http.mjs';
 import { plannedStateRecords } from './seller-planned-agreement.mjs';
 import { SELLER_EFFECT_ROUTES } from './seller-effect-routes.mjs';
 import { recordPaymentRefusal } from './refused-payment-reports.mjs';
+import { sellerRangeScope } from './seller-range-scope.mjs';
 import { requestNonceKey } from './seller-reservation-accounting.mjs';
 import { SellerTransportError, sellerStoreInternals, validateBody } from './seller-transport-auth.mjs';
 
@@ -158,14 +159,17 @@ export function createWireContext({ binding, tp1Network, signer, effectBoundary,
   if (bootstrap !== null && typeof bootstrap?.enter !== 'function') throw new TypeError('the wire context\'s bootstrap scopes need enter()');
   if (policyDigest !== null && !isHex64(policyDigest)) throw new TypeError('the policy digest must be 64 lower-case hex characters');
   // The transport store belongs to one seller and Listing from its first bind on: a store made for another one is refused here.
-  store.bind({ seller: signer.claim, listingPin: agent.listingPin }, binding.profile);
-  const profileHolds = policyDigest === null || !twoSidedProfile(binding.profile) ? 0 : sellerStoreInternals(store).countProfileHolds(agent, profileGate, signer.claim, { profile: binding.profile, policyDigest });
+  const range = sellerRangeScope(signedListing, signer.claim, agent.listingPin);
+  if (range && typeof store.challenges?.acceptedForEntry !== 'function') throw new TypeError('a seller range needs the challenge ledger');
+  store.bind({ seller: signer.claim, listingPin: agent.listingPin, ...(range && { kind: 'rfq', signedListing,
+    transportAgreementOf: jobId => agent.transportAgreementOf(jobId), boundAgreementHashOf: jobId => agent.boundAgreementHashOf?.(jobId) }) }, binding.profile);
+  const profileHolds = policyDigest === null || (!range && !twoSidedProfile(binding.profile)) ? 0 : sellerStoreInternals(store).countProfileHolds(agent, profileGate, signer.claim, { profile: binding.profile, policyDigest });
   if (profileHolds) writeDiagnosticLine(`PROFILE-JOB-HELD: ${profileHolds} open purchases need operator attention. New purchases are closed.`);
   // Set once by the context route; a state read before any session asks it for the draft the job's completed context plans.
   let readPlannedAgreement = null;
   const readSigner = (purpose, body, live, evidence) => signer.readOnlyAnswerSigner({ purpose, binding, local: tp1Network.connection(), body, live, evidence });
   const answers = createAnswerSigners({ roles: signer, effectBoundary, binding, local: () => tp1Network.connection() });
-  const context = Object.freeze({ binding, signer, journal, store, reservations, completion, requireDelegation, readCommitmentReceipt, readSigner, answers, bootstrap, policyDigest, profileHolds,
+  const context = Object.freeze({ range, binding, signer, journal, store, reservations, completion, requireDelegation, readCommitmentReceipt, readSigner, answers, bootstrap, policyDigest, profileHolds,
     local: () => tp1Network.connection(), tuple: (jobId) => store.purchaseProfile(jobId), now: () => now(), ready: () => profileHolds === 0 && ready(),
     admitPresentation: typeof agent.admitSessionPresentation === 'function' ? (input) => agent.admitSessionPresentation(input) : null,
     stopped: stopped === null ? null : () => stopped(),
@@ -268,7 +272,7 @@ async function admitWireRoute(wire, agent, limits, { header, method, path, rawBo
     catch { return true; }
   };
   const retainedCommitmentWork = request.path === DACS_SELLER_HTTP_PATHS.commitmentSignature && retainsCommitmentWork(request.jobId);
-  validateBody(request, checked.body, { retainedCommitmentWork });
+  validateBody(request, checked.body, { retainedCommitmentWork, kind: wire.range ? 'rfq' : 'fixed' });
   limits.set(request, { request: request.expiresAt, delegation: opened.delegation?.payload.expiresAt ?? Infinity });
   return { checked, body: structuredClone(checked.body), readbackOnly: checked.readbackOnly, recheck: () => authorizeWireRequest(opened, check()), retainedWork: retained.allocated === true,
     delegation: opened.delegation?.payload ?? null, savedRequest: savedRequestFor(wire.policyDigest, opened, header) };

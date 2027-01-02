@@ -46,6 +46,7 @@ export const SELLER_SENTENCES = Object.freeze({
   rule_last_turn: 'This is the last turn. You can only accept or decline.',
   rule_not_above_offer: 'The buyer already offers this price or more. Accept it instead.',
   rule_answer: "This answer isn't valid, so it wasn't sent.",
+  changed: "What you answered has changed since you saw it, so your answer wasn't sent. Please look at the talk again.",
 });
 
 const INPUT_KEYS = new Set(['offer', 'range', 'turnsLeft', 'settings', 'suggestion']);

@@ -700,6 +700,7 @@ export function createSellerCapabilityFactory(config, { identity, now, railAutho
     };
     return { walletSession: port, artifactAnchor: port.artifactAnchor, signer: key, listing, listener, buyerAccess, deliverableProducer,
       deliverySchemaVerifier: purchasedReportSchema(listing, key.claim), participantImplementations, maxJobs: config.maxJobs,
+      ...(config.negotiation === undefined ? {} : { negotiation: config.negotiation, negotiationApprover: approvers.talk, negotiationNode: { rpcUrl: connection.endpoint, fetchImpl: connection.fetchImpl } }),
       maxRecords: config.maxRecords, ...(maxStartsPerHour === undefined ? {} : { maxStartsPerHour }),
       ...(config.commitOnSignature === undefined ? {} : { commitOnSignature: config.commitOnSignature }),
       now, receiptFeeCeilings, newOrdersUntil, afterFinalize };

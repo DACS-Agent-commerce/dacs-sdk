@@ -42,6 +42,10 @@ const publicationValid=(key,declaration)=>Object.hasOwn(PUBLICATIONS,key)&&PUBLI
 function agreementBinding(projection){
   const content=projection?.content,binding=content?.data?.[1]?.metadata?.networkBinding;
   if(typeof content?.network!=='string'||typeof content.chainIdentity!=='string'||binding?.network!==content.network||binding.chainIdentity!==content.chainIdentity)return null;
+  return validTransportBinding(binding);
+}
+function validTransportBinding(binding){
+  if(!binding||typeof binding!=='object'||Array.isArray(binding))return null;
   const publications=Object.keys(binding).filter((key)=>!BINDING_CORE_KEYS.includes(key));
   const valid=BINDING_CORE_KEYS.every((key)=>Object.hasOwn(binding,key))&&publications.every((key)=>publicationValid(key,binding[key]))
     &&binding.source===DEVNET_AGREEMENT_SOURCE&&matches(IDENTIFIER,binding.bindingVersion)&&matches(NETWORK,binding.network)&&matches(HEX64,binding.chainIdentity)
@@ -77,6 +81,59 @@ async function freshPaymentReading(observePayment, projection, agreement, now) {
   finally { clearTimeout(timer); controller.abort(); }
 }
 
+// The next four functions serve a seller with price talks only.
+// Only an absent or fresh session can be treated as no purchase for a Vet write.
+// Retained evidence without its Agreement is indeterminate even after manual review.
+const holdProjection=(session)=>({jobId:session.jobId,seller:null,buyer:null,listingPin:null,sourceBinding:null,verifiedAgreementBinding:null,
+  agreementHash:session.agreementHash??null,amountOs:null,paymentObserved:null,paymentTxRef:null,prePaymentOpen:null});
+// The fixed proposal persists its profile and signing pointers before it saves the draft.
+const FRESH_SESSION_KEYS=new Set(['jobId','buyerBundle','buyerBundleHash','railPin','twoSidedProfile',
+  'agreementSignatureKey','agreementSignatureProposalHash','railPinSigned']);
+const isFreshSession=(session)=>Object.keys(session).every(key=>session[key]==null||FRESH_SESSION_KEYS.has(key)
+  ||(key==='stage'&&session.stage==='proposed')||(key==='settlementBound'&&session.settlementBound===false));
+
+async function rfqBinding(session,local,liveBinding,talkAllowed,verifyCommitment){
+  try{
+    const live=validTransportBinding(typeof liveBinding==='function'?liveBinding():null);
+    if(!live)return null;
+    if(session.commitment==null){
+      if(session.agreement!=null||local.chainIdentity!==live.chainIdentity||typeof talkAllowed!=='function'||talkAllowed(session.jobId)!==true)return null;
+    }else{
+      if(session.commitment.record?.pattern!=='rfq'||typeof verifyCommitment!=='function')return null;
+      const checked=await verifyCommitment(session);
+      if(checked?.valid!==true||checked.chainIdentity!==live.chainIdentity)return null;
+    }
+    return live;
+  }catch{return null;}
+}
+
+// The Agreement of an order of a seller with price talks, or `answer` when the records alone decide.
+async function talkAgreement(session,jobId,resolveLocalAgreement){
+  if(session===null)return{answer:null};
+  if(session?.jobId!==jobId)return{answer:holdProjection({jobId})};
+  const held={answer:holdProjection(session)};
+  const draft=session.proposal?.plan?.draft,pattern=session.commitment?.record?.pattern;
+  const fixed=session.agreementSignedProjection!=null||draft!=null||(session.agreement!=null&&session.agreement.derivedFromPattern!=='rfq')
+    ||(pattern!==undefined&&pattern!=='rfq');
+  const rfqMark=draft?.derivedFromPattern==='rfq'||session.agreement?.derivedFromPattern==='rfq'||pattern==='rfq';
+  if(fixed&&rfqMark)return held;
+  let local;
+  try{if(!fixed&&typeof resolveLocalAgreement==='function')local=await resolveLocalAgreement(jobId);}
+  catch{return held;}
+  if(local?.agreement?.derivedFromPattern!=='rfq'){
+    const agreement=session.agreement??draft;
+    if(rfqMark)return held;
+    return agreement?{agreement}:isFreshSession(session)?{answer:null}:held;
+  }
+  const {agreement}=local;
+  try{
+    const hash=contentHash(agreement);
+    if(agreement.jobId!==jobId||session.agreementHash!==hash||(local.agreementHash!==undefined&&local.agreementHash!==hash)
+      ||(session.agreement!=null&&contentHash(session.agreement)!==hash))return held;
+  }catch{return held;}
+  return{agreement,local};
+}
+
 // Seller source: the same purchase shape as the app source, from the seller's
 // own durable session. null: the seller has no record of this job (the vet
 // records are written before the proposal reaches it), including a session
@@ -94,11 +151,23 @@ async function freshPaymentReading(observePayment, projection, agreement, now) {
  * observePayment is not called: the seller stores the Agreement with its finalized commitment and accepts no payment
  * before that. sourceBinding and
  * the frozen verifiedAgreementBinding are both the retained signed Agreement CREATE's checked transport binding, or
- * both null (a draft, or no valid signed binding); without one, observePayment is not called and payment stays null. */
-export function sellerRecordsPurchaseResolver({sessionOf,buyerAccess,now,observePayment}){
+ * both null (a draft, or no valid signed binding); without one, observePayment is not called and payment stays null.
+ * A seller with price talks also passes their readers. A talked order requires the live binding on the chain of the
+ * authorized talk or verified commitment. Without that authority payment stays unknown. */
+export function sellerRecordsPurchaseResolver({sessionOf,buyerAccess,now,observePayment,resolveLocalAgreement,liveBinding,talkAllowed,verifyCommitment}){
+  // A seller of a fixed price passes no reader of a talk. Its orders take the path below exactly as before.
+  const talks=[resolveLocalAgreement,talkAllowed,verifyCommitment].some((reader)=>typeof reader==='function');
   return async(jobId)=>{
-    const session=sessionOf(jobId);
-    const agreement=session?.agreement??session?.proposal?.plan?.draft??null;
+    const session=sessionOf(jobId),draft=session?.proposal?.plan?.draft;
+    const paymentMarked=session?.payment!=null||session?.paymentWork!=null||session?.nativeEvidenceWork!=null
+      ||(session?.settlementBound??false)!==false||session?.settlementCredit!=null;
+    // A session that names a price talk is read as one even without those readers, and so is a payment mark with no Agreement,
+    // draft or commitment beside it. Any other session without the readers belongs to a fixed price.
+    const named=session?.agreement?.derivedFromPattern==='rfq'||draft?.derivedFromPattern==='rfq'||session?.commitment?.record?.pattern==='rfq'
+      ||(paymentMarked&&[session.agreement,draft,session.commitment,session.agreementSignedProjection].every((saved)=>saved==null));
+    const talk=talks||named?await talkAgreement(session,jobId,resolveLocalAgreement):null;
+    if(talk&&Object.hasOwn(talk,'answer'))return talk.answer;
+    const agreement=talk?talk.agreement:session?.agreement??session?.proposal?.plan?.draft??null;
     if(!agreement)return null;
     const party=(role)=>agreement?.parties?.find((entry)=>entry.role===role)?.primaryClaim??null;
     const presented=session.buyerBundle?.presentedBy,buyer=party('buyer');
@@ -113,7 +182,7 @@ export function sellerRecordsPurchaseResolver({sessionOf,buyerAccess,now,observe
     if(outside&&typeof access.assertSellerWallet!=='function')return false;
     if(outside)try{access.assertSellerWallet(buyerAddress,jobId);}catch(error){if(error?.code==='buyer_access_closed')return false;throw error;}
     const ref=agreement?.listingRef,price=agreement?.terms?.price,amount=price?.currency==='DEM'?demOs(price.amount):null;
-    const binding=agreementBinding(session.agreementSignedProjection);
+    const binding=talk?.local?await rfqBinding(session,talk.local,liveBinding,talkAllowed,verifyCommitment):agreementBinding(session.agreementSignedProjection);
     const projection={jobId:session.jobId,seller:party('seller'),buyer,listingPin:ref?{listingId:ref.listingId,version:ref.version,contentHash:ref.contentHash}:null,
       sourceBinding:binding===null?null:structuredClone(binding),verifiedAgreementBinding:binding===null?null:deepFreeze(structuredClone(binding)),
       agreementHash:session.agreementHash??null,amountOs:amount===null?null:amount.toString(),paymentObserved:null,paymentTxRef:null,prePaymentOpen:null};
@@ -121,7 +190,9 @@ export function sellerRecordsPurchaseResolver({sessionOf,buyerAccess,now,observe
     if(binding===null)return projection;
     // The agent stores the Agreement only with its finalized commitment and accepts no payment before then, so a session
     // with neither has authoritatively no payment. A commitment without its Agreement is not that state: it stays null.
-    if((session.agreement??null)===null&&(session.commitment??null)===null&&typeof projection.agreementHash==='string')
+    // For a seller with price talks a saved payment mark also leaves it unknown.
+    const paymentMark=talk&&paymentMarked;
+    if((session.agreement??null)===null&&(session.commitment??null)===null&&typeof projection.agreementHash==='string'&&!paymentMark)
       return Object.assign(projection,{paymentObserved:false});
     const payment=await freshPaymentReading(observePayment,projection,session.agreement,now);
     if(outside&&payment?.observed===false)return false;

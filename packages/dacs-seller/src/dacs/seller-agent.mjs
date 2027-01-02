@@ -57,6 +57,7 @@ import { readRetainedBounded, readFailureCode } from './bounded-reads.mjs';
 import { isOrchestratorVetMode, listingRevocationProblem, sessionAdmissionConfig, sessionAdmissionProblem, readAdmissionCapability, sellerBundleProblem, sellerRecordVerifier, vetAnchorReceiptProblem, vetRecordProblem, SELLER_PROFILE, twoSidedProfile } from './session-admission.mjs';
 import { anchorWriteMessage, fixtureRef, signAnchorWrite, verifyFixtureRecord, writeFixtureAnchor, fixtureTxRef, canonicalSignature } from './fixture-anchors.mjs';
 import { createSellerDurableState } from './seller-durable-state.mjs';
+import { createRangeRecord } from './seller-range-record.mjs';
 import { agentEffectOperation, createAgentEffectSigner } from './agent-effect-signer.mjs';
 import { COSIGNATURE_ANSWER, createCosignatureAnswer } from './cosignature-answer.mjs';
 import { effectBoundaryBinding } from './effect-boundary.mjs';
@@ -80,6 +81,8 @@ import { canContinueCreate, continueJobCreate, continuingPayment } from '../devn
 import { DELIVERY_READS_DIFFER, PAYMENT_REVIEW_CODES, PAYMENTS_TO_CHECK_DIRECTORY, recordPaymentToCheck, removePaymentsToCheck } from './payments-to-check.mjs';
 import paymentReviewCodes from './payment-evidence-review-codes.mjs';
 import { paymentEvidenceProblem, saveAnchorError } from './payment-evidence-retry.mjs';
+import { publicDeliveryProblem } from './negotiation/private-delivery.mjs';
+import { createRangePaymentCheck, isRangeOrder } from './negotiation/range-payment.mjs';
 import { sellerDiagnostic, writeDiagnosticLine } from '../seller-diagnostics.mjs';
 import { assertNewText } from '../util/combining.mjs';
 import { printable } from '../util/printable.mjs';
@@ -369,7 +372,7 @@ const CHALLENGE_LEDGER_METHODS = Object.freeze(['retained', 'jobBinding']);
 export async function createSellerAgent(options) {
   // Before the options are read, so a call without any is refused by the guard too.
   assertKitOperationAdmitted('createSellerAgent');
-  let { effectSigner, integritySigner, readOnlyAnswerSigner, effectBoundary, listing, anchors, observeDemosTransfer, afterPaymentObservation = null, now = () => Date.now(), durableDirectory, agreementAnchor = null, nativePaymentEvidence = null, demDeliveryContext = null, nativeDemDelivery = null, nativeArtifactAnchor = null, deliverableProducer = null, deliverySchemaVerifier = null, maxJobs = DEFAULT_SELLER_MAX_JOBS, jobSlotReleased, deliveryEvidenceEnabled = false, buyerAccess = null, readIssued = null, vetMode: vetModeOption, commitOnSignature = false, signatureBuyer = null, signatureCommitmentReady = null, contextRequest = null, closedBootstrapGate = null, railAuthority = null, sessionAdmission = null, challengeLedger = null, reconcilePaymentEvidence = null, resumeDeliverableCreate = null, simulatedFixture = false, receiptFeeCeilings = null, twoSided: hostChecks = null, purchaseProfile = null, recordWait = null } = options;
+  let { effectSigner, integritySigner, readOnlyAnswerSigner, effectBoundary, listing, anchors, observeDemosTransfer, afterPaymentObservation = null, now = () => Date.now(), durableDirectory, agreementAnchor = null, nativePaymentEvidence = null, demDeliveryContext = null, nativeDemDelivery = null, nativeArtifactAnchor = null, deliverableProducer = null, deliverySchemaVerifier = null, maxJobs = DEFAULT_SELLER_MAX_JOBS, jobSlotReleased, deliveryEvidenceEnabled = false, buyerAccess = null, readIssued = null, vetMode: vetModeOption, commitOnSignature = false, signatureBuyer = null, signatureCommitmentReady = null, contextRequest = null, closedBootstrapGate = null, railAuthority = null, sessionAdmission = null, challengeLedger = null, reconcilePaymentEvidence = null, resumeDeliverableCreate = null, simulatedFixture = false, receiptFeeCeilings = null, twoSided: hostChecks = null, purchaseProfile = null, recordWait = null, negotiationMode, rangePayment = null, privateDeal = null } = options;
   const network = rememberNetwork();
   if (!Number.isSafeInteger(maxJobs) || maxJobs < 1) throw new TypeError('maxJobs must be a positive safe integer');
   commitOnSignature = commitOnSignatureConfig(commitOnSignature);
@@ -393,7 +396,8 @@ export async function createSellerAgent(options) {
   if (contextRequest !== null && typeof contextRequest !== 'function') throw new Error('contextRequest must be a function');
   if (closedBootstrapGate !== null && typeof closedBootstrapGate !== 'function') throw new TypeError('closedBootstrapGate must be a function or null');
   const admittedContextRequest = (input) => { try { return contextRequest?.(input) === true; } catch { return false; } };
-  const support = protocolSupport(listing);
+  const resolvePrivateDeal = () => (typeof privateDeal === 'function' ? privateDeal() : privateDeal);
+  const support = protocolSupport(listing, negotiationMode);
   if (!support.supported) throw new Error(`unsupported Listing: ${support.reasons.join('; ')}`);
   const access=operatorBuyerAccessConfig(buyerAccess);
   const assertBuyer=(buyer,jobId,{proposal=false}={})=>{
@@ -977,9 +981,12 @@ export async function createSellerAgent(options) {
   // stops any later send of that CREATE. The request's expiry is asked with it,
   // except for an accepted payment, which its age never stops.
   const transportAuthority = new AsyncLocalStorage();
+  // What a talked price needs besides the checks of a fixed price. It has no Agreement anchor of its own, so this stands in the place of that readback.
+  const rangeCheck = createRangePaymentCheck({ seller: claim, listingPin: pin, ports: rangePayment, error: detail => new SellerAgentError('payment_readback_required', detail, 503) });
+  const assertRangeHeld = (jobId) => { const session = sessions.get(jobId); if (session?.nativeEvidenceWork && isRangeOrder(session)) rangeCheck.current(session); };
   const heldFor = (jobId) => {
     const transport = transportAuthority.getStore();
-    return () => { network.assertWrite(); transport?.check(); assertSettlementCredit(jobId); return durable ? durable.assertHeld(jobId) : true; };
+    return () => { network.assertWrite(); transport?.check(); assertSettlementCredit(jobId); assertRangeHeld(jobId); return durable ? durable.assertHeld(jobId) : true; };
   };
   // The pass of a job's native CREATE: heldFor's predicates and the lane's retained revision (`revisionOf` the job's current
   // session must still give `expected`), asked last before the CREATE is signed and before each transmission.
@@ -1251,6 +1258,28 @@ export async function createSellerAgent(options) {
     return profile;
   }
 
+  // The first session of a talk's deal, after the same checks a proposal passes. It holds no Agreement of its own yet. As with a
+  // fixed price it keeps the approved profile and the block from which its payment is proven. That block is before the commitment.
+  async function startRangeSession({ jobId, buyerBundle, buyerBundleHash }) {
+    assertVetContext();
+    assertSessionAdmission();
+    const railPin = nativeProfile ? rail.pin() : undefined;
+    assertRailPin(railPin, 'new');
+    if (!isIdentityBundle(buyerBundle) || identityBundleHash(buyerBundle) !== buyerBundleHash) throw new SellerAgentError('buyer_bundle_invalid', 'buyer IdentityBundle is not normative');
+    assertBuyer(buyerBundle.presentedBy, jobId, { proposal: true });
+    authenticateBuyerBundle(buyerBundle, twoSidedOrder(jobId));
+    const profile = nativeProfile ? await assertAcceptedPresentation(jobId, buyerBundle, buyerBundleHash) : undefined;
+    const marks = twoSidedOrder(jobId) && hostChecks ? { twoSidedProfile: profile === undefined ? true : sha256Hex(canonicalize(profile)),
+      proofStart: hostChecks().commitmentStart(jobId, buyerBundleHash) } : {};
+    return { jobId, buyerBundle: structuredClone(buyerBundle), buyerBundleHash, proposal: null, stage: 'proposed', ...(railPin ? { railPin } : {}), ...marks };
+  }
+  // Only a range seller has this record. The paths of a fixed price refuse a session that holds it.
+  const rangeRecord = negotiationMode === 'rfq' && durable ? createRangeRecord({ seller: claim, listingPin: pin, vetted: nativeProfile, start: startRangeSession,
+    load: (jobId) => sessionView(durable.loadSession(jobId)),
+    withJob: (jobId, work) => durable.withJob(jobId, async (saved) => { requireOpen(); sessions.delete(jobId); await restore(saved); return work(sessions.get(jobId) ?? null); }),
+    save: (session) => { requireOpen(); persist(session); sessions.set(session.jobId, session); } }) : {};
+  const assertNotRange = (session) => { if (session?.rangeDeal) throw new SellerAgentError('not_agreed', 'the Agreement of a talk is not handled on this path', 409); };
+
   // ---- DACS-3: proposal -> seller contribution ----
   async function receiveProposal({ proposal, transportIdentity, buyerIdentityBundle },{transport}={}) {
     requireOpen();
@@ -1262,6 +1291,7 @@ export async function createSellerAgent(options) {
     assertVetContext();
     assertSessionAdmission();
     const existing = sessions.get(jobId);
+    assertNotRange(existing);
     // A retained context of another mode is never continued, replay of a signed proposal included; the session is kept.
     const modeProblem = existing && retainedVetModeProblem(existing);
     if (modeProblem) return { disposition: 'rejected', stage: 'context', reason: `VET_RECORD_UNVERIFIED: ${modeProblem}` };
@@ -1390,7 +1420,7 @@ export async function createSellerAgent(options) {
           if (!priorAdmission) session.proposalAdmission = { proposalHash: proposal.proposalHash, observedAt, admitted, generatedAt };
           if (deliveryContext) {
             const retained = session.demDeliveryContext;
-            const resolved = retained ?? await resolveDemDeliverySellerContext(deliveryContext, { jobId, listing, buyerBundle: session.buyerBundle, generatedAt });
+            const resolved = retained ?? await resolveDemDeliverySellerContext(deliveryContext, { jobId, listing, buyerBundle: session.buyerBundle, generatedAt, privateDeal: resolvePrivateDeal() });
             if (resolved.disposition !== 'present') return { disposition: resolved.disposition, reason: resolved.reason };
             if (retained && (retained.input.generatedAt !== generatedAt || retained.input.jobId !== jobId)) return { disposition: 'rejected', reason: 'retained DEM delivery Agreement context differs' };
             // A context reference over the not-performed marker names no Vet record.
@@ -1927,7 +1957,9 @@ export async function createSellerAgent(options) {
   // that is already retained and holds (readback required) before adopting one.
   // It implies `readbackOnly`. `checkReport: false` is a payment's own readback: its delivery checks the report itself and tells the buyer and the operator why.
   async function commit({ jobId, signedProjection }, { readbackOnly = false, signatureAgreement, adopt = false, noLocalWrites = false, checkReport = true, pending = false, saveCommit = persist } = {}) {
+    if (readbackOnly && !checkReport && isRangeOrder(sessionFor(jobId))) return readbackRange(sessionFor(jobId));
     const session = sessionFor(jobId);
+    assertNotRange(session);
     assertBuyer(session.buyerBundle.presentedBy,jobId);
     assertRailPin(session.railPin, 'in-flight');
     if(nativeProfile)settlementOperations.commit();
@@ -2312,12 +2344,20 @@ export async function createSellerAgent(options) {
     return { ref: fixtureRef(logicalAddress, contentHash(artifact)), receipt };
   }
 
+  // The payment's own readback of a talked price's commitment.
+  async function readbackRange(session) {
+    assertBuyer(session.buyerBundle.presentedBy, session.jobId);
+    assertRailPin(session.railPin, 'in-flight');
+    await rangeCheck.verified(session);
+  }
   const signEvidence = async (jobId, unsigned) => {
-    if (!twoSidedOrder(jobId)) return signComponentArtifact(unsigned, ARTIFACT_SEPARATORS.SettlementEvidence, { algorithm: 'ed25519', signer: claim, sign: bytes => sign(bytes, { jobId, resumesAfterStop: true }) });
+    // Asked before the pass and again directly before the signer.
+    const asked = { jobId, resumesAfterStop: true, ...(isRangeOrder(sessions.get(jobId)) ? { recheck: () => rangeCheck.current(sessions.get(jobId)) } : {}) };
+    if (!twoSidedOrder(jobId)) return signComponentArtifact(unsigned, ARTIFACT_SEPARATORS.SettlementEvidence, { algorithm: 'ed25519', signer: claim, sign: bytes => sign(bytes, asked) });
     const signature = { algorithm: 'ed25519', signer: claim, value: PLACEHOLDER_SIGNATURE_VALUE };
     const input = signingBytesFor(unsigned, 'SettlementEvidence', draft => isSettlementEvidence({ ...draft, signature }));
     if (!input.ok) throw new SellerAgentError('evidence_invalid', `the settlement evidence cannot be signed (${input.error.code})`, 500);
-    const value = Buffer.from(await sign(input.value.bytes, { jobId, resumesAfterStop: true })).toString('base64url');
+    const value = Buffer.from(await sign(input.value.bytes, asked)).toString('base64url');
     return { ...input.value.record, signature: { ...signature, value } };
   };
 
@@ -2350,6 +2390,11 @@ export async function createSellerAgent(options) {
       if (jobId !== paymentJobId || !session?.commitment) return { disposition: 'rejected', reason: 'no finalized commitment for this job' };
       const railed = pinnedRail(jobId);
       if (railed.disposition !== 'verified') return { disposition: railed.disposition, reason: railed.reason };
+      // Each proof of a talked price, the last one before the send included, reads the Agreement both signed.
+      if (isRangeOrder(session)) {
+        try { await rangeCheck.verified(session); } catch { return { disposition: 'indeterminate', reason: 'talk-readback-required' }; }
+        if (deliveryContext && !await keepRangeContext(session)) return { disposition: 'indeterminate', reason: 'talk-context-required' };
+      }
       const c = session.commitment;
       return {
         disposition: 'verified',
@@ -2417,7 +2462,12 @@ export async function createSellerAgent(options) {
     let stored; try { stored = JSON.parse(outcome.text); } catch { /* not the retained answer */ }
     // An ordinary answer is replayed only with the receipt this seller declares for the retained Agreement now; an early one has none.
     const receipt = COMMITMENT_ANSWER_STATUS[path] === 'committed' ? committedReceipt(session.agreement) : {};
-    if (stored?.status !== COMMITMENT_ANSWER_STATUS[path] || stored.address !== logicalAddress ||
+    if (session.rangeDeal) {
+      // The answer of a talk names no status or address: it is the commitment, that commitment's receipt and the seller's receipt.
+      const { commitment, receipt: anchored, sellerReceipt } = stored ?? {};
+      if (canonicalize({ commitment, receipt: anchored, agreementHash: sellerReceipt?.agreementHash }) !==
+          canonicalize({ commitment: retained, receipt: retained?.anchorReceipt, agreementHash: session.agreementHash })) throw sourceUnavailable('changed');
+    } else if (stored?.status !== COMMITMENT_ANSWER_STATUS[path] || stored.address !== logicalAddress ||
         (retained && (retained.logicalAddress !== logicalAddress || retained.agreementHash !== session.agreementHash)) ||
         canonicalize(Object.hasOwn(stored, 'sellerReceipt') ? { sellerReceipt: stored.sellerReceipt } : {}) !== canonicalize(receipt)) throw sourceUnavailable('changed');
     await authenticateCommitmentSource(session, retained);
@@ -2621,7 +2671,7 @@ export async function createSellerAgent(options) {
   function nativeDeliveryBinding(session, report, fulfilmentId) {
     const terms = agreementTerms(session.agreement);
     return { version:'1',profile:'dacs-native-delivery-publication/v1',jobId:session.jobId,
-      phase:'deliver-storage-program',phaseIndex:protocolSupport(listing).phases.delivery,listing:structuredClone(pin),
+      phase:'deliver-storage-program',phaseIndex:protocolSupport(listing, negotiationMode).phases.delivery,listing:structuredClone(pin),
       agreementHash:contentHash(session.agreement),fulfilmentId,purchaseAmount:{amount:terms.price.amount,currency:terms.price.currency},
       payloadHash:sha256Hex(canonicalize(report)) };
   }
@@ -2771,7 +2821,7 @@ export async function createSellerAgent(options) {
       persist(session);
     }
     const request = { agreementRef: agreement.ref, agreementHash: agreement.contentHash, commitmentRef: agreement.commitment.ref,
-      deliveryPhaseIndex: protocolSupport(listing).phases.delivery, paymentPermitId: work.intake.permitId };
+      deliveryPhaseIndex: protocolSupport(listing, negotiationMode).phases.delivery, paymentPermitId: work.intake.permitId };
     // A continuation holds the same fulfilment revision and the lease as read here. A later heartbeat never extends it.
     const resumeWithheldDeliverable = async (fulfilmentId, fence, read) => {
       if (!read && (!unusedResumeFor(PAYMENT_PATHS) || !(await withheldKind(session.jobId, 'Deliverable')))) return null;
@@ -2816,7 +2866,7 @@ export async function createSellerAgent(options) {
       resolveAgreement: async (ref) => ref === agreement.ref ? { status: 'verified', value: structuredClone(agreement) } : { status: 'rejected', reason: 'another Agreement was requested' },
       resolveListing: async (requestedPin) => canonicalize(requestedPin) === canonicalize(pin) ? { status: 'verified', value: structuredClone(signedListing) } : { status: 'rejected', reason: 'another Listing was requested' },
       prepareDelivery: async ({ jobId, phaseIndex, phase, logicalAddress }) => {
-        if (jobId !== session.jobId || phaseIndex !== protocolSupport(listing).phases.delivery || phase !== 'deliver-storage-program' || logicalAddress !== deliverableAddress(session.jobId)) {
+        if (jobId !== session.jobId || phaseIndex !== protocolSupport(listing, negotiationMode).phases.delivery || phase !== 'deliver-storage-program' || logicalAddress !== deliverableAddress(session.jobId)) {
           return { status: 'rejected', reason: 'delivery preparation scope differs' };
         }
         const report = currentReport();
@@ -2916,7 +2966,7 @@ export async function createSellerAgent(options) {
         return answer;
       },
       resolveDelivery: async ({ logicalAddress, jobId, phaseIndex, phase }) => {
-        if (logicalAddress !== deliverableAddress(session.jobId) || jobId !== session.jobId || phaseIndex !== protocolSupport(listing).phases.delivery || phase !== 'deliver-storage-program') {
+        if (logicalAddress !== deliverableAddress(session.jobId) || jobId !== session.jobId || phaseIndex !== protocolSupport(listing, negotiationMode).phases.delivery || phase !== 'deliver-storage-program') {
           return { status: 'rejected', reason: 'delivery read scope differs' };
         }
         const fulfilmentId = session.deliveryAdapter?.fulfilmentId;
@@ -3174,10 +3224,39 @@ export async function createSellerAgent(options) {
     return state;
   }
 
+  // The Vet context of a talked price's job, which no fixed-price proposal saved. The payment check and the delivery both need the
+  // two identity bundles of the Agreement in it. Answers whether the session holds it.
+  async function keepRangeContext(session) {
+    if (session.demDeliveryContext) return true;
+    const context = await resolveDemDeliverySellerContext(deliveryContext, { jobId: session.jobId, listing, buyerBundle: session.buyerBundle, privateDeal: resolvePrivateDeal() });
+    if (context.disposition !== 'present') return false;
+    const { buyer, seller } = context.input;
+    Object.assign(session, structuredClone({ demDeliveryContext: context, sellerBundle: seller.identityBundle,
+      vetCheckpoint: { buyer: buyer.vetRecordRef, seller: seller.vetRecordRef } }));
+    persist(session);
+    return true;
+  }
+
+  // What the delivery of a talked price needs beyond an ordinary one: the Agreement both signed as the saved talk gives it, its Vet
+  // context, and a report with nothing of the talk or its price. Answers null or why it waits.
+  async function rangeDeliveryHold(session, work) {
+    const { jobId, agreementHash, agreement } = session, deal = resolvePrivateDeal();
+    const found = await Promise.resolve(deal?.resolve?.(jobId, agreementHash)).catch(() => null);
+    if (found?.ok !== true || canonicalize(found.value.agreement) !== canonicalize(agreement)) return 'range_agreement_unavailable';
+    if (!await keepRangeContext(session)) return 'range_context_unavailable';
+    let report;
+    try { report = deliveryReports(session, work).currentReport(); } catch { return 'range_report_unavailable'; }
+    return publicDeliveryProblem(report, { rfqSession: found.value.rfqSession, agreement }) ? 'range_report_shows_the_talk' : null;
+  }
+
   async function advanceAuthenticatedNativeDelivery(session, work, read, deliveryRead) {
     if (twoSidedOrder(session.jobId)) await allowWork(session, 'send-saved-bytes-again');
     if (!deliveryContext) return nativeEvidenceResponse(work, 'held-missing-consumed-v2-fulfilment-and-Vet-audit');
     if (nativeDelivery && await unresolvedDelivery(session, work, session.deliveryHold?.result)) paymentWarning(session, work, 'delivery_unresolved');
+    if (isRangeOrder(session) && !session.deliveryReady) {
+      const reason = await rangeDeliveryHold(session, work);
+      if (reason) return nativeEvidenceResponse(work, { status: 'held', reason });
+    }
     if (nativeDelivery && session.deliveryReady) return readPersistedNativeDelivery(session, work, read, deliveryRead);
     const recheck = paymentRecheck(session, work);
     const waiting = () => heldNativeEvidence(work, { disposition: 'indeterminate', reason: 'payment_readback_required' });
@@ -3593,7 +3672,7 @@ export async function createSellerAgent(options) {
       return answer;
     };
     try {
-      const status = await getDeliveryFinalisationStatus(fulfilmentStore, jobId, protocolSupport(listing).phases.delivery);
+      const status = await getDeliveryFinalisationStatus(fulfilmentStore, jobId, protocolSupport(listing, negotiationMode).phases.delivery);
       if (status.milestone !== 'delivery-ready') return held('the SDK delivery checkpoint is unavailable');
       const copy = structuredClone(session);
       savedScopes.set(copy, savedScopes.get(session));
@@ -3739,7 +3818,7 @@ export async function createSellerAgent(options) {
         walletJournal:walletJournal.journalId,journalVersion:1, anchorAttempts:0, anchorOutcome:'not-sent',
         evidenceSignRecord:1, // From here on `evidenceSigning` keeps that the wallet was asked to sign this evidence's CREATE.
         reportDraft: null,
-        deliveryFirst: twoSidedOrder(session.jobId), deliveryEvidenceRequired: deliveryEvidenceEnabled, deliveryEvidenceRecord:1 }; // From here on the session keeps each delivery evidence signature (signDeliveryEvidence).
+        deliveryFirst: twoSidedOrder(session.jobId) && !isRangeOrder(session), deliveryEvidenceRequired: deliveryEvidenceEnabled, deliveryEvidenceRecord:1 }; // From here on the session keeps each delivery evidence signature (signDeliveryEvidence).
       if (work.deliveryFirst) recordPaymentPhase(session, work, null);
       session.stage = 'native-payment-evidence-held'; persist(session);
       return { work };
@@ -3825,7 +3904,7 @@ export async function createSellerAgent(options) {
 
   async function advanceNativePayment({ session, jobId, txHash, payerPayingKey, requestedEvidence, late }) {
     if (!nativeEvidence || requestedEvidence !== NATIVE_PAYMENT_EVIDENCE) throw new SellerAgentError('native_evidence_held', 'the explicit native evidence capability/terms are absent');
-    if (!session.commitment || !session.agreementAnchor) throw new SellerAgentError('not_committed', 'native Agreement and seller commitment must be retained');
+    if (!session.commitment || !(session.agreementAnchor || session.agreement?.derivedFromPattern === 'rfq')) throw new SellerAgentError('not_committed', 'native Agreement and seller commitment must be retained');
     const hash = paymentTxHash(txHash);
     let work = session.nativeEvidenceWork, paymentRead, deliveryRead;
     if (work) {
@@ -3854,7 +3933,9 @@ export async function createSellerAgent(options) {
         } else await commit({ jobId }, { readbackOnly: true, checkReport: false });
       }
       catch (error) {
-        if (error instanceof SellerAgentError && !RETAINED_READBACK_FAILURES.has(error.code)) throw error;
+        // The commitment readback of a talked price (rangeCheck) fails with the payment's own code.
+        const talkReadback = error?.code === 'payment_readback_required' && isRangeOrder(session);
+        if (error instanceof SellerAgentError && !RETAINED_READBACK_FAILURES.has(error.code) && !talkReadback) throw error;
         return heldNativeEvidence(work, { disposition: 'indeterminate', reason: `seller-commitment-readback-unavailable: ${String(error?.message ?? error).slice(0, 200)}`,
           code: typeof error?.code === 'string' ? error.code : 'unclassified' });
       }
@@ -3966,7 +4047,7 @@ export async function createSellerAgent(options) {
       read=await reduceNativeEvidenceWork(session,work,request);
     }
     // A two-sided order whose record may have been sent looks again within this claim. The seller's own pass over all orders never waits.
-    if (recordWait && work.deliveryFirst && twoSidedOrder(session.jobId) && !ownFinish.getStore() && !work.nativeReceipt && ['sent', 'unknown'].includes(work.anchorOutcome)) {
+    if (recordWait && (work.deliveryFirst || isRangeOrder(session)) && twoSidedOrder(session.jobId) && !ownFinish.getStore() && !work.nativeReceipt && ['sent', 'unknown'].includes(work.anchorOutcome)) {
       read = await watchPaymentRecord({ ...recordWait, first: read, held: heldFor(session.jobId), readBack: () => reduceNativeEvidenceWork(session, work, request) });
     }
     if(read.disposition==='absent')read={...read,disposition:'indeterminate',reason:'native-payment-evidence-not-read-back'};
@@ -4028,7 +4109,9 @@ export async function createSellerAgent(options) {
   async function recoverTransport({ request, body, rawBody, readOnly, transport, ownRun = false }) {
     const same = (a, b) => canonicalize(a) === canonicalize(b);
     const proposal = request.path === '/dacs/v1/agreements/proposals', session = sessions.get(request.jobId) ?? null;
-    const identity = proposal ? body.transportIdentity : session?.transportIdentity;
+    // A talk's order had no proposal on this wire. Its parties and Agreement are those of its own saved record.
+    const identity = proposal ? body.transportIdentity : session?.rangeDeal?.adopted
+      ? { seller: claim, buyer: session.buyerBundle.presentedBy, agreementHash: session.rangeDeal.agreementHash } : session?.transportIdentity;
     // The body is the admitted one; the exact bytes it was admitted from are bound to the request by their hash.
     if (request.method !== 'POST' || request.seller !== claim || !same(request.listingPin, pin) || sha256Hex(rawBody) !== request.bodyHash ||
         request.jobId !== (body.transportIdentity?.jobId ?? body.jobId) || identity?.seller !== claim || request.buyer !== identity?.buyer || request.agreementHash !== identity?.agreementHash ||
@@ -4306,7 +4389,7 @@ export async function createSellerAgent(options) {
       .map(session => structuredClone(session.latePaymentReport)),
     submitLatePayment: gated('submitLatePayment', recoveryCall(latePayment, (session, _, { startReport }) => {
       // Take the hold under the job lock, before even the reads that restore the session.
-      if (nativeProfile && session?.commitment && session.agreementAnchor) startReport?.();
+      if (nativeProfile && session?.commitment && (session.agreementAnchor || isRangeOrder(session))) startReport?.();
     })),
     withPaymentResume,
     retainedPaymentCreate,
@@ -4314,9 +4397,10 @@ export async function createSellerAgent(options) {
     bundleRequest: gated('bundleRequest', recoveryCall(bundleRequest)),
     countersign: gated('countersign', recoveryCall(countersign)),
     confirmBuyerCopy: gated('confirmBuyerCopy', recoveryCall(confirmBuyerCopy)),
+    ...rangeRecord,
     transportAgreementOf: (jobId) => {
       const session = sessionView(durable?.loadSession(jobId) ?? sessions.get(jobId));
-      return structuredClone(session?.agreement ?? session?.proposal?.plan?.draft ?? null);
+      return structuredClone(session?.agreement ?? session?.rangeDeal?.agreement ?? session?.proposal?.plan?.draft ?? null);
     },
     /**
      * The job's durable commitment and Agreement as JSON texts, `{ commitmentText, agreementText }`, or null when either is not
@@ -4392,7 +4476,7 @@ export async function createSellerAgent(options) {
     // Whether this seller recorded a payment for the job, finished or not. The host's restart cleanup leaves such a job's
     // session and allocation open until its payments operation has a completed answer. Synchronous and read only.
     holdsRecordedPayment: (jobId) => recordedPayment(jobId),
-    paymentInfo,
+    paymentInfo, readPayment, assertListingNotRevoked, profileGate: gate,
     async refuseHeldJob(jobId) {
       if (!twoSidedOrder(jobId)) return;
       let buyer;
@@ -4418,7 +4502,7 @@ export async function createSellerAgent(options) {
     // answers undefined, so a caller can tell it from none. After the deadline a payment made late is refused. Synchronous and read only; nothing is verified.
     retainedAgreementDeadline: (jobId) => {
       const session = durable?.loadSession(jobId) ?? sessions.get(jobId);
-      const agreement = session?.agreement ?? session?.proposal?.plan?.draft;
+      const agreement = session?.agreement ?? session?.rangeDeal?.agreement ?? session?.proposal?.plan?.draft;
       return agreement ? agreement.terms?.deadline ?? undefined : null;
     },
     /**

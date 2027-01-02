@@ -9,6 +9,13 @@ export const PROFILE_FILE_HINT = 'This installation is damaged. Reinstall the sa
  * `canonical` (origins only) gives the spelling that would have been accepted.
  */
 export class SellerConfigError extends TypeError {
+  static bandReason(code, field) {
+    if (field !== 'listing.band' && !field.startsWith('listing.band.')) return undefined;
+    if (code === 'talk-too-long') return 'This price talk could take longer than a purchase may last. Use fewer turns, a shorter time per turn or a longer delivery time.';
+    if (code === 'seller_config_invalid') return 'Give either priceDem or one complete band.';
+    return undefined;
+  }
+
   constructor(code, field, cause, canonical) {
     super(`${code}{${field}}`, cause === undefined ? undefined : { cause });
     if (code === 'seller_config_invalid' && field === 'listing.deadlineSecAfterCommit') {
