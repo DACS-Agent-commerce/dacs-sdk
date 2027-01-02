@@ -64,21 +64,44 @@ const answerTo = (packet: RfqLifecyclePacket<NegotiationSignature>) => {
   const stop = packet.kind === "turn" && Buffer.from(packet.message, "base64url").includes('"type":"abort"');
   if (stop && work.stopRefused) return { disposition: "rejected" as const, reason: "a price was agreed" };
   if (packet.kind !== "turn" && work.agreementAnswer) return { disposition: work.agreementAnswer, reason: "no receipt" };
-  return work.silent
+  return work.silent || (work.loseTurns && packet.kind === "turn")
     ? { disposition: "indeterminate" as const, reason: "no answer" }
-    : { disposition: "acknowledged" as const };
+    : packet.kind === "turn" ? verify(packet.packetId) : { disposition: "acknowledged" as const };
 };
+const times = (name: string) => new Map(lines(name).map((line) => JSON.parse(line) as [string, number]));
+const submitted = times("submitted");
+const proofs = times("proofs");
+function stamp(name: string, id: string, savedTimes: Map<string, number>) {
+  if (!savedTimes.has(id)) {
+    appendFileSync(file(name), JSON.stringify([id, work.now]) + "\n");
+    savedTimes.set(id, work.now);
+    step(name);
+  }
+  return savedTimes.get(id)!;
+}
+
+function verify(id: string) {
+  return { disposition: "acknowledged" as const, verifiedAt: stamp("proofs", id, proofs) };
+}
+
 const client = createDurableRfqLifecycleClient<NegotiationSignature>({
   role: work.role,
   store,
+  numberFloor: () => 0,
+  firstArrival: () => work.now,
+  firstSubmitted: (id) => submitted.get(id) ?? null,
+  mayConfirmReply: () => true,
   transport: {
     async publish(packet) {
+      if (packet.kind === "turn") stamp("submitted", packet.packetId, submitted);
       appendFileSync(file("sent"), `${JSON.stringify(packet)}\n`);
       step("send");
       if (work.receipt) return { disposition: work.receipt, reason: "delivery unknown" };
       return answerTo(packet);
     },
     async reconcile(packet) {
+      // The loss scenario models a transport that can prove the turn never arrived.
+      if (work.loseTurns && packet.kind === "turn") return { disposition: "absent" };
       const arrived = lines("sent").some((line) => (JSON.parse(line) as { packetId: string }).packetId === packet.packetId);
       return arrived ? answerTo(packet) : { disposition: "absent" };
     },
@@ -111,9 +134,12 @@ const client = createDurableRfqLifecycleClient<NegotiationSignature>({
 });
 
 const { jobId } = work.input;
-let refusal: ChildAnswer["refusal"];
 let proposalStatus: string | undefined;
+let refusal: ChildAnswer["refusal"];
 await client.open(work.input);
+for (const [id, verifiedAt] of proofs) {
+  await client.applySavedProof!(jobId, id, { disposition: "acknowledged", verifiedAt });
+}
 await client.resumeOutbox(jobId);
 for (const move of work.moves) {
   const status = await client.getStatus(jobId);
@@ -149,9 +175,9 @@ const answer: ChildAnswer = {
   ...(session.agreed === undefined ? {} : { agreed: session.agreed.amount }),
   numbers: transcript.map(({ sequence }) => sequence),
   signatures: agreement?.finalized?.signatures.length ?? 0,
-  ...(refusal && { refusal }),
   ...(proposalStatus && { proposalStatus }),
   ...(work.receipt && { delivery: { state: status.record.outbox[0]!.state } }),
+  ...(refusal && { refusal }),
   ...(session.terminalReason && { terminalReason: session.terminalReason }),
   ...(status.record.failure && { failureReason: status.record.failure.reason }),
   ...(agreementProposal === undefined ? {} : { arrivedAt: agreementProposal.arrivedAt }),

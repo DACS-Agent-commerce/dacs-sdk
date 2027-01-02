@@ -99,6 +99,11 @@ describe("the buyer's continuation capability", { timeout: 60_000 }, () => {
     }
   });
 
+  it("CAP without talks a capability is minted for the context and stage routes only, never for a talk's entry", async () => {
+    const b = await buyerSide(), minted = [...Object.values(P), "/dacs/v1/negotiations/entry"].filter(path => { try { b.mint(path); return true; } catch { return false; } });
+    expect(minted.sort()).toEqual([P.context, P.proposals, P.commitments, P.commitmentSignature].sort());
+  });
+
   it("CAP minting refuses missing, extra or malformed scope members and an unknown kind", async () => {
     const b = await buyerSide();
     const scope = b.scopeFor(P.proposals);

@@ -3,7 +3,7 @@ import type { PayeeBoundAgreementDocument } from "../../src/artifacts/types.js";
 import { contentHash, sha256Hex } from "../../src/canonical/hash.js";
 import { identityBundleHash } from "../../src/identity/bundle.js";
 import type { RfqSessionState } from "../../src/negotiate/rfq.js";
-import { deriveRfqAgreement } from "../../src/negotiate/rfqAgreement.js";
+import { deriveProposedRfqAgreement, deriveRfqAgreement } from "../../src/negotiate/rfqAgreement.js";
 import { purchaseDeal } from "../../src/wire/index.js";
 import { tp1Listing } from "./commitmentFixture.js";
 
@@ -91,12 +91,12 @@ export function fixture(role: Job["role"] = "buyer", amount = "2.3", pricing = b
   const session: RfqSessionState = {
     rfqSessionVersion: "1", status: "accepted", jobId, channelId, listingPin: verifiedListing.pin,
     buyer: buyer.binding, seller: provider.binding, pricing, initiator: "buyer", maxTurns: 4, timeoutMs: timeout,
-    startedAt: generatedAt - 1000, awaitingSince: generatedAt - 1, expectedSender: buyer.binding.primaryClaim,
+    startedAt: generatedAt - 1000, awaitingSince: role === "seller" ? closed : generatedAt - 1, expectedSender: buyer.binding.primaryClaim,
     turnCount: 2, lastSequence: 3, lastMessageHash,
     standingProposal: { rfqProposalVersion: "1", price: price(amount), proposer: seller.claim, sequence: 2 },
     agreed: { ...price(amount), sequence: 3, messageHash: lastMessageHash },
   };
-  const draft = deriveRfqAgreement({ ...authority, session, generatedAt });
+  const draft = (role === "seller" ? deriveProposedRfqAgreement : deriveRfqAgreement)({ ...authority, session, generatedAt });
   if (!("payeeBoundAgreementVersion" in draft)) throw new Error("Expected a payout");
   const agreement: Agreement = structuredClone({ ...draft, signatures: [] });
   const clock = new Clock();
@@ -156,7 +156,19 @@ export function fixture(role: Job["role"] = "buyer", amount = "2.3", pricing = b
   function pointer() {
     return { operationId: job.operationId, jobId, agreementHash: value.agreementHash };
   }
-  return { job, agreement, value, host, clock, counts, run, refused, seal, pointer };
+  function arrive(arrival: number) {
+    job.arrivedAt = arrival;
+    if (job.talk) job.talk.closedAt = arrival;
+    if (job.lifecycle) {
+      job.lifecycle.session.startedAt = Math.min(job.lifecycle.session.startedAt, arrival);
+      job.lifecycle.session.awaitingSince = arrival;
+    }
+    if (value.rfqSession) {
+      value.rfqSession.startedAt = Math.min(value.rfqSession.startedAt, arrival);
+      value.rfqSession.awaitingSince = arrival;
+    }
+  }
+  return { job, agreement, value, host, clock, counts, run, refused, seal, pointer, arrive };
 }
 
 export function preparedBuyer(start: number) {
@@ -186,6 +198,7 @@ export function selectPair(f: Fixture, pricing: Pattern, phase: Pattern, pattern
   f.seal();
   if (pricing === "fixed-price") {
     f.value.rfqSession = null;
+    f.value.phaseSummary = {};
     Reflect.deleteProperty(f.job, "lifecycle");
     Reflect.deleteProperty(f.job, "talk");
     delete f.host.talkAllowed;

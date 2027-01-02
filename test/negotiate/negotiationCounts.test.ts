@@ -1,3 +1,4 @@
+import "../wire/private/revision.js";
 import { expect, test } from "vitest";
 import { advanceRfqSession, openRfqSession, rfqSessionCheckpointHash } from "../../src/index.js";
 import { buyer, seller, listing, message, NOW, openInput, type Party } from "../support/negotiationTalk.js";
@@ -13,39 +14,46 @@ type Move = {
 function model(limit: number) {
   const prices: Move[] = [];
   const saved = new Map<number, Move>();
+  let failedAccepts = 0;
   let status = "open";
   let last = 0;
+  let wrong = false;
   let agreement: number | undefined;
   function take(move: Move) {
     const { who, type, sequence, target } = move;
     if (saved.get(sequence) === move) return "repeat";
-    if (sequence <= last || (status !== "open" && status !== "accepted")) return "refused";
+    if (status !== "open" && status !== "accepted") return "ignored";
+    if (sequence <= last) return "conflict";
+    if (status === "accepted" && type !== "abort") return "ignored";
     if (type === "abort") {
       status = "aborted";
       agreement = undefined;
+    } else if (type === "reject") {
+      status = "rejected";
+    } else if (who !== (prices.length % 2 ? seller : buyer) ||
+        (type === "offer") !== (prices.length === 0)) {
+      wrong = true;
+      status = prices.length + failedAccepts === limit ? "max-turns" : "aborted";
+    } else if (type === "accept" && target !== prices.at(-1)?.sequence) {
+      failedAccepts += 1;
+      if (prices.length + failedAccepts > limit) status = "max-turns";
+    } else if (type === "accept") {
+      status = "accepted";
+      agreement = sequence;
     } else {
-      if (status !== "open" || who !== (prices.length % 2 ? seller : buyer)) return "refused";
-      if ((type === "offer") !== (prices.length === 0)) return "refused";
-      if (target !== undefined && target !== prices.at(-1)?.sequence) return "refused";
-      if (type === "accept") {
-        status = "accepted";
-        agreement = sequence;
-      } else if (type === "reject") {
-        status = "rejected";
-      } else {
-        prices.push(move);
-        if (prices.length > limit) status = "max-turns";
-      }
+      prices.push(move);
+      if (prices.length + failedAccepts > limit) status = "max-turns";
     }
     saved.set(sequence, move);
     last = sequence;
-    return "saved";
+    return wrong ? "wrong" : "applied";
   }
   return {
     take,
     view() {
-      const standing = prices.length <= limit ? prices.at(-1) : undefined;
-      return [limit, prices.length, status, last, standing?.sequence, standing?.price, agreement];
+      const turns = prices.length + failedAccepts + Number(wrong);
+      const standing = !wrong && turns <= limit ? prices.at(-1) : undefined;
+      return [limit, turns, status, last, standing?.sequence, standing?.price, agreement];
     },
   };
 }
@@ -54,14 +62,17 @@ function moves(seed: number, limit: number) {
   const list: Move[] = [];
   const length = seed % 2 ? limit : 1 + Math.floor(seed / 2) % limit;
   let sequence = seed + 1;
+  let priorAccepted: number | undefined;
   for (let i = 0; i < length; i++) {
     const proposal: Move = {
       who: i % 2 ? seller : buyer, type: i ? "counter" : "offer",
       sequence, price: String(7 + (seed + i) % 5),
+      ...(priorAccepted === undefined ? {} : { target: priorAccepted }),
     };
     if (seed % 5 === 0) list.push({ ...proposal, who: i % 2 ? buyer : seller });
     list.push(proposal);
     if (seed % 7 === 0) list.push(proposal);
+    priorAccepted = sequence;
     sequence += 1 + seed % 17;
   }
   const who = length % 2 ? seller : buyer;
@@ -96,16 +107,17 @@ test.each(Array.from({ length: 100 }, (_, i) => i))("counts and recovers fifty p
       const bytes = message(state.channelId, who, type, sequence, {
         ...(price ? { amount: price } : {}),
         ...(type === "accept" ? { acceptedSequence: target! } : {}),
-        ...(target !== undefined && seed % 2 ? { repliesTo: target } : {}),
+        ...(target !== undefined ? { repliesTo: target } : {}),
       });
       const result = await advanceRfqSession(state, bytes, NOW, saved);
-      expect(result.decision === "pass" ? (result.repeated ? "repeat" : "saved") : "refused", String(seed))
+      expect(result.decision === "pass" ? (result.repeated ? "repeat" : result.outcome) : "refused", String(seed))
         .toBe(oracle.take(move));
-      if (result.decision === "pass" && !result.repeated) {
+      if (result.decision === "pass" && (result.outcome === "applied" || result.outcome === "wrong")) {
         state = structuredClone(result.state);
         saved.push({ sequence, messageHash: state.lastMessageHash! });
         rfqSessionCheckpointHash(state);
       }
+      if (result.decision === "pass" && result.outcome !== "applied" && result.outcome !== "wrong") expect(result.state).toEqual(state);
       const standing = state.standingProposal;
       expect([state.maxTurns, state.turnCount, state.status, state.lastSequence, standing?.sequence,
         standing?.price.amount, state.agreed?.sequence], String(seed)).toEqual(oracle.view());

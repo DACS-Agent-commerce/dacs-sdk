@@ -1,5 +1,7 @@
+import "../wire/private/revision.js";
 import { describe, expect, test, vi } from "vitest";
 
+import { inspectTurn, turnRefusal } from "../../src/negotiate/rfqSession.js";
 import { message, party } from "../support/negotiationTalk.js";
 import {
   advanceRfqSession,
@@ -160,6 +162,12 @@ function turn(
   const { sender = state.expectedSender, sequence = state.lastSequence + 1, ...fields } = options;
   const author = agents.find(({ claim }) => claim === sender)!;
   return message(state.channelId, author, type, sequence, { ...contents, ...fields });
+}
+
+function localRefusal(state: RfqSessionState, bytes: Uint8Array) {
+  const { read } = inspectTurn(state, bytes);
+  if (read.decision !== "pass") throw new Error(read.code);
+  return turnRefusal(state, read.message, false);
 }
 
 const proposal = (amount: string) => ({
@@ -435,6 +443,15 @@ describe("bounded RFQ turn reducer", () => {
   });
 
   test("rejects signed out-of-band counters before changing accepted state", async () => {
+    const start = await opened();
+    const first = await advanceRfqSession(start, turn(start, "offer", { amount: "10" }), NOW + 1);
+    if (first.decision !== "pass") throw new Error(first.reason);
+    const counter = turn(first.state, "counter", { amount: "50" }, { repliesTo: 1 });
+    expect(localRefusal(first.state, counter)).toBe("negotiation.price_range");
+    expect(first.state).toMatchObject({ lastSequence: 1, turnCount: 1, status: "open" });
+  });
+
+  test("counts a signed out-of-band counter and keeps the original checkpoint", async () => {
     const state0 = await opened();
     const first = await advanceRfqSession(
       state0,
@@ -447,7 +464,7 @@ describe("bounded RFQ turn reducer", () => {
       turn(first.state as RfqSessionState, "counter", { amount: "50" }, { repliesTo: 1 }),
       NOW + 2,
     );
-    expect(result).toMatchObject({ decision: "fail", code: "negotiation.price_range" });
+    expect(result).toMatchObject({ decision: "pass", outcome: "wrong", state: { turnCount: 2, status: "aborted" } });
     expect(first.state).toMatchObject({
       lastSequence: 1,
       turnCount: 1,
@@ -480,12 +497,15 @@ describe("bounded RFQ turn reducer", () => {
     expect(await advanceRfqSession(third.state, extra, NOW + 4, [
       { sequence: 3, messageHash: third.state.lastMessageHash! },
     ])).toMatchObject({ decision: "pass", repeated: true, state: third.state });
+    expect(localRefusal(third.state, turn(third.state, "accept", { acceptedSequence: 2 }, { repliesTo: 2 })))
+      .toBe("negotiation.talk_ended");
+    expect(() => rfqSessionCheckpointHash({ ...third.state, expectedSender: SELLER })).toThrow();
     const replay = await advanceRfqSession(
       third.state,
       turn(third.state, "accept", { acceptedSequence: 2 }, { repliesTo: 2 }),
       NOW + 4,
     );
-    expect(replay).toMatchObject({ decision: "fail", code: "negotiation.talk_ended" });
+    expect(replay).toMatchObject({ decision: "pass", outcome: "ignored", repeated: false, state: third.state });
   });
 
   test("uses trusted receipt time, not sender sentAt, and brings the timed-out state of a late message", async () => {
@@ -512,7 +532,7 @@ describe("bounded RFQ turn reducer", () => {
     const first = await advanceRfqSession(start, turn(start, "offer", { amount: "10" }, { sequence: 7 }), NOW);
     if (first.decision !== "pass") throw new Error(first.reason);
     const next = first.state;
-    const accept = turn(next, "accept", { acceptedSequence: 7 }, { sequence: 10 });
+    const accept = turn(next, "accept", { acceptedSequence: 7 }, { sequence: 10, repliesTo: 7 });
     const result = await advanceRfqSession(next, accept, NOW);
     if (result.decision !== "pass") throw new Error(result.reason);
     const end = result.state;
@@ -588,6 +608,20 @@ describe("bounded RFQ turn reducer", () => {
   });
 
   test("rejects wrong member, wrong first type, stale reply, and ambiguous acceptance", async () => {
+    const start = await opened();
+    expect(localRefusal(start, turn(start, "offer", { amount: "10" }, { sender: SELLER })))
+      .toBe("negotiation.turn_not_yours");
+    expect(localRefusal(start, turn(start, "accept", { acceptedSequence: 1 }, { sequence: 2, repliesTo: 1 })))
+      .toBe("negotiation.turn_type");
+    const first = await advanceRfqSession(start, turn(start, "offer", { amount: "10" }), NOW + 1);
+    if (first.decision !== "pass") throw new Error(first.reason);
+    expect(localRefusal(first.state, turn(first.state, "counter", { amount: "9.5" }, { sequence: 3, repliesTo: 2 })))
+      .toBe("negotiation.turn_reply");
+    expect(localRefusal(first.state, turn(first.state, "accept", { acceptedSequence: 999 }, { sequence: 1_000, repliesTo: 999 })))
+      .toBe("negotiation.turn_reply");
+  });
+
+  test("counts wrong sender, wrong first type, stale reply, and ambiguous acceptance", async () => {
     const state0 = await opened();
     await expect(
       advanceRfqSession(
@@ -595,14 +629,14 @@ describe("bounded RFQ turn reducer", () => {
         turn(state0, "offer", { amount: "10" }, { sender: SELLER }),
         NOW + 1,
       ),
-    ).resolves.toMatchObject({ decision: "fail" });
+    ).resolves.toMatchObject({ decision: "pass", outcome: "wrong", state: { status: "aborted" } });
     await expect(
       advanceRfqSession(
         state0,
         turn(state0, "accept", { acceptedSequence: 1 }, { sequence: 2, repliesTo: 1 }),
         NOW + 1,
       ),
-    ).resolves.toMatchObject({ decision: "fail" });
+    ).resolves.toMatchObject({ decision: "pass", outcome: "wrong", state: { status: "aborted" } });
 
     const first = await advanceRfqSession(
       state0,
@@ -610,26 +644,36 @@ describe("bounded RFQ turn reducer", () => {
       NOW + 1,
     );
     if (first.decision !== "pass") throw new Error(first.reason);
-    await expect(
-      advanceRfqSession(
-        first.state as RfqSessionState,
-        turn(first.state as RfqSessionState, "counter", { amount: "9.5" }, {
-          sequence: 3,
-          repliesTo: 2,
-        }),
-        NOW + 2,
-      ),
-    ).resolves.toMatchObject({ decision: "fail" });
-    await expect(
-      advanceRfqSession(
-        first.state as RfqSessionState,
-        turn(first.state as RfqSessionState, "accept", { acceptedSequence: 999 }, {
-          sequence: 1_000,
-          repliesTo: 999,
-        }),
-        NOW + 2,
-      ),
-    ).resolves.toMatchObject({ decision: "fail" });
+    const wrongReply = await advanceRfqSession(
+      first.state as RfqSessionState,
+      turn(first.state as RfqSessionState, "counter", { amount: "9.5" }, {
+        sequence: 3,
+        repliesTo: 2,
+      }),
+      NOW + 2,
+    );
+    expect(wrongReply).toMatchObject({
+      decision: "pass",
+      state: { status: "open", turnCount: 2, lastSequence: 3 },
+    });
+    if (wrongReply.decision === "pass") {
+      expect(wrongReply.state.standingProposal).toBeUndefined();
+    }
+    const wrongAccept = await advanceRfqSession(
+      first.state as RfqSessionState,
+      turn(first.state as RfqSessionState, "accept", { acceptedSequence: 999 }, {
+        sequence: 1_000,
+        repliesTo: 999,
+      }),
+      NOW + 2,
+    );
+    expect(wrongAccept).toMatchObject({
+      decision: "pass",
+      state: { status: "open", turnCount: 2, failedAccepts: 1, lastSequence: 1_000 },
+    });
+    if (wrongAccept.decision === "pass") {
+      expect(wrongAccept.state.agreed).toBeUndefined();
+    }
   });
 
   test.each(["reject", "abort"] as const)(
@@ -652,7 +696,9 @@ describe("bounded RFQ turn reducer", () => {
         state: {
           status: kind === "reject" ? "rejected" : "aborted",
           turnCount: 1,
-          terminalReason: kind === "reject" ? "Seller declined. Nothing was bought or paid." : "Seller ended the negotiation. Nothing was bought or paid.",
+          terminalReason: kind === "reject"
+            ? "Seller declined. Nothing was bought or paid."
+            : "Seller ended the negotiation. Nothing was bought or paid.",
         },
       });
     },

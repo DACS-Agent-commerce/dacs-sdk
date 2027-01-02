@@ -26,12 +26,12 @@ export const RECORD_JOBS = ["01ARZ3NDEKTSV4RRFFQ69G5FA1", "01ARZ3NDEKTSV4RRFFQ69
 export type Reply = Record<string, unknown>;
 
 /** A seller host over a node that serves one really signed chain with a seller record at each of `heights`. */
-export function recordChain(heights: readonly number[], length: number, decisions: Record<number, string> = {}, paired = false) {
+export function recordChain(heights: readonly number[], length: number, decisions: Record<number, string> = {}, paired = false, changedBy?: string) {
   const writes = new Map(heights.map((height, i) => [height, recordWrite(seller, buyer, RECORD_JOBS[i], undefined, decisions[height])]));
   const peers = new Map((paired ? heights : []).map((height, i) => [height, recordWrite(buyer, seller, RECORD_JOBS[i])]));
   const all = [...writes, ...peers];
   const tree = makeTree(seller.address, all.map(([, w], i) => ({ owner: w.owner, label: "vet" + i, logicalAddress: w.logicalAddress,
-    storageAddress: w.storageAddress, value: w.record, metadata: w.metadata, createdByTx: w.tx.hash, lastModifiedByTx: w.tx.hash })));
+    storageAddress: w.storageAddress, value: w.record, metadata: w.metadata, createdByTx: w.tx.hash, lastModifiedByTx: changedBy ?? w.tx.hash })));
   // A single validator keeps many real signatures and checks quick.
   const chain = buildSignedChain({ owner: seller.address, tree, genesisHash: pins.chainIdentity, widePoolFrom: null, validatorCount: 1, shardSize: 1,
     startHeight: FIRST, blockCount: length, transactionsFor: (_, h) => all.filter(([height]) => height === h).map(([, w]) => w.tx.hash) });
@@ -97,8 +97,8 @@ export function recordChain(heights: readonly number[], length: number, decision
       return candidate;
     };
     const publish = vi.fn();
-    function open(parts = {}) {
-      const w = world(dir, { parts: { signing: chain.signing, stored: twoSidedParts.stored, createDemosSource: twoSidedParts.createDemosSource, ...parts },
+    function open(parts = {}, listing = {}) {
+      const w = world(dir, { listing, parts: { signing: chain.signing, stored: twoSidedParts.stored, createDemosSource: twoSidedParts.createDemosSource, ...parts },
         provider: { nodeSource: undefined, node: "https://offline.invalid", fetchImpl, chain: { genesisHash: pins.chainIdentity },
           recordProof: { ...proofs[0], journalFor }, anchor: { readRetained: ({ logicalAddress }: { logicalAddress: string }) => read(logicalAddress),
             verifyReceipt: async () => "valid", publish }, reader: { read, verifyReceipt: async () => "valid" } } },

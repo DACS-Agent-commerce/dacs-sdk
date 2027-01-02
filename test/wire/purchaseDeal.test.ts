@@ -165,6 +165,17 @@ test.each(roles)("A %s talk reports only known terminal reasons", async role => 
   await adopted(f);
 });
 
+test.each(roles)("A %s talk that is no object is a changed record and reaches no hook", async role => {
+  for (const purpose of ["adopt", "commit", "pay", "deliver"] as const) for (const talk of ["talk", 7, true, null, undefined]) {
+    const f = fixture(role);
+    Reflect.set(f.job, "talk", talk);
+    for (const hook of ["authorized", "resolve", "clock", "swap", "talkAllowed"] as const) {
+      f.host[hook] = () => { throw new Error("Unexpected host call"); };
+    }
+    await f.refused("changed", purpose);
+  }
+});
+
 test("A talk ending leaves the verified commitment available for purchase work", async () => {
   for (const role of roles) for (const reason of ["late", "expired", "stopped"] as const) {
     const f = fixture(role);
@@ -461,14 +472,56 @@ test("The skew window uses first seller arrival and allows later buyer adoption"
     for (const direction of [-1, 1]) {
       const f = fixture("seller");
       const arrival = generatedAt + direction * (600_000 + delta);
-      f.job.arrivedAt = arrival;
-      f.job.talk.closedAt = arrival;
+      f.arrive(arrival);
       f.clock.wall = end;
       f.job.admission!.admittedAt = end;
       if (delta <= 0) await adopted(f);
       else await f.refused("agreement");
     }
   }
+});
+
+test("Seller allows session awaitingSince up to 600000 ms after generatedAt across adopt, commit and deliver; buyer refuses at 1 ms", async () => {
+  for (const offset of [60_000, 600_000, 600_001]) {
+    const f = fixture("seller");
+    f.arrive(generatedAt + offset);
+    f.clock.wall = end;
+    f.job.admission!.admittedAt = end;
+    if (offset <= 600_000) {
+      await adopted(f);
+      expect((await f.run("commit")).ok).toBe(true);
+      committed(f);
+      expect(await f.run("deliver")).toStrictEqual({ ok: true, value: f.value });
+    } else {
+      await f.refused("agreement", "adopt");
+      f.job.talk.purchase = f.pointer();
+      await f.refused("agreement", "commit");
+      committed(f);
+      await f.refused("agreement", "deliver");
+    }
+  }
+  // Isolate matchesFinal from checkTime by keeping arrivedAt at the skew boundary.
+  const isolated = fixture("seller");
+  isolated.arrive(generatedAt + 600_000);
+  isolated.job.lifecycle.session.awaitingSince = generatedAt + 600_001;
+  isolated.value.rfqSession!.awaitingSince = generatedAt + 600_001;
+  isolated.clock.wall = end;
+  isolated.job.admission!.admittedAt = end;
+  await isolated.refused("agreement", "adopt");
+  isolated.job.talk.purchase = isolated.pointer();
+  await isolated.refused("agreement", "commit");
+  committed(isolated);
+  await isolated.refused("agreement", "deliver");
+
+  const buyerOk = fixture("buyer");
+  buyerOk.job.lifecycle.session.awaitingSince = generatedAt;
+  buyerOk.value.rfqSession!.awaitingSince = generatedAt;
+  await adopted(buyerOk);
+
+  const buyerRefused = fixture("buyer");
+  buyerRefused.job.lifecycle.session.awaitingSince = generatedAt + 1;
+  buyerRefused.value.rfqSession!.awaitingSince = generatedAt + 1;
+  await buyerRefused.refused("agreement", "adopt");
 });
 
 test("Committed seller delivery accepts unchanged saved times", async () => {
@@ -481,8 +534,7 @@ test.each([-1, 1])("Committed seller delivery enforces the arrival skew window (
   for (const delta of [0, 1]) {
     const f = fixture("seller");
     const arrival = generatedAt + direction * (600_000 + delta);
-    f.job.arrivedAt = arrival;
-    f.job.talk.closedAt = arrival;
+    f.arrive(arrival);
     f.clock.wall = end;
     f.job.admission!.admittedAt = end;
     if (delta === 0) {
@@ -756,6 +808,25 @@ test("Each resolved Agreement identifies the requested job and exact Listing pin
     f.seal();
     await f.refused("agreement");
   }
+});
+
+test("An ordinary RFQ resolves by hash with a phase record", async () => {
+  const f = fixture();
+  expect(await f.run()).toStrictEqual({ ok: true, value: f.value });
+});
+
+test("An explicit price talk resolves by object and requires its exact phase summary", async () => {
+  const f = fixture();
+  f.job.priceTalk = true;
+  f.host.resolve = (id, operation, input) => {
+    expect([id, operation, input]).toEqual([jobId, "resolve", { agreementHash: f.value.agreementHash }]);
+    return { ok: true, value: structuredClone(f.value) };
+  };
+  await f.refused("agreement");
+  f.value.phaseSummary = [{}];
+  await f.refused("agreement");
+  f.value.phaseSummary = [{ index: 0, kind: "negotiate-rfq", outcome: "ok" }];
+  expect(await f.run()).toStrictEqual({ ok: true, value: f.value });
 });
 
 test("Resolution requires a closed result and JSON objects for each phase record", async () => {

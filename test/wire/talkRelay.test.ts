@@ -32,10 +32,10 @@ function network(height = 10, gate: number | null = null, settlement: number | n
 
 function host() {
   const clock = { now: 1000 };
-  const answers: unknown[] = [network(), null, "0"];
+  const answers: unknown[] = [network()];
   const reads = vi.fn<RelayConfig["read"]>(async body => {
     const message = JSON.parse(body).params[0].message;
-    return response(reply(answers[["getNetworkInfo", "getValidatorInfo", "getStakedAmount"].indexOf(message)]));
+    return response(reply(answers[["getNetworkInfo"].indexOf(message)]));
   });
   const config: RelayConfig = { relay, chainIdentity: pin.chainIdentity, rpcUrl, read: reads, now: () => clock.now, until: null };
   return { config, clock, answers, reads };
@@ -106,49 +106,29 @@ it("Pins require the approved chain identity when no rig is selected", async () 
   const { chainIdentity } = TP1_APPROVED_IDENTITY_RECORD;
   const approved = await fixture([{ ...pin, chainIdentity }], false);
   expect((await approved.checkRelay({ ...approved.config, chainIdentity }, signal)).status).toBe("ready");
-  expect(approved.reads).toHaveBeenCalledTimes(3);
+  expect(approved.reads).toHaveBeenCalledTimes(1);
   const other = await fixture([pin], false);
   expect((await other.checkRelay(other.config, signal)).reason).toBe("relay");
   expect(other.reads).not.toHaveBeenCalled();
 });
 
-it("Matrix reports both switches and gives known participation priority over unreadable replies", async () => {
+it("Matrix reports both switches", async () => {
   const site = await fixture();
   let height = 10;
   for (const gate of [true, false]) for (const settlement of [true, false]) {
-    for (const validator of [null, {}, undefined]) for (const stake of ["0", "1", undefined, "00", "01", 0, " 0", "-1"]) {
-      height++;
-      const { answers, reads, config } = host();
-      answers.splice(0, 3, network(height, gate ? height : height + 1, settlement ? height - 1 : null), validator, stake);
-      const entry = validator !== undefined && validator !== null;
-      const blocked = gate || entry || stake === "1";
-      const ready = !gate && validator === null && stake === "0";
-      const report = await site.checkRelay(config, signal);
-      expect(report).toEqual({ ...relay, chainId: pin.chainId, height, checkedAt: 1000, gate, settlement,
-        validator: gate || validator === undefined ? null : entry, stake: !gate && (stake === "0" || stake === "1") ? stake : null,
-        status: blocked ? "blocked" : ready ? "ready" : "unknown", reason: blocked ? "relay" : ready ? null : "unknown" });
-      expect(Object.isFrozen(report)).toBe(true);
-      expect(reads).toHaveBeenCalledTimes(gate ? 1 : 3);
-    }
-  }
-  for (const bad of [response(reply("0"), null, 503), response(reply(0))]) {
-    const { reads, config } = host();
-    reads.mockResolvedValueOnce(response(reply(network(++height)))).mockResolvedValueOnce(response(reply({})))
-      .mockResolvedValueOnce(bad);
-    expect((await site.checkRelay(config, signal)).status).toBe("blocked");
-    expect(reads).toHaveBeenCalledTimes(3);
-  }
-  for (const bad of [response(reply(null), null, 503), response(reply(0))]) {
-    const { reads, config } = host();
-    reads.mockResolvedValueOnce(response(reply(network(++height)))).mockResolvedValueOnce(bad)
-      .mockResolvedValueOnce(response(reply("9")));
-    expect((await site.checkRelay(config, signal)).status).toBe("blocked");
-    expect(reads).toHaveBeenCalledTimes(3);
+    height++;
+    const { answers, reads, config } = host();
+    answers[0] = network(height, gate ? height : height + 1, settlement ? height - 1 : null);
+    const report = await site.checkRelay(config, signal);
+    expect(report).toEqual({ ...relay, chainId: pin.chainId, height, checkedAt: 1000, gate, settlement,
+      status: gate ? "blocked" : "ready", reason: gate ? "relay" : null });
+    expect(Object.isFrozen(report)).toBe(true);
+    expect(reads).toHaveBeenCalledTimes(1);
   }
   expect(dials).not.toHaveBeenCalled();
 });
 
-it("Envelope binds three keyless POSTs and admits bounded, exact responses", async () => {
+it("Envelope binds one keyless POST and admits bounded, exact responses", async () => {
   const site = await fixture();
   for (const root of ["/proxy", rpcUrl + "path", "https://talk.example.invalid:1234/"]) {
     expect((await site.checkRelay({ ...site.config, rpcUrl: root }, signal)).reason).toBe("relay");
@@ -163,10 +143,10 @@ it("Envelope binds three keyless POSTs and admits bounded, exact responses", asy
       return { status: upstream.status, contentLength: upstream.contentLength, body: upstream.body };
     };
     expect((await site.checkRelay(config, signal)).status).toBe("ready");
-    expect(posts).toEqual([destination, destination, destination]);
+    expect(posts).toEqual([destination]);
     expect(reads.mock.calls.map(([body]) => JSON.parse(body))).toEqual(
-      ["getNetworkInfo", "getValidatorInfo", "getStakedAmount"].map((message, i) => ({ method: "nodeCall", params: [
-        { type: "nodeCall", message, sender: null, receiver: null, timestamp: null, data: i ? { address: relay.nodeKey } : {}, extra: "" },
+      ["getNetworkInfo"].map(message => ({ method: "nodeCall", params: [
+        { type: "nodeCall", message, sender: null, receiver: null, timestamp: null, data: {}, extra: "" },
       ] })));
   }
   const main = network();
@@ -188,11 +168,6 @@ it("Envelope binds three keyless POSTs and admits bounded, exact responses", asy
     reads.mockResolvedValueOnce(result);
     expect(await site.checkRelay(config, signal)).toMatchObject({ status: "unknown", reason: "unknown" });
     expect(reads).toHaveBeenCalledTimes(1);
-  }
-  for (const result of [response(reply(null), null, 503), response(encode({ result: 503, response: null }))]) {
-    const { config, reads } = host();
-    reads.mockResolvedValueOnce(response(reply(main))).mockResolvedValueOnce(result);
-    expect((await site.checkRelay(config, signal)).status).toBe("unknown");
   }
   const wrong = host();
   wrong.answers[0] = { chainId: 1 };
@@ -251,7 +226,7 @@ it("Clock records time only for accepted installations", async () => {
   expect((await site.checkRelay(site.config, signal)).status).toBe("ready");
   site.clock.now--;
   expect((await site.checkRelay(site.config, signal)).reason).toBe("clock");
-  expect(site.reads).toHaveBeenCalledTimes(3);
+  expect(site.reads).toHaveBeenCalledTimes(1);
 });
 
 it("Clock includes the last configured millisecond and refuses later checks before reading", async () => {
@@ -261,26 +236,25 @@ it("Clock includes the last configured millisecond and refuses later checks befo
   expect((await site.checkRelay(site.config, signal)).status).toBe("ready");
   site.clock.now++;
   expect(await site.checkRelay(site.config, signal)).toMatchObject({ status: "unknown", reason: "expired" });
-  expect(site.reads).toHaveBeenCalledTimes(3);
+  expect(site.reads).toHaveBeenCalledTimes(1);
 });
 
 it("Clock orders simultaneous checks by admission through the last read", async () => {
   const site = await fixture();
   const started = deferred<void>();
   const last = deferred<RelayResponse>();
-  site.reads.mockResolvedValueOnce(response(reply(network(11)))).mockResolvedValueOnce(response(reply(null)))
-    .mockImplementationOnce(() => { started.resolve(); return last.promise; });
+  site.reads.mockImplementationOnce(() => { started.resolve(); return last.promise; });
   const first = site.checkRelay(site.config, signal);
   await started.promise;
   const digest = vi.spyOn(crypto.subtle, "digest");
   const second = site.checkRelay(site.config, signal);
   await Promise.resolve();
   const overlapping = digest.mock.calls.length;
-  last.resolve(response(reply("0")));
+  last.resolve(response(reply(network(11))));
   expect(overlapping).toBe(0);
   expect((await first).status).toBe("ready");
   expect((await second).reason).toBe("unknown");
-  expect(site.reads).toHaveBeenCalledTimes(4);
+  expect(site.reads).toHaveBeenCalledTimes(2);
 });
 
 it("Clock remembers the highest coherent tip, read limits and the first read time", async () => {
@@ -306,15 +280,9 @@ it("Clock remembers the highest coherent tip, read limits and the first read tim
     expect((await check(config, signal)).reason).toBe("unknown");
   }
   clock.now = 70000;
-  for (let slow = 0; slow < 3; slow++) {
-    const job = host();
-    const answers = [network(13), null, "0"];
-    job.reads.mockImplementation(async () => {
-      if (job.reads.mock.calls.length - 1 === slow) clock.now += 10_000;
-      return response(reply(answers.shift()));
-    });
-    expect((await check({ ...config, read: job.reads }, signal)).reason).toBe("unknown");
-  }
+  const job = host();
+  job.reads.mockImplementation(async () => { clock.now += 10_000; return response(reply(network(13))); });
+  expect((await check({ ...config, read: job.reads }, signal)).reason).toBe("unknown");
   vi.useFakeTimers();
   let started!: () => void;
   const pending = new Promise<void>(resolve => { started = resolve; });
@@ -340,7 +308,7 @@ it("Runtime checks complete versions and exercises each required primitive befor
       Object.defineProperty(process.versions, "node", { value: version, configurable: true });
       const { config, reads } = host();
       expect((await site.checkRelay(config, signal)).reason).toBe(supported ? null : "runtime");
-      expect(reads).toHaveBeenCalledTimes(supported ? 3 : 0);
+      expect(reads).toHaveBeenCalledTimes(supported ? 1 : 0);
     }
   } finally {
     Object.defineProperty(process.versions, "node", descriptor);
@@ -362,7 +330,7 @@ it("Runtime checks complete versions and exercises each required primitive befor
 const session = "23".repeat(32);
 
 function hello(challenge: string) {
-  return { type: "hello", timestamp: 1000, payload: { session, proofDomain: "l2ps-im:v2", nodeKey: relay.nodeKey,
+  return { type: "hello", timestamp: 1000, payload: { session, proofDomain: "l2ps-im:v2", nodeKey: "0x" + relay.nodeKey,
     signature: { type: "ed25519", data: challenge + "01".repeat(48) } } };
 }
 
@@ -395,7 +363,7 @@ function transport() {
     dial: (socket: Socket) => socket.greet(),
     verify: async (signature: string, text: string) =>
       signature === signature.slice(0, 32) + "01".repeat(48) &&
-      text === ["l2ps-im:v2", "hello", relay.nodeKey, session, signature.slice(0, 32)].join(":"),
+      text === ["l2ps-im:v2", "hello", "0x" + relay.nodeKey, session, signature.slice(0, 32)].join(":"),
   };
   vi.stubGlobal("WebSocket", class extends Socket {
     constructor(url: string) {
@@ -454,7 +422,7 @@ it("Proof checks the first text frame against each fresh challenge in Node and a
     Object.defineProperty(process.versions, "node", descriptor);
   }
   for (const change of [
-    { nodeKey: "11".repeat(32) }, { session: "42".repeat(32) }, { session: "a" }, { proofDomain: "other" },
+    { nodeKey: "0x" + "11".repeat(32) }, { nodeKey: relay.nodeKey }, { session: "42".repeat(32) }, { session: "a" }, { proofDomain: "other" },
     { signature: { type: "ed25519", data: "ff".repeat(64) } }, { signature: undefined }, { extra: null },
     { signature: { type: "ed25519", data: "01".repeat(64) } },
   ]) {
@@ -495,13 +463,13 @@ it("Proof verifies the signed hello under the pinned Ed25519 key and checks the 
     const socket = await dial.promise;
     socket.open();
     const challenge = new URL(socket.url).searchParams.get("hello")!;
-    const message = encoder.encode(["l2ps-im:v2", "hello", nodeKey, session, challenge].join(":"));
+    const message = encoder.encode(["l2ps-im:v2", "hello", "0x" + nodeKey, session, challenge].join(":"));
     const signer = mode === "other key" ? other : pair;
     const proof = Buffer.from(await crypto.subtle.sign("Ed25519", signer.privateKey, message));
     if (mode === "changed byte") proof[0] = proof[0]! ^ 1;
     if (mode === "noncanonical") proof.fill(0xff, 32);
     const frame = hello(challenge);
-    frame.payload.nodeKey = nodeKey;
+    frame.payload.nodeKey = "0x" + nodeKey;
     frame.payload.signature.data = proof.toString("hex");
     verify.mockClear();
     socket.message(JSON.stringify(frame));
@@ -551,10 +519,9 @@ it("Budget ends each dial and hello at ten seconds or the remaining total", asyn
     expect(sockets.at(-1)!.close).toHaveBeenCalledTimes(1);
   }
   for (const elapsed of [5999, 6000]) {
-    const answers = [network(elapsed), null, "0"];
-    site.reads.mockImplementation(async () => { site.clock.now += 8000; return response(reply(answers.shift())); });
+    site.reads.mockImplementation(async () => { site.clock.now += 8000; return response(reply(network(elapsed))); });
     control.dial = socket => { site.clock.now += elapsed; socket.greet(); };
-    const result = await site.connectRelay(site.config, signal);
+    const result = await site.connectRelay(site.config, signal, () => { site.clock.now += 16_000; });
     expect(result.ok).toBe(elapsed === 5999);
     if (result.ok) result.value.close();
     else expect(result.code).toBe("hello");
@@ -564,13 +531,12 @@ it("Budget ends each dial and hello at ten seconds or the remaining total", asyn
 it("Interruption discards pending reads, bodies and proofs across reconnects", async () => {
   const { sockets, control } = transport();
   const site = await fixture();
-  for (const body of [false, true]) for (let index = 0; index < 3; index++) {
+  for (const body of [false, true]) {
     const started = deferred<void>();
     const late = deferred<RelayResponse>();
     const cancelled = vi.fn();
     const abort = new AbortController();
     const job = host();
-    for (let i = 0; i < index; i++) job.reads.mockResolvedValueOnce(response(reply(job.answers[i])));
     job.reads.mockImplementationOnce(async (_text, stopped) => {
       if (body) return { status: 200, contentLength: null, body: new ReadableStream({
         pull() { started.resolve(); }, cancel: cancelled,
@@ -585,14 +551,14 @@ it("Interruption discards pending reads, bodies and proofs across reconnects", a
     expect(await opening).toEqual({ ok: false, code: "cancelled" });
     expect(cancelled).toHaveBeenCalledTimes(1);
     const next = await connect(site);
-    late.resolve(response(reply(job.answers[index])));
+    late.resolve(response(reply(job.answers[0])));
     next.close();
-    expect(job.reads).toHaveBeenCalledTimes(index + 1);
+    expect(job.reads).toHaveBeenCalledTimes(1);
   }
-  expect(sockets).toHaveLength(6);
+  expect(sockets).toHaveLength(2);
   const prior = new AbortController();
   expect(await site.connectRelay(site.config, prior.signal, () => prior.abort())).toEqual({ ok: false, code: "cancelled" });
-  expect(sockets).toHaveLength(6);
+  expect(sockets).toHaveLength(2);
   for (const opened of [false, true]) {
     const during = new AbortController();
     control.dial = socket => {
@@ -633,7 +599,7 @@ const steps = [1, 300_000];
 async function expectClockRecovery(site: Site, sockets: Socket[], dialsBefore: number) {
   site.clock.now = lastReading - 1;
   expect(await site.connectRelay(site.config, signal)).toEqual({ ok: false, code: "clock" });
-  expect(site.reads).toHaveBeenCalledTimes(3);
+  expect(site.reads).toHaveBeenCalledTimes(1);
   expect(sockets).toHaveLength(dialsBefore);
   site.clock.now = lastReading;
   const next = await connect(site);
@@ -739,7 +705,7 @@ it("Refresh shares one chain check while cancellation, expiry and permission sta
   const { guard, close } = await connect(site);
   clock.now = 60999;
   expect((await guard(signal, action())).ok).toBe(true);
-  expect(reads).toHaveBeenCalledTimes(3);
+  expect(reads).toHaveBeenCalledTimes(1);
   clock.now++;
   const started = deferred<void>();
   const pending = deferred<RelayResponse>();
@@ -763,7 +729,7 @@ it("Refresh shares one chain check while cancellation, expiry and permission sta
   expect(await four).toEqual({ ok: true, value: "done" });
   for (const job of [stopped, late, revoked]) expect(job.run).not.toHaveBeenCalled();
   expect(other.run).toHaveBeenCalledTimes(1);
-  expect(reads).toHaveBeenCalledTimes(6);
+  expect(reads).toHaveBeenCalledTimes(2);
   expect(sockets[0]!.close).not.toHaveBeenCalled();
   clock.now += 60_000;
   site.answers[0] = network(11);
@@ -776,26 +742,25 @@ it("Refresh shares one chain check while cancellation, expiry and permission sta
 
 it("Clearance changes close the shared socket even when the waiting job cancels", async () => {
   const { sockets } = transport();
-  for (const change of ["stake", "switch", "root", "pin", "clock", "loss", "conflict"]) {
+  for (const change of ["gate", "switch", "root", "pin", "clock", "loss", "conflict"]) {
     const site = await fixture();
     const { guard, close } = await connect(site);
     const socket = sockets.at(-1)!;
     const frame = action();
     const { clock, config, answers } = site;
-    if (change === "stake") {
+    if (change === "gate") {
       const abort = new AbortController();
       const started = deferred<void>();
       const pending = deferred<RelayResponse>();
       const closed = deferred<void>();
       socket.close.mockImplementation(() => { closed.resolve(); });
       clock.now += 60_000;
-      site.reads.mockResolvedValueOnce(response(reply(network(11)))).mockResolvedValueOnce(response(reply(null)))
-        .mockImplementationOnce(() => { started.resolve(); return pending.promise; });
+      site.reads.mockImplementationOnce(() => { started.resolve(); return pending.promise; });
       const sending = guard(abort.signal, frame);
       await started.promise;
       abort.abort();
       expect(await sending).toEqual({ ok: false, code: "cancelled" });
-      pending.resolve(response(reply("1")));
+      pending.resolve(response(reply(network(11, 11))));
       await closed.promise;
     }
     if (change === "switch") { clock.now += 60_000; answers[0] = network(11, null, 11); }
@@ -811,11 +776,25 @@ it("Clearance changes close the shared socket even when the waiting job cancels"
     expect(frame.run).not.toHaveBeenCalled();
     close();
     expect(socket.close).toHaveBeenCalledTimes(1);
-    if (change === "stake") {
+    if (change === "gate") {
       expect((await site.connectRelay(config, signal))).toEqual({ ok: false, code: "unknown" });
       answers[0] = network(12);
       (await connect(site)).close();
-      expect(site.reads).toHaveBeenCalledTimes(10);
+      expect(site.reads).toHaveBeenCalledTimes(4);
     }
   }
+});
+
+it("Clearance accepts a node that has stake and still refuses one with a wrong key", async () => {
+  const { control } = transport();
+  const site = await fixture();
+  const node: Record<string, unknown> = { getNetworkInfo: network(), getValidatorInfo: { stake: "5" }, getStakedAmount: "5" };
+  site.reads.mockImplementation(async body => response(reply(node[JSON.parse(body).params[0].message])));
+  (await connect(site)).close();
+  control.dial = socket => {
+    socket.open();
+    const frame = hello(socket.url.split("=")[1]!);
+    socket.message(JSON.stringify({ ...frame, payload: { ...frame.payload, nodeKey: "11".repeat(32) } }));
+  };
+  expect(await site.connectRelay(site.config, signal)).toEqual({ ok: false, code: "hello" });
 });

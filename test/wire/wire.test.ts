@@ -37,7 +37,7 @@ it.each([
 });
 
 describe("dacs-seller-http/v1 routes and limits", () => {
-  it("keeps the plugin's seven routes and adds commit-on-signature, the context route, the context challenge route and discovery", () => {
+  it("lists the purchase, context and discovery routes in order", () => {
     expect(DACS_SELLER_HTTP_ROUTES.filter((r) => r.auth !== "session").map((r) => `${r.method} ${r.path}${r.option ? ` [${r.option}]` : ""}`)).toEqual([
       "POST /dacs/v1/agreements/proposals",
       "POST /dacs/v1/agreements/state",
@@ -86,7 +86,9 @@ describe("dacs-seller-http/v1 routes and limits", () => {
     }
     // The session names stay out of the signed path object, and the signed rows keep their classification and have no body cap.
     expect(Object.values(DACS_SELLER_HTTP_PATHS).filter((path) => sessionPaths.includes(path))).toEqual([]);
-    expect(DACS_SELLER_HTTP_ROUTES.filter((r) => isPreAgreementRoute(r.path)).map((r) => r.path)).toEqual(["/dacs/v1/agreements/context", "/dacs/v1/agreements/context/challenge"]);
+    expect(DACS_SELLER_HTTP_ROUTES.filter((r) => isPreAgreementRoute(r.path)).map((r) => r.path)).toEqual([
+      "/dacs/v1/agreements/context", "/dacs/v1/agreements/context/challenge",
+    ]);
     expect(DACS_SELLER_HTTP_ROUTES.filter((r) => r.auth !== "session" && "maxRequestBodyBytes" in r)).toEqual([]);
     expectTypeOf<DacsSellerHttpRoute["auth"]>().toEqualTypeOf<"signed" | "discovery" | "session">();
     expectTypeOf<DacsSellerSessionPath>().toExtend<DacsSellerHttpRoute["path"]>();
@@ -162,6 +164,8 @@ describe("TESTNET_PROFILE_TP1", () => {
   it("records the approved identity binding: the tuple (identifier, revision, base) in every signed message", () => {
     expect(TESTNET_PROFILE_TP1.revision).toBe(wireExports.TP1_PROFILE_REVISION);
     expect(TP1_PROFILE_REVISIONS).toEqual([wireExports.TP1_PROFILE_REVISION]);
+    expect(TESTNET_PROFILE_TP1.revision).toBe("TP-1");
+    expect(TP1_PROFILE_REVISIONS).toEqual(["TP-1"]);
     expect(Object.isFrozen(TP1_PROFILE_REVISIONS)).toBe(true);
     expect(TP1_WIRE_PROFILE_KEYS).toEqual(["id", "revision", "base", "chainIdentity", "pinVersion"]);
     expect(TESTNET_PROFILE_TP1.identityBinding.tuple).toEqual(["id", "revision", "base"]);
@@ -173,6 +177,8 @@ describe("TESTNET_PROFILE_TP1", () => {
     expect(declaration).toContain("| Revision | `" + TESTNET_PROFILE_TP1.revision + "`");
     expect(declaration).toContain("This binding was approved on 2026-10-15 at 21:23Z, as proposed");
     expect(wireDoc).toContain('`profile: {id: "dacs-testnet-tp1", revision: "' + TESTNET_PROFILE_TP1.revision + '", base: "d45c0a29…0f20", chainIdentity, pinVersion}`');
+    expect(declaration).toContain("| Revision | `TP-1`");
+    expect(wireDoc).toContain('`profile: {id: "dacs-testnet-tp1", revision: "TP-1", base: "d45c0a29…0f20", chainIdentity, pinVersion}`');
     expect(wireDoc).toContain("identity binding is approved, on 2026-10-15 at 21:23Z, as proposed");
     expect(page).toContain("This rule was approved on 2026-10-15.");
     // The pre-revision profile member appears only where it is named as refused.
@@ -341,11 +347,8 @@ describe("import closure", () => {
     // node:child_process qualifies journal restart publication; node:fs and node:path
     // access the local journal and its restart probe (journal.ts, journalRestart.ts).
     expect([...external].sort()).toEqual(["node:async_hooks", "node:child_process", "node:crypto", "node:fs", "node:path", "node:util"]);
-    // The boundary, not an exact file list: a pure module main adds under these directories (as #357's
-    // canonical/jid1Addressing.ts) stays inside it; a rail, substrate, storage or negotiation module does not.
-    // The one exception is the SDK's own DACS-3 §8.5.2 verifier (validateFixedPriceAgreementBinding) a continuation
-    // runs, and the pure modules it loads: its pricing, RFQ, negotiation message and pay-alternative (APR-3) checks. None does I/O; the
-    // built-in list above is unchanged.
+    // Pin the extra modules reached by the commitment verifier, agreement and RFQ routes.
+    // Keep the built-in imports and the two journal filesystem users checked separately.
     const modules = [...seen].map((href) => href.replace(/^.*\/src\//, ""));
     // internal/rig-evidence.ts stamps and verifies the outer networkProfile field on wire journal records.
     const allowed = /^(?:artifacts|canonical|crypto|identity|wire)\/[A-Za-z0-9]+\.ts$|^wire\/node-endpoint\.ts$|^ingress\/v1\/(?:bytes|contract|profile)\/[A-Za-z0-9]+\.ts$|^internal\/(?:deepFreeze|arrayBufferView|hexBytes|isRecord|rig-context|rig-evidence|schema)\.ts$|^negotiate\/(?:jobId|commitment|fixedPrice|fixedPriceExchange|rfq|rfqAgreement|rfqAmount|rfqPacketSize|rfqSession|durableRfqLifecycle|channel|negotiationId|negotiationMessage|negotiationRefusals)\.ts$|^rails\/payAlternative\.ts$|^(?:errors|version)\.ts$/;

@@ -6,9 +6,14 @@ import * as wire from "../../src/wire/index.js";
 import { journalDirectory } from "./requestJournalFixture.js";
 import { JOB, NOW, P, world } from "./reservationFixture.js";
 
-const EFFECT_ROUTES = wire.DACS_SELLER_HTTP_ROUTES.filter((r) => r.auth === "signed" && r.effect === "effect" && r.path !== wire.DACS_SELLER_HTTP_PATHS.context).map((r) => r.path);
+const EFFECT_ROUTES = wire.DACS_SELLER_HTTP_ROUTES.filter((r) => r.auth === "signed" && r.effect === "effect" && !wire.isPreAgreementRoute(r.path)).map((r) => r.path);
 const READ_ROUTES = [P.state, P.bundleBuyerCopy];
 const TIMEOUT_MS = 60_000;
+
+it("keeps context and entry outside ordinary deferred effects", () => {
+  expect(EFFECT_ROUTES).not.toContain(P.context);
+  expect(EFFECT_ROUTES).not.toContain(P.entry);
+});
 
 /** A journal in a fresh directory, and the names of the files in it. */
 function journalWithFiles(options?: wire.WireRequestJournalOptions) {

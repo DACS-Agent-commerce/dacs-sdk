@@ -1,3 +1,4 @@
+import "../wire/private/revision.js";
 import { createHash, sign } from "node:crypto";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
@@ -192,10 +193,15 @@ describe("building a negotiation message", () => {
     ["a sealed-bid type", { ...offer(), type: "sealed-envelope-commit" }, "type"],
     ["an amount that is not minimal", offer("8.0"), "body"],
     ["an offer that answers a message", { ...offer(), sequence: 2, refs: { repliesTo: 1 } }, "body"],
-    ["a stop that answers a message", { ...abort(), refs: { repliesTo: 1 } }, "body"],
   ])("refuses %s", (_name, fields, reason) => {
     expect(thrown(() => buildNegotiationMessage(fields as UnsignedNegotiationMessage)).code)
       .toBe(`negotiation.message_${reason}`);
+  });
+
+  test("allows a stop that answers a message", () => {
+    const draft = buildNegotiationMessage(unsignedFields({ ...abort(), refs: { repliesTo: 1 } }));
+    expect(draft.message.refs).toEqual({ repliesTo: 1 });
+    expect(draft.summary).toEqual({ type: "abort", reason: "withdrawn", repliesTo: 1 });
   });
 });
 
@@ -220,12 +226,15 @@ describe("five closed RFQ bodies", () => {
     }
   });
 
-  test("acceptance carries one positive safe sequence consistent with the reply", () => {
-    for (const acceptedSequence of [0, -1, 1.5, "2", null, 1]) {
+  test("acceptance carries one positive safe sequence consistent with the reply when built locally", () => {
+    for (const acceptedSequence of [0, -1, 1.5, "2", null]) {
       const fields = { ...accept(), body: { rfqBodyVersion: "1", acceptedSequence } };
       expect(outcome(signed(fields))).toBe("message_body");
       expect(thrown(() => buildNegotiationMessage(unsignedFields(fields))).code).toBe("negotiation.message_body");
     }
+    const mismatched = { ...accept(), body: { rfqBodyVersion: "1", acceptedSequence: 1 } };
+    expect(outcome(signed(mismatched))).toBe("accepted");
+    expect(thrown(() => buildNegotiationMessage(unsignedFields(mismatched))).code).toBe("negotiation.message_body");
     for (const body of [price("9"), { ...price("9"), acceptedSequence: 2 }]) {
       expect(outcome(signed({ ...accept(), body }))).toBe("message_body");
     }

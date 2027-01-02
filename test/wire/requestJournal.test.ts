@@ -29,8 +29,13 @@ const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 /** The journal suites sign repeatedly and fsync every durable step: far past Vitest's 5 s default on a loaded machine. */
 const JOURNAL_TEST_TIMEOUT_MS = 60_000;
 
-const EFFECT_ROUTES = wire.DACS_SELLER_HTTP_ROUTES.filter((r) => r.auth === "signed" && r.effect === "effect" && r.path !== wire.DACS_SELLER_HTTP_PATHS.context).map((r) => r.path);
+const EFFECT_ROUTES = wire.DACS_SELLER_HTTP_ROUTES.filter((r) => r.auth === "signed" && r.effect === "effect" && !wire.isPreAgreementRoute(r.path)).map((r) => r.path);
 const PAYMENT_AND_DELIVERY = [P.payments, P.bundleRequest] as const;
+
+it("keeps context and entry outside Agreement journal checks", () => {
+  expect(EFFECT_ROUTES).not.toContain(P.context);
+  expect(EFFECT_ROUTES).not.toContain(P.entry);
+});
 
 describe("an effect route without the SDK's journal", { timeout: JOURNAL_TEST_TIMEOUT_MS }, () => {
   // None came from openWireRequestJournal, a journal that declares itself durable included; none is ever called.

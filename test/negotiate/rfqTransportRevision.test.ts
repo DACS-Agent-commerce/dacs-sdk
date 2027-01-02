@@ -4,7 +4,7 @@ it.each([false, true])("transport reasons and rejected turns with Phase 1 = %s",
   vi.resetModules();
   vi.doMock("../../src/wire/revision.js", () => ({ phaseOneWire }));
   const { openTalk, JOB_ID, proposal } = await import("../support/negotiationTalk.js");
-  const { buyer } = await openTalk({ buyer: { transport: {
+  const { buyer } = await openTalk({ hosted: false, buyer: { transport: {
     publish: async () => ({ disposition: "indeterminate", reason: "waiting for transport" }),
     reconcile: async () => ({ disposition: "rejected", reason: "transport declined" }),
   } } });

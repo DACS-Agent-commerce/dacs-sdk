@@ -197,7 +197,7 @@ async function fixture(policy?: Listing["terms"]["transcriptDisclosurePolicy"]) 
   return { value, session, agreement, messages: [offer, accept] };
 }
 
-async function signedTalk() {
+async function signedTalk(implicit = false) {
   const { buyer, seller, message, NOW } = talk;
   const input = talk.openInput();
   const opened = await openRfqSession({ ...input, startedAt: NOW }, () => "pass");
@@ -210,8 +210,8 @@ async function signedTalk() {
   const originals = [
     message(channelId, buyer, "offer", 1, { amount: "8", refs: {}, note: { tags: ["first"] } }),
     message(channelId, seller, "counter", 3, { amount: "9", repliesTo: 1, quote: true }),
-    message(channelId, buyer, "counter", 7, { amount: "8", quote: false }),
-    message(channelId, seller, "accept", 10, { acceptedSequence: 7, refs: {}, note: { tags: ["last"] } }),
+    message(channelId, buyer, "counter", 7, { amount: "8", ...(!implicit && { repliesTo: 3 }), quote: false }),
+    message(channelId, seller, "accept", 10, { acceptedSequence: 7, ...(implicit ? { refs: {} } : { repliesTo: 7 }), note: { tags: ["last"] } }),
   ];
   const messages: TestMessage<NegotiationSignature>[] = [];
   for (const bytes of originals) {
@@ -229,8 +229,8 @@ async function signedTalk() {
 }
 
 describe("signed RFQ transcript", () => {
-  test("checks every original field and hash at preparation and disclosure", async () => {
-    const { members, verifiedListing, input } = await signedTalk();
+  test.each([false, true])("checks every original field and hash at preparation and disclosure, implicit replies %s", async implicit => {
+    const { members, verifiedListing, input } = await signedTalk(implicit);
     const expected = structuredClone(input.messages);
     const calls: unknown[] = [];
     const result = await prepareRfqTranscript(input, async (fields) => {
@@ -265,7 +265,7 @@ describe("signed RFQ transcript", () => {
   });
 
   test("authenticates extensions and binds the complete final acceptance", async () => {
-    const { members, input } = await signedTalk();
+    const { members, input } = await signedTalk(true);
     const original = input.messages[0]!;
     input.messages[0] = { ...original, note: { tags: ["other"] } };
     const changed = await prepareRfqTranscript(input, ({ message }) =>
@@ -279,6 +279,10 @@ describe("signed RFQ transcript", () => {
         decision: "fail", reason: "RFQ transcript endpoint differs from the accepted checkpoint",
       });
     }
+    input.messages[3] = { ...final, refs: { repliesTo: 3 } };
+    expect(await prepareRfqTranscript(input, () => "pass")).toMatchObject({
+      decision: "fail", code: "rfq.transcript_invalid", reason: "RFQ transcript acceptance is not exact",
+    });
   });
 
   test("checks the latest proposal number even when the price repeats", async () => {

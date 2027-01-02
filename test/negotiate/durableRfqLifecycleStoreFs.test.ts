@@ -268,7 +268,7 @@ describe("keyed durable RFQ filesystem store", () => {
       });
       const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
         async publish() {
-          return { disposition: "acknowledged" };
+          return { disposition: "acknowledged", verifiedAt: NOW };
         },
         async reconcile() {
           return { disposition: "absent" };
@@ -335,7 +335,7 @@ describe("keyed durable RFQ filesystem store", () => {
       });
       const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
         async publish() {
-          return { disposition: "acknowledged" };
+          return { disposition: "acknowledged", verifiedAt: NOW };
         },
         async reconcile() {
           return { disposition: "absent" };
@@ -576,7 +576,11 @@ describe("keyed durable RFQ filesystem store", () => {
     60_000,
   );
 
-  test("recovers the exact pending packet through a new store and client instance", async () => {
+  test.each([false, true])("recovers the exact pending packet through a new store and client instance, two-sided %s", async twoSided => {
+    build.twoSided = twoSided;
+    const receipt = twoSided
+      ? { disposition: "acknowledged" as const, verifiedAt: NOW }
+      : { disposition: "acknowledged" as const };
     const parent = await root();
     const dir = join(parent, "buyer-rfq");
     const integrityKey = randomBytes(32);
@@ -588,13 +592,13 @@ describe("keyed durable RFQ filesystem store", () => {
         return { disposition: "indeterminate" as const, reason: "response lost" };
       }
       accepted.set(packet.packetId, structuredClone(packet));
-      return { disposition: "acknowledged" as const };
+      return receipt;
     });
     const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       publish,
       async reconcile(packet) {
         return accepted.has(packet.packetId)
-          ? { disposition: "acknowledged" as const }
+          ? receipt
           : { disposition: "absent" as const };
       },
     };
@@ -641,7 +645,7 @@ describe("keyed durable RFQ filesystem store", () => {
     const integrityKey = randomBytes(32);
     const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       async publish() {
-        return { disposition: "acknowledged" };
+        return { disposition: "acknowledged", verifiedAt: NOW };
       },
       async reconcile() {
         return { disposition: "absent" };
@@ -722,7 +726,7 @@ describe("keyed durable RFQ filesystem store", () => {
     await utimes(path, old, old);
     const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       async publish() {
-        return { disposition: "acknowledged" };
+        return { disposition: "acknowledged", verifiedAt: NOW };
       },
       async reconcile() {
         return { disposition: "absent" };
@@ -758,7 +762,7 @@ describe("keyed durable RFQ filesystem store", () => {
     await utimes(path, old, old);
     const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       async publish() {
-        return { disposition: "acknowledged" };
+        return { disposition: "acknowledged", verifiedAt: NOW };
       },
       async reconcile() {
         return { disposition: "absent" };
@@ -784,7 +788,7 @@ describe("keyed durable RFQ filesystem store", () => {
     const integrityKey = randomBytes(32);
     const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       async publish() {
-        return { disposition: "acknowledged" };
+        return { disposition: "acknowledged", verifiedAt: NOW };
       },
       async reconcile() {
         return { disposition: "absent" };
@@ -862,7 +866,7 @@ describe("keyed durable RFQ filesystem store", () => {
     });
     const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       async publish() {
-        return { disposition: "acknowledged" };
+        return { disposition: "acknowledged", verifiedAt: NOW };
       },
       async reconcile() {
         return { disposition: "absent" };
@@ -912,7 +916,7 @@ describe("keyed durable RFQ filesystem store", () => {
     });
     const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       async publish() {
-        return { disposition: "acknowledged" };
+        return { disposition: "acknowledged", verifiedAt: NOW };
       },
       async reconcile() {
         return { disposition: "absent" };
@@ -949,7 +953,7 @@ describe("keyed durable RFQ filesystem store", () => {
     });
     const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       async publish() {
-        return { disposition: "acknowledged" };
+        return { disposition: "acknowledged", verifiedAt: NOW };
       },
       async reconcile() {
         return { disposition: "absent" };
@@ -978,7 +982,7 @@ for (const jump of [-60_000, 60_000]) {
     const store = await createFsDurableRfqLifecycleStore<NegotiationSignature>({ dir, role: "buyer", integrityKey: randomBytes(32), lockTimeoutMs: 10, lockPollMs: 2 });
     await writeFile(lockPath(dir), JSON.stringify({ pid: process.pid, token: "held" }), { mode: 0o600 });
     const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
-      async publish() { return { disposition: "acknowledged" }; },
+      async publish() { return { disposition: "acknowledged", verifiedAt: NOW }; },
       async reconcile() { return { disposition: "absent" }; },
     };
     const client = createDurableRfqLifecycleClient(clientOptions(store, transport));

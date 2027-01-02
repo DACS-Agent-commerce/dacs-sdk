@@ -3,6 +3,7 @@
 import { readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { assertEndpointProof, CONTINUING_PATHS, isCommittedRoute } from "../../src/wire/discovery.js";
+import { phaseOneWire } from "../../src/wire/revision.js";
 import * as wire from "../../src/wire/index.js";
 import { buyerSide, entryPoints, type Buyer } from "./buyerFixture.js";
 import { received, signedAgreement, tp1Listing } from "./commitmentFixture.js";
@@ -11,7 +12,7 @@ import { ENDPOINT, JOB, LISTING, NOW, P, PIN } from "./reservationFixture.js";
 
 const CLASSES = {
   starting: [P.context, P.proposals, P.commitments, P.commitmentSignature],
-  preAgreement: [P.contextChallenge],
+  preAgreement: [P.contextChallenge, ...(phaseOneWire ? ["/dacs/v1/negotiations/entry"] : [])],
   // Readback before any commitment exists; the public discovery document is one, and has no signed-request entry.
   preCommitmentReadback: [P.state, wire.DACS_SELLER_DISCOVERY_PATH],
   continuing: [P.payments, P.bundleRequest, P.bundleCountersignature, P.bundleBuyerCopy],
@@ -46,6 +47,7 @@ const FAULTS: Fault[] = [
 
 describe("route classification", () => {
   it("CAP every route is classified once and every continuing route refuses signing, proof and seller admission without full evidence: classes", () => {
+    expect(P.entry).toBe(phaseOneWire ? "/dacs/v1/negotiations/entry" : undefined);
     const classified = Object.values(CLASSES).flat();
     expect(new Set(classified).size).toBe(classified.length);
     expect([...classified].sort()).toEqual([...wire.DACS_SELLER_HTTP_ROUTES.filter((route) => route.auth !== "session").map((route) => route.path)].sort());

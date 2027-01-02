@@ -288,6 +288,109 @@ describe("canonical form errors", () => {
     expect(thrown).toBeInstanceOf(DacsError);
     expect(thrown).toMatchObject({ code, category: "permanent", message });
   });
+
+  it("handles ASCII fast-path boundaries, single-key objects, and key validation order", () => {
+    expect(canonicalize("")).toBe('""');
+    expect(canonicalize(" ~!#$%&'()*+,-./09:;=?@AZ[]^_`az{|}")).toBe('" ~!#$%&\'()*+,-./09:;=?@AZ[]^_`az{|}"');
+    expect(canonicalize("\x1f\x7f")).toBe('"\\u001f\x7f"');
+    expect(canonicalize({ z: 1, skip: undefined })).toBe('{"z":1}');
+    expect(canonicalize({ "\x7f": "\x20", "a": "b" })).toBe('{"a":"b","\x7f":" "}');
+    expect(canonicalize({ "\x22": "\x5c" })).toBe('{"\\"":"\\\\"}');
+    expect(() => canonicalize({ "\ud800": 1, a: 1n })).toThrow(/high surrogate/);
+    expect(() => canonicalize(Object.defineProperty({ a: 1 }, "hidden", { value: 2, enumerable: false }))).toThrow(DacsError);
+  });
+
+  it("checks all own keys and descriptors before lone-surrogate key errors", () => {
+    const withSymbol = { "\ud800": 1, [Symbol("s")]: 2 };
+    const withHidden = Object.defineProperty({ "\udfff": 1 }, "z", { value: 2, enumerable: false });
+    let getterReads = 0;
+    const withAccessor = Object.defineProperty({ "\ud800": 1 }, "z", {
+      enumerable: true,
+      get() {
+        getterReads += 1;
+        return 2;
+      },
+    });
+    expect(() => canonicalize(withSymbol)).toThrow(
+      expect.objectContaining({
+        code: "canonical.container_not_plain",
+        message: "canonical form: symbol-keyed properties are not valid JSON",
+      }),
+    );
+    expect(() => canonicalize(withHidden)).toThrow(
+      expect.objectContaining({
+        code: "canonical.container_not_plain",
+        message: "canonical form: object properties must be enumerable data properties",
+      }),
+    );
+    expect(() => canonicalize(withAccessor)).toThrow(
+      expect.objectContaining({
+        code: "canonical.container_not_plain",
+        message: "canonical form: object properties must be enumerable data properties",
+      }),
+    );
+    expect(getterReads).toBe(0);
+  });
+
+  it("collects canonical object entries through Object.entries as before", () => {
+    const counts = { keys: 0, desc: 0, get: 0 };
+    const forwarding = new Proxy(
+      { x: 1 },
+      {
+        ownKeys(target) {
+          counts.keys += 1;
+          return Reflect.ownKeys(target);
+        },
+        getOwnPropertyDescriptor(target, key) {
+          counts.desc += 1;
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+        get(target, key, receiver) {
+          counts.get += 1;
+          return Reflect.get(target, key, receiver);
+        },
+      },
+    );
+    expect(canonicalize(forwarding)).toBe('{"x":1}');
+    expect(counts).toEqual({ keys: 2, desc: 2, get: 1 });
+
+    const changed = new Proxy({ x: 1 }, { get: () => 2 });
+    expect(canonicalize(changed)).toBe('{"x":2}');
+
+    const omitted = new Proxy({ x: 1 }, { get: () => undefined });
+    expect(canonicalize(omitted)).toBe("{}");
+
+    const bigint = new Proxy({ x: 1 }, { get: () => 1n });
+    expect(() => canonicalize(bigint)).toThrow(
+      expect.objectContaining({
+        code: "canonical.type_unsupported",
+        message: "canonical form: bigint not allowed; carry large integers as decimal or 0x-hex strings",
+      }),
+    );
+
+    const throwingGet = new Proxy(
+      { x: 1 },
+      {
+        get() {
+          throw new Error("get failed");
+        },
+      },
+    );
+    expect(() => canonicalize(throwingGet)).toThrow("get failed");
+
+    let descCalls = 0;
+    const throwingSecondDesc = new Proxy(
+      { x: 1 },
+      {
+        getOwnPropertyDescriptor(target, key) {
+          descCalls += 1;
+          if (descCalls === 2) throw new Error("second descriptor");
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+      },
+    );
+    expect(() => canonicalize(throwingSecondDesc)).toThrow("second descriptor");
+  });
 });
 
 function nestedArrays(depth: number): unknown {

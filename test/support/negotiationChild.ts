@@ -57,6 +57,7 @@ export interface ChildWork {
   decline?: boolean;
   aggregateBytes?: number;
   receipt?: "indeterminate";
+  loseTurns?: boolean;
   /** The signer of the Agreement fails. */
   locked?: boolean;
   /** What this side sends arrives, and no receipt ever comes back. */
@@ -77,6 +78,7 @@ export interface ChildAnswer {
   status: string;
   turnCount: number;
   agreed?: string;
+  /** First arrival of the saved proposal. */
   arrivedAt?: number;
   numberGiven: number;
   drafts: number;
@@ -112,7 +114,7 @@ export function runNegotiationChild(
   });
 }
 
-/** The lines the processes left in `sent` or `signed`. */
-export async function linesOf(dir: string, name: "sent" | "signed"): Promise<string[]> {
+/** Durable events saved by the child processes. */
+export async function linesOf(dir: string, name: "sent" | "signed" | "submitted" | "proofs"): Promise<string[]> {
   return (await readFile(join(dir, name), "utf8")).split("\n").filter((line) => line !== "");
 }

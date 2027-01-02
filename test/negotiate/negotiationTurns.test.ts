@@ -1,3 +1,5 @@
+import "../wire/private/revision.js";
+import { negotiationMembers } from "../../src/negotiate/rfqSession.js";
 import { refuseTurn } from "../../src/negotiate/negotiationRefusals.js";
 import { describe, expect, test, vi } from "vitest";
 
@@ -11,6 +13,7 @@ import {
   createInMemoryDurableRfqLifecycleStore,
   durableRfqLifecycleRecordViolation,
   rfqLifecyclePacketId,
+  readNegotiationEnvelope,
   type DurableRfqLifecycleStore,
   type NegotiationSignature,
 } from "../../src/negotiate/index.js";
@@ -32,20 +35,26 @@ async function talk(parameters: Record<string, unknown> = {}) {
   const side = {
     channelId,
     state: () => state,
-    agreementSigned: false,
+    finalized: false,
     async receive(bytes: Uint8Array, at = NOW): Promise<string> {
-      const result = await advanceRfqSession(state, bytes, at, saved, side.agreementSigned);
+      const result = await advanceRfqSession(state, bytes, at, saved, side.finalized);
       if (result.decision !== "pass") {
         if ("state" in result && result.state !== undefined) state = result.state as RfqSessionState;
         return result.code?.replace("negotiation.", "") ?? result.reason;
       }
+      if (result.outcome === undefined) throw new Error("Missing price talk outcome");
+      if (result.outcome === "conflict" || result.outcome === "ignored") expect(result.state).toEqual(state);
       if (result.repeated) {
-        expect(result.state).toEqual(state);
+        expect(result.outcome).toBe("ignored");
         return "same result";
       }
+      if (result.outcome === "conflict" || side.finalized) return result.outcome;
+      if (result.outcome === "ignored" && state.status !== "accepted") return result.outcome;
+      const read = readNegotiationEnvelope(bytes, channelId, negotiationMembers(state));
+      if (read.decision !== "pass") throw new Error(read.code);
+      saved.push({ sequence: read.unsigned.sequence, messageHash: read.messageHash });
       state = result.state as RfqSessionState;
-      saved.push({ sequence: state.lastSequence, messageHash: state.lastMessageHash! });
-      return state.status;
+      return result.outcome === "applied" ? state.status : result.outcome;
     },
     says: (author: Party, type: string, sequence: number, fields?: MessageFields, at?: number) =>
       side.receive(message(channelId, author, type, sequence, fields), at),
@@ -59,7 +68,8 @@ async function talk(parameters: Record<string, unknown> = {}) {
 
 describe("a received message", () => {
   test("turn refusals give the base sentence for each decision", () => {
-    expect(refuseTurn("negotiation.number_conflict").sentence).toBe("Two different messages used the same number. The new one was ignored.");
+    expect(refuseTurn("negotiation.number_conflict").sentence).toBe("The signed records disagree about which message has this number. The negotiation stopped.");
+    expect(refuseTurn("negotiation.order_conflict").sentence).toBe("An earlier message arrived after a later one was already used. The negotiation stopped.");
     expect(refuseTurn("negotiation.turn_not_yours").sentence).toBe("A message came out of turn.");
     expect(refuseTurn("negotiation.turn_type").sentence).toBe(`This kind of message isn't possible at this point. ${NOTHING_HAPPENED}`);
     expect(refuseTurn("negotiation.turn_reply").sentence).toBe("The reply does not name the current offer.");
@@ -96,40 +106,46 @@ describe("a received message", () => {
     expect(await side.says(buyer, "reject", 3, { repliesTo: 2 })).toBe("rejected");
     expect(await side.receive(offer, NOW + 10 * LIMIT)).toBe("same result");
     expect(side.state().status).toBe("rejected");
-    expect(await side.says(buyer, "offer", 4, { amount: "8" })).toBe("talk_ended");
+    expect(await side.says(buyer, "offer", 4, { amount: "8" })).toBe("ignored");
   });
 
   test("a second message with the same number is refused and the first one stays", async () => {
     const side = await talk();
     await side.offer("8");
-    expect(await side.offer("9")).toBe("number_conflict");
+    expect(await side.offer("9")).toBe("conflict");
     expect(side.state().standingProposal?.price.amount).toBe("8");
     expect(await (await talk()).offer("9")).toBe("open");
   });
 
-  test("a message that comes too early is refused and not kept", async () => {
+  test("a premature acceptance counts once and ends bargaining", async () => {
     const side = await talk();
     await side.offer();
-    expect(await side.accept()).toBe("turn_not_yours");
-    expect(await side.counter()).toBe("open");
-    expect(side.state()).toMatchObject({ status: "open", turnCount: 2 });
-    expect(await side.accept()).toBe("accepted");
+    expect(await side.accept()).toBe("wrong");
+    expect(await side.counter()).toBe("ignored");
+    expect(side.state()).toMatchObject({ status: "aborted", turnCount: 2 });
+    expect(await side.accept()).toBe("same result");
   });
 
-  test("an answer to an older message is refused", async () => {
+  test("an acceptance answering an older message settles nothing and counts as a turn", async () => {
     const side = await talk();
     await side.offer();
     await side.counter();
-    expect(await side.accept({ acceptedSequence: 1, repliesTo: 1 })).toBe("turn_reply");
-    expect(await side.accept({ acceptedSequence: 2, repliesTo: 2 })).toBe("accepted");
+    expect(await side.accept({ acceptedSequence: 1, repliesTo: 1 })).toBe("open");
+    expect(side.state()).toMatchObject({ status: "open", turnCount: 3, failedAccepts: 1 });
+    expect(side.state().agreed).toBeUndefined();
+    expect(await side.says(buyer, "accept", 4, { acceptedSequence: 2, repliesTo: 2 })).toBe("accepted");
   });
 
-  test("an acceptance without a reply must name the standing proposal", async () => {
+  test("an acceptance without a reply settles nothing and counts as a turn", async () => {
     const side = await talk();
     await side.offer();
     await side.counter();
-    expect(await side.says(buyer, "accept", 3, { acceptedSequence: 1 })).toBe("price_mismatch");
-    expect(side.state()).toMatchObject({ status: "open", turnCount: 2 });
+    expect(await side.says(buyer, "accept", 3, { acceptedSequence: 1 })).toBe("open");
+    expect(side.state()).toMatchObject({ status: "open", turnCount: 3, failedAccepts: 1 });
+    expect(side.state().agreed).toBeUndefined();
+    // The right price without the reply is no acceptance either. It counts again and agrees nothing.
+    expect(await side.says(buyer, "accept", 4, { acceptedSequence: 2 })).toBe("open");
+    expect(side.state()).toMatchObject({ status: "open", turnCount: 4, failedAccepts: 2 });
     expect(side.state().agreed).toBeUndefined();
   });
 
@@ -139,13 +155,13 @@ describe("a received message", () => {
       expect(await side.offer("8")).toBe("open");
       expect(await side.counter("9")).toBe("open");
       expect(await side.says(buyer, "counter", 3, { amount: "8", repliesTo: 2 })).toBe("open");
-      const before = side.state();
       const answer = await side.says(seller, "accept", 4, {
         acceptedSequence, ...(withReply ? { repliesTo: acceptedSequence } : {}),
       });
-      if (acceptedSequence === 1) {
-        expect(answer).toBe(withReply ? "turn_reply" : "price_mismatch");
-        expect(side.state()).toEqual(before);
+      if (acceptedSequence === 1 || !withReply) {
+        expect(answer).toBe("open");
+        expect(side.state()).toMatchObject({ status: "open", turnCount: 4, failedAccepts: 1 });
+        expect(side.state().agreed).toBeUndefined();
       } else {
         expect(answer).toBe("accepted");
         expect(side.state()).toMatchObject({ turnCount: 3, agreed: {
@@ -161,7 +177,7 @@ describe("a received message", () => {
     for (let n = 2; n <= maxTurns; n++) {
       expect(await side.says(n % 2 ? buyer : seller, "counter", n, { amount: "9", repliesTo: n - 1 })).toBe("open");
     }
-    expect(await side.says(buyer, "accept", maxTurns + 1, { acceptedSequence: maxTurns })).toBe("accepted");
+    expect(await side.says(buyer, "accept", maxTurns + 1, { acceptedSequence: maxTurns, repliesTo: maxTurns })).toBe("accepted");
     expect(side.state()).toMatchObject({ turnCount: maxTurns, agreed: { amount: "9", sequence: maxTurns + 1 } });
     expect(rfqSessionCheckpointHash(side.state())).toMatch(/^[0-9a-f]{64}$/);
   });
@@ -189,7 +205,7 @@ describe("a received message", () => {
     await side.counter();
     expect(await side.accept({ sentAt: NOW + 1 }, NOW + LIMIT + 1)).toBe("turn_late");
     expect(side.state()).toMatchObject({ status: "timed-out", terminalReason: `No answer in time. ${NOTHING_HAPPENED}` });
-    expect(await side.says(buyer, "accept", 4, { acceptedSequence: 2, repliesTo: 2 }, NOW)).toBe("turn_late");
+    expect(await side.says(buyer, "accept", 4, { acceptedSequence: 2, repliesTo: 2 }, NOW)).toBe("ignored");
     const early = await talk();
     await early.offer();
     await early.counter();
@@ -199,7 +215,7 @@ describe("a received message", () => {
   test("numbers may jump up and never go down", async () => {
     const side = await talk();
     await side.offer("8", 5);
-    expect(await side.says(seller, "counter", 3, { amount: "9", repliesTo: 2 })).toBe("number_old");
+    expect(await side.says(seller, "counter", 3, { amount: "9", repliesTo: 2 })).toBe("conflict");
     expect(await side.says(seller, "counter", Number.MAX_SAFE_INTEGER, { amount: "9", repliesTo: 5 })).toBe("open");
     expect(side.state().lastSequence).toBe(Number.MAX_SAFE_INTEGER);
     const other = await talk();
@@ -222,19 +238,36 @@ describe("a received message", () => {
     const crossed = await talk();
     await crossed.offer();
     await crossed.counter();
-    expect(await crossed.says(buyer, "abort", 2)).toBe("number_conflict");
+    expect(await crossed.says(buyer, "abort", 2)).toBe("conflict");
     const first = await talk();
     expect(await first.says(seller, "abort", 1)).toBe("aborted");
     expect(rfqSessionCheckpointHash(first.state())).toMatch(/^[0-9a-f]{64}$/);
   });
 
-  test("a price is compared to the last digit and a refused price uses no turn", async () => {
-    const side = await talk();
-    expect(await side.offer("6.999999999")).toBe("price_range");
-    expect(await side.offer("11.000000001")).toBe("price_range");
-    expect(side.state().turnCount).toBe(0);
-    expect(await side.offer("7", 2)).toBe("open");
-    expect(await (await talk()).offer("11")).toBe("open");
+  test("the price band includes both endpoints and counts prices outside it", async () => {
+    for (const amount of ["6.999999999", "11.000000001"]) {
+      const side = await talk();
+      expect(await side.offer(amount)).toBe("wrong");
+      expect(side.state().turnCount).toBe(1);
+      expect(await side.offer("7", 2)).toBe("ignored");
+    }
+    for (const amount of ["7", "11"]) expect(await (await talk()).offer(amount)).toBe("open");
+  });
+
+  test.each(["abort", "reject"])("an authenticated %s has priority over the body and turn", async (type) => {
+    for (const turn of [0, 1, 3]) for (const fields of [{}, { body: null }, { repliesTo: 5 }]) {
+      const side = await talk();
+      if (turn) await side.offer();
+      if (turn === 3) { await side.counter(); await side.accept(); }
+      const before = side.state();
+      const ignored = turn === 3 && type === "reject";
+      expect(await side.says(buyer, type, 5, fields)).toBe(ignored ? "ignored" : type === "abort" ? "aborted" : "rejected");
+      expect(side.state().turnCount).toBe(before.turnCount);
+      expect(side.state().agreed).toEqual(ignored ? before.agreed : undefined);
+      const sentence = type === "abort" ? "Buyer ended the negotiation." : "Buyer declined.";
+      // After an accept only the durable record knows whether a signature was saved, so the session promises nothing.
+      if (!ignored) expect(side.state().terminalReason).toBe(turn === 3 ? sentence : `${sentence} ${NOTHING_HAPPENED}`);
+    }
   });
 
   test("after an accept only an abort or the time limit ends the talk", async () => {
@@ -246,7 +279,7 @@ describe("a received message", () => {
       return side;
     };
     const side = await accepted();
-    expect(await side.says(seller, "counter", 4, { amount: "10", repliesTo: 3 })).toBe("talk_accepted");
+    expect(await side.says(seller, "counter", 4, { amount: "10", repliesTo: 3 })).toBe("ignored");
     expect(side.state().agreed?.amount).toBe("9");
     expect(await side.says(seller, "abort", 104)).toBe("aborted");
     expect(side.state().agreed).toBeUndefined();
@@ -257,11 +290,47 @@ describe("a received message", () => {
     expect(late.state().status).toBe("timed-out");
 
     const signed = await accepted();
-    signed.agreementSigned = true;
+    signed.finalized = true;
     const before = signed.state();
-    expect(await signed.says(seller, "abort", 104, {}, NOW + LIMIT + 1)).toBe("talk_accepted");
-    expect(await signed.accept({}, NOW + LIMIT + 1)).toBe("same result");
+    expect(await signed.says(seller, "abort", 104, {}, NOW + LIMIT + 1)).toBe("ignored");
+    expect(await signed.accept({}, NOW + LIMIT + 1)).toBe("ignored");
     expect(signed.state()).toBe(before);
+  });
+
+  test("an ignored number survives gaps and repeats without moving the accepted endpoint", async () => {
+    const side = await talk();
+    await side.offer();
+    await side.counter();
+    expect(await side.says(buyer, "accept", 5, { acceptedSequence: 2, repliesTo: 2 })).toBe("accepted");
+    const fixed = side.state();
+    expect(await side.says(seller, "counter", 4, { amount: "9" })).toBe("conflict");
+    expect(await side.says(buyer, "counter", 3, { amount: "8" })).toBe("conflict");
+    expect(await side.says(seller, "reject", 6)).toBe("ignored");
+    const nine = message(side.channelId, seller, "offer", 9, { body: { extra: "x" } });
+    expect(await side.receive(nine)).toBe("ignored");
+    expect(await side.receive(nine)).toBe("same result");
+    expect(await side.says(seller, "offer", 9, { amount: "9" })).toBe("conflict");
+    expect(await side.says(seller, "abort", 8)).toBe("conflict");
+    expect(await side.says(seller, "unknown", 10, { body: {} })).toBe("ignored");
+    expect(side.state()).toEqual(fixed);
+  });
+
+  test("a repeat needs both coordinates and the checkpoint counts without a saved list", async () => {
+    const side = await talk();
+    await side.offer("8", 5);
+    const state = side.state();
+    const offer = message(side.channelId, buyer, "offer", 5, { amount: "8" });
+    expect(await advanceRfqSession(state, offer, NOW)).toMatchObject({ outcome: "ignored", repeated: true });
+    const extra = message(side.channelId, seller, "counter", 7, { amount: "9" });
+    const read = readNegotiationEnvelope(extra, side.channelId, negotiationMembers(state));
+    if (read.decision !== "pass") throw new Error(read.code);
+    const saved = [{ sequence: 6, messageHash: read.messageHash }];
+    expect(await advanceRfqSession(state, extra, NOW, saved)).toMatchObject({ outcome: "applied", repeated: false });
+    expect(await advanceRfqSession(state, extra, NOW, saved, true)).toMatchObject({
+      decision: "pass", outcome: "ignored", repeated: false, state,
+    });
+    const invalid = message(side.channelId, { ...party(3), claim: seller.claim }, "counter", 7, { amount: "8" });
+    expect(await advanceRfqSession(state, invalid, NOW, saved, true)).toMatchObject({ decision: "fail" });
   });
 
   test("a message for another talk changes nothing", async () => {
@@ -288,18 +357,35 @@ describe("a received message", () => {
     expect(side.state().terminalReason).toBe(`Seller declined. ${NOTHING_HAPPENED}`);
   });
 
+  test("each wrong pattern counts once and clears standing", async () => {
+    for (const [author, type, fields] of [
+      // A counter that answers another number is no wrong message: see "the first check that fails decides".
+      [buyer, "offer", { amount: "99" }], [seller, "offer", { amount: "99" }],
+      [seller, "counter", { amount: "99", repliesTo: 5 }],
+      [seller, "counter", { body: {} }], [seller, "other", { body: {} }],
+    ] as const) {
+      const side = await talk();
+      await side.offer("8", 5);
+      expect(await side.says(author, type, 6, fields)).toBe("wrong");
+      expect(side.state()).toMatchObject({ status: "aborted", turnCount: 2, lastSequence: 6 });
+      expect(side.state().standingProposal).toBeUndefined();
+      expect(await side.says(author, type, 6, fields)).toBe("same result");
+    }
+  });
+
   test("the first check that fails decides", async () => {
     const side = await talk();
     await side.offer("8", 5);
     // Each message fails its own check and every later one that can apply to it.
-    expect(await side.says(buyer, "counter", 5, { amount: "99", repliesTo: 4 })).toBe("number_conflict");
-    expect(await side.says(buyer, "counter", 4, { amount: "99", repliesTo: 3 })).toBe("number_old");
-    expect(await side.says(buyer, "offer", 6, { amount: "99" })).toBe("turn_not_yours");
-    expect(await side.says(seller, "offer", 6, { amount: "99" })).toBe("turn_type");
-    expect(await side.says(seller, "counter", 6, { amount: "99", repliesTo: 4 })).toBe("turn_reply");
-    expect(await side.says(seller, "counter", 6, { amount: "99", repliesTo: 5 })).toBe("price_range");
-    expect(await side.says(buyer, "counter", 5, { amount: "99", repliesTo: 4 }, NOW + LIMIT + 1)).toBe("number_conflict");
-    expect(await side.says(buyer, "counter", 4, { amount: "99", repliesTo: 3 }, NOW + LIMIT + 1)).toBe("turn_late");
+    expect(await side.says(buyer, "counter", 5, { amount: "99", repliesTo: 4 })).toBe("conflict");
+    expect(await side.says(buyer, "counter", 4, { amount: "99", repliesTo: 3 })).toBe("conflict");
+    expect(await side.says(buyer, "counter", 5, { amount: "99", repliesTo: 4 }, NOW + LIMIT + 1)).toBe("conflict");
+    expect(await side.says(buyer, "counter", 4, { amount: "99", repliesTo: 3 }, NOW + LIMIT + 1)).toBe("conflict");
+    const wrongReply = await talk();
+    await wrongReply.offer("8", 5);
+    expect(await wrongReply.says(seller, "counter", 6, { amount: "99", repliesTo: 4 })).toBe("open");
+    expect(wrongReply.state()).toMatchObject({ turnCount: 2, lastSequence: 6 });
+    expect(wrongReply.state().standingProposal).toBeUndefined();
   });
 });
 
@@ -439,7 +525,7 @@ describe("before this side signs a message of its own", () => {
     else await theirs.client.sendAbort(JOB_ID);
     const draft = theirs.signMessage.mock.calls[0]![0];
     expect(draft.message.body).toEqual({ rfqBodyVersion: "1", reason: "unspecified" });
-    expect(draft.message.refs).toEqual(type === "reject" ? { repliesTo: 1 } : undefined);
+    expect(draft.message.refs).toEqual({ repliesTo: 1 });
   });
 
   test("the same checks run, and a refused message is never shown to the signer", async () => {
@@ -464,7 +550,7 @@ describe("before this side signs a message of its own", () => {
   });
 
   test("a signature with another key is refused, nothing is sent and only the unsigned message is saved", async () => {
-    const { buyer: ours, network } = await openTalk();
+    const { buyer: ours, network } = await openTalk({ hosted: false });
     const before = await ours.record();
     ours.signMessage.mockImplementationOnce(({ messageHash }) => ({
       signatureVersion: "1",

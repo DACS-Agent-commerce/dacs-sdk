@@ -79,20 +79,32 @@ async function folder(name: string): Promise<string> {
 }
 
 const buyerSteps = [
-  "save", "sign", "save", "send", "save", "save", "save", "sign", "save", "send", "save",
-  "sign", "save", "send", "save", "save",
+  "save", "sign", "save", "submitted", "send", "proofs", "save", "save", "save", "sign", "save", "submitted", "send", "proofs", "save",
+  "save", "sign", "save", "send", "save", "save",
 ];
+
+/** The signing of the Agreement is saved first. Killed before the signature is saved too, a side never signs again. */
+function signatureLost(steps: readonly string[], at: number): boolean {
+  const sign = steps.lastIndexOf("sign");
+  return at === sign - 1 || at === sign;
+}
+/** How often the signer saw the Agreement in all processes of a run: never if the kill came before it, else once. */
+const agreementSignatures = (signed: readonly string[]) => signed.filter((line) => line.startsWith("agreement ")).length;
+const signedOnce = (steps: readonly string[], at: number) => at === steps.lastIndexOf("sign") - 1 ? 0 : 1;
 
 test.each([
   ["buyer", buyerSteps, ["1", "3", "agreement"]],
   ["seller", [
-    "save", "save", "sign", "save", "send", "save", "save",
-    "save proposal", "sign", "save", "send", "save",
+    "save", "save", "sign", "save", "submitted", "send", "proofs", "save", "save",
+    "save proposal", "save proposal", "sign", "save",
   ], ["2", "agreement"]],
 ] as const)("the %s resumes after interruption without repeating a saved signature or a confirmed send", async (role, steps, own) => {
   const whole = await runNegotiationChild(built, { ...sides[role], dir: await folder(role), input, now: NOW });
-  const end = {
+  const agreed = {
     status: "accepted", agreed: "9", turnCount: 2, numbers: [1, 2, 3], numberGiven: Number(own.at(-2)), drafts: 0,
+  };
+  const end = {
+    ...agreed,
     signatures: 2,
     ...(role === "seller" && {
       refusal: {
@@ -124,17 +136,19 @@ test.each([
   }));
   for (const [at, { answer, signed, sent }] of results.entries()) {
     const kill = `killed after step ${at + 1}, ${taken[at]}`;
-    expect(answer, kill).toMatchObject(end);
+    const lost = signatureLost(taken, at);
+    const once = signedOnce(taken, at);
+    expect(answer, kill).toMatchObject(lost ? { ...agreed, signatures: 0 } : end);
     if (role === "seller") expect(answer?.arrivedAt, kill).toBe(waits(at) ? NOW : NOW + MINUTE);
-    expect([...new Set(signed)].map((line) => line.split(" ")[0]), kill).toEqual(own);
-    // Only a kill between the signature and its saving shows the same text to the signer again.
-    expect(signed, kill).toHaveLength(own.length + (taken[at] === "sign" ? 1 : 0));
-    // What has arrived is looked up first, so nothing is sent a second time.
-    expect(sent, kill).toHaveLength(own.length);
+    expect([...new Set(signed)].map((line) => line.split(" ")[0]), kill).toEqual(once ? own : own.slice(0, -1));
+    expect(agreementSignatures(signed), kill).toBe(once);
+    // Only a kill between the signature of a message and its saving shows the same text to the signer again.
+    expect(signed, kill).toHaveLength(own.length - 1 + once + (taken[at] === "sign" && !lost ? 1 : 0));
+    // Seller holds agreement-contribution in outbox until host closure and binding. A lost signature sends nothing.
+    expect(sent, kill).toHaveLength(role === "seller" || lost ? own.length - 1 : own.length);
   }
   expect(whole.answer?.steps).toEqual(["save opening", ...steps]);
 }, PROCESS_TIMEOUT_MS);
-
 test.each([
   [1, "indeterminate", 2],
   [3, "rejected", 3],
@@ -153,6 +167,7 @@ test.each([
   expect(await linesOf(dir, "sent")).toHaveLength(2);
 }, PROCESS_TIMEOUT_MS);
 
+
 /**
  * Runs `work` once whole and once per step from `first` on, where it is killed
  * after that step and started again with the changes in `again`.
@@ -161,7 +176,7 @@ async function killedAfterEach(
   name: string, work: Omit<ChildWork, "dir">, again: Partial<ChildWork> = {}, first = "save opening",
 ) {
   const whole = (await runNegotiationChild(built, { ...work, dir: await folder(name) })).answer!;
-  const runs: { kill: string; answer?: ChildAnswer; signed: string[]; sent: string[] }[] = [];
+  const runs: { at: number; kill: string; answer?: ChildAnswer; signed: string[]; sent: string[] }[] = [];
   let next = whole.steps.indexOf(first);
   await Promise.all(Array.from({ length: CHILDREN_AT_A_TIME }, async () => {
     while (next < whole.steps.length) {
@@ -171,7 +186,7 @@ async function killedAfterEach(
       expect(await runNegotiationChild(built, { ...work, dir, stopAfter: at + 1 })).toEqual({ signal: "SIGKILL" });
       const { answer } = await runNegotiationChild(built, { ...work, ...again, dir });
       const kill = `killed after step ${at + 1}, ${whole.steps[at]}`;
-      runs.push({ kill, answer, signed: await linesOf(dir, "signed"), sent: await linesOf(dir, "sent") });
+      runs.push({ at, kill, answer, signed: await linesOf(dir, "signed"), sent: await linesOf(dir, "sent") });
     }
   }));
   return { whole, runs };
@@ -183,23 +198,29 @@ test("a seller that saved the accept after the buyer's time signs once, whatever
   const end = { status: "accepted", agreed: "9", signatures: 2, arrivedAt: NOW };
   expect(whole).toMatchObject(end);
   expect(runs).toHaveLength(whole.steps.length);
-  for (const { kill, answer, signed, sent } of runs) {
-    expect(answer, kill).toMatchObject(end);
-    expect([...new Set(signed)].map((line) => line.split(" ")[0]), kill).toEqual(["2", "agreement"]);
-    expect(sent, kill).toHaveLength(2);
+  for (const { at, kill, answer, signed, sent } of runs) {
+    const once = signedOnce(whole.steps, at);
+    expect(answer, kill).toMatchObject(signatureLost(whole.steps, at) ? { ...end, signatures: 0 } : end);
+    expect([...new Set(signed)].map((line) => line.split(" ")[0]), kill).toEqual(once ? ["2", "agreement"] : ["2"]);
+    expect(agreementSignatures(signed), kill).toBe(once);
+    expect(sent, kill).toHaveLength(1);
+    expect(JSON.parse(sent[0]!).kind, kill).toBe("turn");
   }
 }, PROCESS_TIMEOUT_MS);
 
-test("a seller whose signer fails signs once after a restart, whatever step it was killed after", async () => {
+test("a seller whose signer fails signs after a restart only if it was killed before the signing was saved", async () => {
   const work = { ...sides.seller, moves: sides.seller.moves.slice(0, 4), input, now: NOW, locked: true };
   const { whole, runs } = await killedAfterEach("locked", work, { locked: false }, "save proposal");
   expect(whole).toMatchObject({ status: "accepted", signatures: 0, arrivedAt: NOW });
-  expect(whole.steps.at(-1)).toBe("save proposal");
-  expect(runs).toHaveLength(1);
-  for (const { kill, answer, signed, sent } of runs) {
-    expect(answer, kill).toMatchObject({ status: "accepted", signatures: 2, arrivedAt: NOW });
-    expect(signed.map((line) => line.split(" ")[0]), kill).toEqual(["2", "agreement"]);
-    expect(sent, kill).toHaveLength(2);
+  // The proposal, and then the signing, before the signer fails.
+  expect(whole.steps.slice(-3)).toEqual(["save", "save proposal", "save proposal"]);
+  expect(runs).toHaveLength(2);
+  for (const { at, kill, answer, signed, sent } of runs) {
+    const signs = at === whole.steps.length - 2;
+    expect(answer, kill).toMatchObject({ status: "accepted", signatures: signs ? 2 : 0, arrivedAt: NOW });
+    expect(signed.map((line) => line.split(" ")[0]), kill).toEqual(signs ? ["2", "agreement"] : ["2"]);
+    expect(sent, kill).toHaveLength(1);
+    expect(JSON.parse(sent[0]!).kind, kill).toBe("turn");
   }
 }, PROCESS_TIMEOUT_MS);
 
@@ -216,10 +237,13 @@ test("a seller without a receipt for its accept signs the proposal that names it
   const end = { status: "accepted", agreed: "9", numbers: [1, 2], signatures: 2, arrivedAt: NOW };
   expect(whole).toMatchObject(end);
   expect(runs).toHaveLength(whole.steps.length);
-  for (const { kill, answer, signed, sent } of runs) {
-    expect(answer, kill).toMatchObject(end);
-    expect([...new Set(signed)].map((line) => line.split(" ")[0]), kill).toEqual(["2", "agreement"]);
-    expect(sent, kill).toHaveLength(2);
+  for (const { at, kill, answer, signed, sent } of runs) {
+    const once = signedOnce(whole.steps, at);
+    expect(answer, kill).toMatchObject(signatureLost(whole.steps, at) ? { ...end, signatures: 0 } : end);
+    expect([...new Set(signed)].map((line) => line.split(" ")[0]), kill).toEqual(once ? ["2", "agreement"] : ["2"]);
+    expect(agreementSignatures(signed), kill).toBe(once);
+    expect(sent, kill).toHaveLength(1);
+    expect(JSON.parse(sent[0]!).kind, kill).toBe("turn");
   }
 }, PROCESS_TIMEOUT_MS);
 
@@ -234,8 +258,8 @@ test("a seller's refused stop ends its talk, whatever step it is killed after", 
   const { whole, runs } = await killedAfterEach("stopped", work, { decline: false, moves: ends }, "save proposal");
   const end = { status: "aborted", numbers: [1, 2, 3, 103], signatures: 0, terminalReason: "Seller ended the negotiation." };
   expect(whole).toMatchObject(end);
-  expect(whole.steps.slice(-6)).toEqual(["save proposal", "save proposal", "sign", "save proposal", "send", "save proposal"]);
-  expect(runs).toHaveLength(6);
+  expect(whole.steps.slice(-7)).toEqual(["save proposal", "save proposal", "sign", "save proposal", "submitted", "send", "save proposal"]);
+  expect(runs).toHaveLength(7);
   for (const { kill, answer, signed, sent } of runs) {
     expect(answer, kill).toMatchObject(end);
     expect([...new Set(signed)].map((line) => line.split(" ")[0]), kill).toEqual(["2", "103"]);
@@ -246,14 +270,18 @@ test("a seller's refused stop ends its talk, whatever step it is killed after", 
 test("a refused packet ends no Agreement with both signatures, whatever step the seller is killed after", async () => {
   const work = { ...sides.seller, moves: sides.seller.moves.slice(0, 4), input, now: NOW, agreementAnswer: "rejected" as const };
   const { whole, runs } = await killedAfterEach("refused", work, {}, "save proposal");
-  for (const { kill, answer, signed, sent } of [{ kill: "whole", answer: whole, signed: [], sent: [] }, ...runs]) {
-    expect(answer, kill).toMatchObject({ status: "accepted", signatures: 2 });
+  for (const { at, kill, answer, signed, sent } of [{ at: -1, kill: "whole", answer: whole, signed: [], sent: [] }, ...runs]) {
+    expect(answer, kill).toMatchObject({ status: "accepted", signatures: signatureLost(whole.steps, at) ? 0 : 2 });
     expect(answer, kill).not.toHaveProperty("failureReason");
     if (kill === "whole") continue;
-    expect([...new Set(signed)].map((line) => line.split(" ")[0]), kill).toEqual(["2", "agreement"]);
-    expect(sent, kill).toHaveLength(2);
+    const once = signedOnce(whole.steps, at);
+    expect([...new Set(signed)].map((line) => line.split(" ")[0]), kill).toEqual(once ? ["2", "agreement"] : ["2"]);
+    expect(agreementSignatures(signed), kill).toBe(once);
+    expect(sent, kill).toHaveLength(1);
+    expect(JSON.parse(sent[0]!).kind, kill).toBe("turn");
   }
-  expect(runs).toHaveLength(5);
+  expect(whole.steps.slice(-4)).toEqual(["save proposal", "save proposal", "sign", "save"]);
+  expect(runs).toHaveLength(4);
 }, PROCESS_TIMEOUT_MS);
 
 test("a buyer killed after saving the seller's signature asks for no receipt of its proposal", async () => {
@@ -312,7 +340,7 @@ test.each(["Buyer", "Seller", "Timeout"])("a seller keeps the signed proposal wh
     : by === "Buyer" ? [received(buyer, "abort", 103, {})] : [];
   const end = { ...work, moves: stop, now: by === "Timeout" ? NOW + 16 * MINUTE : NOW };
   // A local abort saves a draft, the signed packet and its receipt.
-  for (const stopAfter of by === "Seller" ? [1, 2, 2] : [1]) {
+  for (const stopAfter of by === "Seller" ? [1, 2, 2, 2] : [1]) {
     expect(await runNegotiationChild(built, { ...end, stopAfter })).toEqual({ signal: "SIGKILL" });
   }
   const ended = (await runNegotiationChild(built, { ...end, moves: [] })).answer;
@@ -332,14 +360,101 @@ test("a counter outside the range confirms only the offer it names across restar
     ...sides.buyer, dir, input, now: NOW, receipt: "indeterminate",
     moves: [sides.buyer.moves[0]!, received(seller, "counter", 2, { amount: "50", repliesTo: 1 })],
   };
-  // Opening, draft, sign, signed offer, send, pending receipt, confirmed receipt.
-  expect(await runNegotiationChild(built, { ...work, stopAfter: 7 })).toEqual({ signal: "SIGKILL" });
-  const { answer } = await runNegotiationChild(built, work);
-  expect(answer).toMatchObject({
-    status: "open", turnCount: 1, numbers: [1], delivery: { state: "acknowledged" }, steps: [],
-  });
+  // The joint save confirms the offer and counts the invalid reply before the stop.
+  expect(await runNegotiationChild(built, { ...work, stopAfter: 8 })).toEqual({ signal: "SIGKILL" });
   expect(await linesOf(dir, "signed")).toHaveLength(1);
   expect(await linesOf(dir, "sent")).toHaveLength(1);
+  const resumed = { ...work, moves: [] };
+  const { answer } = await runNegotiationChild(built, resumed);
+  expect(answer).toMatchObject({
+    status: "aborted", turnCount: 2, numbers: [1], delivery: { state: "acknowledged" }, numberGiven: 102,
+  });
+  const signed = await linesOf(dir, "signed");
+  expect(signed.map(line => line.split(" ")[0])).toEqual(["1", "102"]);
+  expect(await linesOf(dir, "sent")).toHaveLength(2);
+  const settled = await runNegotiationChild(built, resumed);
+  expect(settled.answer).toMatchObject({ status: "aborted", numbers: [1, 102], delivery: { state: "acknowledged" } });
+  expect(await linesOf(dir, "signed")).toEqual(signed);
+  expect(await linesOf(dir, "sent")).toHaveLength(2);
+}, PROCESS_TIMEOUT_MS);
+
+test("only verified delivery survives a restart beyond the first submission cutoff", async () => {
+  const opening = openInput(listing({ timeoutSec: 300 }));
+  const buyerWork = { ...sides.buyer, moves: sides.buyer.moves.slice(0, 1), input: opening };
+  const once = await runNegotiationChild(built, { ...buyerWork, dir: await folder("once"), now: NOW });
+  const steps = once.answer!.steps;
+  expect(steps).toEqual(["save opening", "save", "sign", "save", "submitted", "send", "proofs", "save"]);
+  for (const cut of [4, 5, 6, 7, 8]) {
+    const dir = await folder(`offer-${cut}`);
+    const work = { ...buyerWork, dir };
+    expect(await runNegotiationChild(built, { ...work, now: NOW, stopAfter: cut })).toEqual({ signal: "SIGKILL" });
+    const retry = { ...work, moves: [], now: NOW + 300_001 };
+    if (cut === 6) {
+      expect(await runNegotiationChild(built, { ...retry, stopAfter: 1 })).toEqual({ signal: "SIGKILL" });
+    }
+    const { answer: after } = await runNegotiationChild(built, retry);
+    expect(after).toMatchObject({
+      turnCount: cut >= 7 ? 1 : 0, numbers: cut >= 7 ? [1] : [], numberGiven: 1,
+      status: cut >= 7 ? "open" : "timed-out",
+    });
+    for (const [name, step] of [["sent", 6], ["submitted", 5]] as const) {
+      if (cut >= step) expect(await linesOf(dir, name)).toHaveLength(1);
+      else await expect(linesOf(dir, name)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+    expect(await linesOf(dir, "signed")).toHaveLength(1);
+    expect((await runNegotiationChild(built, retry)).answer?.steps).toEqual([]);
+  }
+
+  const dir = await folder("delayed");
+  const work = { ...buyerWork, dir };
+  await runNegotiationChild(built, { ...work, now: NOW, stopAfter: 4 });
+  await runNegotiationChild(built, { ...work, moves: [], now: NOW + 200_000, stopAfter: 2 });
+  const buyerAt = async (ms: number) =>
+    (await runNegotiationChild(built, { ...work, moves: [], now: NOW + ms })).answer;
+  const peer = { ...sides.seller, dir: await folder("silent"), moves: [], input: opening };
+  await runNegotiationChild(built, { ...peer, now: NOW });
+  const sellerEnd = await runNegotiationChild(built, { ...peer, now: NOW + 300_001 });
+  expect(sellerEnd.answer?.status).toBe("timed-out");
+  expect(await buyerAt(500_001)).toMatchObject({ status: "timed-out", turnCount: 0 });
+  expect(await linesOf(dir, "sent")).toHaveLength(1);
+  await expect(linesOf(dir, "proofs")).rejects.toMatchObject({ code: "ENOENT" });
+}, PROCESS_TIMEOUT_MS);
+
+test("ignored inputs persist with their inbox slots across each restart", async () => {
+  const moves = [
+    ...sides.seller.moves.slice(0, 2),
+    received(buyer, "accept", 5, { acceptedSequence: 2, repliesTo: 2 }),
+    received(buyer, "reject", 6, {}),
+    received(buyer, "offer", 9, { amount: "8" }),
+  ];
+  const work = { ...sides.seller, input, moves, now: NOW };
+  const read = async (dir: string) => {
+    const store = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
+      dir: join(dir, "records"), role: "seller", integrityKey: new Uint8Array(32).fill(7),
+    });
+    const result = await store.load("seller", JOB_ID);
+    if (result.status !== "ok") throw new Error(result.status);
+    return result.record;
+  };
+  const dir = await folder("whole");
+  const { answer: whole } = await runNegotiationChild(built, { ...work, dir });
+  expect(whole).toMatchObject({ status: "accepted", numbers: [1, 2, 5], turnCount: 2, agreed: "9" });
+  const expected = await read(dir);
+  expect(expected.processedMessages?.map((pair) => pair.sequence)).toEqual([6, 9]);
+  for (const remaining of [2, 1, 0]) {
+    const cut = await folder(`cut-${remaining}`);
+    const stopAfter = whole!.steps.length - remaining;
+    expect(await runNegotiationChild(built, { ...work, dir: cut, stopAfter })).toEqual({ signal: "SIGKILL" });
+    const saved = await read(cut);
+    expect(saved.processedMessages).toEqual(expected.processedMessages!.slice(0, 2 - remaining));
+    expect(saved.inboxPacketIds).toEqual(expected.inboxPacketIds.slice(0, 2 + 2 - remaining));
+    expect(saved.session).toEqual(expected.session);
+    const restarted = await runNegotiationChild(built, { ...work, dir: cut, now: NOW + MINUTE });
+    expect(restarted.answer?.steps).toEqual(Array<string>(remaining).fill("save"));
+    expect(await read(cut)).toEqual({ ...expected, updatedAt: remaining ? NOW + MINUTE : NOW });
+    expect(await linesOf(cut, "signed")).toEqual(await linesOf(dir, "signed"));
+    expect(await linesOf(cut, "sent")).toEqual(await linesOf(dir, "sent"));
+  }
 }, PROCESS_TIMEOUT_MS);
 
 async function savedSide(name: string, role: "buyer" | "seller") {
@@ -374,7 +489,7 @@ test("two processes finish an interrupted sweep once per talk and count a damage
   }
 });
 
-test("a sweep ends a seller's unsigned acceptance after the last on-time millisecond", async () => {
+test("a sweep ends a seller's unsigned acceptance after the last on-time millisecond", { timeout: 30_000 }, async () => {
   const { options, store } = await savedSide("accepted", "seller");
   const { seller: theirs } = await agreedTalk({ seller: { store } });
   const before = await theirs.record();
@@ -385,7 +500,7 @@ test("a sweep ends a seller's unsigned acceptance after the last on-time millise
   expect(theirs.signAgreement).not.toHaveBeenCalled();
 });
 
-test("a buyer keeps its signature and wait outcome across restart and ignores a late countersignature", async () => {
+test("a buyer keeps its signature and wait outcome across restart and ignores a late countersignature", { timeout: 30_000 }, async () => {
   const { options, store } = await savedSide("signed", "buyer");
   const opened = await talk({ buyer: { store }, seller: { mayCosign: () => true } });
   const { buyer: ours, seller: theirs, network, clock } = opened;
@@ -396,7 +511,10 @@ test("a buyer keeps its signature and wait outcome across restart and ignores a 
   const signed = await ours.record();
   expect(signed.agreement?.contributions).toHaveLength(1);
   expect(await answer(theirs.deliver())).toBe("ready");
-  const packet = network.take(buyer.claim);
+  expect(network.pending(buyer.claim)).toBe(0);
+  const held = (await theirs.record()).outbox.at(-1)!;
+  expect(held).toMatchObject({ packet: { kind: "agreement-contribution" }, state: "pending", attempts: 0 });
+  const packet = held.packet;
   for (const elapsed of [901_000, 930_000]) {
     expect(await sweepOverdueRfqTalks(options, () => NOW + elapsed)).toEqual({ ended: 0, unreadable: 0 });
     expect(await ours.record()).toEqual(signed);
@@ -414,3 +532,44 @@ test("a buyer keeps its signature and wait outcome across restart and ignores a 
   expect(ours.signAgreement).toHaveBeenCalledTimes(1);
   expect(network.take(seller.claim)).toBeUndefined();
 });
+
+test.each([1, 2, 3, 4, 5, 6, 7, 8, 9])(
+  "a counted offer and its confirmed stop survive two restarts after step %i", async (cut) => {
+    const dir = await folder(`invalid-${cut}`);
+    const work = { ...sides.seller, input, dir, moves: [received(buyer, "offer", 7, { amount: "12" })] };
+    expect(await runNegotiationChild(built, { ...work, now: NOW, stopAfter: cut })).toEqual({ signal: "SIGKILL" });
+    for (const delay of [1, 2]) {
+      const { answer } = await runNegotiationChild(built, { ...work, now: NOW + delay * MINUTE });
+      expect(answer).toMatchObject({ status: "aborted", turnCount: 1, numbers: [107], numberGiven: 107, drafts: 0 });
+      if (delay === 2) expect(answer?.steps).toEqual([]);
+    }
+    expect(new Set(await linesOf(dir, "signed")).size).toBe(1);
+    expect(await linesOf(dir, "sent")).toHaveLength(1);
+  }, PROCESS_TIMEOUT_MS,
+);
+
+test.each([9, 10, 15])(
+  "a reserved stop follows the lower packet after a crash at step %i", async (stopAfter) => {
+    const dir = await folder(`crossing-${stopAfter}`);
+    const work = { ...sides.seller, input, dir, now: NOW, loseTurns: true };
+    const moves: ChildMove[] = [...work.moves.slice(0, 2), { send: "abort", number: 102 }];
+    expect(await runNegotiationChild(built, { ...work, moves, stopAfter })).toEqual({ signal: "SIGKILL" });
+    const resume = { ...work, moves: [], now: NOW + MINUTE };
+    const { answer } = await runNegotiationChild(built, resume);
+    expect(answer).toMatchObject({ numbers: [1], numberGiven: 102, drafts: 0 });
+    expect(answer?.steps).toEqual(stopAfter === 15 ? ["send", "save", "send", "save"]
+      : ["send", "save", "sign", "save", "submitted", "send", "save"]);
+    const sent = await linesOf(dir, "sent");
+    expect(sent.at(-2)).toBe(sent[0]);
+    expect(sent.at(-1)).not.toBe(sent[0]);
+    if (stopAfter === 15) expect(sent.at(-1)).toBe(sent[2]);
+    for (const delay of [2, 3]) {
+      const after = await runNegotiationChild(built, { ...resume, loseTurns: false, now: NOW + delay * MINUTE });
+      expect(after.answer).toMatchObject({ status: "aborted", numbers: [1, 2, 102], turnCount: 2 });
+      if (delay === 3) expect(after.answer?.steps).toEqual([]);
+    }
+    expect(await linesOf(dir, "submitted")).toHaveLength(2);
+    expect(await linesOf(dir, "signed")).toHaveLength(2);
+    expect(await linesOf(dir, "sent")).toEqual(sent);
+  }, PROCESS_TIMEOUT_MS,
+);

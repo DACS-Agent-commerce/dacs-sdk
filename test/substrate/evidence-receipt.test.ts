@@ -39,7 +39,7 @@ import {
 } from "./fixtures/evidence-state/builder.js";
 import type { BuildChainOptions, FixtureTree, MutableChain } from "./fixtures/evidence-state/builder.js";
 
-// The source sets no profile revision, so the examples name one of their own.
+// Use a fixture revision independent of the active policy, including the absent-profile case.
 const profile = vi.hoisted(() => ({ revision: "fixture-profile-v1" as string | null }));
 vi.mock("../../src/substrate/evidence/types.js", async (original) => ({
   ...await original<typeof import("../../src/substrate/evidence/types.js")>(),
@@ -603,6 +603,20 @@ describe("write receipt evaluation (finish)", () => {
     expect(
       await whatWriteDid(write, facts({ finalResultFrom: 74934 }), unavailableEvidence(chain)),
     ).toEqual({ did: "done", block: 74933, reason: "receipt-not-final" });
+  });
+
+  it("waits for an outstanding block result even with a confirmed row", async () => {
+    const chain = peerChain({ value: RECORD_B, createdByTx: HASH_B, lastModifiedByTx: HASH_B });
+    const write = ownWrite(chain, ROW_B, HASH_B, sameBlock.writes.B.nonce);
+    const status = { state: "included", blockNumber: 74933, checkedThroughBlock: 74933, resultCommittedInBlock: null };
+    const pending = { did: "unknown", reason: "receipt-not-final" };
+    expect(await whatWriteDid(write, facts({ status }), evidenceOf(chain))).toEqual(pending);
+    expect(await whatWriteDid(write, facts({ status, finalResultFrom: 74934 }), unavailableEvidence(chain))).toEqual(pending);
+    expect(
+      await whatWriteDid(write, facts({ status: { ...status, blockNumber: 74934, checkedThroughBlock: 74934 } }), evidenceOf(chain)),
+    ).toEqual(pending);
+    const committed = { ...status, checkedThroughBlock: 74934, resultCommittedInBlock: 74934 };
+    expect(await whatWriteDid(write, facts({ status: committed }), evidenceOf(chain))).toEqual({ did: "stored", block: 74933 });
   });
 
   it("stops at done when the stored record is not proven", async () => {
@@ -1420,7 +1434,18 @@ describe("write receipt evaluation (finish)", () => {
       .toEqual({ state: "included", blockNumber: 5 });
   });
 
-  it("reads own status fields on lists but requires a record for inclusion or failure", () => {
+  it("reads pending and unknown on records and rejects list inclusions and failures", () => {
+    expect(demosNodeAnswers.demosStatusAnswer({ state: "pending" })).toEqual({ state: "pending" });
+    expect(demosNodeAnswers.demosStatusAnswer({ state: "unknown" })).toEqual({ state: "unknown" });
+    expect(demosNodeAnswers.demosStatusAnswer(Object.assign([], { state: "included", blockNumber: 5 }))).toEqual({
+      state: "unrecognised",
+    });
+    expect(demosNodeAnswers.demosStatusAnswer(Object.assign([], { state: "failed", blockNumber: 5 }))).toEqual({
+      state: "unrecognised",
+    });
+  });
+
+  it("keeps list handling for transport errors and rows but rejects lists as transaction statuses", () => {
     const transportList = Object.assign([], { result: 500 });
     expect(demosNodeAnswers.isDemosTransportFailure(transportList)).toBe(true);
     expect(demosNodeAnswers.demosStatusAnswer(transportList)).toEqual({ state: "transport-failure" });
@@ -1429,16 +1454,17 @@ describe("write receipt evaluation (finish)", () => {
     const internalErrorList = Object.assign([], { error: "INTERNAL_ERROR" });
     expect(demosNodeAnswers.demosStatusAnswer(internalErrorList)).toEqual({ state: "transport-failure" });
 
-    expect(demosNodeAnswers.demosStatusAnswer(Object.assign([], { state: "pending" }))).toEqual({ state: "pending" });
-    expect(demosNodeAnswers.demosStatusAnswer(Object.assign([], { state: "included", blockNumber: 5 }))).toEqual({
-      state: "unrecognised",
-    });
-    expect(demosNodeAnswers.demosStatusAnswer(Object.assign([], { state: "failed", blockNumber: 5 }))).toEqual({
-      state: "unrecognised",
-    });
-    expect(demosNodeAnswers.demosStatusAnswer(Object.assign([], { state: "unknown" }))).toEqual({
-      state: "unknown",
-    });
+    for (const status of [
+      { state: "pending" },
+      { state: "included", blockNumber: 5 },
+      { state: "failed", blockNumber: 5 },
+      { state: "unknown" },
+    ]) {
+      expect(demosNodeAnswers.demosStatusAnswer(Object.assign([], status))).toEqual(
+        status.state === "unknown" || status.state === "pending" ? status : { state: "unrecognised" },
+      );
+      expect(demosNodeAnswers.demosStatusAnswer(status)).toEqual(status);
+    }
 
     const confirmedList = Object.assign([], { status: "confirmed", blockNumber: 5 });
     expect(demosNodeAnswers.demosRowAnswer(confirmedList)).toEqual({
@@ -1478,6 +1504,16 @@ describe("write receipt evaluation (finish)", () => {
         reason: "proof-unverified",
       });
       profile.revision = null;
+      const unbound = ownWrite(chain, ROW_B, HASH_B, sameBlock.writes.B.nonce);
+      expect(unbound.profileRevision).toBe("");
+      expect(await whatWriteDid(unbound, facts(), { ...evidenceOf(chain), trust })).toEqual({
+        did: "unknown",
+        reason: "proof-unverified",
+      });
+      expect(await whatWriteDid(unbound, facts(), evidenceOf(chain))).toEqual({
+        did: "unknown",
+        reason: "unsupported-profile",
+      });
       expect(await whatWriteDid(write, facts(), evidenceOf(chain))).toEqual({
         did: "unknown",
         reason: "unsupported-profile",
@@ -1541,6 +1577,10 @@ describe("write receipt evaluation (finish)", () => {
         reason: "receipt-not-final",
       });
     }
+
+    const waitingElsewhere = { ...awaitingResult, blockNumber: 74932, checkedThroughBlock: 74932 };
+    expect(await whatWriteDid(write, facts({ status: waitingElsewhere, row: ROW_B }), evidenceOf(chain)))
+      .toEqual({ did: "unknown", reason: "receipt-not-final" });
 
     // Plain missing and valid unknown statuses remain as before.
     for (const status of [

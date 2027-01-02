@@ -18,7 +18,12 @@ import { committedPurchase, BUYER_SEED, bytes, type Purchase } from "./committed
 import { stageAllocation } from "./agreementFixture.js";
 import { checkAndReserve } from "./checkAndReserve.js";
 
-const EFFECT_PATHS = wire.DACS_SELLER_HTTP_ROUTES.filter((route) => route.auth === "signed" && route.effect === "effect" && route.path !== wire.DACS_SELLER_HTTP_PATHS.context).map((route) => route.path);
+const EFFECT_PATHS = wire.DACS_SELLER_HTTP_ROUTES.filter((route) => route.auth === "signed" && route.effect === "effect" && !wire.isPreAgreementRoute(route.path)).map((route) => route.path);
+
+it("keeps context and entry outside Agreement reservation checks", () => {
+  expect(EFFECT_PATHS).not.toContain(wire.DACS_SELLER_HTTP_PATHS.context);
+  expect(EFFECT_PATHS).not.toContain(wire.DACS_SELLER_HTTP_PATHS.entry);
+});
 
 /** Opens a signed request for `path` that expires `lifetimeMs` after the purchase's clock. */
 async function openRequest(p: Purchase, binding: wire.Tp1Binding, path: string, lifetimeMs = 30_000, delegated = false) {
