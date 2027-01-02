@@ -252,7 +252,8 @@ for (const restart of [false, true]) {
   }
 
   test(`the settlement fact is missing and the buyer used the number to pay someone else: held, then the place comes back once, ${when}`, async t => {
-    const order = unpaidOrder(t), { l2psSettlement: _, ...forks } = forksOf(GATE);
+    const order = unpaidOrder(t), forks = forksOf(GATE);
+    delete forks.l2psSettlement;
     order.pay({ to: stranger.address, block: 90 });
     await order.mark();
     shows(order, forks);
