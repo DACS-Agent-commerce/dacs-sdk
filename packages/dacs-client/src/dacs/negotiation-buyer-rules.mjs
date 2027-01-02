@@ -1,4 +1,4 @@
-import { baseUnits } from '@kynesyslabs/dacs';
+import { baseUnits } from '@kynesyslabs/dacs/canonical';
 
 const DEM_CURRENCY = 'DEM';
 const DEM_DECIMALS = 9;
@@ -276,6 +276,13 @@ function readCheckedLimits(rawLimits, range, state) {
       jobId: rawLimits.jobId,
     },
   };
+}
+
+// Before Vet there is no verdict. Check only the local consent and price band.
+export function startLimits(limits, band, state) {
+  const raw = readPlainObject(limits, LIMITS_KEYS), range = readRange(band);
+  return raw && range && ['ask', 'rules'].includes(raw.answerMode)
+    && raw.until >= state.now && readCheckedLimits(raw, range, state).ok;
 }
 
 function checkStateGates(state, limits) {

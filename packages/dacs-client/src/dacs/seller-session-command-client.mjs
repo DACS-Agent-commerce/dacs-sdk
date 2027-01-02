@@ -135,12 +135,13 @@ function expectedHolds(request, expected, route) {
 
 // The Agreement hash the verified internal request must sign, from the caller's `expected`. A proposal or a state read signs the
 // planned Agreement's hash `h`, which the caller names as the pair `[null, h]` before the seller bound it or as `h` once it has;
-// `expectedHolds` has already checked the projection's hash against that. The context step signs the hash of the accepted
+// `expectedHolds` has already checked the projection's hash against that. The context step and a talk's entry sign the hash of the accepted
 // context scope with the buyer's identity bundle hash added, which the caller supplies as `contextAgreementHash`. Every other
 // command signs the bound hash, or before binding the accepted context scope hash.
 function signedAgreementHash(request, expected) {
   if (PLANNED_HASH_ROUTES.has(request.route)) return Array.isArray(expected.request.agreementHash) ? expected.request.agreementHash[1] : expected.request.agreementHash;
-  return request.agreementHash === null && request.route === DACS_SELLER_HTTP_PATHS.context ? expected.contextAgreementHash : (request.agreementHash ?? request.contextScopeHash);
+  const signsContext = [DACS_SELLER_HTTP_PATHS.context, DACS_SELLER_HTTP_PATHS.entry].includes(request.route);
+  return request.agreementHash === null && signsContext ? expected.contextAgreementHash : (request.agreementHash ?? request.contextScopeHash);
 }
 
 // True when the verified internal request `payload` is the one the projection `request` names.

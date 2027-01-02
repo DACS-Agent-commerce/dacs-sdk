@@ -456,6 +456,14 @@ export function paymentFacts(db, id, walletReading) {
   catch { return { handoff: 'unknown', ...unknownWallet() }; }
 }
 
+/** Whether the saved order alone proves that nothing was handed out. It leaves out the wallet's journal, which a later purchase also fills. */
+export function savedUnpaid(db, id) {
+  try { return handoffOf(readPurchase(db, id), true) === 'none'; } catch { return false; }
+}
+/** Whether the saved order also proves that its talk bought nothing: no deal and no Agreement. `unpaid` is the answer of savedUnpaid. */
+export const savedNoDeal = ({ terms, state: { protocol: p } }, unpaid, lifecycle) => unpaid === true && !terms.price && !p.commitmentRequest
+  && !p.transfer && !lifecycle?.agreement?.finalized;
+
 export function requireUnpaid(provenUnpaid, operation) {
   if (provenUnpaid?.(operation) !== true) throw new OperationError('unresolved_payment', 'Payment status is unknown. Keep this purchase open and check again.');
 }

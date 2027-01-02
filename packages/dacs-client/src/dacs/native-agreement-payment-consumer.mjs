@@ -14,14 +14,24 @@ import { walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 import { holdsLane } from './sr2-plan.mjs';
 import { createDemosSr2Adapter } from './demos-sr2-adapter.mjs';
 import { paymentSoFar } from './delegated-commands.mjs';
+import { hasRfqPaymentTerms, rfqPaymentRecord } from './rfq-payment-record.mjs';
+import { HANDED_TO_WALLET } from './unpaid-closing.mjs';
 import { createSellerSr2AgreementAnchor, SELLER_SR2_PUBLIC_PROJECTION } from './seller-sr2-agreement-consumer.mjs';
 import { claimForAddress } from '../signatures.mjs';
 import { OperationError } from '../client-errors.mjs';
 
 export const NATIVE_AGREEMENT_PAYMENT = 'native-dem-once-after-public-agreement-and-fixture-commitment';
-export const usesNativeAgreementPayment = (op) => op?.terms?.protocol?.profile === 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1'
-  && op.terms.protocol.nativePayment === NATIVE_AGREEMENT_PAYMENT
-  && op.terms.protocol.sellerAgreementProjection === SELLER_SR2_PUBLIC_PROJECTION;
+const nativeTerms = op => op?.terms?.protocol?.profile === 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1'
+  && op.terms.protocol.nativePayment === NATIVE_AGREEMENT_PAYMENT;
+// The terms select the recovery path even before a wallet guard has been issued.
+export function usesNativeAgreementPaymentProfile(op) {
+  return nativeTerms(op) && (hasRfqPaymentTerms(op) || op.terms.protocol.sellerAgreementProjection === SELLER_SR2_PUBLIC_PROJECTION);
+}
+
+// A negotiated payment also needs its retained record for issue.
+export function usesNativeAgreementPayment(op) {
+  return usesNativeAgreementPaymentProfile(op) && (!hasRfqPaymentTerms(op) || Boolean(rfqPaymentRecord(op)));
+}
 // The end of a refusal for a purchase whose payment was handed out: that it may have been sent. Before that a refusal says nothing about it.
 const soFar = (op) => { const said = paymentSoFar(op, ''); return said && `; ${said}`; };
 /** Returns a retained Agreement CREATE receipt's nonce, a canonical decimal string, as a safe integer of at least 1, or null for any other value. */
@@ -30,7 +40,7 @@ export function createNonceOf(value) {
   const nonce = Number(value);
   return Number.isSafeInteger(nonce) ? nonce : null;
 }
-export function nativeAgreementPaymentConfig(value, { walletConfig, sellerSr2Commitment, ops, coordinates, fetchImpl, now, readbackCache = null }) {
+export function nativeAgreementPaymentConfig(value, { walletConfig, sellerSr2Commitment, db, ops, coordinates, fetchImpl, now, readbackCache = null }) {
   if (value === undefined || value === null) return null;
   const sourceCapability = isDevnetAgreementTransport(value) ? value : null;
   if (!sourceCapability) throw new TypeError('native Agreement transport capability required');
@@ -45,6 +55,20 @@ export function nativeAgreementPaymentConfig(value, { walletConfig, sellerSr2Com
   const laneKey = (op) => walletLaneKey(lane(op));
   function assertSourceBound(op) {
     if(op.terms.domain.mode !== 'public-chain-read' || op.terms.domain.chainIdentity !== sourceCapability.pins.chainIdentity || op.terms.network !== sourceCapability.pins.network || canonicalize(op.terms.protocol.transportBinding) !== canonicalize(sourceCapability.transportBinding)) throw new OperationError('network_identity_mismatch',`these terms do not carry the exact source capability binding${soFar(op)}`);
+  }
+  function negotiatedRecord(op) {
+    assertSourceBound(op);
+    const record = nativeTerms(op) && rfqPaymentRecord(op);
+    if (!record) throw new OperationError('agreement_unverified', `the negotiated purchase and seller commitment must match${soFar(op)}`);
+    return record;
+  }
+  function assertHandoff(op, issued) {
+    const p = op.state?.protocol ?? {};
+    const matches = issued ? p.nativePaymentLaneIssued === true
+      : op.status === 'payment_handoff' && p.nativePaymentLaneIssued === undefined;
+    if (!matches || p.stage !== 'seller-committed' || p.paymentRequest !== HANDED_TO_WALLET) {
+      throw new OperationError('native_payment_lane_held', `the negotiated payment handoff must match the wallet guard${soFar(op)}`);
+    }
   }
   function unresolved(op) {
     assertSourceBound(op);
@@ -76,6 +100,11 @@ export function nativeAgreementPaymentConfig(value, { walletConfig, sellerSr2Com
   // data/metadata/owner/provenance comparison; it skips only the transaction
   // and block authentication pinned by the cached block hash.
   async function verifyAgreement(op, { reuseVerified = false } = {}) {
+    if (hasRfqPaymentTerms(op)) {
+      negotiatedRecord(op);
+      await sourceCapability.observeBinding();
+      return;
+    }
     const a = op.state.protocol.agreement;
     const cacheKey={purchaseId:op.id,locator:a.ref.anchor.locator,contentHash:a.hash,scope:{agreement:a,writer:op.terms.buyer.wallet,binding:op.terms.protocol.transportBinding}};
     // With the purchase cache on, the short TTL also keys the exact scope bytes (Demos signs JSON.stringify bytes).
@@ -97,7 +126,7 @@ export function nativeAgreementPaymentConfig(value, { walletConfig, sellerSr2Com
     }
     immutable.put(ttlKey,true);
   }
-  bindPaymentProof(sourceCapability.journal, ops, coordinates, journal);
+  bindPaymentProof(sourceCapability.journal, ops, coordinates, journal, db);
   return { withWorkflow: (op, work) => paymentJournalLock(journal, workflowKey(op), work),
     withPaymentLane: (op, work) => paymentJournalLock(journal, laneKey(op), work), unresolved, assertReady, verifyAgreement,
     async paymentTime(op, payload, payLeft) {
@@ -106,16 +135,33 @@ export function nativeAgreementPaymentConfig(value, { walletConfig, sellerSr2Com
     },
     async readLane(op, key) {
       if (key !== lane(op)) throw new OperationError('wallet_lane_mismatch', 'only this purchase wallet lane may be read');
+      if (hasRfqPaymentTerms(op)) {
+        assertHandoff(op, false);
+        const record = negotiatedRecord(op);
+        await assertReady(op);
+        await sourceCapability.observeBinding();
+        assertHandoff(op, false);
+        if (key !== lane(op) || canonicalize(record) !== canonicalize(negotiatedRecord(op))) {
+          throw new OperationError('native_payment_lane_held', 'the negotiated payment changed during the wallet check');
+        }
+        return record;
+      }
       await assertReady(op); await verifyAgreement(op);
       const record = await journal.get(laneKey(op));
       if (!record || record.stage !== 'broadcast-accepted' || record.hash !== op.state.protocol.agreement.anchorReceipt.transactionRef.value) throw new OperationError('wallet_fenced', `the retained verified CREATE lane differs from this Agreement${soFar(op)}`);
       return { stage: record.stage, hash: record.hash, nonce: record.nonce };
     },
-    armPayment: op => armPayment(sourceCapability, journal, op, coordinates.get(op.id)),
+    armPayment: op => armPayment(sourceCapability, journal, op, coordinates.get(op.id), { ops, coordinates }),
     // Return the retained CREATE nonce and any payment refusal verified under the payer and key locks.
     // This read does not issue a guard, refresh the Agreement or change a journal record.
     async readRetainedLane(op, key, events) {
       if (key !== lane(op)) throw new OperationError('wallet_lane_mismatch', 'only this purchase wallet lane may be read');
+      if (hasRfqPaymentTerms(op)) {
+        assertHandoff(op, true);
+        const retained = negotiatedRecord(op);
+        const refusal = op.state.protocol.nativePaymentRequestHash && await retainedRefusal(sourceCapability, op, coordinates.get(op.id), events);
+        return { readback: true, retained, ...(refusal ? { refusal } : {}) };
+      }
       assertSourceBound(op);
       const receipt = op.state.protocol.agreement.anchorReceipt, nonce = createNonceOf(receipt.nonce);
       const record = await journal.get(laneKey(op));

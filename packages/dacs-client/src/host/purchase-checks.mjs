@@ -8,7 +8,7 @@ import {
   identityBundleHash, isIdentityBundle, requiredStanding, requirementFor, requirementHash, sha256Hex,
   unprovenDomainLink as nodeCannotProveDomainLink,
 } from '@kynesyslabs/dacs';
-import { catchUp, EVIDENCE_HARD_LIMITS, provePayment, readRecordReceipt, startFor, trustFrom } from '@kynesyslabs/dacs/evidence';
+import { catchUp, EVIDENCE_HARD_LIMITS, provePayment, readRecordReceipt, isRecordGone, startFor, trustFrom } from '@kynesyslabs/dacs/evidence';
 import { PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION, expectParticipant, profileGate, stillAdmitted } from '@kynesyslabs/dacs/ingress/v1';
 import { OperationError } from '../client-errors.mjs';
 import { purchaseStore } from '../seams/purchase-store-not-wired.mjs';
@@ -80,6 +80,29 @@ function savedChecks(db, accountId) {
   return { requirementOf, credentialsOf, requiredCredentials };
 }
 
+// Records count only with a fresh proof of their own CREATE.
+export const provenRecords = (records, proofFor) => ({ begin: records.begin, agreementStored: records.agreementStored,
+  // Whether a record of a price talk that was proven before is withdrawn or replaced for good. A fixed price never asks.
+  async gone(job, record, receipt) {
+    const proof = await proofFor(job, record, receipt, true);
+    return Boolean(proof?.renewed) && await isRecordGone({ ...proof, record, receipt });
+  },
+  async fetch(job, pending) {
+  const found = await records.fetch(job, pending);
+  let newest = 0, historyLimit;
+  return { ...found, get historyLimit() { return historyLimit; },
+    // Counted from the network's own block numbers, as the last proof of this reading saw them.
+    outOfReach: receipt => newest - Number(receipt.blockRef.height) >= EVIDENCE_HARD_LIMITS.maxHistoryBlocks,
+    async receiptOf(record) {
+      const candidate = await found.receiptOf(record);
+      if (candidate?.from !== 'chain' || !candidate.receipt || record.jobId !== job) return null;
+      const proof = await proofFor(job, record, candidate.receipt);
+      return proof ? readRecordReceipt({ ...proof, record, receipt: candidate.receipt,
+        onHistoryLimit(progress) { historyLimit = progress; },
+        onAnchor: anchor => { newest = Math.max(newest, anchor); } }) : null;
+    } };
+} });
+
 // Host-only assembly. The registry, writer, receipt reader, clock and approved session client
 // must come from the host. Never infer them from an order, a seller reply or a node response.
 export function composeTwoSidedVet({ twoSidedPorts, registry, write, resume, records, clock, db, ops, clientFor, proofFor }) {
@@ -112,17 +135,7 @@ export function composeTwoSidedVet({ twoSidedPorts, registry, write, resume, rec
       catch { return false; }
     },
   });
-  const checkedRecords = { begin: records.begin, agreementStored: records.agreementStored, async fetch(job, pending) {
-    const found = await records.fetch(job, pending);
-    let historyLimit;
-    return { ...found, get historyLimit() { return historyLimit; }, async receiptOf(record) {
-      const candidate = await found.receiptOf(record);
-      if (candidate?.from !== 'chain' || !candidate.receipt || record.jobId !== job) return null;
-      const proof = await proofFor(job, record, candidate.receipt);
-      return proof ? readRecordReceipt({ ...proof, record, receipt: candidate.receipt,
-        onHistoryLimit(progress) { historyLimit = progress; } }) : null;
-    } };
-  } };
+  const checkedRecords = provenRecords(records, proofFor);
   const checked = port => async request => {
     const receipt = await port(request);
     if (!receipt) return null;

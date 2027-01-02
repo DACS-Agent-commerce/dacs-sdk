@@ -2,6 +2,7 @@ import { normalizeDemosAddress } from '../signatures.mjs';
 import { OperationError } from '../client-errors.mjs';
 import { PAYMENT_SIGN_MIN_LEFT_MS, approvalDate, assertNotStoppedNow, assertSigningStatus, paymentSignTooShortMessage } from './approval-hold.mjs';
 import { fail } from './approved-record-pins.mjs';
+import { paymentBinding } from './payment-key-end.mjs';
 import { paymentAgreementRow } from './payment-proof.mjs';
 import { walletLane, walletLaneKey } from './wallet-lane.mjs';
 
@@ -38,11 +39,12 @@ export function checkBuyerSignature({ stopped, purchases, requirePass }, content
   if (plain && !payment) return;
   if (!plain) assertNotStoppedNow(stopped);
   const create = (payment ? retained?.signedTransaction.content : content)?.data?.[1];
-  if (create?.metadata?.artifactKind !== 'Agreement' || (payment && !paysAgreement(content, create.data?.terms))) {
+  const rfqJob = payment && observed.paymentKey?.rfqJobId;
+  if (!rfqJob && (create?.metadata?.artifactKind !== 'Agreement' || (payment && !paysAgreement(content, create.data?.terms)))) {
     if (observed.paymentKey) fail('approval_unreadable');
     return;
   }
-  const { jobId, terms } = create.data ?? {};
+  const jobId = rfqJob || create.data?.jobId;
   let row;
   try {
     if (plain && purchases === undefined) throw new TypeError('a purchase payment requires purchases.findByJobId');
@@ -56,20 +58,27 @@ export function checkBuyerSignature({ stopped, purchases, requirePass }, content
   if (plain) assertNotStoppedNow(observed.plainStop ?? stopped);
   observed.purchase = true;
   if (row.terms.protocol?.jobId !== jobId || row.terms.buyer.wallet !== content.from
-    || (payment && p.agreement?.anchorReceipt?.transactionRef?.value !== retained.hash)) fail('approval_scope_changed');
+    || (payment && !rfqJob && p.agreement?.anchorReceipt?.transactionRef?.value !== retained.hash)) fail('approval_scope_changed');
   assertSigningStatus(row.status, payment);
   if (payment) observed.beforePaymentGuard = !p.nativePaymentLaneIssued;
+  if (rfqJob) {
+    const binding = paymentBinding(row);
+    if (binding?.rfqJobId !== rfqJob || binding.agreementHash !== observed.paymentKey.agreementHash
+      || binding.commitmentHash !== observed.paymentKey.commitmentHash || row.terms.seller.payee !== content.to
+      || row.withdrawnAt != null || p.sellerSuspension || p.stage !== 'seller-committed') fail('approval_scope_changed');
+  }
   if (payment && (observed.paymentKey || Object.hasOwn(p, 'nativePaymentRequestHash'))) {
     if (!observed.paymentKey || p.nativePaymentLaneIssued !== true || observed.paymentKey.requestHash !== p.nativePaymentRequestHash
-      || observed.paymentKey.operationId !== row.id || observed.paymentKey.createHash !== retained.hash) fail('paid_approval_used');
+      || observed.paymentKey.operationId !== row.id || (!rfqJob && observed.paymentKey.createHash !== retained.hash)) fail('paid_approval_used');
   }
+  const terms = rfqJob ? p.agreement.terms : create.data?.terms;
   const ends = [approvalDate(row.terms.approvalExpiresAt), row.expiresAt === undefined ? saved?.currentDeadline : approvalDate(row.expiresAt), terms?.deadline];
-  if (payment) ends.push(p.agreement.terms?.deadline, p.agreement.artifact?.terms?.deadline);
+  if (payment && !rfqJob) ends.push(p.agreement.terms?.deadline, p.agreement.artifact?.terms?.deadline);
   if (row.terms.protocol.sellerTransport?.delegation || begin || p.sessionDelegation || p.sessionCommandCapability) {
     ends.push(saved?.originalDeadline, saved?.currentDeadline);
     session.push(begin?.scope?.expiresAt, saved?.expiresAt, p.sessionDelegation?.payload?.expiresAt);
     // Only the Agreement needs a new commitment. A payment made in time can be reported late.
-    if (!payment) session.push(p.sessionCommandCapability?.expiresAt);
+    if (!payment || rfqJob) session.push(p.sessionCommandCapability?.expiresAt);
   }
   const time = clock.now();
   if (![time, ...ends, ...session].every(value => Number.isSafeInteger(value) && value > 0)) fail('approval_unreadable');

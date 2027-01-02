@@ -13,7 +13,7 @@ import { OperationError } from '../client-errors.mjs';
 const JOB_CLASSES = ['job-create', 'payment-evidence', 'job-resume'];
 const RELAY_CLASS = 'wallet-relay';
 const contexts = new WeakSet();
-const stored = new AsyncLocalStorage();
+const stored = new AsyncLocalStorage(), talkedWork = new AsyncLocalStorage();
 const brand = (context) => { contexts.add(context); return Object.freeze(context); };
 const PLAIN_CONTEXT = brand({ operationClass: null });
 
@@ -26,11 +26,14 @@ const PLAIN_CONTEXT = brand({ operationClass: null });
  * function that returns `true` while the job's authority is current and throws its cause
  * otherwise; a job pass needs one. Throws `TypeError` for any other class or for an `operationId`
  * that is given but is not a non-empty string.
+ * `talked` (optional) marks the work of a talked price: `true` for its whole pass, or a function that answers whether the step that
+ * runs now belongs to one. A fixed price never gives it. Throws `TypeError` for anything else.
  */
-export function passContext({ operationClass = null, operationId, currentAuthorization } = {}) {
+export function passContext({ operationClass = null, operationId, currentAuthorization, talked } = {}) {
   if (operationClass !== null && !JOB_CLASSES.includes(operationClass)) throw new TypeError(`operationClass is null or one of ${JOB_CLASSES.join(', ')}`);
   if (operationId !== undefined && (typeof operationId !== 'string' || operationId.length === 0)) throw new TypeError('operationId must be a non-empty string when provided');
-  return brand({ operationClass, operationId, currentAuthorization });
+  if (talked !== undefined && talked !== true && typeof talked !== 'function') throw new TypeError('talked is true or a function when provided');
+  return brand({ operationClass, operationId, currentAuthorization, ...(talked === undefined ? {} : { talked }) });
 }
 
 /**
@@ -56,13 +59,55 @@ export function notifyConnectionReleased(pass, event) {
   catch { /* a synchronous observer failure is immaterial too */ }
 }
 
+// The longest whole time of a pass that waits for its host before its confirmation and its broadcast.
+const HELD_PASS_MS = 60_000;
+// The time a person has for the transfer of a talked price (`SIGN_WITHIN_MS` in ../dacs/rfq-pay.mjs).
+const TALKED_PASS_MS = 120_000;
+const talkedHolds = new WeakSet();
+
+/**
+ * The `hold` of the pass that pays a talked price, for `../host/rfq-payment-send.mjs` alone: it may last `passMs`, which must be the
+ * two minutes a person has for the second approval. Throws `TypeError` for any other time. No package entry exports it.
+ */
+export function talkedHold({ until, wait }, passMs) {
+  if (passMs !== TALKED_PASS_MS) throw new TypeError('a talked price asks for exactly two minutes');
+  const hold = Object.freeze({ until, wait, passMs });
+  talkedHolds.add(hold);
+  return hold;
+}
+
+/** The longest whole time `hold` may ask for. A longer time that `talkedHold` did not give has none. */
+export const holdLimitMs = hold => talkedHolds.has(hold) ? TALKED_PASS_MS : Object.hasOwn(hold, 'passMs') ? 0 : HELD_PASS_MS;
+
+/**
+ * A pass with `hold` waits for its host here, before the request to the node. Its reads of authority and stop come after it, with the ordinary
+ * deadline again; `until` ends the whole pass. `read(work)` lets the host's checks use the one connection while it waits. Other passes go on.
+ * `current` is the running pass, or undefined; the other parts are the effect gate's own. A pass without `hold` returns at once.
+ */
+export async function waitForHost(current, { awaitStep, gateRefusal, passFence, phase }) {
+  if (!current?.hold) return;
+  let waiting = true;
+  const read = work => waiting ? passFence.run(current.fence, work) : work();
+  try { await awaitStep(step => current.hold.wait({ ...step, read }), { deadline: current.hold.until, phase, timeoutCode: 'stop_check_timeout' }); }
+  catch (error) { throw gateRefusal(error); }
+  finally { waiting = false; }
+  current.hold.release();
+}
+
 /** Returns true for a context `passContext` made, false for anything else. */
 export const isPassContext = (value) => contexts.has(value);
 
 /** Runs `work` with `context` as the current pass context; throws `TypeError` for an object `passContext` did not create. */
 export function runInPassContext(context, work) {
   if (!contexts.has(context)) throw new TypeError('a pass context made by passContext is required');
-  return stored.run(context, work);
+  const run = () => stored.run(context, work);
+  return context.talked === undefined ? run() : talkedWork.run(context.talked, run);
+}
+
+/** True only while the work of a talked price runs in a pass marked `talked`; a pass inside that pass keeps the mark. */
+export function insideTalkedWork() {
+  const talked = talkedWork.getStore();
+  return talked === true || (typeof talked === 'function' && talked() === true);
 }
 
 /** The context of the running pass, or the plain context when none is running. */

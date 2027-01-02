@@ -1,3 +1,4 @@
+import { retainedDeal } from './rfq-purchase-checks.mjs';
 import { commitmentContradicted, commitmentRecordContradicts } from '../devnet-demo/commitment-consumer.mjs';
 // Buyer-side chain readback of the seller's FinalityCommitmentRecord,
 // Deliverable and delivery SettlementEvidence (chain readback only).
@@ -26,7 +27,8 @@ import { commitmentContradicted, commitmentRecordContradicts } from '../devnet-d
 // before a run); neither verifies anything for the buyer. Both move with the
 // seller kit (P6).
 import { ARTIFACT_SEPARATORS, isCanonicalJobId, canonicalize, commitFixedPriceAgreement, contentHash, DacsError, faultCategory, finalityCommitmentAddress,
-  isListing, isPayeeBoundAgreementDocument, NotImplementedError, sha256Hex, signedBytes, UnsupportedCapabilityError } from '@kynesyslabs/dacs';
+  isListing, isPayeeBoundAgreementDocument, isReadableFinalityCommitmentRecord, NotImplementedError, sha256Hex, signedBytes, UnsupportedCapabilityError } from '@kynesyslabs/dacs';
+import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { verifyComponent } from './listing-read-only.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2LookupCause, demosSr2TxRef, isDemosSr2Contradiction, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
 import { isNativeDeliveryEvidence } from './delivery-evidence.mjs';
@@ -123,8 +125,22 @@ export function createBuyerChainReadback({ sourceCapability, now = () => Date.no
     return typeof writer === 'string' && writer === seller ? writer : null;
   }
 
+  function purchaseTerms(purchase, listing, seller) {
+    const terms = retainedDeal(purchase)?.terms;
+    if (terms && terms.seller === seller && same(purchase.state.protocol.listing, listing)
+        && purchase.terms.domain.chainIdentity === sourceCapability.pins.chainIdentity) return terms;
+  }
+
+  function retainedCommitment(purchase, listing, seller) {
+    if (!purchaseTerms(purchase, listing, seller)) return null;
+    const { record, nativeAddress, anchorTxRef, anchorReceipt } = purchase.state.protocol.commitment;
+    const input = signingBytesFor(record, 'FinalityCommitmentRecord', isReadableFinalityCommitmentRecord);
+    if (!input.ok || commitmentVerifier({ ...input.value.record.signature, signedBytes: input.value.bytes }) !== 'valid') return null;
+    return structuredClone({ record: input.value.record, nativeAddress, anchorTxRef, anchorReceipt });
+  }
+
   // One authenticated native record at the canonical address, or why not.
-  async function authenticated({ logicalAddress, writer, artifactKind, deliveryBinding, signedProjection: offered }) {
+  async function authenticated({ logicalAddress, writer, artifactKind, deliveryBinding, signedProjection: offered, retainedReceipt }) {
     const signedProjection = signedCreateBytes(offered);
     if (!object(signedProjection) || !object(signedProjection.content) || !HASH.test(signedProjection.hash ?? '')) return missing(artifactKind);
     // The pointer must name this writer, address and kind before any read.
@@ -153,7 +169,7 @@ export function createBuyerChainReadback({ sourceCapability, now = () => Date.no
     }
     let checked;
     try {
-      checked = await checkReceipt({ receipt: record.receipt, logicalAddress, artifact: record.artifact, expectedWriter: writer, artifactKind,
+      checked = await checkReceipt({ receipt: retainedReceipt ?? record.receipt, logicalAddress, artifact: record.artifact, expectedWriter: writer, artifactKind,
         ...(deliveryBinding ? { deliveryBinding } : {}), receiptContentHash: hash, signedProjection });
     } catch (error) {
       const reason = `native ${artifactKind} receipt: ${error?.code ?? 'error'}: ${error?.message ?? error}`;
@@ -164,10 +180,28 @@ export function createBuyerChainReadback({ sourceCapability, now = () => Date.no
     return { status: 'present', artifact: record.artifact, receipt: record.receipt, signedProjection, demosEvidence: record.demosEvidence };
   }
 
+  // An adopted purchase always rechecks the retained tuple on the pinned chain.
+  async function readRetained(purchase, listing, seller, signedProjection) {
+    const anchored = retainedCommitment(purchase, listing, seller);
+    if (!anchored) return untrusted('the commitment does not match the retained purchase');
+    const { record, anchorReceipt } = anchored, address = anchorReceipt.logicalAddress;
+    const read = await authenticated({ logicalAddress: address, writer: seller, artifactKind: 'FinalityCommitmentRecord',
+      signedProjection, retainedReceipt: anchorReceipt });
+    if (read.status !== 'present') return { ...read, address };
+    if (!same(read.artifact, record) || !same(demosSr2TxRef(read.receipt), anchored.anchorTxRef)) {
+      return { ...contradicted('the native commitment differs from the retained purchase'), address };
+    }
+    if (!same(read.receipt.blockRef, anchorReceipt.blockRef)) return { ...held('indeterminate', 'commitment block differs'), address };
+    const ref = { anchor: { kind: 'storage-program', locator: address }, contentHash: anchorReceipt.contentHash, signer: seller };
+    return { status: 'verified', address, ref, contentHash: ref.contentHash, signer: seller, committedAt: anchorReceipt.blockRef.timestamp,
+      anchorReceipt, anchored, substrate: 'source-native-one-node', chainSignedCreate: read.signedProjection };
+  }
+
   // fresh: the payment-path gates never reuse; other callers may reuse this
   // purchase's own verified commitment for the short TTL. Only a verified
   // result is kept, keyed by every input including the exact projection bytes.
-  async function readCommitment({ agreement: rawAgreement, listing: rawListing, seller, signedProjection: offered, fresh = false, twoSided }) {
+  async function readCommitment({ agreement: rawAgreement, purchase, listing: rawListing, seller, signedProjection: offered, fresh = false, twoSided }) {
+    if (purchase) return readRetained(purchase, rawListing, seller, offered);
     if (!isCanonicalJobId(rawAgreement?.jobId)) return untrusted('canonical JID-1 jobId required');
     const jobId = rawAgreement.jobId, address = finalityCommitmentAddress(jobId);
     // Damaged local bytes can change the cache key. Drop earlier scopes for this job too.
@@ -236,9 +270,15 @@ export function createBuyerChainReadback({ sourceCapability, now = () => Date.no
   // signed CREATE: the verdict string, never a cached one. Fields that do not match the retained purchase, or no
   // retained CREATE, are indeterminate before any read. A failed source read rejects with the adapter's refusal, whose
   // cause is the read's error.
-  async function verifyOfferedCommitment({ agreement, listing, seller, signedProjection: retained, anchored }) {
-    if (!isCanonicalJobId(agreement?.jobId)) return 'indeterminate';
-    const address = finalityCommitmentAddress(agreement.jobId), writer = writerFor(listing, seller), signedProjection = signedCreateBytes(retained);
+  async function verifyOfferedCommitment({ agreement, purchase, listing, seller, signedProjection: retained, anchored }) {
+    if (purchase) {
+      const expected = retainedCommitment(purchase, listing, seller);
+      if (!expected || !same(expected, anchored)) return 'indeterminate';
+      anchored = expected;
+    }
+    const jobId = purchase ? anchored.record.jobId : agreement?.jobId;
+    if (!isCanonicalJobId(jobId)) return 'indeterminate';
+    const address = finalityCommitmentAddress(jobId), writer = writerFor(listing, seller), signedProjection = signedCreateBytes(retained);
     if (!writer || !object(signedProjection) || !object(signedProjection.content) || !HASH.test(signedProjection.hash ?? '')) return 'indeterminate';
     const op = signedProjection.content.data?.[1];
     let owner;
@@ -272,13 +312,14 @@ export function createBuyerChainReadback({ sourceCapability, now = () => Date.no
     return read;
   }
 
-  async function readDeliveryEvidence({ agreement, listing, seller, signedProjection }) {
-    if (!isCanonicalJobId(agreement?.jobId)) return untrusted('canonical JID-1 jobId required');
-    const writer = writerFor(listing, seller), logicalAddress = deliveryEvidenceAddress(agreement.jobId);
+  async function readDeliveryEvidence({ agreement, purchase, listing, seller, signedProjection }) {
+    const jobId = purchase ? purchaseTerms(purchase, listing, seller)?.jobId : agreement?.jobId;
+    if (!isCanonicalJobId(jobId)) return untrusted('canonical JID-1 jobId required');
+    const writer = writerFor(listing, seller), logicalAddress = deliveryEvidenceAddress(jobId);
     if (!writer) return untrusted('the delivery evidence writer is not the verified Listing seller');
     const read = await authenticated({ logicalAddress, writer, artifactKind: 'SettlementEvidence', signedProjection });
     if (read.status !== 'present') return read;
-    if (!isNativeDeliveryEvidence(read.artifact, writer, logicalAddress) || read.artifact.jobId !== agreement.jobId) return contradicted('native delivery evidence is not the seller\'s signed evidence for this job');
+    if (!isNativeDeliveryEvidence(read.artifact, writer, logicalAddress) || read.artifact.jobId !== jobId) return contradicted('native delivery evidence is not the seller\'s signed evidence for this job');
     return read;
   }
 

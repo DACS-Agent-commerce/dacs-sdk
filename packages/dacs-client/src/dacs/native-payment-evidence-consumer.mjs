@@ -2,7 +2,8 @@
 // describes one node's included view, NOT independent consensus.
 // Changed here: checkNativePaymentEvidence checks the shape of the seller-signed
 // artifact before it reads any field.
-import { contentHash, paymentEvidenceAddress, verifySettlementEvidence } from '@kynesyslabs/dacs';
+import { retainedDeal } from './rfq-purchase-checks.mjs';
+import { canonicalSellerSettlementId, contentHash, paymentEvidenceAddress, verifySettlementEvidence } from '@kynesyslabs/dacs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2LookupCause, isDemosSr2Contradiction, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
 import { agreementTerms, ed25519Deps } from './purchase-protocol.mjs';
 import { isDevnetSettlementTransport } from '../wallet/devnet-native-transport.mjs';
@@ -37,6 +38,15 @@ function singlePaymentTxRef(artifact) {
   return Array.isArray(refs) && refs.length === 1 && isPlainObject(refs[0]) ? refs[0] : null;
 }
 
+function evidenceTerms(agreement, purchase, txHash, blockNumber) {
+  if (!purchase) return agreementTerms(agreement);
+  const transfer = purchase.state?.protocol?.transfer;
+  if (transfer && typeof txHash === 'string' && transfer.txHash === txHash && transfer.blockNumber === blockNumber
+      && Number.isSafeInteger(blockNumber) && blockNumber >= 0 && canonicalSellerSettlementId({ kind: 'demos', txHash })) {
+    return retainedDeal(purchase)?.terms;
+  }
+}
+
 // The content hash of an artifact, or null when it is not canonical JSON.
 function contentHashOrNull(artifact) {
   try { return contentHash(artifact); } catch { return null; }
@@ -46,13 +56,13 @@ function contentHashOrNull(artifact) {
 // and the buyer's observed tuple; the seller's HTTP answer is not a verdict.
 // A malformed artifact (not a plain object, not hashable, or not carrying exactly
 // one plain-object payment reference) fails on scope; it never throws.
-export async function checkNativePaymentEvidence({ artifact, agreement, writer, txHash, blockNumber }) {
-  const terms = agreementTerms(agreement);
-  const address = paymentEvidenceAddress(agreement.jobId, terms.rail, terms.paymentPhaseIndex);
+export async function checkNativePaymentEvidence({ artifact, agreement, purchase, writer, txHash, blockNumber }) {
+  const terms = evidenceTerms(agreement, purchase, txHash, blockNumber);
   const scopeMismatch = { decision: 'fail', reasons: ['native-payment-evidence-scope-mismatch'] };
-  if (!isPlainObject(artifact)) return scopeMismatch;
+  if (!terms || !isPlainObject(artifact)) return scopeMismatch;
+  const address = paymentEvidenceAddress(terms.jobId, terms.rail, terms.paymentPhaseIndex);
   const paymentTxRef = singlePaymentTxRef(artifact);
-  if (writer !== terms.seller || artifact.jobId !== agreement.jobId || artifact.phase !== 'pay-dem'
+  if (writer !== terms.seller || artifact.jobId !== terms.jobId || artifact.phase !== 'pay-dem'
       || artifact.outcome !== 'success' || paymentTxRef === null
       || paymentTxRef.kind !== 'demos' || paymentTxRef.txHash !== txHash
       || paymentTxRef.blockNumber !== blockNumber || artifact.paymentAmount?.amount !== terms.price.amount
@@ -91,9 +101,12 @@ export function createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability =
     // `projectionAttribution` names where the caller got those bytes; it and a
     // failed source read's error (`cause`) are diagnostics on a result that is
     // not present, and never change its disposition.
-    async readEvidence({ agreement, writer, txHash, blockNumber, committedAt, signedProjection, projectionAttribution }) {
-      const terms = agreementTerms(agreement);
-      const address = paymentEvidenceAddress(agreement.jobId, terms.rail, terms.paymentPhaseIndex);
+    async readEvidence({ agreement, purchase, writer, txHash, blockNumber, committedAt, signedProjection, projectionAttribution }) {
+      const terms = evidenceTerms(agreement, purchase, txHash, blockNumber);
+      if (!terms || (purchase && (purchase.state.protocol.commitment.committedAt !== committedAt || writer !== terms.seller))) {
+        return { disposition: 'indeterminate', reason: 'native-payment-evidence-scope-mismatch' };
+      }
+      const address = paymentEvidenceAddress(terms.jobId, terms.rail, terms.paymentPhaseIndex);
       const diagnosed = (result, cause) => ({ ...result, ...(projectionAttribution === undefined ? {} : { projectionAttribution }), ...(cause === undefined ? {} : { cause }) });
       try {
         // Only public signed CREATE bytes are recovered. A retained wallet
@@ -112,7 +125,7 @@ export function createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability =
         const decided = (result) => result.disposition === 'rejected' ? { ...result, authenticated: true } : result;
         const { verdict: validity, cause } = await verifyReceiptWithCause(adapter, { receipt: record.receipt, logicalAddress: address, artifact: record.artifact, expectedWriter: writer, artifactKind: 'SettlementEvidence', signedProjection: projection });
         if (validity !== 'valid') return decided(diagnosed({ disposition: validity === 'invalid' ? 'rejected' : 'indeterminate', nativeReadStatus: `receipt-${validity}`, reason: `native-payment-evidence-receipt-${validity}` }, cause));
-        const check = await checkNativePaymentEvidence({ artifact: record.artifact, agreement, writer, txHash, blockNumber });
+        const check = await checkNativePaymentEvidence({ artifact: record.artifact, agreement, purchase, writer, txHash, blockNumber });
         if (check.decision !== 'pass') return decided({ disposition: 'rejected', reason: check.reasons.join('; ') });
         const observed = await observer.observeDemosTransfer(txHash);
         const raw = (claim) => claim.replace(/^did:demos:agent:/, '').replace(/^0x/, '').toLowerCase();

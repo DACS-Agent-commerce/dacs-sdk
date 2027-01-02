@@ -3,7 +3,8 @@
 import { exactKeys } from '../dacs/agreement-context-consumer.mjs';
 import { isRecord } from '../dacs/chain.mjs';
 import { approvalDate } from '../wallet/approval-hold.mjs';
-import { deliveryIsFinal } from '../dacs/purchase-protocol.mjs';
+import { deliveryEvidenceIsFinal } from '../dacs/purchase-protocol.mjs';
+import { isRange } from '../dacs/rfq-window.mjs';
 import { sessionDelegationRev } from '../dacs/session-delegation-revision.mjs';
 import { PURCHASE_STATUS_HELP, PURCHASE_TERMINAL_STATUSES } from '../purchase-status.mjs';
 import { claimForAddress, verifyDemosSignature } from '../signatures.mjs';
@@ -43,9 +44,12 @@ function answerFrom(row, method, binding) {
   if (!isRecord(state)) throw unreadable('state');
   const protocol = savedObject(state, 'protocol');
   // A paid purchase stays open until its delivery is final.
-  if (paid && deliveryIsFinal(protocol)) return closed('approval_terminal');
-  const terms = JSON.parse(row.terms), buyer = claimForAddress(terms.buyer.wallet), { amountOs } = terms.price;
-  if (typeof amountOs !== 'string') throw unreadable('price');
+  if (paid && deliveryEvidenceIsFinal(protocol)) return closed('approval_terminal');
+  const terms = JSON.parse(row.terms), buyer = claimForAddress(terms.buyer.wallet);
+  // A price range has no price until both sides agreed on one and the purchase saved it.
+  const unpriced = status === 'agreement_pending' && isRange({ state }) && !Object.hasOwn(terms, 'price');
+  const amountOs = unpriced ? null : terms.price.amountOs;
+  if (!unpriced && typeof amountOs !== 'string') throw unreadable('price');
   const originalDeadline = approvalDate(terms.approvalExpiresAt), currentDeadline = approvalDate(row.expires_at);
   if (savedObject(savedObject(protocol, 'sessionBegin'), 'approvalSnapshot') === null) return closed('approval_missing');
   if (method === 'readBeginState') {

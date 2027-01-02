@@ -7,8 +7,9 @@ import { createDevnetNativeCommitmentCapability } from '../devnet-demo/commitmen
 import { PAID_WRITE_FEE_CEILING_OS } from '../index.mjs';
 import { POSITIVE_OS_AMOUNT } from '../public-admission.mjs';
 import { normalizeDemosAddress } from '../signatures.mjs';
-import { readExpectedPins } from '../wallet/approved-record-pins.mjs';
-import { createDevnetDeliveryTransport, TP1_DELIVERY_SOURCE_OPTIONS } from '../wallet/devnet-delivery-transport.mjs';
+import { activeRig } from '../util/network-selection.mjs';
+import { approvedSourcePolicy, readExpectedPins } from '../wallet/approved-record-pins.mjs';
+import { createDevnetDeliveryTransport } from '../wallet/devnet-delivery-transport.mjs';
 import { admitTp1Authority, DEVNET_DELIVERY_POLICY, DEVNET_SETTLEMENT_POLICY } from '../wallet/node-wallet-session.mjs';
 
 const OPTION_NAMES = ['hostInputs', 'session', 'owner', 'journal', 'directoryOrigin', 'buyerMandateCapOs'];
@@ -34,7 +35,8 @@ function checkOptions({ hostInputs, session, owner, journal, directoryOrigin, bu
   if (!hasMethods(session.wallet, ['getPublicAccount'])) throw new TypeError('session_wallet_invalid');
   if (!hasMethods(owner, ['currentLocal', 'getContext', 'acquireConnectionFence', 'fetchImpl'])) throw new TypeError('owner_invalid');
   if (!hasMethods(journal, ['get', 'put', 'entries', 'withWalletLock'])) throw new TypeError('journal_invalid');
-  if (typeof directoryOrigin !== 'string' || !directoryOrigin.startsWith('https://')
+  const rig = activeRig();
+  if (rig ? !rig.directoryOrigins.includes(directoryOrigin) : typeof directoryOrigin !== 'string' || !directoryOrigin.startsWith('https://')
     || !URL.canParse(directoryOrigin) || new URL(directoryOrigin).origin !== directoryOrigin) {
     throw new TypeError('directory_origin_invalid');
   }
@@ -43,7 +45,7 @@ function checkOptions({ hostInputs, session, owner, journal, directoryOrigin, bu
   if (hostInputs.feeCeilingOs !== PAID_WRITE_FEE_CEILING_OS) throw new TypeError('receipt_fee_ceiling_mismatch');
   const pins = readExpectedPins(session.binding, owner);
   const { endpoint } = pins;
-  if (!endpoint.startsWith('https://') || !URL.canParse(endpoint) || endpoint !== new URL(endpoint).origin + '/') {
+  if (rig ? !rig.rpcOrigins.some(origin => endpoint === `${origin}/`) : !endpoint.startsWith('https://') || !URL.canParse(endpoint) || endpoint !== new URL(endpoint).origin + '/') {
     throw new TypeError('source_endpoint_invalid');
   }
   return pins;
@@ -74,7 +76,7 @@ function createSource({ session, owner, journal }, expected, authority) {
   return createDevnetDeliveryTransport({
     admission: { binding, currentLocal: owner.currentLocal },
     expected, transportOwner: owner, journal, boundary: effectBoundary, authorityBinding: binding, fetchImpl: owner.fetchImpl,
-    ...TP1_DELIVERY_SOURCE_OPTIONS,
+    ...approvedSourcePolicy(),
     settlementPublication: {
       policy: DEVNET_SETTLEMENT_POLICY, artifactKind: 'SettlementEvidence', phase: 'pay-dem',
       railId: 'demos-native:DEM', phaseIndex: PAYMENT_PHASE_INDEX, authority,

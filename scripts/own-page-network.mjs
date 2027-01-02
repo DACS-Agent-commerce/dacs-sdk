@@ -12,7 +12,7 @@ const HEX64 = /^[0-9a-f]{64}$/;
 const RECORD_ASSIGN = /^export const PAGE_NETWORK = validatePageNetwork\(([\s\S]*?)\);\s*$/gm;
 const PUBLIC_EXPR = "{\n  format: PAGE_NETWORK_FORMAT, name: 'demos-testnet', chainIdentity: TP1_APPROVED_CHAIN_IDENTITY, profileHash: 'public', nodeEndpoint: null,\n}";
 const RECORD_REL = 'public/ingress/network.mjs';
-const PAGE_FILES = ['public/ingress/check.mjs', 'public/portal-intent/intent.mjs', 'util/deep-freeze.mjs'];
+const PAGE_FILES = ['public/ingress/check.mjs', 'public/portal-intent/intent.mjs', 'util/deep-freeze.mjs', 'util/clock-skew.mjs'];
 
 function assertOwnPageChain(chainIdentity, chainId) {
   if (typeof chainIdentity !== 'string' || !HEX64.test(chainIdentity) || chainIdentity === PAGE_NETWORK.chainIdentity

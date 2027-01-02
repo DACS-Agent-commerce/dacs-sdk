@@ -1,5 +1,5 @@
 import { domainReaders, journalDomains, noteDomain } from './journal-identity.mjs';
-import { isTwoSidedPayment, paymentLaneHeld, paymentLaneReopenable, paymentStoreBound, paymentStoreRequiredForReopen, twoSidedPayment, sharePaymentLane } from './payment-proof-lane.mjs';
+import { failedPaymentHeld, isTwoSidedPayment, paymentLaneHeld, paymentLaneReopenable, paymentStoreBound, paymentStoreRequiredForReopen, twoSidedPayment, sharePaymentLane } from './payment-proof-lane.mjs';
 import { clearPaymentTime, paymentTimeLeft, retainedPayment, standaloneClock, timedPayment } from './payment-time.mjs';
 import { registerPaymentLane } from './payment-proof-lane.mjs';
 import { TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
@@ -59,7 +59,7 @@ import { SAFETY_MARGIN_BLOCKS, canReclose, closingForks, closingVersion, isDemos
 import { executionWindow, failureUsesNumber, lastRunBlock, namesReferenceBlockRule, neverAppliesAgain, referenceBlockWindow } from './reference-block-window.mjs';
 import { canonicalChainIdentity, createEffectHistory, isNativeWalletLaneKey, matchesPaymentPair, nativeWalletLaneKey, operationMetadata } from './effect-history.mjs';
 import { createRecoveryHistoryReady } from './effect-boundary.mjs';
-import { assertCurrentAuthorization, currentPassContext, insideEffectPass, notifyConnectionReleased, runInPassContext } from './pass-context.mjs';
+import { assertCurrentAuthorization, currentPassContext, insideEffectPass, insideTalkedWork, notifyConnectionReleased, runInPassContext } from './pass-context.mjs';
 import { classifyDispatchHistory, keepsUnsentNumber, validClosing, interruptedClose, closedEnd, isSignedHeldSendHistory, nothingSent, provenEnd, stoppedAtItsRows, interruptedWithholdHistory, withheldBroadcast, withheldRow, completePaymentPasses, highestConfirmation, highestConfirmedForHash, referenceBlockOf, unansweredConfirmation, unansweredClose } from './native-dispatch-history.mjs';
 import { wasNotSent, requirePaymentPair, saveBroadcastRows } from './not-sent-refusal.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
@@ -517,7 +517,7 @@ function sendCommitment(journal, hash, fetchImpl, send) {
 }
 
 function constructTransport({ expected, transportOwner, journal, fallback = null, stabilisedGenesis = null, blockZeroErrorEnvelope = null, blockOneLayout = null, reviewedBlockTwoHash = null,
-  fetchImpl = globalThis.fetch, now = () => Date.now(), stamps = { next: () => now() }, monotonicNow = () => performance.now(), timeoutMs = 10000,
+  fetchImpl = globalThis.fetch, now = () => Date.now(), stamps = { next: () => now() }, monotonicNow = () => performance.now(), timeoutMs = 10000, beforeTransmit = null,
   leaseMs = 30000, inclusionWaitMs = 120000, inclusionPollMs = 500, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   settlementPublication = null, deliveryPublication = null, demoArtifactPublication = null, authorityBinding, approveConfirmedWrite = null, boundary, reopenGrants = null, readReservedWrite = null,
   checkBuyerRecord, networkFeeCeilingOnly = false, noRepeatUnknownConfirm = false } = {}, agreement = false, settlement = false, delivery = false, demo = false) {
@@ -588,10 +588,12 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     }
     return answer;
   };
+  // `beforeTransmit(stage)` is the wallet gate's own wait for a held payment. It ends before the last reads and the request's time.
   // All four requests hold the wallet lane through the reply. Under the CREATE lock, both rows are read before final, which runs the
   // boundary's last checks and invokes the request in the same synchronous turn.
   const transmit = async (body, headers, { final, pass, tx, started }) => {
     return withOpenCreate(journal, pinned, tx, async () => {
+      await beforeTransmit?.(body.params[0].extra);
       await context();
       const row=await journal.get(lane(tx.content.from)), kept=await journal.get(intent(tx.hash));
       if(kept?.closing!==undefined || (row?.hash===tx.hash && row.closing!==undefined)) fail('outcome_unknown','the signed write is closed');
@@ -983,9 +985,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // A broadcast holds the signer's reservation lock inside the lane lock through its send, so a process killed there leaves both lock
   // rows. Readback, holding the lane, takes and releases the reservation lock once: the journal takes a row over only when its holder
   // is proven dead. A live holder, such as an evidence CREATE in progress, keeps the lock, and readback goes on without it. No
-  // reservation record is read or written.
+  // reservation record is read or written. Only for a talked price does the broadcast itself go on too, when its last check reads the
+  // commitment back.
   const clearDeadReservationLock = (from) => paymentJournalLock(journal,signerReservationKey(pinned, from), () => {})
-    .catch((error) => { if (error?.code !== 'journal-busy') throw error; });
+    .catch((error) => { if (error?.code !== 'journal-busy' && !(error?.code === 'journal-reentrant' && insideTalkedWork())) throw error; });
   // Cancelled native payments. The plugin cancels a payment handoff only
   // through cancelNativeTransfer, which keeps its transfer on the payer's lane
   // in this durable journal: its settlement terms (below), the digest of the
@@ -1040,6 +1043,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // The transfer a wallet names with its signature-phase request
   // (sdk-provider.mjs sendTransaction), its terms normalized as above;
   // anything malformed names none.
+  const exactTransfer = (t) => hasKeys(t,['nonce','to','amountOs','payloadDigest']) && Number.isSafeInteger(t.nonce) && t.nonce > 0
+    && nativeAddress(t.to) !== null && decimalOs(t.amountOs) !== null && typeof t.payloadDigest === 'string' && HASH.test(t.payloadDigest);
   const declaredTransfer = (t) => agreement && t && typeof t === 'object' && Number.isSafeInteger(t.nonce) && nativeAddress(t.to) !== null && decimalOs(t.amountOs) !== null && HASH.test(t.payloadDigest ?? '')
     ? { nonce:t.nonce,to:nativeAddress(t.to),amountOs:t.amountOs,payloadDigest:t.payloadDigest } : null;
   // The same settlement terms: any transfer that settles one settles the
@@ -2158,7 +2163,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const why={},ended=closedEnd(r)!==null,reprove=!ended && (supersededRow(r) || ((!storageWrite || consumedByHash!==undefined) && r.stage==='failed' && !unsentRow(r)));
         const pending=(row) => noteHeld({ disposition:'pending',hash,nonce:row.nonce,noResend:true,...keptReferenceBlock(row),...keptTries(row,retryIntent) },why.error);
         const heldFailure=agreement && !storageWrite && failedNonceFence!==undefined
-          && (keepUsed!==undefined || paymentLaneHeld(capability,address,r.nonce));
+          && (keepUsed!==undefined || failedPaymentHeld(capability,address,r.nonce,hash));
         if(inclusionOnly && !verifiedInclusion(status)) return pending(r);
         const unsent=unsentRow(r);
         const laneConflict=() => sameLane && ((!RESENDABLE_STAGES.has(latest.stage) && latest.stage!=='failed') ||
@@ -2557,6 +2562,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       if (phase === 'bind') return bindWallet(address,signal,wallet);
       if (phase === 'signature') {
         const reopen=reopening.getStore();
+        // A talked price names its transfer exactly, or it is refused before the payment clock and the fence.
+        if (agreement && request.transfer !== undefined && insideTalkedWork() && !exactTransfer(request.transfer)) fail('transfer_unreadable',TRANSFER_REFUSALS.transfer_unreadable);
         const transfer=declaredTransfer(request.transfer);
         if(transfer || !agreement) requirePaymentPair(journal);
         // A standalone wallet clock may accompany a CREATE. Its lease must never carry a native transaction.

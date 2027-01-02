@@ -293,11 +293,12 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
     });
   }
 
+  const allRecords = () => db.prepare('SELECT key, value, digest, bytes FROM records ORDER BY seq').all().map(row => [row.key, decode(row)]);
   function readEntries() {
     guard.assertSame();
     return tx('BEGIN', () => {
       meta();
-      return db.prepare('SELECT key, value, digest, bytes FROM records ORDER BY seq').all().map((row) => [row.key, decode(row)]);
+      return allRecords();
     });
   }
 
@@ -420,6 +421,16 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
         if (JSON.stringify({ lane: readRecord(lane), intent: readRecord(key) }) !== condition.expected) fail('journal-fenced', 'the payment rows changed before commit');
       } else if (condition && !isDeepStrictEqual(readRecord(key), condition.expected)) {
         fail('journal-fenced', 'the record changed before this write');
+      }
+      // A replacement keeps the old proof and retires only its exact source
+      // cancellation in the same commit as the new prepared key.
+      if (condition?.replacement) {
+        for (const [name, record] of condition.replacement(allRecords())) {
+          const value = checkedRecord(record);
+          if (db.prepare('SELECT 1 FROM locks WHERE key = ?').get(checkKey(name))) fail('journal-fenced', 'the payment record is locked');
+          writeRecord(state, name, value.text, value.bytes);
+          if (!isDeepStrictEqual(readRecord(name), record)) fail('journal-fenced', 'the payment history was not retained');
+        }
       }
       for (const target of lane === null ? [key] : [lane, key]) {
         const mine = held.getStore()?.get(target);
@@ -586,7 +597,8 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
   }
 
   const journal = { journalId, instance, path, get, put, compareAndPut, putPaymentPair, entries, entriesSync: readEntries, usage, withWalletLock, appendUnderLock, withOwnedOrAcquiredLane, inspectLocks, releaseAbandonedLock, close };
-  registerDurableJournal(journal, { maxKeyBytes, walletEntries });
+  const replacePayment = (key, expected, value, locks, replacement) => store(key, value, { expected, locks, replacement });
+  registerDurableJournal(journal, { maxKeyBytes, walletEntries, replacePayment });
   const holder = { instance, pid: process.pid, acquiredAt: new Date().toISOString(), file };
   const peers = OPEN_FILES.get(file) ?? new Set();
   peers.add(holder);

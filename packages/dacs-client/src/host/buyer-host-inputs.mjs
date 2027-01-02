@@ -7,6 +7,7 @@ import { LISTING_ID } from '../dacs/directory.mjs';
 import { createHostStop, stopRefuses } from '../host-stop.mjs';
 import { POSITIVE_OS_AMOUNT } from '../public-admission.mjs';
 import { deepFreeze } from '../util/deep-freeze.mjs';
+import { activeRig } from '../util/network-selection.mjs';
 import { publicPurchase } from '../util/public-purchase.mjs';
 
 /** The transport label of the buyer host's node connection, for both the wallet's transport owner and the enrollment opener. */
@@ -29,7 +30,7 @@ function checkOptions(options) {
   if (typeof db?.prepare !== 'function') throw new TypeError('db_required');
   if (typeof ops?.get !== 'function') throw new TypeError('ops_required');
   if (!exactKeys(selection, ['listingId']) || typeof selection.listingId !== 'string' || !LISTING_ID.test(selection.listingId)) throw new TypeError('selection_invalid');
-  if (!isHttpsOrigin(publicOrigin)) throw new TypeError('public_origin_invalid');
+  if (activeRig() ? !activeRig().policyOrigins.includes(publicOrigin) : !isHttpsOrigin(publicOrigin)) throw new TypeError('public_origin_invalid');
   if (typeof feeCeilingOs !== 'string' || !POSITIVE_OS_AMOUNT.test(feeCeilingOs)) throw new TypeError('fee_ceiling_required');
   if (typeof stopped !== 'function') throw new TypeError('stop_seam_invalid');
   const gate = createHostStop(stopped);

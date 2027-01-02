@@ -1,5 +1,8 @@
+import { types } from 'node:util';
+import { admitWireArtifact, assertTp1Binding, purchaseDeal } from '@kynesyslabs/dacs/wire';
 import { assertPurchaseActionsAdmitted } from './action-admission.mjs';
 import { signatureCommitmentAnchor } from './commit-on-signature.mjs';
+import { BUYER_TALKS } from './negotiation-switch.mjs';
 // One fixed-price native-DEM DACS purchase between a buyer (this plugin, with
 // the user's own wallet) and a seller agent acting as phase orchestrator.
 //
@@ -26,10 +29,13 @@ import {
   advanceFixedPriceAgreementDurable,
   attestationBundleHash,
   baseUnits,
+  commitRfqAgreement,
+  validateRfqAgreementBinding,
   buildTwoSidedBundle,
   bundleAddress,
   bundlesDiverge,
   canonicalize,
+  canonicalSellerSettlementId,
   commitFixedPriceAgreement,
   compositeVerificationAddress,
   contentHash,
@@ -53,7 +59,7 @@ import {
   verifySettlementEvidence,
   ARTIFACT_SEPARATORS,
 } from '@kynesyslabs/dacs';
-import { DEM_RAIL, DEM_DECIMALS, verifyComponent, utf8, deliverableAccessProblem, demPriceProblem } from './listing.mjs';
+import { DEM_RAIL, DEM_DECIMALS, verifyComponent, utf8, deliverableAccessProblem, demPriceProblem, purchaseSupport } from './listing.mjs';
 import { addressForClaim, claimForAddress } from '../signatures.mjs';
 import { verifyFixtureReceipt, verifyFixtureRecord } from '../seams/seller-integration-not-wired.mjs';
 import { canonicalSignature } from '../signatures.mjs';
@@ -99,10 +105,87 @@ const jobAddress = (kind, jobId) => {
 };
 export const deliverableAddress = (jobId) => jobAddress('deliverable', jobId);
 export const deliveryEvidenceAddress = (jobId) => jobAddress('evidence', jobId);
-// Delivery is final once delivered, or at delivery-ready with no delivery
+export const NO_RECEIPT_NOTICE = 'Paid and delivered. The report was checked on chain. The seller says it writes no delivery receipt. This is not proven.';
+// Session retirement and delegated approval still require delivered or delivery-ready with no delivery
 // evidence pending or held (the profile publishes no delivery evidence).
 // While evidence is pending, the seller may still have to be asked again.
-export const deliveryIsFinal = (protocol) => protocol?.stage === 'delivered' || (protocol?.stage === 'delivery-ready' && !protocol.delivery?.evidenceHold);
+export const deliveryEvidenceIsFinal = (protocol) => protocol?.stage === 'delivered' || (protocol?.stage === 'delivery-ready' && !protocol.delivery?.evidenceHold);
+
+export const DELIVERY_STAGES = Object.freeze(['delivery-ready', 'delivered']);
+
+const noReceipt = (d, ...publications) => d?.status === 'delivery-ready' && publications.includes(d.evidencePublication)
+  && !Object.hasOwn(d, 'evidenceReceipt') && !Object.hasOwn(d, 'evidenceRef');
+export const noEvidenceCreate = (creates, address) => creates === undefined || (creates !== null
+  && typeof creates === 'object' && !Array.isArray(creates) && !Object.hasOwn(creates, address));
+export const sellerDefersReceipt = (answer, address) => noReceipt(answer?.delivery, 'deferred-to-explicit-sdk-finaliser')
+  && !Object.hasOwn(answer.delivery, 'evidenceHold') && noEvidenceCreate(answer.publicSignedCreates, address);
+const storageRef = (ref, address, hash) => ref?.anchor?.kind === 'storage-program'
+  && ref.anchor.locator === address && ref.contentHash === hash;
+const receiptMatches = (receipt, address, hash, seller) => receipt?.logicalAddress === address
+  && receipt.contentHash === hash && receipt.writer === seller;
+
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const same = (left, right) => { try { return canonicalize(left) === canonicalize(right); } catch { return false; } };
+export const sameNativeReceipt = (left, right, skip = []) => object(left) && object(right) &&
+  ['receiptVersion','substrate','finalityProfile','logicalAddress','nativeAddress','contentHash','writer','nonce','state','observationDisposition']
+    .filter(key => !skip.includes(key)).every(key => same(left[key], right[key])) && same(left.transactionRef, right.transactionRef) && same(left.blockRef, right.blockRef);
+
+export function checkedReceipt(pointer, receipt, address, hash, seller) {
+  if (!receiptMatches(receipt, address, hash, seller) || Object.hasOwn(pointer, 'evidenceHold')) return false;
+  if (pointer.status === 'delivery-ready') return noReceipt(pointer, 'deferred-to-explicit-sdk-finaliser', 'held-readback-only');
+  if (pointer.status !== 'delivered') return false;
+  // retainedSellerAnswer can reconstruct just the deliverable pointer after retirement.
+  if (!Object.hasOwn(pointer, 'evidencePublication')) return !Object.hasOwn(pointer, 'evidenceRef') && !Object.hasOwn(pointer, 'evidenceReceipt');
+  return pointer.evidencePublication === 'native-read-back'
+    && storageRef(pointer.evidenceRef, address, hash) && sameNativeReceipt(pointer.evidenceReceipt, receipt);
+}
+
+function checkedEvidence(p, { jobId, seller }) {
+  const d = p.delivery, hold = d.evidenceHold, address = deliveryEvidenceAddress(jobId);
+  const answer = p.sellerAnswer, pointer = answer?.delivery, hash = d.evidenceHash;
+  if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash) || pointer?.evidenceHash !== hash
+      || pointer.logicalAddress !== deliverableAddress(jobId) || pointer.contentHash !== d.payloadHash
+      || typeof d.fulfilmentId !== 'string' || !d.fulfilmentId || pointer.fulfilmentId !== d.fulfilmentId) return false;
+  if (p.stage === 'delivery-ready') {
+    return noReceipt(d, 'pending-readback') && hold?.status === 'pending' && hold.sellerWritesNone === true
+      && hold.logicalAddress === address && sellerDefersReceipt(answer, address) && noEvidenceCreate(p.chainReadback, address);
+  }
+  return !Object.hasOwn(d, 'evidenceHold') && d.evidencePublication === 'native-read-back'
+    && storageRef(d.evidenceRef, address, hash) && checkedReceipt(pointer, d.evidenceReceipt, address, hash, seller);
+}
+
+// Only readDemDeliveryReady creates this record after authenticating the seller's CREATE.
+// Recheck the retained report against the agreed job and the transfer before relying on it again.
+export function deliveryIsFinal(p) {
+  if (p?.listing?.pricing?.kind !== 'negotiable') return deliveryEvidenceIsFinal(p);
+  const d = p.delivery;
+  if (!DELIVERY_STAGES.includes(p?.stage) || p.chainReadbackHeld || d?.status !== p.stage || !d.report) return false;
+  try {
+    const { terms, hash } = p.agreement, { report, anchorReceipt, payloadHash } = d;
+    const settlement = canonicalSellerSettlementId({ kind: 'demos', txHash: p.transfer.txHash });
+    return Boolean(settlement && report.settlementId === settlement && report.agreementHash === hash
+      && report.jobId === terms.jobId && report.producer === terms.seller && anchorReceipt.writer === terms.seller
+      && anchorReceipt.logicalAddress === deliverableAddress(terms.jobId) && anchorReceipt.contentHash === payloadHash
+      && storageRef(d.deliverableRef, anchorReceipt.logicalAddress, payloadHash) && contentHash(report) === payloadHash && checkedEvidence(p, terms)
+      && p.paymentEvidence.txHash === p.transfer.txHash && p.paymentEvidence.blockNumber === p.transfer.blockNumber);
+  } catch { return false; }
+}
+
+// Fixed-price commands trust their verified stages unchanged. Negotiated purchases also carry a separate order result.
+export function purchaseDelivered(operation, order) {
+  const p = operation?.state?.protocol, t = operation?.terms;
+  if (operation?.status !== 'settled_verified' || !DELIVERY_STAGES.includes(p?.stage)) return false;
+  if (t?.protocol?.substrate !== 'source-pinned-native-rfq' && p.listing?.pricing?.kind !== 'negotiable') return true;
+  if (p.listing?.pricing?.kind !== 'negotiable' || order?.ok === false || p.chainReadbackHeld || !p.delivery?.report || !deliveryIsFinal(p)) return false;
+  return !p.agreement || (p.agreement.hash === t?.agreementHash && p.agreement.terms?.jobId === t?.protocol?.jobId
+    && p.agreement.terms?.seller === t?.seller?.claim);
+}
+export function deliveredWithoutReceipt(operation) {
+  const p = operation?.state?.protocol;
+  return p?.listing?.pricing?.kind === 'negotiable' && p.delivery?.evidenceHold?.sellerWritesNone === true
+    && purchaseDelivered(operation);
+}
+export const deliveryNotice = operation => deliveredWithoutReceipt(operation) ? NO_RECEIPT_NOTICE : null;
 export { finalityCommitmentAddress, fixedPriceAgreementLogicalAddress, paymentEvidenceAddress, bundleAddress };
 
 const DID_PREFIX = 'did:demos:agent:';
@@ -136,8 +219,19 @@ export function listingPin(listing) {
   return { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) };
 }
 
+function needsTermsCheck(listing, mode) {
+  const pipeline = Array.isArray(listing?.pipeline) ? listing.pipeline : [];
+  return mode === 'rfq' || (BUYER_TALKS && (listing?.pricing?.kind === 'negotiable' ||
+      (listing?.pricing?.kind === 'fixed' && pipeline.some(step => step?.kind === 'negotiate-rfq'))));
+}
+
 // Exactly the four-step pipeline this slice implements, on the DEM rail.
-export function protocolSupport(listing) {
+export function protocolSupport(listing, mode) {
+  const phases = { commit: 1, payment: 2, delivery: 3 };
+  if (needsTermsCheck(listing, mode)) {
+    const { supported, reasons } = purchaseSupport(listing, mode);
+    return { supported, reasons, phases };
+  }
   const kinds = Array.isArray(listing?.pipeline) ? listing.pipeline.map((p) => p?.kind) : [];
   const reasons = [];
   if (canonicalize(kinds) !== canonicalize(SUPPORTED_PIPELINE)) reasons.push(`pipeline is not ${SUPPORTED_PIPELINE.join(' -> ')}`);
@@ -150,7 +244,7 @@ export function protocolSupport(listing) {
   // The seller takes no session whose payment it could not verify (listing.mjs).
   const price = demPriceProblem(listing);
   if (price) reasons.push(price);
-  return { supported: reasons.length === 0, reasons, phases: { commit: 1, payment: 2, delivery: 3 } };
+  return { supported: reasons.length === 0, reasons, phases };
 }
 
 // DACS-2 Vet is not performed in this slice. The reference names the
@@ -165,6 +259,8 @@ export function vetNotPerformedRef(jobId, party) {
 // The one Agreement derivation both sides perform independently.
 export function agreementInput({ jobId, listing, buyerBundle, generatedAt }) {
   assertPurchaseActionsAdmitted();
+  const support = protocolSupport(listing);
+  if (needsTermsCheck(listing) && !support.supported) throw new Error(`unsupported Listing: ${support.reasons.join('; ')}`);
   const sellerBundle = listing.seller.identity;
   return {
     jobId,
@@ -172,7 +268,7 @@ export function agreementInput({ jobId, listing, buyerBundle, generatedAt }) {
     buyer: { identityBundle: buyerBundle, vetRecordRef: vetNotPerformedRef(jobId, buyerBundle.presentedBy) },
     seller: { identityBundle: sellerBundle, vetRecordRef: vetNotPerformedRef(jobId, sellerBundle.presentedBy) },
     selectedRail: { railId: DEM_RAIL.railId, railVersion: DEM_RAIL.railVersion },
-    payoutBindings: [{ railId: DEM_RAIL.railId, phaseIndex: protocolSupport(listing).phases.payment, payeeAddress: addressForClaim(sellerBundle.presentedBy) }],
+    payoutBindings: [{ railId: DEM_RAIL.railId, phaseIndex: support.phases.payment, payeeAddress: addressForClaim(sellerBundle.presentedBy) }],
     generatedAt,
   };
 }
@@ -189,6 +285,8 @@ export function planAgreement({ jobId, listing, buyerBundle, generatedAt }) {
 // has bound it to the purchase scope. Nothing here alters SDK output.
 export function planAgreementFromInput(input) {
   assertPurchaseActionsAdmitted();
+  const listing = input?.verifiedListing?.listing;
+  if (needsTermsCheck(listing)) throw new Error(`unsupported Listing: ${protocolSupport(listing).reasons.join('; ')}`);
   const draft = deriveFixedPriceAgreement(input);
   const plan = createFixedPriceAgreementSigningPlan(draft);
   const logicalAddress = fixedPriceAgreementLogicalAddress(input.jobId);
@@ -206,6 +304,14 @@ export function agreementTerms(agreement) {
   const buyer = agreement.parties.find((p) => p.role === 'buyer');
   const seller = agreement.parties.find((p) => p.role === 'seller');
   const payout = agreement.terms.payoutBindings[0];
+  if (agreement.derivedFromPattern === 'rfq') {
+    const { price, rail, payoutBindings } = agreement.terms, amountOs = baseUnits(price.amount, DEM_DECIMALS);
+    if (canonicalize(rail) !== canonicalize(DEM_RAIL) ||
+        canonicalize(payoutBindings) !== canonicalize([{ railId: DEM_RAIL.railId, phaseIndex: 2, payeeAddress: addressForClaim(seller.primaryClaim) }]) ||
+        canonicalize(price) !== canonicalize({ amount: price.amount, currency: 'DEM' }) ||
+        !/^(0|[1-9][0-9]{0,17})(\.[0-9]{0,8}[1-9])?$/.test(price.amount) ||
+        BigInt(amountOs) < 1n || BigInt(amountOs) > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('Invalid RFQ payment terms');
+  }
   return {
     jobId: agreement.jobId,
     listing: { ...agreement.listingRef },
@@ -227,13 +333,24 @@ export function boundTermsMismatch(operation, agreementLike) {
   if (agreementLike.jobId !== t.protocol.jobId) return 'job';
   if (agreementLike.listingRef?.listingId !== t.listing.listingId || agreementLike.listingRef?.version !== t.listing.version || agreementLike.listingRef?.contentHash !== t.listing.contentHash) return 'listing';
   if (payout.length !== 1 || payout[0].payeeAddress !== t.seller.payee || payout[0].railId !== t.rail) return 'payee';
+  if (agreementLike.derivedFromPattern === 'rfq' || Object.hasOwn(t, 'agreementHash')) {
+    if (agreementLike.derivedFromPattern !== 'rfq' || !t.agreementHash) return 'agreement';
+    try {
+      const terms = agreementTerms(agreementLike);
+      if (canonicalize(terms.price) !== canonicalize(t.price)) return 'price';
+      if (terms.deadline !== t.deadline) return 'deadline';
+      if (contentHash(agreementLike) !== t.agreementHash) return 'agreement';
+    } catch {
+      return 'agreement';
+    }
+  }
   let amountOs = null;
   try {
     amountOs = agreementLike.terms.price.currency === 'DEM' ? baseUnits(agreementLike.terms.price.amount, DEM_DECIMALS) : null;
   } catch {
     amountOs = null;
   }
-  if (amountOs !== t.price.amountOs) return 'price';
+  if (!t.price || amountOs !== t.price.amountOs) return 'price';
   if (parties.find((x) => x.role === 'seller')?.primaryClaim !== t.seller.claim || parties.find((x) => x.role === 'buyer')?.primaryClaim !== claimForAddress(operation.terms.buyer.wallet)) return 'parties';
   return null;
 }
@@ -453,7 +570,7 @@ export async function verifyPaymentEvidence({ agreement, record, observed }) {
 
 // Delivery: the anchored deliverable, and delivery SettlementEvidence that
 // commits to its exact JCS bytes at the canonical deliverable address.
-export async function verifyDelivery({ agreement, deliverable, evidenceRecord }) {
+export async function verifyDelivery({ agreement, deliverable, evidenceRecord, payment }) {
   const terms = agreementTerms(agreement);
   const reasons = [];
   const dAddress = deliverableAddress(agreement.jobId);
@@ -469,6 +586,15 @@ export async function verifyDelivery({ agreement, deliverable, evidenceRecord })
     if (evidence.deliverableContentHash !== payloadHash) reasons.push('delivery evidence does not commit to the anchored deliverable bytes');
     if (evidence.deliverableAnchor?.locator !== dAddress) reasons.push('delivery evidence points at another deliverable address');
     if (deliverable.artifact?.jobId !== agreement.jobId || deliverable.artifact?.agreementHash !== contentHash(agreement)) reasons.push('deliverable is not bound to this Agreement');
+    if (agreement.derivedFromPattern === 'rfq') {
+      const report = deliverable.artifact;
+      const observed = payment?.observed;
+      const settlementId = observed && canonicalSellerSettlementId({ kind: 'demos', txHash: observed.txHash });
+      if (!settlementId || report?.settlementId !== settlementId || canonicalize(report.listing ?? null) !== canonicalize(terms.listing) ||
+          (await verifyPaymentEvidence({ agreement, record: payment.record, observed })).status !== 'verified') {
+        reasons.push('delivery report does not match the verified payment and Listing');
+      }
+    }
     const sdk = await verifySettlementEvidence(evidence, {
       orchestrator: terms.seller,
       agreement: { amount: terms.price.amount, currency: terms.price.currency },
@@ -482,6 +608,90 @@ export async function verifyDelivery({ agreement, deliverable, evidenceRecord })
   return { status: 'verified', deliverableRef: fixtureRef(dAddress, contentHash(deliverable.artifact)), evidenceRef: fixtureRef(eAddress, contentHash(evidence)), payloadHash, deliveredAt: evidence.observedAt, report: deliverable.artifact };
 }
 
+// Read back an existing commitment under the same lock as the local deal.
+// The host must enforce its admission deadline on both the record and receipt reads.
+export async function readRfqCommitment(host, jobId, agreementHash, purpose) {
+  if (arguments.length !== 4 || !['commit', 'pay', 'deliver'].includes(purpose)) return { ok: false, code: 'invalid' };
+  const hooks = ['withJob', 'read', 'authorized', 'clock', 'resolve', 'swap', 'readCommitment', 'readCommitmentReceipt'];
+  if (!host?.binding || hooks.some(name => typeof host[name] !== 'function')) return { ok: false, code: 'runtime' };
+  let job;
+  const accepts = row => row.role === 'buyer' && row.authority?.verifiedListing?.listing?.pricing?.kind === 'negotiable';
+  const gate = {
+    authorized: host.authorized.bind(host), clock: host.clock.bind(host), resolve: host.resolve.bind(host),
+    swap: host.swap.bind(host), talkAllowed: typeof host.talkAllowed === 'function' ? host.talkAllowed.bind(host) : undefined,
+    async read(id) {
+      job = await host.read(id);
+      if (!job || !accepts(job)) return;
+      return { ...job, readingRequest: job.commitmentRequestedAt };
+    },
+  };
+  gate.withJob = (id, run) => host.withJob(id, async () => {
+    const result = await run();
+    if (job && !accepts(job)) return { ok: false, code: 'invalid' };
+    if (!result.ok) return result;
+    const { agreement, rfqSession, output, contextDelta, phaseSummary } = result.value;
+    if (!rfqSession) return { ok: false, code: 'invalid' };
+    const phase = { agreementHash, turnCount: rfqSession.turnCount };
+    const summary = { index: 0, kind: 'negotiate-rfq', outcome: 'ok' };
+    if (canonicalize(output) !== canonicalize(phase) || canonicalize(contextDelta) !== canonicalize({ 'negotiate-rfq': phase }) ||
+        canonicalize(phaseSummary) !== canonicalize([summary])) return { ok: false, code: 'agreement' };
+    try {
+      const terms = agreementTerms(agreement);
+      const session = commitmentSession(agreement);
+      const snapshot = job;
+      const commitment = await resumeRfq(host, snapshot, session, agreement, rfqSession);
+      if (!commitment) return { ok: false, code: 'commitment' };
+      const current = await run();
+      if (!current.ok) return current;
+      if (job.role !== snapshot.role || job.operationId !== snapshot.operationId ||
+          job.lifecycle.revision !== snapshot.lifecycle.revision || job.talk.revision !== snapshot.talk.revision ||
+          canonicalize(job.commitment ?? null) !== canonicalize(snapshot.commitment ?? null) ||
+          canonicalize(current.value.agreement) !== canonicalize(agreement)) return { ok: false, code: 'changed' };
+      return { ok: true, value: { terms, session, commitment, output: phase, contextDelta: { ...phase }, phaseSummary: summary } };
+    } catch (cause) {
+      return Object.defineProperty({ ok: false, code: 'commitment' }, 'cause', { value: cause });
+    }
+  });
+  return purchaseDeal(gate, jobId, agreementHash, purpose);
+}
+
+async function resumeRfq(host, job, session, agreement, rfqSession) {
+  const { binding, readCommitmentReceipt } = host;
+  await assertTp1Binding(binding, binding.local);
+  const chainIdentity = binding.profile.chainIdentity;
+  if (types.isProxy(readCommitmentReceipt) || Object.getOwnPropertyDescriptor(readCommitmentReceipt, 'chainIdentity')?.value !== chainIdentity ||
+      (job.commitment && job.commitment.chain !== chainIdentity)) return;
+  const { verifiedListing } = job.authority;
+  const { listing, pin } = verifiedListing;
+  if (!verifyComponent({ signedBytes: Buffer.from('dacs-listing:v1:' + pin.contentHash), signature: listing.signature })) return;
+  const read = structuredClone(admitWireArtifact(await host.readCommitment(finalityCommitmentAddress(job.jobId))));
+  const { record, nativeAddress, anchorTxRef, anchorReceipt } = read;
+  const anchored = { record, nativeAddress, anchorTxRef, anchorReceipt };
+  if (job.commitment) {
+    const saved = job.commitment.anchorReceipt;
+    if (!saved || saved.contentHash !== anchorReceipt.contentHash || saved.nativeAddress !== nativeAddress ||
+        canonicalize(saved.transactionRef) !== canonicalize(anchorReceipt.transactionRef) ||
+        canonicalize(saved.blockRef) !== canonicalize(anchorReceipt.blockRef)) return;
+  }
+  if (record.createdAt < agreement.generatedAt || anchorReceipt.substrate !== 'demos' || anchorReceipt.writer !== session.orchestrator ||
+      anchorReceipt.transactionRef.kind !== 'demos-storage-program' || anchorTxRef.kind !== 'storage-program' ||
+      anchorTxRef.address !== nativeAddress || anchorTxRef.writeTxHash !== anchorReceipt.transactionRef.value) return;
+  const refuse = () => { throw new Error('Commitment read only'); };
+  const finalized = await commitRfqAgreement({
+    agreement, verifiedListing, session, rfqSession, createdAt: record.createdAt,
+    commitmentSigner: { algorithm: 'ed25519', signer: session.orchestrator, sign: refuse },
+  }, {
+    resolve: async () => ({ disposition: 'present', anchored }),
+    verifyAnchorReceipt: value => readCommitmentReceipt(value, { chainIdentity, substrate: 'demos' }),
+    submit: refuse,
+  }, commitmentVerifier);
+  if (!finalized.resumed || finalized.committedAt > agreement.terms.deadline) return;
+  const expected = Object.hasOwn(read, 'resumed') && typeof read.resumed === 'boolean' ? { ...finalized, resumed: read.resumed } : anchored;
+  if (canonicalize(expected) !== canonicalize(read)) return;
+  validateRfqAgreementBinding({ agreement, verifiedListing, committedAt: finalized.committedAt });
+  return finalized;
+}
+
 // ---------------------------------------------------------------------------
 // DACS-5 completed two-sided bundle.
 // ---------------------------------------------------------------------------
@@ -489,6 +699,7 @@ export async function verifyDelivery({ agreement, deliverable, evidenceRecord })
 // The session facts both parties derive independently from their own
 // verified records; the seller proposes only `finalisedAt`.
 export function bundleSession({ agreement, agreementRef, commitmentRef, payment, delivery, observed, finalisedAt }) {
+  if (agreement.derivedFromPattern === 'rfq') throw new Error('RFQ has no portable Agreement reference');
   const terms = agreementTerms(agreement);
   const party = (role) => agreement.parties.find((p) => p.role === role);
   const buyer = party('buyer');

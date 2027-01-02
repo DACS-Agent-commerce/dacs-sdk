@@ -7,6 +7,7 @@
 import { canonicalize, contentHash, sha256Hex, listingAddress, baseUnits, canonicalizeDecimal, stripSignature } from '@kynesyslabs/dacs/canonical';
 import { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { evaluateRailAvailabilitySelection } from '@kynesyslabs/dacs/registry';
+import { inspectListingTerms, listingExplanation } from '@kynesyslabs/dacs/wire';
 import {
   signedBytes,
   isIdentityBundle,
@@ -21,7 +22,8 @@ import {
 import { addressForClaim, claimForAddress, decodeSignature } from '../signatures.mjs';
 import { OS_INTEGER, OS_VERIFIABLE_MAX } from './chain.mjs';
 import { DEM_RAIL, verifyComponent } from './listing-read-only.mjs';
-import { purchaseActionsAdmitted } from '../public-admission.mjs';
+import { BUYER_TALKS } from './negotiation-switch.mjs';
+import { purchaseActionsAdmitted } from './purchase-actions-admitted.mjs';
 import { OperationError } from '../client-errors.mjs';
 
 export { DEM_RAIL, verifyComponent, validateListing } from './listing-read-only.mjs';
@@ -229,8 +231,19 @@ export function deliverableAccessProblem(listing) {
 // v0.1 transacts only fixed-price native DEM listings. Anything else stays
 // discoverable but is reported as unsupported for purchase. While purchase
 // actions are held, every listing carries the hold reason first.
-export function purchaseSupport(listing) {
+// An explicit RFQ check admits a talk without selecting a price. Without price talks no reason names one.
+export function purchaseSupport(listing, mode) {
   const reasons = purchaseActionsAdmitted() ? [] : ['rail availability is not authenticated; purchase actions are held'];
+  const pipeline = Array.isArray(listing?.pipeline) ? listing.pipeline : [];
+  if (mode === 'rfq' || (BUYER_TALKS && (listing?.pricing?.kind === 'negotiable' ||
+      (listing?.pricing?.kind === 'fixed' && pipeline.some(step => step?.kind === 'negotiate-rfq'))))) {
+    const selection = inspectListingTerms(listing);
+    if (selection.ok === false) reasons.push(listingExplanation(listing, selection.code));
+    else if (selection.kind !== 'rfq') reasons.push('A price range is required.');
+    else if (mode !== 'rfq') reasons.push('A price talk is needed. No price is agreed.');
+    const payee = selection.kind === 'rfq' ? addressForClaim(listing.seller.identity.presentedBy) : null;
+    return { supported: reasons.length === 0, reasons, payee };
+  }
   const access = deliverableAccessProblem(listing);
   if (access) reasons.push(access);
   if (listing?.pricing?.kind !== 'fixed') reasons.push('pricing is not fixed-price');
@@ -243,7 +256,6 @@ export function purchaseSupport(listing) {
   // this client implements; an absent one means the latest version, which in
   // the client's in-code PA-1 resolution (validateListing) is that same one.
   if (!rails.some((rail) => rail?.railId === DEM_RAIL.railId && (rail?.railVersion === undefined || rail.railVersion === DEM_RAIL.railVersion))) reasons.push(`listing does not accept demos-native:DEM version ${DEM_RAIL.railVersion}`);
-  const pipeline = Array.isArray(listing?.pipeline) ? listing.pipeline : [];
   if (!pipeline.some((phase) => phase?.kind === 'pay-dem' && phase?.parameters?.rail === DEM_RAIL.railId)) reasons.push('pipeline has no pay-dem phase on demos-native:DEM');
   if (pipeline.some((phase) => /^negotiate-/.test(phase?.kind ?? '') && phase.kind !== 'negotiate-fixed-price')) reasons.push('negotiation is not fixed-price');
   let payee = null;

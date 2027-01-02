@@ -13,9 +13,10 @@ import { addressForClaim, claimForAddress } from '../signatures.mjs';
 import { boundTermsMismatch } from './purchase-protocol.mjs';
 import { directedVetMark, directedVetRows } from './buyer-directed-vet.mjs';
 import { BUYER_CHALLENGE_LIFETIME_MS } from './buyer-presentation.mjs';
-
-// The same five minutes the public page allows. The page's files are not part of this package, so the number is kept here.
-const CLOCK_SKEW_MS = 5 * 60 * 1000;
+import { CLOCK_SKEW_MS } from '../util/clock-skew.mjs';
+import { RECHECK, WITHDRAWN } from './negotiation-view.mjs';
+import { hasRfqPaymentTerms } from './rfq-payment-record.mjs';
+import { isRange } from './rfq-window.mjs';
 
 const same = (a, b) => canonicalize(a) === canonicalize(b);
 
@@ -447,6 +448,9 @@ export function joinTwoSidedVet(capability, { db, store, ops, transaction, bindi
     return found;
   }
 
+  // The last proof with which the step of a price talk went on, beside the exact texts it was made from. In memory only. For the same texts the
+  // signature and content of both records are not judged again. The chain, the clock and every expiry are asked each time.
+  let good;
   // Keep the rows used by asynchronous verification to compare again in the saving transaction.
   async function proofs(op, signal) {
     const terms = fixed(op), job = terms.session.job;
@@ -457,7 +461,7 @@ export function joinTwoSidedVet(capability, { db, store, ops, transaction, bindi
     const { buyerAboutSeller: ours, sellerAboutBuyer: theirs } = dacs.expectedEvaluations(terms.session, terms.requirements).evaluations;
     const { question, checkOwn, deps } = verificationInputs(op, terms, theirs, accepted, snapshotHash);
     const recordsRead = await fetchRecords(op, row, signal);
-    const { copies, receiptOf, ended } = recordsRead;
+    const { copies, receiptOf, outOfReach, ended } = recordsRead;
     if (ended) return { row };
     if (!row.receipt) {
       // saved() also reports null for a mismatched receipt. Recover only a
@@ -492,19 +496,57 @@ export function joinTwoSidedVet(capability, { db, store, ops, transaction, bindi
     };
     const arrived = copies.map(copy => copy?.from === 'chain' || copy?.from === 'evaluator'
       ? copy : { from: 'evaluator', record: copy?.record ?? copy });
-    const sellerAboutBuyer = await dacs.otherSide(kept, arrived, question, deps, receiptOf);
+    let unproven = false;
+    const prove = async record => {
+      const found = await receiptOf(record);
+      if (found?.from !== 'chain') unproven = true;
+      return found;
+    };
+    const last = good, text = isRange(op) && JSON.stringify([op.id, op.terms, op.state.protocol, row, accepted, snapshotHash, arrived]);
+    const reused = text && last?.text === text && payClock() <= last.until
+      && last.rows.every(([key, value]) => JSON.stringify(kept.read(key)) === value) ? JSON.parse(last.sides) : null;
+    // The same condition as countedReceipt in the SDK: what another writer put on the chain counts for nothing.
+    const counted = found => found && (found.from === 'evaluator' || dacs.sameCanonicalClaimIdentity(found.receipt.writer, question.evaluation.evaluator)) ? found.receipt : null;
+    for (const copy of reused?.sellerAboutBuyer.copies ?? []) copy.receipt = counted(await prove(copy.verification.record));
+    const sellerAboutBuyer = reused?.sellerAboutBuyer ?? await dacs.otherSide(kept, arrived, question, deps, prove);
+    // Our record of a price talk can be older than the peer's. Prove that same CREATE again when its proof is out of reach.
+    if (hasRfqPaymentTerms(op) && outOfReach?.(row.receipt)) {
+      const again = (await prove(dacs.signedRecord(row)))?.receipt;
+      if (!again || again.contentHash !== row.receipt.contentHash || !same(again.transactionRef, row.receipt.transactionRef)) return { row, unproven: true };
+    }
     // Keep mismatch evidence for read-back only. It cannot authorize or end an Agreement here.
-    const { verification } = (await checkOwn(row, ours)).copies[0];
+    const { verification } = (reused?.buyerAboutSeller ?? await checkOwn(row, ours)).copies[0];
     const { presented } = accepted;
     const buyerAboutSeller = { state: 'fetched', presented, copies: [{ verification, signed: null, receipt: row.receipt }] };
-    return { row, presented, seen, sides: { sellerAboutBuyer, buyerAboutSeller }, historyLimit: recordsRead.historyLimit };
+    const sides = { sellerAboutBuyer, buyerAboutSeller };
+    // Only a complete proof can be remembered, and not past the first end of a presented claim. step() keeps it once the commit went through.
+    const proven = reused ? last : text && !unproven && sellerAboutBuyer.copies?.every(copy => copy.verification.status === 'valid') && {
+      text, rows: [...seen].map(([key, value]) => [key, JSON.stringify(value)]), sides: JSON.stringify(sides),
+      until: Math.min(...[accepted, question].flatMap(({ presented: { bundle } }) => bundle.claims.map(claim => claim.expiresAt ?? Infinity))) };
+    return { row, unproven, presented, seen, sides, proven, historyLimit: recordsRead.historyLimit };
+  }
+
+  // Asked only after a missing proof of a price talk. A record that was proven before and is now withdrawn or replaced never
+  // comes back, so trying again cannot help. Every doubt is false.
+  async function gone(op) {
+    try {
+      const { buyer, seller, protocol: { jobId } } = op.terms, row = rows.read(dacs.vetKey(claimForAddress(buyer.wallet), jobId));
+      if (typeof records.gone !== 'function') return false;
+      const known = row?.signature && row.receipt ? [{ record: dacs.signedRecord(row), receipt: row.receipt }] : [];
+      const copies = dacs.vetKey(seller.claim, jobId) + '/copies';
+      for (const { id, receipt } of rows.read(copies)?.proven ?? []) if (receipt) known.push({ record: rows.read(copies + '/' + id), receipt });
+      for (const { record, receipt } of known) {
+        if (record && await boundedOrdinaryAsk(() => records.gone(jobId, record, receipt)).catch(() => false) === true) return true;
+      }
+    } catch { /* Unreadable saved rows prove nothing. */ }
+    return false;
   }
 
   function live(op, signal) {
     assertPurchaseOpen?.();
     const { operation: current, withdrawn } = byJob(op.terms.protocol.jobId);
     if (withdrawn || current.id !== op.id || current.accountId !== op.accountId || current.status !== op.status
-      || !['agreement_pending', 'awaiting_approval'].includes(current.status) || current.expiresAt !== op.expiresAt
+      || !(['agreement_pending', 'awaiting_approval'].includes(current.status) || (current.status === 'approved' && hasRfqPaymentTerms(current))) || current.expiresAt !== op.expiresAt
       || current.termsHash !== op.termsHash || !same(current.terms, op.terms) || !same(current.state.protocol, op.state.protocol)) refuse('purchase_not_open');
     if (signal?.aborted || !provenUnpaid(current)) refuse('payment_state_unknown');
     return current;
@@ -614,10 +656,22 @@ export function joinTwoSidedVet(capability, { db, store, ops, transaction, bindi
       if (row && !row.signature) await readBack(op);
       refuse('vet_not_passed');
     }
-    let proof;
-    try { proof = await proofs(op, signal); }
-    catch { /* A local refusal can still be established. */ }
-    return commit(op, save, { proof, signal });
+    let proof, unproven;
+    try {
+      proof = await proofs(op, signal);
+      unproven = proof.unproven === true;
+    } catch (error) { unproven = !['vet_not_passed', 'registry_unknown'].includes(error?.code); /* A local refusal can still be established. */ }
+    try {
+      const value = commit(op, save, { proof, signal });
+      good = proof.proven || good;
+      return value;
+    } catch (error) {
+      // Both records of a talk can be proven again later. Until then nothing is signed or paid.
+      if (unproven && isRange(op) && error?.code === 'vet_not_passed') {
+        throw await gone(op) ? new OperationError('withdrawn', WITHDRAWN) : new OperationError('recheck', RECHECK);
+      }
+      throw error;
+    }
   }
 
   async function identityStep(op, save) {

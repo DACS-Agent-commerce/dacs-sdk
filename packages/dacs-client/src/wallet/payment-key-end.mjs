@@ -1,9 +1,14 @@
 // What the saved key row of one native payment says to a cancel, and the end of a key call whose exact bytes can never run.
 import { isDeepStrictEqual as same } from 'node:util';
+import { HOST_STOP_CODES } from '../host-stop.mjs';
 import { requestHashOf } from '../client-errors.mjs';
+import { hasRfqPaymentTerms, rfqPaymentRecord } from '../dacs/rfq-payment-record.mjs';
 import { provedCreateEnd } from './create-end.mjs';
 import { nativeTransferTerms, nativeWalletLaneKey } from './devnet-native-transport.mjs';
 import { retireKeyCall, uncalledRequest } from './key-calls.mjs';
+
+const causes = new Set(['payload_mismatch', 'upstream_unavailable', 'sdk_error', 'buyer_cancelled', ...HOST_STOP_CODES]);
+export const knownPaymentCause = code => causes.has(code);
 
 export const REFUSED = 'payment_refused_before_signature';
 export const PAYMENT_KEY_PREFIX = 'devnet/payment-key/';
@@ -16,6 +21,18 @@ export function paymentLane({ pins }, content) {
   return { lane, key: PAYMENT_KEY_PREFIX + requestHashOf([lane, terms.nonce, terms.to, terms.amountOs]) };
 }
 
+// Only fixed purchases have an Agreement CREATE. A private payment must
+// name its retained job and both verified hashes everywhere the key is read.
+export function paymentBinding(operation) {
+  if (!hasRfqPaymentTerms(operation)) {
+    const createHash = operation.state?.protocol?.agreement?.anchorReceipt?.transactionRef?.value;
+    return { createHash };
+  }
+  const record = rfqPaymentRecord(operation);
+  if (!record || !operation.terms.protocol.jobId) return null;
+  return { rfqJobId: operation.terms.protocol.jobId, agreementHash: record.agreementHash, commitmentHash: record.commitmentHash };
+}
+
 const sameTransfer = (payload, content) => same(nativeTransferTerms(content), nativeTransferTerms(payload.content));
 
 /**
@@ -24,8 +41,12 @@ const sameTransfer = (payload, content) => same(nativeTransferTerms(content), na
  */
 export function paymentKeyState(row, operation, payload) {
   const protocol = operation.state?.protocol ?? {};
+  if (hasRfqPaymentTerms(operation) && protocol.nativePaymentLaneIssued === true
+    && protocol.nativePaymentRequestHash !== requestHashOf(payload)) return 'unreadable';
   if (row === undefined || row === null) return Object.hasOwn(protocol, 'nativePaymentRequestHash') ? 'unreadable' : 'uncalled';
-  const own = { operationId: operation.id, createHash: protocol.agreement?.anchorReceipt?.transactionRef?.value, requestHash: requestHashOf(payload), nonce: payload.content.nonce };
+  const binding = paymentBinding(operation);
+  if (!binding) return 'unreadable';
+  const own = { operationId: operation.id, ...binding, requestHash: requestHashOf(payload), nonce: payload.content.nonce };
   const { stage, call, causeCode } = row;
   if (stage === 'key-called') {
     return Object.entries(own).every(([name, value]) => row[name] === value) && provedCreateEnd(row)

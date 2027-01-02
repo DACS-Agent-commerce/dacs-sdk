@@ -1,5 +1,7 @@
-import { canonicalize, contentHash, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, sha256Hex } from '@kynesyslabs/dacs';
-import { agreementTerms, boundTermsMismatch, deliverableAddress, deliveryEvidenceAddress, deliveryIsFinal, fixedPriceAgreementLogicalAddress, paymentEvidenceAddress, protocolSupport } from './purchase-protocol.mjs';
+import { adoptedProjection, retainedDeal } from './rfq-payment-record.mjs';
+import { isRange } from './rfq-window.mjs';
+import { canonicalSellerSettlementId, canonicalize, contentHash, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, sha256Hex } from '@kynesyslabs/dacs';
+import { agreementTerms, boundTermsMismatch, deliverableAddress, deliveryEvidenceAddress, deliveryEvidenceIsFinal, fixedPriceAgreementLogicalAddress, paymentEvidenceAddress, protocolSupport } from './purchase-protocol.mjs';
 import { addressForClaim } from '../signatures.mjs';
 import { BARE_HASH_DOMAIN, assertNoCallerSignatureDomain, hasSignatureDomainActivationHeight, inSignatureDomainPoolGrace, verifyTransactionSignature } from './transaction-signature-domain.mjs';
 import { FIXTURE_DELIVERY_SUBSTRATE, RECEIPT_LABEL_KEYS, fixtureReceiptLabels } from './receipt-label-read-profile.mjs';
@@ -17,7 +19,7 @@ const receiptBlockHeight=(receipt)=>{
 // alone proves nothing.
 export function finalDeliveryProblem(operation){
   const p=operation.state?.protocol,d=p?.delivery,answer=p?.sellerAnswer,jobId=operation.terms?.protocol?.jobId;
-  if(operation.status!=='settled_verified'||!deliveryIsFinal(p))return'delivery is not final';
+  if(operation.status!=='settled_verified'||!deliveryEvidenceIsFinal(p))return'delivery is not final';
   if(!object(p.sessionDelegation))return'no retained session delegation';
   if(!object(d)||d.status!==p.stage)return`no verified ${p.stage} delivery is recorded`;
   if(typeof jobId!=='string'||d.deliverableRef?.anchor?.kind!=='storage-program'||d.deliverableRef.anchor.locator!==deliverableAddress(jobId))return'the Deliverable reference is not canonical';
@@ -46,10 +48,18 @@ const sameDeliveryReceipt=(delivery,receipt)=>object(receipt)&&(delivery.substra
 // readDemDeliveryReady derives the status from the evidence it reads. That is
 // the one supported promotion; the evidence hash and receipt still bind it.
 const sameStatus=(answered,verified)=>answered===verified||(answered==='delivery-ready'&&verified==='delivered');
-// Why the retained Agreement is not the one this purchase verified and agreed
-// to, or null: its bytes must hash to the verified hash, its reference must be
-// canonical for that hash, and every term must be the purchase's own.
+// Check the retained commitment and delivery for a negotiated price, or the
+// Agreement bytes and canonical reference for a fixed price.
 function agreementProblem(operation){
+  if(isRange(operation)){
+    const deal=retainedDeal(operation),{delivery,paymentEvidence,transfer}=operation.state.protocol;
+    const settlementId=typeof transfer?.txHash==='string'&&canonicalSellerSettlementId({kind:'demos',txHash:transfer.txHash});
+    return deal && settlementId && Number.isSafeInteger(transfer.blockNumber) && transfer.blockNumber>=0
+      && transfer.txHash===paymentEvidence?.txHash && transfer.blockNumber===paymentEvidence.blockNumber
+      && delivery?.report?.settlementId===settlementId && delivery.report.producer===deal.terms.seller
+      && delivery?.report?.agreementHash===deal.hash && delivery.report.jobId===deal.terms.jobId && same(delivery.report.listing,deal.terms.listing)
+      ?null:'the retained delivery differs from the committed purchase';
+  }
   const agreement=operation.state.protocol.agreement,artifact=agreement?.artifact;
   if(!object(artifact))return'no retained Agreement names the payment-evidence address';
   let hash;
@@ -60,6 +70,14 @@ function agreementProblem(operation){
   let term;
   try{term=boundTermsMismatch(operation,artifact)??(artifact.terms.payoutBindings[0].phaseIndex!==protocolSupport(operation.state.protocol.listing).phases.payment?'phase':null);}catch{term='unreadable';}
   return term?`the retained Agreement differs from the purchase terms (${term})`:null;
+}
+// An adopted purchase names the evidence address even while verification is on hold.
+function paymentAddress(operation){
+  const {agreement}=operation.state.protocol;
+  const range=isRange(operation);
+  if(range)adoptedProjection(operation);
+  const terms=range?agreement.terms:agreementTerms(agreement.artifact);
+  return paymentEvidenceAddress(terms.jobId,terms.rail,terms.paymentPhaseIndex);
 }
 // Why the retained seller answer would not reproduce this purchase's verified
 // state in a seller-free readback, or null. Call after finalDeliveryProblem
@@ -83,7 +101,7 @@ export function retainedAnswerProblem(operation,options={}){
   const unbound=agreementProblem(operation);
   if(unbound)return unbound;
   let address;
-  try{const terms=agreementTerms(p.agreement.artifact);address=paymentEvidenceAddress(terms.jobId,terms.rail,terms.paymentPhaseIndex);}
+  try{address=paymentAddress(operation);}
   catch{return'no retained Agreement names the payment-evidence address';}
   if(evidence?.ref?.anchor?.kind!=='storage-program'||evidence.ref.anchor.locator!==address||!HASH.test(evidence.ref.contentHash??''))return'the verified payment evidence is not at its canonical address';
   if(answer!==undefined&&answer.evidenceAddress!==address)return'its payment-evidence address differs from the canonical address';
@@ -126,7 +144,7 @@ export const retainsPaymentProjection=(operation)=>object(operation.state?.proto
 // which retirement runs with or without a retained projection).
 export function missingChainPointers(operation){
   const p=operation.state?.protocol,kept=object(p?.chainReadback)?p.chainReadback:{},jobId=operation.terms?.protocol?.jobId,needed=[];
-  if(p?.paymentEvidence){try{const terms=agreementTerms(p.agreement.artifact);needed.push(paymentEvidenceAddress(terms.jobId,terms.rail,terms.paymentPhaseIndex));}catch{/* no canonical address */}}
+  if(p?.paymentEvidence){try{needed.push(paymentAddress(operation));}catch{/* no canonical address */}}
   if(p?.delivery&&typeof jobId==='string'){
     needed.push(deliverableAddress(jobId));
     if(p.delivery.evidenceRef)needed.push(deliveryEvidenceAddress(jobId));
@@ -182,7 +200,7 @@ export function sellerSessionEnd(operation,payload,time){
   const changed=Date.parse(operation.updatedAt),status=operation.status;
   if(!Number.isFinite(changed))return{since:null,reason:'purchase has no readable last-change time'};
   if(ENDED.has(status))return{since:changed,reason:`purchase ${status}`};
-  if(status==='settled_verified')return deliveryIsFinal(operation.state?.protocol)
+  if(status==='settled_verified')return deliveryEvidenceIsFinal(operation.state?.protocol)
     ?{since:changed,reason:`purchase ${operation.state.protocol.stage}`}
     :{since:null,reason:'paid; seller claim, payment evidence, delivery or delivery evidence is not final'};
   if(status==='agreement_pending'||status==='awaiting_approval'){

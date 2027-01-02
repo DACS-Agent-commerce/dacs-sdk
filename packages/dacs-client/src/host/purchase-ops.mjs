@@ -93,13 +93,15 @@ export function expireElapsed(ops, operation, now, provenUnpaid) {
 
 /** Create the purchase operations store the purchase service and the protocol factory take as `ops`.
  * Every write runs in `store.transaction`; a portal handoff token is HMAC(handoffSecret, id), never stored,
- * and a purchase's handoff lifetime is `handoffTtlMs` from creation, never extended.
+ * and a purchase's handoff lifetime is `handoffTtlMs` from creation, never extended. With `handoffEndsWithPurchase` it also
+ * never lasts longer than the purchase itself: for a price talk that is the talk that the Listing allows and the time to finish.
  * @throws {TypeError} handoff_secret_required, handoff_ttl_invalid; createIdempotent throws operation_kind_unsupported.
  * Preparing the statements throws SQLite's own error for a database without the schema's tables and columns.
  * @throws {NotWiredError} when `store` is not the package's SQLite store.
  */
-export function createPurchaseOperations({ db, store, handoffSecret, handoffTtlMs, now = () => Date.now() }) {
+export function createPurchaseOperations({ db, store, handoffSecret, handoffTtlMs, handoffEndsWithPurchase = false, now = () => Date.now() }) {
   checkOptions(handoffSecret, handoffTtlMs);
+  const handoffEnd = expiresAt => new Date(Math.min(now() + handoffTtlMs, handoffEndsWithPurchase ? Date.parse(expiresAt) : Infinity)).toISOString();
   const { transaction, isUniqueViolation } = purchaseStore(store);
   const handoffTokenFor = (id) => createHmac('sha256', handoffSecret).update(`dacs-handoff:${id}`).digest('base64url');
   const hashHandoffToken = (token) => sha256Hex(`dacs-handoff-hash:${token}`);
@@ -140,7 +142,7 @@ export function createPurchaseOperations({ db, store, handoffSecret, handoffTtlM
       const handoffToken = handoffTokenFor(id);
       try {
         insert.run(id, accountId, kind, idempotencyKey, requestHash, status, subjectId, JSON.stringify(terms), termsHash, JSON.stringify(state),
-          hashHandoffToken(handoffToken), expiresAt, iso(), iso(), new Date(now() + handoffTtlMs).toISOString(), jobId);
+          hashHandoffToken(handoffToken), expiresAt, iso(), iso(), handoffEnd(expiresAt), jobId);
       } catch (error) {
         if (isUniqueViolation(error) && /operations\.job_id/.test(error.message)) throw new OperationError('job_id_collision', 'the job id is already used by a retained operation');
         if (isUniqueViolation(error)) throw new OperationError('idempotency_conflict', 'concurrent request with the same idempotency key');

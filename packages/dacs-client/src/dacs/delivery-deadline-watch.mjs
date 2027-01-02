@@ -1,7 +1,8 @@
+import { retainedDeal } from './rfq-purchase-checks.mjs';
 import { PAY_DEM_UNCONFIRMED_AFTER_DEADLINE } from '@kynesyslabs/dacs';
 import { purchaseStore } from '../seams/purchase-store-not-wired.mjs';
 import { publicPurchase } from '../util/public-purchase.mjs';
-import { usesNativeAgreementPayment } from './native-agreement-payment-consumer.mjs';
+import { usesNativeAgreementPaymentProfile } from './native-agreement-payment-consumer.mjs';
 
 export const DELIVERY_DEADLINE_SWEEP_MS = 5 * 60 * 1000;
 // Inclusion normally takes 5–7 seconds, and read visibility can lag inclusion.
@@ -9,7 +10,8 @@ export const DELIVERY_DEADLINE_GRACE_MS = 2 * 60 * 1000;
 export const DELIVERY_DEADLINE_STOP_MS = 10 * 1000;
 export const DELIVERY_TIME_SOURCE = 'seller-recorded delivery SettlementEvidence.observedAt';
 export const verifiedDelivery = (p) => p?.delivery && ['verified', 'delivery-ready', 'delivered'].includes(p.delivery.status);
-const deadlineOf = (operation) => operation.state?.protocol?.agreement?.artifact?.terms?.deadline;
+const deadlineOf = operation => operation.state?.protocol?.listing?.pricing?.kind === 'negotiable'
+  ? retainedDeal(operation)?.terms.deadline : operation.state?.protocol?.agreement?.artifact?.terms?.deadline;
 const validDeadline = (deadline) => Number.isSafeInteger(deadline) && deadline >= 0 && deadline <= 8640000000000000;
 
 /** Return guidance for the current unresolved DEM hash, or null when the normal purchase guidance applies. */
@@ -61,17 +63,21 @@ export function createDeliveryDeadlineWatch({ db, ops, coordinates, enabled = fa
       AND json_extract(state, '$.protocol.commitment.verifiedAt') IS NOT NULL
       AND json_extract(state, '$.protocol.deliveryDeadline.overdue') IS NULL
       AND COALESCE(json_extract(state, '$.protocol.delivery.status'), '') NOT IN ('verified','delivery-ready','delivered')
-      AND json_type(state, '$.protocol.agreement.artifact.terms.deadline') = 'integer'
-      AND json_extract(state, '$.protocol.agreement.artifact.terms.deadline') < ?
+      AND CASE WHEN json_extract(state, '$.protocol.listing.pricing.kind') = 'negotiable'
+        THEN CASE WHEN json_type(state, '$.protocol.agreement.terms.deadline') = 'integer'
+          THEN json_extract(state, '$.protocol.agreement.terms.deadline') END
+        WHEN json_type(state, '$.protocol.agreement.artifact.terms.deadline') = 'integer'
+        THEN json_extract(state, '$.protocol.agreement.artifact.terms.deadline') END < ?
     ORDER BY id LIMIT 10`) : null;
   // Only the stage where advance() itself reads delivery: an earlier or
   // refused stage must not skip its claim and payment-evidence steps. Native
   // profiles have no delivery reader here, so they are skipped, not retried.
   const eligible = (operation) => {
     const p = operation?.state?.protocol, deadline = deadlineOf(operation ?? {});
-    const seller = p?.agreement?.artifact?.parties?.find((party) => party.role === 'seller')?.primaryClaim;
-    return operation?.kind === 'purchase' && operation.status === 'settled_verified' && p?.stage === 'payment-evidenced' && !usesNativeAgreementPayment(operation) && coordinates.get(operation.id)?.verifiedAt
-      && operation.terms.protocol && p?.agreement?.hash && p.agreement.ref?.contentHash === p.agreement.hash && p.commitment?.verifiedAt
+    const deal = p?.listing?.pricing?.kind === 'negotiable' && retainedDeal(operation);
+    const seller = deal ? deal.terms.seller : p?.agreement?.artifact?.parties?.find((party) => party.role === 'seller')?.primaryClaim;
+    return operation?.kind === 'purchase' && operation.status === 'settled_verified' && p?.stage === 'payment-evidenced' && (deal || !usesNativeAgreementPaymentProfile(operation)) && coordinates.get(operation.id)?.verifiedAt
+      && operation.terms.protocol && p?.agreement?.hash && (deal || p.agreement.ref?.contentHash === p.agreement.hash) && p.commitment?.verifiedAt
       && seller === operation.terms.seller.claim && p.agreement.terms?.seller === seller
       && p.agreement.terms?.deadline === deadline && validDeadline(deadline);
   };

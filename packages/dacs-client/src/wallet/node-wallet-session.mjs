@@ -34,7 +34,7 @@ import { createObservedSignatureDomain, hasTransactionHashShape, isDacsProof, na
 import { loadNodeDemos } from './node-demos-loading.mjs';
 import { createNodeObserver, withinAuthorityDeadline } from './node-observer.mjs';
 import { createPaymentEvidenceCreateAdapter } from './node-payment-evidence-adapter.mjs';
-import { assertCurrentAuthorization, isPassContext, passContext, runInPassContext } from './pass-context.mjs';
+import { assertCurrentAuthorization, holdLimitMs, isPassContext, passContext, runInPassContext, waitForHost } from './pass-context.mjs';
 import { createSignerReservations } from './signer-reservation.mjs';
 import { createKeystoreWalletOpener } from './keystore-wallet-opener.mjs';
 import { createPaidApproval, createRequestFeeLimit, readableFees, readSigningHead, startApprovalTimer } from './paid-approval.mjs';
@@ -283,17 +283,20 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
   const scope = new AsyncLocalStorage(), passes = new WeakMap(), network = rememberNetwork(), rigSelection = selectedRig();
   const liveFence = fence => { try { return liveLeases.has(fence) && fence.context === owner.getContext(); } catch { return false; } };
   const effectPass = options => {
-    const { fence, deadline, refreshAuthority, finalStop, synchronousChecks, feeCeilingOs, context = passContext(), onRequestRefusal = null } = options ?? {};
+    const { fence, deadline, refreshAuthority, finalStop, synchronousChecks, feeCeilingOs, context = passContext(), onRequestRefusal = null, hold = null } = options ?? {};
     // Array.from turns a hole into undefined, which the function check below refuses.
     const checks = Array.isArray(synchronousChecks) ? Array.from(synchronousChecks) : [undefined];
     const remainingMs = typeof deadline === 'number' ? deadline - clock.now() : NaN;
     if (!liveFence(fence) || ![refreshAuthority, finalStop, ...checks].every(step => typeof step === 'function')
       || !(remainingMs > 0 && remainingMs <= AUTHORITY_READ_DEADLINE_MS) || typeof feeCeilingOs !== 'string' || !POSITIVE_OS_AMOUNT.test(feeCeilingOs)
-      || !isPassContext(context) || (jobContextRequired && context.operationClass === null) || (onRequestRefusal !== null && typeof onRequestRefusal !== 'function')) fail('effect_pass_invalid');
-    const handle = Object.freeze({});
-    passes.set(handle, Object.freeze({ fence, deadline, refreshAuthority, finalStop, synchronousChecks: Object.freeze(checks), feeCeilingOs, context, onRequestRefusal }));
+      || !isPassContext(context) || (jobContextRequired && context.operationClass === null) || (onRequestRefusal !== null && typeof onRequestRefusal !== 'function')
+      || (hold !== null && !(typeof hold.wait === 'function' && typeof hold.until === 'number' && hold.until - clock.now() > 0 && hold.until - clock.now() <= holdLimitMs(hold)))) fail('effect_pass_invalid');
+    const handle = Object.freeze({}), ends = { at: deadline };
+    passes.set(handle, Object.freeze({ fence, get deadline() { return ends.at; }, refreshAuthority, finalStop, synchronousChecks: Object.freeze(checks), feeCeilingOs, context, onRequestRefusal,
+      hold: hold && Object.freeze({ wait: hold.wait, until: hold.until, release() { ends.at = Math.min(hold.until, clock.now() + AUTHORITY_READ_DEADLINE_MS); } }) }));
     return handle;
   };
+  const released = phase => waitForHost(passes.get(scope.getStore()), { awaitStep, gateRefusal, passFence, phase });
   // The pass sees the same private cause as the session, including failures before provider dispatch.
   async function reportRefusal(answer, earlyFailure) {
     if (earlyFailure) recordCause(answer, new NodeRpcFailure(earlyFailure, STAGE_BEFORE_TAKE));
@@ -389,7 +392,7 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
     const check = sayRetry(() => sessionSignatureCheck(buyer, message));
     return check && (bytes => sayRetry(() => check(bytes)));
   };
-  return { effectPass, runInEffectPass, pass, takeRefusal, reportRefusal, admitLocal, sessionCheck, admitWrite: network.assertWrite };
+  return { effectPass, runInEffectPass, pass, released, takeRefusal, reportRefusal, admitLocal, sessionCheck, admitWrite: network.assertWrite };
 }
 
 // Each wrapper `guardedCrypto` made, mapped to the SDK crypto it wraps.
@@ -714,7 +717,7 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     const stamps = createRpcStampSource(clock);
     const reopenGrants = createReopenGrants();
     const checkBuyerRecord = requirePass && !seller ? content => matchesBuyerRecord(selectedJournal.getStore(), content) : undefined;
-    const transportOptions = { checkBuyerRecord, expected, transportOwner: owner, journal, fetchImpl, boundary: effectBoundary, now: () => clock.now(), stamps, reopenGrants: { consume: reopenGrants.consume },
+    const transportOptions = { checkBuyerRecord, expected, transportOwner: owner, journal, fetchImpl, boundary: effectBoundary, beforeTransmit: gate.released, now: () => clock.now(), stamps, reopenGrants: { consume: reopenGrants.consume },
       ...approvedSourcePolicy(), authorityBinding: admission.binding };
     let deliveryAuthority;
     if (requirePass && options.deliverySource !== undefined) {

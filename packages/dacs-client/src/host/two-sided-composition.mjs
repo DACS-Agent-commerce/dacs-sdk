@@ -9,6 +9,7 @@ import {
 import { createDemosSource, expectedOwnWrite, nodeCanonicalJson, readStoredWrite, storageLimits } from '@kynesyslabs/dacs/evidence';
 import { addressForClaim, claimForAddress } from '../signatures.mjs';
 import { createAuthenticatedReceiptReader } from '../dacs/sr2-receipts.mjs';
+import { hasRfqPaymentTerms } from '../dacs/rfq-payment-record.mjs';
 import { keepPolicyRecord } from '../dacs/two-sided-vet.mjs';
 import { createDemosSr2WalletBridge, createPathOf, recoverBuyerRecord } from '../dacs/demos-sr2-wallet-bridge.mjs';
 import { buyerCheckState, heldCheck, movedCheck } from '../dacs/buyer-check-plans.mjs';
@@ -145,6 +146,7 @@ function nodeReader(sourceCapability) {
   };
 }
 
+const KEPT_CREATE_MS = 5_000;
 export function recordPorts({ db, operationFor, walletAgreement, walletFactoryForVet, vetFeeCeilingOs, now, clock,
   source, start, maxFutureSkewMs, finalResultFrom, signal }) {
   const { rpcUrl, sourceCapability, journal } = walletAgreement;
@@ -152,6 +154,7 @@ export function recordPorts({ db, operationFor, walletAgreement, walletFactoryFo
     try { return PURCHASE_TERMINAL_STATUSES.has(operationFor(job).status); } catch { return false; }
   });
   const reader = createAuthenticatedReceiptReader({ rpcUrl, sourceCapability, now });
+  const renewed = new Map(); // Keep progress across walks in this process. Only a price talk uses it.
   const vetWrites = new WeakMap(); // Only the exact receipt returned by this read can reuse its authenticated CREATE.
   const read = nodeReader(sourceCapability);
   function projection(hash, row) {
@@ -228,18 +231,22 @@ export function recordPorts({ db, operationFor, walletAgreement, walletFactoryFo
         block.id === answer.block.hash && block.height === String(answer.block.height) && block.timestamp === answer.block.timestampMs;
     } catch { return false; }
   }
-  async function proofFor(job, record, receipt) {
-    const side = directions(operationFor(job)).find(s => matches(s, job, record));
+  // With `kept` the receipt comes from the saved records. Its signed CREATE is then read again, because no reading found the record.
+  async function proofFor(job, record, receipt, kept = false) {
+    const operation = operationFor(job);
+    const side = directions(operation).find(s => matches(s, job, record));
     if (!side || receipt.writer !== side.expectedWriter || receipt.logicalAddress !== side.logicalAddress
       || receipt.contentHash !== contentHash(record)) return null;
     const { direction, expectedWriter, logicalAddress } = side;
+    const recovered = vetWrites.get(receipt)
+      ?? (kept ? await vetProjection(side, receipt.transactionRef?.value, AbortSignal.timeout(KEPT_CREATE_MS)) : undefined);
     const local = direction === 'own'
-      ? await signedEntry(journal, sourceCapability.pins, side, record, receipt.transactionRef?.value, vetWrites.get(receipt)) : null;
-    const signedProjection = local?.signedProjection ?? vetWrites.get(receipt);
+      ? await signedEntry(journal, sourceCapability.pins, side, record, receipt.transactionRef?.value, recovered) : null;
+    const signedProjection = local?.signedProjection ?? recovered;
     if (!signedProjection || signedProjection.hash !== receipt.transactionRef?.value) return null;
     return {
       start, source, readTransaction, maxFutureSkewMs, finalResultFrom, signal, expectedWriter, logicalAddress, direction,
-      ...recordProgress(db, start, signal),
+      ...recordProgress(db, start, signal), ...(hasRfqPaymentTerms(operation) && { renewed }),
       ...(local && { journal: local.journal }),
       clock() {
         const { now: evaluatedAtMs, uncertainty: clockUncertaintyMs } = clock();
@@ -249,7 +256,8 @@ export function recordPorts({ db, operationFor, walletAgreement, walletFactoryFo
         const verdict = await reader.verifyReceipt({ receipt: candidate, logicalAddress, expectedWriter,
           artifact: record, artifactKind, signedProjection });
         // readRecordReceipt reaches this point only after the independent storage proof.
-        if (verdict === 'valid' && !signal?.aborted) hold(job, direction === 'own' ? 1 : 2);
+        // Either record of a price talk may need another proof while the order is open, so its start stays until the order ends.
+        if (verdict === 'valid' && !signal?.aborted) hold(job, hasRfqPaymentTerms(operation) ? 0 : direction === 'own' ? 1 : 2);
         return verdict;
       },
     };
@@ -423,6 +431,8 @@ export async function composeBuyerTwoSided(input) {
     maxClockError: clockUncertaintyMs, maxFutureSkewMs, signing: { shardSize, commitLock, widePoolFrom },
     maxEncodedWriteBytes: input.maxEncodedWriteBytes ?? null, finalResultFrom });
   const payments = bindBuyerPayments(input.paymentChain ?? input.chain, purchaseChecks, nodeReader(sourceCapability), accountId, pins);
-  return Object.freeze({ purchaseChecks: payments, twoSidedVet, close: snapshot.close, startCatchUp: () =>
+  // Local settings only. The purchase service's own switch still decides whether a talk can start.
+  const priceTalk = input.priceTalk && (await import('./buyer-talk.mjs')).composeBuyerTalk(input);
+  return Object.freeze({ ...(priceTalk && { priceTalk }), purchaseChecks: payments, twoSidedVet, close: snapshot.close, startCatchUp: () =>
     startBlockCatchUp({ db, chain: start.chain, signing: start.signing, nodeSource: source }) });
 }

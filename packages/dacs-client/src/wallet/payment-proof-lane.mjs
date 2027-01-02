@@ -12,6 +12,11 @@ export const CANCELLED_FAILED = 'native payment execution failed; its exact hash
 const EARLIER_FAILED = 'native payment execution failed; bound chain nonce still equals the saved fence';
 const EARLIER_FAILED_USED = 'native payment execution failed and used its own nonce; read again after that, it is still failed in the same block';
 export const CANCELLED_CLOSED = 'native payment closed before signing; the source refuses this transfer';
+// The two ends of a signed payment by the proof for its own exact hash, as the purchase service saves them.
+export const FAILED_FOR_GOOD = CANCELLED_FAILED;
+export const NEVER_EXECUTED = 'payment proven never executed';
+// The end of a negotiated payment after its handoff: the complete wallet record shows no signature and its time is over.
+export const UNSIGNED_END = 'negotiated_payment_unsigned';
 
 // Keep the journal writer private to its transport and the protocol that owns it.
 const writers = new WeakMap();
@@ -55,6 +60,20 @@ export function bindPaymentLane(protocol, source, db, passiveOnly = false) {
       WHERE c.expected_nonce = ? AND o.id != ? AND e.type = 'payment_handoff'
       AND o.status NOT IN ('superseded', 'payment_mismatch', 'payment_failed')
       AND NOT EXISTS (
+        SELECT 1 FROM operation_events u WHERE o.status = 'expired' AND u.operation_id = o.id AND u.type = ? AND u.seq > e.seq
+        AND c.verified_at IS NULL AND c.reported_tx_hash IS NULL AND c.observation IS NULL AND c.expected_nonce = c.nonce_fence + 1
+        AND json_extract(u.data, '$.nonceFence') = c.nonce_fence AND json_extract(u.data, '$.payloadHash') = c.payload_hash
+        AND json_extract(e.data, '$.payloadHash') = c.payload_hash)
+      AND NOT EXISTS (
+        SELECT 1 FROM operation_events x JOIN operation_events k ON k.operation_id = x.operation_id AND k.seq = x.seq - 1
+        WHERE json_extract(o.terms, '$.protocol.substrate') = 'source-pinned-native-rfq' AND o.status = 'cancelled' AND x.operation_id = o.id
+        AND x.type = 'cancelled' AND x.seq > e.seq AND json_extract(x.data, '$.reason') IN (?, ?) AND k.type = 'payment_failure_checked'
+        AND c.verified_at IS NULL AND c.expected_nonce = c.nonce_fence + 1 AND json_extract(e.data, '$.payloadHash') = c.payload_hash
+        AND json_extract(x.data, '$.txHash') = c.reported_tx_hash AND json_extract(k.data, '$.txHash') = c.reported_tx_hash
+        AND json_extract(x.data, '$.nonceFence') = c.nonce_fence AND json_extract(k.data, '$.nonceFence') = c.nonce_fence
+        AND NOT EXISTS (SELECT 1 FROM operation_events s WHERE s.operation_id = o.id AND s.seq > e.seq
+          AND json_extract(s.data, '$.txHash') IS NOT NULL AND json_extract(s.data, '$.txHash') IS NOT c.reported_tx_hash))
+      AND NOT EXISTS (
         SELECT 1 FROM operation_events x WHERE o.status = 'cancelled' AND x.operation_id = o.id
         AND x.type = 'cancelled' AND x.seq > e.seq AND c.verified_at IS NULL
         AND c.expected_nonce = c.nonce_fence + 1 AND json_extract(x.data, '$.nonceFence') = c.nonce_fence
@@ -83,8 +102,15 @@ export function bindPaymentLane(protocol, source, db, passiveOnly = false) {
       AND json_type(e.data, '$.proofStart') IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM operation_events p WHERE o.status = 'settled_verified' AND p.operation_id = c.operation_id
         AND p.type = 'payment_in_signed_block' AND json_extract(p.data, '$.txHash') = c.reported_tx_hash)`)
-      .all(nonce, except, CANCELLED_UNISSUED, CANCELLED_CLOSED, CANCELLED_FAILED, EARLIER_FAILED, EARLIER_FAILED_USED)
+      .all(nonce, except, UNSIGNED_END, FAILED_FOR_GOOD, NEVER_EXECUTED, CANCELLED_UNISSUED, CANCELLED_CLOSED, CANCELLED_FAILED, EARLIER_FAILED, EARLIER_FAILED_USED)
       .some(r => sameAddress(r.from_address, address));
+  };
+  // The one negotiated purchase at this number whose reported payment is this hash, or ''.
+  writer.talkOf = (nonce, hash) => {
+    const rows = db.prepare(`SELECT o.id FROM write_coordinates c JOIN operations o ON o.id = c.operation_id
+      WHERE c.expected_nonce = ? AND c.reported_tx_hash = ? AND c.verified_at IS NULL AND o.status = 'payment_uncertain'
+      AND json_extract(o.terms, '$.protocol.substrate') = 'source-pinned-native-rfq'`).all(nonce, hash);
+    return rows.length === 1 ? rows[0].id : '';
   };
   // The transport can serve both kinds of order. Neither a bound store nor
   // a held nonce identifies the order whose signed bytes were just included.
@@ -193,6 +219,13 @@ export async function isTwoSidedPayment(source, address, hash, transfer) {
 
 export function paymentLaneHeld(source, address, nonce) {
   return writers.get(source)?.held?.(address, nonce) === true;
+}
+
+// Whether a failed payment stays held whatever its proof says. A negotiated purchase does not hold its own reported hash against the
+// proof that this hash failed for good. Every other purchase at the number does.
+export function failedPaymentHeld(source, address, nonce, hash) {
+  const writer = writers.get(source);
+  return writer?.held?.(address, nonce, writer.talkOf(nonce, hash)) === true;
 }
 
 export const paymentStoreBound = source => Boolean(writers.get(source)?.twoSided);

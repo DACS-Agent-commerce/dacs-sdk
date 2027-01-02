@@ -2,14 +2,16 @@
 // The source keeps both closed rows. Cancellation never authorizes another handoff of this purchase.
 import { settleOnAbort } from '../util/http.mjs';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { confirmedOnly, findIssuedNativeTransfer, isNonPayingConsumer, observeTransferReadOnly, readBackOtherSigned, unissuedAfterPaymentEnd } from '../devnet-demo/issued-readback.mjs';
-import { readIssuedRows } from '../devnet-demo/payment-attribution.mjs';
+import { confirmedOnly, endedKeptPayments, findIssuedNativeTransfer, isNonPayingConsumer, observeTransferReadOnly, readBackOtherSigned, unissuedAfterPaymentEnd } from '../devnet-demo/issued-readback.mjs';
+import { paysHandoff, readIssuedRows } from '../devnet-demo/payment-attribution.mjs';
 import { nativeTransferTerms, nativeWalletLaneKey } from '../wallet/devnet-native-transport.mjs';
 import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS, heldReason } from '../wallet/storage-write-fate.mjs';
 import { closedEnd, withheldRow } from '../wallet/native-dispatch-history.mjs';
+import { NEVER_EXECUTED } from '../wallet/payment-proof-lane.mjs';
 import { lastRunBlock } from '../wallet/reference-block-window.mjs';
 import { fullWindow } from '../wallet/create-end.mjs';
 import { usesNativeAgreementPayment } from './native-agreement-payment-consumer.mjs';
+import { hasRfqPaymentTerms } from './rfq-payment-record.mjs';
 
 const waiting = 'The payment is unresolved. Retry is blocked because it may have been sent. Use verify_deal to check the original payment.';
 const warning = record => record?.observation?.reason === 'transaction state is dropped'
@@ -181,6 +183,40 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
       });
     });
   }
+
+  // Bytes of a negotiated payment that were signed and never sent stand only in the wallet's history, and the purchase names no hash.
+  // The source reads back every copy kept for this handoff: a first cancel saves the closing block, a later one the proof of the whole
+  // window. Only that proof for the one signed transfer ends the purchase. The account number is not read.
+  async function cancelUnsent(operation) {
+    const { id, accountId } = operation, coords = coordinates.get(id);
+    if (!source || !nativePayment || !hasRfqPaymentTerms(operation) || !usesNativeAgreementPayment(operation)
+        || !coords || coords.reportedTxHash || coords.observation || coords.verifiedAt
+        || canonicalize(operation.terms.protocol.transportBinding) !== canonicalize(source.transportBinding)) return null;
+    const saved = () => canonicalize({ operation: ops.get(accountId, id), coords: coordinates.get(id) }), before = saved();
+    return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, async () => {
+      if (!source.isWalletIdle?.(coords.from)) return null;
+      const hashes = await endedKeptPayments({ sourceCapability: source, operation, coordinates: coords });
+      if (hashes?.length !== 1) return null;
+      const [hash] = hashes, own = { ...coords, reportedTxHash: hash };
+      const unchanged = () => saved() === before && !namedElsewhere.get({ id, hash }) && !sameTransferElsewhere.get(id);
+      const result = await source.cancelNativeTransfer({ address: coords.from, operationId: id, payload: coords.payload,
+        unissued: async () => await unissuedAfterPaymentEnd(source, operation, own, { neverExecuted: true }) && unchanged() });
+      if (!result.cancelled) return null;
+      return atomic(() => {
+        if (!unchanged() || !coordinates.reportHash(id, hash)) return null;
+        const checked = { txHash: hash, nonceFence: coords.nonceFence };
+        ops.record(id, 'payment_failure_checked', checked);
+        return { operation: ops.transition(id, operation.status, 'cancelled', { data: { ...checked, reason: NEVER_EXECUTED } }), cancelled: true };
+      });
+    }));
+  }
+  // Closed bytes of that kind can never be sent, so a recovery has no payment to attach. The lane names every payment that a send began.
+  async function closedUnsent(operation, coords) {
+    if (!source || !hasRfqPaymentTerms(operation) || coords.reportedTxHash) return false;
+    const lane = await source.journal.get(nativeWalletLaneKey(source.pins, coords.from));
+    return (await source.journal.entries()).some(([key, row]) => key === `devnet/native-transfer/${row?.hash}` && row.stage === 'failed'
+      && row.closing !== undefined && lane?.hash !== row.hash && paysHandoff(row.signedTransaction?.content, coords));
+  }
   function guidance(operation, coords, payment) {
     if (!coords || coords.verifiedAt || !['payment_uncertain', 'broadcast_reported'].includes(operation.status)
         || !usesNativeAgreementPayment(operation) || !operation.state.protocol.nativePaymentLaneIssued) return null;
@@ -191,7 +227,7 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     }
     return null;
   }
-  return { observe, decide, cancel, guidance };
+  return { observe, decide, cancel, cancelUnsent, closedUnsent, guidance };
 }
 
 async function closingBlock(source, operation, coords) {

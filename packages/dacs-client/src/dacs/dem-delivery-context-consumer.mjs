@@ -178,7 +178,7 @@ function captureAnswer(answer, context) {
 async function routeAnswer(scope, buyerIdentityBundle, { writable, route }, kind) {
   if (typeof route !== 'function') return held('indeterminate', 'DEM delivery context has no seller route for this purchase');
   const allowed = writable?.();
-  if (allowed !== true) return held('indeterminate', kind === 'rfq' ? 'This action is blocked.' : `DEM delivery context route not sent: ${typeof allowed === 'string' ? allowed : 'the purchase allows no new write'}`);
+  if (allowed !== true) return held('indeterminate', kind === 'rfq' ? 'You cannot request Agreement details from the seller right now. Check the purchase status.' : `DEM delivery context route not sent: ${typeof allowed === 'string' ? allowed : 'the purchase allows no new write'}`);
   const fields = kind === 'rfq' ? RFQ_WIRE_SCOPE_KEYS : WIRE_SCOPE_KEYS;
   if (!exactKeys(scope, [...fields, 'account', 'operation'])) return held('indeterminate', 'DEM delivery context scope has no seller route form');
   const wireScope = Object.fromEntries(fields.map(key => [key, scope[key]]));

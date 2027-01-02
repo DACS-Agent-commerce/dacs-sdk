@@ -1,34 +1,41 @@
 // Buyer-side readback for the SDK delivery-ready boundary.  The authenticated
 // seller HTTP response is only a pointer: the report is read independently
 // from its canonical SR-2 address and its seller-written receipt is verified.
+import { retainedDeal } from './rfq-purchase-checks.mjs';
 import { canonicalSellerSettlementId, canonicalize, contentHash, sha256Hex, verifySettlementEvidence } from '@kynesyslabs/dacs';
-import { agreementTerms, paymentEvidenceAddress, deliveryEvidenceAddress, ed25519Deps, deliverableAddress, listingPin, protocolSupport } from './purchase-protocol.mjs';
+import { agreementTerms, paymentEvidenceAddress, deliveryEvidenceAddress, ed25519Deps, deliverableAddress, listingPin, protocolSupport, NO_RECEIPT_NOTICE,
+  sellerDefersReceipt, noEvidenceCreate, checkedReceipt, sameNativeReceipt } from './purchase-protocol.mjs';
+import { deliveryPointerDiffers } from './seller-session-lifecycle.mjs';
 import { nativeDemDeliveryConfig, readNativeDemDelivery } from './native-dem-delivery-consumer.mjs';
 import { isDevnetPurchasedReport } from '../devnet-demo/deliverable.mjs';
 import { isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
-import { signedCreateFor } from './buyer-chain-readback.mjs';
+import { POINTER_MISSING, signedCreateFor } from './buyer-chain-readback.mjs';
 import { deliverableAccessModel } from './listing.mjs';
 import { FIXTURE_DELIVERY_SUBSTRATE, RECEIPT_LABEL_KEYS, fixtureReceiptLabels, readsFixtureReceipts } from './receipt-label-read-profile.mjs';
 
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const same = (left, right) => { try { return canonicalize(left) === canonicalize(right); } catch { return false; } };
-// skip: keys left out of the comparison.
 // Ordinary orders read the chain even when the seller reports a hold.
 export function heldPaymentEvidence(operation, answer) {
   return operation.terms.protocol?.partyCheck === 'two-sided' && !operation.state.protocol.paymentEvidence &&
     answer?.status === 'held' && (answer.reason === 'payment_evidence_pending' || answer.reason === 'payment_evidence_differs');
 }
 
-const sameNativeReceipt = (left, right, skip = []) => object(left) && object(right) &&
-  ['receiptVersion','substrate','finalityProfile','logicalAddress','nativeAddress','contentHash','writer','nonce','state','observationDisposition']
-    .filter((key)=>!skip.includes(key)).every((key)=>same(left[key],right[key])) && same(left.transactionRef,right.transactionRef) && same(left.blockRef,right.blockRef);
-
 // chainReadback (chain readback) replaces the seller-journal
 // readers of the devnet purchased report and its evidence with chain reads.
-export async function readDemDeliveryReady({ anchors, nativeDemDelivery = null, agreement, listing, seller, answer, chainReadback = null, retainedSignedCreates = null }) {
+export async function readDemDeliveryReady({ anchors, nativeDemDelivery = null, agreement, purchase, listing, seller, answer, chainReadback = null, retainedSignedCreates }) {
+  const deal = purchase && retainedDeal(purchase);
+  const txHash = deal && purchase.state.protocol.transfer?.txHash;
+  const settlementId = typeof txHash === 'string' && canonicalSellerSettlementId({ kind: 'demos', txHash });
+  if (purchase && (!deal || purchase.status !== 'settled_verified' || !settlementId || settlementId !== answer?.settlementId
+      || deal.terms.seller !== seller || !listing || !same(deal.terms.listing,listingPin(listing)))) {
+    return { disposition: 'indeterminate', reason: 'delivery purchase does not match the retained commitment' };
+  }
+  const jobId = deal ? deal.terms.jobId : agreement.jobId;
+  const agreementHash = deal ? deal.hash : contentHash(agreement);
   const delivery = answer?.delivery;
-  const address = deliverableAddress(agreement.jobId);
-  if (!object(delivery) || !['delivery-ready','delivered'].includes(delivery.status) || delivery.logicalAddress !== address
+  const address = deliverableAddress(jobId);
+  if (!object(delivery) || (deal && typeof delivery.evidenceHash !== 'string') || !['delivery-ready','delivered'].includes(delivery.status) || delivery.logicalAddress !== address
       || !/^[0-9a-f]{64}$/.test(delivery.contentHash ?? '') || !/^[0-9a-f]{64}$/.test(delivery.evidenceHash ?? '')
       || typeof delivery.fulfilmentId !== 'string' || !delivery.fulfilmentId) {
     return { disposition: 'indeterminate', reason: 'seller returned no exact SDK delivery-ready pointer' };
@@ -39,11 +46,11 @@ export async function readDemDeliveryReady({ anchors, nativeDemDelivery = null, 
   let record;
   try {
     if(native){
-      const price=agreementTerms(agreement).price;
-      const deliveryBinding={version:'1',profile:'dacs-native-delivery-publication/v1',jobId:agreement.jobId,phase:'deliver-storage-program',
-        phaseIndex:protocolSupport(listing).phases.delivery,listing:listingPin(listing),agreementHash:contentHash(agreement),fulfilmentId:delivery.fulfilmentId,
+      const price=(deal?.terms ?? agreementTerms(agreement)).price;
+      const deliveryBinding={version:'1',profile:'dacs-native-delivery-publication/v1',jobId,phase:'deliver-storage-program',
+        phaseIndex:protocolSupport(listing).phases.delivery,listing:listingPin(listing),agreementHash,fulfilmentId:delivery.fulfilmentId,
         purchaseAmount:{amount:price.amount,currency:price.currency},payloadHash:delivery.contentHash};
-      record=await chain.readDeliverable({jobId:agreement.jobId,agreementHash:contentHash(agreement),listing,seller,deliveryBinding,receiptContentHash:delivery.contentHash,settlementId:answer.settlementId,signedProjection:signedCreate(address)});
+      record=await chain.readDeliverable({jobId,agreementHash,listing,seller,deliveryBinding,receiptContentHash:delivery.contentHash,settlementId:answer.settlementId,signedProjection:signedCreate(address)});
     }
   }
   catch (error) { return { disposition: 'indeterminate', reason: `deliverable read failed: ${error?.message ?? error}` };
@@ -55,7 +62,7 @@ export async function readDemDeliveryReady({ anchors, nativeDemDelivery = null, 
   // `invalid`, offered bytes or node data that did not authenticate (the source change).
   if (record.status !== 'present') return { disposition: record.status==='rejected'&&record.authenticated===true?'rejected':'indeterminate', reason: record.reason ?? 'canonical deliverable is not present', ...(chain&&record.pointer?{pointer:record.pointer}:{}), ...(chain&&record.authenticated?{authenticated:true}:{}), ...(chain&&record.code?{code:record.code}:{}) };
   const report = record.artifact;
-  const reportShape=isDevnetPurchasedReport(report,{jobId:agreement.jobId,agreementHash:contentHash(agreement),producer:seller}) && record.receipt?.writer===seller
+  const reportShape=isDevnetPurchasedReport(report,{jobId,agreementHash,producer:seller}) && record.receipt?.writer===seller
     && report.settlementId===answer.settlementId && same(report.listing,listingPin(listing));
   // A reader that test code marked (receipt-label-read-profile.mjs) also takes a
   // seller fixture receipt for its own live read when every other field is equal.
@@ -78,17 +85,37 @@ export async function readDemDeliveryReady({ anchors, nativeDemDelivery = null, 
   // why evidence is pending or held. Only verified evidence reaches delivered.
   let evidenceRead=null,evidenceHold=null,evidencePointer=null,evidenceAuthenticated=false,evidenceCode=null;
   if(native){
-    const evidenceAddress=deliveryEvidenceAddress(agreement.jobId);
-    let read;
-    try{read=await chain.readDeliveryEvidence({agreement,listing,seller,signedProjection:signedCreate(evidenceAddress)});}catch(error){read={status:isDemosSr2Contradiction(error)?'rejected':'indeterminate',...(isDemosSr2Contradiction(error)?{authenticated:true}:{}),...(error?.code?{code:error.code}:{}),reason:`delivery evidence read failed: ${error?.message??error}`};}
-    if(read?.status!=='present'){evidenceHold={status:read?.status==='rejected'&&read.authenticated===true?'rejected':'pending',logicalAddress:evidenceAddress,reason:String(read?.reason??'delivery evidence readback is unavailable').slice(0,240)};if(chain&&read?.pointer)evidencePointer=read.pointer;evidenceAuthenticated=Boolean(chain&&read?.authenticated);if(chain&&read?.code)evidenceCode=read.code;}
+    const evidenceAddress=deliveryEvidenceAddress(jobId);
+    let read, failed = false;
+    try{read=await chain.readDeliveryEvidence({agreement,purchase,listing,seller,signedProjection:signedCreate(evidenceAddress)});}catch(error){failed = true;read={status:isDemosSr2Contradiction(error)?'rejected':'indeterminate',...(isDemosSr2Contradiction(error)?{authenticated:true}:{}),...(error?.code?{code:error.code}:{}),reason:`delivery evidence read failed: ${error?.message??error}`};}
+    if(read?.status!=='present'){evidenceHold={status:read?.status==='rejected'&&read.authenticated===true?'rejected':'pending',logicalAddress:evidenceAddress,reason:String(read?.reason??'delivery evidence readback is unavailable').slice(0,240)};if(chain&&read?.pointer)evidencePointer=read.pointer;evidenceAuthenticated=Boolean(chain&&read?.authenticated);if(chain&&read?.code)evidenceCode=read.code;
+      // The report was authenticated independently. This statement about a separate receipt is unsigned.
+      const previous = deal && purchase.state.protocol, prior = previous?.delivery;
+      const block = prior?.anchorReceipt?.blockRef, timestamp = record.receipt.blockRef?.timestamp;
+      const timed = block && !Number.isSafeInteger(block.timestamp) && Number.isSafeInteger(timestamp)
+        ? { ...prior, anchorReceipt: { ...prior.anchorReceipt, blockRef: { ...block, timestamp } } } : prior;
+      if (deal && (previous.stage === 'delivery-rejected' || prior?.evidenceHold?.receiptRequired || prior?.evidenceHold?.status === 'rejected'
+          || prior && (prior.status !== 'delivery-ready' || Object.hasOwn(prior, 'evidenceRef') || Object.hasOwn(prior, 'evidenceReceipt'))
+          || [answer, previous.sellerAnswer].some(a => ['delivery-ready', 'delivered'].includes(a?.delivery?.status) && (!sellerDefersReceipt(a, evidenceAddress)
+            || prior && deliveryPointerDiffers(a === answer ? timed : prior, a, { evidence: true }))))) evidenceHold.receiptRequired = true;
+      else if (deal
+          && Number.isSafeInteger(timestamp)
+          && !failed && read?.status === 'indeterminate' && read.code === undefined
+          && (read.authenticated === undefined || read.authenticated === false)
+          && read.pointer === POINTER_MISSING
+          && signedCreate(evidenceAddress) === undefined && noEvidenceCreate(retainedSignedCreates, evidenceAddress)
+          && noEvidenceCreate(previous.chainReadback, evidenceAddress)) {
+        Object.assign(evidenceHold, { sellerWritesNone: true, notice: NO_RECEIPT_NOTICE });
+      }
+    }
     else{
-      const evidence=read.artifact,ref={anchor:{kind:'storage-program',locator:evidenceAddress},contentHash:contentHash(evidence)},price=agreementTerms(agreement).price;
+      const evidence=read.artifact,ref={anchor:{kind:'storage-program',locator:evidenceAddress},contentHash:contentHash(evidence)},price=(deal?.terms ?? agreementTerms(agreement)).price;
       const check=await verifySettlementEvidence(evidence,{orchestrator:seller,agreement:{amount:price.amount,currency:price.currency},attestationRef:ref,result:{ok:true},expectedAnchorLocator:address},ed25519Deps);
-      if(check.decision!=='pass'||read.receipt?.writer!==seller||evidence.jobId!==agreement.jobId||evidence.outcome!=='success'||evidence.phase!=='deliver-storage-program'
+      if((deal && !checkedReceipt(delivery, read.receipt, evidenceAddress, delivery.evidenceHash, seller))
+        ||check.decision!=='pass'||read.receipt?.writer!==seller||evidence.jobId!==jobId||evidence.outcome!=='success'||evidence.phase!=='deliver-storage-program'
         ||contentHash(evidence)!==delivery.evidenceHash||evidence.deliverableContentHash!==sha256Hex(canonicalize(report))){evidenceHold={status:'rejected',logicalAddress:evidenceAddress,reason:'delivery evidence differs from the verified Deliverable'};evidenceAuthenticated=Boolean(chain);}
       // The signed time is the block time that the report's own verified receipt names. A receipt without a time is read again later.
-      else if(!Number.isSafeInteger(record.receipt.blockRef?.timestamp))evidenceHold={status:'pending',logicalAddress:evidenceAddress,reason:'the block time of the verified Deliverable is not readable yet'};
+      else if(!Number.isSafeInteger(record.receipt.blockRef?.timestamp))evidenceHold={status:'pending',logicalAddress:evidenceAddress,...(deal && purchase.state.protocol.delivery?.evidenceHold?.receiptRequired && { receiptRequired: true }),reason:'the block time of the verified Deliverable is not readable yet'};
       else if(evidence.observedAt!==record.receipt.blockRef.timestamp){evidenceHold={status:'rejected',logicalAddress:evidenceAddress,reason:'delivery evidence names another time than the block of the verified Deliverable'};evidenceAuthenticated=Boolean(chain);}
       else evidenceRead=read;
     }
@@ -103,13 +130,13 @@ export async function readDemDeliveryReady({ anchors, nativeDemDelivery = null, 
       payloadHash: delivery.contentHash,
       evidenceHash: delivery.evidenceHash,
       evidencePublication: evidenceRead?'native-read-back':evidenceHold?(evidenceHold.status==='rejected'?'held-evidence-rejected':'pending-readback'):'deferred-to-explicit-sdk-finaliser',
-      ...(evidenceRead?{evidenceRef:{anchor:{kind:'storage-program',locator:deliveryEvidenceAddress(agreement.jobId)},contentHash:delivery.evidenceHash},evidenceReceipt:structuredClone(evidenceRead.receipt)}:{}),
+      ...(evidenceRead?{evidenceRef:{anchor:{kind:'storage-program',locator:deliveryEvidenceAddress(jobId)},contentHash:delivery.evidenceHash},evidenceReceipt:structuredClone(evidenceRead.receipt)}:{}),
       ...(evidenceHold?{evidenceHold}:{}),
       deliveredAt: record.receipt.blockRef?.timestamp,
       substrate: native?(fixtureRead?FIXTURE_DELIVERY_SUBSTRATE:'source-native-one-node-delivery'):'loopback-sr2-fixture',
       report: structuredClone(report),
     },
-    ...(chain ? { chainSignedCreates: { [address]: record.signedProjection, ...(evidenceRead ? { [deliveryEvidenceAddress(agreement.jobId)]: evidenceRead.signedProjection } : {}) } } : {}),
+    ...(chain ? { chainSignedCreates: { [address]: record.signedProjection, ...(evidenceRead ? { [deliveryEvidenceAddress(jobId)]: evidenceRead.signedProjection } : {}) } } : {}),
     ...(evidencePointer ? { evidencePointer } : {}),
     // Not part of the delivery record: a rejected evidence read whose bytes
     // authenticated on chain, or an indeterminate one's code (chain readback only).
@@ -119,16 +146,18 @@ export async function readDemDeliveryReady({ anchors, nativeDemDelivery = null, 
 }
 
 // The payment pointer is only an announcement. Authenticate the Deliverable independently, including its link to our transfer.
-export async function readPendingDelivery({ txHash, answer, agreement, ...readers }) {
+export async function readPendingDelivery({ txHash, answer, agreement, purchase, ...readers }) {
   const pointer = answer?.deliveredEvidencePending;
   if (answer?.status !== 'held' || answer.reason !== 'payment_evidence_pending' || pointer?.delivery?.status !== 'delivery-ready' ||
       ['delivery', 'signedProjection', 'anchorReceipt'].some((key) => Object.hasOwn(answer, key)) ||
       typeof answer.evidenceHash !== 'string' || !/^[0-9a-f]{64}$/.test(answer.evidenceHash)) return null;
-  const { jobId, rail, paymentPhaseIndex } = agreementTerms(agreement);
+  const deal = purchase !== undefined ? retainedDeal(purchase) : null;
+  if (purchase !== undefined && !deal) return null;
+  const { jobId, rail, paymentPhaseIndex } = deal ? deal.terms : agreementTerms(agreement);
   const settlementId = canonicalSellerSettlementId({ kind: 'demos', txHash });
   const evidenceAddress = paymentEvidenceAddress(jobId, rail, paymentPhaseIndex), address = deliverableAddress(jobId);
   if (settlementId !== pointer.settlementId || evidenceAddress !== answer.evidenceAddress || !signedCreateFor(address, { answer })) return null;
-  const found = await readDemDeliveryReady({ ...readers, agreement, answer: { ...pointer, publicSignedCreates: answer.publicSignedCreates } });
+  const found = await readDemDeliveryReady({ ...readers, ...(purchase !== undefined ? { purchase } : { agreement }), answer: { ...pointer, publicSignedCreates: answer.publicSignedCreates } });
   if (found.disposition !== 'present' || found.delivery.report.settlementId !== settlementId || !found.chainSignedCreates?.[address]) return null;
   return { settlementId, evidenceAddress, evidenceHash: answer.evidenceHash, delivery: found.delivery,
     signedCreateText: JSON.stringify(found.chainSignedCreates[address]) };

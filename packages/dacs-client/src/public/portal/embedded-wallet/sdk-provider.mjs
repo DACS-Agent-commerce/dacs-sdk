@@ -786,7 +786,7 @@ async function devnetDemoArtifactMatches(r, data, metadata, transport) {
   if(!hasKeys(signature,['algorithm','signer','value']) || signature.algorithm!=='ed25519' || signature.signer!==writer || !/^[A-Za-z0-9_-]{86}$/.test(signature.value ?? '')) return false;
   if(r.artifactKind==='Listing' && (data.seller?.identity?.presentedBy!==writer || data.listingVersion<1)) return false;
   if(r.artifactKind==='CompositeVerificationRecord' && (data.recordVersion!=='1' || data.jobId!==r.jobId || typeof data.evaluatedParty!=='string')) return false;
-  if(r.artifactKind==='FinalityCommitmentRecord' && (data.finalityCommitmentVersion!=='1' || data.jobId!==r.jobId || data.pattern!=='fixed-price')) return false;
+  if(r.artifactKind==='FinalityCommitmentRecord' && (data.finalityCommitmentVersion!=='1' || data.jobId!==r.jobId || !['fixed-price','rfq'].includes(data.pattern))) return false;
   try {
     const scope=anchorJson(Object.fromEntries(Object.entries(data).filter(([k])=>!['signature','signatures'].includes(k))));
     const message=new TextEncoder().encode(`${separator}${await sha256HexOfText(scope)}`);

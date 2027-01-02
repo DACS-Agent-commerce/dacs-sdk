@@ -1,3 +1,4 @@
+import { BUYER_TALKS } from '../dacs/negotiation-switch.mjs';
 import { createSignatureDomainLatch, transactionSignatureMessage } from '../dacs/transaction-signature-domain.mjs';
 
 const TRANSACTION_HASH_SHAPE = /^(?:demos-tx:v1:[0-9]+:)?[0-9a-f]{64}$/i;
@@ -40,9 +41,14 @@ export function namesTransactionHash(message, hash) {
   return hasTransactionHashShape(message) && Buffer.from(message).toString('latin1').slice(-hash.length) === hash;
 }
 
+// The texts of a price talk: its opening, its messages, its receipts, and the two requests to the pinned relay. None of them pays or agrees.
+// They are signed only while price talks are switched on.
+const TALK_TEXT = /^(?:dacs-(?:x-rfq-open|canonical-channel-message|channel-receipt):v1:[0-9a-f]{64}|l2ps-im:v2:(?:register|history):0x[0-9a-f]{64}:[0-9a-f]{64}:dacs-p2-testnet:[0-9a-f]{64}:[0-9]{1,16})$/;
+
 // The DACS proofs this wallet can sign byte for byte inside its effect boundary.
 export function isDacsProof(message) {
   return typeof message === 'string' && (/^dacs-(?:bundle-presentation|agreement|payee-bound-agreement|listing|evidence|verifyresult|composite|finality-commitment):v1:[0-9a-f]{64}$/.test(message)
+    || (BUYER_TALKS && TALK_TEXT.test(message))
     || message.startsWith('dacs-seller-http:v1:delegation:{')
     || message.startsWith('dacs-session-begin:v1:{'));
 }

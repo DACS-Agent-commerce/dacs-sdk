@@ -63,6 +63,7 @@ export function snapshot(input, fail) {
     ? signingBytesFor(input.artifact, 'SettlementEvidence', isSettlementEvidence) : null;
   if (evidence && !evidence.ok) fail('invalid', 'SettlementEvidence must be a stable signed record');
   const value = evidence ? evidence.value.record : JSON.parse(canonicalize(input.artifact));
+  if (value?.derivedFromPattern === 'rfq') fail('invalid', 'This record is marked as part of a price discussion. This attempt did not write it to the public network. Check the purchase status.');
   const bytes = canonicalize(value);
   if (!object(value) || typeof value.jobId !== 'string' || !value.jobId || (input.jobId !== undefined && input.jobId !== value.jobId)) fail('invalid', 'artifact kind and matching job are required');
   if (Buffer.byteLength(bytes) > 24 * 1024) fail('artifact-bound', 'the unchanged wallet relay supports at most 24 KiB of anchor data');

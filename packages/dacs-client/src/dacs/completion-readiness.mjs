@@ -3,6 +3,7 @@ import {
   contentHash, finalityCommitmentAddress, fixedPriceAgreementLogicalAddress, isAnchorReceipt,
   isAttestationRef, isCanonicalJobId, isPayeeBoundAgreementDocument, paymentEvidenceAddress, sha256Hex,
 } from '@kynesyslabs/dacs';
+import { deliveryNotice } from './purchase-protocol.mjs';
 import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { addressForClaim, claimForAddress, verifyDemosSignature } from '../signatures.mjs';
 
@@ -179,7 +180,9 @@ export function evaluateCompletionReadiness(operation, protocolView) {
   reference('delivery.reference', d?.evidenceRef, evidenceAddress, d?.evidenceHash, seller, d?.evidenceReceipt, 'delivery');
   unresolved('delivery.evidence', d?.evidenceRef, 'delivery');
   receipt('delivery.receipt', d?.evidenceReceipt, evidenceAddress, d?.evidenceRef?.contentHash, seller, d?.evidenceRef, 'delivery');
-  add('delivery.binding', d?.evidenceHold?.status === 'rejected' ? 'mismatch' : 'unavailable', d?.evidenceHold?.status === 'rejected' ? 'delivery.rejected' : 'delivery.binding-unresolved', d?.evidenceHold?.status === 'rejected'
+  const notice = current && deliveryNotice(operation);
+  if (notice) add('delivery.binding', 'unavailable', 'delivery.seller-statement', notice, 'delivery');
+  else add('delivery.binding', d?.evidenceHold?.status === 'rejected' ? 'mismatch' : 'unavailable', d?.evidenceHold?.status === 'rejected' ? 'delivery.rejected' : 'delivery.binding-unresolved', d?.evidenceHold?.status === 'rejected'
     ? 'Recorded delivery evidence was rejected; the recorded rejection text is untrusted and is not reproduced or evaluated.'
     : 'Signed delivery SettlementEvidence must resolve at dacs4:evidence:<job> and bind this Deliverable hash; a planned evidence hash is insufficient.', 'delivery');
 

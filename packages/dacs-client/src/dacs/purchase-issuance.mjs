@@ -7,7 +7,9 @@ import { assertHandoff, readRetainedNativeLaneProof } from './retained-native-la
 import { readIssuedArtifacts } from '../devnet-demo/issued-readback.mjs';
 import { PAYMENT_SIGN_MIN_LEFT_MS } from '../wallet/approval-hold.mjs';
 import { paymentKeyState, paymentLane, REFUSED } from '../wallet/payment-key-end.mjs';
-import { checkPaymentEvents, noCopies } from '../wallet/payment-proof.mjs';
+import { hasRfqPaymentTerms } from './rfq-payment-record.mjs';
+import { canRepeatPayment } from '../wallet/rfq-payment-reuse.mjs';
+import { checkPaymentEvents, noCopies, paymentProofStores } from '../wallet/payment-proof.mjs';
 import { nativeTransferTerms } from '../wallet/devnet-native-transport.mjs';
 
 import { bindPaymentLane, paymentStoreBound } from '../wallet/payment-proof-lane.mjs';
@@ -28,11 +30,14 @@ export function paymentLaneRequest(current, coordinates, source) {
     if (current?.status !== 'payment_handoff') throw new OperationError('native_payment_lane_held', 'a normal approved, one-time native handoff is required; CREATE authority is not payment authority');
     return null;
   }
-  return checkedRequest(current, coordinates.get(current.id), source);
+  return checkedRequest(current, coordinates.get(current.id), source, coordinates);
 }
 
-async function checkedRequest(current, coords, source) {
-  if (current.status !== 'payment_handoff' || !coords || (source && await source.nativeTransferCancelled(current.terms.buyer.wallet, coords.payload) !== false)) {
+async function checkedRequest(current, coords, source, coordinates) {
+  const cancelled = current.status === 'payment_handoff' && coords && source
+    ? await source.nativeTransferCancelled(current.terms.buyer.wallet, coords.payload) : false;
+  if (current.status !== 'payment_handoff' || !coords || (cancelled !== false && !(cancelled === true && hasRfqPaymentTerms(current)
+    && await canRepeatPayment(source, paymentProofStores(source.journal, coordinates), current, coords.payload)))) {
     throw new OperationError('native_payment_lane_held', 'a normal approved, one-time native handoff is required, CREATE authority is not payment authority');
   }
   return coords;

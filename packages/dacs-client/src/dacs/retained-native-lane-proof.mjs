@@ -4,8 +4,12 @@
 import { createHash } from 'node:crypto';
 import { canonicalize, decodeDemosAnchorReceiptProof } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
+import { same } from './agreement-context-consumer.mjs';
+import { hasRfqPaymentTerms, rfqPaymentRecord } from './rfq-payment-record.mjs';
+import { isRange } from './rfq-window.mjs';
+import { HANDED_TO_WALLET } from './unpaid-closing.mjs';
 import { payloadHash } from './wallet-transactions.mjs';
-import { createNonceOf, usesNativeAgreementPayment } from './native-agreement-payment-consumer.mjs';
+import { createNonceOf, usesNativeAgreementPaymentProfile } from './native-agreement-payment-consumer.mjs';
 
 // Domain separator of the purchase commitment (approval-bound, not on chain).
 export const COMMITMENT_DOMAIN = 'dacs-chatgpt-plugin/fixed-price-dem-purchase-commitment/v1';
@@ -23,7 +27,7 @@ export function purchaseCommitment(operation) {
     listingHash: t.listing.contentHash,
     payer: t.buyer.wallet,
     payee: t.seller.payee,
-    amountOs: t.price.amountOs,
+    ...(isRange(operation) && !Object.hasOwn(t, 'price') ? {} : { amountOs: t.price.amountOs }),
     network: t.network,
     rail: t.rail,
     domainMode: t.domain?.mode ?? null,
@@ -65,6 +69,21 @@ function retainedCreate(operation) {
   return { hash: receipt.transactionRef.value, nonce };
 }
 
+function retainedRfq(operation, history, handoff, issuance) {
+  const p = operation.state.protocol;
+  const adoption = lastEvent(history, 'protocol_agreement_adopted');
+  const expected = { jobId: operation.terms.protocol.jobId, ...p.agreementBinding,
+    termsHash: operation.termsHash, valuesDigest: p.valuesDigest };
+  if (!text(p.valuesDigest) || !/^[a-f0-9]{64}$/.test(p.valuesDigest)
+      || !same(adoption?.data, expected) || !(adoption?.seq < handoff?.seq)
+      || p.paymentRequest !== HANDED_TO_WALLET) throw unverified('negotiated handoff');
+  const rfq = rfqPaymentRecord(operation);
+  if (!rfq || !same(issuance?.data, rfq) || !(issuance?.seq > handoff.seq)
+      || ![adoption, handoff, issuance].every(event => Number.isSafeInteger(event.seq)
+        && history.filter(item => item.type === event.type).length === 1)) throw unverified('negotiated guard issuance');
+  return { rfq, adoption };
+}
+
 // The approved handoff: coordinates match the terms and the handoff event, which was saved after the verified commitment.
 export function assertHandoff(operation, coords, handoff) {
   const t = operation.terms, p = operation.state.protocol, d = handoff?.data, commitment = p.commitment;
@@ -85,7 +104,7 @@ export function assertHandoff(operation, coords, handoff) {
  * handoff: `approvalFor(id)` returns the approval row, and `ops` and `coordinates` are the purchase stores. With
  * `sourcePins` ({network, chainIdentity, transportBinding} of the protocol's own source) the terms must match them exactly.
  * `statuses` are the purchase statuses it holds for, by default only payment_handoff.
- * Returns {operation, create: {hash, nonce}, snapshot}, where snapshot is the canonical text of every row and event read.
+ * Returns the operation, its create or rfq record and a canonical snapshot of the proof.
  * Throws not_found, the buyer access refusal, native_payment_lane_held (no approved native handoff, or no guard issued)
  * or native_payment_lane_unverified (a retained record is missing, stale or does not match).
  */
@@ -94,12 +113,18 @@ export function readRetainedNativeLaneProof({ approvalFor, ops, coordinates, ass
   if (!operation) throw new OperationError('not_found', 'purchase not found');
   assertBuyerAccess(operation.terms.buyer.wallet, operation);
   const approval = approvalFor(id) ?? null, coords = coordinates.get(id), history = ops.history(id);
-  if (!usesNativeAgreementPayment(operation) || !statuses.includes(operation.status) || !coords || !approval
+  if (!usesNativeAgreementPaymentProfile(operation) || !statuses.includes(operation.status) || !coords || !approval
     || approval.terms_hash !== operation.termsHash || approval.signer_address !== operation.terms.buyer.wallet) throw held();
   if (operation.state.protocol?.stage !== 'seller-committed') throw unverified('protocol stage');
   if (operation.state.protocol.nativePaymentLaneIssued !== true) throw held();
   assertSourceTerms(operation.terms, sourcePins);
   const handoff = lastEvent(history, 'payment_handoff'), issuance = lastEvent(history, 'protocol_native_wallet_guard_issued');
+  if (hasRfqPaymentTerms(operation)) {
+    const { rfq } = retainedRfq(operation, history, handoff, issuance);
+    assertHandoff(operation, coords, handoff);
+    if (operation.state.protocol.nativePaymentRequestHash !== coords.payloadHash) throw unverified('negotiated payment request');
+    return { operation, rfq, snapshot: canonicalize({ operation, approval, coords, history }) };
+  }
   const create = retainedCreate(operation);
   assertHandoff(operation, coords, handoff);
   if (!issuance || issuance.seq <= handoff.seq || issuance.data.createHash !== create.hash || issuance.data.createNonce !== create.nonce) throw unverified('guard issuance event');

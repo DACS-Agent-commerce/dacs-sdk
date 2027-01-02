@@ -1,6 +1,6 @@
 import { shareIssuanceReader } from './dacs/purchase-issuance.mjs';
 import { shareAgreementSettlement } from './dacs/retained-agreement.mjs';
-import { createProtocolPurchases as createInternalProtocolPurchases, registerPlanFlightReader } from './dacs/protocol-purchases.mjs';
+import { createPublicProtocolPurchases, registerPlanFlightReader } from './dacs/protocol-purchases.mjs';
 import { createPublicPurchaseService, recordStopRefusal, bindPublicService } from './purchases.mjs';
 import { admitPublicFactory } from './public-admission.mjs';
 import { buildPublicSellerClient } from './dacs/seller-http.mjs';
@@ -249,7 +249,7 @@ export const createPublicSellerClient = admitPublicFactory(buildPublicSellerClie
  * An async or generator function raises TypeError at construction. Hand out the saved row only after the wallet's request call for it.
  * retireUnsentAgreementPlan(operation) resolves {retired:true} for an ended purchase with a proven unsent or never-executed Agreement plan (including a signed CREATE proven never executed from its own blocks) and rejects on incomplete evidence.
  */
-export const createProtocolPurchases = admitPublicFactory(createInternalProtocolPurchases,
+export const createProtocolPurchases = admitPublicFactory(createPublicProtocolPurchases,
   { purchase: true, hostStop: true, feeCeiling: true, passive: PASSIVE_PROTOCOL_METHODS, onCreated(publicProtocol, internalProtocol) {
     registerPlanFlightReader(publicProtocol, internalProtocol);
     shareAgreementSettlement(publicProtocol, internalProtocol);

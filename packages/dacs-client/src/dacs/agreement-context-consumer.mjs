@@ -15,6 +15,7 @@
 // Anything absent, indeterminate, malformed or out of scope is held; the caller
 // then plans, saves and signs nothing.
 import { canonicalize, compositeVerificationAddress, identityBundleHash } from '@kynesyslabs/dacs';
+import { same } from './rfq-values.mjs';
 import { classifyPurchase } from '@kynesyslabs/dacs/wire';
 import { addressForClaim } from './read-only-address.mjs';
 import { DEM_RAIL } from './listing.mjs';
@@ -31,8 +32,7 @@ const strictScope = (operation, listing) => operation.terms.protocol?.partyCheck
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 /** True when `v` is a plain object whose own keys are exactly `keys`. */
 export const exactKeys = (v, keys) => isPlain(v) && canonicalize(Object.keys(v).sort()) === canonicalize([...keys].sort());
-/** True when both values have the same canonical JSON; false when either has none. */
-export const same = (a, b) => { try { return canonicalize(a) === canonicalize(b); } catch { return false; } };
+export { same };
 // The purchase scope the seller's context route takes and echoes: the local scope less its account and operation ids.
 export const WIRE_SCOPE_KEYS = Object.freeze(['source', 'wallet', 'jobId', 'buyer', 'buyerBundleHash', 'seller', 'listingPin', 'rail', 'payee', 'price', 'generatedAt']);
 export const RFQ_WIRE_SCOPE_KEYS = Object.freeze(WIRE_SCOPE_KEYS.filter(key => key !== 'price' && key !== 'generatedAt'));

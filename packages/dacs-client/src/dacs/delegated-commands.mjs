@@ -38,14 +38,14 @@ const PLANNED_HASH_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.proposals, DACS_SELL
 
 /**
  * What the buyer expects of the seller's answer to command `body` on protocol state `p`: the saved wallet delegation and the
- * fifteen members of the derived request, the seller-derived ones null. On the context route it also names the Agreement hash the
+ * fifteen members of the derived request, the seller-derived ones null. On the context and entry routes it also names the Agreement hash the
  * seller signs there: the hash of the begin challenge scope with the buyer's identity bundle hash added. A proposal or state read
  * sent before the seller bound an Agreement names the planned Agreement's hash `h` as `[null, h]`: the answer may have bound `h` or
  * nothing, and the seller signs `h`.
  */
 export function commandExpectation(p, body) {
   const { scope, body: { route } } = body;
-  const contextAgreementHash = route === DACS_SELLER_HTTP_PATHS.context ? sha256Hex(canonicalize({ ...p.challengeScope, buyerBundleHash: identityBundleHash(p.buyerBundle) })) : undefined;
+  const contextAgreementHash = [DACS_SELLER_HTTP_PATHS.context, DACS_SELLER_HTTP_PATHS.entry].includes(route) ? sha256Hex(canonicalize({ ...p.challengeScope, buyerBundleHash: identityBundleHash(p.buyerBundle) })) : undefined;
   const agreementHash = PLANNED_HASH_ROUTES.has(route) && scope.agreementHash === null && p.planned ? [null, p.planned.plan.agreementHash] : scope.agreementHash;
   return { delegation: body.delegation, ...(contextAgreementHash ? { contextAgreementHash } : {}),
     request: { requestId: body.requestId, method: 'POST', path: route, route, bodyHash: body.bodyHash, wireBodyHash: null, jobId: scope.jobId, buyer: scope.buyer, seller: scope.seller,

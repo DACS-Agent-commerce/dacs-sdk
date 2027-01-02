@@ -1,3 +1,4 @@
+import { BUYER_TALKS } from './negotiation-switch.mjs';
 import { checkSelectedListing } from '../util/purchase-text.mjs';
 import { createImmutableReadbacks } from '../util/immutable-readbacks.mjs';
 // Independent listing verification: directory hint -> chain readback -> SDK reader.
@@ -8,7 +9,7 @@ import { addressForClaim, normalizeDemosAddress } from '../signatures.mjs';
 import { DIRECTORY_CONTRACT_CODES } from './directory.mjs';
 import { checkCatalogObservation } from './listing-read-only.mjs';
 import { activeRig } from '../util/network-selection.mjs';
-import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { classifyPurchase, listingExplanation, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 
 export { checkCatalogObservation } from './listing-read-only.mjs';
 
@@ -62,6 +63,30 @@ function rigRailResolution({ railRecord: { rail } }) {
   });
 }
 
+function displayTerms(listing, pin, fresh) {
+  const verifiedListing = { disposition: 'verified', listing, pin };
+  const selection = classifyPurchase(verifiedListing);
+  const { kind } = listing.pricing;
+  if (selection.ok === false) {
+    const { code } = selection;
+    if (kind === 'fixed' && code !== 'transcript') return {};
+    return { pricing: { kind, code, sentence: listingExplanation(listing, code) } };
+  }
+  if (selection.kind !== 'rfq') return {};
+  const { range, initiator, maxTurns, timeoutSec } = selection;
+  const { amount, currency } = listing.pricing.bandCenter;
+  const { deadlineSecAfterCommit, transcriptDisclosurePolicy = 'none' } = listing.terms;
+  const { title, description } = listing.offering;
+  return {
+    pricing: {
+      kind, bandCenter: { amount, currency }, range, initiator, maxTurns, timeoutSec,
+      deadlineSecAfterCommit, transcriptDisclosurePolicy, sentence: 'A price talk is needed. No price is agreed.',
+    },
+    title, ...(description !== undefined && { description }), publicEndpoint: listing.seller.publicEndpoint,
+    ...(fresh === true && { verifiedListing }),
+  };
+}
+
 // cacheImmutable: within one purchase, a transactable Listing's chain bytes
 // may be reused for a short TTL (createImmutableReadbacks), keyed by the
 // purchase, the anchor locator and the content hash the chain bytes were
@@ -90,7 +115,9 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
     if (!summary) {
       return refusedAtDirectory('not-found', { name: 'directory-summary', ok: false, detail: 'listing not in directory catalog' });
     }
-    const detail = await directory.getListingDetail({ listingId, version, seller });
+    const shown = await directory.getListingDetail({ listingId, version, seller }), talked = BUYER_TALKS && shown?.pricing?.kind === 'negotiable';
+    // A price talk answers with the copies it checked, also when the reader's objects change meanwhile.
+    const detail = talked ? structuredClone(shown) : shown;
     checkSelectedListing(query, detail);
     const detailHash = contentHash(detail);
     add('directory-detail-hash-matches-summary', detailHash === summary.contentHash, detailHash === summary.contentHash ? undefined : 'directory detail differs from its own summary');
@@ -109,6 +136,7 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
     } catch (error) {
       readback = { status: 'unavailable', reason: error.message };
     }
+    if (talked && readback.status === 'found') readback = { status: 'found', data: structuredClone(readback.data), owner: readback.owner };
     const sellerAddress = addressForClaim(seller);
     const onChain = readback.status === 'found';
     add('chain-anchor-present', onChain, onChain ? undefined : `storage program ${readback.status}`);
@@ -139,10 +167,19 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
       loadRailResolution,
     });
     add('standard-reader-verified', standard.disposition === 'verified', `${standard.disposition} at step ${standard.step}: ${standard.reason}`);
+    const verified = checks.every((c) => c.ok);
     const support = purchaseSupport(listing);
-    add('v0.1-purchase-support', support.supported, support.supported ? undefined : support.reasons.join('; '));
+    const range = BUYER_TALKS && listing.pricing?.kind === 'negotiable';
+    const rfqPipeline = BUYER_TALKS && Array.isArray(listing.pipeline) && listing.pipeline.some((step) => step?.kind === 'negotiate-rfq');
+    const shapeFailure = anchored && catalogFresh && ['schema-invalid', 'pipeline-invalid'].includes(standard.reason);
+    const pairFailure = shapeFailure && support.reasons.some(reason =>
+      reason === 'A fixed price cannot have a price talk.' || reason === 'A price range needs one RFQ step first.');
+    const showReason = !BUYER_TALKS || verified || pairFailure || (!range && listing.pipeline?.[0]?.kind !== 'negotiate-rfq');
+    add('v0.1-purchase-support', support.supported, !support.supported && showReason ? support.reasons.join('; ') : undefined);
 
-    const transactable = checks.every((c) => c.ok);
+    const transactable = verified && support.supported;
+    const { verifiedListing, ...display } = BUYER_TALKS && verified && !transactable
+      ? displayTerms(standard.listing, { listingId, version, contentHash: detailHash }, fresh) : {};
     if(cacheable&&!reused) {
       if(transactable) immutable.put(cacheKey,readback);
       else if(readback.status!=='unavailable') immutable.delete(cacheKey);
@@ -152,7 +189,7 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
     // chain or ownership checks still fail. Neither weakens the other.
     const eligibility = transactable ? 'transactable' : 'not-transactable';
     const standardReaderInput = onChain ? 'chain-readback' : 'directory-detail-unanchored';
-    return {
+    const result = {
       listingId,
       version,
       seller,
@@ -167,7 +204,10 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
       chainAnswered: ownerRead && isSignedListing(readback.data, { twoSided }),
       checks,
       ...listingResultFields(query, anchored, listing, support, standard),
-      listing: transactable ? listing : undefined,
+      // A price range has no price. Its payee is shown only once the whole Listing is verified.
+      ...((range || rfqPipeline) && { validity: anchored ? listing.validity ?? null : null, price: null, payee: (range ? verified : anchored) ? support.payee : null }),
+      ...(range ? {} : { listing: transactable ? listing : undefined }),
+      ...display,
       evidence: {
         directoryOrigin: directory.origin,
         directoryMode: rig ? 'rig-directory-read' : directory.evidenceMode,
@@ -180,6 +220,9 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
         note: 'Directory results are discovery hints; transactable requires the storage-program readback, seller ownership and the SDK reader to agree.',
       },
     };
+    // The RFQ reader needs direct access, but public copies and JSON must omit the proof.
+    if (verifiedListing) Object.defineProperty(result, 'verifiedListing', { value: verifiedListing });
+    return result;
   }
   return { verify };
 }

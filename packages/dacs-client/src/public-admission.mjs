@@ -1,11 +1,34 @@
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
 import { OperationError } from './client-errors.mjs';
-import { PURCHASE_ADMISSION } from './dacs/purchase-admission-state.mjs';
+import { purchaseActionsAdmitted } from './dacs/purchase-actions-admitted.mjs';
+import { hasRfqPaymentTerms, rfqPaymentRecord } from './dacs/rfq-payment-record.mjs';
+import { verifiedRangeListing } from './dacs/rfq-window.mjs';
 import { SDK_GAS_OS, signedFeeOs, signedFeesOs } from './wallet/signed-write-fees.mjs';
 import { bindHostStop, createHostStop, isHostStopRefusal } from './host-stop.mjs';
 
-const ADMITTED_STATE = 'testnet-tp1';
+export { purchaseActionsAdmitted };
+
+// Only the private negotiation host can drive a range purchase. Check both
+// retained markers before expiry or recovery, even when one record is lost.
+export function assertPublicPurchase(operation, verification) {
+  if (verification?.listing?.pricing?.kind === 'negotiable'
+    || verification?.verifiedListing?.listing?.pricing?.kind === 'negotiable'
+    || verification?.pricing?.kind === 'negotiable'
+    || hasRfqPaymentTerms(operation)) {
+    throw new OperationError('profile_not_admitted', 'Negotiated purchases are held on the public purchase path.');
+  }
+}
+
+export const buyerAdmission = host => !host ? assertPublicPurchase : (operation, verification, accountId) => {
+  if (operation ? operation.accountId === host.accountId && operation.terms?.protocol?.partyCheck === 'two-sided'
+      && operation.terms.protocol.substrate === 'source-pinned-native-rfq'
+      && operation.state?.protocol?.listing?.pricing?.kind === 'negotiable'
+      : accountId === host.accountId && (verifiedRangeListing(verification) !== null
+        || (verification?.transactable && verification.listing?.pricing?.kind === 'negotiable'))) return;
+  assertPublicPurchase(operation, verification);
+};
+
 const ADMISSION_MEMBERS = 'binding,currentLocal';
 const UNTRUSTED_OPTIONS = ['profile', 'record', 'identityRecord', 'actionsAdmitted'];
 const NODE_VERSION = /^v(\d+)\.(\d+)\.(\d+)$/;
@@ -49,9 +72,11 @@ export function retainedCreateChargeOs(operation) {
   }, fees);
 }
 
-/** Returns decimal OS left for payment fees after the CREATE and gas. Invalid inputs or insufficient gas throw OperationError(write-fee-cap). */
+/** Returns decimal OS left after gas and any public Agreement CREATE. */
 export function paymentFeeAllowanceOs(operation, feeCeilingOs) {
-  const used = retainedCreateChargeOs(operation) + SDK_GAS_OS;
+  const rfq = hasRfqPaymentTerms(operation);
+  if (rfq && !rfqPaymentRecord(operation)) throw new OperationError('write-fee-cap', 'the negotiated payment record cannot be verified');
+  const used = (rfq ? 0n : retainedCreateChargeOs(operation)) + SDK_GAS_OS;
   assertWithinFeeCeiling(feeCeilingOs, used);
   return String(BigInt(feeCeilingOs) - used);
 }
@@ -88,9 +113,6 @@ export async function assertWriteWithinFeeCeiling(feeCeilingOs, chain) {
   assertWithinFeeCeiling(feeCeilingOs, fee);
   return fee;
 }
-
-/** Whether the one hold constant currently admits purchase actions; read live on every call. */
-export const purchaseActionsAdmitted = () => PURCHASE_ADMISSION === ADMITTED_STATE;
 
 /** Returns the refusal every held or unverified action gets: OperationError(profile_not_admitted) carrying the original `cause`, if any. */
 export function notAdmittedError(cause) {

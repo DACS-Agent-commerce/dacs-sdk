@@ -1,5 +1,6 @@
 import { baseUnits, canonicalize, sha256Hex } from '@kynesyslabs/dacs/canonical';
 import { capture, checkAmount, MAX_INPUT_BYTES, refusal, signingBytes } from '@kynesyslabs/dacs/ingress/v1';
+import { CLOCK_SKEW_MS } from '../../util/clock-skew.mjs';
 import { deepFreeze } from '../../util/deep-freeze.mjs';
 import { OWN_NETWORK_NOTICE, PAGE_NETWORK, validatePageNetwork } from './network.mjs';
 
@@ -7,9 +8,8 @@ export { PAGE_NETWORK };
 export const PURCHASE_PROFILE = 'dacs-chatgpt-plugin/fixed-price-dem-purchase/v1';
 export const DEM_RAIL = 'demos-native:DEM';
 // How far a server timestamp may lie ahead of this browser's clock.
-export const CLOCK_SKEW_MS = 5 * 60 * 1000;
-/** Minimum time left before the earliest payment deadline to issue or sign a first payment. The page and the wallet's guard share it. */
-export const PAYMENT_SIGN_MIN_LEFT_MS = 2 * 60 * 1000;
+export { CLOCK_SKEW_MS };
+export { PAYMENT_SIGN_MIN_LEFT_MS } from '../../util/clock-skew.mjs';
 const MAX_PROMPT_LIFETIME_MS = 15 * 60 * 1000;
 const STATEMENT = 'Approve exactly this DEM testnet purchase. Your wallet will ask separately before any transaction is sent.';
 const LINE_SOURCES = Object.freeze({

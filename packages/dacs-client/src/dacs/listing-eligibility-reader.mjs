@@ -2,8 +2,9 @@
 // proof is made and again at each new-purchase request signature; every call re-reads the Listing from
 // the chain, so no earlier answer is reused. The decision comes from the verified chain Listing and the
 // locally configured service, never from the seller's discovery document.
+import { BUYER_TALKS } from './negotiation-switch.mjs';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { TP1_CAPABILITIES, TP1_COMMIT_PHASE } from '@kynesyslabs/dacs/wire';
+import { classifyPurchase, TP1_CAPABILITIES, TP1_COMMIT_PHASE } from '@kynesyslabs/dacs/wire';
 import { isRecord } from './chain.mjs';
 import { listingPin, protocolSupport } from './purchase-protocol.mjs';
 import { observeWithDeadline, settleOnAbort } from '../util/http.mjs';
@@ -45,29 +46,38 @@ function listingWindow(listing) {
 }
 
 // The chain Listing must be the one the proof names, and a TP-1 purchase with a usable window.
-function chainListingChecks(listing, scope, window) {
-  const support = protocolSupport(listing);
+function chainListingChecks(listing, scope, window, mode) {
+  const support = protocolSupport(listing, mode);
+  const validWindow = safeTime(window.notBefore) && safeTime(window.expiresAt);
+  // The RFQ window must cover both the request and the completed read.
+  const completedAt = mode === 'rfq' ? Date.now() : undefined;
+  const current = mode !== 'rfq' || (safeTime(scope.now) && safeTime(completedAt) &&
+    window.notBefore <= scope.now && scope.now <= completedAt && completedAt <= window.expiresAt);
   return [
     check('chain-listing-seller', listing.seller?.identity?.presentedBy === scope.seller),
     check('chain-listing-endpoint', listing.seller?.publicEndpoint === scope.publicEndpoint),
     check('chain-listing-pin', canonicalize(listingPin(listing)) === canonicalize(scope.listingPin)),
     check('tp1-protocol-support', support.supported, support.reasons.join('; ')),
-    check('listing-validity-window', safeTime(window.notBefore) && safeTime(window.expiresAt), 'validity is not safe integer milliseconds'),
+    check('listing-validity-window', validWindow && current,
+      validWindow ? 'the Listing is outside its validity window' : 'validity is not safe integer milliseconds'),
   ];
 }
 
 function eligibilityFrom(result, scope, service) {
-  if (!isRecord(result) || result.transactable !== true || !isRecord(result.listing)) {
+  const fixed = isRecord(result) && result.transactable === true && isRecord(result.listing) && result.listing.pricing?.kind === 'fixed';
+  const rfq = BUYER_TALKS && isRecord(result) && result.transactable === false && result.disposition === 'verified' &&
+    classifyPurchase(result.verifiedListing).kind === 'rfq';
+  if (!fixed && !rfq) {
     const failed = Array.isArray(result?.checks) ? result.checks.filter((entry) => entry?.ok !== true) : [];
     throw new ListingIneligibleError('the Listing is not transactable', failed);
   }
-  const { listing } = result;
+  const listing = rfq ? result.verifiedListing.listing : result.listing;
   const window = listingWindow(listing);
-  const failed = chainListingChecks(listing, scope, window).filter((entry) => !entry.ok);
+  const failed = chainListingChecks(listing, scope, window, rfq ? 'rfq' : undefined).filter((entry) => !entry.ok);
   if (failed.length > 0) throw new ListingIneligibleError('the chain Listing does not support this purchase', failed);
   return {
     seller: listing.seller.identity.presentedBy, publicEndpoint: listing.seller.publicEndpoint, listingPin: listingPin(listing),
-    pricingKind: 'fixed', negotiation: 'negotiate-fixed-price', commitPhase: TP1_COMMIT_PHASE, rail: 'pay-dem', delivery: TP1_CAPABILITIES.delivery,
+    pricingKind: listing.pricing.kind, negotiation: listing.pipeline[0].kind, commitPhase: TP1_COMMIT_PHASE, rail: 'pay-dem', delivery: TP1_CAPABILITIES.delivery,
     service, output: TP1_CAPABILITIES.output, buyerRequestInput: false, ...window,
   };
 }
@@ -78,8 +88,8 @@ function eligibilityFrom(result, scope, service) {
  * 'pure-synchronous-text-module', configured: true, pure: true, deterministic: true, synchronous: true}`.
  * Throws TypeError for any other service or a verifier without `verify`. The reader takes the wire's
  * `{seller, publicEndpoint, listingPin, now}` and resolves the wire's VerifiedListingEligibility, with the
- * Listing's own validity window. It rejects with ListingIneligibleError when the Listing is not
- * transactable or its chain bytes do not match the scope, with OutboundError 'timeout' after 10,000 ms
+ * Listing's own validity window. It rejects with ListingIneligibleError when the Listing is
+ * unsupported or its chain bytes do not match the scope, with OutboundError 'timeout' after 10,000 ms
  * (a later verifier answer is discarded), and with the verifier's own error unchanged. `storedListing` is the
  * Listing the purchase stored: it is read again whatever its text, and any other Listing over the
  * combining-mark limit rejects with canonical.combining_mark_limit before it is normalized. `partyCheck` is the saved

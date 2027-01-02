@@ -11,6 +11,7 @@ import { DEMOS_CCI_RESPONSE_LIMITS, assertDemosCciResponseBounds } from '@kynesy
 import { fetchBoundedJson, OutboundError } from '../util/http.mjs';
 import { observeTransaction } from './transfer-record.mjs';
 import { emptyOrNull } from '../util/node-read-envelope.mjs';
+import { OS_DIGITS_MAX, OS_INTEGER } from './rfq-values.mjs';
 import { normalizeDemosAddress } from './read-only-address.mjs';
 
 const LOCATOR = /^stor-[0-9a-f]{40}$/;
@@ -29,17 +30,13 @@ export const SIMULATION_HEADER = 'x-dacs-simulation';
 export const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const DEM_DECIMALS = 9;
 const OS_PER_DEM = 1_000_000_000n;
-// The most digits an exact OS amount read from the node may have (enough for
-// 2^256 - 1). Balances are read up to this length.
-export const OS_DIGITS_MAX = 78;
+export { OS_DIGITS_MAX, OS_INTEGER };
 // The largest payment this client can verify. A Demos node projects a
 // transaction's content.amount as a JSON number (node2: "amount":2400000000000),
 // and every RPC answer passes CF-5 admission (util/http.mjs), which refuses a
 // number above 2^53 - 1. A larger price could be paid but never verified, so
 // listing prices (listing.mjs normalizeDemAmount) stop here.
 export const OS_VERIFIABLE_MAX = BigInt(Number.MAX_SAFE_INTEGER);
-// A canonical OS integer of at most OS_DIGITS_MAX digits.
-export const OS_INTEGER = new RegExp(`^(?:0|[1-9][0-9]{0,${OS_DIGITS_MAX - 1}})$`);
 // A canonical DEM decimal whose exact OS amount fits OS_DIGITS_MAX digits.
 export const DEM_DECIMAL = new RegExp(`^(0|[1-9][0-9]{0,${OS_DIGITS_MAX - DEM_DECIMALS - 1}})(?:\\.([0-9]{1,${DEM_DECIMALS}}))?$`);
 
