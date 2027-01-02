@@ -204,7 +204,7 @@ test('one transfer settles only its own purchase and the seller retires the othe
   const prior = node.intercept;
   const closedAt = Math.ceil(Math.max(terms(unpaid).deadline, Date.now() + 3_600_000) / 1000) * 1000;
   world.wall.offsetMs += closedAt - Date.now();
-  Object.assign(node, { version: '1.0.0-rc.33', room10: true, head: 1100, reportedHeight: 1100 });
+  Object.assign(node, { version: '1.0.0-rc.35', room10: true, head: 1100, reportedHeight: 1100 });
   node.intercept = async row => {
     const { message, data } = row.body?.params?.[0] ?? {};
     if (message === 'getTransactionHistory' && data.address === address) {

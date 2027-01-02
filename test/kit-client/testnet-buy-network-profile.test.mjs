@@ -247,7 +247,10 @@ test('the buyer binds the node of its own network only: without a profile a priv
   assert.equal(buyer.binding.profile.pinVersion, TP1_APPROVED_IDENTITY_RECORD.pinVersion);
 
   // The address is the network's own each time, so only what the node answers is wrong.
-  await assert.rejects(compose(t, null, { rpcUrl: PUBLIC_RPC, fetchImpl: (url, init) => fetch(endpoint, init) }), withCode('wrong_block'));
+  await assert.rejects(compose(t, null, { rpcUrl: PUBLIC_RPC, fetchImpl: async (_url, init) => {
+    const answer = await fetch(endpoint, init);
+    return new Response(answer.body, { status: answer.status, headers: answer.headers });
+  } }), withCode('wrong_block'));
   const answerAs = (message, change) => node.setHandler((asked, _data, res) => {
     if (asked !== message) return false;
     const reply = JSON.parse(replies.find((row) => row.message === message).raw);
@@ -255,16 +258,18 @@ test('the buyer binds the node of its own network only: without a profile a priv
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply));
     return true;
   });
-  for (const [message, change, code, why] of [
+  for (const [message, change, code, why, text] of [
     ['getChainIdentity', { genesisHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity }, 'unavailable', 'rig_chain_refused'],
     ['getChainIdentity', { chainId: 'demos-mainnet' }, 'unavailable', 'rig_chain_refused'],
-    ['getNetworkInfo', { chainId: 1 }, 'unavailable', 'rig signature domain changed'],
+    // Another chain number is refused before the keystore is opened.
+    ['getNetworkInfo', { chainId: 1 }, undefined, undefined, 'The node does not match the signed deployment'],
     ['getChainIdentity', { genesisHash: OTHER_CHAIN }, 'tp1_connection_unverified'],
   ]) {
     answerAs(message, (response) => Object.assign(response, change));
     await profile.on((rig) => assert.rejects(compose(t, rig, { rpcUrl: endpoint }), (error) => {
       assert.equal(error.code, code, JSON.stringify(change));
       if (why) assert.equal(error.cause.message, why, JSON.stringify(change));
+      if (text) assert.equal(error.message, text, JSON.stringify(change));
       return true;
     }));
   }
