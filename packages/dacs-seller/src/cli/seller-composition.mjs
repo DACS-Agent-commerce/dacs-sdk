@@ -8,7 +8,8 @@ import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { admitRawJson, canonicalize, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { activeRig, networkIdentityRecord } from '@kynesyslabs/dacs/rig';
-import { selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
+import { TP1_PROFILE_REVISION, savedOrderKind, selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
+import { expectParticipant, stillAdmitted } from '@kynesyslabs/dacs/ingress/v1';
 import { DEVNET_DELIVERY_POLICY, DEVNET_DEMO_ARTIFACT_KIND, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES, DEVNET_SETTLEMENT_POLICY,
   tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
 import { createEffectHistoryReader } from '@kynesyslabs/dacs-client/wallet/effect-history';
@@ -16,6 +17,8 @@ import { createEffectHistory } from '../dacs/effect-history.mjs';
 import { attachIdentityPresentation, attachListingSignature, storedListingMessage } from '../dacs/listing.mjs';
 import { listingPin } from '../dacs/purchase-protocol.mjs';
 import { railAuthorityConfig } from '../dacs/rail-authority.mjs';
+import { SellerTransportError } from '../dacs/seller-transport-auth.mjs';
+import { own as ownPin } from '../dacs/two-sided-host.mjs';
 import { SELLER_WALLET_LANE } from '../devnet-demo/artifact-anchor.mjs';
 import { MAX_LISTING_CREATES, replacementIdOf } from '../devnet-demo/retained-create-recovery.mjs';
 import { savedSignatureDomainEntries } from '../devnet-demo/artifact-projection-check.mjs';
@@ -585,6 +588,34 @@ async function keyRecordBytes(keyPath) {
 }
 
 /**
+ * The participant source of a two-sided build. A new order and a saved two-sided order are answered from the seller's own list, read
+ * on every call; `node` is asked only for a saved ordinary order. The host gives its open store with `bindOwnList`. What can't be
+ * read is held. After a recorded payment the order's saved admission of this buyer counts, so a removed buyer gets the delivery.
+ */
+function ownListParticipants(node) {
+  let host;
+  function listed(buyer, jobId) {
+    const { modules, ...profile } = host.profile, ask = { jobId, role: 'buyer', party: buyer };
+    const saved = host.holdsRecordedPayment(jobId) ? host.readSavedRequest(jobId).admission : null;
+    const kept = saved && stillAdmitted(saved, [{ party: saved.party, pin: saved.pin, addedAt: saved.admittedAt }], ownPin, ask);
+    const answer = kept?.ok ? kept : expectParticipant(host.ownList.read(), ownPin, ask);
+    if (answer.ok) return [{ claim: buyer, profile, modules, evidence: 'own-list', revoked: false }];
+    if (answer.error.code === 'ADMISSION-LIST-UNREADABLE') throw new Error(answer.error.code);
+    return [];
+  }
+  return Object.freeze({ bindOwnList(ports) { host = ports; }, async entriesFor(buyer, options) {
+    try {
+      const jobId = options?.sessionId, saved = host.savedProfile(jobId);
+      const isNew = saved === null && host.readSavedRequest(jobId).jobSaved === false;
+      const kind = isNew ? 'two-sided' : savedOrderKind(saved, host.profile);
+      if (kind === 'two-sided') return listed(buyer, jobId);
+      if (kind !== 'ordinary') throw new Error('the saved profile of this order cannot be read');
+    } catch (cause) { throw new SellerTransportError('PROFILE-JOB-HELD', 503, { cause }); }
+    return node.entriesFor(buyer, options);
+  } });
+}
+
+/**
  * Returns the capability factory `buildCapabilities(lease)` startSellerHost runs for the parsed, complete `config`, whose
  * `sellerApproval` is resolved (sellerApprovalFromConfig). Before returning it checks the kit guard, `now` and
  * `enrollmentSourceFactory` (functions), a resolved `sellerApproval`, the enrollment trust pin, the receipt fee
@@ -653,10 +684,11 @@ export function createSellerCapabilityFactory(config, { identity, now, railAutho
     const enrollmentSource = await capabilityStep('enrollmentSource', () => enrollmentSourceFactory({ endpoint: connection.endpoint, fetchImpl: connection.fetchImpl,
       transportAuthority: connection.transportAuthority, claim: key.claim, listingPin: listingPin(listing), trustedNode, clock: { now } }));
     lease.register(() => enrollmentSource.close());
+    const participantImplementations = KIT_TP1_VET_MODE === 'counterparty' && TP1_PROFILE_REVISION !== 'TP-1' ? ownListParticipants(enrollmentSource) : enrollmentSource;
     const journalMode = sellerJournalMode(dataDirectory);
     port = await capabilityStep('walletSession', () => createSellerWalletSession({ ...connection, signer: { claim: key.claim, sign: key.sign },
       loadKeyRecord: () => keyRecordBytes(config.keyPath), approve: approvers.approve, approvalMode: config.sellerApproval.mode, journalMode,
-      publications: sellerPublications(sellerPublicationAuthority()), clock: { now, ...bounds }, buyerAccess, participantImplementations: enrollmentSource,
+      publications: sellerPublications(sellerPublicationAuthority()), clock: { now, ...bounds }, buyerAccess, participantImplementations,
       sessionOf: lease.sellerSessions.durableSessionOf, readDeploymentEvidence }));
     const newOrdersUntil = await capabilityStep('deploymentRecord', () => lastNewOrderAt({ readDeploymentEvidence, deadlineSecAfterCommit: listing.terms.deadlineSecAfterCommit }));
     const afterFinalize = async ({ session, binding, observeIdentity, lease: hookLease }) => {
@@ -667,7 +699,7 @@ export function createSellerCapabilityFactory(config, { identity, now, railAutho
         { step: capabilityStep });
     };
     return { walletSession: port, artifactAnchor: port.artifactAnchor, signer: key, listing, listener, buyerAccess, deliverableProducer,
-      deliverySchemaVerifier: purchasedReportSchema(listing, key.claim), participantImplementations: enrollmentSource, maxJobs: config.maxJobs,
+      deliverySchemaVerifier: purchasedReportSchema(listing, key.claim), participantImplementations, maxJobs: config.maxJobs,
       maxRecords: config.maxRecords, ...(maxStartsPerHour === undefined ? {} : { maxStartsPerHour }),
       ...(config.commitOnSignature === undefined ? {} : { commitOnSignature: config.commitOnSignature }),
       now, receiptFeeCeilings, newOrdersUntil, afterFinalize };

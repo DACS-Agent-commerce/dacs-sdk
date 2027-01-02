@@ -24,7 +24,7 @@ import { settledWithoutContext } from './unpaid-reservation.mjs';
 import { ownLinks, walkReader, count, credentialPorts, decisionRows } from './two-sided-vet-ports.mjs';
 
 const HOUR = 3_600_000;
-const own = Object.freeze({ base: DACS_STANDARD_PIN, revision: PHASE1_PROFILE_REVISION, modules: PHASE1_MODULE_VERSIONS });
+export const own = Object.freeze({ base: DACS_STANDARD_PIN, revision: PHASE1_PROFILE_REVISION, modules: PHASE1_MODULE_VERSIONS });
 const providers = new WeakMap();
 
 export function bindSellerProvider(context, inputs) {
@@ -347,7 +347,7 @@ async function peerCreate(recordProof, hash, storageAddress, signal) {
   return { hash: row.hash, content: row.content, signature: row.signature };
 }
 
-function counterpartyPorts({ inputs, admission, seller, signal, stored, recordProven, now }) {
+function counterpartyPorts({ inputs, admission, seller, signal, stored, recordProven, now, log }) {
   const { reader } = inputs;
   async function receiptOf(record, callSignal) {
     const readSignal = callSignal ? AbortSignal.any([signal, callSignal]) : signal;
@@ -374,7 +374,12 @@ function counterpartyPorts({ inputs, admission, seller, signal, stored, recordPr
       if (readSignal.aborted || verdict !== 'valid') return null;
       recordProven(jobId, 2);
       return { from: 'chain', receipt };
-    } catch { return null; }
+    } catch (error) {
+      // The code alone. Anything else an error carries can hold the record, an address or a signature.
+      const code = error?.code;
+      log('two_sided_peer_record_unread: ' + (typeof code === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,39}$/.test(code) ? code : 'unknown'));
+      return null;
+    }
   }
   // No operator recipe authority is available. The provider scopes the presence checks to one verified presentation.
   const deps = { nowMs: now, resolve: async () => null, resolveRecipe: async () => null,
@@ -532,7 +537,7 @@ export function wireTwoSidedHost({ context, db, store, dataDirectory, seller, li
     return true;
   }
   const replies = createSellerReplies();
-  const peer = counterpartyPorts({ inputs, admission, seller, signal, stored: storage.peer, recordProven, now });
+  const peer = counterpartyPorts({ inputs, admission, seller, signal, stored: storage.peer, recordProven, now, log });
   let directedVet, reservation, endCheck, vetRowState, decisions, ownPorts, registry;
   function bind() {
     if (directedVet) throw new TypeError('seller checks already bound');

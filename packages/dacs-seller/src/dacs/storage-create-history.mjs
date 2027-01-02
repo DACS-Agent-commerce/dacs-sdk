@@ -6,14 +6,18 @@ const MAX_PAGES = 40;
 /** Byte cap on one page of storage history: PAGE_ROWS storage writes of the largest signed CREATE fit. */
 export const STORAGE_HISTORY_PAGE_BYTES = 4 * 1024 * 1024;
 const HASH = /^[0-9a-f]{64}$/;
+const ADDRESS = /^0x[0-9a-f]{64}$/;
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 // True when the confirmed row wrote to `nativeAddress`, false for a failed row or another program, null for a malformed row.
-function touchesProgram(row, nativeAddress) {
+// With `sender`, also false for any row of another valid address, whatever else it holds, and null for a row without its sender.
+function touchesProgram(row, nativeAddress, sender) {
+  const from = sender !== undefined && typeof row?.content?.from === 'string' ? row.content.from.toLowerCase() : '';
+  if (ADDRESS.test(from) && from !== sender) return false;
   if (!object(row) || typeof row.hash !== 'string' || !HASH.test(row.hash)) return null;
   if (row.status === 'failed') return false;
   const { content } = row;
-  if (row.status !== 'confirmed' || !object(content) || content.type !== 'storageProgram') return null;
+  if (row.status !== 'confirmed' || !object(content) || content.type !== 'storageProgram' || (sender !== undefined && content.from !== sender)) return null;
   const operation = Array.isArray(content.data) ? content.data[1] : undefined;
   if (content.to !== nativeAddress && operation?.storageAddress !== nativeAddress) return false;
   return content.to === operation?.storageAddress && typeof operation.operation === 'string' ? true : null;
@@ -27,31 +31,35 @@ function touchesProgram(row, nativeAddress) {
  * Otherwise calls `reject('indeterminate', message)`, which throws: the history is malformed, incomplete, over the bound,
  * changed during the read, without the program or with any other or further write to it. No row is authenticated here, so
  * none of them says that the program itself is invalid.
+ *
+ * With `sender`, the program's writer, rows of other valid addresses are skipped, a short page is not the end, and the search
+ * stops after the page of the first write to the program, which must hold only the CREATE, or at an empty page. Nothing older can
+ * touch the program: its address is made from the CREATE's wallet number. The caller's deadline is then the only bound.
  */
-export async function findStorageCreateHash({ readRows, nativeAddress, reject }) {
+export async function findStorageCreateHash({ readRows, nativeAddress, sender, reject }) {
   const writes = [];
-  let newest, start = 0;
+  let newest, start = 0, more = true;
   const page = async (options) => {
     const rows = await readRows(options);
     if (!Array.isArray(rows) || rows.length > options.limit) reject('indeterminate', 'malformed storage history');
     return rows;
   };
-  for (let count = 0; count < MAX_PAGES; count += 1) {
+  for (let count = 0; more && (sender !== undefined || count < MAX_PAGES); count += 1) {
     const rows = await page({ start, limit: PAGE_ROWS });
     for (const row of rows) {
-      const touches = touchesProgram(row, nativeAddress);
+      const touches = touchesProgram(row, nativeAddress, sender);
       if (touches === null) reject('indeterminate', 'malformed storage history');
       if (touches) writes.push(row);
     }
     newest ??= rows[0]?.hash;
     start += rows.length;
-    if (rows.length < PAGE_ROWS) break;
+    more = sender === undefined ? rows.length === PAGE_ROWS : rows.length > 0 && writes.length === 0;
   }
-  if ((await page({ start, limit: 1 })).length > 0) {
+  if (sender === undefined && (await page({ start, limit: 1 })).length > 0) {
     if (start === PAGE_ROWS * MAX_PAGES) reject('indeterminate', `the storage history is over ${start} rows`);
     reject('indeterminate', 'incomplete storage history page');
   }
-  if ((await page({ start: 0, limit: 1 }))[0]?.hash !== newest) reject('indeterminate', 'the storage history changed while it was read');
+  if (sender === undefined && (await page({ start: 0, limit: 1 }))[0]?.hash !== newest) reject('indeterminate', 'the storage history changed while it was read');
   if (writes.length === 0) reject('indeterminate', 'the storage history does not hold the creating transaction');
   if (writes.length > 1 || writes[0].content.data[1].operation !== 'CREATE_STORAGE_PROGRAM') reject('indeterminate', 'the storage history holds another write to the program');
   return writes[0].hash;

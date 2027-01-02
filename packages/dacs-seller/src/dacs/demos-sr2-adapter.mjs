@@ -583,20 +583,27 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     return { status: 'present', artifact: clone(native.data), ...(native.metadata.artifactKind !== undefined ? { artifactKind: native.metadata.artifactKind } : {}), receipt, demosEvidence: evidence, evidenceMode: mode,...(sourceCapability?{networkBinding:clone(sourceCapability.transportBinding)}:{}),...(live?{finality:'not-established'}:{}),...(passive?{signedProjection:clone(signed)}:{}) };
   }
 
-  // The signed CREATE of a program whose answer names no creating transaction: found in the writer's storage history, read by its
-  // hash and rebuilt into the bytes that were signed. Nothing here authenticates it; the caller compares it as a signed projection.
-  async function signedCreateFromHistory(native) {
+  // The CREATE of a program whose answer names no creating transaction: its hash is found in the writer's storage history and
+  // `readCreate(hash)` reads it. The program must be unchanged afterwards. The hash is only a pointer; nothing here authenticates it.
+  // `sender` is the record's writer and is given only for the peer lookup (see findStorageCreateHash).
+  async function createFromHistory(native, readCreate, sender) {
     const { storageAddress: nativeAddress, owner: address } = native;
-    const hash = await findStorageCreateHash({ nativeAddress, reject,
+    const hash = await findStorageCreateHash({ nativeAddress, sender, reject,
       readRows: (page) => nodeCall('getTransactionHistory', { address, type: 'storageProgram', ...page }, STORAGE_HISTORY_PAGE_BYTES) });
+    const create = await readCreate(hash);
+    if (canonicalize(await nativeRead(nativeAddress)) !== canonicalize(native)) reject('indeterminate', 'the program changed while its history was read');
+    return create;
+  }
+
+  // That CREATE rebuilt into the bytes that were signed. The caller compares it as a signed projection.
+  const signedCreateFromHistory = (native) => createFromHistory(native, async (hash) => {
     const transaction = await nodeCall('getTxByHash', { hash });
     if (!object(transaction)) reject('indeterminate', 'transaction inclusion is not established');
     const signed = rebuildDemosSignedTransaction({ hash, transaction, network: expectedNetwork, chainIdentity: expectedIdentity });
     // Nothing here tells a changed answer from one that leaves out the signed reference block, so it stays unknown.
     if (signed === null) reject('indeterminate', 'the signed CREATE cannot be rebuilt from the transaction the node returned');
-    if (canonicalize(await nativeRead(nativeAddress)) !== canonicalize(native)) reject('indeterminate', 'the program changed while its history was read');
     return signed;
-  }
+  });
 
   async function readCurrent(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection, isKept, nativeAddress, savedAgreement,
     [READ_PEER_CREATE]: readPeerCreate } = {}) {
@@ -611,13 +618,16 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
       }
       const saved = await retained(logicalAddress, expectedWriter);
       // Never replace a wallet plan, supplied projection or receipt pointer with a live history search.
-      // A caller with its own peer lookup also decides there about a program that names no CREATE.
+      // A caller with its own peer lookup reads the CREATE itself. It gets the hash the program names. Only for a program with neither
+      // field does the hash come from the writer's history; a field that is there but wrong, or only one of the two, stays refused.
       const peerLookup = sourceCapability && readPeerCreate && projection === undefined;
-      const fromHistory = !peerLookup && projection === undefined && !Object.hasOwn(native, 'createdByTx') && !Object.hasOwn(native, 'interactionTxs')
+      const namesNoCreate = !Object.hasOwn(native, 'createdByTx') && !Object.hasOwn(native, 'interactionTxs');
+      const readPeer = (hash) => readPeerCreate(hash, native.storageAddress, readBudget.getStore().signal);
+      const fromHistory = !peerLookup && projection === undefined && namesNoCreate
         && (passive || (TP1_PROFILE_REVISION !== 'TP-1' && sourceCapability !== null && saved === undefined && nativeAddress === undefined && isKept === undefined
           && expectedArtifactKind === 'CompositeVerificationRecord'
           && matchesBuyerVerification(native.data, logicalAddress, expectedWriter, ownWriter)));
-      const currentProjection = peerLookup ? await readPeerCreate(native.createdByTx, native.storageAddress, readBudget.getStore().signal)
+      const currentProjection = peerLookup ? await (namesNoCreate ? createFromHistory(native, readPeer, addressForClaim(expectedWriter)) : readPeer(native.createdByTx))
         : fromHistory ? await signedCreateFromHistory(native) : projection;
       // An explicit projection never falls back to mutable public provenance. A
       // wallet-adopted record uses its exact retained authorization message.

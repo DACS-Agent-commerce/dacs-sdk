@@ -3344,6 +3344,9 @@ update to another version, `list` marks an old entry with "made for another vers
 again". For an empty list this release prints "Your list is empty. Ordinary purchases do not use
 this list."
 
+Run `buyers add` only after your first Listing is published: before that the seller's store has
+no network mark yet, and `listing publish` is then refused with `seller_not_ready`.
+
 After `remove`, an unpaid purchase of this buyer ends at its next step. A paid one goes on.
 
 | Code | Meaning |
