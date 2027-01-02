@@ -6,6 +6,7 @@ import './helpers/wire-client-fixture.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 import { BOUND_PIN_VERSION, NOW, openPaymentRelay, sendPayment, signPayment } from './helpers/native-payment-relay.mjs';
 import { createReferenceBlockNode } from '../../../test/helpers/reference-block-node.mjs';
+import { nodeDrop } from '../../../test/helpers/dropped-status.mjs';
 import { nativeWalletLaneKey } from '../src/wallet/effect-history.mjs';
 import { endedAtNumber } from '../src/wallet/failed-payment.mjs';
 
@@ -88,7 +89,7 @@ async function neverRan(t) {
     const answer = await chain.handle({ method: 'nodeCall', params: [{ message, data }] });
     if (message === 'getBlockByNumber' && answer.response) {
       answer.response.content.timestamp = NOW / 1000 + data.blockNumber;
-      if (w.says && data.blockNumber === 105) answer.response.content.ordered_transactions = [request.hash];
+      if (w.says && !w.unlisted && data.blockNumber === 105) answer.response.content.ordered_transactions = [request.hash];
     }
     return Response.json(answer);
   };
@@ -210,6 +211,50 @@ for (const [label, says] of Object.entries({
   w.says = undefined;
   assert.equal((await world.read()).resolved, true);
   assert.equal(await world.text(), text);
+});
+
+// A drop agrees with the saved end only in one of the two forms that the node really sends, in the exact envelope.
+const whole = { result: 200, response: { state: 'dropped' }, require_reply: false, extra: null };
+for (const [label, answer, counts] of [
+  ['only the state', () => whole, true],
+  ['the full rc.35 drop', head => ({ ...whole, response: nodeDrop(head) }), true],
+  ['a confirmed status and a block hash', () => ({ ...whole, response: { state: 'dropped', status: 'confirmed', blockHash: 'ab'.repeat(32) } }), false],
+  ['a confirmed status', () => ({ ...whole, response: { state: 'dropped', status: 'confirmed' } }), false],
+  ['the block of its result', () => ({ ...whole, response: { state: 'dropped', resultCommittedInBlock: 106 } }), false],
+  ['a block number', () => ({ ...whole, response: { state: 'dropped', blockNumber: 105 } }), false],
+  ['an envelope that asks for a reply', () => ({ ...whole, require_reply: true }), false],
+  ['an envelope with an error', () => ({ ...whole, extra: { error: 'TEST-error' } }), false],
+  ['an envelope of result and response only', () => ({ result: whole.result, response: whole.response }), false],
+]) test(`case i: a saved end of a payment that never ran ${counts ? 'counts' : 'is held'} while the node says dropped with ${label}`, async t => {
+  const world = await neverRan(t), { w, p } = world;
+  await world.save();
+  const text = await world.text();
+  assert.ok(ended(JSON.parse(text)));
+  const signer = t.mock.method(w.wallet, 'signHex');
+  let answered = 0;
+  w.unlisted = true;
+  w.says = message => {
+    if (message !== 'getTransactionStatus') return;
+    answered++;
+    return Response.json(answer(world.chain.head));
+  };
+  for (const again of [false, true]) {
+    if (again) await w.restart();
+    const before = answered, read = await world.read();
+    assert.equal(answered, before + 1);
+    assert.deepEqual([read.disposition, read.resolved, read.noResend], counts ? ['failed', true, true] : ['pending', undefined, true]);
+    assert.equal(await world.text(), text);
+    assert.equal(signer.mock.callCount(), 0);
+    if (!counts) await staysHeld(world, text);
+    signer.mock.resetCalls();
+  }
+  assert.equal(w.sends(), 0);
+  if (!counts) return;
+  assert.equal((await world.cancel()).cancelled, true);
+  w.price = { amount: '3.5', amountOs: '3500000000' };
+  assert.equal(w.operation(await w.issue('TEST-next', { createNonce: w.chainNonce })).status, 'payment_handoff');
+  assert.equal(w.operation(p).status, 'cancelled');
+  assert.equal(w.sends(), 0);
 });
 
 // An end of a payment that never ran, as rc.33 saved it in block 111: without the fork facts. The node is the clean rc.35 build now.

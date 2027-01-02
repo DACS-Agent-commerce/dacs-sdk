@@ -682,6 +682,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     if (answer?.result !== 200 || answer.response?.state === 'unknown') fail('upstream_unavailable', 'the pinned node did not return a usable observation');
     if (closingRow?.hash === hash && answer.response?.state === 'dropped' &&
         await closingDrop(hash,answer,closingRow,options)) return { state:'unknown' };
+    // A drop that also names the transaction as confirmed, or comes in another envelope, is no answer.
+    if (answer.response?.state === 'dropped' && !isDemosDroppedThrough(answer,0)) return { state:'unreadable' };
     return answer.response;
   };
   const reviewedReads = {};
