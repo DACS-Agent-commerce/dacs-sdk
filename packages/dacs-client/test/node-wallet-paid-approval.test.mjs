@@ -689,7 +689,8 @@ test('an ordinary payment is signed on the clean rc.35 build and refused before 
     w.node.intercept = row => {
       if (messageOf(row) !== 'getNetworkInfo') return null;
       const info = networkInfo(w.node);
-      Object.assign(info.response.nodeVersion, fields);
+      // `fields` is all the node says beside its version: a case without `commit` must not get the reviewed one from the fixture.
+      info.response.nodeVersion = { version: w.node.version, ...fields };
       return Response.json(info);
     };
     return w;

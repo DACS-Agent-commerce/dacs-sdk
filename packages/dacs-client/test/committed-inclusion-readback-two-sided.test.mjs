@@ -136,7 +136,7 @@ test('another transaction at the number leaves a storage write pending until its
     assert.deepEqual(await rowsOf(c, tx), before, label);
   }
 
-  const node = usedNumber(c);
+  const node = usedNumber(c, { named: true });
   node.status = otherForms.committed;
   await assertReleased(c, tx, node, 'its own blocks are confirmed');
 

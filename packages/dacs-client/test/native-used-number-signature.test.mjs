@@ -378,8 +378,10 @@ for (const write of Object.keys(WRITES)) {
 }
 
 
-// As in Phase 0, only the retained write's own blocks end it: the other transaction and the account number are never read.
-const readsNothingElse = (node, message) => assert.deepEqual(node.requests.filter((name) => ['status other', 'body other', 'number'].includes(name)), [], message);
+// As in Phase 0, only the retained write's own blocks end it. A held payment never reads the other transaction or the account number. The last
+// proof of a CREATE asks the number once, and the status and body of the transaction that used it once.
+const ABOUT_OTHER = { 'a storage CREATE': ['number', 'status other', 'body other'], 'a payment': [] };
+const readsAboutOther = (node, expected, message) => assert.deepEqual(node.requests.filter((name) => ['status other', 'body other', 'number'].includes(name)), expected, message);
 async function checkOther(c, tx, node, message) {
   if (tx.content.type === 'native') return assertHeld({ c, tx }, node.hash, message);
   return assertStorageReleased(c, tx, node, message);
@@ -415,7 +417,7 @@ for (const write of Object.keys(WRITES)) {
       Object.assign(node.content, genuine);
       node.serve = (answer) => ({ ...answer, ...signature?.(answer), content: { ...answer.content, ...shown(node.address) } });
       await assertHeld(world, node.hash, name);
-      await checkOther(c, tx, usedNumber(c), 'a transaction that used the number');
+      await checkOther(c, tx, usedNumber(c, { named: true }), 'a transaction that used the number');
     });
   });
 
@@ -444,7 +446,7 @@ for (const write of Object.keys(WRITES)) {
       node.requests.length = 0;
       await checkOther(c, tx, node, name);
       assert.deepEqual(node.requests.slice(0, 4), ['identity', 'status own', 'network', 'head'], name);
-      readsNothingElse(node, name);
+      readsAboutOther(node, ABOUT_OTHER[write], name);
     }
   });
 
@@ -606,7 +608,7 @@ test('a payment remains held even when another signing key has a signature of th
     await assertHeld(world, node.hash, name);
     node.serve = (answer) => answer;
     await checkOther(c, tx, node, 'the same call after the right answer');
-    readsNothingElse(node, 'a competing payment requires no reads');
+    readsAboutOther(node, [], 'a competing payment requires no reads');
   });
   for (const [held, other, network] of [[BARE, PREFIXED, activeFrom(BLOCK + 1)], [PREFIXED, BARE, activeFrom(BLOCK)]]) {
     const world = await retained(t, 'a payment', { held, other, network }), { node } = world;

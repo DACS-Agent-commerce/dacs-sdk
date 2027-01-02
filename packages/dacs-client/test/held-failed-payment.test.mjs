@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './helpers/wire-client-fixture.mjs';
+import { RC35_COMMIT, RC35_VERSION } from '../../../test/helpers/rc35-node-answer.mjs';
 import { networkInfoWithoutHashRule } from './helpers/network-info.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 import { buildNativeTransferPayload } from '../src/dacs/wallet-transactions.mjs';
@@ -45,8 +46,8 @@ test('failed payment readback saves only higher source numbers and never ends a 
   // An independently closed journal entry for the same failed payment can supply the missing proof.
   const key = 'devnet/native-transfer/' + txHash, record = await w.durable.get(key);
   const { number, hash } = w.native.block;
-  await w.durable.put(key, { ...record, stage: 'failed', closing: { build: '1.0.0-rc.33', block: { number, hash } },
-    failure: { blockNumber: number, blockHash: hash, nonceFence: 1 } });
+  await w.durable.put(key, { ...record, stage: 'failed', closing: { build: `${RC35_VERSION}@${RC35_COMMIT}`, forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { number, hash } },
+    failure: { blockNumber: number, blockHash: hash, nonceFence: 1, usedByFailure: true } });
   assert.ok((await read()).ended);
 });
 

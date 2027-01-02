@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 
-import { agreementConfiguration, agreementInput, listedBuild, readableNode, SECOND_JOB } from './helpers/agreement-bridge-world.mjs';
+import { agreementConfiguration, agreementInput, LISTED_CLOSING_BUILD, listedBuild, readableNode, SECOND_JOB } from './helpers/agreement-bridge-world.mjs';
 import { finalizedWorld } from './helpers/finalized-node-world.mjs';
 
 import { hostDelivery } from './helpers/host-delivery.mjs';
@@ -599,7 +599,7 @@ test('a process killed after key-called was saved frees nothing', async t => {
     // Without a host's record the node is asked and the closing block is saved in the wallet's row. That alone frees nothing.
     const row = await keyRow(p), key = keyRowKey(p, await p.plan()), before = p.purchase.get(), entries = await p.w.journal.entries();
     p.w.node.head = row.referenceBlock + 11;
-    const closing = { build: listedBuild.version, block: { number: p.w.node.head, hash: p.w.node.blockHash(p.w.node.head) } };
+    const closing = { build: LISTED_CLOSING_BUILD, block: { number: p.w.node.head, hash: p.w.node.blockHash(p.w.node.head) } };
     await assert.rejects(hostedRetire(t, p)(), { code: 'agreement_handoff_issued', message: /closing block is saved/ }, at);
     assert.deepEqual(p.purchase.get(), before, at);
     assert.deepEqual(await p.w.journal.entries(), entries.map(([id, value]) => [id, id === key ? { ...value, closing } : value]), at);
