@@ -25,6 +25,7 @@ export async function indexedPeer(t, parties) {
     const path = new URL(url).pathname;
     const { message, data } = init.body ? JSON.parse(init.body).params[0] : { message: path };
     calls.push({ message, data });
+    w.onCall?.(message, data);
     if (w.offline || w.fail === message) throw new Error('offline');
     if (message === 'getTransactionHistory') return reply(historyPage(w.history, data));
     if (message === 'searchStoragePrograms') {
@@ -45,8 +46,7 @@ export async function indexedPeer(t, parties) {
   const create = w.create;
   w.create = async (...args) => {
     const record = await create(...args);
-    const { signed, state } = w.fixture;
-    Object.assign(state.native, { createdByTx: signed.hash, interactionTxs: [signed.hash] });
+    const { state } = w.fixture;
     programs.set(state.native.storageAddress, state.native);
     return record;
   };

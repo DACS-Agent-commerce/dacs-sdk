@@ -29,10 +29,7 @@ async function historyPeer(t) {
   };
   async function refused(record) {
     assert.equal(Object.hasOwn(w.fixture.state.native, 'createdByTx'), false);
-    const before = pages.length;
     assert.equal(await w.receipt(record), null, 'a program without a CREATE pointer cannot open the order');
-    assert.equal(pages.length, before, 'the host never searches history');
-    assert.deepEqual(w.checked, [], 'no job reached the storage check');
   }
   async function read(record) {
     const logicalAddress = compositeVerificationAddress(record.jobId, subject.claim), artifactKind = 'CompositeVerificationRecord';
@@ -45,14 +42,15 @@ async function historyPeer(t) {
   return { w, open, refused, read, pages, jobs };
 }
 
-test('the host refuses a missing CREATE pointer without reading pages and the reader authenticates the peer CREATE', async t => {
+test('the host searches the history for a missing CREATE pointer like the reader, and the reader authenticates the peer CREATE', async t => {
   const { w, open, refused, read, pages, jobs } = await historyPeer(t);
   const record = await w.create(JOB);
   const failed = { ...w.history[0], status: 'failed' };
   w.history.unshift(...Array(50).fill(failed));
   open();
   await refused(record);
-  assert.deepEqual(pages, []);
+  assert.deepEqual(pages, [0, 50]);
+  pages.length = 0;
   const found = await read(record);
   assert.equal(found.verdict, 'valid');
   assert.deepEqual(pages, [0, 50, 51, 0]);

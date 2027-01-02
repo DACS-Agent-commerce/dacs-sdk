@@ -400,6 +400,21 @@ describe("shared storage-write fate proof module", () => {
     }
   });
 
+  it("proves a write over on the clean rc.35 build as on rc.33, and on no other rc.35 build", async () => {
+    const build = { commit: "6efbaae1d337adc89009955b59585dc25bee568a", dirty: false };
+    const unused = (node: ScriptedNode) => proveOwn(node, { hash: null, signedReference: undefined, create: CREATE });
+    const infoOf = (fields: Record<string, unknown>) => ({ ...ROOM10_INFO, nodeVersion: { version: "1.0.0-rc.35", ...fields } });
+    for (const [overrides, prove] of [[{}, proveOwn], [failedAt(REFERENCE + 2), proveOwn], [{}, unused]] as const) {
+      await expect(prove(scriptedNode(overrides))).resolves.toEqual(NEVER);
+      await expect(prove(scriptedNode({ ...overrides, networkInfos: [infoOf(build)] }))).resolves.toEqual(NEVER);
+      for (const fields of [{ ...build, commit: "0".repeat(40) }, { ...build, dirty: true }, { dirty: false }]) {
+        for (const networkInfos of [[infoOf(fields)], [infoOf(build), infoOf(fields)]]) {
+          await expect(prove(scriptedNode({ ...overrides, networkInfos }))).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+        }
+      }
+    }
+  });
+
   it("checks the listing again against the scanned window and its closing block", async () => {
     const height = REFERENCE + 2;
     const stable = scriptedNode(failedAt(height));

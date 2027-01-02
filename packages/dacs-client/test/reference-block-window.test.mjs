@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { closingVersion, knownNode, savedWindowBuild, windowVersion } from '@kynesyslabs/dacs/substrate';
+import { closedEnd, unansweredClose, validClosing } from '../src/wallet/native-dispatch-history.mjs';
 import { failureUsesNumber, neverAppliesAgain, lastRunBlock, namesReferenceBlockRule, referenceBlockWindow } from '../src/wallet/reference-block-window.mjs';
 
 const recorded = JSON.parse(readFileSync(new URL('../../dacs-seller/test/fixtures/testnet-network-info.json', import.meta.url), 'utf8')).response;
@@ -54,6 +55,20 @@ test('lastRunBlock counts from the later of the signed and confirmed reference b
 });
 
 const version = '1.0.0-rc.35', commit = '6efbaae1d337adc89009955b59585dc25bee568a';
+
+test('a payment closed on the clean rc.35 build is read back with the same answer as one closed on rc.33', () => {
+  const closedOn = build => JSON.parse(JSON.stringify({ stage: 'failed', signedTransaction: { content: { type: 'native' } },
+    failure: { blockNumber: 111, nonceFence: 4 }, closing: { build, head: 111, block: { number: 111, hash: 'a'.repeat(64) } } }));
+  const build = closingVersion({ nodeVersion: { version, commit, dirty: false }, forks: room10(true) });
+  for (const [saved, known, unanswered] of [['1.0.0-rc.33', true, true], [build, true, false],
+    [version, false, false], [version + '@' + commit.slice(0, 8), false, false], ['1.0.0-rc.33@' + commit, false, false]]) {
+    const row = closedOn(saved);
+    assert.deepEqual([validClosing(row.closing), closedEnd(row)], known ? [true, { neverExecuted: true }] : [false, null], saved);
+    // The exception for an unanswered confirmation stays with rc.33.
+    assert.equal(unansweredClose(row.closing, 111), unanswered, saved);
+  }
+});
+
 for (const [label, fields, known] of [
   ['reviewed', { commit, dirty: false }, true],
   ['tag', { commit: 'e2523ed9a5298ee029936853de2e8e9d44994301', dirty: false }, false],

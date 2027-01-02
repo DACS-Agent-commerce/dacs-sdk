@@ -9,8 +9,9 @@ import { shippedEvidenceReader } from '../../packages/dacs-seller/test/helpers/s
 import { createPassiveListingReader } from '../../packages/dacs-seller/src/devnet-demo/passive-listing-reader.mjs';
 import { createTestnetAdmission } from '../../packages/dacs-seller/src/cli/testnet-admission.mjs';
 import { ENROLLMENT_HEIGHT } from '../../packages/dacs-seller/test/helpers/cli-start-world.mjs';
-import { entryFor, signResponse, successEnvelope, unsignedResponse } from '../../packages/dacs-seller/test/helpers/enrollment-signing.mjs';
+import { entryFor } from '../../packages/dacs-seller/test/helpers/enrollment-signing.mjs';
 import { createEarlyChain, EARLY_ENROLLMENT } from './early-chain.mjs';
+import { enrollmentAnswer } from './own-network-world.mjs';
 import { createProvenChain } from './proven-chain.mjs';
 
 export async function paidNetwork(t, { commitResults = false, early = false, sellerDomains = [] } = {}) {
@@ -19,8 +20,10 @@ export async function paidNetwork(t, { commitResults = false, early = false, sel
   t.mock.method(Date, 'now', () => T0);
   let publishedSeller;
   const evidence = { railAuthority: railSteward().railAuthority(), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: Date.now } }) };
-  return {
+  const network = {
     ...(early && { entryFor: enrolled }),
+    // The node's registry while `claim` is asked for.
+    registry: claim => [enrolled(claim)],
     endpoint: ENDPOINT, policyOrigin: 'https://shop.example.com', evidence,
     config: { receiptFeeCeilings: { payFeeCeilingOs: '18000000000', anchorFeeCeilingOs: '18000000000' } },
     install(node) {
@@ -61,17 +64,17 @@ export async function paidNetwork(t, { commitResults = false, early = false, sel
         if (!row.body) {
           const path = new URL(row.url).pathname;
           if (!path.startsWith('/storage-program/')) return;
-          const program = chain.getStorageProgram(decodeURIComponent(path.slice('/storage-program/'.length)));
+          const program = chain.getStorageProgramPage(decodeURIComponent(path.slice('/storage-program/'.length)));
           if (program) return Response.json(program);
           return;
         }
         if (row.body.method !== 'nodeCall') return;
         const { message, data } = row.body.params[0];
-        if (early && message === 'getParticipantEnrollmentProof') {
-          const { sellerClaim, participantClaim, listingPin, nonce } = data;
-          const request = { sellerClaim, participantClaim, listingPin, nonce };
-          const answer = unsignedResponse({ request, observedBlock: EARLY_ENROLLMENT }, [enrolled(participantClaim)]);
-          return Response.json(successEnvelope(signResponse(answer)));
+        if (message === 'getParticipantEnrollmentProof') {
+          const { chainIdentity, pinVersion } = TP1_APPROVED_IDENTITY_RECORD;
+          const answer = enrollmentAnswer(network.registry(data.participantClaim), data, { chainIdentity, pinVersion, ...EARLY_ENROLLMENT });
+          // After activation the CLI node signs the answer at its own block. It refuses by the same rule.
+          if (early || answer.result !== 200) return Response.json(answer, { status: answer.result });
         }
         if (message === 'getChainIdentity') return new Response('', { status: 404 });
         // Replay counts head reads and runs afterHeadRead. Its head follows the chain.
@@ -159,4 +162,5 @@ export async function paidNetwork(t, { commitResults = false, early = false, sel
       } };
     },
   };
+  return network;
 }

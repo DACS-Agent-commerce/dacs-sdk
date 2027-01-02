@@ -258,7 +258,7 @@ export function createReferenceBlockNode({
             forks: {
               osDenomination: { activated: true },
               signatureDomain: chain.activationHeight === null ? { activated: false } : { activated: true, activationHeight: chain.activationHeight },
-              referenceBlockRoom10: { activated: chain.room10 },
+              l2psSettlement: { activated: true, activationHeight: 0 }, referenceBlockRoom10: { activated: chain.room10 },
               nonceEnforcement: { activated: true, activationHeight: 0 },
             },
             chainId: CHAIN_ID,

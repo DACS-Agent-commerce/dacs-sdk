@@ -199,7 +199,7 @@ test('stop after saving the buyer record and reopen the active reader before ret
   node.calls.length = 0;
   assert.equal((await restarted.resolveBuyer(next, options)).disposition, 'present');
   assert.equal(node.requests('searchStoragePrograms').length, 4);
-  assert.equal(node.requests('getTransactionHistory').length, 0);
+  assert.equal(node.requests('getTransactionHistory').length, 2);
   assert.equal(w.seen.length, 2);
   assert.equal(w.controls.presentationSigns, 2);
 });

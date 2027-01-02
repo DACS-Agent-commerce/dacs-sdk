@@ -988,7 +988,7 @@ for (const [source, last, listed] of [
     if (message === 'getNetworkInfo') {
       if (history && last === 'network failure') { reached = last; throw new Error(last); }
       return { chainId: 1, nodeVersion: { version: '1.0.0-rc.33' },
-        forks: { osDenomination: { activated: true }, signatureDomain: { activated: false }, referenceBlockRoom10: { activated: true } } };
+        forks: { osDenomination: { activated: true }, signatureDomain: { activated: false }, l2psSettlement: { activated: true, activationHeight: 0 }, referenceBlockRoom10: { activated: true } } };
     }
     if (message === 'getBlockByNumber' && data.blockNumber === blockNumber && last === 'block failure') {
       reached = last;
@@ -1025,7 +1025,7 @@ test('a listing in the block of the used number ends the approval proof of the o
     if (message === 'getTransactionStatus' && data.hash === other.hash) return { state: 'included', blockNumber: at };
     if (message === 'getTxByHash' && data.hash === other.hash) return shown;
     if (message === 'getNetworkInfo') return { chainId: 1, nodeVersion: { version: '1.0.0-rc.33' },
-      forks: { osDenomination: { activated: true }, signatureDomain: { activated: false }, referenceBlockRoom10: { activated: true } } };
+      forks: { osDenomination: { activated: true }, signatureDomain: { activated: false }, l2psSettlement: { activated: true, activationHeight: 0 }, referenceBlockRoom10: { activated: true } } };
   };
   const result = await w.run();
   assert.equal(reads, 2, 'the scan read the block again without the listing');

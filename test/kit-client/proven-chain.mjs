@@ -8,7 +8,7 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs/canonical';
 import { PHASE1_POLICY } from '../../dist/ingress/v1/profile/policy.js';
 import { STATE_COMMIT_OFFSET_BLOCKS, nodeCanonicalJson, nodeJcs } from '@kynesyslabs/dacs/evidence';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
-import { nodeInclusionAnswer, nodeStorageAnswer, nodeTransactionAnswer, testBlockHash } from '../helpers/node-transaction-answer.mjs';
+import { nodeInclusionAnswer, nodeSearchRow, nodeStorageAnswer, nodeTransactionAnswer, testBlockHash } from '../helpers/node-transaction-answer.mjs';
 
 export const PROVEN_NETWORK_GENESIS_HASH = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
 export const PROVEN_NETWORK_SIGNING = Object.freeze({ shardSize: 4, commitLock: true, widePoolFrom: null });
@@ -399,12 +399,24 @@ export function createProvenChain({
     });
   }
 
+  // The node message `getStorageProgram` names the transactions of a program, as its proof record does.
   function getStorageProgram(storageAddress) {
     const tx = storageTxs.get(storageAddress);
     if (!tx) return null;
-    // The node names the transactions of a program, as its proof record does. The buyer finds the seller's CREATE by it.
     const { createdByTx, lastModifiedByTx } = records.get(storageAddress);
     return nodeStorageAnswer(tx, { createdByTx, interactionTxs: [...new Set([createdByTx, lastModifiedByTx])] });
+  }
+
+  // `GET /storage-program/<address>` of node 1.0.0-rc.35 names neither `createdByTx` nor `interactionTxs`.
+  function getStorageProgramPage(storageAddress) {
+    const tx = storageTxs.get(storageAddress);
+    return tx ? nodeStorageAnswer(tx) : null;
+  }
+
+  // The owner list names neither field either.
+  function getStorageProgramsByOwner({ owner, offset = 0, limit = records.size }) {
+    return [...records.values()].filter(record => record.owner === owner).slice(offset, offset + limit)
+      .map(({ storageAddress }) => nodeSearchRow(getStorageProgramPage(storageAddress)));
   }
 
   function handleNodeCall(message, data) {
@@ -430,6 +442,12 @@ export function createProvenChain({
         return ok([...records.values()]
           .filter(record => record.programName.startsWith(data.query))
           .map(({ programName, storageAddress }) => ({ programName, storageAddress })));
+      case 'getStorageProgram': {
+        const program = getStorageProgram(data?.storageAddress);
+        return program ? ok(program) : undefined;
+      }
+      case 'getStorageProgramsByOwner':
+        return ok(getStorageProgramsByOwner(data));
       case 'getStorageProof': {
         const proof = getStorageProof(data?.storageAddresses);
         return proof ? ok(proof) : err('error');
@@ -470,6 +488,7 @@ export function createProvenChain({
     getTransactionStatus,
     getTxByHash,
     getStorageProgram,
+    getStorageProgramPage,
     handleNodeCall,
     createFetch(fallbackFetch) {
       return async (url, init) => {
@@ -478,7 +497,7 @@ export function createProvenChain({
           const parsedUrl = new URL(url);
           if (parsedUrl.pathname.startsWith('/storage-program/')) {
             const address = decodeURIComponent(parsedUrl.pathname.slice('/storage-program/'.length));
-            const program = getStorageProgram(address);
+            const program = getStorageProgramPage(address);
             if (program) return Response.json(program);
           }
           return fallbackFetch(url, init);

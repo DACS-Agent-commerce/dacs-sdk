@@ -22,7 +22,7 @@ async function proven(w, record) {
   assert.equal(result?.from, 'chain');
   assert.equal(result.receipt.transactionRef.value, w.fixture.signed.hash);
   assert.equal(w.verified.hash, w.fixture.signed.hash);
-  assert.equal(w.requests('getTransactionHistory').length, 0);
+  assert.notEqual(w.requests('getTransactionHistory').length, 0);
 }
 
 test('malformed incoming storage cannot hold a peer CREATE', async t => {
@@ -83,8 +83,8 @@ test('a missing program, missing pointer and failed reads wait, then retry after
   w.programs.set(native.storageAddress, native);
   delete native.createdByTx;
   delete native.interactionTxs;
-  assert.equal(await w.receipt(a), null);
-  assert.deepEqual(w.requests('getTxByHash'), []);
+  await proven(w, a);
+  w.checked.length = 0;
   native.createdByTx = w.fixture.signed.hash;
   native.interactionTxs = [native.createdByTx];
   for (const method of ['searchStoragePrograms', 'getTxByHash']) {

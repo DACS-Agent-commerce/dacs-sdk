@@ -20,7 +20,7 @@ const  OTHER = 'c3'.repeat(32), PAID_BLOCK = 7;
 const FORK = { activationHeight: 0, activated: true, currentHeight: 100 };
 // A listed transaction never runs again under this fork, which version 1.0.0-rc.33 reports beside the other two.
 const listed = (info) => ({ ...info, forks: { ...info.forks, nonceEnforcement: FORK } });
-const node = (version, forks) => ({ ...networkInfo(), nodeVersion: { version }, forks: { ...networkInfo().forks, ...forks } });
+const node = (version, forks) => ({ ...networkInfo(), nodeVersion: { version }, forks: { ...networkInfo().forks, l2psSettlement: FORK, ...forks } });
 const fork = (change) => node('1.0.0-rc.33', { referenceBlockRoom10: FORK, nonceEnforcement: FORK, nonceIntegrity: { ...FORK, ...change } });
 
 // The two-sided service names its rule for the final result, also after a restart.
