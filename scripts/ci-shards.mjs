@@ -1099,6 +1099,7 @@ export const WEIGHTS = {
     "test/approval-saved-profile.test.mjs": 4,
     "test/approval-steps.test.mjs": 8,
     "test/approval-vet-wallet.test.mjs": 1,
+    "test/authority-reader-two-sided-discovery.test.mjs": 1,
     "test/authority-reader-two-sided.test.mjs": 1,
     "test/authority-reader.test.mjs": 1,
     "test/bootstrap-busy.test.mjs": 1,
