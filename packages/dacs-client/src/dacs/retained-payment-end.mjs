@@ -140,6 +140,10 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     const snapshot = current(operation, hash);
     const unchanged = () => current(operation, hash) === snapshot;
     if (!snapshot || !closing || operation.status !== 'payment_uncertain' || !unchanged()) return null;
+    // Before the saved end cancels the order, the address history is read once, on its own deadline. If it lists this hash, in any state,
+    // the order stays held. A page that is missing or cannot be read leaves the saved end valid.
+    const page = await node('getTransactionHistory', { address: coords.from, type: 'all', start: 0, limit: 10 }).catch(() => null);
+    if (Array.isArray(page) && page.some(row => String(row?.hash).replace(/^0x/i, '').toLowerCase() === hash)) return null;
     const signal = AbortSignal.timeout(10_000);
     const observe = () => settleOnAbort(observeTransferReadOnly({ sourceCapability: source, hash, signal }), signal);
     try {
