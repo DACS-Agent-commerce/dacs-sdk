@@ -49,7 +49,7 @@ async function world(t) {
   const seed = randomBytes(32), node = scriptedNode(), authority = createAuthorityFixture(), clock = { now: () => T0 };
   const w = { node, journalPath, onApprove: null, signatures: [], mempool: new Map(), pending: false, crashAfterSigning: false, nonceDown: false, orders: 0 };
   // A node build whose blocks bound how long signed bytes can run, so that the shared proof can end a payment that was never sent.
-  Object.assign(node, { version: '1.0.0-rc.33', room10: true });
+  Object.assign(node, { version: '1.0.0-rc.35', room10: true });
   const payments = (list) => list.filter((tx) => tx.content.type === 'native').map((tx) => tx.hash);
   const { Demos } = await loadNodeDemos(), connectWallet = Demos.prototype.connectWallet;
   let instance, innerSigns = 0, spied = false, open = null, copies = 0;
@@ -201,6 +201,8 @@ const HELD = /^Not cancelled: nothing shows that this payment was never sent\./,
 const APPROVED = /^Approved; the portal is preparing the wallet transaction/;
 // What going on answers for an order the wallet's own store names: no payload, no new number, no new guard and no signature.
 const READ_BACK = { handoff: 'no payload', lane: 'native_payment_already_issued', wallet: 'paid_approval_used' };
+// An approved order beside a payment that the wallet's own records name: the purchase file is an older copy.
+const OLDER_COPY = { handoff: 'unresolved_payment', lane: 'native_payment_lane_held', wallet: 'paid_approval_used' };
 // The Phase 0 answer of an ordinary order whose payment may have been handed out.
 const NAMED = /^This payment is still unresolved\. The wallet remains held\.$/;
 // The same hold, told for an order whose saved payment details are missing.
@@ -297,9 +299,9 @@ for (const [name, mode] of [['(i) signed, not sent', 'signed'], ['(ii) pending',
 
 test('(i) signed, not sent, older database: going on is only read back, also after a restart, and the hold ends once the bytes can never run', async (t) => {
   const p = await reopened(t, 'signed', 'older');
-  assert.deepEqual(await p.goOn(), READ_BACK);
+  assert.deepEqual(await p.goOn(), OLDER_COPY);
   await p.restart();
-  assert.deepEqual(await p.goOn(), READ_BACK);
+  assert.deepEqual(await p.goOn(), OLDER_COPY);
   assert.match((await p.cancel()).message, HELD);
   assert.equal(p.status(), 'payment_uncertain');
   for (const where of SELLERS) assert.equal(await p.buy(where), 'prepare: unresolved_payment');
@@ -331,9 +333,9 @@ for (const where of SELLERS) {
 
 test('(ii) pending, older database: going on is only read back, also after a restart, and the order settles once its payment is included', async (t) => {
   const p = await reopened(t, 'pending', 'older');
-  assert.deepEqual(await p.goOn(), READ_BACK);
+  assert.deepEqual(await p.goOn(), OLDER_COPY);
   await p.restart();
-  assert.deepEqual(await p.goOn(), READ_BACK);
+  assert.deepEqual(await p.goOn(), OLDER_COPY);
   assert.match((await p.cancel()).message, STARTED);
   assert.equal(await p.buy('another seller'), 'prepare: unresolved_payment');
   p.w.land();
@@ -384,7 +386,7 @@ for (const [name, first] of [['going on', (p) => p.goOn()], ['cancelling', (p) =
 
 test('(iii) included, older database: after a refused try and the wallet\'s own readback, cancel holds the paid order (1 signature, 1 send)', async (t) => {
   const p = await reopened(t, 'included', 'older');
-  assert.deepEqual(await p.goOn(), READ_BACK);
+  assert.deepEqual(await p.goOn(), OLDER_COPY);
   await p.readBack();
   assert.deepEqual([(await p.cancel()).cancelled, p.counts()], [false, [1, 1]]);
 });
@@ -394,7 +396,7 @@ test('older database from before the approval: cancel holds the paid order, a ne
   assert.equal(p.status(), 'awaiting_approval');
   assert.match((await p.cancel()).message, DETAILS_LOST);
   assert.equal(p.status(), 'awaiting_approval');
-  assert.equal((await p.w.approve(p.order)).payload, null);
+  await assert.rejects(p.w.approve(p.order), { code: 'unresolved_payment' });
   assert.equal((await p.report()).value.operation.status, 'settled_verified');
   assert.deepEqual(p.counts(), [1, 1]);
 });
@@ -407,7 +409,7 @@ for (const shape of ['older', 'no coordinates']) {
   for (const where of SELLERS) {
     test(`handed out and never signed, database ${shape}: cancel closes the key row and ends the order, then a new purchase at ${where} is the only payment`, async (t) => {
       const p = await reopened(t, 'guarded', shape), [[key, prepared]] = await keyRows(p);
-      assert.equal((await p.goOn()).handoff, 'no payload');
+      assert.equal((await p.goOn()).handoff, shape === 'older' ? 'unresolved_payment' : 'no payload');
       await p.restart();
       assert.equal(await p.buy(where), shape === 'no coordinates' ? 'prepare: unresolved_payment' : 'prepare: unpaid_purchase_account_limit');
       assert.equal((await p.cancel()).cancelled, true);
@@ -433,7 +435,7 @@ test('handed out and never signed, older database: a cancel that stopped after t
   const closed = await keyRows(p);
   await p.w.putBack(before);
   assert.equal(p.status(), 'approved');
-  assert.equal((await p.goOn()).handoff, 'no payload');
+  assert.equal((await p.goOn()).handoff, 'unresolved_payment');
   assert.equal((await p.cancel()).cancelled, true);
   assert.deepEqual([await keyRows(p), p.status(), p.counts()], [closed, 'cancelled', [0, 0]]);
 });
@@ -565,7 +567,7 @@ test('a wallet with many finished earlier payments, two of them without a named 
 test('a damaged wallet row holds the order: nothing is handed out or cancelled', async (t) => {
   const p = await reopened(t, 'included', 'older');
   await p.w.open.journal.put('devnet/payment-key/TEST-damaged', { stage: 'TEST' });
-  assert.equal((await p.goOn()).handoff, 'paid_approval_used');
+  assert.equal((await p.goOn()).handoff, 'unresolved_payment');
   assert.match((await p.cancel()).message, NAMED);
   assert.deepEqual([p.status(), p.counts()], ['approved', [1, 1]]);
 });
@@ -591,7 +593,7 @@ test('the wallet store names only its own order: with key rows, with two journal
 
 for (const mode of ['signed', 'pending', 'included', 'settled']) {
   test(`(iv) coordinates without the handoff event, payment ${mode}: neither a second payment nor a cancelled paid order`, async (t) => {
-    const p = await reopened(t, mode, 'no event'), { status, next } = p.show(), refused = { handoff: 'no payload', lane: 'native_payment_lane_held', wallet: 'paid_approval_used' };
+    const p = await reopened(t, mode, 'no event'), { status, next } = p.show(), refused = { handoff: 'unresolved_payment', lane: 'native_payment_lane_held', wallet: 'paid_approval_used' };
     assert.equal(status, 'approved');
     assert.match(next, APPROVED);
     assert.deepEqual(await p.goOn(), refused);

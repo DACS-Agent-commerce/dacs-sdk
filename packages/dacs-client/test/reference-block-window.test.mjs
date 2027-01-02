@@ -56,15 +56,16 @@ test('lastRunBlock counts from the later of the signed and confirmed reference b
 
 const version = '1.0.0-rc.35', commit = '6efbaae1d337adc89009955b59585dc25bee568a';
 
-test('a payment closed on the clean rc.35 build is read back with the same answer as one closed on rc.33', () => {
-  const closedOn = build => JSON.parse(JSON.stringify({ stage: 'failed', signedTransaction: { content: { type: 'native' } },
-    failure: { blockNumber: 111, nonceFence: 4 }, closing: { build, head: 111, block: { number: 111, hash: 'a'.repeat(64) } } }));
+test('a payment closed on the clean rc.35 build is read back as ended only with its two fork facts', () => {
+  const closedOn = (build, forks) => JSON.parse(JSON.stringify({ stage: 'failed', signedTransaction: { content: { type: 'native' } },
+    failure: { blockNumber: 111, nonceFence: 4 }, closing: { build, head: 111, block: { number: 111, hash: 'a'.repeat(64) }, ...(forks && { forks }) } }));
   const build = closingVersion({ nodeVersion: { version, commit, dirty: false }, forks: room10(true) });
-  for (const [saved, known, unanswered] of [['1.0.0-rc.33', true, true], [build, true, false],
-    [version, false, false], [version + '@' + commit.slice(0, 8), false, false], ['1.0.0-rc.33@' + commit, false, false]]) {
-    const row = closedOn(saved);
-    assert.deepEqual([validClosing(row.closing), closedEnd(row)], known ? [true, { neverExecuted: true }] : [false, null], saved);
-    // The exception for an unanswered confirmation stays with rc.33.
+  const FORKS = { l2psSettlement: 0, referenceBlockRoom10: true };
+  for (const [saved, forks, valid, ended, unanswered] of [[build, FORKS, true, true, true], [build, null, true, false, true], ['1.0.0-rc.33', FORKS, true, true, false],
+    ['1.0.0-rc.33', null, true, false, false], ...[version, version + '@' + commit.slice(0, 8), '1.0.0-rc.33@' + commit].map(name => [name, FORKS, false, false, false])]) {
+    const row = closedOn(saved, forks);
+    assert.deepEqual([validClosing(row.closing), closedEnd(row)], [valid, ended ? { neverExecuted: true } : null], saved);
+    // The exception for an unanswered confirmation holds for the reviewed rc.35 only.
     assert.equal(unansweredClose(row.closing, 111), unanswered, saved);
   }
 });

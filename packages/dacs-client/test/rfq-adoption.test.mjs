@@ -334,7 +334,8 @@ async function beginSession(t, kind) {
     return { claim };
   } };
   const { handlers } = createDelegatedSessionRoutes({ listing: f.listing, store, sessions, internals, capabilityStore, wire: { store: transport, stopped: () => false },
-    publicEndpoint: f.listing.seller.publicEndpoint, hostLease: lease, now: internals.now, maxStartsPerHour: 10 });
+    publicEndpoint: f.listing.seller.publicEndpoint, hostLease: lease, now: internals.now, maxStartsPerHour: 10,
+    context: { orderRefusal: null } }); // as the host on a deployment with a proven window
   const send = (route, body) => handlers['/dacs/v1/sessions/' + route]({ body, rawBody: Buffer.from(canonicalize(body)), signal: new AbortController().signal });
   const begin = challengeScope => {
     const scope = { ...session, contextScopeHash: digest(challengeScope) };
