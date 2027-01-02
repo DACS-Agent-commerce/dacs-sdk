@@ -120,6 +120,7 @@ import { cutText } from '../util/text.mjs';
 import { projectPurchaseResults, publicPurchase } from '../util/public-purchase.mjs';
 import { settleOnAbort } from '../util/http.mjs';
 import { isRecord, OS_INTEGER } from './chain.mjs';
+import { closingForks } from '@kynesyslabs/dacs/substrate';
 import { payloadHash } from './wallet-transactions.mjs';
 import { assertNewText } from '../util/combining.mjs';
 import { hasOrderPayment, savedPlanOf } from './seller-answer-text.mjs';
@@ -588,6 +589,8 @@ export const checksBothSides = protocol => flightReaders.get(protocol)?.checksBo
 
 /** requirePurchasePolicy(protocol) refuses to go on to the payment of a two-sided purchase unless the check this protocol was built with has an approved policy. An object that this package did not build has none to ask. Package-internal. */
 export const requirePurchasePolicy = protocol => { flightReaders.get(protocol)?.requirePolicy(); };
+/** settlementRuleOf(protocol, operation, info, options) says whether the node shows l2psSettlement in force on the signed genesis: 'active', 'missing' (a clear no) or 'unread'. `info` is the answer an earlier step read; without it the node is asked once. An object that this package did not build has no node to ask. Package-internal. */
+export const settlementRuleOf = (protocol, ...args) => flightReaders.get(protocol)?.settlementRule(...args) ?? 'active';
 
 /** registerPlanFlightReader(publicProtocol, internalProtocol) lets the purchase service read `internalProtocol`'s synchronous plan-flight state through the public object. Returns undefined. */
 export function registerPlanFlightReader(publicProtocol, internalProtocol) {
@@ -4123,7 +4126,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
     // read of its journal, with no network read and no write; false with no
     // source.
     nativePaymentTermsCancelled: async (operation, payload) => (usesNativeAgreementPayment(operation) && sourceCapability ? sourceCapability.nativeTransferCancelled(operation.terms.buyer.wallet, payload) : false),
-    refreshUnpaidDomain: operation => sourceCapability ? refreshUnpaidDomain(sourceCapability, walletConfig?.journal, { wallet: operation.terms.buyer.wallet, claimsKey: evidence.claimsKey(operation.terms.buyer.wallet), now: now() }) : Promise.resolve(true),
+    refreshUnpaidDomain: (operation, seen) => sourceCapability ? refreshUnpaidDomain(sourceCapability, walletConfig?.journal, { wallet: operation.terms.buyer.wallet, claimsKey: evidence.claimsKey(operation.terms.buyer.wallet), now: now(), seen }) : Promise.resolve(true),
     // Whether the operator's source refuses this handoff's transfer for a
     // cancelled payment's terms, under the same workflow/lane locks as the
     // cancellations that write its records (devnet-native-transport.mjs
@@ -4432,6 +4435,16 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, pa
   flightReaders.set(purchases, { journal: evidence.journal, provenUnpaid, restart, planRunning, approvalRenewal, continuation, checkedRenewal, closesPayments: closePayment !== null, checksBothSides: vet !== undefined,
     // Without the check the steps refuse with `two_sided_check_off`.
     requirePolicy: () => { if (vet !== undefined) requireApprovedPolicy(vet, true); },
+    settlementRule: async ({ terms: { domain } }, seen, options) => {
+      const reply = seen ? null : await sourceCapability.readRpc('/', { method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] }, options);
+      const info = seen ?? (reply?.result === 200 ? reply.response : null), forks = info?.forks, fork = forks?.l2psSettlement;
+      // Before the signature the height the node names stands for the signed one, which is never lower.
+      const height = Number.isSafeInteger(fork?.currentHeight) ? fork.currentHeight : 0;
+      const other = [sourceCapability.pins.chainIdentity, info?.genesisHash ?? domain?.chainIdentity].some(genesis => genesis !== domain?.chainIdentity);
+      if (!other && closingForks(info, height)) return 'active';
+      return isRecord(forks) && (other || !Object.hasOwn(forks, 'l2psSettlement') || fork?.activated === false
+        || (height > 0 && closingForks(info, Number.MAX_SAFE_INTEGER))) ? 'missing' : 'unread';
+    },
     earlierHandoff: (operation) => (nativePayment && sourceCapability ? readEarlierHandoff(sourceCapability, walletConfig.journal, operation) : null),
     // With a relay reader the signature is made elsewhere, so the key row alone proves nothing.
     closeUncalled: (operation, handedHash) => nativePayment && sourceCapability && signedLane === undefined && closeUncalledPayment(sourceCapability, walletConfig.journal, operation, handedHash) });
