@@ -333,6 +333,9 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     waiting.add(jobId);
     process.stderr.write(`Seller order ${JSON.stringify(jobId)} held: its final unpaid check did not pass. If its saved wire answers or commitment proof are missing, restore them and retry cleanup.\n`);
   }
+  // A retirement fault that a new challenge does not return is still shown to the operator: code and message, one line, once per job. The line shown is the job's first error that was NOT returned to the caller; the entry is cleared when `retireUnpaidOrder` returns true for that job; a failed report is ignored on purpose.
+  const faulted = new Set(), oneLine = (value, max) => (typeof value === 'string' ? value : '').replace(/[^\x20-\x7e]+/g, ' ').slice(0, max);
+  const reportFault = (jobId, error) => { try { if (!faulted.has(jobId)) { process.stderr.write(`Seller order ${oneLine(JSON.stringify(jobId), 128)} cleanup failed and was not returned to the caller: ${oneLine(error?.code, 64) || 'no code'} ${oneLine(error?.message, 200) || 'no message'}\n`); faulted.add(jobId); } } catch { /* reporting never changes the result */ } };
   function transaction(fn, rollback = false) {
     if (!db.inTransaction) flushPending();
     let result;
@@ -615,13 +618,13 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   // Retires every ended order that is due: unpaid orders one by one, then the others together. An order that stays held neither stops nor
   // rolls back another, and a storage error leaves only after every order has had its turn.
   function retireProvenOrders(time, jobId) {
-    const faults = [];
+    const faults = Object.assign([], { jobs: [] });
     if (lineFor !== null && uint(time)) for (const job of unretiredJobs(time, jobId).filter(awaitsFinalCheck)) {
       try {
         // The ended session is an observation of its own: its closure is saved before the order's transaction begins.
         const returned = sessionEnded(job) ? retireUnpaidOrder(job, time) : undefined;
-        if (returned === true) waiting.delete(job); else if (returned === false) reportHeld(job);
-      } catch (error) { reportHeld(job); faults.push(error); }
+        if (returned === true) { waiting.delete(job); faulted.delete(job); } else if (returned === false) reportHeld(job);
+      } catch (error) { reportHeld(job); faults.push(error); faults.jobs.push(job); }
     }
     return faults;
   }
@@ -704,12 +707,10 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   // ledger unchanged, to run inside its issue transaction.
   const challenges = Object.freeze({ ...ledger,
     issue: (request, challengeScopeHash, authorization = NO_DELEGATION, onIssueWithin) => {
-      // The challenge ledger runs its capacity read inside its own transaction.
-      if (lineFor && !db.inTransaction) {
-        const faults = retireProvenOrders(now());
-        if (faults.length) throw faults[0];
-      }
-      return ledger.issue({ jobId: request?.jobId, buyer: request?.buyer }, challengeScopeHash, authorization, onIssueWithin);
+      const faults = lineFor && !db.inTransaction ? retireProvenOrders(now()) : []; // The challenge ledger runs its capacity read inside its own transaction. The first fault is returned only when the ledger refuses for capacity (total or per job); the other faults are then shown on stderr. With any other refusal or a success, all faults are shown on stderr.
+      let returned = 0; try { return ledger.issue({ jobId: request?.jobId, buyer: request?.buyer }, challengeScopeHash, authorization, onIssueWithin); }
+      catch (error) { if (faults.length > 0 && ['context_challenge_capacity', 'peer_context_capacity'].includes(error?.code)) { returned = 1; throw faults[0]; } throw error; }
+      finally { faults.forEach((fault, at) => { if (at >= returned) reportFault(faults.jobs[at], fault); }); }
     } });
   // Profiles retain purchase identity without holding an execution slot.
   const retainedJobs = () => ledgerJobs('jobs');

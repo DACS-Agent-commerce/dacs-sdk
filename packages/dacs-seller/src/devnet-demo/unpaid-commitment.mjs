@@ -206,11 +206,16 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
       if (!transport || !row.unpaidClose?.digest || compacted.has(key) || attempted.has(key)) return;
       const file = async () => {
         attempted.add(key);
-        if (await unpaidDispatchObserved(transport, row, addressForClaim(seller))) {
-          compacted.add(key);
-          return;
+        try {
+          if (await unpaidDispatchObserved(transport, row, addressForClaim(seller))) {
+            compacted.add(key);
+            return;
+          }
+          await review(input, turn, true);
+        } catch (error) {
+          attempted.delete(key);
+          throw error;
         }
-        await review(input, turn, true);
       };
       return turn.afterOrders ? turn.afterOrders(file) : file();
     }
@@ -311,10 +316,11 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
       if (!currentProof(entry)) return;
       if (transport && !compacted.has(key)) {
         const stillCurrent = () => { turn.check(); return currentProof(entry); };
-        if (await compactUnpaidDispatch({ transport, artifacts, key, row, seller,
-          buyer: current.buyer, owner: current.payee, current: stillCurrent }).catch(() => false)) compacted.add(key);
+        const filed = await compactUnpaidDispatch({ transport, artifacts, key, row, seller,
+          buyer: current.buyer, owner: current.payee, current: stillCurrent }).catch(() => false);
         turn.check();
         if (!currentProof(entry)) return;
+        if (filed) compacted.add(key);
       }
       if (returned || !isDeepStrictEqual(allocation, place(jobId))) return;
       const proof = row.unpaidClose.digest;

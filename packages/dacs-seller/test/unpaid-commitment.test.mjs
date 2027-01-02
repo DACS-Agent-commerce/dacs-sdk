@@ -457,6 +457,55 @@ test('a fresh unpaid watcher finds the filed commitment after restart without a 
   assert.equal(watch.ended(job), false);
 });
 
+for (const deferred of [false, true]) for (const point of ['deadline', 'proof']) {
+  test(`returned filing retries two post-compaction ${point} exceptions${deferred ? ' after open orders' : ''}`, async t => {
+    const f = await shop(t), { r, db } = f, job = resumeJob(233);
+    await f.begin(job);
+    const seller = r.world.signer.claim, profile = r.world.driver.wire.binding.profile;
+    const state = new Database(join(r.files.dataDirectory, 'seller', 'seller-state.sqlite'), { readonly: true });
+    const stored = state.prepare('SELECT value FROM seller_jobs WHERE job = ?').get(job);
+    state.close();
+    const session = { ...JSON.parse(stored.value).payload.body.session, settlementBound: false };
+    const admission = JSON.parse(db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(job).record);
+    await proveUnpaid(f, job);
+    assert.equal(jobRows(f, job).retired, 1);
+    f.reads();
+    const journal = openWireRequestJournal(join(r.files.dataDirectory, 'wire-journal'), { clock: r.clock.now });
+    const agent = { durableSessionOf: () => session, holdsRecordedPayment: () => false, retainsPaymentWork: () => false };
+    let reads = 0, failures = 0, afterCompaction = false, callback;
+    const failure = new Error('TEST post-compaction unavailable');
+    const check = () => {
+      if (afterCompaction && failures < 2) { failures++; throw failure; }
+    };
+    const watch = watchUnpaidCommitments({ agent, admissionRecord: () => admission, db, journal, seller, profile,
+      now: r.clock.now, held: () => { if (point === 'proof') check(); return true; } });
+    // First lookup requests review; the compactor's lookup then confirms an already observed dispatch.
+    // Keep that port behavior on each pass to exercise the watcher's own completed marker.
+    const transport = { pins: f.transport.pins, journal: { async get() {
+      reads++;
+      if (reads % 2 === 0) { afterCompaction = true; return { state: 'observed' }; }
+      return null;
+    } } };
+    const turn = { read: fn => fn(), check: () => { if (point === 'deadline') check(); },
+      ...(deferred ? { afterOrders: fn => { callback = fn; } } : {}) };
+    const pass = async () => {
+      callback = undefined;
+      afterCompaction = false;
+      watch.begin();
+      await f.review(watch, job, turn, transport);
+      if (callback) await callback();
+    };
+    await assert.rejects(pass, error => error === failure);
+    await assert.rejects(pass, error => error === failure);
+    assert.equal(reads, 4);
+    await pass();
+    assert.equal(reads, 6);
+    await pass();
+    assert.equal(reads, 6, 'successful filing is not repeated');
+    assert.equal(failures, 2);
+  });
+}
+
 test('a returned order on a different build gets one filing attempt after 16 open reads and no held-place warning', async t => {
   const { commitmentSweep } = await import('../src/devnet-demo/commitment-sweep.mjs');
   const f = await shop(t), { r, db } = f, job = resumeJob(232);
