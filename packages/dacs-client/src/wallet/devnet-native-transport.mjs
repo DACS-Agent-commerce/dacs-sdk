@@ -1968,7 +1968,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const ownRecord=retirement || lostArtifact && Boolean(kept) && (ended || reprove || (RESENDABLE_STAGES.has(r.stage) && triesOf(r)!==null));
         if ((unsent || ended || (ownRecord && status?.state==='unknown')) && laneConflict()) return pending(r);
         // A saved end stays proven. Only a node that contradicts it holds: one that still names bytes that never ran, or no longer names their failed block.
-        if(ended && !verifiedInclusion(status) && (r.failure.usedByFailure===undefined ? status?.state!=='unknown' : !failedInBlock(status))) return pending(r);
+        // A drop that names no block says that a payment did not run, as its saved end does.
+        const droppedEnd=status?.state==='dropped' && status.blockNumber===undefined && endedPayment(r);
+        if(ended && !droppedEnd && !verifiedInclusion(status) && (r.failure.usedByFailure===undefined ? status?.state!=='unknown' : !failedInBlock(status))) return pending(r);
         const provenCreateEnd=() => provenEnd(kept,r.signedTransaction,pinned,r.signedTransaction.content.nonce) &&
           r.closing.block && r.failure.blockNumber===r.closing.block.number && r.failure.usedByFailure===undefined;
         const failedCreate=async(tx) => {
