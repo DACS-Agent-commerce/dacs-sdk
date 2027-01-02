@@ -21,6 +21,7 @@ import { timeoutWindow, type TimeoutProgress } from "./storageWriteTimeout.js";
 import { storageWriteFateBlocks } from "./storageWriteFateBlocks.js";
 import { hasUnexpectedReferenceBlockRoomFork, REFERENCE_BLOCK_ROOM_FORK, reportsForkAt, closingForks } from "./storageWriteForks.js";
 import { legacyLabels } from "./storageWriteLegacyLabels.js";
+import { HEX64, sameAccount, usedAccountNumber } from "./storageWriteNumber.js";
 
 export { rpcEnvelope, sellerWriteDroppedThrough, storageWriteAbsentThrough, storageWriteAccountNonce } from "../internal/demosTransactionStatus.js";
 
@@ -53,9 +54,10 @@ export const EXECUTION_WINDOW_BLOCKS = MAX_REFERENCE_BLOCK_ROOM + 1;
 /** Confirmed blocks required beyond the execution window. */
 export const SAFETY_MARGIN_BLOCKS = 5;
 /** The code of every answer that proves nothing; its cause says what was missing. */
+export { usedAccountNumber, type UsedAccountNumberInput } from "./storageWriteNumber.js";
+
 export const FATE_UNPROVEN = "storage_write_fate_unproven" as const;
 
-const HEX64 = /^[0-9a-f]{64}$/;
 const BODY_FAILED = "failed";
 /** While this fork is active a node drops every hash that already stands in a block before it applies the next one. */
 const CONFIRMED_HASH_FORK = "nonceEnforcement";
@@ -141,30 +143,10 @@ export interface StorageWriteFateProof {
   readonly sameLogicalAddress: false;
 }
 
-export interface UsedAccountNumberInput {
-  readonly hash: string;
-  readonly status: unknown;
-  readonly body: unknown;
-  readonly address: string;
-  readonly nonce: number;
-  readonly pins: StorageWriteFatePins;
-}
-
 const NEVER_EXECUTED: StorageWriteFateProof = Object.freeze({ numberUsedBy: null, sameLogicalAddress: false });
 
 const unproven = (detail: string, cause?: unknown): StorageWriteFateError =>
   new StorageWriteFateError(detail, cause);
-
-const normalizeAccountAddress = (value: unknown): string | null => {
-  if (typeof value !== "string") return null;
-  const hex = value.trim().replace(/^0x/i, "").toLowerCase();
-  return HEX64.test(hex) ? `0x${hex}` : null;
-};
-
-const sameAccount = (left: unknown, right: unknown): boolean => {
-  const normalized = normalizeAccountAddress(left);
-  return normalized !== null && normalized === normalizeAccountAddress(right);
-};
 
 /** Whether the confirmed block `blockNumber` lists `hash`. */
 export function includedInBlock(block: unknown, hash: string, blockNumber: number): boolean {
@@ -174,18 +156,6 @@ export function includedInBlock(block: unknown, hash: string, blockNumber: numbe
     isRecord(block.content) &&
     Array.isArray(block.content.ordered_transactions) &&
     block.content.ordered_transactions.includes(hash);
-}
-
-// Whether `content` steps the account number of `address` by one: exactly one nonce edit, whatever case the node prints the account in.
-function stepsAccountNumber(content: Record<string, unknown>, address: string): boolean {
-  const steps = Array.isArray(content.gcr_edits)
-    ? content.gcr_edits.filter((edit): edit is Record<string, unknown> => isRecord(edit) && edit.type === "nonce")
-    : [];
-  return steps.length === 1 &&
-    steps[0]!.operation === "add" &&
-    steps[0]!.amount === 1 &&
-    steps[0]!.isRollback !== true &&
-    sameAccount(steps[0]!.account, address);
 }
 
 /**
@@ -201,33 +171,6 @@ export function writesSameLogicalAddress(content: unknown, create: StorageWriteF
   return content.to === create.storageAddress ||
     op.programName === create.programName ||
     metadata?.logicalAddress === create.metadata.logicalAddress;
-}
-
-/**
- * Whether the node's `status` and `body` of the transaction `hash` show that it was executed at the account number `nonce` of
- * `address` on the chain of `pins`. Its block must be checked with `includedInBlock`.
- */
-export function usedAccountNumber({
-  hash,
-  status,
-  body,
-  address,
-  nonce,
-  pins,
-}: UsedAccountNumberInput): boolean {
-  if (!isRecord(status) || !isRecord(body) || !isRecord(body.content)) return false;
-  const content = body.content;
-  return status.state === "included" &&
-    isNonNegativeBlockNumber(status.blockNumber) &&
-    body.hash === hash &&
-    body.status === "confirmed" &&
-    body.blockNumber === status.blockNumber &&
-    content.from === address &&
-    content.from_ed25519_address === address &&
-    stepsAccountNumber(content, address) &&
-    storageWriteAccountNonce(content.nonce) === nonce &&
-    (!Object.hasOwn(content, "network") || content.network === pins.network) &&
-    (!Object.hasOwn(content, "chainIdentity") || content.chainIdentity === pins.chainIdentity);
 }
 
 /**
