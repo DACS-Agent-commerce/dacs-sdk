@@ -682,6 +682,8 @@ async function hostRun(args) {
   return { code, signal, stdout, stderr };
 }
 
+// The child starts its seller with onWindowDeployment; this preload serves that start the practice deployment.
+const ORDER_DEPLOYMENT = new URL('../../dacs-seller/test/helpers/order-deployment-register.mjs', import.meta.url).href;
 const SELLER_HOST_CHILD = fileURLToPath(new URL('../../dacs-seller/test/helpers/first-purchase-host-child.mjs', import.meta.url));
 test('real seller host purchase survives SIGKILL after payment reported and finishes delivered once', { timeout: 180_000 }, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-crash-host-seller-')));
@@ -692,7 +694,7 @@ test('real seller host purchase survives SIGKILL after payment reported and fini
   const runHostChild = (spec, seq) => {
     const specFile = join(root, `spec-${seq}.json`);
     writeFileSync(specFile, JSON.stringify(spec));
-    return hostRun([SELLER_HOST_CHILD, specFile]);
+    return hostRun(['--import', ORDER_DEPLOYMENT, SELLER_HOST_CHILD, specFile]);
   };
   const first = await runHostChild({ directories, tape, killAt: 'after-payment-reported', retained: null, job: null }, 1);
   assert.equal(first.signal, 'SIGKILL', `expected SIGKILL, got code=${first.code} signal=${first.signal}: ${first.stderr}`);

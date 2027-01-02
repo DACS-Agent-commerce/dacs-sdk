@@ -202,7 +202,8 @@ test('an ordinary order asks once for ten seconds, with the requests, texts and 
       };
     }
     const provider = createDevnetDemoAgreementContextProvider({ ...w.config, monotonicNow: elapsed });
-    const { value, error, at } = await end(provider.resolveBuyer(w.input(), { writable: () => true }), start + 120_000, () => lateMs === 0);
+    const { value, error, at } = await end(provider.resolveBuyer(w.input(), { writable: () => true }), start + 120_000,
+      () => lateMs === 0 || requests.length === 0); // the real disk before the question takes no time of the clock
     const first = requests.filter(({ method }) => method === 'issueChallenge'), key = first[0].input.idempotencyKey;
     const text = JSON.stringify({ requests, value, error: error && [error.code, error.message], rows: await w.store.entries() }).replaceAll(key, 'TEST-key').replace(/"incarnation":"[^"]*"/g, '"incarnation":"TEST"')
       .replace(/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/g, 'TEST-uuid');

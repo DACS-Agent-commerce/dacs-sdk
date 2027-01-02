@@ -1,5 +1,5 @@
 // Unshipped child of the asked-line purchase test: `node asked-line-host-child.mjs <data directory> [window]`. With `window` it runs on
-// the windowed deployment (asked-line-deployment.mjs), over a node that reports 1.0.0-rc.33 with its fork. It opens the purchase world a
+// the windowed deployment (asked-line-deployment.mjs), over a node that reports 1.0.0-rc.35 with its forks. It opens the purchase world a
 // parent made in that data directory, over the chain the parent keeps beside it, starts a host with the real capability factory, has a
 // first order committed and a second one agreed, and writes both as their buyer holds them to `orders.json` beside the data directory
 // (`{ committed, agreed }`). It then asks for the second order's commitment and kills this process (SIGKILL) as soon as the wallet's

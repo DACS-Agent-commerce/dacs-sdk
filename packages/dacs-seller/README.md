@@ -1228,6 +1228,8 @@ these causes holds:
   records of one more order. `doctor` shows which journal is short.
 - `deployment_record_ending`: the time is past `newOrdersUntil`. For a DEM Listing, `startSellerHost` (and `start`) caps it
   at the deployment record end minus the deadline and 26 h, see [The deployment record's 30 days](#the-deployment-records-30-days).
+- `execution_window_unproven` means the verified deployment lacks a reviewed build with a proven execution window.
+  The seller refuses new challenges and new delegated begins. Stored begins and committed orders can continue.
 - `kit_operation_guard_off`: the operation guard was switched off after the host started.
 
 While one holds, a new purchase is refused `seller_not_ready` (503) and discovery says `ready: false`. Work the host
@@ -3341,6 +3343,9 @@ that it runs the same version. What the buyer says about itself isn't enough. Af
 update to another version, `list` marks an old entry with "made for another version: add it
 again". For an empty list this release prints "Your list is empty. Ordinary purchases do not use
 this list."
+
+Run `buyers add` only after your first Listing is published: before that the seller's store has
+no network mark yet, and `listing publish` is then refused with `seller_not_ready`.
 
 After `remove`, an unpaid purchase of this buyer ends at its next step. A paid one goes on.
 

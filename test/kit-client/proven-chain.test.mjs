@@ -484,13 +484,32 @@ test('only an owner WRITE_STORAGE can update an occupied program', () => {
   assert.deepEqual(chain.getStorageProgram(STORAGE_ADDRESS).data, update.content.data[1].data);
 });
 
+test('only the node message getStorageProgram names the transactions of a program', async () => {
+  const chain = createProvenChain();
+  const tx = makeStorageTx({ hash: '11'.repeat(32) });
+  chain.appendTx(tx);
+  const fetch = chain.createFetch(() => Response.json({}, { status: 404 }));
+  const ask = async (message, data) => (await (await fetch('https://offline.invalid', {
+    body: JSON.stringify({ method: 'nodeCall', params: [{ message, data }] }) })).json()).response;
+  const page = await (await fetch('https://offline.invalid/storage-program/' + STORAGE_ADDRESS, {})).json();
+  const named = await ask('getStorageProgram', { storageAddress: STORAGE_ADDRESS });
+  const { createdByTx, interactionTxs, ...rest } = named;
+  assert.deepEqual([createdByTx, interactionTxs], [tx.hash, [tx.hash]]);
+  assert.deepEqual(page, rest, 'the GET answer is the same program without the two fields');
+  assert.equal(Object.hasOwn(page, 'createdByTx') || Object.hasOwn(page, 'interactionTxs'), false);
+  const [row, ...others] = await ask('getStorageProgramsByOwner', { owner: OWNER, limit: 50, offset: 0 });
+  assert.deepEqual([row.storageAddress, others], [STORAGE_ADDRESS, []]);
+  assert.equal(Object.hasOwn(row, 'createdByTx') || Object.hasOwn(row, 'interactionTxs'), false);
+  assert.deepEqual(await ask('getStorageProgramsByOwner', { owner: OWNER, limit: 50, offset: 1 }), []);
+});
+
 // Part C exercises the transport and Part A verifier separately from the storage gate.
 async function serveHistory(t, chain, editReply = () => {}) {
   const calls = [];
   const server = createServer(async (req, res) => {
     if (req.method === 'GET') {
       calls.push({ message: 'GET' });
-      const storage = chain.getStorageProgram(decodeURIComponent(req.url.split('/').at(-1)));
+      const storage = chain.getStorageProgramPage(decodeURIComponent(req.url.split('/').at(-1)));
       return res.writeHead(storage ? 200 : 404).end(JSON.stringify(storage));
     }
     let body = '';

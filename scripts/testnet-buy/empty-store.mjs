@@ -10,9 +10,11 @@ const PRE_OPERATIONS_TABLES = new Set(['dacs_purchase_network', 'accounts', 'cha
 const PURCHASE_DATA_TABLES = [
   'operations', 'operation_events', 'approvals', 'write_coordinates', 'wallet_nonce_consumptions',
   'directed_vet_rows', 'identity_challenges', 'identity_refusals', 'credential_reads',
-  'credential_passes', 'checked_blocks', 'block_catch_up', 'checked_block_refresh', 'own_list', 'credential_ages',
+  'credential_passes', 'checked_record_starts', 'checked_record_proofs', 'own_list', 'credential_ages',
 ];
-const SCHEMA_TABLES = new Set([...PRE_OPERATIONS_TABLES, ...PURCHASE_DATA_TABLES]);
+// Public chain data of the background block reading. Its rows say nothing about a purchase.
+const CHAIN_DATA_TABLES = ['checked_blocks', 'block_catch_up', 'checked_block_refresh'];
+const SCHEMA_TABLES = new Set([...PRE_OPERATIONS_TABLES, ...PURCHASE_DATA_TABLES, ...CHAIN_DATA_TABLES]);
 const ISSUED_OR_SENT_PREFIXES = ['devnet/native-transfer/', 'devnet/native-wallet/', 'sr2/wallet/', 'sr2/adapter/', 'eb/'];
 
 const refusal = (code, message, options) => Object.assign(new Error(message, options), { code });
@@ -20,7 +22,8 @@ const refusal = (code, message, options) => Object.assign(new Error(message, opt
 /**
  * classifyPurchaseStoreEmptiness(db) returns:
  * - 'no-tables' when no user tables exist or only a schema prefix before `operations` exists,
- * - 'no-operations' when `operations` exists with zero rows and no dependent or unknown tables have rows,
+ * - 'no-operations' when `operations` exists with zero rows, no dependent table has rows and every table is known (rows of
+ *   public chain data do not count),
  * - 'non-empty' when any purchase row, dependent row, unknown table, or non-prefix table set exists.
  * SQLite read errors propagate so an unreadable store is never treated as empty.
  */

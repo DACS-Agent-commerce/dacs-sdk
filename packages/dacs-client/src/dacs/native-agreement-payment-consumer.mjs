@@ -54,6 +54,12 @@ export function nativeAgreementPaymentConfig(value, { walletConfig, sellerSr2Com
   async function assertReady(op) {
     unresolved(op);
     const records = await journal.entries();
+    // An approved order was never handed out, so a wallet payment row with its name means that the purchase file is older. A bare
+    // 'key-called' row comes from a payment without an order; any other row without an order cannot be read.
+    if (op.status === 'approved' && records.some(([key, row]) => key.startsWith('devnet/payment-key/') && (typeof row?.operationId === 'string'
+      ? row.operationId === op.id : row?.stage !== 'key-called' || Object.keys(row).length > 1))) {
+      throw new OperationError('unresolved_payment', 'Do not pay again: the wallet\'s own records name a payment for this order or cannot be read, while the purchase file shows none, so that file looks like an older copy; no payment was handed out, signed or sent now. Put its newest copy back and run buy again, or ask for help.');
+    }
     const writer = claimForAddress(op.terms.buyer.wallet);
     for (const [key, plan] of records) if (key.startsWith('sr2/adapter/') && await holdsLane(plan, writer, journal, sourceCapability)) {
       throw new OperationError('wallet_fenced', `an existing CREATE intent occupies the shared wallet lane; read it back first${soFar(op)}`);

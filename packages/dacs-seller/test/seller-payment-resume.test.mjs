@@ -548,6 +548,35 @@ test('an interrupted authorization keeps the signed CREATE prepared for the next
   }
 });
 
+// The wallet's gate names a route check that ran out of time like every other timeout before a send.
+test('after a timeout at the gate the seller sends the same signed CREATE once, and only while its order is open', async (t) => {
+  for (const open of [true, false]) {
+    const w = approvingWallet(t), input = w.input(), journal = w.open();
+    t.after(() => journal.close());
+    const saved = () => {
+      const db = new DatabaseSync(w.path, { readonly: true });
+      try { return db.prepare('SELECT tx_hash, signed_transaction FROM deliverable_creates WHERE logical_address = ?').all(input.logicalAddress); } finally { db.close(); }
+    };
+    let approved = false;
+    Object.assign(w.grant, { send: 'open', atSendApproval: () => { approved = true; } });
+    await assert.rejects(delegated(journal, input, { authorize: () => {
+      if (approved) throw Object.assign(new Error('the effect pass deadline passed'), { code: 'tp1_authority_timeout' });
+      return true;
+    } }), { code: 'wallet_not_authorized' });
+    const rows = saved(), txHash = rows[0].tx_hash, scope = await scopeOf(journal, input);
+    assert.deepEqual([journal.withheldMarkerOf(input), scope.hash, w.calls], ['prepared', txHash, { sign: 1, broadcast: 0 }]);
+    const next = delegated(journal, input, { scope, resume: true, authorize: () => open });
+    if (open) assert.deepEqual(await next, { status: 'rebroadcast', txHash });
+    else await assert.rejects(next, { code: 'wallet_not_authorized' });
+    assert.deepEqual(w.calls, { sign: 1, broadcast: open ? 1 : 0 });
+    assert.deepEqual(saved(), rows, 'the signed bytes stay as they were');
+    if (open) {
+      await Promise.allSettled([delegated(journal, input, { scope, resume: true })]);
+      assert.deepEqual(w.calls, { sign: 1, broadcast: 1 }, 'a second request sends nothing');
+    }
+  }
+});
+
 test('authorization requires a synchronous true answer before sending', async (t) => {
   const busy = Object.assign(new Error('waiting'), { code: 'SQLITE_BUSY' });
   for (const answer of [() => false, () => busy, () => Promise.resolve(true), () => { throw true; },

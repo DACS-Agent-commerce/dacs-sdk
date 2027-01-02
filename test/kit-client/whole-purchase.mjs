@@ -30,6 +30,8 @@ const signedVet = process.argv[3] === 'signed-vet';
 const pendingResult = process.argv[3] === 'pending-payment-result';
 
 if (mode === 'counterparty') register('./whole-purchase-mode.mjs', import.meta.url);
+// A two-sided buyer pays only on the reviewed node build. Its deployment is loaded before the seller's modules.
+const { windowDeployment } = mode === 'counterparty' ? await import('../../packages/dacs-seller/test/helpers/asked-line-deployment.mjs') : {};
 // Use the private transport of testnet-buy-network-purchase with the TP-1 fixture node.
 // With network supplied no directory is registered for the revocation stub.
 // The factory observers forward to the real seller and record its start.
@@ -210,7 +212,8 @@ async function purchase(t) {
   const world = await step('seller start', async () => {
     assert.equal(KIT_TP1_VET_MODE, mode === 'counterparty' ? mode : 'tp1-g3-orchestrator');
     // The complete two-sided purchase needs final records, so its simulated blocks commit their results.
-    const network = await paidNetwork(t, { early, commitResults: signedVet || pendingResult || (twoSided && process.argv[3] === undefined), sellerDomains: links?.domains });
+    const network = await paidNetwork(t, { early, commitResults: signedVet || pendingResult || (twoSided && process.argv[3] === undefined), sellerDomains: links?.domains,
+      deployment: windowDeployment?.(t) });
     if (links && twoSided) network.config.ownCredentials = links.chosen;
     if (twoSided) Object.assign(network.config, simulatedClockBounds);
     if (dated) network.domainProof = (await import('./dated-domain.mjs')).domainProof;
@@ -324,6 +327,8 @@ async function purchase(t) {
     try { createOwnListStore({ db }).add(claimForAddress(address), Date.now()); }
     finally { db.close(); }
   }
+  const ownList = scenario?.startsWith('list-') && await import('./whole-purchase-own-list.mjs');
+  const list = ownList && ownList.sellerList(world, (await import('../../packages/dacs-client/src/signatures.mjs')).claimForAddress(address));
   const openSession = async () => {
     const begin = await service.agreementBeginRequest({ ...auth, address });
     await service.agreementBeginAccept({ ...auth, buyerProofSignature: await sign(begin.message) });
@@ -340,6 +345,14 @@ async function purchase(t) {
     assert.equal(world.sellerCalls.at(-1).status, 403);
     return;
   }
+  const beforeOpening = ownList && ownList.BEFORE_OPENING[scenario];
+  if (beforeOpening) return step('the list refuses the opening', async () => {
+    list[beforeOpening]();
+    await assert.rejects(openSession());
+    // An unreadable list is no decision about this buyer: the order is held, not closed.
+    if (scenario === 'list-unreadable') assert.equal(world.sellerCalls.at(-1).status, 503);
+    ownList.assertNothingPaid(world, assertNotWritten);
+  }, { stopId: '12' });
   let presentationSignature = await step('session', openSession, { stopId: '17' });
   if (dated) {
     const { checkDomain } = await import('./dated-domain.mjs');
@@ -459,6 +472,16 @@ async function purchase(t) {
     checkWritten?.();
   }, { stopId: twoSided ? '22' : null });
   if (signedVet) return;
+  if (scenario === 'list-removed') return step('a buyer removed before the payment', async () => {
+    list.remove();
+    await assert.rejects(async () => {
+      const { request } = await service.agreementPlan({ ...auth, signature: presentationSignature });
+      const { operation } = await service.agreementSubmit({ ...auth, agreementSignature: await sign(request.agreementMessage),
+        anchorSignature: request.anchorMessage == null ? null : await sign(request.anchorMessage) });
+      if (operation.status === 'agreement_pending') throw new Error('the seller holds the order');
+    });
+    ownList.assertNothingPaid(world, assertNotWritten);
+  }, { stopId: '12' });
   const plan = await step('plan', async () => {
     const { request, operation } = await service.agreementPlan({ ...auth, signature: presentationSignature });
     assert.equal(operation.state.protocol.stage, 'agreement-signing');
@@ -560,6 +583,12 @@ async function purchase(t) {
       assertNotWritten(world, ['SettlementEvidence', 'Deliverable']);
       world.node.intercept = prior;
     });
+  }
+  if (scenario === 'list-removed-paid' || scenario === 'list-removed-unreported') {
+    await step('a buyer removed after the payment', () => ownList.removeAfterPayment({ world, service, auth, txHash, list,
+      reported: scenario === 'list-removed-paid', assertNotWritten }), { stopId: '12' });
+    // Without a recorded payment the order waits for the operator, and the same payment is then delivered once.
+    if (scenario === 'list-removed-unreported') list.add();
   }
   if (restartPayment && !killed) {
     await step('resume verified payment twice', () => restartCase.recoverPayment({
@@ -679,6 +708,20 @@ async function purchase(t) {
     assert.ok(next.state.protocol.contextAcceptance == null);
     assert.deepEqual([world.prompts.length, world.signedTransactions.length, world.node.broadcasts.length], before);
   });
+  if (ownList) await step('the node was not asked who the buyer is', async () => {
+    assert.equal(ownList.enrollmentQuestions(world), 0);
+    if (scenario !== 'list-added-again') return;
+    const following = { ...world.selection(buyer), walletAddress: address, idempotencyKey: 'TEST-after-list' };
+    const { operation: next } = await service.prepare(following);
+    Object.assign(auth, { operationId: next.id, token: buyer.handoffTokenFor(next.id) });
+    list.remove();
+    await assert.rejects(openSession());
+    list.add();
+    // A two-sided seller spaces its starts (seller-start-share.mjs).
+    world.clock.advance(1_125_000);
+    await openSession();
+    assert.equal(ownList.enrollmentQuestions(world), 0);
+  }, { stopId: '12' });
   if (!twoSided) {
     const chain = world.node.provenChain;
     process.send({ history: { executions: [...world.node.applied.keys()].map(chain.blockOf), head: chain.head } });

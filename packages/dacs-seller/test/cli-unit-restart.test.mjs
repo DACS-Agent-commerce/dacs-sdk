@@ -139,7 +139,7 @@ test('the shipped unit\'s start line takes over a killed holder\'s directory wit
   const qualificationUrl = checkFixtureRecord({ app, fixtureRecord, node });
   const startWork = join(work, 'world', 'start');
   mkdirSync(startWork, { mode: PRIVATE_DIRECTORY_MODE });
-  const loader = cliFixtureLoader({ app, work: startWork, allowedPorts: [Number(new URL(node.rpcUrl).port)], nodeCa: node.caFile, fixtureRecord });
+  const loader = cliFixtureLoader({ app, work: startWork, allowedPorts: [Number(new URL(node.rpcUrl).port)], nodeCa: node.caFile, fixtureRecord, windowDeployment: true });
   const launch = async () => {
     await rewriteBeforeStart({ dataDirectory, loader });
     return launchUnitStart({ app, work: startWork, dataDirectory, loader });
@@ -218,7 +218,7 @@ async function startPurchaseWorld(t) {
   // The seller starts from the packed unit's start line.
   const startWork = join(work, 'world', 'start');
   mkdirSync(startWork, { mode: PRIVATE_DIRECTORY_MODE });
-  const loader = cliFixtureLoader({ app, work: startWork, allowedPorts: [nodePort], nodeCa: node.caFile, fixtureRecord, sellerClockFile: join(startWork, SELLER_CLOCK_FILE),
+  const loader = cliFixtureLoader({ app, work: startWork, allowedPorts: [nodePort], nodeCa: node.caFile, fixtureRecord, windowDeployment: true, sellerClockFile: join(startWork, SELLER_CLOCK_FILE),
     wholeSecondClock: true });
   const launch = async () => {
     await rewriteBeforeStart({ dataDirectory, loader });

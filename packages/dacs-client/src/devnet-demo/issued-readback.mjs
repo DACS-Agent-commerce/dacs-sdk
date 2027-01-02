@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { windowVersion } from '@kynesyslabs/dacs/substrate';
+import { savedWindowBuild } from '@kynesyslabs/dacs/substrate';
 import { canonicalize, contentHash, decodeDemosCommittedInclusion, sha256Hex } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { journalDomains } from '../wallet/journal-identity.mjs';
@@ -37,7 +37,7 @@ export const CLOSE_REQUIRED = 'close-required';
 // can record a consumed nonce and a null closing block. Reuse requires the window.
 async function earlierEnd(source, row, nonce) {
   const { signedTransaction: tx, failure, closing } = row, c = tx.content;
-  if (!windowVersion(closing?.build) || !failure || failure.supersededByHash !== undefined
+  if (!savedWindowBuild(closing?.build) || !failure || failure.supersededByHash !== undefined
     || c.nonce < 1 || c.nonce > nonce || (c.nonce === nonce && failure.usedByFailure === true) || row.nonce !== c.nonce
     || row.receipt || sha256Hex(JSON.stringify(c)) !== tx.hash) return false;
   if (Object.hasOwn(failure, 'withheld') || Object.hasOwn(failure, 'unsent')) {
@@ -717,7 +717,6 @@ export async function readBackOtherSigned(sourceCapability, operation, coordinat
     const { type, from, nonce } = transaction.content;
     if (hash === reportedTxHash || type !== 'native' || from !== address || nodeProjectedNonce(nonce) !== expectedNonce) continue;
     const proven = async () => provenEnd(await journal.get(INTENT_PREFIX + hash), transaction, pins, expectedNonce);
-    if (await proven()) continue;
     const result = await sourceCapability.binding({ phase: 'readback', address, hash }).catch(error => {
       // Without an intent for this signature, the lookup could start closing the reported payment alone.
       if (paysHandoff(transaction.content, coordinates)) throw error;
@@ -727,7 +726,7 @@ export async function readBackOtherSigned(sourceCapability, operation, coordinat
     if (result?.disposition === 'included' && result.receipt?.hash === hash && paysHandoff(transaction.content, coordinates)) {
       await sourceCapability.binding({ phase: 'readback', address, hash: reportedTxHash });
     }
-    ended = await proven() && ended;
+    ended = result?.neverExecuted === true && result.resolved === true && result.hash === hash && await proven() && ended;
   }
   return ended;
 }

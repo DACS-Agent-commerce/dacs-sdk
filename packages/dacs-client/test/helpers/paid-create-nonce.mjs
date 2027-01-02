@@ -16,7 +16,7 @@ class WalletError extends Error {
 // The provider takes its wallet lock after request entry. Its gate saves the row and
 // rechecks the content before calling the key. The counting key returns no signed bytes.
 export async function approvedWrite(journal, { transportJournal = journal, name = 'second', from = buyer, nonce = 1, scoped = false, native = false,
-  beforeLock, afterSave, onKey, afterKey, beforeSend, save, send, now = 0 } = {}) {
+  beforeLock, afterSave, onKey, afterKey, beforeSend, save, send, onRead, now = 0 } = {}) {
   const store = scoped ? createWalletLaneView({ journal }) : journal;
   const to = native ? '0x' + '3'.repeat(64) : 'stor-' + createHash('sha256').update(`${from}:${name}:${nonce}:`).digest('hex').slice(0, 40);
   const content = { ...pins, from, to, nonce, data: ['storageProgram', { operation: 'CREATE_STORAGE_PROGRAM', storageAddress: to, programName: name, metadata: { logicalAddress: name } }], type: native ? 'native' : 'storageProgram', amount: '1', reference_block: 1,
@@ -28,7 +28,7 @@ export async function approvedWrite(journal, { transportJournal = journal, name 
     EmbeddedWalletError: WalletError, clock: { now: () => now }, feeCeilingOs, journal: store,
     session: { getPublicAccount: () => ({ address: from }) },
     transport: { pins, journal: transportJournal, inspectWalletNonceLane: async () => null, observeBinding: async () => ({}),
-      readRpc: async (_path, body) => ({ result: 200, response: answers[body.params[0].message] }) },
+      readRpc: async (_path, body) => { onRead?.(body.params[0]); return { result: 200, response: answers[body.params[0].message] }; } },
     projectPaidWrite: async () => ({ callback, signedContent: content }),
   });
   const signing = approval.paidSigning;

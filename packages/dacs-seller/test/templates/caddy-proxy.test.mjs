@@ -207,7 +207,8 @@ test('the pinned Caddy binary running the shipped Caddyfile, with only its enume
   const nodePort = Number(new URL(node.rpcUrl).port);
   const startWork = join(work, 'start');
   mkdirSync(startWork, { mode: 0o700 });
-  const startLoader = cliFixtureLoader({ app, work: startWork, allowedPorts: [nodePort], nodeCa: node.caFile, fixtureRecord });
+  // The record names the one reviewed build, whose window is not proven, so readiness needs the practice deployment.
+  const startLoader = cliFixtureLoader({ app, work: startWork, allowedPorts: [nodePort], nodeCa: node.caFile, fixtureRecord, windowDeployment: true });
   const started = await launchUnitStart({ app, work: startWork, dataDirectory: world.dataDirectory, loader: startLoader });
   defer(() => started.stop());
   assert.equal(started.url, `http://127.0.0.1:${listenerPort}`, started.output().stderr);

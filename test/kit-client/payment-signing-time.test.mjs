@@ -128,7 +128,7 @@ test('payment signing refuses at or past the saved payment time between prompt a
 function advancePaymentBlocks(node, { hash, content }) {
   const prior = node.intercept, reference = content.reference_block;
   assert.ok(Number.isSafeInteger(reference));
-  node.version = '1.0.0-rc.33';
+  node.version = '1.0.0-rc.35';
   node.room10 = true;
   node.intercept = async (row) => {
     const { message, data } = row.body?.params?.[0] ?? {};
@@ -179,7 +179,7 @@ async function checkExpiredLease(t, world, buyer) {
   const first = await buyer.service.cancel({ accountId, operationId });
   assert.equal(first.cancelled, false);
   const number = called.referenceBlock + EXECUTION_WINDOW_BLOCKS;
-  const closing = { build: '1.0.0-rc.33', block: { number, hash: world.node.blockHash(number) } };
+  const closing = { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', block: { number, hash: world.node.blockHash(number) } };
   const marked = { ...called, closing };
   await assertHeld(buyer, 'payment_uncertain', marked);
   await assert.rejects(buyer.service.prepare({ ...world.selection(buyer), idempotencyKey: 'TEST-after-expired-lease' }),
@@ -212,7 +212,7 @@ async function checkExpiredLease(t, world, buyer) {
   const final = await reopened.service.cancel({ accountId, operationId });
   assert.equal(final.cancelled, true);
   assert.equal(readStatus(world.options.stateDir, operationId).status, 'cancelled');
-  assert.deepEqual(await keyRow(), { ...called, closing: { ...closing, proof: { numberUsedBy: null, sameLogicalAddress: false } } });
+  assert.deepEqual(await keyRow(), { ...called, closing: { ...closing, proof: { numberUsedBy: null, sameLogicalAddress: false }, forks: { l2psSettlement: 0, referenceBlockRoom10: true } } });
   unsent();
 }
 

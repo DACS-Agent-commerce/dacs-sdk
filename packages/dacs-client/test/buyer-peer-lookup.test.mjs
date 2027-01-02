@@ -144,6 +144,38 @@ test('the seller record of a two-sided order', async t => {
     await goesOn(next);
     assert.equal(c.asked.includes('getTransactionHistory'), false);
   });
+  await step('a program without both provenance fields in a busy seller history: the search ends after the page of its first write', async () => {
+    const ports = order.open(), answer = nodeTransactionAnswer(order.tx), signedAt = Number(order.tx.content.timestamp);
+    const own = (n, timestamp, to = 'stor-' + hashOf(n).slice(0, 40), operation = 'CREATE_STORAGE_PROGRAM') => row(n, { from: seller, to, timestamp: String(timestamp),
+      data: ['storageProgram', { operation, storageAddress: to }] });
+    const rows = (count, at) => Array.from({ length: count }, (_, n) => own(3000 + n, at(n)));
+    const older = rows(2100, n => signedAt - 1 - n), newer = rows(2100, n => LATER + n);
+    c.names = tx => tx.hash === order.tx.hash ? { createdByTx: undefined, interactionTxs: undefined } : {};
+    const pages = () => c.asked.filter(asked => asked === 'getTransactionHistory').length;
+    c.history = [answer, ...older];
+    c.asked.length = 0;
+    await found(order, ports);
+    assert.equal(pages(), 1);
+    c.history = [answer, ...newer];
+    await found(order, ports);
+    // Not one write alone on the page of the first write, or not the CREATE: no page after it is read.
+    const write = own(1, LATER * 2, order.tx.content.to, 'WRITE_STORAGE');
+    for (const history of [[write, answer], [write, ...newer, answer]]) {
+      c.history = history;
+      c.asked.length = 0;
+      await waits(order, ports);
+      assert.equal(pages(), 1);
+    }
+    c.history = [own(2, LATER), answer];
+    c.history[0].status = 'pending';
+    await waits(order, ports);
+    c.history = older;
+    c.asked.length = 0;
+    await waits(order, ports);
+    assert.equal(c.asked.includes('getTxByHash'), false, 'without a write there is no transaction to ask for');
+    c.history = [answer];
+    await goesOn(order, ports);
+  });
   await step('a program that names its creating transaction wrongly: the order waits and goes on once it does', async () => {
     const ports = order.open();
     for (const names of [{ createdByTx: undefined }, { interactionTxs: undefined, createdByTx: null }, { createdByTx: null }, { createdByTx: 'x' }]) {

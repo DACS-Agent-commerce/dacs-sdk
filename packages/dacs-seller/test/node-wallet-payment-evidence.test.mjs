@@ -601,7 +601,7 @@ test('seller wallet ends a write that never ran on a node build with an executio
   const { nodeBroadcastAnswer } = await import('../../../test/helpers/node-transaction-answer.mjs');
   let head = 100;
   const blockHash = n => createHash('sha256').update(`TEST-window-block-${n}`).digest('hex');
-  const node = Object.assign(replayNode(), { version: '1.0.0-rc.33', room10: true });
+  const node = Object.assign(replayNode(), { version: '1.0.0-rc.35', room10: true });
   const notFound = (response, extra) => jsonResponse({ result: 404, response, require_reply: false, extra: { reason: 'not_found', ...extra } });
   // The node takes every write and never puts one in a block; it names the height it searched, and links each block to the one before.
   node.reply = row => {

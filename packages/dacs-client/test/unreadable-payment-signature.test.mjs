@@ -29,7 +29,7 @@ test('an unreadable held signature leaves the reported payment lane and intent u
   for (const row of before) assert.deepEqual([row.hash, row.stage, row.closing], [sent.hash, 'broadcast-answered', undefined]);
   assert.equal(await intent(held.hash), undefined);
 
-  const chain = createReferenceBlockNode({ address: sent.address, signHex: w.wallet.signHex, notFoundMode: '404' });
+  const chain = createReferenceBlockNode({ reviewed: true, address: sent.address, signHex: w.wallet.signHex, notFoundMode: '404' });
   chain.number = 1;
   chain.later(11);
   let unreadable = true, attempted = false;

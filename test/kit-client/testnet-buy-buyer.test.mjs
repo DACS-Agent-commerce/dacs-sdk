@@ -1266,6 +1266,31 @@ test('an empty purchase store is refused without modifying the wallet journal wh
   cleanState.close();
 });
 
+test('a store with only chain blocks opens as new, and beside a wallet journal with a signed transaction it is refused', async (t) => {
+  const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
+  const policy = validatePurchasePolicy({ ...POLICY_CONFIG });
+  for (const signed of [false, true]) {
+    const dir = await stateRoot(t), file = join(dir, 'purchases.sqlite');
+    await fs.writeFile(join(dir, 'handoff-secret'), 'ab'.repeat(32), { mode: 0o600 });
+    (await openBuyerState({ stateDir: dir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH })).close();
+    const db = new DatabaseSync(file);
+    db.exec(`CREATE TABLE checked_blocks (genesis_hash TEXT PRIMARY KEY, height INTEGER NOT NULL, hash TEXT NOT NULL, checked_at INTEGER NOT NULL);
+      INSERT INTO checked_blocks VALUES ('genesis', 1, 'hash', 1)`);
+    db.close();
+    const journal = openDurableWalletJournal({ path: join(dir, 'wallet-journal.sqlite'), mode: 'create' });
+    if (signed) await journal.put('devnet/signer-reservation/["testnet","c","a"]', { active: { signed: { hash: 'cc'.repeat(32) } }, floor: 1 });
+    await journal.close();
+    const open = openBuyerState({ stateDir: dir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH });
+    if (signed) {
+      await assert.rejects(open, (error) => error?.code === 'wallet_journal_not_empty' && /payment may already have been sent/i.test(error.message));
+    } else {
+      const state = await open;
+      assert.equal(state.emptyPurchase, true);
+      state.close();
+    }
+  }
+});
+
 test('the composed buyer refuses a transfer without handoff time before reading the approval', async (t) => {
   const world = await composedBuyer(t), before = signedOrSent(world.node), request = paidTransfer(world);
   const refused = async () => {

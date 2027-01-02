@@ -214,6 +214,7 @@ const repoUrl = ${JSON.stringify(repoUrl)};
 await import(repoUrl + 'test/wire/privateProfile.mjs');
 register(baseUrl + 'whole-purchase-mode.mjs', baseUrl);
 register(baseUrl + 'seller-release-fixture.mjs', baseUrl, { data: { omit: 'complete', early: true, declareProfile: true } });
+const { windowDeployment } = await import(repoUrl + 'packages/dacs-seller/test/helpers/asked-line-deployment.mjs');
 const { installFactoryStandIns } = await import(repoUrl + 'packages/dacs-seller/test/helpers/cli-start-factory-stand-ins.mjs');
 installFactoryStandIns();
 register(baseUrl + 'testnet-buy-https-loader.mjs', baseUrl, { data: { url: repoUrl + 'packages/dacs-client/src/dacs/seller-https-connector.mjs' } });
@@ -251,7 +252,7 @@ const fakeT = {
 let opened;
 try {
   keepFixtureFd(fakeT);
-  const network = await paidNetwork(fakeT, { early: true, commitResults: true });
+  const network = await paidNetwork(fakeT, { early: true, commitResults: true, deployment: windowDeployment(fakeT) });
   Object.assign(network.config, simulatedClockBounds);
   const world = await createPaidWorld(fakeT, { seams: {}, network });
   sharePurchaseClock(fakeT, world);

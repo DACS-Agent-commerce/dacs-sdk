@@ -56,7 +56,7 @@ async function refusal(t, cut = null, answer = 'declined', deployment = null) {
       }
     },
     onInnerSign({ inTransaction }) { if (inTransaction) keys++; } });
-  if (deployment) Object.assign(w.node, { version: '1.0.0-rc.33', room10: true });
+  if (deployment) Object.assign(w.node, { version: '1.0.0-rc.35', room10: true });
   let running = await w.start();
   const jobId = running.buyer.newJobId(), ledger = join(w.dataDirectory, 'seller-approvals.jsonl');
   const { store, state } = admissionState(w, jobId);

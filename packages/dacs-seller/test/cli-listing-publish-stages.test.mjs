@@ -1120,7 +1120,7 @@ export default function produce({ agreement }) {
 test('when a Listing was not sent and the wallet is free a new listingId publishes; when a withheld broadcast\'s later confirmation fails, the command says the wallet stays held and a new listingId is refused', async (t) => {
   // Case 1: after a first-run confirmation-unknown the chain proves the unsent write over, so the wallet is free and a new listingId publishes.
   const free = await commandWorld(t, { deployment: windowDeployment(t) });
-  Object.assign(free.node, { version: '1.0.0-rc.33', room10: true });
+  Object.assign(free.node, { version: '1.0.0-rc.35', room10: true });
   losingNode(free, { next: 'lands' });
   const { reply } = free.node;
   free.node.reply = (row) => { if (row.body?.params[0].extra === 'confirmTx') throw new Error('TEST confirm lost'); return reply(row); };

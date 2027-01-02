@@ -11,7 +11,7 @@ import { assertHeld, assertReleased, block, BLOCK, envelope, keepSentPayment, LA
 // A seller's own CREATE that the node took and forgot, and a node that shows another transaction at its number.
 async function lostCreate(t) {
   const c = await boundedCreateWorld(t), tx = await sentCreate(c);
-  return { c, tx, node: usedNumber(c) };
+  return { c, tx, node: usedNumber(c, { named: true }) };
 }
 
 // Each change of the other transaction's content is signed again, with its true hash. A content that no wallet signs is signed in the
@@ -67,15 +67,15 @@ const MISSING = {
 test('whatever the node shows at its number, each missing part of its own proof holds the write', async (t) => {
   const { c, tx } = await lostCreate(t), op = tx.content.data[1];
   for (const [name, change] of Object.entries(OTHERS)) {
-    const node = usedNumber(c);
+    const node = usedNumber(c, { named: true });
     change(node, op);
     await assertHeld(c, tx, node.hash, name);
   }
   // The closing block is saved once the last block that can run the write is confirmed.
-  const closed = usedNumber(c);
+  const closed = usedNumber(c, { named: true });
   closed.head = LAST_RUN;
   assert.equal((await prove(c, tx, closed.hash)).disposition, 'pending');
-  const before = await rowsOf(c, tx), complete = () => Object.assign(usedNumber(c), { head: PROVEN });
+  const before = await rowsOf(c, tx), complete = () => Object.assign(usedNumber(c, { named: true }), { head: PROVEN });
   for (const row of before) assert.deepEqual([row.stage, row.closing.block.number], ['broadcast-accepted', LAST_RUN]);
   for (const [name, [change, code]] of Object.entries(MISSING)) {
     const node = complete();
@@ -133,12 +133,12 @@ test('every block of the lost write is read, then the write itself, then the las
   // The write shows up in the pool once its last block has been read.
   node.asked = (name) => { if (name === `block ${PROVEN}`) node.ownStatus = envelope(200, { state: 'pending' }, ''); };
   assert.equal((await prove(c, tx, node.hash)).disposition, 'pending');
-  const again = Object.assign(usedNumber(c), { head: PROVEN });
+  const again = Object.assign(usedNumber(c, { named: true }), { head: PROVEN });
   assert.deepEqual(await prove(c, tx, again.hash), released(tx));
   const blocks = Array.from({ length: PROVEN - REFERENCE + 1 }, (_, index) => `block ${REFERENCE + index}`);
   const from = again.requests.indexOf(blocks[0]);
-  assert.deepEqual(again.requests.slice(from), [...blocks, 'status own', 'body own', 'head', 'network', 'history', 'identity']);
-  for (const name of ['status other', 'body other', 'number']) assert.equal(again.requests.includes(name), false, name);
+  assert.deepEqual(again.requests.slice(from), [...blocks, 'status own', 'body own', 'head', 'history', 'number', 'status other', 'body other', `block ${BLOCK}`, 'network', 'identity']);
+  assert.deepEqual(again.requests.filter(name => ['status other', 'body other', 'number'].includes(name)), ['number', 'status other', 'body other']);
 });
 
 test('a history naming the closed CREATE keeps both rows held across reopening the wallet', async t => {
@@ -164,7 +164,7 @@ test('a history naming the closed CREATE keeps both rows held across reopening t
     assert.equal(sign.mock.callCount(), 0);
     assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
   }
-  node.history = envelope(200, [], null);
+  node.history = undefined; // as the node answers by default: only the other transaction
   assert.deepEqual(await prove(c, tx, other), released(tx));
   for (const row of await rowsOf(c, tx)) assert.deepEqual([row.stage, row.failure], ['failed', OVER]);
   assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
@@ -224,7 +224,7 @@ test('payment evidence and other storage kinds are not released', async (t) => {
     const c = await boundedCreateWorld(t), tx = await c.world.makeCreate(JOB_IDS[0], NUMBER);
     change(tx.content.data[1]);
     await c.world.retain(tx, 'broadcast-accepted', tries === undefined ? {} : { tries });
-    const node = usedNumber(c), before = await rowsOf(c, tx);
+    const node = usedNumber(c, { named: true }), before = await rowsOf(c, tx);
     await assert.rejects(prove(c, tx, node.hash), { code: 'invalid_params' }, name);
     assert.deepEqual([await rowsOf(c, tx), node.requests], [before, []], `${name}: nothing is read or changed`);
   }
@@ -235,7 +235,7 @@ async function retainedPayment(t) {
   const c = await boundedCreateWorld(t), { address } = c.world.wallet;
   const tx = signedTransaction({ ...nativePaymentContent({ from: address, to: STRANGER, amount: '2', nonce: NUMBER, timestamp: NOW }), reference_block: REFERENCE }, c.world.wallet.signHex);
   await keepSentPayment(c, tx);
-  return { c, tx, node: usedNumber(c) };
+  return { c, tx, node: usedNumber(c, { named: true }) };
 }
 test('a dropped buyer payment ends only with a searched 404 and the full signed window', async t => {
   const { c, tx, node } = await retainedPayment(t);
@@ -300,7 +300,7 @@ test('a payment changing during the dropped proof stays on both rows through the
   }
 });
 
-test('the payment proof reads the payment itself and its blocks, and neither the other transaction nor the account number', async (t) => {
+test('the payment proof reads the payment itself, its blocks, the account number and the other transaction that used it', async (t) => {
   const { c, tx, node } = await retainedPayment(t);
   Object.assign(node, { number: 0 });
   delete node.content.gcr_edits;
@@ -315,14 +315,23 @@ test('the payment proof reads the payment itself and its blocks, and neither the
 
   const alternate = await retainedPayment(t);
   for (const change of [(other) => { other.number = 0; }, (other) => { other.ownStatus = envelope(200, { state: 'pending' }, ''); }]) {
-    const other = usedNumber(alternate.c);
+    const other = usedNumber(alternate.c, { named: true });
     other.content.from = STRANGER;
     change(other);
     await assertHeld(alternate.c, alternate.tx, other.hash, 'another signing key');
   }
-  const other = usedNumber(alternate.c);
+  const other = usedNumber(alternate.c, { named: true });
   other.content.from = STRANGER;
-  await assertReleased(alternate.c, alternate.tx, other, 'another signing key of the account');
+  // Another sender with the wallet's own key leaves open who used the number, also once the payment's last block has passed.
+  const sign = t.mock.method(alternate.c.world.wallet, 'signHex');
+  await assertHeld(alternate.c, alternate.tx, other.hash, 'another signing key of the account');
+  for (const head of [LAST_RUN, PROVEN - 1, PROVEN, PROVEN + 50]) {
+    other.head = head;
+    assert.equal((await prove(alternate.c, alternate.tx, other.hash)).disposition, 'pending', `another signing key of the account: block ${head}`);
+    for (const row of await rowsOf(alternate.c, alternate.tx)) assert.deepEqual([row.stage, row.failure, row.signedTransaction.hash], ['broadcast-accepted', undefined, alternate.tx.hash]);
+  }
+  assert.equal(sign.mock.callCount(), 0);
+  assert.deepEqual(alternate.c.calls, { confirmTx: 0, broadcastTx: 0 });
 });
 
 test('unknown status must cover the write’s own proof before release', async (t) => {
@@ -342,7 +351,7 @@ test('unknown status must cover the write’s own proof before release', async (
   node.ownStatus = status(PROVEN);
   assert.deepEqual(await prove(c, tx, node.hash), released(tx));
   for (const row of await rowsOf(c, tx)) assert.deepEqual([row.stage, row.failure, row.signedTransaction.hash], ['failed', OVER, tx.hash]);
-  assert.deepEqual(node.requests.filter(name => ['status other', 'body other', 'number'].includes(name)), []);
+  assert.deepEqual(node.requests.filter(name => ['status other', 'body other', 'number'].includes(name)), ['number', 'status other', 'body other']);
   assert.deepEqual(c.calls, calls);
 });
 

@@ -18,7 +18,7 @@ import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
 import { createWorld, JOB_IDS } from './helpers/native-create-world.mjs';
 import { networkInfo, releaseNetworkInfo } from './helpers/network-info.mjs';
 import { PAYEE } from './helpers/passive-native-world.mjs';
-import { assertHeld, assertReleased, block, BLOCK as OTHER_BLOCK, envelope, LATE_BLOCK, released, sentCreate, usedNumber } from './helpers/used-number-node.mjs';
+import { assertHeld, block, BLOCK as OTHER_BLOCK, envelope, LAST_RUN, LATE_BLOCK, OVER, prove, PROVEN, released, rowsOf, sentCreate, usedNumber } from './helpers/used-number-node.mjs';
 
 const BLOCK = 7;
 const OWNER = 'TEST-committed-inclusion-owner';
@@ -438,7 +438,21 @@ test('a storage write stays held whatever inclusion another transaction has, and
 
   const node = usedNumber(c);
   node.status = otherForms.committed;
-  await assertReleased(c, tx, node, 'its own blocks are confirmed');
+  await assertHeld(c, tx, node.hash, 'its own blocks are not confirmed');
+  for (const head of [LAST_RUN, PROVEN - 1]) {
+    node.head = head;
+    assert.equal((await prove(c, tx, node.hash)).disposition, 'pending', `block ${head}`);
+  }
+  const askedAbout = () => node.requests.filter((name) => ['history', 'number', 'status other', 'body other'].includes(name));
+  assert.deepEqual(askedAbout(), []);
+  node.head = PROVEN;
+  assert.equal((await prove(c, tx, node.hash)).disposition, 'pending', 'the history does not say who used the number');
+  assert.deepEqual(askedAbout(), ['history', 'number']);
+  node.requests.length = 0;
+  node.history = envelope(200, [nodeTransactionAnswer(node.signed(), { blockNumber: OTHER_BLOCK })], null);
+  assert.deepEqual(await prove(c, tx, node.hash), released(tx), 'its own blocks are confirmed');
+  for (const row of await rowsOf(c, tx)) assert.deepEqual([row.stage, row.failure, row.signedTransaction.hash], ['failed', OVER, tx.hash]);
+  assert.deepEqual(askedAbout(), ['history', 'number', 'status other', 'body other']);
 
   // Once released, a failed record for the write requires a committed status too.
   node.head = LATE_BLOCK;

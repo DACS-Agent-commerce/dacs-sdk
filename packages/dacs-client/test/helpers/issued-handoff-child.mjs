@@ -4,6 +4,7 @@
 // `at`      once the point `at` is reached, with what this process has signed and sent. With `then: 'die'` the process then kills itself, with
 //           `then: 'wait'` it goes on after `{ op: 'go' }`, and with `{ op: 'go', fail: true }` the read it stands at fails.
 // `done`    with the wallet's own code, or the code the bridge threw, and the same counts.
+// A last argument names the version of its node, `listedBuild` without one.
 // Points: `permit`, `request`, `lane-lock` and `row-read` (before the first row), `pass-read` (the wallet's first own read in the pass; the admission reads once before it),
 // `fees-read` (its fee read under the lane lock), `key-called`, and `key`, which only kills.
 import { once } from 'node:events';
@@ -13,7 +14,7 @@ import { buildCountingSigns, inPlainPass, keystoreWorld } from './keystore-world
 const { createDemosSr2WalletBridge } = await import('../../src/dacs/demos-sr2-wallet-bridge.mjs');
 
 const { nonceLock } = await import('../../src/wallet/key-calls.mjs');
-const [path, lockTimeoutMs, keystorePath, expectedAddress, stop] = process.argv.slice(2), LIMIT = '2000000000';
+const [path, lockTimeoutMs, keystorePath, expectedAddress, stop, version = listedBuild.version] = process.argv.slice(2), LIMIT = '2000000000';
 const t = { after() {}, mock };
 // Pause between consecutive uses of the same number lock, after the previous writer has released it.
 // The session and transport keep their own checks and their own journal operations.
@@ -26,7 +27,7 @@ const journalWrap = journal => !nextStep.includes(stop) ? journal : { ...journal
 } };
 const w = await keystoreWorld(t, keystorePath, { expectedAddress }, { path, journalWrap, journalOptions: { lockTimeoutMs: Number(lockTimeoutMs) } });
 const counts = await buildCountingSigns(t, w);
-Object.assign(w.node, listedBuild);
+Object.assign(w.node, listedBuild, { version });
 readableNode(w.node, w.session.transport.pins.chainIdentity);
 const readable = w.node.intercept, state = { entered: false, locked: false, reached: false, reads: 0 };
 const marks = () => [counts.inSign, w.node.calls.filter(row => row.body?.method === 'execute').map(row => row.body.params[0].extra), w.node.broadcasts.length];

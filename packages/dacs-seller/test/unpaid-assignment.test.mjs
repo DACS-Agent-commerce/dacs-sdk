@@ -45,8 +45,9 @@ async function twoOrders(t, { priceDem, startHost } = {}) {
   let artifacts, journal, room, pins, tick, paidAt, markTime, sellerAt;
   const every = globalThis.setInterval;
   t.mock.method(globalThis, 'setInterval', (callback, ms, ...args) => {
+    // The test runs each pass itself. One of the host's own, on a slow machine, would meet half of the node's answers and delay the next by minutes.
     if (ms === 60_000) tick = callback;
-    return every(callback, ms, ...args);
+    return every(ms === 60_000 ? () => {} : callback, ms, ...args);
   });
   const r = await resumeHostWorld(t, {
     priceDem, startHost, deadlineSecAfterCommit: 1800,
@@ -106,7 +107,7 @@ async function twoOrders(t, { priceDem, startHost } = {}) {
     const own = wallet.find(tx => tx.hash === data?.hash);
     if (own && message === 'getTransactionStatus') return response({ state: 'included', blockNumber: own.blockNumber });
     if (own && message === 'getTxByHash') return response(own);
-    if (all && message === 'getNetworkInfo') return jsonResponse(networkInfo({ version: '1.0.0-rc.33', room10: true, reportedHeight: r.node.head }));
+    if (all && message === 'getNetworkInfo') return jsonResponse(networkInfo({ version: '1.0.0-rc.35', room10: true, reportedHeight: r.node.head }));
     if (all && message === 'getAddressNonce' && data.address === buyer.address) return response(wallet.length);
     if (all && message === 'getTransactionHistory' && data.address === buyer.address) return response([...wallet].reverse().slice(data.start, data.start + data.limit));
     if (message !== 'getBlockByNumber' || !(data.blockNumber > 0)) return undefined;

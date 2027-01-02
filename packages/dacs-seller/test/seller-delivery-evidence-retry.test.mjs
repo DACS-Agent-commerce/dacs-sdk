@@ -184,7 +184,7 @@ async function pendingDelivery(t, kind, pending = 1, stopAfterSigning = false) {
   t.after(() => db.close());
   const room = () => db.prepare('SELECT state FROM kit_allocations WHERE jobId = ?').get(w.s.jobId).state;
   const pass = () => w.agent().newPaymentPass()();
-  return { w, writes, approvals, signed, room, pass, controls, ...provableEnds(anchors) };
+  return { w, writes, approvals, signed, room, pass, controls, ...provableEnds(anchors, { identifyUsed: true }) };
 }
 
 for (const kind of ['Deliverable', 'SettlementEvidence']) {
@@ -264,7 +264,7 @@ test('the automatic pass waits when a confirmed block lists the delivery write',
   const reply = response => ({ result: 200, response, require_reply: false, extra: null });
   const active = { activated: true, activationHeight: 0 };
   controls.proofRead = (message, data) => {
-    if (message === 'getNetworkInfo') return reply({ nodeVersion: { version: '1.0.0-rc.33' }, forks: { referenceBlockRoom10: active, nonceEnforcement: active } });
+    if (message === 'getNetworkInfo') return reply({ nodeVersion: { version: '1.0.0-rc.33' }, forks: { l2psSettlement: { activated: true, activationHeight: 0 }, referenceBlockRoom10: active, nonceEnforcement: active } });
     if (message === 'getTransactionStatus' && data.hash === hash) return reply({ state: 'failed', blockNumber: 5 });
     if (message === 'getTxByHash' && data.hash === hash) return reply({ hash, content, signature, status: 'failed', blockNumber: 5 });
     if (message === 'getBlockByNumber' && data.blockNumber === 5) return reply({ number: 5, status: 'confirmed', hash: '5'.padStart(64, 'b'),

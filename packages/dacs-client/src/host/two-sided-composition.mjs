@@ -300,7 +300,9 @@ export function recordPorts({ db, operationFor, walletAgreement, walletFactoryFo
     const settled = await Promise.allSettled(remaining.map(side => readSide(side, job)));
     for (let i = 0; i < remaining.length; i++) {
       const side = remaining[i];
-      const outcome = settled[i];
+      let outcome = settled[i];
+      // The caller repeats a failed own read, which throws first. It never sees a failed seller read, so ask once more here after a late answer.
+      if (side.direction === 'peer' && outcome.reason?.code === 'source-read-timeout') [outcome] = await Promise.allSettled([readSide(side, job)]);
       if (outcome.status === 'rejected') {
         signal?.throwIfAborted();
         if (side.direction === 'own') throw outcome.reason;

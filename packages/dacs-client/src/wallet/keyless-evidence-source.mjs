@@ -17,7 +17,7 @@ const READER_MEMBERS = ['observeTransfer', 'observePurchaseTransfer', 'observePa
 /**
  * Returns a Promise for a frozen `{evidenceSourceCapability}`: a frozen, registered settlement transport to pass to
  * `createNativePaymentEvidenceConsumer` as `sourceCapability`, with `rpcUrl` set to its `pins.endpoint`. It has exactly
- * `pins`, `transportBinding` (with a fixed SettlementEvidence publication declaration), `observeBinding`, `readRpc` (read-only),
+ * `pins`, `transportBinding` (with a fixed SettlementEvidence publication declaration), `observeBinding`, `checkRoute`, `readRpc` (read-only),
  * `chainReader()` (a frozen reader with `observeTransfer`, `observePurchaseTransfer` and `observePassiveTransfer`) and `close`.
  * `isDevnetSettlementTransport` and `isDevnetAgreementTransport` are true for it. No member signs, confirms, broadcasts,
  * cancels or recovers a write.
@@ -50,6 +50,7 @@ export async function createKeylessEvidenceSource(options) {
   const evidenceSourceCapability = Object.freeze({
     pins: inner.pins,
     transportBinding: inner.transportBinding,
+    checkRoute: gated(inner.checkRoute),
     observeBinding: gated(inner.observeBinding),
     readRpc: gated(inner.readRpc),
     chainReader: () => gatedReader(inner.chainReader()),

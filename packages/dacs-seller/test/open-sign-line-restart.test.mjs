@@ -211,7 +211,7 @@ for (const [answered, answer] of Object.entries(CONFIRMATIONS)) {
 
 function windowSeller(t, files, confirm, now) {
   return openSignLineWorld(t, files, { now, deployment: windowDeployment(t), script(node) {
-    Object.assign(node, { version: '1.0.0-rc.33', room10: true });
+    Object.assign(node, { version: '1.0.0-rc.35', room10: true });
     const heights = new Map();
     node.blockOf = tx => heights.get(tx.hash);
     let lost;

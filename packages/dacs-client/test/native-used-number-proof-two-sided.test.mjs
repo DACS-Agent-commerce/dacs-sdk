@@ -47,7 +47,7 @@ async function orderedPayment(t) {
   const order = saveOrder(t, tx);
   bindPaymentLane({}, c.world.capability, order.db);
   assert.equal(paymentLaneHeld(c.world.capability, address, NUMBER), true);
-  return { c, tx, order, node: usedNumber(c) };
+  return { c, tx, order, node: usedNumber(c, { named: true }) };
 }
 
 const storageWrite = (node, operation, to = node.content.to) => { Object.assign(node.content, { type: 'storageProgram', to, data: ['storageProgram', ...operation] }); };
@@ -82,9 +82,11 @@ test('the payment of a two-sided order ends by its own blocks, and is not sent a
     node.head = head;
     assert.equal((await c.world.readback(tx.hash)).disposition, 'pending', `block ${head}`);
   }
+  const askedAbout = () => node.requests.filter((name) => ['status other', 'body other', 'number'].includes(name));
+  assert.deepEqual(askedAbout(), []);
   node.head = PROVEN;
   assert.deepEqual(await c.world.readback(tx.hash), released(tx));
-  assert.deepEqual(node.requests.filter((name) => ['status other', 'body other', 'number'].includes(name)), []);
+  assert.deepEqual(askedAbout(), ['number', 'status other', 'body other'], 'the last proof asks once who used the number');
   assert.deepEqual([order.saved(), c.calls], [saved, calls], 'the order itself is closed by the purchase service only');
 });
 
@@ -93,6 +95,6 @@ test('a seller CREATE beside a two-sided order follows the ordinary rule', async
   const payment = signedTransaction(nativePaymentContent({ from: address, to: STRANGER, amount: '2', nonce: NUMBER, timestamp: NOW }), signHex);
   const order = saveOrder(t, payment), saved = order.saved();
   bindPaymentLane({}, c.world.capability, order.db);
-  await assertReleased(c, tx, usedNumber(c), 'a CREATE at the number of an order');
+  await assertReleased(c, tx, usedNumber(c, { named: true }), 'a CREATE at the number of an order');
   assert.equal(order.saved(), saved);
 });

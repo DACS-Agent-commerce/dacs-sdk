@@ -9,6 +9,7 @@ import { approvedSellerRelease } from '../dacs/two-sided-release.mjs';
 import { deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
 import { resolveWithDeadline } from '../util/bounded-resolution.mjs';
 import { operationOf, signedCreateOf } from './retained-create-recovery.mjs';
+import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { join } from 'node:path';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
@@ -103,10 +104,11 @@ export function createNodeAuthorityReader(inputs) {
 // the CREATEs approved for this seller's claim, wallet address and transport binding. The anchor's
 // own unsigned proof asks the same reader about every write to one address. Approval reconciliation gets, beside the anchor's inclusion reader, this wallet's proof that an open sign line was never signed or can never
 // run; its chain part reads through `passiveSource` and, for a node build that does not report its block window, `readQualifiedBuild`.
-function composeSellerArtifactAnchor({ session, evidenceResend, signer, buyerAccess, clock, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen, approve, passiveSource, readQualifiedBuild, stateLock, domainLatch }) {
+function composeSellerArtifactAnchor({ session, evidenceResend, signer, buyerAccess, clock, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen, approve, passiveSource, readQualifiedBuild, owner, stateLock, domainLatch }) {
   const approvedCreateRequests = typeof approve?.approvedCreateRequests === 'function'
     ? (write) => approve.approvedCreateRequests({ seller: signer.claim, address: session.address, sourceBinding: session.transport.transportBinding, ...write }) : null;
-  const chain = { source: passiveSource, readQualifiedBuild };
+  const chain = { source: passiveSource, readQualifiedBuild,
+    checkRoute: (signal, info) => owner.checkRoute({ chainIdentity: session.transport.pins.chainIdentity, signal }, info) };
   const checker = createAnchorProjectionChecker({ owner: session.address, sourceCapability: session.transport });
   const approvals = { owner: session.address, claim: signer.claim, approvedCreateRequests, createBinding: (tx) => tx.content.data[1].metadata.artifactBinding };
   async function authenticate(row, tx, sourceRows, walletRows) {
@@ -416,7 +418,7 @@ export function createSellerWalletSession(options) {
   // The port's connection for reads that take no fence and no journal lock. Its identity is what both the node's own first blocks, read
   // under the same reviewed policy as the binding's, and the connection decision answer; two answers are no authenticated identity.
   const observer = createNodeObserver({ owner, clock, reviewedNodeReplies: true });
-  const passiveSource = Object.freeze({ fetchImpl: owner.fetchImpl, currentLocal: owner.currentLocal, observeIdentity: async (limits) => {
+  const passiveSource = Object.freeze({ checkRoute: owner.checkRoute, fetchImpl: owner.fetchImpl, currentLocal: owner.currentLocal, observeIdentity: async (limits) => {
     const { chainIdentity } = await observer.observe({ signal: limits?.signal });
     return await observeConnectionIdentity(limits) === chainIdentity ? chainIdentity : undefined;
   } });
@@ -492,6 +494,7 @@ export function createSellerWalletSession(options) {
     if (effectBoundaryBinding(effectBoundary) !== binding) throw new OperationError('wallet_session_boundary_mismatch', 'the effect boundary was not built over this binding');
     await assertTp1Binding(binding, owner.currentLocal());
     const walletPublications = await publicationsFor(binding);
+    await owner.checkRoute({ chainIdentity: networkIdentityRecord().chainIdentity });
     const keyRecord = await loadKeyRecord();
     try {
       if (closed) throw sessionClosed();
@@ -505,7 +508,7 @@ export function createSellerWalletSession(options) {
         evidence = composeSellerPaymentEvidence({ runCreate, wallet, dataDirectory, clock, binding, observeIdentity: observeConnectionIdentity, domainLatch });
         const readQualifiedBuild = ({ signal }) => readQualificationObservation({ binding, currentLocal: owner.currentLocal, observer: wallet.observer, source: wallet.sourceCapability, readDeploymentEvidence, clock, signal });
         const composedAnchor = composeSellerArtifactAnchor({ session: finalized, evidenceResend: evidenceResendCheck(evidence.journal), signer, buyerAccess, clock, binding, observeIdentity: observeConnectionIdentity, runCreate, stopped, qualify: wallet.qualify,
-          withheldReopen: wallet.withheldReopen, approve, passiveSource, readQualifiedBuild, stateLock, domainLatch });
+          withheldReopen: wallet.withheldReopen, approve, passiveSource, readQualifiedBuild, owner, stateLock, domainLatch });
         await composedAnchor.reconcileApprovals();
         const composed = withPaymentEvidence(finalized, evidence);
         agreementPins = finalized.transport.pins;

@@ -1,6 +1,7 @@
 // The scripted node a wallet bridge reads its CREATE back from, that bridge's configuration, and the Agreement CREATE it anchors.
 import { agreementRequest, ok, T0 } from './tp1-node-fixture.mjs';
 import { nodeStorageAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { RC35_COMMIT, RC35_VERSION } from '../../../../test/helpers/rc35-node-answer.mjs';
 
 export const SECOND_JOB = '01M5YKPJG0248H248H248H249A';
 export const reply = body => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
@@ -28,8 +29,11 @@ export function readableNode(node, chainIdentity) {
   return control;
 }
 
-// A node of the listed build with an execution window: only such a build can close a signed or called request.
-export const listedBuild = Object.freeze({ version: '1.0.0-rc.33', room10: true });
+// The reviewed node build: only such a build can close a signed or called request. The scripted node adds its commit and its forks.
+export const listedBuild = Object.freeze({ version: RC35_VERSION, room10: true });
+// What a wallet saves of that build: its name in the closing record, and its fork facts beside a finished proof.
+export const LISTED_CLOSING_BUILD = `${RC35_VERSION}@${RC35_COMMIT}`;
+export const LISTED_FORKS = Object.freeze({ l2psSettlement: 0, referenceBlockRoom10: true });
 
 export const agreementConfiguration = w => ({ rpcUrl: w.owner.local.endpoint, network: w.session.wallet.getWriteProfile().network, journal: w.journal, sourceCapability: w.session.transport });
 

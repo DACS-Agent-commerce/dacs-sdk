@@ -18,6 +18,7 @@ import { attachIdentityPresentation, attachListingSignature, buildUnsignedIdenti
 import { railSteward } from '../../packages/dacs-seller/test/helpers/rail-authority-fixture.mjs';
 import { signedDeploymentRecord, testDeployerKey } from '../../packages/dacs-seller/test/helpers/qualification-inputs.mjs';
 import { shippedBuildEvidence } from '../../packages/dacs-seller/test/helpers/shipped-build-evidence.mjs';
+import { windowBuild } from '../../packages/dacs-seller/test/helpers/order-deployment.mjs';
 import { staleSetupReason } from '../../scripts/prepare-seller-consumer.mjs';
 
 const { PINNED_RAIL_SHA256, PINNED_STEWARD_PUBLIC_KEY } = await import('../../packages/dacs-seller/src/cli/seller-composition.mjs');
@@ -218,6 +219,8 @@ export async function prepareSellerChild(t, world) {
   replaceOnce(composition, `'${PINNED_STEWARD_PUBLIC_KEY}'`, `'${steward.stewardPublicKey}'`);
   replaceOnce(qualification, `'${PINNED_DEPLOYMENT_SHA256}'`, `'${deployment.digest}'`);
   replaceOnce(qualification, `'${PINNED_DEPLOYER_PUBLIC_KEY}'`, `'${deployer.publicKey}'`);
+  // New orders need a build with a proven execution window; only the host's read of the order deployment names it.
+  replaceOnce(qualification, '\n  return { build, limit };\n', `\n  return { build: build && ${JSON.stringify(windowBuild)}, limit };\n`);
 
   writeConfig(world.dataDirectory, { ...world.config, rpcUrl: fixtureNode.endpoint, listener: { ...world.config.listener, port: await freePort() } });
   // The owned fixture has current signed evidence; the packaged child's clock needs no preload.

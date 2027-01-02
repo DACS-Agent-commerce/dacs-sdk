@@ -1131,6 +1131,38 @@ test('one read failing throws for own and turns into refusedPeer for peer while 
   assert.throws(() => [...result.copies], { code: 'two_sided_peer_unreadable' });
 });
 
+test('one late answer about the seller record is asked once more, and a second one still refuses', async t => {
+  const { restart, slots } = world(t);
+  const { seed, ports } = await restart();
+  const { own, peer } = await seed(job), key = peer.receipt.logicalAddress;
+  slots.set(key, peer);
+  const read = fixture.reader.read;
+  t.after(() => { fixture.reader.read = read; });
+  const failed = code => Object.assign(new Error(code), { code });
+  async function fetched(...failures) {
+    let asked = 0;
+    fixture.reader.read = async (address, options) => {
+      if (address !== key) return read(address, options);
+      const failure = failures[asked++];
+      if (failure) throw failed(failure);
+      return read(address, options);
+    };
+    const found = await ports.records.fetch(job);
+    assert.deepEqual(await found.receiptOf(own.artifact), { from: 'chain', receipt: own.receipt });
+    return { found, asked };
+  }
+  const once = await fetched('source-read-timeout');
+  assert.equal(once.asked, 2);
+  assert.deepEqual([...once.found.copies], [{ from: 'chain', record: peer.artifact }]);
+  assert.deepEqual(await once.found.receiptOf(peer.artifact), { from: 'chain', receipt: peer.receipt });
+  for (const [failures, asked] of [[['source-read-timeout', 'source-read-timeout'], 2], [['indeterminate'], 1]]) {
+    const refused = await fetched(...failures);
+    assert.equal(refused.asked, asked);
+    assert.throws(() => [...refused.found.copies], { code: 'two_sided_peer_unreadable' });
+    assert.equal(await refused.found.receiptOf(peer.artifact), null);
+  }
+});
+
 test('both reads failing rejects with the own error even when peer fails first, leaving no unhandled rejection', async t => {
   const { restart } = world(t);
   const { seed, ports } = await restart();

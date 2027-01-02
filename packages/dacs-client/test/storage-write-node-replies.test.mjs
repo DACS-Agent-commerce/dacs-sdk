@@ -200,7 +200,7 @@ test('storageWriteAbsent accepts a current 404 unknown status only when checkedT
 async function proveAndReplace(c, tx, last, closingHead = last, reportDrop = false) {
   const before = { ...c.calls };
   const { address, signHex } = c.world.wallet;
-  const chain = createReferenceBlockNode({ head: last - 1, notFoundMode: '404', address, signHex });
+  const chain = createReferenceBlockNode({ reviewed: true, head: last - 1, notFoundMode: '404', address, signHex });
   if (reportDrop) chain.reply = (message, data) => message === 'getTransactionStatus' && data.hash === tx.hash
     ? { result: 200, response: { state: 'dropped' }, require_reply: false, extra: '' } : undefined;
   c.answer = (message, call) => {

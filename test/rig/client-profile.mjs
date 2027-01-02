@@ -30,7 +30,7 @@ export async function makeRigFixture(t, overrides = {}) {
   const genesisDataHash = sha256Hex('rig-client-data-' + operator.b64);
   const signatureChainId = overrides.signatureChainId ?? 17;
   const signatureDomainActivationHeight = overrides.signatureDomainActivationHeight ?? 2;
-  const commit = sha256Hex('commit-' + operator.b64).slice(0, 40);
+  const commit = overrides.commit ?? sha256Hex('commit-' + operator.b64).slice(0, 40);
   const artifactSha256 = sha256Hex('artifact-' + operator.b64);
   const blockTwoHash = sha256Hex('block-two-' + operator.b64);
   const payload = {
@@ -38,7 +38,7 @@ export async function makeRigFixture(t, overrides = {}) {
     chainIdentity: genesisHash,
     commit,
     dirty: false,
-    reportedVersion: '0.2.0-rig',
+    reportedVersion: overrides.reportedVersion ?? '0.2.0-rig',
     endpoint: rpc + '/',
     observedAt,
     qualifiedOperations: ['fee', 'nonce', 'broadcast', 'confirmation'],
@@ -52,7 +52,7 @@ export async function makeRigFixture(t, overrides = {}) {
     signatureChainId,
     signatureDomainActivationHeight,
     blockTwoHash,
-    rpcOrigins: [rpc],
+    rpcOrigins: overrides.rpcOrigins ?? [rpc],
     sellerOrigins: [seller],
     directoryOrigins: [directory],
     policyOrigins: [policy],
@@ -80,8 +80,15 @@ export async function makeRigFixture(t, overrides = {}) {
   t.after(() => rm(dir, { recursive: true, force: true }));
   const path = join(dir, 'profile.json');
   await writeFile(path, bytes, { mode: 0o600 });
+  const alternate = join(dir, 'alternate.json');
+  if (overrides.alternate) {
+    const other = { ...body, rpcOrigins: [...body.rpcOrigins, 'https://127.0.0.1:53571'] };
+    const signature = edSign(operator.privateKey, 'dacs-rig-profile:v4\n' + canonicalize(other));
+    await writeFile(alternate, canonicalize({ ...other, signature }), { mode: 0o600 });
+  }
   return {
     path,
+    alternate,
     operatorKey: operator.b64,
     enrollmentKey: enrollment.b64,
     enrollmentPrivateKey: enrollment.privateKey,
@@ -95,7 +102,7 @@ export async function makeRigFixture(t, overrides = {}) {
     signatureDomainActivationHeight,
     commit,
     artifactSha256,
-    reportedVersion: '0.2.0-rig',
+    reportedVersion: overrides.reportedVersion ?? '0.2.0-rig',
     blockTwoHash,
   };
 }
@@ -108,4 +115,12 @@ export async function withOperator(key, fn) {
     if (previous === undefined) delete process.env.DACS_RIG_OPERATOR_PUBLIC_KEY;
     else process.env.DACS_RIG_OPERATOR_PUBLIC_KEY = previous;
   }
+}
+
+// Two verified profiles share the entire deployment, including the build and endpoint.
+export async function windowProfiles(t, genesisHash, build = {}) {
+  const { withRigProfile } = await import('@kynesyslabs/dacs/rig');
+  const fixture = await makeRigFixture(t, { rpc: 'https://127.0.0.1:53570', genesisHash, alternate: true, reportedVersion: '1.0.0-rc.33', ...build });
+  return (run, alternate = false) => withOperator(fixture.operatorKey,
+    () => withRigProfile(alternate ? fixture.alternate : fixture.path, run, { write() {} }));
 }

@@ -6,7 +6,7 @@ import { contentHash, sha256Hex } from '@kynesyslabs/dacs';
 
 register('./helpers/row-145-loader.mjs', import.meta.url);
 const { finalizedWorld } = await import('./helpers/finalized-node-world.mjs');
-const { agreementConfiguration, agreementInput, listedBuild, readableNode, reply, SECOND_JOB } = await import('./helpers/agreement-bridge-world.mjs');
+const { agreementConfiguration, agreementInput, LISTED_CLOSING_BUILD, LISTED_FORKS, listedBuild, readableNode, reply, SECOND_JOB } = await import('./helpers/agreement-bridge-world.mjs');
 const { loadNodeDemos } = await import('../src/wallet/node-demos-loading.mjs');
 const { createPurchaseWalletBridge } = await import('../src/purchase/wallet-bridge.mjs');
 const { agreementRequestHash, retireUnsentAgreementCreate } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
@@ -95,7 +95,7 @@ test('buyer can reuse the wallet after a post-sign payload mismatch only once th
   const retire = fn => fn(agreementConfiguration(w), proof, () => assert.fail('the key was called'));
   node.head = call.referenceBlock + EXECUTION_WINDOW_BLOCKS;
   await assert.rejects(retire(retireUnsentAgreementCreate), { code: 'agreement_handoff_issued', message: /closing block is saved/ });
-  const closing = { build: listedBuild.version, block: { number: node.head, hash: node.blockHash(node.head) } };
+  const closing = { build: LISTED_CLOSING_BUILD, block: { number: node.head, hash: node.blockHash(node.head) } };
   assert.deepEqual(await w.journal.get(key), { ...call, closing });
   await pending();
 
@@ -113,7 +113,7 @@ test('buyer can reuse the wallet after a post-sign payload mismatch only once th
   assert.deepEqual(await retire(retireUnsentAgreementCreate), { retired: true });
   const absent = { numberUsedBy: null, sameLogicalAddress: false };
   const ended = { ...plan, stage: 'never-included', retirement: { reason: 'key-call-ended', proof: absent } };
-  assert.deepEqual(await w.journal.get(key), { ...call, closing: { ...closing, proof: absent } });
+  assert.deepEqual(await w.journal.get(key), { ...call, closing: { ...closing, proof: absent, forks: LISTED_FORKS } });
   assert.deepEqual(await w.journal.get(planKey), ended);
   assert.deepEqual(await retire(retireUnsentAgreementCreate), { retired: true });
   assert.deepEqual(counts(), held);

@@ -40,7 +40,7 @@ const WRITES = {
 // signature domain is active from the first block when either is signed with a chain id, and not active otherwise.
 // `signer` signs the retained write in place of the wallet.
 async function retained(t, write, { held = BARE, other = held, network = held === BARE && other === BARE ? INACTIVE : activeFrom(0), signer } = {}) {
-  const c = await boundedCreateWorld(t), { signHex } = c.world.wallet, tx = await WRITES[write](c, held, signer ?? signHex), node = usedNumber(c);
+  const c = await boundedCreateWorld(t), { signHex } = c.world.wallet, tx = await WRITES[write](c, held, signer ?? signHex), node = usedNumber(c, { named: true });
   return { c, tx, node: Object.assign(node, { prefix: other, network }), signHex };
 }
 // `row` as a wallet keeps it that names no binding.
@@ -57,6 +57,22 @@ async function keepOwn({ c, tx }, signed, change = (row) => row) {
 async function assertHeld({ c, tx }, consumedByHash, message) {
   await assertPending(c, tx, consumedByHash, message);
   assert.deepEqual(c.world.sent, { confirms: [], broadcasts: [] }, `${message}: nothing is sent`);
+}
+// The account number was used by a transaction with another sender and the wallet's own key. Who used it stays open, so the retained write is
+// held also once its last block has passed: nothing is signed, sent, ended or freed.
+async function assertStaysHeld(t, { c, tx, node }, message) {
+  const sign = t.mock.method(c.world.wallet, 'signHex');
+  for (const head of [LAST_RUN, PROVEN - 1, PROVEN, PROVEN + 50]) {
+    node.head = head;
+    node.requests.length = 0;
+    assert.equal((await prove(c, tx, node.hash)).disposition, 'pending', `${message}: block ${head}`);
+    for (const row of await rowsOf(c, tx)) assert.deepEqual([row.stage, row.failure, row.signedTransaction.hash], ['broadcast-accepted', undefined, tx.hash], `${message}: block ${head}`);
+    const asked = head < PROVEN ? [] : ['number', 'status other', 'body other'];
+    assert.deepEqual(node.requests.filter(name => ['number', 'status other', 'body other'].includes(name)), asked, `${message}: block ${head}`);
+  }
+  assert.equal(sign.mock.callCount(), 0, `${message}: nothing is signed`);
+  assert.deepEqual(c.world.sent, { confirms: [], broadcasts: [] }, `${message}: nothing is sent`);
+  sign.mock.restore();
 }
 
 // The member orders the wallet signs its other writes in: a payment it approved, with its members sorted, and a payment evidence.
@@ -126,7 +142,7 @@ for (const write of Object.keys(WRITES)) {
       Object.assign(node.content, genuine);
       node.serve = (answer) => ({ ...answer, ...signature?.(answer), content: { ...answer.content, ...shown(node.address) } });
       await assertHeld(world, node.hash, name);
-      await assertReleased(c, tx, usedNumber(c), 'a transaction that used the number');
+      await assertReleased(c, tx, usedNumber(c, { named: true }), 'a transaction that used the number');
     });
   });
 
@@ -310,7 +326,8 @@ test('a payment stays held beside one of another signing key, whoever signed tha
     node.serve = (answer) => change(answer, signHex);
     await assertHeld(world, node.hash, name);
     node.serve = (answer) => answer;
-    await assertReleased(c, tx, node, 'the same call after the right answer');
+    await assertStaysHeld(t, world, 'the same call after the right answer');
+    await assertReleased(c, tx, usedNumber(c, { named: true }), 'then a transaction of the wallet at the number');
   });
   for (const [held, other, network] of [[BARE, PREFIXED, activeFrom(BLOCK + 1)], [PREFIXED, BARE, activeFrom(BLOCK)]]) {
     const world = await retained(t, 'a payment', { held, other, network }), { node } = world;
@@ -321,32 +338,34 @@ test('a payment stays held beside one of another signing key, whoever signed tha
 });
 
 for (const write of Object.keys(WRITES)) {
-  // `own`: what the node shows of the write itself holds it also once its last block has passed.
-  for (const [condition, change, own = false] of [
-    ['the named block omits the competing hash', ({ node }) => { node.block = block(BLOCK, []); }],
-    ['the competing transaction is pending', ({ node }) => { node.status = { state: 'pending' }; }],
-    ['the number edit names another account', ({ node }) => { node.content.gcr_edits.find(edit => edit.type === 'nonce').account = STRANGER; }],
-    ['the signed transaction names another number', ({ node }) => { node.content.nonce = NUMBER + 1; }],
-    ['the edit is missing', ({ node }) => { node.content.gcr_edits = []; }],
+  // `holds`: what the node shows holds the write also once its last block has passed. 'own' is about the write itself. 'other' leaves open
+  // who used the number, and the write ends once the node shows a confirmed transaction at it.
+  for (const [condition, change, holds] of [
+    ['the named block omits the competing hash', ({ node }) => { node.block = block(BLOCK, []); }, 'other'],
+    ['the competing transaction is pending', ({ node }) => { node.status = { state: 'pending' }; }, 'other'],
+    ['the number edit names another account', ({ node }) => { node.content.gcr_edits.find(edit => edit.type === 'nonce').account = STRANGER; }, 'other'],
+    ['the signed transaction names another number', ({ node }) => { node.content.nonce = NUMBER + 1; }, 'other'],
+    ['the edit is missing', ({ node }) => { node.content.gcr_edits = []; }, 'other'],
     ['the account still has the preceding number', ({ node }) => { node.number = NUMBER - 1; }],
-    ['the wallet transaction is pending', ({ node }) => { node.ownStatus = envelope(200, { state: 'pending' }, ''); }, true],
+    ['the wallet transaction is pending', ({ node }) => { node.ownStatus = envelope(200, { state: 'pending' }, ''); }, 'own'],
     ['the block lists the wallet transaction too', ({ node, tx }) => {
       node.block = block(BLOCK, [tx.hash, node.hash]);
-    }, true],
+    }, 'own'],
     ['the block result awaits commitment', ({ node }) => {
       node.status = { state: 'included', blockNumber: BLOCK, checkedThroughBlock: BLOCK, resultCommittedInBlock: null };
-    }],
+    }, 'other'],
   ]) {
     test(`${write} stays held when ${condition}`, async t => {
       const world = await retained(t, write);
       change(world);
-      if (!own) return assertReleased(world.c, world.tx, world.node, condition);
+      if (!holds) return assertReleased(world.c, world.tx, world.node, condition);
       await assertHeld(world, world.node.hash, condition);
       for (const head of [LAST_RUN, PROVEN, PROVEN + 50]) {
         world.node.head = head;
         assert.equal((await prove(world.c, world.tx, world.node.hash)).disposition, 'pending', `${condition}: block ${head}`);
         for (const row of await rowsOf(world.c, world.tx)) assert.equal(row.stage, 'broadcast-accepted');
       }
+      if (holds === 'other') await assertReleased(world.c, world.tx, usedNumber(world.c, { named: true }), `${condition}: then a confirmed transaction at the number`);
     });
   }
   test(`${write} excludes its own hash and stays held beside a retained signature of another account`, async t => {
@@ -359,8 +378,10 @@ for (const write of Object.keys(WRITES)) {
 }
 
 
-// As in Phase 0, only the retained write's own blocks end it: the other transaction and the account number are never read.
-const readsNothingElse = (node, message) => assert.deepEqual(node.requests.filter((name) => ['status other', 'body other', 'number'].includes(name)), [], message);
+// As in Phase 0, only the retained write's own blocks end it. A held payment never reads the other transaction or the account number. The last
+// proof of a CREATE asks the number once, and the status and body of the transaction that used it once.
+const ABOUT_OTHER = { 'a storage CREATE': ['number', 'status other', 'body other'], 'a payment': [] };
+const readsAboutOther = (node, expected, message) => assert.deepEqual(node.requests.filter((name) => ['status other', 'body other', 'number'].includes(name)), expected, message);
 async function checkOther(c, tx, node, message) {
   if (tx.content.type === 'native') return assertHeld({ c, tx }, node.hash, message);
   return assertStorageReleased(c, tx, node, message);
@@ -396,7 +417,7 @@ for (const write of Object.keys(WRITES)) {
       Object.assign(node.content, genuine);
       node.serve = (answer) => ({ ...answer, ...signature?.(answer), content: { ...answer.content, ...shown(node.address) } });
       await assertHeld(world, node.hash, name);
-      await checkOther(c, tx, usedNumber(c), 'a transaction that used the number');
+      await checkOther(c, tx, usedNumber(c, { named: true }), 'a transaction that used the number');
     });
   });
 
@@ -425,7 +446,7 @@ for (const write of Object.keys(WRITES)) {
       node.requests.length = 0;
       await checkOther(c, tx, node, name);
       assert.deepEqual(node.requests.slice(0, 4), ['identity', 'status own', 'network', 'head'], name);
-      readsNothingElse(node, name);
+      readsAboutOther(node, ABOUT_OTHER[write], name);
     }
   });
 
@@ -587,7 +608,7 @@ test('a payment remains held even when another signing key has a signature of th
     await assertHeld(world, node.hash, name);
     node.serve = (answer) => answer;
     await checkOther(c, tx, node, 'the same call after the right answer');
-    readsNothingElse(node, 'a competing payment requires no reads');
+    readsAboutOther(node, [], 'a competing payment requires no reads');
   });
   for (const [held, other, network] of [[BARE, PREFIXED, activeFrom(BLOCK + 1)], [PREFIXED, BARE, activeFrom(BLOCK)]]) {
     const world = await retained(t, 'a payment', { held, other, network }), { node } = world;

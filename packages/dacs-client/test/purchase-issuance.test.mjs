@@ -305,7 +305,7 @@ for (const marker of ['unsent', 'withheld']) {
     const hash = sha256Hex(JSON.stringify(content)), block = { number: 20, hash: w.node.blockHash(20) };
     const row = { hash, nonce, networkBinding, stage: 'failed',
       signedTransaction: { content, hash, signature: { type: 'ed25519', data: 'fixture' } },
-      closing: { build: '1.0.0-rc.33', block }, failure: { [marker]: true, nonceFence: nonce - 1 } };
+      closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block }, failure: { [marker]: true, nonceFence: nonce - 1 } };
     w.rows.set('devnet/native-transfer/' + hash, row);
     await held(w);
     row.failure.blockNumber = block.number;
@@ -531,7 +531,7 @@ test('a finished never-run proof or a second plan at the same address contradict
     // An unfinished closing proves nothing, so the inclusion decides.
     w.rows.set(key, { ...row, closing: { block: null }, failure: { unsent: true } });
     await readable(w);
-    w.rows.set(key, { ...row, closing: { build: '1.0.0-rc.33', block }, failure: { blockNumber: block.number, nonceFence: nonce - 1 } });
+    w.rows.set(key, { ...row, closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block }, failure: { blockNumber: block.number, nonceFence: nonce - 1 } });
     await held(w);
     w.rows.set(key, row);
   }

@@ -7,7 +7,7 @@ import { registerHeldTransportFacade } from './devnet-native-transport.mjs';
 import { openKeylessInnerTransport } from './keyless-inner-transport.mjs';
 
 // The inner transport's members the purchase flow reads, taken as they are.
-const INNER_SOURCE_MEMBERS = ['pins', 'transportBinding', 'journal', 'observeBinding', 'readRpc', 'chainReader', 'isWalletIdle', 'nativeTransferClaimed',
+const INNER_SOURCE_MEMBERS = ['pins', 'transportBinding', 'journal', 'checkRoute', 'observeBinding', 'readRpc', 'chainReader', 'isWalletIdle', 'nativeTransferClaimed',
   'nativeTransferCancelled', 'nativeTransferRefused', 'nativeNonceConsumer', 'cancelNativeTransfer'];
 // The one effect member; it waits for the purchase admission and the host's stop check. Every other member is passive.
 const EFFECT_MEMBER = 'cancelNativeTransfer';
@@ -15,7 +15,7 @@ const READBACK_PHASE = 'readback';
 
 /**
  * Returns a Promise for a frozen `{sourceCapability}`: a frozen, registered Agreement transport the purchase flow takes as
- * `walletAgreement.sourceCapability`, with exactly `pins`, `transportBinding`, `journal` (the caller's), `observeBinding`, `readRpc`
+ * `walletAgreement.sourceCapability`, with exactly `pins`, `transportBinding`, `journal` (the caller's), `observeBinding`, `checkRoute`, `readRpc`
  * (read-only), `chainReader`, `isWalletIdle`, `nativeTransferClaimed`, `nativeTransferCancelled`, `nativeTransferRefused`,
  * `nativeNonceConsumer`, `cancelNativeTransfer`, `binding` and `close`. `isDevnetAgreementTransport(sourceCapability)` is true.
  * It holds no key, and no member signs, confirms or broadcasts.

@@ -21,6 +21,7 @@ import { nativeWalletLaneKey } from '../src/wallet/effect-history.mjs';
 import { createSqlitePurchaseStore } from '../src/seams/purchase-store-not-wired.mjs';
 import { stampSqlitePurchaseDatabase } from '../src/util/sqlite-purchase-admission.mjs';
 import * as dacs from '@kynesyslabs/dacs';
+import { bindProofRoute } from '@kynesyslabs/dacs/substrate';
 import { expectParticipant, PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION } from '@kynesyslabs/dacs/ingress/v1';
 import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_V1 } from '@kynesyslabs/dacs/wire';
 import { DEM_DELIVERY_CONTEXT_SOURCE } from '../src/dacs/dem-delivery-context-consumer.mjs';
@@ -60,7 +61,10 @@ function makeTransport(t, journal, overrides = {}) {
   let currentConnection = connectionId;
   const calls = [];
   const ctx = () => ({ network: expected.network, endpoint, transportAuthority: expected.transportAuthority, connectionId: currentConnection });
-  const owner = { getContext: () => onContext?.(calls) ?? ctx(), acquireConnectionFence: () => ({ context: ctx(), release() {} }) };
+  // Under a signed profile the wallet's owner checks each network answer against the signed deployment, with the product's own route check. Its
+  // connection stays the one it opened with, so a moved connection is found by the transport itself.
+  const local = ctx(), route = bindProofRoute(() => local, chainIdentity, () => assert.fail('the route check gets the answer that was read'));
+  const owner = { getContext: () => onContext?.(calls) ?? ctx(), checkRoute: route.checkRoute, acquireConnectionFence: () => ({ context: ctx(), release() {} }) };
   const transport = createDevnetAgreementTransport({
     expected: { ...expected, chainIdentity, endpoint, pinVersion }, transportOwner: owner, journal, now, inclusionWaitMs: 0,
     ...(timeoutMs === undefined ? {} : { timeoutMs }),

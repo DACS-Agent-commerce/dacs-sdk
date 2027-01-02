@@ -1,7 +1,8 @@
 // A delayed close can span many turns. Each checkpoint belongs to one signed
 // commitment, its confirmed heights, the observed chain and the closing block.
 // A checkpoint covers only the blocks read so far. It never ends a hold.
-import { StorageWriteFateError, onStorageWriteChain } from '@kynesyslabs/dacs/substrate';
+import { StorageWriteFateError, onStorageWriteChain, progressRoute } from '@kynesyslabs/dacs/substrate';
+import { activeRig } from '@kynesyslabs/dacs/rig';
 
 const PER_TURN = 200, BATCH = 20;
 const HASH = /^[0-9a-f]{64}$/;
@@ -9,8 +10,9 @@ const HASH = /^[0-9a-f]{64}$/;
 export const longWindow = (reference, close) => close.number - reference > PER_TURN;
 
 export async function checkCommitmentBlocks({ reads, hash, reference, referenceBlock, closingBlock, start, needed,
-  checked, checkpoint, build, pins, verify, signal }) {
-  const scope = JSON.stringify(['linked-v2', pins.network, pins.chainIdentity, build, hash, reference, referenceBlock, closingBlock.number, closingBlock.hash, start.number, start.hash]);
+  checked, checkpoint, build, pins, verify, signal, inspect }) {
+  const scopeFor = (...route) => JSON.stringify(['linked-v2', pins.network, pins.chainIdentity, build, hash, reference, referenceBlock, closingBlock.number, closingBlock.hash, start.number, start.hash, ...route]);
+  const scope = scopeFor(progressRoute(pins.endpoint, pins.chainIdentity));
   const read = async number => {
     const block = await reads.node('getBlockByNumber', { blockNumber: number });
     signal.throwIfAborted();
@@ -20,6 +22,7 @@ export async function checkCommitmentBlocks({ reads, hash, reference, referenceB
     for (const tx of block.content.ordered_transactions) {
       if (typeof tx !== 'string' || !/^(?:0x)?[0-9a-f]{64}$/i.test(tx)) throw new StorageWriteFateError(`block ${number} cannot be read`);
       if (tx.slice(-64).toLowerCase() === hash) throw new StorageWriteFateError(`block ${number} lists the commitment`);
+      await inspect?.(tx.slice(-64).toLowerCase(), number);
     }
     if ((number === closingBlock.number && block.hash !== closingBlock.hash) || (number === start.number && block.hash !== start.hash)) {
       throw new StorageWriteFateError('the closing block changed');
@@ -28,10 +31,12 @@ export async function checkCommitmentBlocks({ reads, hash, reference, referenceB
   };
 
   let parent;
-  if (checked?.scope === scope && Number.isSafeInteger(checked.number) && checked.number >= reference
+  if ((checked?.scope === scope || (!activeRig() && checked?.scope === scopeFor())) && Number.isSafeInteger(checked.number) && checked.number >= reference
     && checked.number <= closingBlock.number && HASH.test(checked.hash)) {
     const anchor = await read(checked.number);
-    if (anchor.hash === checked.hash) parent = anchor;
+    // A pre-route anchor can identify the restart block. It cannot certify
+    // earlier reads on this endpoint. Rebuild under the normal per-turn cap.
+    if (anchor.hash === checked.hash && checked.scope === scope) parent = anchor;
   }
   // Under the publication locks only a complete prefix can be used. Recheck
   // its closing hash and the whole final window before reading the hash again.

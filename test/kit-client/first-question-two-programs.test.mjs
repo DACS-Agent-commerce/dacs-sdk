@@ -76,10 +76,12 @@ async function signatures(tell, who) {
 async function sellerProgram() {
   const { begin: { recipes, dataDirectory, railAuthority }, now, fetchNode, closed, tell } = await program();
   await twoSidedKit(recipes);
+  // The reviewed node build of whole-purchase-network.mjs, before the seller's modules.
+  const { windowDeployment } = await import('../../packages/dacs-seller/test/helpers/asked-line-deployment.mjs');
+  const deployment = windowDeployment({ after: () => {} }), { endpoint } = deployment;
   await signatures(tell, 'seller');
   mock.method(globalThis, 'fetch', fetchNode);
-  const { ENDPOINT } = await import('../../packages/dacs-seller/test/helpers/seller-node-wallet-world.mjs');
-  const { shippedEvidenceReader } = await import('../../packages/dacs-seller/test/helpers/shipped-build-evidence.mjs');
+  const { T0 } = await import('../../packages/dacs-seller/test/helpers/seller-node-wallet-world.mjs');
   const { listeningOnFreePort } = await import('../../packages/dacs-seller/test/helpers/cli-start-hooks.mjs');
   const { fixtureIdentity } = await import('../../packages/dacs-seller/test/helpers/listing-publish-command-world.mjs');
   const { parseSellerConfig, sellerApprovalFromConfig, SELLER_CONFIG_FILE } = await import('../../packages/dacs-seller/src/cli/config.mjs');
@@ -89,6 +91,8 @@ async function sellerProgram() {
   const { readSellerSessionKey } = await import('../../packages/dacs-seller/src/cli/session-key.mjs');
   const { createTestnetAdmission } = await import('../../packages/dacs-seller/src/cli/testnet-admission.mjs');
   const { createPassiveListingReader } = await import('../../packages/dacs-seller/src/devnet-demo/passive-listing-reader.mjs');
+  // The seller takes new orders only on a deployment with a proven window, as in cli-start-purchase-world.mjs.
+  const { onWindowDeployment } = await import('../../packages/dacs-seller/test/helpers/order-deployment.mjs');
   const { KIT_TP1_VET_MODE, startSellerHost } = await import('../../packages/dacs-seller/src/host.mjs');
   const { TP1_APPROVED_IDENTITY_RECORD: { chainIdentity } } = await import('@kynesyslabs/dacs/wire');
   assert.equal(KIT_TP1_VET_MODE, 'counterparty');
@@ -110,17 +114,17 @@ async function sellerProgram() {
   const config = JSON.parse(readFileSync(join(dataDirectory, SELLER_CONFIG_FILE), 'utf8')), parsed = parseSellerConfig(Buffer.from(JSON.stringify(config)));
   const published = (await readListingPublication(dataDirectory, 'TEST-listing')).find(record => record.stage === 5);
   const build = createSellerCapabilityFactory({ ...parsed, sellerApproval: sellerApprovalFromConfig(parsed) }, { identity: fixtureIdentity, now, railAuthority,
-    readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now } }), enrollmentSourceFactory: createSellerEnrollmentSource, fetchImpl: fetchNode });
+    readDeploymentEvidence: deployment.readDeploymentEvidence, enrollmentSourceFactory: createSellerEnrollmentSource, fetchImpl: fetchNode });
   // As `capabilities` of whole-purchase-network.mjs.
-  const capabilities = result => ({ ...result, publishSignedCreates: true, async afterFinalize(hook) {
-    const members = await result.afterFinalize(hook), reader = createPassiveListingReader({ endpoint: ENDPOINT, fetchImpl: fetchNode });
+  const capabilities = result => ({ ...result, newOrdersUntil: T0 + 7 * 86_400_000, publishSignedCreates: true, async afterFinalize(hook) {
+    const members = await result.afterFinalize(hook), reader = createPassiveListingReader({ endpoint, fetchImpl: fetchNode });
     hook.lease.register(() => reader.close());
     const { logicalAddress, listing, reference, signedProjection } = published;
     return { ...members, sessionAdmission: createTestnetAdmission({ sessionAdmission: members.sessionAdmission, chainIdentity, observeIdentity: hook.observeIdentity, reader,
-      logicalAddress, listing, reference, signedProjection, endpoint: ENDPOINT, stdout: { write: (_line, done) => done() }, now: Date.now }) };
+      logicalAddress, listing, reference, signedProjection, endpoint, stdout: { write: (_line, done) => done() }, now: Date.now }) };
   } });
   const encryptionKey = await readSellerSessionKey({ dataDirectory, filePath: config.delegatedSessions.encryptionKeyPath });
-  const host = await startSellerHost({ dataDirectory, delegatedSessions: { encryptionKey }, buildCapabilities: async lease => listeningOnFreePort(capabilities(await build(lease))) });
+  const host = await onWindowDeployment(startSellerHost, { dataDirectory, delegatedSessions: { encryptionKey }, buildCapabilities: async lease => listeningOnFreePort(capabilities(await build(lease))) });
   encryptionKey.fill(0);
   process.send({ url: host.url });
   await closed;
@@ -179,6 +183,7 @@ async function course(late) {
   let operator;
   try {
     await twoSidedKit();
+    const { windowDeployment } = await import('../../packages/dacs-seller/test/helpers/asked-line-deployment.mjs');
     const { installFactoryStandIns } = await import('../../packages/dacs-seller/test/helpers/cli-start-factory-stand-ins.mjs');
     installFactoryStandIns();
     const { createPaidWorld } = await import('./paid-world.mjs');
@@ -193,7 +198,7 @@ async function course(late) {
     const { claimForAddress } = await import('../../packages/dacs-client/src/signatures.mjs');
     const { TP1_APPROVED_IDENTITY_RECORD } = await import('@kynesyslabs/dacs/wire');
 
-    const network = await paidNetwork(t, { early: true, commitResults: true });
+    const network = await paidNetwork(t, { early: true, commitResults: true, deployment: windowDeployment(t) });
     Object.assign(network.config, simulatedClockBounds);
     const world = await createPaidWorld(t, { seams: {}, network });
     await world.started.close(); // That seller had no order. From here on the seller is a program of its own.

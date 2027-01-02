@@ -192,10 +192,13 @@ export function createDelegatedSessionRoutes({ twoSided = false, replies, listin
   // Once the host's own time is past the last one for new orders, refuses a request ID with no stored row, a new order. A stored one
   // goes on. The begin route calls it in the same synchronous turn as the reservation.
   const assertTakesOrder = (requestId) => {
-    if (now() <= newOrdersUntil) return;
+    if (!context.orderRefusal && now() <= newOrdersUntil) return;
     let stored;
     try { stored = store.readAnswerRow({ seller, requestId, lease: hostLease }); } catch (error) { unavailable(error); }
-    if (stored === null) refuseUnsigned('seller_not_ready', 503);
+    if (stored === null) {
+      context.orderRefusal?.();
+      refuseUnsigned('seller_not_ready', 503);
+    }
   };
 
   // Reserves the request ID, or finds its row, then reads the row in the same synchronous turn: that row alone decides what follows.

@@ -24,7 +24,7 @@ export const COMMIT_WAIT_INTERVAL_MS = 5_000;
 export const COMMIT_WAIT_MAX_ATTEMPTS = 12;
 
 /** AGREEMENT_COMMIT_PENDING_MESSAGE tells the operator nothing was paid and how to continue while the token window is open. */
-export const AGREEMENT_COMMIT_PENDING_MESSAGE = 'The seller has not committed yet; nothing was paid, and the same command continues this purchase. Run it before the 14-minute token window ends.';
+export const AGREEMENT_COMMIT_PENDING_MESSAGE = 'The seller has not committed yet; nothing was paid, and the same command continues this purchase. Run the same command again in 5 minutes, before the 14-minute token window ends.';
 
 // How often the active continuation re-observes a reported payment; it never repeats a payment or Agreement call.
 const POLL_INTERVAL_MS = 2_000;
@@ -197,6 +197,14 @@ function commitmentStopCode(operation) {
     if (operation.terms?.approvalExpiresAt && at > paymentPossibleUntil(operation)) return 'payment_time_too_short';
   }
   return null;
+}
+
+// The order record's one confirmation request was made and no confirmed record came back. Only the saved purchase can show that nothing was paid.
+function openRecordMessage({ status, state: { protocol: p } }) {
+  if (p.stage !== 'agreement-signing' || p.walletAnchorClaimed !== true) return undefined;
+  const unpaid = status === 'agreement_pending' && !p.nativePaymentLaneIssued && !p.nativePaymentRequestHash;
+  return `The order record is still open: its one confirmation request failed or got no answer yet, and it is never made again; running the same command again only looks whether the record arrived after all. ${unpaid
+    ? 'Nothing was paid. To order anew' : 'It is not known whether anything was paid, so check the wallet\'s payments first. To order anew after that'}, run buy with a new --state-dir.`;
 }
 
 /**
@@ -433,6 +441,7 @@ async function drivePurchase({ buyer, paymentGuard, passiveReadback, latch, reco
       latch.stop('unknown-outcome');
       return;
     }
+    if (error?.code === 'unresolved_payment') onHeld?.(error.message);
     const { code, causeCode, unknown } = classifyStepError(error);
     record.step(step, unknown ? 'unknown' : 'refused', code, causeCode);
     stopWith({ code, causeCode, unknown });
@@ -804,6 +813,7 @@ async function drivePurchase({ buyer, paymentGuard, passiveReadback, latch, reco
             assertActive();
           }
           maySent = true;
+          paymentGuard?.handOut(operationId);
           let sent;
           try {
             sent = await buyer.wallet.request({ method: 'sendTransaction', params: [handoff.payload] },
@@ -897,6 +907,7 @@ async function drivePurchase({ buyer, paymentGuard, passiveReadback, latch, reco
         return false;
       }
       record.step('agreement-submit', 'refused', code);
+      record.pendingMessage = openRecordMessage(operation); // for the screen only, never in the result file
       lastCodes = code === 'agreement_commit_pending' ? { code, action: CONTINUE_SAME_COMMAND_ACTION } : { code };
       latch.stop('refused');
       return false;

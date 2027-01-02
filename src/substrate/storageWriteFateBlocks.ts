@@ -133,12 +133,28 @@ export function onStorageWriteChain(value: Record<string, unknown>, pins: Storag
     (!Object.hasOwn(value, "chainIdentity") || value.chainIdentity === pins.chainIdentity);
 }
 
+/** Local observations can rule out a proof, never qualify a deployment. */
+export function observedBuild(info: Record<string, unknown>): string {
+  const forks = isRecord(info.forks) ? info.forks : {};
+  const states = ["referenceBlockRoom10", "nonceEnforcement", "nonceIntegrity"].map(name => {
+    const fork = Object.hasOwn(forks, name) ? forks[name] : null;
+    return isRecord(fork) ? { activated: fork.activated, activationHeight: fork.activationHeight } : fork;
+  });
+  const version: Record<string, unknown> = isRecord(info.nodeVersion) ? info.nodeVersion : {};
+  return JSON.stringify({
+    states, chainId: info.chainId, forkScheduleDigest: info.forkScheduleDigest,
+    name: version.name, version: version.version, commit: version.commit,
+    commitShort: version.commitShort, builtAt: version.builtAt, dirty: version.dirty,
+  });
+}
+
 export function storageWriteFateBlocks(
   pins: StorageWriteFatePins,
   read: (number: number) => Promise<unknown>,
   unproven: (detail: string) => Error,
   margin: number,
   fresh = false,
+  requireUniqueLists = true,
 ) {
   // Connection lookup can itself overlap a proof. A full scan stays independent
   // of snapshots published while its first connection read is outstanding.
@@ -205,30 +221,34 @@ export function storageWriteFateBlocks(
     }
   }
 
+  function checkUnique(number: number, hashes: readonly string[]) {
+    if (new Set(hashes).size !== hashes.length) mismatch(`block ${number} lists a transaction twice`);
+  }
+
   function checkChain(number: number, block: Record<string, unknown>, content: Record<string, unknown>) {
     if (!onChain(block) || !onChain(content)) mismatch(`block ${number} belongs to another chain`);
     // Both the linked scan and the resumable scan compare against a canonical hash.
     const entries = content.ordered_transactions;
-    if (!Array.isArray(entries)) mismatch(`block ${number} cannot be read`);
+    if (typeof block.hash !== "string" || !HEX64.test(block.hash) ||
+        typeof content.previousHash !== "string" || !HEX64.test(content.previousHash) ||
+        !Array.isArray(entries) || (requireUniqueLists && entries.length > MAX_TRANSACTIONS)) {
+      mismatch(`block ${number} cannot be read`);
+    }
     const hashes = Array.from(entries, (tx: unknown) => {
       if (typeof tx !== "string" || !/^(?:0x)?[0-9a-f]{64}$/i.test(tx)) mismatch(`block ${number} cannot be read`);
       return tx.slice(-64).toLowerCase();
     });
+    if (requireUniqueLists) checkUnique(number, hashes);
     // Compare aliases as the same hash, but only reuse lists received in canonical form.
     return { transactions: hashes, canonical: hashes.every((tx, i) => tx === entries[i]) };
   }
 
   function identify(connection: unknown, info: Record<string, unknown>, rule: string): void {
     check();
-    const version: Record<string, unknown> = isRecord(info.nodeVersion) ? info.nodeVersion : {};
-    const build = JSON.stringify({
-      rule, chainId: info.chainId, forkScheduleDigest: info.forkScheduleDigest,
-      name: version.name, version: version.version, commit: version.commit,
-      commitShort: version.commitShort, builtAt: version.builtAt, dirty: version.dirty,
-    });
+    const build = JSON.stringify([rule, observedBuild(info)]);
     const prior = current ?? saved;
     if (prior && prior.build !== build) mismatch("the node build changed during the proof");
-    if (!network || !chainIdentity || !onChain(info) || !started || started.connection !== connection) {
+    if (connection == null || !network || !chainIdentity || !onChain(info) || !started || started.connection !== connection) {
       mismatch("the network or connection changed during the proof");
     }
     current ??= { build, head: 0, weight: 0, byHash, tails: new Map() };
@@ -335,6 +355,9 @@ export function storageWriteFateBlocks(
         if (!previous || previous.number !== child.number - 1) {
           mismatch(`block ${child.number} does not follow its predecessor`);
         }
+        // The ordinary in-memory cache bounds retention, not the size of
+        // incoming lists. Recheck its bounded parents for a stricter caller.
+        if (requireUniqueLists) checkUnique(previous.number, previous.transactions);
         if (resume) matchSaved(previous);
         gap.push(previous);
         child = previous;

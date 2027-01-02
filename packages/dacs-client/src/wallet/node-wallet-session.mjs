@@ -6,7 +6,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { assertTp1Binding, bindTp1Profile } from '@kynesyslabs/dacs/wire';
-import { activeRig, rememberNetwork, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
+import { activeRig, networkIdentityRecord, rememberNetwork, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
 import { isTp1AuthorityLabel } from '../dacs/tp1-authority-label.mjs';
 import { assertPurchaseActionsAdmitted } from '../dacs/action-admission.mjs';
 import { authorityLabel, isTp1AuthorityToken, registerTp1Token, tp1AdmissionOf } from '../dacs/tp1-authority-token.mjs';
@@ -15,7 +15,9 @@ import { OperationError } from '../client-errors.mjs';
 import { checkBuyerSignature, paymentAgreement } from './buyer-signature.mjs';
 import { keyCallLane } from './wallet-lane.mjs';
 import { claimForAddress } from '../signatures.mjs';
+import { bindProofRoute } from '@kynesyslabs/dacs/substrate';
 import { observeWithDeadline, OutboundError, settleOnAbort } from '../util/http.mjs';
+import { checkSignedRoute, readNetworkInfo, sameAddress } from './node-wallet-http.mjs';
 import { NODE_WALLET_NETWORK, approvedSourcePolicy, checkConstruction, fail, readExpectedPins } from './approved-record-pins.mjs';
 import { claimAnsweredDuring, createAuthorityReader } from './authority-reader.mjs';
 import { SESSION_CHECK_UNAVAILABLE, sessionSignatureCheck } from './purchase-peers.mjs';
@@ -146,11 +148,12 @@ export function createNodeTransportOwner({ endpoint, transportAuthority, fetchIm
     liveLeases.add(lease); held.add(lease);
     return lease;
   }
-  const owner = Object.freeze({ local, currentLocal, getContext: () => { currentLocal(); return context; }, acquireConnectionFence,
+  const route = bindProofRoute(currentLocal, chainIdentity, signal => readNetworkInfo(endpoint, owner.fetchImpl, signal));
+  const owner = Object.freeze({ ...route, local, currentLocal, getContext: () => { currentLocal(); return context; }, acquireConnectionFence,
     fetchImpl(input, init) {
       currentLocal();
       if (new URL(input).origin !== url.origin) fail('transport_mismatch');
-      return fetchImpl(input, { ...init, redirect: 'error' });
+      return Promise.resolve(fetchImpl(input, { ...init, redirect: 'error' })).then(response => sameAddress(input, response));
     },
     close() { closed = true; for (const lease of held) lease.release(); } });
   transportOwners.add(owner);
@@ -323,6 +326,7 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
   async function awaitSteps(pass, { phase, signal, signing, content }) {
     const run = (step, timeoutCode) => awaitStep(step, { deadline: pass.deadline, phase, signal, timeoutCode });
     const generation = qualify ? await run(qualify, 'deployment_unqualified') : undefined;
+    await run(({ signal }) => checkSignedRoute(owner, paymentSource.pins.chainIdentity, signal, refuseGate), 'tp1_authority_timeout');
     await run(pass.refreshAuthority, 'tp1_authority_timeout');
     const payment = buyer && phase === 'sign' && content.type === 'native'
       ? await run(() => paymentAgreement(buyer, content), 'approval_unreadable') : null;
@@ -651,7 +655,10 @@ const composeBuyerWithRequiredPass = options => composeStages(options, true);
  * Every transaction signature and execute body needs a pass. A paid write needs its own view's one-use permit from
  * `preparePaidWrite` and `authorizePaidWrite`. Before signing, the buyer checks its stop and the saved status and deadlines of any matching purchase synchronously.
  */
-export const openKeystoreWalletSession = createKeystoreWalletOpener({ compose: composeBuyerWithRequiredPass });
+export const openKeystoreWalletSession = createKeystoreWalletOpener({
+  compose: composeBuyerWithRequiredPass,
+  beforeRead: ({ owner, identityRecord }) => activeRig() && owner.checkRoute({ chainIdentity: identityRecord?.chainIdentity ?? networkIdentityRecord().chainIdentity }),
+});
 
 async function composeStages({ owner, journal, key, identityRecord, listings, purchases, participantImplementations, ...session } = {}, requirePass) {
   let walletClaim;
@@ -680,12 +687,13 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     const admission = { ...options.admission };
     if (seller && approveConfirmedWrite !== null && typeof approveConfirmedWrite !== 'function') throw new TypeError('approveConfirmedWrite must be a function or an explicit null');
     if (!(key instanceof Uint8Array)) fail('invalid_mnemonic');
+    const expected = readExpectedPins(admission.binding, owner);
+    if (!seller) await owner.checkRoute({ chainIdentity: expected.chainIdentity });
     keyCopy = Uint8Array.from(key);
     if ((qualify !== undefined && (!seller || typeof qualify !== 'function')) || (readQualifiedBuild !== undefined && (!seller || typeof readQualifiedBuild !== 'function'))) fail('invalid_params');
     if (seller && typeof stateOwnership?.held !== 'function') fail('state_ownership_required');
     if (seller && !PAYMENT_EVIDENCE_APPROVAL_MEMBERS.every(name => typeof paymentEvidenceApproval?.[name] === 'function')) fail('invalid_params');
     const { Demos, validateMnemonic } = await loadNodeDemos();
-    const expected = readExpectedPins(admission.binding, owner);
     if (!activeRig() && new URL(expected.endpoint).protocol !== 'https:') fail('transport_mismatch');
     const effectBoundary = finalizeEffectBoundary({ owner, journal, admission, stopped, feeCeilingOs, assertLocalEffectAdmission });
     const attempts = new AsyncLocalStorage(), selectedJournal = new AsyncLocalStorage();

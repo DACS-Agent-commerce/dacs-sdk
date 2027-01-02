@@ -47,7 +47,7 @@ export async function ownCreateWorld(t, standIns) {
   const w = await retainedLaneWorld(t, standIns, { fileBacked: true, useProfileIdentity: true, pinVersion: BOUND_PIN_VERSION,
     buyerWallet: { ...wallet, signHex(m) { messages.push(m); return wallet.signHex(m); } } });
   const pins = w.native.source.pins, key = walletLane({ ...pins, address }), lane = nativeWalletLaneKey(pins, address);
-  const chain = createReferenceBlockNode({ address, signHex: wallet.signHex, head: 100, notFoundMode: '404' });
+  const chain = createReferenceBlockNode({ reviewed: true, address, signHex: wallet.signHex, head: 100, notFoundMode: '404' });
   const connectionId = 'TEST-' + randomUUID();
   w.native.context.connectionId = connectionId;
   async function restart() {

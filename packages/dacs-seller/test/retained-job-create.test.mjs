@@ -398,7 +398,7 @@ for (const windowed of [false, true]) {
 
     // Older journals can lack both transport rows even though the node included these bytes.
     const signatures = await spyTransactionSignatures(t.mock);
-    const seller = await (windowed ? openSeller : openSignLineWorld)(t, files, { open: true });
+    const seller = await (windowed ? openSeller : openSignLineWorld)(t, files, { open: true, ...(windowed ? { script: (node) => { node.version = version; } } : {}) });
     const { node } = seller;
     assert.equal(node.version, version);
     node.applied.set(first.hash, first);
@@ -875,7 +875,8 @@ for (const kind of ['Listing', 'Deliverable']) {
     complete = true;
     if (kind === 'Deliverable') {
       chain.history = () => jsonResponse(ok([]));
-      await assert.rejects(publish(world, delivery), { code: 'indeterminate' });
+      assert.deepEqual(await publish(world, delivery), { status: 'indeterminate', noResend: true,
+        reason: `the signed CREATE ${signed.hash} awaits chain proof of non-execution on a node with a bounded execution window` });
       assert.deepEqual([decisions, node.confirms, node.broadcasts], [1, [signed], []]);
       chain.history = null;
     }

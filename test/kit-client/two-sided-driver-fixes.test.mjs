@@ -143,7 +143,7 @@ test('row 4: privateBuyerRelease checks and passes maxEncodedWriteBytes so prepa
   assert.throws(() => requireApprovedPolicy(hostMissing.twoSidedVet), { code: 'POLICY-NOT-APPROVED' });
 });
 
-test('row 5: empty block catch-up tables are not a purchase, while rows still classify non-empty', () => {
+test('row 5: block catch-up tables are not a purchase, with or without rows, while an operation classifies non-empty', () => {
   const db = new DatabaseSync(':memory:');
   try {
     db.exec('CREATE TABLE operations (id TEXT PRIMARY KEY)');
@@ -152,12 +152,12 @@ test('row 5: empty block catch-up tables are not a purchase, while rows still cl
     assert.equal(classifyPurchaseStoreEmptiness(db), 'no-operations');
 
     db.prepare('INSERT INTO block_catch_up VALUES (1, ?, ?, ?)').run('owner', 1, 100);
-    assert.equal(classifyPurchaseStoreEmptiness(db), 'non-empty');
+    assert.equal(classifyPurchaseStoreEmptiness(db), 'no-operations');
     db.exec('DELETE FROM block_catch_up');
     assert.equal(classifyPurchaseStoreEmptiness(db), 'no-operations');
 
     db.prepare('INSERT INTO checked_block_refresh VALUES (?, 1, ?, ?)').run(genesisHash, 'a'.repeat(64), '{}');
-    assert.equal(classifyPurchaseStoreEmptiness(db), 'non-empty');
+    assert.equal(classifyPurchaseStoreEmptiness(db), 'no-operations');
     db.exec('DELETE FROM checked_block_refresh');
     assert.equal(classifyPurchaseStoreEmptiness(db), 'no-operations');
 
@@ -167,6 +167,46 @@ test('row 5: empty block catch-up tables are not a purchase, while rows still cl
     db.close();
   }
 });
+
+// The tables of a two-sided purchase store in the form the client creates them, all empty.
+function twoSidedStore(t) {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(PURCHASE_STATE_SCHEMA);
+  db.exec('ALTER TABLE operations ADD COLUMN vet_operation_id TEXT');
+  db.exec(TWO_SIDED_PURCHASE_SCHEMA);
+  db.exec(`CREATE TABLE block_catch_up (slot INTEGER PRIMARY KEY, owner TEXT NOT NULL, pid INTEGER NOT NULL, started_at INTEGER NOT NULL);
+    CREATE TABLE checked_block_refresh (genesis_hash TEXT PRIMARY KEY, height INTEGER, hash TEXT, pairs TEXT);
+    CREATE TABLE checked_record_starts (genesis_hash TEXT, address TEXT, through_height INTEGER, PRIMARY KEY (genesis_hash, address));
+    CREATE TABLE checked_record_proofs (genesis TEXT, job TEXT, mask INTEGER, PRIMARY KEY (genesis, job))`);
+  return db;
+}
+function addChainBlocks(db) {
+  db.prepare('INSERT INTO checked_blocks (genesis_hash, height, hash, checked_at) VALUES (?, 1, ?, 1)').run(genesisHash, 'a'.repeat(64));
+  db.prepare("INSERT INTO block_catch_up VALUES (1, 'owner', 1, 100)").run();
+  db.prepare("INSERT INTO checked_block_refresh VALUES (?, 1, ?, '{}')").run(genesisHash, 'a'.repeat(64));
+}
+
+test('a store that holds only public chain blocks is a new one', (t) => {
+  const db = twoSidedStore(t);
+  assert.equal(classifyPurchaseStoreEmptiness(db), 'no-operations', 'every table of a two-sided store is known');
+  addChainBlocks(db);
+  assert.equal(classifyPurchaseStoreEmptiness(db), 'no-operations');
+});
+
+for (const [name, sql] of [
+  ['one row in checked_record_starts', `INSERT INTO checked_record_starts VALUES ('${genesisHash}', 'stor-a', 1)`],
+  ['one row in checked_record_proofs', `INSERT INTO checked_record_proofs VALUES ('${genesisHash}', 'job', 1)`],
+  ['an unknown table', 'CREATE TABLE another_table (id TEXT)'],
+]) {
+  test(`a store with chain blocks and ${name} is not a new one`, (t) => {
+    const db = twoSidedStore(t);
+    addChainBlocks(db);
+    assert.equal(classifyPurchaseStoreEmptiness(db), 'no-operations');
+    db.exec(sql);
+    assert.equal(classifyPurchaseStoreEmptiness(db), 'non-empty');
+  });
+}
 
 test('row 7: joinTwoSidedBuyer stop awaits selected.close even when catchUp.stop throws', async (t) => {
   const order = [];

@@ -93,6 +93,26 @@ test('an expired commitment is filed only with its own complete proof that it ne
   }
 });
 
+test('a closing block saved on the clean rc.35 build files an unpaid and an expired order as one saved on rc.33 does', () => {
+  const rc35 = '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks = ' [[true,0],[true,0]]';
+  for (const [saved, filed] of [[build + forks, true], [rc35 + forks, true], ['1.0.0-rc.35' + forks, false], [rc35.slice(0, -1) + '0' + forks, false]]) {
+    const unpaid = unpaidOrder(), { unpaidClose } = unpaid.row;
+    unpaidClose.closingBlock.build = saved;
+    const { closingBlock, head, first, last } = unpaidClose;
+    unpaidClose.digest = digest({ scope, closingBlock, head, first, last });
+    assert.equal(unpaid.groups({ proof: unpaidClose.digest }).length, filed ? 1 : 0, saved);
+
+    const expired = unpaidOrder(), { row } = expired, source = expired.transport.at(-1), { hash: id, nonce, signedTransaction } = source.facts;
+    const number = 10 + EXECUTION_WINDOW_BLOCKS, needed = number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS + 1;
+    const close = { hash: id, nonce, sent: true, proven: true, closingBlock: { number, hash, build: saved }, needed, head: needed };
+    const expiredCommitment = { hash: id, signedTransaction };
+    for (const key of ['receipt', 'signedProjection', 'unpaidClose', 'hash']) delete row[key];
+    Object.assign(row, { stage: 'expired', commitmentClose: close, expiredCommitment });
+    source.facts = { stage: 'failed', commitmentClose: close, expiredCommitment };
+    assert.equal(expired.groups({ proof: null, expected: new Map() }).length, filed ? 1 : 0, saved);
+  }
+});
+
 // The store of a seller with this one retired order, and both journals with room for its rows only.
 async function store(t) {
   const directory = mkdtempSync(join(tmpdir(), 'dacs-unpaid-filing-')), f = unpaidOrder(), db = new DatabaseSync(':memory:');

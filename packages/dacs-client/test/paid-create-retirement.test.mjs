@@ -17,6 +17,10 @@ import { approvedWrite, pins } from './helpers/paid-create-nonce.mjs';
 
 import { blockHash } from './helpers/used-number-node.mjs';
 import { end, first, fixture, held } from './helpers/retire-key-call.mjs';
+import { RC35_COMMIT, RC35_VERSION } from '../../../test/helpers/rc35-node-answer.mjs';
+
+// The build that a closing block saved on the reviewed node names.
+const RC35_BUILD = `${RC35_VERSION}@${RC35_COMMIT}`;
 
 function open(t) {
   const directory = mkdtempSync(join(tmpdir(), 'create-retirement-'));
@@ -35,14 +39,14 @@ async function start(t) {
 test('retirement marks before reading and waits for the full storage proof without issuing a write', async t => {
   const { journal, node, key, retire } = await start(t);
   await assert.rejects(retire(), held(/closing block is saved/));
-  assert.deepEqual(node.reads, ['getLastBlockNumber', 'getNetworkInfo', 'getBlockByNumber', 'getNetworkInfo']);
+  assert.deepEqual(node.reads, ['getNetworkInfo', 'getLastBlockNumber', 'getBlockByNumber', 'getNetworkInfo']);
   node.head = end - 1;
   await assert.rejects(retire(), held(/once block/));
   assert.equal((await approvedWrite(journal)).calls, 0);
   node.head = end;
   const proof = await retire();
   assert.deepEqual(proof, { numberUsedBy: null, sameLogicalAddress: false });
-  assert.equal(node.reads.includes('getAddressNonce'), false, 'the account number is not read');
+  assert.deepEqual(node.reads.filter(message => message === 'getAddressNonce'), ['getAddressNonce'], 'the account number is read once');
   assert.deepEqual((await journal.get(key)).closing.proof, proof);
   assert.deepEqual(await retire(), proof);
   assert.equal((await journal.entries()).length, 1);
@@ -73,7 +77,7 @@ test('missing content, an independent signer, retained bytes and a future refere
   node.head = end;
   await assert.rejects(retire(), held(/closing block is saved/));
   assert.equal((await journal.get(key)).closing.block.number, end);
-  assert.deepEqual(node.reads, ['getLastBlockNumber', 'getNetworkInfo', 'getBlockByNumber', 'getNetworkInfo', 'getLastBlockNumber', 'getNetworkInfo', 'getBlockByNumber', 'getNetworkInfo']);
+  assert.deepEqual(node.reads, ['getNetworkInfo', 'getLastBlockNumber', 'getBlockByNumber', 'getNetworkInfo', 'getNetworkInfo', 'getLastBlockNumber', 'getBlockByNumber', 'getNetworkInfo']);
   assert.equal((await approvedWrite(journal)).calls, 0);
   node.head += end - first;
   assert.deepEqual(await retire(), { numberUsedBy: null, sameLogicalAddress: false });
@@ -82,10 +86,10 @@ test('missing content, an independent signer, retained bytes and a future refere
 test('a saved closing block below the last one that can run the request is no end: a later one is saved, and the call is held through its window', async t => {
   for (const number of [0, first - 1]) {
     const { journal, node, key, row, retire } = await start(t);
-    await journal.put(key, { ...row, closing: { build: node.version, block: { number, hash: 'a'.repeat(64) } } });
+    await journal.put(key, { ...row, closing: { build: RC35_BUILD, block: { number, hash: 'a'.repeat(64) } } });
     node.head = end;
     await assert.rejects(retire(), held(/closing block is saved/));
-    assert.deepEqual(await journal.get(key), { ...row, closing: { build: node.version, block: { number: end, hash: 'a'.repeat(64) } } });
+    assert.deepEqual(await journal.get(key), { ...row, closing: { build: RC35_BUILD, block: { number: end, hash: 'a'.repeat(64) } } });
     await assert.rejects(retire(), held(/once block/));
     assert.equal((await approvedWrite(journal)).calls, 0);
     node.head += end - first;
@@ -103,7 +107,7 @@ test('an unavailable closing block, unknown node version or interrupted proof ke
   node.head = end;
   node.version = 'unknown';
   await assert.rejects(retire(), held(/node version/));
-  node.version = '1.0.0-rc.33';
+  node.version = '1.0.0-rc.35';
   node.fail = 'getBlockByNumber';
   await assert.rejects(retire(), held(/read failed/));
   assert.equal((await approvedWrite(journal)).calls, 0);
@@ -140,10 +144,13 @@ test('a changed connection or signed copy at the final check keeps the number he
   const marked = await journal.get(key);
   node.head = end;
   const observe = source.observeBinding;
-  let checks = 0;
-  source.observeBinding = async () => ({ ...await observe(), connectionId: ++checks === 1 ? 'first' : 'second' });
-  await assert.rejects(retire(), held(/connection changed during the proof/));
-  assert.deepEqual(await journal.get(key), marked);
+  // The connection is read twice before the proof starts, and once more at the final check.
+  for (const [before, message] of [[1, /connection changed before the proof/], [2, /connection changed during the proof/]]) {
+    let checks = 0;
+    source.observeBinding = async () => ({ ...await observe(), connectionId: ++checks <= before ? 'first' : 'second' });
+    await assert.rejects(retire(), held(message));
+    assert.deepEqual(await journal.get(key), marked);
+  }
   source.observeBinding = observe;
   let copies = 0;
   await assert.rejects(retireKeyCall(journal, source, key, request, async hash => {
@@ -153,6 +160,47 @@ test('a changed connection or signed copy at the final check keeps the number he
   assert.equal(copies, 2);
   assert.deepEqual(await journal.get(key), marked);
   assert.equal((await approvedWrite(journal)).calls, 0);
+});
+
+test('a route check that refuses, or another connection during the reads, saves no closing block and no proof', async t => {
+  const { journal, node, key, row, source, retire } = await start(t);
+  const { checkRoute } = source, original = node.connectionId;
+  const refusedAt = async (last, saved) => {
+    let checks = 0;
+    source.checkRoute = async () => {
+      if (++checks === last) throw new Error('The proof connection changed');
+      return checkRoute();
+    };
+    await assert.rejects(retire(), held(/read failed/));
+    assert.equal(checks, last);
+    source.checkRoute = checkRoute;
+    assert.deepEqual(await journal.get(key), saved);
+    assert.equal((await approvedWrite(journal)).calls, 0);
+  };
+  const replacedAt = async (message, reason, saved) => {
+    const { readRpc } = source;
+    source.readRpc = async (path, body) => {
+      if (body.params[0].message === message) node.connectionId = original + '-replaced';
+      return readRpc(path, body);
+    };
+    await assert.rejects(retire(), held(reason));
+    assert.notEqual(await source.checkRoute(), original);
+    source.readRpc = readRpc;
+    node.connectionId = original;
+    assert.deepEqual(await journal.get(key), saved);
+    assert.equal((await approvedWrite(journal)).calls, 0);
+  };
+  // Before the mark is read, before the mark is saved, and before the closing block is saved.
+  for (const at of [1, 2]) await refusedAt(at, row);
+  await refusedAt(3, { ...row, closing: {} });
+  await replacedAt('getBlockByNumber', /connection changed/, { ...row, closing: {} });
+  await assert.rejects(retire(), held(/closing block is saved/));
+  const marked = await journal.get(key);
+  node.head = end;
+  // Before the proof, and after it, when only its save is left.
+  for (const at of [1, 2]) await refusedAt(at, marked);
+  await replacedAt('getTransactionStatus', /connection changed during the proof/, marked);
+  assert.deepEqual(await retire(), { numberUsedBy: null, sameLogicalAddress: false });
 });
 
 test('a used number keeps the call held whatever is shown of the transaction that used it, and the call ends by its own blocks', async t => {
@@ -189,10 +237,11 @@ test('a used number keeps the call held whatever is shown of the transaction tha
     const linked = { ...anchor, content: { ...anchor.content, native_tables_hashes: { native_storage_programs: root.toString('hex') } } };
     return { anchor: linked, proof: { ...proof, anchor: linked, proofs: [{ ...entry, terminal, siblings: [sibling.toString('hex')] }] } };
   };
-  let shown = good, asked = 0;
+  const asked = [];
+  let shown = good;
   const original = source.readRpc;
   source.journal = { get: async key => key === 'devnet/native-transfer/' + shown.hash ? shown.kept : undefined };
-  source.chainReader = () => ({ findTransferAtNonce: async () => { asked += 1; return { status: 'found', hash: shown.hash }; } });
+  source.chainReader = () => ({ findTransferAtNonce: async () => { asked.push('findTransferAtNonce'); return { status: 'found', hash: shown.hash }; } });
   source.readRpc = async (path, body) => {
     const { message, data } = body.params[0];
     if (message === 'getNetworkInfo') {
@@ -200,9 +249,10 @@ test('a used number keeps the call held whatever is shown of the transaction tha
       Object.assign(info.response.forks, { osDenomination: { activated: true }, signatureDomain: { activated: false } });
       return info;
     }
+    if (message === 'getTransactionHistory') return { result: 200, response: [shown.body], require_reply: false, extra: null };
     // The other transaction and its two blocks; the node knows nothing of the request itself.
     const other = message === 'getStorageProof' || (data.hash !== undefined && data.hash !== row.hash);
-    if (other) asked += 1;
+    if (other) asked.push(message);
     const value = other ? { getTransactionStatus: shown.status, getTxByHash: shown.body, getStorageProof: shown.proof }[message]
       : message === 'getBlockByNumber' ? { 8: shown.parent, 9: shown.anchor }[data.blockNumber] : undefined;
     return value === undefined ? original(path, body) : { result: 200, response: value, require_reply: false, extra: null };
@@ -247,7 +297,9 @@ test('a used number keeps the call held whatever is shown of the transaction tha
   let reads = 0;
   await assert.rejects(retireKeyCall(journal, source, key, request, async () => ++reads === 2), held(/now holds signed bytes/));
   assert.deepEqual(await retire(), { numberUsedBy: null, sameLogicalAddress: false });
-  assert.deepEqual([asked, node.reads.includes('getAddressNonce')], [0, false], 'neither the other transaction nor the account number is read');
+  // Two proofs reached the history: the one whose delivery check stopped it, and the one that ended the call.
+  assert.deepEqual([asked, node.reads.includes('getAddressNonce')],
+    [['getTransactionStatus', 'getTxByHash', 'getTransactionStatus', 'getTxByHash'], true], 'the account number is read, and the status and body of the other transaction once per proof');
   assert.equal((await approvedWrite(journal)).calls, 1);
 });
 
@@ -285,7 +337,7 @@ for (const state of ['missing', 'different', 'unchanged']) {
     node.head = end;
     if (state === 'unchanged') {
       assert.deepEqual(await retire(), { numberUsedBy: null, sameLogicalAddress: false });
-      assert.equal((await journal.get(key)).closing.build, node.version);
+      assert.equal((await journal.get(key)).closing.build, RC35_BUILD);
     } else {
       await assert.rejects(retire(), { code: 'agreement_handoff_issued' });
       assert.deepEqual(await journal.get(key), saved);
@@ -311,7 +363,7 @@ for (const state of ['unlisted', 'without a window', 'changed around the block',
     await assert.rejects(retire(), { code: 'agreement_handoff_issued' });
     assert.deepEqual((await journal.get(key)).closing, {});
     if (state === 'without a window') {
-      node.version = '1.0.0-rc.33';
+      node.version = '1.0.0-rc.35';
       node.head = end;
       await assert.rejects(retire(), held(/closing block is saved/));
       assert.equal((await journal.get(key)).closing.block.number, end);
@@ -366,4 +418,13 @@ test('retirement explains a saved key call closing block without a node build', 
   await assert.rejects(retire(), held(/saved closing record has no node build.*kept.*nothing is sent/i));
   assert.deepEqual(await journal.get(key), saved);
   assert.deepEqual(node.reads, []);
+});
+
+test('a key call still holds its number on rc.33', async t => {
+  const { node, journal, retire } = await start(t);
+  node.version = '1.0.0-rc.33';
+  await assert.rejects(retire(), held(/closing block is saved/));
+  node.head = end;
+  await assert.rejects(retire(), held(/rc.35/));
+  assert.equal((await approvedWrite(journal)).calls, 0);
 });

@@ -15,7 +15,7 @@ async function signedTwice(t, connection) {
   const w = await retainedLaneWorld(t, standIns, { fileBacked: true, pinVersion: BOUND_PIN_VERSION });
   w.native.context.connectionId = connection;
   const p = await w.issue('TEST-reply', { createNonce: 1, deadline: NOW + 1_800_000 });
-  const chain = createReferenceBlockNode({ address: w.wallet.address, signHex: w.wallet.signHex, notFoundMode: '404' });
+  const chain = createReferenceBlockNode({ reviewed: true, address: w.wallet.address, signHex: w.wallet.signHex, notFoundMode: '404' });
   chain.number = 1;
   const payment = await signPayment(w, p, { change: { reference_block: 100 } });
   const first = await signPayment(w, p, { change: { reference_block: 99 } });
@@ -44,12 +44,14 @@ async function gap(t, name, { spent = true, alreadyIncluded = false } = {}) {
   const operation = { accountId: w.accountId, operationId: p.operationId };
   const intent = tx => w.durable.get(`devnet/native-transfer/${tx.hash}`);
   let preparing = true, pendingReplies = 0;
-  let silent = true, missed = 0, included = 0, firstBlock;
+  let silent = true, missed = 0, included = 0, inProof = 0, firstBlock, named = false;
   w.readNode = async (message, data) => {
     if (message === 'getBlockByNumber' && data.blockNumber === 0) return;
     // A readable pending status lets the reported proof run without
     // starting the first signature's proof. Once in the gap, go silent.
-    if (preparing && message === 'getTransactionStatus' && data.hash === first.hash) {
+    // Once its history has named the first hash as the user of the number, its status does too.
+    if (message === 'getTransactionHistory') named = alreadyIncluded;
+    if (preparing && !named && message === 'getTransactionStatus' && data.hash === first.hash) {
       pendingReplies++;
       return Response.json({ result: 200, response: { state: 'pending' }, require_reply: false, extra: null });
     }
@@ -59,7 +61,7 @@ async function gap(t, name, { spent = true, alreadyIncluded = false } = {}) {
     }
     const answer = await chain.handle({ method: 'nodeCall', params: [{ message, data }] });
     if (message === 'getBlockByNumber' && answer.response) answer.response.content.timestamp = NOW / 1000 + data.blockNumber;
-    if (data?.hash === first.hash && answer.response?.state === 'included') included++;
+    if (data?.hash === first.hash && answer.response?.state === 'included') preparing ? inProof++ : included++;
     return Response.json(answer);
   };
 
@@ -106,6 +108,8 @@ async function gap(t, name, { spent = true, alreadyIncluded = false } = {}) {
   assert.deepEqual(row(start.reported), ['broadcast-answered', 112, undefined]);
   checkGap(await pending(16));
   assert.ok(pendingReplies >= 2);
+  // The reported proof reads the first hash once, as the user of the number.
+  assert.equal(inProof, alreadyIncluded ? 1 : 0);
   preparing = false;
   checkGap(await pending());
   assert.ok(missed > 0);

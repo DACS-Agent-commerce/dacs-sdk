@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './helpers/order-deployment.mjs';
 // The test-only buyer-side wire signer, `createSellerWireClientAuth` (helpers/signed-buyer-driver.mjs): it signs the routes the
 // host answers through `./wire` (a TP-1 profile in every request) and verifies their answers. The unit cases sign against the
 // fixture binding (helpers/wire-buyer.mjs supplies the binding and the verified endpoint proof only); the running-host cases go
@@ -207,7 +208,7 @@ async function runningHost(t) {
   delete config.durableDirectory;
   delete config.commitOnSignature;
   delete config.vetMode;
-  const host = await startSellerHost({ dataDirectory, buildCapabilities: async (lease) => ({ ...withoutPaymentEvidence(config), ...paymentEvidenceFor(lease),
+  const host = await onWindowDeployment(startSellerHost, { dataDirectory, buildCapabilities: async (lease) => ({ ...withoutPaymentEvidence(config), ...paymentEvidenceFor(lease),
     artifactAnchor: nativeArtifactAnchor, ...hostAuthority(), listener: proxyListener() }) });
   t.after(async () => { await host.close(); await rm(dataDirectory, { recursive: true, force: true }); });
   return { f, host };

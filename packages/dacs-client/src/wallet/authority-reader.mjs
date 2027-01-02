@@ -90,7 +90,8 @@ async function observeChainIdentity(authority, record) {
  * the wallet's own claim with its own profile, and a counterparty only when local evidence relates it to the scope (a registered
  * Listing for discovery, the seller of the wallet's own purchase row for a job). For an open payment or verified settlement,
  * the saved seller uses this build's profile and modules. The wire checks the peer's signed profile against it.
- * Unpaid two-sided jobs require the saved seller profile and matching admission. Discovery and remaining jobs require one current enrollment. A job
+ * Unpaid two-sided jobs require the saved seller profile and matching admission. Discovery in a two-sided build uses this build's profile for
+ * the registered seller. Discovery in an ordinary build and remaining jobs require one current enrollment. A job
  * with no saved purchase of this wallet's, or whose purchase's Listing names no seller, answers no participants, the wallet's own claim
  * included. Anything else answers with no participants, which the wire refuses as a participant mismatch. A connection that cannot be authenticated
  * (another chain, a conflicting identity, another endpoint) answers nothing. A transport failure rejects with its original error.
@@ -106,7 +107,8 @@ export function createAuthorityReader(inputs) {
   async function relatedPeers({ sessionId, participants }, own) {
     if (sessionId === DACS_SELLER_DISCOVERY_FORMAT) {
       const registered = await Promise.all(participants.map(seller => listings.isRegistered(seller)));
-      return registered.every(Boolean) ? { claims: participants, useOwnProfile: false } : null;
+      // The node attests only ordinary profiles. The seller signed its discovery document, and the wire compares the profile in it with this one.
+      return registered.every(Boolean) ? { claims: participants, useOwnProfile: TP1_PROFILE_REVISION !== 'TP-1' } : null;
     }
     return purchasePeers(await purchases.findByJobId(sessionId), sessionId, own);
   }

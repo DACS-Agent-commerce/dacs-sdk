@@ -9,7 +9,7 @@ import { losingNode, passWindow } from './helpers/lost-write-node.mjs';
 
 // Imported after the world helpers, which install the client's purchase-admission hook first.
 const { QUALIFIED_LEGACY_ROOM1_COMMIT } = await import('@kynesyslabs/dacs/substrate');
-const { NONCE, REFERENCE_BLOCK, askedLineSeller, knownVersion, toldLines, windowNetworkInfo } = await import('./helpers/asked-line-world.mjs');
+const { NONCE, REFERENCE_BLOCK, WINDOW_BUILD, askedLineSeller, toldLines, windowNetworkInfo } = await import('./helpers/asked-line-world.mjs');
 const { sourceBinding } = await import('./helpers/d5-policy-fixtures.mjs');
 
 for (const cut of ['started', 'sending']) {
@@ -20,7 +20,7 @@ for (const cut of ['started', 'sending']) {
     assert.equal(line.walletAsked, true);
     let unavailable = false, missed = 0;
     const seller = await openSignLineWorld(t, files, { open: true, deployment: windowDeployment(t), now: () => T0 + 600_000, script(node) {
-      Object.assign(node, { version: '1.0.0-rc.33', room10: true });
+      Object.assign(node, { version: '1.0.0-rc.35', room10: true });
       losingNode({ node }, { next: 'lands', unsent: node.confirms[0].hash });
       const reply = node.reply;
       node.reply = row => {
@@ -70,13 +70,23 @@ for (const cut of ['started', 'sending']) {
   });
 }
 
-for (const used of [false, true]) test(`a dispatched delivery at ${used ? 'a used' : 'an unused'} number ends only on the build its transport row names`, async t => {
-  const seller = await askedLineSeller(t, { searched: true }), { chain } = seller, tx = seller.ownWrite(), told = toldLines(t), key = `devnet/native-transfer/${tx.hash}`;
+for (const used of [false, true]) for (const known of [false, true]) test(
+  `a dispatched delivery at ${used ? 'a used' : 'an unused'} number ${known ? 'waits the full window on another known build' : 'ends only on the build its transport row names'}`, async t => {
+  const marks = new Map(), artifactJournal = {
+    withOwnedOrAcquiredLane: (_key, work) => work(),
+    get: async key => structuredClone(marks.get(key)),
+    put: async (key, value) => marks.set(key, structuredClone(value)),
+    async compareAndPut(key, expected, value) {
+      assert.deepEqual(marks.get(key), expected);
+      await this.put(key, value);
+    },
+  };
+  const seller = await askedLineSeller(t, { searched: true, artifactJournal: known ? artifactJournal : undefined }), { chain } = seller, tx = seller.ownWrite(), told = toldLines(t), key = `devnet/native-transfer/${tx.hash}`;
   const number = REFERENCE_BLOCK + 11, { network, chainIdentity } = sourceBinding, reason = used ? 'number-used' : 'chain-unproven';
   seller.saveSigned(tx, 'TEST-operation-delivery');
   if (used) chain.include(seller.otherWrite(), REFERENCE_BLOCK);
   chain.head = number + 16;
-  const closing = { build: '1.0.0-rc.33', block: { number, hash: chain.blockHash(number) } };
+  const closing = { build: known ? '1.0.0-rc.33' : '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', block: { number, hash: chain.blockHash(number) } };
   const closed = { hash: tx.hash, nonce: NONCE, signedTransaction: tx, networkBinding: { network, chainIdentity }, storageWriteReferenceBlock: REFERENCE_BLOCK, storageWriteTries: { count: 0, lastAt: T0 }, closing };
   const ended = { ...closed, stage: 'failed', failure: { blockNumber: number, nonceFence: NONCE - 1 } };
   seller.history.push([key, null]);
@@ -87,11 +97,33 @@ for (const used of [false, true]) test(`a dispatched delivery at ${used ? 'a use
   };
   await held({ ...closed, stage: 'broadcast-accepted' }, 'wallet-asked');
   await held({ ...ended, closing: { block: closing.block } }, 'wallet-asked');
-  knownVersion(t, '1.0.0-rc.34');
   const other = version => ({ ...windowNetworkInfo(), nodeVersion: { version } }), whole = { ...chain.forks };
-  chain.answer = message => (message === 'getNetworkInfo' ? other('1.0.0-rc.34') : undefined);
+  chain.answer = message => (message === 'getNetworkInfo' ? (known ? windowNetworkInfo() : other('1.0.0-rc.36')) : undefined);
+  if (known) {
+    const head = chain.head;
+    await held(ended, used ? 'number-used' : 'wallet-asked');
+    assert.deepEqual(marks.get('dacs/approval-closing/v1/' + tx.hash).block, {
+      number: head, hash: chain.blockHash(head), build: WINDOW_BUILD,
+    });
+    chain.head = head + 15;
+    await held(ended, used ? 'number-used' : 'wallet-asked');
+    chain.head++;
+    assert.deepEqual(await seller.reconcile(), { released: [seller.reservationId], held: [] });
+    return;
+  }
+  const sign = t.mock.method(seller.key, 'signHex'), rpc = t.mock.method(chain.proof.source, 'fetchImpl');
+  await held(ended, reason);
+  assert.match(told().at(-1).says, /the node version and reference block window do not match a known build/);
+  // A known build cannot replace a transport close ahead of its head.
+  const otherKnown = { version: '1.0.0-rc.33' };
+  const head = chain.head;
+  chain.head = number - 1;
+  chain.answer = message => (message === 'getNetworkInfo' ? { ...windowNetworkInfo(), nodeVersion: otherKnown } : undefined);
   await held(ended, reason);
   assert.match(told().at(-1).says, /the node reports another build than the one its saved closing block was read on/);
+  const sends = rpc.mock.calls.filter(({ arguments: [, { body }] }) => ['confirmTx', 'broadcastTx'].includes(JSON.parse(body).params[0].extra));
+  assert.deepEqual({ signatures: sign.mock.callCount(), sends: sends.length }, { signatures: 0, sends: 0 });
+  chain.head = head;
   chain.answer = message => { if (message === 'getNetworkInfo') throw new Error('TEST the read failed'); };
   await held(ended, reason);
   chain.answer = () => undefined;

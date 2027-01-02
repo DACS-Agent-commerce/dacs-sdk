@@ -94,7 +94,7 @@ async function startNode(
         const response = key === "nodeCall:getNetworkInfo"
           ? {
               nodeVersion: { version: "1.0.0-rc.33" },
-              forks: { referenceBlockRoom10: { activated: true } },
+              forks: { l2psSettlement: { activated: true, activationHeight: 0 }, referenceBlockRoom10: { activated: true } },
             }
           : 42;
         res.writeHead(200, { "Content-Type": "application/json" });

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { commitmentFixture, paymentEvidenceFor, withoutPaymentEvidence } from '../../packages/dacs-seller/test/helpers/commitment-fixture.mjs';
 import { NOW, buyer, seller } from '../../packages/dacs-seller/test/helpers/protocol-fixture.mjs';
+import { onWindowDeployment } from '../../packages/dacs-seller/test/helpers/order-deployment.mjs';
 import { hostAuthority } from '../../packages/dacs-seller/test/helpers/kit-wallet-session.mjs';
 import { startSellerHost } from '../../packages/dacs-seller/src/host.mjs';
 import { KIT_TP1_VET_MODE } from '../../packages/dacs-seller/test/helpers/seller-vet-mode.mjs';
@@ -40,7 +41,7 @@ export async function composedKitHost(t, changes = {}) {
     const readOnlyAnswerSigner = async (request) => (request.purpose === 'session-answer' ? Object.freeze({ claim: signer.claim, sign: (bytes) => signer.sign(bytes) }) : signer.readOnlyAnswerSigner(request));
     return { ...built, signer: { ...signer, readOnlyAnswerSigner } };
   };
-  const host = await startSellerHost({ dataDirectory: directory, ...(delegated === undefined ? {} : { delegatedSessions: delegated }), buildCapabilities });
+  const host = await onWindowDeployment(startSellerHost, { dataDirectory: directory, ...(delegated === undefined ? {} : { delegatedSessions: delegated }), buildCapabilities });
   t.after(async () => { await host.close(); await rm(dataDirectory, { recursive: true, force: true }); });
   return { fixture, host, dataDirectory };
 }

@@ -3,6 +3,8 @@
 // names as the block that holds it, and the next block as proof of the write's result. No other network, no funds.
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { canonicalize } from '@kynesyslabs/dacs';
+import { TESTNET_PROFILE_TP1, TP1_BASE_REVISION, TP1_PROFILE_ID } from '@kynesyslabs/dacs/wire';
 import { ownNetwork } from '../../packages/dacs-client/test/helpers/own-network.mjs';
 import { T0 } from '../../packages/dacs-client/test/helpers/tp1-node-fixture.mjs';
 import { newDataDirectory } from '../../packages/dacs-seller/test/helpers/cli-start-purchase-world.mjs';
@@ -22,6 +24,24 @@ const HEAD = JSON.parse(recorded('getLastBlockNumber', {}).raw).response;
 
 /** The domain every transaction signature carries on the private network, from its recorded network information. */
 export const SIGNATURE_DOMAIN = signatureDomainFromNetworkInfo(JSON.parse(replies.find(({ message }) => message === 'getNetworkInfo').raw).response);
+
+// What the real node attests: this one revision, in exactly these five fields, and these modules. It doesn't follow the build under test.
+const ATTESTED = { id: TP1_PROFILE_ID, revision: 'TP-1', base: TP1_BASE_REVISION };
+
+/**
+ * The real node's answer to `getParticipantEnrollmentProof`. `rows` are all entries of its registry, `data` is the question, and
+ * `at` is `{ chainIdentity, pinVersion, height, blockHash }` of the node. A participant without a row gets a signed answer with
+ * empty `entries`. One row of any participant with another revision, other fields or other modules makes every answer a 503.
+ */
+export function enrollmentAnswer(rows, data, { chainIdentity, pinVersion, height, blockHash }) {
+  const profile = canonicalize({ ...ATTESTED, chainIdentity, pinVersion }), modules = canonicalize(TESTNET_PROFILE_TP1.tuple);
+  if (rows.some((row) => canonicalize(row.profile) !== profile || canonicalize(row.modules) !== modules)) {
+    return { result: 503, response: 'enrollment_unavailable', require_reply: false, extra: null };
+  }
+  const { version, ...request } = data;
+  return successEnvelope(signResponse({ version, request, chainIdentity, height, blockHash, complete: true,
+    entries: rows.filter(({ claim }) => claim === request.participantClaim) }));
+}
 
 // How many blocks the private node's build accepts a signed height behind its own (referenceBlockRoom10).
 const ROOM = 10;
@@ -89,9 +109,8 @@ export async function ownPaidNetwork(t) {
         if (message === 'getLastBlockNumber') return Response.json({ ...JSON.parse(row.raw), response: HEAD + network.blocksLater });
         if (row) return new Response(row.raw, { status: row.status, headers: { 'content-type': 'application/json' } });
         if (message === 'getParticipantEnrollmentProof') {
-          const { version, ...request } = data;
-          return Response.json(successEnvelope(signResponse({ version, request, chainIdentity, height: 2, blockHash: rig.blockTwoHash, complete: true,
-            entries: [enrolled(request.participantClaim)] })));
+          const answer = enrollmentAnswer([enrolled(data.participantClaim)], data, { chainIdentity, pinVersion, height: 2, blockHash: rig.blockTwoHash });
+          return Response.json(answer, { status: answer.result });
         }
         const response = await scripted(url, init);
         return response.status === 200 ? Response.json(privateAnswer(call, await response.json(), HEAD + network.blocksLater, blocks)) : response;

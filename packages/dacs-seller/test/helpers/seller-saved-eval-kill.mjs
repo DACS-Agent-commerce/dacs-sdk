@@ -9,6 +9,7 @@ import { commitmentFixture, paymentEvidenceFor } from './commitment-fixture.mjs'
 import { contextCapability } from './host-context-client.mjs';
 import { hostAuthority } from './kit-wallet-session.mjs';
 import { proxyListener } from './listener-host.mjs';
+import { onWindowDeployment } from './order-deployment.mjs';
 import { FIXTURE_ENDPOINT } from './wire-buyer.mjs';
 import { KIT_TP1_VET_MODE } from './seller-vet-mode.mjs';
 
@@ -37,7 +38,7 @@ Database.prototype.exec = function (sql) {
   return result;
 };
 
-const host = await startSellerHost({
+const host = await onWindowDeployment(startSellerHost, {
   dataDirectory,
   buildCapabilities: async (lease) => ({
     ...config,

@@ -67,7 +67,7 @@ import { observedTransaction } from './dacs/transfer-record.mjs';
 import { ADDITIONAL_FEE_UNSUPPORTED, isRecord, nodeProjectedNonce, OS_INTEGER, OS_DIGITS_MAX } from './dacs/chain.mjs';
 import { normalizeDemosAddress } from './signatures.mjs';
 import { projectDiagnostic, projectDiagnosticOperation, DIAGNOSTIC_LIMITS } from './diagnostic-projection.mjs';
-import { StaleProtocolCheck, purchaseTimes, approvalDate, approvalEnds, PAYMENT_START_MIN_LEFT_MS, OFFLINE_AGREEMENT_MODE, assertAgreementPaymentHeld, buildAnchorWrite, protocolApprovalFields, protocolStageHelp, protocolView, diagnosticProtocolView, planRunningOf, unpaidProofOf, checksBothSides, requirePurchasePolicy, requirePaymentTime, approvalRenewalOf, continuationOf, checkedRenewalOf, restartReaderOf, paymentSoFar, createSellerRequestRecords, BUYER_CANCEL, closesPayments, closeUncalledOf, earlierHandoffOf, finishPaymentClose } from './dacs/protocol-purchases.mjs';
+import { StaleProtocolCheck, purchaseTimes, approvalDate, approvalEnds, PAYMENT_START_MIN_LEFT_MS, OFFLINE_AGREEMENT_MODE, assertAgreementPaymentHeld, buildAnchorWrite, protocolApprovalFields, protocolStageHelp, protocolView, diagnosticProtocolView, planRunningOf, unpaidProofOf, checksBothSides, requirePurchasePolicy, settlementRuleOf, requirePaymentTime, approvalRenewalOf, continuationOf, checkedRenewalOf, restartReaderOf, paymentSoFar, createSellerRequestRecords, BUYER_CANCEL, closesPayments, closeUncalledOf, earlierHandoffOf, finishPaymentClose } from './dacs/protocol-purchases.mjs';
 import { usesNativeAgreementPayment } from './dacs/native-agreement-payment-consumer.mjs';
 import { HANDED_TO_WALLET, paymentFacts, requireUnpaid, unmarkedApprovalHeld as heldWithoutMark } from './dacs/unpaid-closing.mjs';
 import { attachSource, confirmedPayment, paymentReceipts, paymentRecoveryStep, RECOVERY_REFUSALS } from './dacs/purchase-completion.mjs';
@@ -171,6 +171,8 @@ export const ACTIONABLE = new Set(['agreement_pending', 'awaiting_approval', 'ap
 const HASH_TEXT = /^(?:0x)?([0-9a-fA-F]{64})$/;
 const linkable = (operation, held) => (ACTIONABLE.has(operation.status) && !held) || (operation.status === 'settled_verified' && operation.state?.protocol?.stage === 'awaiting-countersignature');
 const PAID_STATUSES = new Set([...PAYMENT_OPEN, 'settled_verified']);
+const SETTLEMENT_REFUSALS = { missing: 'This network does not show the settlement rule this purchase needs, so no payment was handed out. Nothing was signed or sent, and the purchase stays as it is.',
+  unread: 'The node gave no clear answer about the settlement rule this purchase needs, so no payment was handed out. Nothing was signed or sent. Try again shortly.' };
 const isTwoSided = operation => operation?.terms?.protocol?.partyCheck === 'two-sided';
 const unmarkedApprovalHeld = (operation, proof, db) => isTwoSided(operation) && heldWithoutMark(operation, proof, db);
 export { PURCHASE_HELD };
@@ -1472,9 +1474,13 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       ops.record(operation.id, 'handoff_refused', { reason: 'payment_terms_cancelled', expectedNonce });
       return { operation, payload: null, refused: 'payment_terms_cancelled', refusal: PAYMENT_TERMS_CANCELLED };
     }
-    if (twoSidedOrder(operation) && paymentFacts(db, operation.id, { signed: 'none', claim: 'none' }).handoff === 'none' && await paymentRead(operation, () => protocol.refreshUnpaidDomain?.(operation)) === false) return unknownHandoff(operation);
+    let networkInfo;
+    if (twoSidedOrder(operation) && paymentFacts(db, operation.id, { signed: 'none', claim: 'none' }).handoff === 'none' && await paymentRead(operation, () => protocol.refreshUnpaidDomain?.(operation, info => { networkInfo = info; })) === false) return unknownHandoff(operation);
     const final = await recheckListing(operation, { fresh: true });
     if (final.outcome !== 'same') return refuseListing(final);
+    // Asked last. Refused here, the order stays approved: no number, amount or coordinates are saved or freed.
+    const rule = isTwoSided(operation) ? await paymentRead(operation, options => settlementRuleOf(protocol, operation, networkInfo, options)).catch(() => 'unread') : 'active';
+    if (rule !== 'active') return { ...heldHandoff(operation, 'network_identity_unverified'), refusal: SETTLEMENT_REFUSALS[rule] };
     let issued = false, coords, payLeftMs, approvalRefusal = null;
     try { coords = transaction(db, () => {
       authorizedPortalPurchase(operationId, token);

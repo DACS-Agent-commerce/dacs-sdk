@@ -270,19 +270,16 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     return { status: 'present', artifact: clone(native.data), ...(native.metadata.artifactKind !== undefined ? { artifactKind: native.metadata.artifactKind } : {}), receipt, demosEvidence: evidence, evidenceMode: mode,...({networkBinding:clone(sourceCapability.transportBinding),finality:'not-established'}) };
   }
 
-  // The history supplies only a hash. It must be read to its end, unchanged, and hold one confirmed write of `address` to this program.
-  // Rows of other senders are listed there too and are skipped. Pages may be shorter than asked.
+  // The history supplies only a hash. It is read, newest first, up to the page of the first confirmed write of `address` to this
+  // program. That page must hold only that one, and it must be the CREATE. Nothing older can touch the program: its address is made from
+  // the CREATE's wallet number. Rows of other senders are listed there too and are skipped. Pages may be shorter than asked, so only an
+  // empty one is the end. The reader's deadline is the only bound.
   async function historyCreate(native, address) {
-    const page = async (start, limit) => {
+    const limit = 50;
+    let start = 0, more = true, hash;
+    while (more) {
       const rows = await nodeCall('getTransactionHistory', { address, type: 'storageProgram', start, limit }, { maxBytes: 4 * 1024 * 1024 });
       if (!Array.isArray(rows) || rows.length > limit) reject('indeterminate', 'malformed storage history page');
-      return rows;
-    };
-    const pageRows = 50, maxPages = 40;
-    let start = 0, more = true, newest, hash;
-    for (let read = 1; more && read <= maxPages; read++) {
-      const rows = await page(start, pageRows);
-      newest ??= rows[0]?.hash;
       for (const row of rows) {
         const c = row?.content, from = typeof c?.from === 'string' ? c.from.toLowerCase() : '';
         if (EXACT_OWNER.test(from) && from !== address) continue;
@@ -295,9 +292,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         hash = row.hash;
       }
       start += rows.length;
-      if (rows.length < pageRows || read === maxPages) more = (await page(start, 1)).length > 0;
+      more = rows.length > 0 && !hash;
     }
-    if (more || !hash || (await page(0, 1))[0]?.hash !== newest) reject('indeterminate', 'missing or unstable CREATE');
+    if (!hash) reject('indeterminate', 'missing CREATE');
     return hash;
   }
 

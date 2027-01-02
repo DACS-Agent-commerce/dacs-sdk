@@ -40,7 +40,7 @@ const minus = (left, right) => left.map((store, at) => ({ rows: store.rows - rig
 // rule, since the seller confirms the kept bytes of a stopped write again only there.
 async function clockedShop(t, manualOperator) {
   let at = T0;
-  const node = Object.assign(replayNode(), { version: '1.0.0-rc.33', room10: true });
+  const node = Object.assign(replayNode(), { version: '1.0.0-rc.35', room10: true });
   const shop = await roomShop(t, { node, manualOperator, options: { ...windowDeployment(t), clock: { now: () => at } } });
   return { shop, waitAfter: (stops) => { at += 600_000 * 2 ** (stops - 1); } };
 }
@@ -48,7 +48,7 @@ async function clockedShop(t, manualOperator) {
 // A first broadcast (no refused confirmation) can still have one exact
 // resend after a drop within the signed window.
 function dropShop(t, options) {
-  const node = Object.assign(replayNode(), { version: '1.0.0-rc.33', room10: true });
+  const node = Object.assign(replayNode(), { version: '1.0.0-rc.35', room10: true });
   return roomShop(t, { ...options, node, options: windowDeployment(t), afterCommitmentSeed: dueDrop });
 }
 
@@ -442,7 +442,7 @@ test('a lost Listing and a reopened commitment each need their own proof before 
 // returned slots here, after the wallet itself proved and replaced the lost CREATE.
 async function unpaidShop(t, lost) {
   let at = T0;
-  const node = Object.assign(replayNode(), { version: '1.0.0-rc.33', room10: true });
+  const node = Object.assign(replayNode(), { version: '1.0.0-rc.35', room10: true });
   const shop = await roomShop(t, { node, deliveryEvidence: true, manualOperator: () => true,
     options: { ...windowDeployment(t), clock: { now: () => at } } });
   const { world } = shop, empty = journalRows(world.directory), idle = shop.report();
@@ -697,7 +697,7 @@ async function stoppedFiveTimesWithLedger(t) {
   const shop = await roomShop(t, { openWorld: async () => {
     seller = await openSignLineWorld(t, sellerFiles(t), { now: () => at, deployment: windowDeployment(t),
       script: node => {
-        Object.assign(node, { version: '1.0.0-rc.33', room10: true });
+        Object.assign(node, { version: '1.0.0-rc.35', room10: true });
         // The default scripted block lists every applied write. Later writes must not change earlier blocks.
         const fetch = node.fetch;
         node.fetch = async (url, init) => {

@@ -681,6 +681,30 @@ test('a node with an unknown height rule gets no preview and no permit', async t
   assert.deepEqual(countsOf(w), NONE);
 });
 
+test('an ordinary payment is signed on the clean rc.35 build and refused before any signature on another one', async t => {
+  const commit = '6efbaae1d337adc89009955b59585dc25bee568a', build = { commit, dirty: false };
+  const world = async fields => {
+    const w = await paidWorld(t);
+    Object.assign(w.node, { version: '1.0.0-rc.35', room10: true, head: 10 });
+    w.node.intercept = row => {
+      if (messageOf(row) !== 'getNetworkInfo') return null;
+      const info = networkInfo(w.node);
+      // `fields` is all the node says beside its version: a case without `commit` must not get the reviewed one from the fixture.
+      info.response.nodeVersion = { version: w.node.version, ...fields };
+      return Response.json(info);
+    };
+    return w;
+  };
+  const w = await world(build), request = w.request(), { permit } = await permitFor(w.session.wallet, request);
+  const sent = await sendInPass(w, w.session.wallet, request, { paidApproval: permit });
+  assert.deepEqual([sent.success, countsOf(w), w.node.broadcasts[0]?.content.reference_block], [true, ONE_SEND, 10], JSON.stringify(sent));
+  for (const fields of [{ ...build, commit: 'e2523ed9a5298ee029936853de2e8e9d44994301' }, { ...build, dirty: true }, { dirty: false }]) {
+    const other = await world(fields);
+    await assert.rejects(other.session.preparePaidWrite(other.request(), FEE), hasCode('node_window_unknown'), JSON.stringify(fields));
+    assert.deepEqual([countsOf(other), marks(other)], [NONE, { keys: 0, signed: 0, effects: 0, broadcasts: 0 }]);
+  }
+});
+
 test('one permit makes one key call even when the library asks twice', async t => {
   const { Demos } = await loadNodeDemos(), sign = Demos.prototype.sign;
   for (const create of [false, true]) {

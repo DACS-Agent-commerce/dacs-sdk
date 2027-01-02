@@ -44,7 +44,7 @@ export async function peer(t, chain, { subject = buyer, evaluator = seller } = {
       f.state.tx = chain.getTxByHash(f.signed.hash);
       f.state.status = chain.getTransactionStatus(f.signed.hash);
       f.state.block = chain.getBlockAnswer(height);
-      f.state.native = chain.getStorageProgram(f.signed.content.to);
+      f.state.native = chain.getStorageProgramPage(f.signed.content.to);
       f.state.rows = [nodeSearchRow(f.state.native)];
     }
     w.history.unshift(structuredClone(f.state.tx));
@@ -60,13 +60,17 @@ export async function peer(t, chain, { subject = buyer, evaluator = seller } = {
     const response = nodeHistoryPage(w.history, data);
     return Response.json({ result: 200, response });
   }
+  // As a real node, the fixture's node also answers for the writer's storage history.
+  const node = { fetchImpl: (url, init) => (init.body && JSON.parse(init.body).params[0].message === 'getTransactionHistory'
+    ? fetchImpl(url, init) : w.fixture.fetchImpl(url, init)) };
   function open() {
-    const sourceCapability = registeredSource(session, { fixture: w.node ?? w.fixture });
+    const sourceCapability = registeredSource(session, { fixture: w.node ?? node });
     const adapter = liveAdapter(session, sourceCapability, { ownWriter: subject.claim });
     const reader = { ...adapter, async verifyReceipt(input) {
       w.verified = input.signedProjection;
       return adapter.verifyReceipt(input);
     }, async read(...args) {
+      if (w.readError) throw w.readError.error;
       const result = await adapter.read(...args);
       w.reads.push(result);
       return result;
@@ -90,6 +94,7 @@ export async function peer(t, chain, { subject = buyer, evaluator = seller } = {
       parts: { stored: check } },
     { buyer: evaluator.claim, seller: subject.claim });
     w.close = host.close;
+    w.log = host.log;
     w.receipt = host.state.provider.receiptOf;
   }
   t.after(async () => { await w.close?.(); rmSync(directory, { recursive: true, force: true }); });

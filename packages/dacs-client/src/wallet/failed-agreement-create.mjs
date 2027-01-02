@@ -1,7 +1,7 @@
 // Only the bridge reading back a claimed Agreement can request this release. Ordinary storage
 // readback (including a wallet relay's copy of a request) has no entry in this map.
 import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
-import { closingVersion, storageWriteAccountNonce } from '@kynesyslabs/dacs/substrate';
+import { closingForks, closingVersion, storageWriteAccountNonce } from '@kynesyslabs/dacs/substrate';
 import { createEffectHistory, nativeWalletLaneKey } from './effect-history.mjs';
 import { destinationOnly, endedCall, endedWrite, provedCreateEnd } from './create-end.mjs';
 import { createJournals } from './journal-identity.mjs';
@@ -121,7 +121,7 @@ export async function readFailedAgreement(row, reads) {
 // saves the mark and obtains the shared window proof.
 export async function releaseFailedAgreement({ plan, journal: wallet, requestHash }, {
   journal, pins, row, latest, binding, context, recover, node, readStatus, failedInBlock, verifiedInclusion,
-  failedStorageWrite, closeUnrun, saveIntent, saveLane, fetchImpl, timeoutMs, failedOwnerList,
+  failedStorageWrite, closeUnrun, fateReads, checkRoute, saveIntent, saveLane, fetchImpl, timeoutMs, failedOwnerList,
 }) {
   const signed = plan.authorizedTransaction, { hash, content } = signed, { from, nonce } = content;
   const { stores, withLock } = createJournals(wallet, journal);
@@ -137,7 +137,7 @@ export async function releaseFailedAgreement({ plan, journal: wallet, requestHas
     && logicalToStorageProgramName(plan.logicalAddress) === plan.programName && content.to === plan.nativeAddress && plan.owner === from
     && !row.receipt && (replaced || (!latest.receipt && (!latest.closing?.block || same(row.closing, latest.closing)))));
   return withLock(nonceLock(pins, content), async () => {
-    const { calls, unnumberedHeld } = await matchingCalls(stores, { journal, pins }, signed, requestHash, decided);
+    const { calls, unnumberedHeld } = await matchingCalls(stores, { journal, pins, fateReads }, signed, requestHash, decided);
     const connection = async () => requireProof(binding.connectionId && (await context()).connectionId === binding.connectionId);
     const missing = () => absent(plan, node, { endpoint: pins.endpoint, fetchImpl, timeoutMs, failedOwnerList });
     const readFailure = () => readFailedBlock(row, { pins, binding, context, node, readStatus, failedInBlock, verifiedInclusion, failedStorageWrite });
@@ -147,23 +147,26 @@ export async function releaseFailedAgreement({ plan, journal: wallet, requestHas
       const first = await readFailure(), blockNumber = first.status.blockNumber;
       const readRules = async () => {
         const info = await node('getNetworkInfo', {});
+        await checkRoute(info);
         requireProof(neverAppliesAgain(info, blockNumber));
-        return { build: closingVersion(info), usedByFailure: failureUsesNumber(info, blockNumber) };
+        const forks = closingForks(info, content.reference_block, row.closing?.forks);
+        requireProof(forks);
+        return { build: closingVersion(info), forks, usedByFailure: failureUsesNumber(info, blockNumber) };
       };
       requireProof(failedInBlock(first.status));
-      const { build, usedByFailure } = await readRules();
+      const { build, forks, usedByFailure } = await readRules();
       const failure = { blockNumber, blockHash: first.blockHash, nonceFence: nonce - 1, usedByFailure };
       const verify = async () => {
         requireProof((await recover()).connectionId === binding.connectionId && await missing());
         await connection();
-        requireProof(same(await readRules(), { build, usedByFailure }));
+        requireProof(same(await readRules(), { build, forks, usedByFailure }));
         const last = await readFailure();
         requireProof(last.blockHash === first.blockHash && last.status.state === first.status.state
           && canonicalize(last.body) === canonicalize(first.body));
         return failure;
       };
       if (usedByFailure) {
-        failed = { ...row, networkBinding: binding, stage: 'failed', closing: row.closing ?? { build, block: null }, failure: await verify() };
+        failed = { ...row, networkBinding: binding, stage: 'failed', closing: { ...(row.closing ?? { build, block: null }), forks }, failure: await verify() };
         await saveIntent(failed);
       } else {
         // A failure that spent its number releases no number. Reuse needs the end of every unnumbered call.
@@ -180,11 +183,12 @@ export async function releaseFailedAgreement({ plan, journal: wallet, requestHas
     const { failure, closing } = failed;
     requireProof(provedCreateEnd(failed, pins, signed));
     if (!failure.usedByFailure) {
-      const end = { build: closing.build, block: closing.block, proof: { numberUsedBy: null, sameLogicalAddress: false } };
+      const end = { build: closing.build, block: closing.block, proof: { numberUsedBy: null, sameLogicalAddress: false }, forks: closing.forks };
       for (const { store, key, row: call } of calls) {
         if (call.closing) requireProof(same(call.closing, end));
         else {
           const closed = { ...call, closing: end };
+          await checkRoute();
           await store.put(key, closed);
           requireProof(same(await store.get(key), closed));
         }

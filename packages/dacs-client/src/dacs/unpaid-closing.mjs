@@ -1,6 +1,6 @@
 import { signedBuyerCreate } from '../wallet/buyer-record-create.mjs';
 import { provenEnd, validClosing } from '../wallet/native-dispatch-history.mjs';
-import { endedCall } from '../wallet/create-end.mjs';
+import { endedCall, savedForks } from '../wallet/create-end.mjs';
 import { isDacs5SessionTransitionAllowed } from '@kynesyslabs/dacs';
 import { isTp1WireProfile, TP1_BASE_REVISION, TP1_PROFILE_ID } from '@kynesyslabs/dacs/wire';
 import { STORAGE_WRITE_SUBMISSION_PROFILE, storageWriteAccountNonce } from '../devnet-demo/storage-write-recovery.mjs';
@@ -96,7 +96,7 @@ const storageFields = new Set(['storageWriteGas', 'storageWriteReferenceBlock', 
 const whole = value => Number.isSafeInteger(value) && value >= 0;
 const hashText = value => text(value) && /^[0-9a-f]{64}$/.test(value);
 
-const nativeClosingFields = new Set(['block', 'build', 'stage', 'failure', 'head']);
+const nativeClosingFields = new Set(['block', 'build', 'stage', 'failure', 'head', 'forks']);
 function consistentNativeReleaseFailure(failure, nonce) {
   return hasKeys(failure, ['blockNumber', 'blockHash', 'nonceFence', 'usedByFailure'])
     && whole(failure.blockNumber) && hashText(failure.blockHash)
@@ -108,6 +108,7 @@ function consistentNativeReleaseFailure(failure, nonce) {
 // of the payment's own failure can be lower.
 function consistentNativeClosing(closing, nonce, ownFailure = false) {
   if (!isRecord(closing) || !validClosing(closing) || Object.keys(closing).some(key => !nativeClosingFields.has(key))) return false;
+  if (Object.hasOwn(closing, 'forks') && !savedForks(closing)) return false;
   if (Object.hasOwn(closing, 'stage') && !activeStages.has(closing.stage)) return false;
   if (Object.hasOwn(closing, 'failure') && !consistentNativeReleaseFailure(closing.failure, nonce)) return false;
   if (Object.hasOwn(closing, 'head') && (!whole(closing.head) || Object.hasOwn(closing, 'stage')
@@ -120,7 +121,7 @@ function consistentNativeClosing(closing, nonce, ownFailure = false) {
 function failedInFinalBlock(record) {
   const { closing, failure, networkBinding, nonce, signedTransaction } = record;
   return signedTransaction.content.type === 'native' && isRecord(networkBinding) && isRecord(closing)
-    && (hasKeys(closing, ['block', 'build']) || hasKeys(closing, ['block', 'build', 'stage']) || hasKeys(closing, ['block', 'build', 'head']))
+    && (hasKeys(closing, ['block', 'build', 'forks']) || hasKeys(closing, ['block', 'build', 'forks', 'stage']) || hasKeys(closing, ['block', 'build', 'forks', 'head']))
     && consistentNativeReleaseFailure(failure, nonce) && provenEnd(record, signedTransaction, networkBinding, nonce);
 }
 
@@ -208,7 +209,7 @@ function buyerClosing(record, content) {
   if (!signedBuyerCreate(content)
     || !isRecord(closing) || !validClosing(closing)
     || !(closing.block === null ? hasKeys(closing, ['block'])
-      : hasKeys(closing, ['block', 'build']) && hasKeys(closing.block, ['number', 'hash']))) return false;
+      : (hasKeys(closing, ['block', 'build']) || (hasKeys(closing, ['block', 'build', 'forks']) && savedForks(closing))) && hasKeys(closing.block, ['number', 'hash']))) return false;
   if (stage !== 'failed') return activeStages.has(stage);
   if (failure?.unsent === true) return hasKeys(failure, ['unsent']);
   return hasKeys(failure, ['blockNumber', 'nonceFence']) && failure.nonceFence === record.nonce - 1
@@ -508,7 +509,7 @@ export async function refreshUnpaidDomain(transport, journal, options) {
     const read = transport && domainReaders.get(transport);
     if (!read) return !rig;
     const pending = read(journal);
-    return pending ? (await pending, true) : !rig;
+    return pending ? ((options.seen ?? (() => {}))(await pending), true) : !rig;
   } catch { return false; }
 }
 

@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './order-deployment.mjs';
 // A composed seller host for the guard's re-hold tests (kit-operation-switch.test.mjs): the factory-form host over the
 // commitment fixture with the seller key's three roles counted apart, its wallet session over one scripted node, and a spied
 // artifact anchor whose commitment CREATE can be one an earlier process retained (retained-create-recovery.mjs). The same
@@ -57,7 +58,7 @@ export async function switchHost(t) {
     walletSession: testWalletSession({ node }).walletSession, participantImplementations: enrollment(), listener: proxyListener(), now: () => NOW }) };
   t.after(async () => { for (const host of hosts) await host.close().catch(() => {}); await rm(dataDirectory, { recursive: true, force: true }); });
   return { f, counts, node, anchor, dataDirectory,
-    start: async () => { const host = await startSellerHost(options); hosts.push(host); return host; },
+    start: async () => { const host = await onWindowDeployment(startSellerHost, options); hosts.push(host); return host; },
     current: () => hosts.at(-1),
     executes: () => node.calls.filter((message) => message === 'confirmTx' || message === 'broadcastTx').length };
 }

@@ -84,6 +84,17 @@ test("open payments and verified settlement keep the saved seller without an ent
   await assert.rejects(assertTp1Authority(binding, local, [SELLER], DISCOVERY), mismatch);
 });
 
+test('an ordinary build asks for one current enrollment of a registered seller at discovery', async t => {
+  const w = readerWorld(t), binding = await w.bind(), local = w.owner.currentLocal();
+  await assertTp1Authority(binding, local, [SELLER], DISCOVERY);
+  assert.equal(w.reads.enrollment, 1);
+  for (const entries of [[], [enrollment(SELLER, { revoked: true })]]) {
+    w.enrolled.set(SELLER, entries);
+    await assert.rejects(assertTp1Authority(binding, local, [SELLER], DISCOVERY), mismatch);
+  }
+  assert.equal(w.reads.enrollment, 3);
+});
+
 test('only the exact two-sided marker blocks an unpaid job even with a current enrollment', async t => {
   const w = readerWorld(t), binding = await w.bind(), local = w.owner.currentLocal(), signer = countingSigner(BUYER);
   const row = purchaseRow(JOB);

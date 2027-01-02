@@ -302,7 +302,7 @@ test('start with default limits returns committed orders to capacity on complete
   const hour = 3_600_000, mark = 20;
   // Only a build with a last block for a signed write lets the seller close an unpaid order. The seller published its Listing over the
   // same node connection, so the Listing's CREATE records the started session's exact binding.
-  const deployment = windowDeployment(t), build = { version: '1.0.0-rc.33', room10: true };
+  const deployment = windowDeployment(t), build = { version: '1.0.0-rc.35', room10: true };
   const publisher = await purchaseWorld(t, { deployment });
   Object.assign(publisher.node, build);
   const published = await publisher.start(), listingBinding = structuredClone(published.binding);
@@ -322,9 +322,9 @@ test('start with default limits returns committed orders to capacity on complete
   Object.assign(node, build, { head: 8 });
   node.reply = row => {
     const call = row.body?.params?.[0], number = call?.data?.blockNumber;
-    if (call?.message !== 'getBlockByNumber' || !(number >= mark)) return undefined;
+    if (call?.message !== 'getBlockByNumber' || !(number >= 3)) return undefined;
     const included = [...node.applied.values()].filter(tx => node.blockOf(tx) === number);
-    return jsonResponse(ok(nodeBlock(node, number, (T0 + hour) / 1000, included.map(tx => tx.hash))));
+    return jsonResponse(ok(nodeBlock(node, number, (number >= mark ? T0 + hour : T0) / 1000, included.map(tx => tx.hash))));
   };
   const run = await runStartOver(t, world);
   assert.ok(run.started);

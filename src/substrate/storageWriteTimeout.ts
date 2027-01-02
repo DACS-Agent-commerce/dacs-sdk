@@ -24,25 +24,34 @@ function block(value: unknown): value is StorageWriteClosingBlock {
 // commitment uses the successor as its effective close, so bind both heights.
 export function timeoutWindow(
   progress: TimeoutProgress, scope: string, first: number, closing: number, head: number, margin: number,
-  fail: (detail: string) => never,
+  fail: (detail: string) => never, route?: string, legacyScope?: string,
 ) {
   const { previous, close, witness } = progress;
   const digest = (prefix: unknown) => sha256Hex(canonicalize({ scope, context: progress.context, prefix }));
   let anchor: StorageWriteClosingBlock | undefined;
   let listed: StorageWriteClosingBlock | null = null;
   if (!block(close) || close.number > closing) fail("invalid closing block for the saved window");
+  let priorListing: StorageWriteClosingBlock | null = null;
+  const prior = isRecord(previous) && isRecord(previous.prefix) ? previous.prefix.route : undefined;
+  // A row of another node address earns nothing, but it must still be this write's own row.
   if (previous != null) {
     const row = isRecord(previous) ? previous : {};
     const p = row.prefix;
+    const old = legacyScope !== undefined && isRecord(p) &&
+      row.binding === sha256Hex(canonicalize({ scope: legacyScope, context: progress.context, prefix: p }));
     if (!isRecord(p) || p.first !== first || !block(p.last) || p.last.number < first ||
         p.last.number >= close.number || typeof p.head !== "number" || !Number.isSafeInteger(p.head) ||
         p.head > head || p.last.number + margin > p.head ||
         !(p.listed === null || (block(p.listed) && p.listed.number >= first && p.listed.number <= p.last.number)) ||
-        row.binding !== digest(p)) {
+        (!old && row.binding !== digest(p))) {
       return fail("the saved window does not match this write, chain, build or close");
     }
-    anchor = p.last;
-    listed = p.listed;
+    // A validated legacy timeout has no node identity. Preserve its witness
+    // checks, but rebuild the range before giving it any credit.
+    if (!old && prior === route) {
+      anchor = p.last;
+      listed = p.listed;
+    } else priorListing = p.listed;
   }
 
   // Once consumed, a listing can only contradict a fresh read. It never
@@ -62,6 +71,9 @@ export function timeoutWindow(
       await progress.remember(point);
     },
     checkListings(listings: StorageWriteClosingBlock[]) {
+      if (priorListing && !listings.some(item => item.number === priorListing!.number && item.hash === priorListing!.hash)) {
+        fail("a legacy listing changed or falls outside this window");
+      }
       if (seen && !listings.some(item => item.number === seen.number && item.hash === seen.hash)) {
         fail("a saved listing changed or falls outside this window");
       }
@@ -87,7 +99,7 @@ export function timeoutWindow(
     },
     async interrupted(errors: unknown[]) {
       if (seen || !checked || !errors.every(error => progress.isTimeout(error))) return;
-      const prefix = { first, head, ...checked };
+      const prefix = { first, head, ...checked, ...(route && { route }) };
       await progress.save({ prefix, binding: digest(prefix) });
     },
   };

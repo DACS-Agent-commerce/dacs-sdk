@@ -685,7 +685,8 @@ test('the README adoption path runs from an empty directory with recorded fixtur
   sudo('install', '-m', '0660', '-o', runner, '-g', SELLER, '/dev/null', transcriptFile);
   assert.equal(readFileSync(transcriptFile, 'utf8'), '');
   asSeller('test', '-w', transcriptFile);
-  const loader = cliFixtureLoader({ app: APP, work: staging, allowedPorts: [nodePort], nodeCa: node.caFile, fixtureRecord });
+  // The record names the one reviewed build, whose window is not proven, so readiness needs the practice deployment.
+  const loader = cliFixtureLoader({ app: APP, work: staging, allowedPorts: [nodePort], nodeCa: node.caFile, fixtureRecord, windowDeployment: true });
   const registerFile = join(staging, 'register-cli-fixture.mjs'), registerText = readFileSync(registerFile, 'utf8');
   const registerModules = [...registerText.matchAll(/"(file:\/\/[^"]+)"/g)].map(([, url]) => fileURLToPath(url));
   const hook = registerModules.find((path) => path.endsWith('/cli-fixture-loader-hook.mjs'));

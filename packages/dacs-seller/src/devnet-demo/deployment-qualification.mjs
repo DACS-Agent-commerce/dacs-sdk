@@ -47,9 +47,8 @@ const QUALIFICATION_DEADLINE_MS = 10_000;
 const ORDER_COMPLETION_MARGIN_MS = 26 * 60 * 60 * 1000;
 const RELEASE_OBSERVATION_MAX_AGE_MS = 10_000;
 const EVIDENCE_LIMITS = Object.freeze({ maxBytes: READ_MAX_BYTES, maxValues: 13, maxDepth: 3, maxListEntries: 4 });
-const NODE_INFO_LIMITS = Object.freeze({ maxBytes: READ_MAX_BYTES, maxValues: 256, maxDepth: 8, maxListEntries: 64 });
-// Private rig nodes can report more fork entries in getNetworkInfo alongside nodeVersion.
-const RIG_NODE_INFO_LIMITS = Object.freeze({ ...NODE_INFO_LIMITS, maxValues: 320 });
+// A 1.0.0-rc.35 node reports 62 forks in getNetworkInfo, 261 values in all.
+const NODE_INFO_LIMITS = Object.freeze({ maxBytes: READ_MAX_BYTES, maxValues: 320, maxDepth: 8, maxListEntries: 64 });
 const MAX_VERSION_LENGTH = 64;
 const BUILD_IDENTITY = Object.freeze(['chainIdentity', 'commit', 'artifactSha256', 'reportedVersion', 'dirty']);
 const PUBLICATIONS = Object.freeze(['settlementPublication', 'deliveryPublication', 'demoArtifactPublication']);
@@ -147,15 +146,36 @@ export async function lastNewOrderAt({ readDeploymentEvidence, deadlineSecAfterC
   return Math.max(0, evidence.observedAt + DEPLOYMENT_EVIDENCE_MAX_AGE_MS - ORDER_COMPLETION_MARGIN_MS - deadlineSecAfterCommit * 1000);
 }
 
+// Read the selected record at observation so existing orders can reopen even after expiry.
+// A missing reviewed build gives no authority for a new order.
+export async function readOrderDeployment({ deadlineSecAfterCommit }) {
+  let build;
+  const limit = await lastNewOrderAt({ deadlineSecAfterCommit, readDeploymentEvidence: async ({ signal }) => {
+    const recordBytes = await readPackagedDeploymentRecord({ signal });
+    const recordTime = () => JSON.parse(Buffer.from(recordBytes).toString('utf8')).payload.observedAt;
+    const read = createVerifiedDeploymentEvidenceReader({ recordBytes, evidenceMaxAgeMs: DEPLOYMENT_EVIDENCE_MAX_AGE_MS, clock: { now: recordTime } });
+    const evidence = await read({ signal });
+    const reviewed = deploymentBuild(evidence);
+    if (sameSet(reviewed?.qualifiedOperations, QUALIFICATION_OPERATIONS) && sameSet(evidence.qualifiedOperations, QUALIFICATION_OPERATIONS)) build = reviewed;
+    return evidence;
+  } });
+  return { build, limit };
+}
+
+// Match the complete build identity from the selected deployment, including local modifications.
+function deploymentBuild(evidence) {
+  const rig = activeRig();
+  const builds = rig ? [{ ...rig.deployment.payload, evidenceMaxAgeMs: DEPLOYMENT_EVIDENCE_MAX_AGE_MS }] : QUALIFIED_NODE_BUILDS;
+  return builds.find(entry => BUILD_IDENTITY.every(key => entry[key] === evidence?.[key]));
+}
+
 // The reviewed build the evidence names, for the bound endpoint and chain, with exactly the native write operations, current on `clock`.
 function reviewedBuildOf(evidence, binding, clock) {
   const problem = deploymentEvidenceProblem(evidence), { endpoint, chainIdentity } = evidence ?? {};
   if (problem) unverified(problem);
   if (selectedNodeEndpoint(endpoint, { chainIdentity: binding.profile.chainIdentity }) !== endpoint || endpoint !== binding.local.endpoint) unverified('the deployment evidence is for another endpoint');
   if (chainIdentity !== binding.profile.chainIdentity) unverified('the deployment evidence is for another chain');
-  const rig = activeRig();
-  const builds = rig ? [{ ...rig.deployment.payload, evidenceMaxAgeMs: DEPLOYMENT_EVIDENCE_MAX_AGE_MS }] : QUALIFIED_NODE_BUILDS;
-  const build = builds.find(entry => BUILD_IDENTITY.every(key => entry[key] === evidence[key]));
+  const build = deploymentBuild(evidence);
   if (!build) unverified('no reviewed node build matches the deployment evidence');
   if (!sameSet(build.qualifiedOperations, QUALIFICATION_OPERATIONS) || !sameSet(evidence.qualifiedOperations, QUALIFICATION_OPERATIONS)) unverified('the deployment evidence does not qualify exactly the native write operations');
   const age = clock.now() - evidence.observedAt;
@@ -168,7 +188,7 @@ async function readServingBuild(observer, binding, signal) {
   const observed = await boundedRead(() => observer.observe({ signal }), signal, null, 'node connection');
   if (observed?.local?.endpoint !== binding.local.endpoint || observed.chainIdentity !== binding.profile.chainIdentity) unverified('the observed connection is not the bound endpoint and chain');
   const rig = selectedRig();
-  const info = await boundedRead(() => observer.readNodeInfo('getNetworkInfo', { signal }), signal, rig ? RIG_NODE_INFO_LIMITS : NODE_INFO_LIMITS, 'node build') ?? {};
+  const info = await boundedRead(() => observer.readNodeInfo('getNetworkInfo', { signal }), signal, NODE_INFO_LIMITS, 'node build') ?? {};
   if (rig) {
     rig.assertPrivateChain(observed.chainIdentity, info.chainId);
     rig.assertNetwork(info);
