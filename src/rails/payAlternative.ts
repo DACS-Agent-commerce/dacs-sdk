@@ -19,7 +19,7 @@ import {
 import {
   isCanonicalBase64Url,
   isComponentSignature,
-} from "../artifacts/signatures.js";
+} from "../artifacts/signaturePredicates.js";
 import {
   canonicalize,
   contentHash,

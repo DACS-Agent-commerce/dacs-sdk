@@ -10,10 +10,10 @@ import { provePayment } from "./payment.js";
 import { expectedPeerWrite, MAX_WRITE_PROOF_AGE_MS, provenOtherRecord, whatWriteDid } from "./receipt.js";
 import type { SentWrite, WriteFacts } from "./receipt.js";
 import { advanceStart, type SavedStart } from "./start.js";
-import { checkedBlocks, stateFactsFromRaw } from "./state.js";
+import { checkedBlocks, stateFactsFromRaw, verifyStateEvidence } from "./state.js";
 import type { RawStateProofBundle } from "./state.js";
 import { EVIDENCE_CONTRACT_VERSION, EVIDENCE_HARD_LIMITS, PHASE1_PROFILE_REVISION, STATE_COMMIT_OFFSET_BLOCKS } from "./types.js";
-import type { EvidenceReason, OrdinaryReadExpect, TrustedClockReading, TrustedStart } from "./types.js";
+import type { EvidenceReason, OrdinaryReadExpect, StateCell, TrustedClockReading, TrustedStart } from "./types.js";
 
 export type StorageAnswer =
   | { state: "stored"; reason: "verified"; metadataHash?: string; block: { height: number; hash: string; timestampMs: number } }
@@ -31,6 +31,13 @@ export interface StorageReader {
   readonly onHistoryLimit?: (progress: { done: number; all: number }) => void;
   /** Receives the reason of an `unknown` answer. */
   readonly onUnknown?: (reason: EvidenceReason) => void;
+  /** Receives the newest block of the node's state proof and the block of the write, both as numbers of the network. */
+  readonly onAnchor?: (anchor: number, execution: number) => void;
+  /**
+   * With this memory of one process, a write further back than one walk is proven again: walks of at most 256 blocks follow
+   * each other from below the write to a new state proof. Without it such a write is refused with `history-too-long`.
+   */
+  readonly renewed?: RenewedWays;
   readonly source: Source;
   readonly readTransaction: (hash: string, signal?: AbortSignal) => Promise<Pick<WriteFacts, "status" | "row">>;
   readonly finalResultFrom: WriteFacts["finalResultFrom"];
@@ -94,7 +101,7 @@ async function ask(reader: StorageReader, question: OrdinaryQuestion): Promise<{
     throw new EvidenceStop("unknown", answer.decision.reason);
   }
   const { replies } = answer;
-  requireProof(replies.length === (question.ask === "state" ? 2 : 1), "evidence-unavailable");
+  requireProof(replies.length === (question.ask === "state" && question.expect.requireInlineValue ? 2 : 1), "evidence-unavailable");
   const size = replies.reduce((sum, reply) => sum + reply.bytes.byteLength, 0);
   requireProof(size <= hard.maxInputBytes, "input-too-large");
   const [envelope, inline] = replies.map(r => admitRawJson(r.bytes, { maxBytes: hard.maxInputBytes }));
@@ -203,6 +210,97 @@ async function receiptWalk(reader: StorageReader, tx: string, execution: number,
   return { last, trust };
 }
 
+const MAX_RENEWED_WAYS = 32;
+interface CheckedWay { readonly trust: TrustedStart; readonly listed: { readonly walk: Walk; readonly trust: TrustedStart } }
+/** The checked way from a write towards the newest state, as far as this process went. Only checked blocks get in here. */
+export type RenewedWays = Map<string, CheckedWay>;
+
+// Each walk starts at the last block that the walk before it checked, so no block between the write and the state proof is
+// left out. `walk` refuses a second listing of the transaction in any of them.
+async function renewedWalk(reader: StorageReader & { renewed: RenewedWays }, tx: string, execution: number, anchor: number, room: number) {
+  const ways = reader.renewed, key = tx + "/" + execution, kept = ways.get(key);
+  let trust = reader.start, listed: CheckedWay["listed"] | undefined;
+  // A node that answers with an older state than before gets the whole way again.
+  if (kept && kept.trust.checkpoint!.height < anchor) ({ trust, listed } = kept);
+  for (let count = 0; count < hard.maxHistoryWalks; count += 1) {
+    reader.signal?.throwIfAborted();
+    const from = trust.checkpoint!.height;
+    const last = await walk(reader, trust, Math.min(hard.maxHistoryBlocks, anchor - from + 1), tx, execution, room);
+    const blocks = await checkedBlocks(last, trust);
+    if ("verdict" in blocks) throw new EvidenceStop(blocks.verdict, blocks.reason);
+    const end = from + last.blocks.length - 1;
+    // The result of the write is signed in the block after it, so both must be in the same walk.
+    if (!listed && end > execution) listed = { walk: last, trust };
+    if (listed && end === anchor) return { last, trust, listed };
+    const next = advanceStart(trust, blocks);
+    trust = { ...trust, checkpoint: next, refreshBlocks: next.refreshBlocks };
+    if (next.height < execution) reader.onReached?.(next);
+    if (listed) {
+      ways.delete(key);
+      ways.set(key, { trust, listed });
+      if (ways.size > MAX_RENEWED_WAYS) ways.delete(ways.keys().next().value!);
+    }
+  }
+  throw new EvidenceStop("unknown", "evidence-unavailable");
+}
+
+/**
+ * True only when the record of a `create` is gone for good: its write ran in its checked block, and a newer proven state has
+ * no record at the address, or one that another transaction made or changed. Every change names its own transaction, so
+ * nothing brings the first record back. Every doubt is `false`. Read-only, and it authorizes nothing.
+ */
+export async function writeGone(reader: StorageReader & { expected: SentWrite | PeerCreate; renewed: RenewedWays }): Promise<boolean> {
+  try {
+    const { start, signal, maxFutureSkewMs, finalResultFrom } = reader, rules = start.signing;
+    const expected = structuredClone(reader.expected), { nativeAddress, logicalAddress, transactionHash: tx, writer } = expected;
+    if (("operation" in expected && expected.operation !== "create") || (finalResultFrom !== "not-active" && !height(finalResultFrom))) return false;
+    signal?.throwIfAborted();
+    const { status, row } = structuredClone(await reader.readTransaction(tx, signal));
+    const inclusion = demosStatusAnswer(status), result = demosRowAnswer(row);
+    if (inclusion.state !== "included" || result.status !== "confirmed" || !height(result.blockNumber)) return false;
+    const execution = result.blockNumber;
+    requireProof(result.row.hash === tx && inclusion.blockNumber === execution);
+    const from = reader.startAt === undefined ? start : structuredClone(reader.startAt(execution));
+    requireProof(from?.checkpoint && from.checkpoint.height <= execution && from.chain.genesisHash === start.chain.genesisHash &&
+      from.chain.chainId === start.chain.chainId && from.signing.shardSize === rules.shardSize &&
+      from.signing.commitLock === rules.commitLock && from.signing.widePoolFrom === rules.widePoolFrom);
+    const active = finalResultFrom !== "not-active" && execution >= finalResultFrom;
+    const proof = active ? await ask(reader, { ask: "result", hash: tx }) : undefined;
+    const version = { contractVersion: EVIDENCE_CONTRACT_VERSION, profileRevision: PHASE1_PROFILE_REVISION } as const;
+    const expect: OrdinaryReadExpect = {
+      ...version, mode: "ordinary-read", chain: start.chain, purpose: "verify removed write", expectedOwner: writer,
+      kind: "record" in expected ? "vet-receipt" : expected.kind, nativeAddress, logicalAddress,
+      expectedProgramName: logicalToStorageProgramName(logicalAddress), selectedKeys: [nativeAddress],
+      requirePublicVisibility: false, requireInlineValue: false, // A removed record has no value to read.
+    };
+    const state = await ask(reader, { ask: "state", expect }), { proofs: entries, asOfBlock } = state.response;
+    requireProof(height(asOfBlock) && asOfBlock > execution && Array.isArray(entries) && entries.length === 1);
+    const anchor = asOfBlock + STATE_COMMIT_OFFSET_BLOCKS, inputSize = state.size + (proof?.size ?? 0);
+    const { last, trust, listed } = await renewedWalk({ ...reader, start: from }, tx, execution, anchor, hard.maxInputBytes - inputSize);
+    const raw = { ...last, entries, asOfBlock }, facts = stateFactsFromRaw(raw, rules);
+    if ("reason" in facts) return false;
+    const { point, validators, value } = facts, cell = value.status === "present" ? value.cells[0]! : undefined;
+    // Without both names nothing tells whose record this is.
+    if (cell && (!hash(cell.createdByTx) || !hash(cell.latestMutationTx) || (cell.createdByTx === tx && cell.latestMutationTx === tx))) return false;
+    const seen = value.status === "present" ? { status: "present" as const, cells: [{ ...cell!, visibility: "public" as const }] }
+      : { status: "absent" as const, proofs: value.proofs.map(absent => ({ ...absent, logicalAddress })) };
+    const packet = { ...version, mode: expect.mode, byteLength: last.size + inputSize, receivedAtMs: state.receivedAtMs };
+    const input = { expect, limits: storageLimits(maxFutureSkewMs),
+      clock: { ...reader.clock(), floorHeight: trust.checkpoint!.height, floorHash: trust.checkpoint!.hash },
+      packet: { ...packet, point: { ...point, chain: start.chain }, validators, value: seen } };
+    if (!["present", "absent"].includes((await verifyStateEvidence(input, raw, trust)).verdict)) return false;
+    const write = "record" in expected ? expectedPeerWrite(expected, { nativeAddress, createdByTx: tx, latestMutationTx: tx } as StateCell, row,
+      { chain: start.chain, kind: "vet-receipt" }) : expected;
+    const ran = write && await whatWriteDid(write, { status, row, finalResultFrom, result: proof?.response }, {
+      trust: listed.trust, raw: { ...listed.walk, entries: [], asOfBlock },
+      input: { ...input, packet: { ...packet, value: { status: "unavailable", visibility: "unknown", detail: "missing" } } },
+    });
+    return ran?.did === "done" && ran.block === execution && !signal?.aborted;
+  } catch {
+    return false;
+  }
+}
+
 /** Read-only. No result authorizes a resend, a release of a nonce or a purchase transition. */
 export async function readStoredWrite(reader: StorageReader & { expected: SentWrite | PeerCreate }): Promise<StorageAnswer> {
   const answer = await storedWrite(reader);
@@ -270,9 +368,12 @@ async function storedWrite(reader: StorageReader & { expected: SentWrite | PeerC
     requireProof(height(asOfBlock) && Array.isArray(entries) && entries.length === 1 && entries[0].storageAddress === nativeAddress);
     const anchor = asOfBlock + STATE_COMMIT_OFFSET_BLOCKS;
     requireProof(height(anchor) && asOfBlock >= execution, "receipt-not-final");
-    if (anchor - execution >= hard.maxHistoryBlocks) return unknown("history-too-long", "new-check");
-    const inputSize = state.size + (proof?.size ?? 0);
-    const { last, trust } = await receiptWalk({ ...reader, start: from }, tx, execution, anchor, hard.maxInputBytes - inputSize);
+    reader.onAnchor?.(anchor, execution);
+    const outOfReach = anchor - execution >= hard.maxHistoryBlocks, { renewed } = reader;
+    if (outOfReach && !renewed) return unknown("history-too-long", "new-check");
+    const inputSize = state.size + (proof?.size ?? 0), room = hard.maxInputBytes - inputSize;
+    const again = outOfReach ? await renewedWalk({ ...reader, start: from, renewed: renewed! }, tx, execution, anchor, room) : undefined;
+    const { last, trust } = again ?? await receiptWalk({ ...reader, start: from }, tx, execution, anchor, room);
     const byteLength = last.size + inputSize;
     requireProof(byteLength <= hard.maxInputBytes, "input-too-large");
     const raw = { ...last, entries, asOfBlock };
@@ -297,13 +398,32 @@ async function storedWrite(reader: StorageReader & { expected: SentWrite | PeerC
     const write = "record" in expected
       ? expectedPeerWrite(expected, cell, row, { chain: start.chain, kind: "vet-receipt" }) : expected;
     requireProof(write && write.transactionHash === tx);
+    const packet = { ...version, mode: expect.mode, byteLength, receivedAtMs: state.receivedAtMs };
     const input = {
       expect, limits: storageLimits(maxFutureSkewMs),
       clock: { ...reader.clock(), floorHeight: trust.checkpoint!.height, floorHash: trust.checkpoint!.hash },
-      packet: { ...version, mode: expect.mode, byteLength, receivedAtMs: state.receivedAtMs,
-        point: { ...point, chain: start.chain }, validators, value: { status: "present" as const, cells: [cell] } },
+      packet: { ...packet, point: { ...point, chain: start.chain }, validators, value: { status: "present" as const, cells: [cell] } },
     };
     const evidence = { trust, raw, input };
+    if (again) {
+      // Two proofs over one unbroken way: the write ran in its block, and the newest state still holds exactly that write.
+      const { listed } = again;
+      const ran = await whatWriteDid(write, { status, row, finalResultFrom, result: proof?.response }, {
+        trust: listed.trust, raw: { ...listed.walk, entries: [], asOfBlock },
+        input: { ...input, packet: { ...packet, value: { status: "unavailable", visibility: "unknown", detail: "missing" } } },
+      });
+      requireProof(ran.did === "done" && ran.block === execution, ran.did === "stored" ? undefined : ran.reason);
+      requireProof(write.operation === "create" && cell.createdByTx === tx && cell.latestMutationTx === tx &&
+        cell.valueHash === write.contentHash && cell.metadataHash === write.metadataHash);
+      const present = await verifyStateEvidence(input, raw, trust);
+      requireProof(present.verdict === "present", "proof-unverified");
+      const blocks = await checkedBlocks(listed.walk, listed.trust);
+      const at = "verdict" in blocks ? undefined : blocks.find(b => b.number === execution);
+      requireProof(at);
+      signal?.throwIfAborted();
+      return { state: "stored", reason: "verified", ...(cell.metadataHash ? { metadataHash: cell.metadataHash } : {}),
+        block: { height: at.number, hash: at.hash, timestampMs: at.timestamp * 1000 } };
+    }
     const statement = await whatWriteDid(write, { status, row, finalResultFrom, result: proof?.response }, evidence);
     signal?.throwIfAborted();
     if (statement.did === "stored") {

@@ -18,6 +18,6 @@ export type {
 export { paymentInCheckedBlock, paymentProgressStatus, provePayment, trustFrom } from "./payment.js";
 export type { PaymentInclusion, ProofStart } from "./payment.js";
 export { readStoredWrite, storageLimits } from "./stored.js";
-export type { StorageAnswer, StorageReader } from "./stored.js";
-export { stored, readRecordReceipt } from "./recordReceipt.js";
+export type { RenewedWays, StorageAnswer, StorageReader } from "./stored.js";
+export { stored, readRecordReceipt, isRecordGone } from "./recordReceipt.js";
 export type { RecordRead } from "./recordReceipt.js";
