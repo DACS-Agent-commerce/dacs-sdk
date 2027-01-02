@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { DACS_SELLER_DISCOVERY_PATH } from '@kynesyslabs/dacs/wire';
 import { installPackedPair } from './helpers/packed-install.mjs';
 import { openWorld, runCompletedPurchase, runCompletedPurchaseForTest } from './helpers/completed-purchase-world.mjs';
@@ -37,6 +37,38 @@ function walk(entry, seen = new Set()) {
   return seen;
 }
 
+// The practice deployment replaces one thing in all the modules of the shipped client and seller: the seller host's read of its order
+// deployment. Every other module, the admission included, is served as shipped to every importer.
+async function onlyOrderDeployment(path) {
+  const registered = [...readFileSync(path, 'utf8').matchAll(/\bregister(?:Hooks)?\((.*)\);/g)].map(([, call]) => call);
+  assert.deepEqual(registered, ["new URL('../../../dacs-seller/test/helpers/order-deployment-hook.mjs', import.meta.url)"]);
+  const { resolve } = await import('../../dacs-seller/test/helpers/order-deployment-hook.mjs');
+  const [host, deployment, admission, guard] = ['host', 'devnet-demo/deployment-qualification', '../../dacs-client/src/dacs/purchase-admission-state', 'kit-operation-guard']
+    .map(name => new URL('../../dacs-seller/src/' + name + '.mjs', import.meta.url).href);
+  const modules = walk('../src/index.mjs', walk('../../dacs-seller/src/host.mjs'));
+  // Include lazy imports and entry points outside the two static import graphs.
+  for (const root of ['../src/', '../../dacs-seller/src/']) {
+    const directory = new URL(root, import.meta.url);
+    for (const file of readdirSync(directory, { recursive: true })) {
+      if (file.endsWith('.mjs')) modules.add(new URL(file, directory).pathname);
+    }
+  }
+  const shipped = [...modules].map(file => new URL(file, import.meta.url).href);
+  for (const url of [host, deployment, admission, guard]) assert.ok(shipped.includes(url), url);
+  const replaced = [];
+  for (const parentURL of shipped) for (const url of shipped) {
+    const served = await resolve(url, { parentURL }, () => ({ url }));
+    if (served.url !== url) replaced.push({ parentURL, url, served: served.url });
+  }
+  assert.deepEqual(replaced.map(({ parentURL, url }) => [parentURL, url]), [[host, deployment]]);
+  const real = await import(deployment), served = await import(replaced[0].served);
+  assert.deepEqual(Object.keys(served), Object.keys(real));
+  assert.deepEqual(Object.keys(real).filter(name => served[name] !== real[name]), ['readOrderDeployment']);
+  // A seller started without the practice deployment reads the packaged record, as shipped.
+  const terms = { deadlineSecAfterCommit: 3600 };
+  assert.deepEqual(await served.readOrderDeployment(terms), await real.readOrderDeployment(terms));
+}
+
 test("a completed purchase reaches verified Deliverable with no admission hook or setter on the shipped client and seller", async () => {
   const files = walk('./helpers/completed-purchase-world.mjs');
   for (const name of ['', '-guards', '-sessions']) walk('./completed-public-purchase' + name + '.test.mjs', files);
@@ -44,7 +76,8 @@ test("a completed purchase reaches verified Deliverable with no admission hook o
   const control = [...walk('../../../test/kit-client/client-purchase.mjs')];
   for (const file of ['purchase-admission-hook.mjs', 'stored-request-flow-loader.mjs']) assert.ok(control.some(p => p.endsWith(file)));
   const hooks = [...files].filter(p => /\b(?:moduleApi|module)\.register(?:Hooks)?\(/.test(readFileSync(p, 'utf8')));
-  assert.deepEqual(hooks.map(p => p.split('/').pop()), ['seller-stand-in.mjs']);
+  assert.deepEqual(hooks.map(p => p.split('/').pop()), ['seller-stand-in.mjs', 'practice-deployment.mjs']);
+  await onlyOrderDeployment(hooks[1]);
   assert.ok(![...files].some(p => /admission-(hook|double)|guard-(hook|double)/.test(p)));
   assert.doesNotMatch([...process.execArgv, process.env.NODE_OPTIONS].join(' '), /--(?:import|require|(?:experimental-)?loader)\b/);
   const guards = ['../src/dacs/purchase-admission-state.mjs', '../../dacs-seller/src/kit-operation-guard.mjs'];

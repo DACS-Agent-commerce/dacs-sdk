@@ -13,6 +13,7 @@ import { snapshotWireJsonRead } from "../canonical/snapshot.js";
 import { isCanonicalJobId } from "../negotiate/jobId.js";
 import { canonicalize } from "../canonical/jcs.js";
 import { commitmentReceiptTime, MAX_WIRE_ARTIFACT_BYTES, TP1_COMMIT_PHASE, type CommitmentReceiptReader } from "./commitment.js";
+import type { SellerSessionDelegationPayload } from "./delegation.js";
 import { assertPeerProfile, assertTp1Binding, assertTp1Authority, isTp1WireProfile, TP1_CAPABILITIES, type Tp1Binding, type Tp1WireProfile } from "./profile.js";
 import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_V1, isReadRoute } from "./routes.js";
 import {
@@ -193,12 +194,17 @@ export const isCommittedRoute = (path: string): boolean => isContinuingRoute(pat
 const STAGE_PATHS: readonly string[] = Object.freeze([DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.commitmentSignature]);
 export const isStageRoute = (path: string): boolean => listHas(STAGE_PATHS, path);
 
-/** The routes a continuation capability can be minted for: the stages, and the context route that opens a purchase. */
-const CONTINUATION_PATHS: readonly string[] = Object.freeze([DACS_SELLER_HTTP_PATHS.context, ...STAGE_PATHS]);
+/** Only a delegated session can continue a challenge for a purchase it already began. */
+const CONTINUATION_PATHS: readonly string[] = Object.freeze([DACS_SELLER_HTTP_PATHS.contextChallenge, DACS_SELLER_HTTP_PATHS.context, ...STAGE_PATHS]);
 const CONTINUATION_SCOPE = ["seller", "publicEndpoint", "listingPin", "buyer", "jobId", "path", "bodyHash", "kind"];
+const CHALLENGE_SCOPE = [...CONTINUATION_SCOPE, "sessionClaim"];
 
 /** The exact request a continuation capability lets the buyer sign: `bodyHash` is SHA-256 of its body bytes; `kind`, work already dispatched or the next stage. */
-export interface RetainedPurchaseScope { seller: string; publicEndpoint: string; listingPin: ListingPin; buyer: string; jobId: string; path: string; bodyHash: string; kind: "retry" | "next-stage" }
+export interface RetainedPurchaseScope {
+  seller: string; publicEndpoint: string; listingPin: ListingPin; buyer: string; jobId: string; path: string; bodyHash: string; kind: "retry" | "next-stage";
+  /** Required only for a context challenge. Must match the live delegation verified before signing. */
+  sessionClaim?: string;
+}
 
 /** A capability retainedPurchaseContinuation registered; a copy, a clone or a literal is not one. */
 export interface RetainedPurchaseContinuation { readonly kind: RetainedPurchaseScope["kind"] }
@@ -211,12 +217,14 @@ const continuationSet = uncurry(WeakMap.prototype.set) as (map: typeof continuat
 
 /**
  * Buyer side: the capability to sign one retained purchase request under a `ready: false` proof. The scope must be exactly a RetainedPurchaseScope, on
- * the context route or a stage (`wire_input_invalid`, 500, otherwise). It lifts the readiness refusal only: proof expiry, the Listing window and
+ * the delegated challenge, context or a stage (`wire_input_invalid`, 500, otherwise). It lifts the readiness refusal only: proof expiry, the Listing window and
  * current authority still apply.
  */
 export function retainedPurchaseContinuation(binding: Tp1Binding, suppliedScope: RetainedPurchaseScope): RetainedPurchaseContinuation {
   const scope = ownedConfig(suppliedScope, "wire_input_invalid") as RetainedPurchaseScope;
-  if (typeof binding !== "object" || binding === null || !hasKeys(scope, CONTINUATION_SCOPE) || !isClaim(scope.seller) || !isClaim(scope.buyer) ||
+  const challenge = scope?.path === DACS_SELLER_HTTP_PATHS.contextChallenge;
+  if (typeof binding !== "object" || binding === null || !hasKeys(scope, challenge ? CHALLENGE_SCOPE : CONTINUATION_SCOPE) ||
+      (challenge && !isClaim(scope.sessionClaim)) || !isClaim(scope.seller) || !isClaim(scope.buyer) ||
       !isPublicEndpoint(scope.publicEndpoint) || !isListingPin(scope.listingPin) || !isCanonicalJobId(scope.jobId) || !isHash(scope.bodyHash) ||
       !listHas(CONTINUATION_PATHS, scope.path) || (scope.kind !== "retry" && scope.kind !== "next-stage")) fail("wire_input_invalid", 500);
   const capability = deepFreeze({ kind: scope.kind });
@@ -225,12 +233,25 @@ export function retainedPurchaseContinuation(binding: Tp1Binding, suppliedScope:
 }
 
 /** A supplied capability must be registered for this binding and exactly this request, at any readiness; anything else is the buyer's own fault. */
-function assertContinuation(continuation: unknown, scope: { binding: Tp1Binding; seller: string; listingPin: ListingPin; publicEndpoint: string; request: ContinuedRequest }): void {
+interface ProofScope extends VerifiedListingEndpoint {
+  binding: Tp1Binding;
+  now: number;
+  request: ContinuedRequest;
+  delegation?: SellerSessionDelegationPayload | null;
+  commitment?: unknown;
+  agreement?: unknown;
+  signedListing?: unknown;
+  continuation?: unknown;
+}
+
+function assertContinuation(continuation: unknown, scope: ProofScope): void {
   const kept = typeof continuation === "object" && continuation !== null ? continuationGet(continuations, continuation) : undefined;
   const { request } = scope, held = kept?.scope;
   if (kept === undefined || held === undefined || kept.binding !== scope.binding || !listHas(CONTINUATION_PATHS, request.path) || held.seller !== scope.seller ||
       held.publicEndpoint !== scope.publicEndpoint || !sameCanonical(held.listingPin, scope.listingPin) || held.buyer !== request.buyer || held.jobId !== request.jobId ||
       held.path !== request.path || held.bodyHash !== request.bodyHash) fail("continuation_capability_invalid", 500);
+  if (held.path === DACS_SELLER_HTTP_PATHS.contextChallenge && (scope.delegation == null || scope.delegation.expiresAt <= scope.now ||
+      held.sessionClaim !== `did:demos:agent:${scope.delegation.sessionPublicKey}`)) fail("continuation_capability_invalid", 500);
 }
 
 /**
@@ -309,7 +330,7 @@ function assertListingWindow(decision: VerifiedListingEligibility, now: number):
  * retained purchase work given its `continuation` capability, and reads
  * `agreements/state` with none. A supplied capability is always checked.
  */
-export async function assertEndpointProof(proof: unknown, scope: { binding: Tp1Binding; seller: string; listingPin: ListingPin; publicEndpoint: string; now: number; request: ContinuedRequest; commitment?: unknown; agreement?: unknown; signedListing?: unknown; continuation?: unknown }): Promise<void> {
+export async function assertEndpointProof(proof: unknown, scope: ProofScope): Promise<void> {
   const kept = typeof proof === "object" && proof !== null ? proofGet(proofs, proof) : undefined;
   if (!kept || kept.binding !== scope.binding) fail("endpoint_proof_required", 500);
   const p = proof as EndpointProof;

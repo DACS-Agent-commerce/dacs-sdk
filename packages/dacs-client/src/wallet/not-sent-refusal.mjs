@@ -36,12 +36,12 @@ export function requirePaymentPair(journal) {
 
 // The journal commits the intent and lane together. Both reads must show this write absent.
 // A different finished write can still occupy the lane. An unreadable row keeps the pass uncertain.
-export async function saveBroadcastRows(journal, intent, lane, issued, expected) {
+export async function saveBroadcastRows(journal, intent, lane, issued, expected, beforePublish, renewPair = false) {
   const saved = JSON.stringify(issued);
   try {
-    if (issued.signedTransaction.content.type === 'native') {
+    if (issued.signedTransaction.content.type === 'native' || renewPair) {
       requirePaymentPair(journal);
-      await journal.putPaymentPair(lane, intent, issued, expected);
+      await journal.putPaymentPair(lane, intent, issued, expected, beforePublish);
     } else {
       if (issued.storageWriteReopened === true) reopening.add(issued);
       try { await journal.put(intent, issued); }

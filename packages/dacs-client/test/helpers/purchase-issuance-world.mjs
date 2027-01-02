@@ -162,7 +162,7 @@ export async function issuanceWorld(t, { keyless = false, restored = false, call
     const keys = remember(tx, planRequestHash(network, priorPlans.get(planId)), withCall);
     const block = { number: 20, hash: node.blockHash(20) }, oldNonce = tx.content.nonce;
     const old = { ...record, nonce: oldNonce, hash: tx.hash, signedTransaction: tx, stage: 'failed',
-      closing: { build: '1.0.0-rc.33', block: used ? null : block },
+      closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: used ? null : block },
       failure: used ? { blockNumber: 6, blockHash: node.blockHash(6), nonceFence: oldNonce - 1, usedByFailure: true }
         : { blockNumber: block.number, nonceFence: oldNonce - 1 } };
     const key = 'devnet/native-transfer/' + tx.hash;

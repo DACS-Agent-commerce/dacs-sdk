@@ -1,6 +1,6 @@
 // Continuation checks and exclusive run lock for `testnet-buy.mjs buy` on an existing state directory.
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, realpathSync } from 'node:fs';
 import * as nodeFs from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -41,12 +41,16 @@ const endedPaymentNote = (status) => PAID_ENDED_STATUSES.has(status)
 
 const LATE_RECOVERY = 'Run buy with the matching options, the same --state-dir and a new --result to check the saved payment. Only a verified payment can be reported to the seller. Do not pay again.';
 
-/** formatTokenWindowElapsedMessage({ status }) distinguishes passive reads from recovery of a handed-out payment. */
-export function formatTokenWindowElapsedMessage({ status } = {}) {
+/** formatTokenWindowElapsedMessage(order) distinguishes passive reads from recovery of a handed-out payment. Only the note beside the keystore proves that none was. */
+export function formatTokenWindowElapsedMessage({ status, preparedAt, id, stateDir, keystore, wallet } = {}) {
+  let db, unpaid = false;
+  try { db = new DatabaseSync(join(realpathSync(dirname(keystore)), paymentLockFile(wallet)), { readOnly: true });
+    unpaid = db.prepare('SELECT max(given) <= 0 AS unpaid FROM handouts WHERE id = ? OR (id = ? AND -given <= ?)').get(id, status === 'approved' ? id : realpathSync(stateDir), Date.parse(preparedAt)).unpaid === 1;
+  } catch { /* no proof */ } finally { db?.close(); }
   const paymentLine = PAID_PURCHASE_STATUSES.has(status) || PAID_ENDED_STATUSES.has(status)
     ? 'A payment was handed out for the saved purchase.'
     : (UNPAID_OPEN_STATUSES.has(status) || status === 'expired' || UNPAID_REFUSED_STATUSES.has(status)
-      ? 'No payment was handed out for the saved purchase.'
+      ? (unpaid ? 'No payment was handed out for the saved purchase.' : 'It is not known whether anything was paid.')
       : 'Whether a payment was handed out could not be determined from the saved state.');
   const recovery = PAID_PURCHASE_STATUSES.has(status) ? ` ${LATE_RECOVERY}` : '';
   return `The 14-minute token window has ended. The passive command can no longer read this purchase. This start signed and sent nothing. ${paymentLine}${recovery} Check the wallet's payments before starting any new purchase.`;
@@ -70,7 +74,10 @@ async function isRegularFile(path, fsOps = nodeFs) {
 /** hasSavedPurchaseDb(stateDir) returns true when `<stateDir>/purchases.sqlite` is a regular file. */
 export const hasSavedPurchaseDb = (stateDir, fsOps = nodeFs) => isRegularFile(join(stateDir, DATABASE_FILE), fsOps);
 
-async function checkPurchaseStore(dir, fsOps, intent, requiredId) {
+const olderCopy = (dir) => refusal('unresolved_payment', `Do not pay again: the note beside the keystore says that the payment of the order in ${JSON.stringify(basename(dir))} was started, but that directory shows an earlier state or does not know the order, so put its newest copy back and run buy again, or ask for help if there is none.`);
+const missingNote = (dir, file) => refusal('unresolved_payment', `Do not pay again: the note beside the wallet file (${file}) is missing or does not know the order in ${JSON.stringify(basename(dir))}, so it can't be seen whether this order was paid. Nothing was sent now. Put the note back (its newest copy) beside the wallet file and run buy again, or ask for help.`);
+
+async function checkPurchaseStore(dir, fsOps, intent, requiredId, handedOut) {
   const path = join(dir, DATABASE_FILE), name = JSON.stringify(basename(dir));
   let db, found, previous;
   try {
@@ -85,6 +92,8 @@ async function checkPurchaseStore(dir, fsOps, intent, requiredId) {
     db.exec('BEGIN');
     const started = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'operations'").get();
     if (requiredId) {
+      // The handoff is saved before the payment is started, so a store without it is older than the note.
+      if (handedOut && !db.prepare("SELECT 1 FROM operation_events WHERE operation_id = ? AND type = 'payment_handoff'").get(requiredId)) throw olderCopy(dir);
       const row = db.prepare("SELECT status, terms FROM operations WHERE kind = 'purchase' AND id = ?").get(requiredId);
       previous = JSON.parse(row.terms);
       if (buyerWallet(previous.buyer.wallet) !== buyerWallet(intent.terms.buyer.wallet) || classifySavedPurchase({ status: row.status }).state === 'unsupported') {
@@ -96,6 +105,7 @@ async function checkPurchaseStore(dir, fsOps, intent, requiredId) {
       found = await blocksPurchase(db, dir, intent);
     }
   } catch (cause) {
+    if (cause?.code === 'unresolved_payment') throw cause;
     throw refusal('unresolved_payment', `The purchase store could not be checked. A payment may already have been sent in ${name}. Inspect that state directory before starting a new purchase.`, { cause });
   } finally { db?.close(); }
   if (found) {
@@ -147,7 +157,7 @@ async function lockFile(path, shared = false) {
     db.exec('PRAGMA busy_timeout = 0');
     if (shared) {
       // Hold the lock across COMMIT so a crash leaves a durable reference before the client can hand out the payment.
-      db.exec('PRAGMA locking_mode = EXCLUSIVE; PRAGMA synchronous = EXTRA; BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS purchases (dir TEXT PRIMARY KEY, id TEXT NOT NULL)');
+      db.exec('PRAGMA locking_mode = EXCLUSIVE; PRAGMA synchronous = EXTRA; BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS purchases (dir TEXT PRIMARY KEY, id TEXT NOT NULL); CREATE TABLE IF NOT EXISTS handouts (id TEXT PRIMARY KEY, given INTEGER NOT NULL)');
     } else db.exec('BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS run_lock (id INTEGER PRIMARY KEY);');
     locked = true;
   } catch (cause) {
@@ -178,7 +188,7 @@ function paymentLockFile(wallet) {
 
 // Serialize unpaid starts sharing a state parent or a keystore directory. The keystore directory also remembers
 // handoffs across parents. A reference is never itself evidence of payment or of a safe release.
-export async function acquirePaymentGuard({ stateDir, keystore, intent }) {
+export async function acquirePaymentGuard({ stateDir, keystore, intent, unpaidId = null }) {
   const file = paymentLockFile(intent.terms.buyer.wallet);
   const dir = await nodeFs.realpath(stateDir).catch(async (error) => {
     if (error?.code === 'ENOTDIR') throw refusal('state_dir_invalid', 'the state directory parent is not a directory', { cause: error });
@@ -194,13 +204,20 @@ export async function acquirePaymentGuard({ stateDir, keystore, intent }) {
   const parent = dirname(dir);
   const locks = [];
   const release = () => { for (const lock of locks) lock.release(); };
+  if (unpaidId && !(await isRegularFile(join(home, file)))) throw missingNote(dir, file); // before a lock makes a new, empty note
   try {
     for (const root of new Set([parent, home])) locks.push(await lockFile(join(root, file), true));
     await assertNoUnresolvedPayment(dir, nodeFs, intent);
     const { db } = locks.at(-1);
     const forget = db.prepare('DELETE FROM purchases WHERE dir = ? AND id = ?');
+    // 0: reserved, nothing handed out. 1: the payment was started; kept for good, also after the delivery. A note without a row is from
+    // an earlier version and can be either, so it counts as started.
+    const given = id => db.prepare('SELECT given FROM handouts WHERE id = ?').get(id)?.given;
+    if (given(unpaidId) === 1) throw olderCopy(dir); // the note can be gone after the delivery
+    if (unpaidId && given(unpaidId) === undefined && (given(dir) === undefined || -given(dir) > Date.parse(readSavedPurchaseMeta(dir)?.preparedAt) || readSavedPurchaseMeta(dir)?.status === 'approved')) throw missingNote(dir, file);
+    if (!unpaidId) { db.prepare('INSERT OR IGNORE INTO handouts (id, given) VALUES (?, ?)').run(dir, -Date.now()); db.exec('COMMIT; BEGIN EXCLUSIVE'); } // minus the time of the folder's first start; an order from before it is not from this note
     for (const saved of db.prepare('SELECT dir, id FROM purchases').all()) {
-      const terms = await checkPurchaseStore(saved.dir, nodeFs, intent, saved.id);
+      const terms = await checkPurchaseStore(saved.dir, nodeFs, intent, saved.id, given(saved.id) !== 0);
       // The order check applies to this seller and Listing. Never forget a different open order.
       if (terms.seller.claim === intent.terms.seller.claim && terms.listing.listingId === intent.terms.listing.listingId) {
         forget.run(saved.dir, saved.id);
@@ -210,8 +227,10 @@ export async function acquirePaymentGuard({ stateDir, keystore, intent }) {
       reserve(id) {
         if (typeof id !== 'string' || !id) throw refusal('state_dir_invalid', 'a retained purchase is required');
         db.prepare('INSERT INTO purchases (dir, id) VALUES (?, ?)').run(dir, id);
+        db.prepare('INSERT OR IGNORE INTO handouts (id, given) VALUES (?, 0)').run(id);
         db.exec('COMMIT');
       },
+      handOut(id) { db.prepare('INSERT OR REPLACE INTO handouts (id, given) VALUES (?, 1)').run(id); },
       delivered(id) { forget.run(dir, id); },
       release,
     };

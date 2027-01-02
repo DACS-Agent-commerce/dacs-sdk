@@ -7,6 +7,8 @@ import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-hist
 import { anchorFixture, recordCommitmentApprovals, signSdkCreate } from './anchor-isolated-fixture.mjs';
 import { seller } from './protocol-fixture.mjs';
 import { countTries, provableEnds } from './transport-tries.mjs';
+import { nativePaymentContent, nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { rc35IncludedStatus } from '../../../../test/helpers/rc35-node-answer.mjs';
 
 export const JOB = '01ARZ3NDEKTSV4RRFFQ69G5FAW', START = 1800000000000, HOUR_MS = 3_600_000;
 const ADDRESS = core.finalityCommitmentAddress(JOB);
@@ -64,7 +66,57 @@ export async function replacementWorld({ lost = true, journals = {}, time = STAR
   };
   w.source.recoverStorageWrite = async () => { throw new Error('TEST nothing is sent again here'); };
   countTries(w.source);
-  const { use, over } = provableEnds(w);
+  // Track account numbers explicitly named by `use(nonce)`, placed in a confirmed block of the right window.
+  const namedNonces = new Map();
+  let caseProofRead = w.controls.proofRead;
+  const usedTx = (nonce) => {
+    const info = namedNonces.get(nonce);
+    if (!info) return null;
+    const content = nativePaymentContent({ from: w.owner, to: `0x${'d'.repeat(64)}`, amount: '1', nonce, timestamp: START - HOUR_MS });
+    return nodeTransactionAnswer({ hash: info.hash, content, signature: { type: 'ed25519', data: `0x${'0'.repeat(128)}` } }, { blockNumber: info.blockNumber });
+  };
+  const usedTxByHash = (hash) => {
+    for (const nonce of namedNonces.keys()) {
+      const tx = usedTx(nonce);
+      if (tx?.hash === hash) return tx;
+    }
+    return null;
+  };
+  const blockHash = (number) => String(number).padStart(64, 'b');
+  // Installed inside provableEnds(w) via controls.proofRead so a case's own proofRead always runs first and wins.
+  Object.defineProperty(w.controls, 'proofRead', {
+    configurable: true,
+    enumerable: true,
+    get: () => async (message, data) => {
+      const told = await caseProofRead?.(message, data);
+      if (told !== undefined) return told;
+      if (message === 'getTransactionHistory' && data?.address === w.owner) {
+        const start = data?.start ?? 0, limit = data?.limit ?? 10;
+        const rows = [...namedNonces.keys()].map(usedTx).filter(Boolean);
+        return { result: 200, response: rows.slice(start, start + limit), require_reply: false, extra: null };
+      }
+      const other = data?.hash ? usedTxByHash(data.hash) : null;
+      if (other && message === 'getTransactionStatus') {
+        const head = namedNonces.get(other.content.nonce)?.head ?? 28;
+        return rc35IncludedStatus(other.blockNumber, head);
+      }
+      if (other && message === 'getTxByHash') return { result: 200, response: other, require_reply: false, extra: '' };
+      if (message === 'getBlockByNumber' && data?.blockNumber > 0) {
+        const ordered_transactions = [...namedNonces.values()].filter((info) => info.blockNumber === data.blockNumber).map((info) => info.hash);
+        if (ordered_transactions.length > 0) {
+          return { result: 200, response: { number: data.blockNumber, status: 'confirmed', hash: blockHash(data.blockNumber), content: { previousHash: blockHash(data.blockNumber - 1), ordered_transactions } }, require_reply: false, extra: null };
+        }
+      }
+      return undefined;
+    },
+    set: (fn) => { caseProofRead = fn; },
+  });
+  const { use: baseUse, over } = provableEnds(w);
+  const use = (nonce, { blockNumber = 28, head = Math.max(28, blockNumber), named = true } = {}) => {
+    baseUse(nonce);
+    if (named) namedNonces.set(nonce, { hash: w.controls.usedBy.get(nonce), blockNumber, head });
+    else namedNonces.delete(nonce);
+  };
   w.controls.reader.read = async () => {
     const sent = chain.at(-1);
     return { status: 'present', artifact: sent.content.data[1].data, receipt: { contentHash: core.contentHash(sent.content.data[1].data), transactionRef: { value: sent.hash } }, demosEvidence: {} };

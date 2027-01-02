@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './helpers/order-deployment.mjs';
 // The seller host's ownership of its state lock and of everything opened under it. One controller adopts each resource as the
 // host opens it and closes them newest first, on a failed start and at close(); a registered writer closes and settles before
 // the store closes; the lock is released last, and only when every closer resolved. Host starts go through the spied copy of
@@ -124,7 +125,7 @@ async function spiedHostFixture(t) {
     } };
   };
   const start = async (changes, abort = {}) => {
-    const host = await startSellerHost({ ...optionsFor(changes), ...abort });
+    const host = await onWindowDeployment(startSellerHost, { ...optionsFor(changes), ...abort });
     hosts.push(host);
     return host;
   };

@@ -50,7 +50,7 @@ async function interruptedPayment(t, last, cut) {
     assert.equal(w.sends(), 0);
   }
 
-  const chain = createReferenceBlockNode({ address, signHex: w.wallet.signHex, notFoundMode: '404' });
+  const chain = createReferenceBlockNode({ reviewed: true, address, signHex: w.wallet.signHex, notFoundMode: '404' });
   chain.number = 1;
   const blocks = new Set();
   w.readNode = async (message, data) => {
@@ -118,7 +118,7 @@ async function interruptedPayment(t, last, cut) {
     chain.later(head - chain.head);
     assert.equal(chain.head, head);
   }
-  return { w, p, hash, tx, chain, blocks, lane, rows, read, cancel, noRetry, held, advance };
+  return { w, p, hash, tx, block, chain, blocks, lane, rows, read, cancel, noRetry, held, advance };
 }
 
 for (const last of ['dispatch-unknown', 'dispatch-withheld']) {
@@ -151,7 +151,7 @@ for (const last of ['dispatch-unknown', 'dispatch-withheld']) {
     });
 
     test(`${prefix} holds an inclusion after the history read and verifies it on the next read`, async t => {
-      const { w, p, hash, tx, chain, rows, read, cancel, noRetry, held, advance } = await interruptedPayment(t, last, cut);
+      const { w, p, hash, tx, block, chain, rows, read, cancel, noRetry, advance } = await interruptedPayment(t, last, cut);
       await advance(127);
       const readNode = w.readNode;
       let history = false, included = false;
@@ -165,12 +165,25 @@ for (const last of ['dispatch-unknown', 'dispatch-withheld']) {
         if (message === 'getTransactionHistory') history = true;
         return reply;
       };
-      await held();
+      // The last status names the inclusion, so the same read takes it.
+      let verified;
+      if (cut === 'mark') {
+        verified = await read();
+        assert.equal(verified.verification.outcome, 'verified');
+        assert.equal(w.operation(p).status, 'settled_verified');
+      } else {
+        await assert.rejects(read(), { code: 'payment_recovery_uncertain' });
+        assert.equal(w.operation(p).status, 'broadcast_reported');
+      }
+      for (const row of await rows()) assert.deepEqual([row.hash, row.failure, row.closing.block], [hash, undefined, block]);
       assert.equal(included, true);
+      noRetry();
       w.readNode = readNode;
       await assert.rejects(cancel(), { code: 'invalid_state' });
-      await assert.rejects(w.handOff('TEST-blocked', { createNonce: p.expectedNonce }), { code: 'unresolved_payment' });
-      const { operation, verification } = await read();
+      await assert.rejects(w.handOff('TEST-blocked', { createNonce: p.expectedNonce }), { code: cut === 'mark' ? 'open_paid_order' : 'unresolved_payment' });
+      const next = await read();
+      assert.equal(next.operation.status, 'settled_verified');
+      const { operation, verification } = verified ?? next;
       assert.deepEqual([operation.status, verification.outcome, verification.txHash], ['settled_verified', 'verified', hash]);
       const [observed, copy] = await rows();
       assert.deepEqual(observed, copy);

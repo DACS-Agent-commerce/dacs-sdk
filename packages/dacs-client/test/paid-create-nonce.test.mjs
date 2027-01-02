@@ -94,7 +94,7 @@ for (const used of [false, true]) {
     const { content } = await approvedWrite(journal, { name: 'first' });
     const { hash, nonce } = await journal.get(key(content.to));
     const intent = 'devnet/native-transfer/' + hash;
-    const closing = used ? { block: null } : { build: '1.0.0-rc.33', block: { number: 12, hash: 'c'.repeat(64) } };
+    const closing = used ? { block: null } : { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { number: 12, hash: 'c'.repeat(64) } };
     const failure = { blockNumber: 12, ...(used ? { supersededByHash: 'b'.repeat(64) } : { nonceFence: nonce - 1 }) };
     const closed = { stage: 'failed', hash, nonce, networkBinding: pins, closing, failure, signedTransaction: { hash, content } };
     for (const change of [{ hash: '0'.repeat(64) }, { nonce: nonce + 1 }, { networkBinding: { ...pins, network: 'other' } },
@@ -106,7 +106,7 @@ for (const used of [false, true]) {
     await journal.put(intent, closed);
     if (used) {
       refused(await approvedWrite(journal, { scoped: true }));
-      await journal.put(intent, { ...closed, closing: { build: '1.0.0-rc.33', block: { number: 12, hash: 'c'.repeat(64) } }, failure: { blockNumber: 12, nonceFence: nonce - 1 } });
+      await journal.put(intent, { ...closed, closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { number: 12, hash: 'c'.repeat(64) } }, failure: { blockNumber: 12, nonceFence: nonce - 1 } });
     }
     assert.equal((await approvedWrite(journal, { scoped: true })).calls, 1);
   });

@@ -15,6 +15,7 @@ import { listingPin } from '../src/dacs/purchase-protocol.mjs';
 import { SellerTransportError } from '../src/dacs/seller-transport-auth.mjs';
 import { challengeWorld } from './helpers/challenge-route-fixture.mjs';
 import { keyRows, withDatabase } from './helpers/delegated-custody-fixture.mjs';
+import { onPackagedDeployment } from './helpers/order-deployment.mjs';
 import { BEGIN_PATH, BOOTSTRAP_PATH, IDENTITY_PATH, LIFETIME_MS, beginWorld, buyer, jobOf } from './helpers/delegated-session-routes-world.mjs';
 import { enrollment } from './helpers/kit-wallet-session.mjs';
 import { fetchAsHost, rawExchange, requestText } from './helpers/listener-host.mjs';
@@ -1231,4 +1232,37 @@ test("a second request with the same ID gets the winner's answer or a retry answ
   assertUnsigned(await postBootstrap(w, retriedBody), 503, 'seller_session_unavailable');
   assert.equal(w.row(retriedBody.requestId).state, 'reserved');
   assert.equal((await postBootstrap(w, retriedBody)).status, 200);
+});
+
+test('ordinary delegated status omits the start wait', async (t) => {
+  const w = await beginWorld(t);
+  await w.start();
+  const status = await fetchAsHost()(`${w.running().url}/status`, { method: 'GET' });
+  assert.equal(status.status, 200);
+  assert.equal(Object.hasOwn(await status.json(), 'nextStartFreeInMs'), false);
+});
+
+test('the packaged build refuses a fresh begin unsigned and resumes stored begins', async t => {
+  const w = await beginWorld(t);
+  const host = await w.start();
+  const completed = w.body({ requestId: 'TEST-completed' });
+  const first = await w.post(completed);
+  assert.equal(first.status, 200);
+  const reserved = w.body({ requestId: 'TEST-reserved', jobId: jobOf(2) });
+  w.faults.after.reservePreCapability = once(fail('killed after the reservation'));
+  assertUnsigned(await w.post(reserved), 503, 'seller_session_unavailable');
+  await host.close();
+  await onPackagedDeployment(w.start, { newOrdersUntil: Number.MAX_SAFE_INTEGER });
+  const rows = w.rows();
+  w.clear();
+  const fresh = w.body({ requestId: 'TEST-new', jobId: jobOf(3) });
+  const answer = await w.post(fresh);
+  assertUnsigned(answer, 503, 'seller_not_ready');
+  assert.match(answer.json.message, /no proven execution window/);
+  assertNothingKept(w, fresh.requestId);
+  assert.deepEqual([w.rows(), w.count('signer'), w.count('effectSigner')], [rows, 0, 0]);
+  sameAnswer(first, await w.post(completed));
+  const resumed = await w.post(reserved);
+  assert.equal(resumed.status, 200);
+  assert.ok(w.signedFor(reserved, resumed));
 });

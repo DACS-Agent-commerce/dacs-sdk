@@ -16,6 +16,7 @@ export function createOwnerChange(mode, done) {
       const first = create(options), state = { first, active: first, second: null, open: () => create(options) };
       const call = name => (...args) => state.active[name](...args);
       return Object.freeze({ get local() { return state.active.local; }, currentLocal: call("currentLocal"), getContext: call("getContext"), fetchImpl: call("fetchImpl"),
+        checkRoute: call("checkRoute"),
         acquireConnectionFence() { paying = state; return state.active.acquireConnectionFence(); },
         close() { first.close(); state.second?.close(); } });
     },

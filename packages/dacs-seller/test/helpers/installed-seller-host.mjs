@@ -47,6 +47,7 @@ if (!guard.kitOperationAdmitted()) {
   process.exit(0);
 }
 // `--second <dataDirectory>`: another process tries to host on a live host's state.
+const { onWindowDeployment } = await import('test:order-deployment');
 const second = process.argv[2] === '--second' ? process.argv[3] : null;
 // `--readme`: run the packed README's host example against doubles instead of the negotiation run.
 const readmeMode = process.argv[2] === '--readme';
@@ -250,7 +251,7 @@ const rolesOf = (key) => ({ claim: key.claim, sign: key.sign, integritySigner: {
 const signer = rolesOf(sellerKey);
 // Every start is in the factory form: the host calls buildCapabilities once it holds the data directory's state lock.
 const members = (lease, changes = {}) => ({ signer, listing, ...capabilities(paymentEvidenceIn(lease)), ...changes });
-let activeHost=null;const start=async(extra={})=>activeHost=await seller.startSellerHost({dataDirectory,buildCapabilities:async(lease)=>members(lease,extra)});
+let activeHost=null;const start=async(extra={})=>activeHost=await onWindowDeployment(seller.startSellerHost, {dataDirectory,buildCapabilities:async(lease)=>members(lease,extra)});
 
 // Refused configurations: each names its cause and starts nothing. `build(lease)` is the factory, so everything it opens is opened under
 // the lock and closed by the host; a start refused before the lock (a bad directory) or by the lock never calls it.
@@ -301,7 +302,7 @@ if (readmeMode) {
     globalThis.dataDirectory = directory;
     const file = join(process.cwd(), `readme-example-${++runs}.mjs`);
     writeFileSync(file, source);
-    try { return await import(pathToFileURL(file).href); } finally { rmSync(file, { force: true }); }
+    try { return await onWindowDeployment(() => import(pathToFileURL(file).href)); } finally { rmSync(file, { force: true }); }
   };
   const freshDirectory = () => realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-readme-')));
   // The example exactly as the README prints it, with only an export appended to reach its host.
@@ -344,7 +345,7 @@ if (retirementProbe) {
     return { ...port, authority: { ...port.authority, authorityRpc: (...args) => { authorityRpcCalls++; return port.authority.authorityRpc(...args); } } };
   };
   const countedBuyerAccess = () => seller.createOperatorBuyerAccess({ openBuyerAccess: true, buyerForJob: (id) => { buyerLookups++; return ownBundles.has(id) ? buyerKey.address : null; } });
-  const openHost = () => seller.startSellerHost({ dataDirectory: directory, delegatedSessions: { encryptionKey: Uint8Array.from(encryptionKey) },
+  const openHost = () => onWindowDeployment(seller.startSellerHost, { dataDirectory: directory, delegatedSessions: { encryptionKey: Uint8Array.from(encryptionKey) },
     buildCapabilities: async (lease) => members(lease, { walletSession: countedWalletSession(), buyerAccess: countedBuyerAccess() }) });
   const refusalOf = (call) => { try { call(); return null; } catch (error) { return { name: error.name, code: error.code ?? null, status: error.status ?? null, hasCause: error.cause !== undefined }; } };
   const withStore = (work, readonly = true) => { const db = new Database(storePath, { readonly }); try { return work(db); } finally { db.close(); } };
@@ -610,7 +611,7 @@ await host.close();
 // neither the result nor anything printed carries the key.
 const delegatedDirectory = realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-delegated-')));
 const sessionKey = randomBytes(32);
-const startDelegated = async () => activeHost = await seller.startSellerHost({ dataDirectory: delegatedDirectory, delegatedSessions: { encryptionKey: Uint8Array.from(sessionKey) },
+const startDelegated = async () => activeHost = await onWindowDeployment(seller.startSellerHost, { dataDirectory: delegatedDirectory, delegatedSessions: { encryptionKey: Uint8Array.from(sessionKey) },
   buildCapabilities: async (lease) => members(lease) });
 const delegatedScope = { jobId: freshJob(), buyer: buyerKey.claim, listingPin: pin, expiresAt: now + 600000 };
 let delegatedHost = await startDelegated();

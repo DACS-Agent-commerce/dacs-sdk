@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './order-deployment.mjs';
 // Test worlds for the seller's delegated session key custody: an isolated custody over a real state lock and transport store, a
 // real host whose custody the test captures through a source rewrite of host.mjs, a counter of random draws, and the buyer-side
 // check that a delegated signature opens as the wire opens a request.
@@ -194,7 +195,7 @@ export async function delegatedHostWorld(t, wrap = {}) {
   const hosts = [];
   t.after(async () => { for (const host of hosts) await host.close().catch(() => {}); });
   const start = async ({ key = KEY, delegatedSessions = { encryptionKey: Uint8Array.from(key) }, withoutCustody = false, ...changes } = {}) => {
-    const host = await startSellerHost({ dataDirectory, ...(withoutCustody ? {} : { delegatedSessions }), buildCapabilities: async (lease) => ({ ...options, ...paymentEvidenceFor(lease), ...hostAuthority(), ...changes }) });
+    const host = await onWindowDeployment(startSellerHost, { dataDirectory, ...(withoutCustody ? {} : { delegatedSessions }), buildCapabilities: async (lease) => ({ ...options, ...paymentEvidenceFor(lease), ...hostAuthority(), ...changes }) });
     hosts.push(host);
     return host;
   };

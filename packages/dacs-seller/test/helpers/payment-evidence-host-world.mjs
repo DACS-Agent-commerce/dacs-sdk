@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './order-deployment.mjs';
 // Unshipped test helper: the native-payment wire world over the seller's production wallet-session port. Every host start opens a
 // new port over the client's scripted node and one data directory, with the fixture mnemonic's key: its signer for the purchase
 // side and its roles for the host. The host takes the payment-evidence journal and consumer from the finalized session, so the
@@ -322,7 +323,7 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
     const startWithPort = async ({ dataDirectory, buildCapabilities }) => {
       const added = addedOnce;
       addedOnce = {};
-      return startHost({ dataDirectory, buildCapabilities: async (lease) => ({ ...(await buildCapabilities(lease)), newOrdersUntil, afterPaymentObservation: hostCallback(), ...added }) });
+      return onWindowDeployment(startHost, { dataDirectory, buildCapabilities: async (lease) => ({ ...(await buildCapabilities(lease)), newOrdersUntil, afterPaymentObservation: hostCallback(), ...added }) });
     };
     const walletSession = { signer, roles, open, startHost: startWithPort, pay: liveRun ? liveRun.pay : transfers.pay, buyer: liveRun?.buyer ?? null };
     // A live node checks request stamps against real time, so a live world's clock ticks from the run's start.

@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './helpers/order-deployment.mjs';
 // `dacs-seller start`'s capability factory and the purchase binding rule its policy applies to every write it approves.
 // The factory confirms the stored Listing from chain before it opens anything, builds each capability in a named step and hands
 // the host the production wallet session, its approval cell and the six session capabilities. The seller's write and the
@@ -274,7 +275,7 @@ const factoryOptions = (world, changes = {}) => ({ identity: world.identity, now
   enrollmentSourceFactory: createSellerEnrollmentSource, fetchImpl: world.node.fetch, ...changes });
 
 // startSellerHost over `world`'s data directory with the factory `build`, on a free port of the host's own choosing.
-const hostOver = (world, build) => startSellerHost({ dataDirectory: world.dataDirectory, buildCapabilities: async (lease) => listeningOnFreePort(await build(lease)) });
+const hostOver = (world, build) => onWindowDeployment(startSellerHost, { dataDirectory: world.dataDirectory, buildCapabilities: async (lease) => listeningOnFreePort(await build(lease)) });
 
 // hostOver with the factory for `config` (the world's seller.json, parsed) and `changes`.
 const startHost = (world, changes = {}, config = parsed(world.config)) => hostOver(world, createSellerCapabilityFactory(config, factoryOptions(world, changes)));

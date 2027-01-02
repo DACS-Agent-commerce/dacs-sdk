@@ -4,13 +4,17 @@ import { sha256Hex } from '@kynesyslabs/dacs';
 import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { createNeverSignedProof } from '../src/devnet-demo/never-signed-line.mjs';
 import { nativePaymentContent, nodeTransactionAnswer, signedTransaction as signNode } from '../../../test/helpers/node-transaction-answer.mjs';
+import { RC35_COMMIT, RC35_VERSION, rc35NetworkInfo } from '../../../test/helpers/rc35-node-answer.mjs';
 import { seller } from './helpers/protocol-fixture.mjs';
-import { address, claim, closeSource, json, ok, pins, shop } from './helpers/commitment-close-world.mjs';
+import { address, claim, closeSource, json, ok, pins, shop, useNumber } from './helpers/commitment-close-world.mjs';
 import { signedHistory, signedTransaction } from './helpers/signed-history.mjs';
 import { confirmationFor, requestFor, T0 } from './helpers/d5-policy-fixtures.mjs';
 import { WINDOW_BUILD } from './helpers/asked-line-world.mjs';
 
 const path = import.meta.filename, stateLock = { held: () => true, path };
+// The build and fork facts the wallet's transport saves with an end. Unlike WINDOW_BUILD its build has no fork states.
+const RC35_MARK = { build: RC35_VERSION + '@' + RC35_COMMIT, forks: { l2psSettlement: 0, referenceBlockRoom10: true } };
+const RC33_MARK = { build: '1.0.0-rc.33' };
 const blockHash = n => sha256Hex(String(n));
 const heights = (first, last) => Array.from({ length: last - first + 1 }, (_, i) => first + i);
 const restart = store => new Map(JSON.parse(JSON.stringify([...store])));
@@ -34,7 +38,7 @@ function fixture(t, delivery) {
     walletAddress: address, writer: claim, sourceBinding: pins });
   const content = { ...confirmationFor(request).response.data.transaction.content, reference_block: 99 };
   const tx = signedTransaction(content);
-  const world = { scope, reads, tx, node, store: new Map(), claims: new Map(), reference: 99, close: 210, connection: {} };
+  const world = { scope, reads, tx, node, store: new Map(), claims: new Map(), reference: 99, close: 210, connection: {}, transportMark: RC35_MARK };
   world.run = async (limit = Infinity) => {
     const { reference, close, store, connection } = world;
     request.content.timestamp = world.tx.content.timestamp;
@@ -50,7 +54,7 @@ function fixture(t, delivery) {
     if (delivery) {
       rows.push(['devnet/native-transfer/' + world.tx.hash, { hash: world.tx.hash, nonce: 1, signedTransaction: world.tx,
         networkBinding: scope, storageWriteReferenceBlock: reference, storageWriteTries: { count: 0, lastAt: T0 },
-        closing: { build: '1.0.0-rc.33', block: { number: close, hash: closingBlock.hash } },
+        closing: { ...world.transportMark, block: { number: close, hash: closingBlock.hash } },
         stage: 'failed', failure: { blockNumber: close, nonceFence: 0 } }]);
     } else line.closingBlock = closingBlock;
     const base = closeSource(scope, world.tx, node, () => {}, stateLock.held);
@@ -107,6 +111,86 @@ function fixture(t, delivery) {
   return world;
 }
 
+const reviewedNode = { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false };
+for (const used of [false, true]) test('an approval rechecks its signed delivery from the new transport window, number used=' + used, async t => {
+  const w = fixture(t, true);
+  w.transportMark = RC33_MARK;
+  w.node.versionInfo = reviewedNode;
+  if (used) useNumber(w.node, 105);
+  const mark = 'dacs/approval-closing/v1/' + w.tx.hash;
+  const first = await w.run();
+  assert.equal(first.outcome, undefined);
+  assert.equal(first.until, 246);
+  assert.equal(first.closingBlock, undefined, 'the ledger still matches the transport end');
+  assert.deepEqual(w.store.get(mark).block, { number: 230, hash: blockHash(230),
+    build: WINDOW_BUILD.replace('1.0.0-rc.33', reviewedNode.version + '@' + reviewedNode.commit) });
+  assert.ok(w.node.blocks.every(block => block.locked));
+  w.store = restart(w.store);
+  w.connection = {};
+  w.node.head = 245;
+  assert.equal((await w.run()).outcome, undefined);
+  w.node.head++;
+  const result = await w.run();
+  assert.equal(result.outcome, 'released', JSON.stringify(result));
+  assert.equal(result.reason, 'never-executed');
+  // The proof ends with the block of the other write that used the number.
+  assert.deepEqual(w.blocks, [...heights(99, 246), ...(used ? [105] : [])]);
+});
+
+for (const seen of ['listed', 'included']) test('a ' + seen + ' delivery keeps the renewed approval held', async t => {
+  const w = fixture(t, true);
+  w.transportMark = RC33_MARK;
+  w.node.versionInfo = reviewedNode;
+  assert.equal((await w.run()).until, 246);
+  w.node.head = 246;
+  if (seen === 'listed') w.node.listedAt = 104;
+  else w.node.included = true;
+  assert.equal((await w.run()).outcome, undefined);
+});
+
+test('a different commit and a lower head cannot restart a delivery approval', async t => {
+  const w = fixture(t, true);
+  w.transportMark = RC33_MARK;
+  const key = 'dacs/approval-closing/v1/' + w.tx.hash;
+  w.node.versionInfo = { ...reviewedNode, commit: 'a'.repeat(40) };
+  assert.equal((await w.run()).outcome, undefined);
+  assert.equal(w.store.has(key), false);
+  w.node.versionInfo = reviewedNode;
+  w.node.head = w.close - 1;
+  assert.equal((await w.run()).outcome, undefined);
+  assert.equal(w.store.has(key), false);
+  w.node.head = w.close;
+  assert.equal((await w.run()).until, w.close + 16);
+  assert.equal(w.store.get(key).block.number, w.close);
+});
+
+test('a node change inside a sent commitment window frees nothing, and the new node frees the wallet for its next write', async () => {
+  const s = shop(0, true), { key } = s.first, close = () => s.artifacts.get(key).commitmentClose;
+  const held = async (number, version) => {
+    await s.open()();
+    assert.equal(close().closingBlock.number, number);
+    assert.ok(close().closingBlock.build.startsWith(version + ' '), close().closingBlock.build);
+    assert.deepEqual([close().proven, s.released(), s.held().state], [false, false, 'held']);
+    assert.equal(await s.completeNext(), false);
+  };
+  s.node.versionInfo = { version: '1.0.0-rc.33' };
+  await held(100, '1.0.0-rc.33');
+  s.node.head = 108;
+  s.node.versionInfo = reviewedNode;
+  const build = reviewedNode.version + '@' + reviewedNode.commit;
+  await held(108, build);
+  // Block 117 would have ended the window of the old build.
+  s.node.head = 124;
+  await held(108, build);
+  s.node.head = 125;
+  s.node.blocks = [];
+  await s.open()();
+  const read = new Set(s.node.blocks.map(({ number }) => number));
+  for (const number of heights(89, 125)) assert.ok(read.has(number), 'missing block ' + number);
+  assert.deepEqual([s.released(), s.held().state], [true, 'free']);
+  assert.equal(await s.completeNext(), true);
+});
+
 for (const fault of ['deadline', 'refusal', 'other interruption']) {
   test('delivery reads HTTP headers before a body ' + fault, async t => {
     const w = fixture(t, true);
@@ -137,7 +221,7 @@ for (const delivery of [false, true]) {
   const label = delivery ? 'transport close' : 'signed commitment';
   for (const reopen of [false, true]) test(label + ' finishes across several deadlines, restart=' + reopen, async t => {
     const w = fixture(t, delivery);
-    if (delivery && reopen) w.node.number = 1;
+    if (delivery && reopen) useNumber(w.node, 105);
     let first = 99;
     for (let turn = 0; turn < 6; turn++) {
       const result = await w.run(first + 44);
@@ -146,7 +230,7 @@ for (const delivery of [false, true]) {
         assert.ok(turn >= 2);
         assert.equal(result.reason, 'never-executed');
         assert.equal(result.numberUsed, delivery && reopen || undefined);
-        assert.deepEqual(w.blocks, heights(first, 226));
+        assert.deepEqual(w.blocks, [...heights(first, 226), ...(delivery && reopen ? [105] : [])]);
         for (const rpc of ['getLastBlockNumber', 'getNetworkInfo']) assert.ok(w.node.calls.filter(m => m === rpc).length >= 2);
         for (const rpc of ['getTransactionStatus', 'getTxByHash']) assert.ok(w.node.calls.includes(rpc));
         return;
@@ -912,8 +996,7 @@ for (const [source, last, listed] of [
     }
     if (message === 'getNetworkInfo') {
       if (history && last === 'network failure') { reached = last; throw new Error(last); }
-      return { chainId: 1, nodeVersion: { version: '1.0.0-rc.33' },
-        forks: { osDenomination: { activated: true }, signatureDomain: { activated: false }, referenceBlockRoom10: { activated: true } } };
+      return rc35NetworkInfo();
     }
     if (message === 'getBlockByNumber' && data.blockNumber === blockNumber && last === 'block failure') {
       reached = last;
@@ -929,8 +1012,12 @@ for (const [source, last, listed] of [
     // No confirmed block listed it. A separate proof must check the whole window.
     w.store = restart(w.store);
     w.connection = {};
+    // The node now shows in full which other write used the number. Genesis is not edited, so the lookup before the window stops there.
+    delete w.answer;
+    delete w.node.editBlock;
+    useNumber(w.node, blockNumber, other);
     assert.equal((await w.run()).outcome, 'released');
-    assert.deepEqual(w.blocks, heights(99, 226));
+    assert.deepEqual(w.blocks, [...heights(99, 226), blockNumber]);
   }
 });
 
@@ -949,11 +1036,11 @@ test('a listing in the block of the used number ends the approval proof of the o
     if (message === 'getTransactionHistory') return data.start === 0 ? [shown] : [];
     if (message === 'getTransactionStatus' && data.hash === other.hash) return { state: 'included', blockNumber: at };
     if (message === 'getTxByHash' && data.hash === other.hash) return shown;
-    if (message === 'getNetworkInfo') return { chainId: 1, nodeVersion: { version: '1.0.0-rc.33' },
-      forks: { osDenomination: { activated: true }, signatureDomain: { activated: false }, referenceBlockRoom10: { activated: true } } };
+    if (message === 'getNetworkInfo') return rc35NetworkInfo();
   };
   const result = await w.run();
-  assert.equal(reads, 2, 'the scan read the block again without the listing');
+  assert.equal(reads, 3, 'the scan and the check of the other write read the block again without the listing');
+  assert.deepEqual(w.blocks, [at, ...heights(99, 226), at]);
   assert.equal(result.outcome, undefined);
   assert.equal(result.reason, 'number-used');
   assert.equal([...w.store.values()][0].witness.prefix.listed.number, at);
@@ -977,3 +1064,26 @@ test('a locked listing that contradicts a cached preflight block still vetoes la
   assert.equal(s.released(), false);
   assert.equal(s.held().state, 'held');
 });
+
+for (const delivery of [false, true]) for (const change of ['another chain', 'another node build', 'a damaged row']) {
+  test((delivery ? 'transport close' : 'signed commitment') + ' stays held for one turn after ' + change + ', then ends only on the full proof', async t => {
+    const w = fixture(t, delivery), key = await w.slow();
+    if (change === 'another chain') w.scope.chainIdentity = 'b'.repeat(64);
+    if (change === 'another node build') w.node.versionInfo = { ...reviewedNode, commit: 'd'.repeat(40) };
+    if (change === 'a damaged row') w.store.get(key).prefix.last.hash = 'f'.repeat(64);
+    assert.equal((await w.run()).outcome, undefined);
+    assert.ok(!w.blocks.includes(138), 'the saved position earned credit');
+    assert.equal(w.store.get(key).consumed, true);
+    assert.equal(w.store.get(key).prefix, undefined);
+    // Only the reviewed build proves an end, so the full proof needs it back.
+    if (change === 'another node build') delete w.node.versionInfo;
+    // The next turn begins at the first block. One missing block near the end still frees nothing.
+    w.refuse = 226;
+    assert.equal((await w.run(225)).outcome, undefined);
+    assert.equal(w.blocks[0], 99);
+    const last = await w.run();
+    assert.equal(last.outcome, 'released', JSON.stringify(last));
+    assert.equal(last.reason, 'never-executed');
+    assert.deepEqual(w.blocks, heights(99, 226));
+  });
+}

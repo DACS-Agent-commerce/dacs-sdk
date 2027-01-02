@@ -323,11 +323,11 @@ function validateSnapshot(
   };
 }
 
-async function atomicWrite(path: string, value: unknown): Promise<void> {
+async function atomicWrite(path: string, value: unknown, beforePublish?: () => Promise<void>): Promise<void> {
   await atomicWritePrivateFile(
     path,
     JSON.stringify(value),
-    "filesystem Demos write journal",
+    "filesystem Demos write journal", beforePublish,
   );
 }
 
@@ -857,7 +857,7 @@ export async function createFsDemosWriteJournal(
           get snapshot() {
             return structuredClone(current);
           },
-          async put(record) {
+          async put(record, beforePublish) {
             const operation = putTail.then(async () => {
               await assertCurrent();
               if (record.generation !== generation) {
@@ -876,8 +876,12 @@ export async function createFsDemosWriteJournal(
                 .map(cloneRecord);
               records.push(checked);
               validateAggregateFeeReservations(records);
-              current = { ...current, records };
-              await atomicWrite(statePath, current);
+              const next = { ...current, records };
+              await atomicWrite(statePath, next, beforePublish && (async () => {
+                await beforePublish();
+                await assertCurrent();
+              }));
+              current = next;
             });
             putTail = operation.catch(() => undefined);
             await operation;

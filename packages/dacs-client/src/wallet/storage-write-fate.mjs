@@ -20,11 +20,6 @@ export function noteHeld(answer, error) {
 }
 export const heldReason = answer => reasons.get(answer);
 
-/**
- * The shared proof for one signed write of the client, a payment or a CREATE: its exact `hash`, the reference block signed with it
- * (`signedReference`), the highest one a confirmation named (`referenceBlock`) and the saved `closingBlock`. Bytes that name no reference
- * block and a write whose hash is not known stay unproven; the account number is never read, so it neither ends nor holds a write.
- */
 export async function proveNeverExecuted(input) {
   try {
     return await proveStorageWriteNeverExecuted({ ...input, hash: input.hash ?? null, signedReference: input.signedReference ?? null });

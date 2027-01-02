@@ -28,7 +28,7 @@ const commitment = finalityCommitmentAddress(B), payment = paymentEvidenceAddres
 const delivery = deliverableAddress(B), evidence = deliveryEvidenceAddress(B);
 const writes = [commitment, payment, delivery, evidence];
 const address = tx => tx.content.data[1].metadata?.logicalAddress;
-const windowNode = { version: '1.0.0-rc.33', room10: true };
+const windowNode = { version: '1.0.0-rc.35', room10: true };
 
 async function orders(t, now = () => NOW) {
   await withoutDiskWaits(t); // The stop is a single session check. Both orders run in this process.

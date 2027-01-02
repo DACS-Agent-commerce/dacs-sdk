@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './helpers/order-deployment.mjs';
 // Startup reconciliation of the accounting store with the real wire journal: a charge cut before, inside or after its journal steps,
 // a slot whose operation completed before its return, a terminal purchase, and a journal whose nonce keys do not match the rows.
 // The store, the purchase capacity, the reservation coordinator and the journal are real; a request is cut by failing its reserve step.
@@ -517,7 +518,7 @@ test('a host over an existing store stays not ready while a nonce key names no a
   t.after(() => { process.stderr.write = write; });
   const readiness = async () => {
     process.stderr.write = function (text, ...rest) { written.push(String(text)); return write.call(this, text, ...rest); };
-    const host = await startSellerHost(options).finally(() => { process.stderr.write = write; }); hosts.push(host);
+    const host = await onWindowDeployment(startSellerHost, options).finally(() => { process.stderr.write = write; }); hosts.push(host);
     const buyerWire = await wireBuyer({ buyer: { claim: buyer.claim, sign: buyer.signBytes }, seller: { claim: seller.claim, sign: seller.signBytes }, listingPin: host.listingPin, clock: () => NOW });
     const served = await fetchAsHost()(`${host.url}${DACS_SELLER_DISCOVERY_PATH}`), proof = await buyerWire.verifyDiscovery(Buffer.from(await served.arrayBuffer()));
     await host.close(); hosts.pop();

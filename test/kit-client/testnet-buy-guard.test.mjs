@@ -40,7 +40,7 @@ test('resume lets the client cancel a closed unused payment request without aski
 });
 
 test('signing timeout leaves the exact call for the wallet to prove after restart', async t => {
-  const p = await driverPayment(t);
+  const p = await driverPayment(t, 'after-key', undefined, { rc35: true });
   assertRegistered(p);
   assert.equal(p.record.steps.find(s => s.step === 'payment-handoff').code, 'eb_sign_timeout');
   assert.deepEqual(p.counts(), stopped);
@@ -66,7 +66,7 @@ test('signing timeout leaves the exact call for the wallet to prove after restar
 });
 
 test('resume after a called key reaches the client cancellation and ends only with its proof', async t => {
-  const p = await driverPayment(t);
+  const p = await driverPayment(t, 'after-key', undefined, { rc35: true });
   const [, called] = await p.keyRow();
   assert.equal(called.stage, 'key-called');
   await p.restart();
@@ -91,7 +91,7 @@ for (const [problem, change] of [
   ['a different request hash', row => ({ ...row, requestHash: 'e'.repeat(64) })],
 ]) {
   test('the wallet stays held after a signing timeout with ' + problem, async t => {
-    const p = await driverPayment(t);
+    const p = await driverPayment(t, 'after-key', undefined, { rc35: true });
     assertRegistered(p);
     const [key, called] = await p.keyRow();
     assert.equal(called.hash, p.signatures[0]);

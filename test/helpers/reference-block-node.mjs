@@ -12,6 +12,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { nativePaymentContent, nodeBroadcastAnswer, nodeStorageAnswer, nodeTransactionAnswer, signedTransaction } from './node-transaction-answer.mjs';
+import { rc35IncludedStatus, rc35NetworkInfo, rc35UnknownStatus, rc35UnknownTransaction } from './rc35-node-answer.mjs';
 
 const RECORDED_OLD_NETWORK_INFO = JSON.parse(
   readFileSync(new URL('../../packages/dacs-seller/test/fixtures/testnet-network-info.json', import.meta.url), 'utf8'),
@@ -30,6 +31,7 @@ const logicalAddressOf = (transaction) => transaction?.content?.data?.[1]?.metad
  * - `head`: initial last confirmed block (default 100);
  * - `rule`: `'new'` (signed block when present, else confirmation head; reports `referenceBlockRoom10`) or `'old'` (confirmation head,
  *   room 1, recorded `testnet-network-info.json` answer), default `'new'`;
+ * - `reviewed`: for `'new'`, answer as the real 1.0.0-rc.35 (`rc35-node-answer.mjs`) instead of as 1.0.0-rc.33, default false;
  * - `room10`: for `'new'`, whether `forks.referenceBlockRoom10.activated` is true (ROOM=10) or false (ROOM=1), default `rule !== 'old'`;
  * - `notFoundMode`: `'400'` (legacy 200 unknown + 400 `'error'`) or `'404'` (404 not_found with `checkedThroughBlock`), default `'400'`;
  * - `expiredMode`: `'fail'` (list expired writes as failed up to `5 * ROOM` blocks) or `'drop'` (drop expired writes), default `'fail'`;
@@ -40,7 +42,7 @@ const logicalAddressOf = (transaction) => transaction?.content?.data?.[1]?.metad
  */
 export function createReferenceBlockNode({
   head = 100,
-  rule = 'new',
+  rule = 'new', reviewed = false,
   room10 = rule !== 'old',
   notFoundMode = '400',
   expiredMode = 'fail',
@@ -233,20 +235,25 @@ export function createReferenceBlockNode({
         return envelope(200, { state: 'failed', blockNumber: record.blockNumber, ...expired,
           checkedThroughBlock: chain.head, resultCommittedInBlock: record.blockNumber + 1 });
       }
+      if (reviewed && record?.status === 'confirmed' && chain.head > record.blockNumber) {
+        return rc35IncludedStatus(record.blockNumber, chain.head);
+      }
       if (record) return envelope(200, { state: record.status === 'failed' ? chain.failedState : 'included', blockNumber: record.blockNumber });
       return chain.notFoundMode === '404'
-        ? envelope(404, { state: 'unknown', checkedThroughBlock: chain.head }, { reason: 'not_found' })
+        ? rc35UnknownStatus(chain.head)
         : envelope(200, { state: 'unknown' });
     }
     if (message === 'getTxByHash') {
       if (record) return envelope(200, answerOf(record));
       return chain.notFoundMode === '404'
-        ? envelope(404, null, { reason: 'not_found', checkedThroughBlock: chain.head })
+        ? rc35UnknownTransaction(chain.head)
         : envelope(400, 'error');
     }
     const reads = {
       getNetworkInfo: () => (chain.rule === 'old'
         ? structuredClone(RECORDED_OLD_NETWORK_INFO)
+        : reviewed
+        ? rc35NetworkInfo({ currentHeight: chain.head, chainId: CHAIN_ID, signatureDomainHeight: chain.activationHeight, room10: chain.room10 })
         : {
             forks: {
               osDenomination: { activated: true },

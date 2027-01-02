@@ -19,7 +19,7 @@ import { address, causeText, evidenceAdapter, evidenceChain as makeChain, eviden
 import { nativePaymentContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 
 // The two absence indexes report how far they searched for a window proof.
-const evidenceChain = options => makeChain({ notFoundMode: '404', ...options });
+const evidenceChain = options => makeChain({ reviewed: true, notFoundMode: '404', ...options });
 
 // Signed at block 100: eligible to close at block 111 (11 blocks past signing), and proven never-executed at 127 (16 blocks past closing).
 const REFERENCE = 100, CLOSE_AT = 111, OVER = 127;
@@ -30,8 +30,8 @@ const outcome = promise => promise.then(answer => answer.status ?? answer.txHash
 const settlements = ({ approval }, outcomeName) => approval.settlements.filter(row => row.outcome === outcomeName).length;
 
 /** A wallet that signed the evidence of order `a` at block 100 and tried to send it once, with what that try answered in `sent`. */
-async function signedOnce({ before = () => {}, journal } = {}) {
-  const chain = evidenceChain({ head: REFERENCE }), wallet = evidenceAdapter({ chain, journal });
+async function signedOnce({ reviewed = true, before = () => {}, journal } = {}) {
+  const chain = evidenceChain({ reviewed, head: REFERENCE }), wallet = evidenceAdapter({ chain, journal });
   const kept = await wallet.adapter.signCreate(evidenceOf('a'));
   before(chain, kept);
   const sent = await outcome(wallet.adapter.broadcast(kept));
@@ -281,7 +281,7 @@ test('the proof of a failed write reads every block from the reference block sav
 
 test('kept bytes that name no reference block stay held, and neither the confirmed one nor the node supplies it', async () => {
   const readback = createEvidenceReadback({ signer: address, pins, owner: { getContext: async () => ({ connectionId: 'TEST-1' }) }, post: async () => assert.fail('nothing is read') });
-  const closing = { build: '1.0.0-rc.33', block: { number: CLOSE_AT, hash: 'c'.repeat(64) } };
+  const closing = { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', block: { number: CLOSE_AT, hash: 'c'.repeat(64) } };
   await assert.rejects(readback.verifyNeverExecuted({ hash: 'a'.repeat(64), content: { nonce: 1 } }, closing, new AbortController().signal, REFERENCE),
     error => error.code === FATE_UNPROVEN && /names no reference block/.test(causeText(error)));
 });
@@ -304,8 +304,10 @@ test('a write whose number another transaction used stays held until its own blo
   r.chain.reply = () => {};
   assert.deepEqual([await r.state(), await outcome(r.sign('b'))], [PENDING, 'signer_lane_busy'], 'the other transaction ends nothing');
   r.chain.reply = message => (['getAddressNonce', 'getTransactionHistory'].includes(message) ? { result: 503, response: null, require_reply: false, extra: null } : undefined);
-  assert.deepEqual(await throughOwnWindow(r), [PENDING, NEVER], 'neither the account number nor the history is needed');
+  assert.deepEqual(await throughOwnWindow(r), [PENDING, PENDING], 'without the account number and the history nobody knows who used the number');
+  assert.equal((await r.wallet.reservation()).active.signed.txHash, r.kept.txHash);
   r.chain.reply = () => {};
+  assert.deepEqual(await r.state(), NEVER, 'the history names the other transaction in a block of the window');
   assert.deepEqual([(await r.wallet.reservation()).floor <= r.kept.nonce, (await r.sign('a')).nonce], [true, r.kept.nonce + 1], 'the next number is read from the chain');
 });
 
@@ -413,7 +415,8 @@ test('an order whose bytes are kept over the bare hash waits while the present f
 for (const [form, prefix, activationHeight, proves] of [['bare', '', REFERENCE + 2, true], ['bare', '', REFERENCE + 1, false], ['chain-bound', PREFIX, REFERENCE + 1, false], ['chain-bound', PREFIX, REFERENCE + 2, false]]) {
   test(`a bare-hash write stays held when a ${form} payment uses its number ${activationHeight === REFERENCE + 1 ? 'at' : 'one block before'} activation`, async () => {
     const r = await signedOnce({ before: dropped });
-    r.chain.activationHeight = activationHeight;
+    // This chain's block 101 is not that of the chains before it, so it has a connection of its own.
+    Object.assign(r.chain, { activationHeight, connection: `TEST-${form}-${activationHeight}` });
     const other = numberUsed(r, ({ content }) => signedTransaction(content, signText, prefix));
     r.chain.head = OVER;
     assert.equal(await numberProvenBy(r, other), proves ? r.kept.nonce : null);
@@ -908,7 +911,7 @@ test('the last reads of the proof do not count when they come from a node that i
   assert.deepEqual([await r.state(), r.counts()], [{ state: 'applied' }, { signatures: 1, sends: 1 }]);
 });
 
-const closingBuild = '1.0.0-rc.33';
+const closingBuild = '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a';
 const otherInfo = { result: 200, response: { nodeVersion: { version: '2.0.0' }, forks: { referenceBlockRoom10: { activated: true } } }, require_reply: false, extra: null };
 
 for (const mode of ['unlisted', 'changed', 'unreadable', 'reconnected']) {
@@ -1770,4 +1773,39 @@ test('two processes resume the same retained evidence with one signature and one
   assert.deepEqual(answers.map(({ outcome }) => outcome.answer?.status ?? outcome.code).sort(), ['accepted', 'retained_transaction_invalid']);
   assert.deepEqual([wallet.signatures, ...answers.map(answer => answer.signatures)], [1, 0, 0]);
   assert.deepEqual(chain.broadcasts.map(tx => JSON.stringify(tx)), [kept.signedTransaction]);
+});
+
+test('a change to the reviewed build saves a new evidence close without settling the approval', async () => {
+  const r = await signedOnce({ before: dropped, reviewed: false });
+  r.chain.head = CLOSE_AT;
+  assert.deepEqual(await r.state(), PENDING);
+  const old = await closedMark(r.wallet), counts = r.counts();
+  const info = await r.chain.handle({ method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] });
+  const commit = '6efbaae1d337adc89009955b59585dc25bee568a';
+  info.response.forks.l2psGate = info.response.forks.l2psSettlement = { activated: true, activationHeight: 0 };
+  info.response.nodeVersion = { version: '1.0.0-rc.35', commit, dirty: true };
+  r.chain.reply = message => message === 'getNetworkInfo' ? info : undefined;
+  r.chain.head = OVER;
+  assert.deepEqual(await r.state(), PENDING);
+  assert.deepEqual(await closedMark(r.wallet), old);
+  info.response.nodeVersion.dirty = false;
+  assert.deepEqual(await r.state(), PENDING);
+  assert.deepEqual(await closedMark(r.wallet), { build: '1.0.0-rc.35@' + commit, block: { number: OVER, hash: r.chain.blockHash(OVER) } });
+  r.chain.head += 15;
+  assert.deepEqual(await r.state(), PENDING);
+  assert.equal(settlements(r.wallet, 'released'), 0);
+  r.chain.head++;
+  assert.deepEqual(await r.state(), NEVER);
+  assert.equal(settlements(r.wallet, 'released'), 1);
+  assert.deepEqual(r.counts(), counts);
+});
+
+test('the evidence reservation stays held after a complete window on rc.33', async () => {
+  const r = await signedOnce({ before: dropped, reviewed: false });
+  r.chain.head = CLOSE_AT;
+  await r.state();
+  r.chain.head = OVER;
+  assert.deepEqual(await r.state(), PENDING);
+  assert.equal((await r.wallet.reservation()).active.signed.txHash, r.kept.txHash);
+  assert.equal(r.counts().signatures, 1);
 });

@@ -639,3 +639,23 @@ test('closeSigned and recordClosingBlock persist the mark before the height, kee
 });
 
 test('no socket or DNS lookup leaves the process in the reservation suite', () => { assert.deepEqual(trap.attempts, []); });
+
+test('a different known build replaces the block but leaves the signed reservation and approval held', async t => {
+  const ledger = ledgerDouble(), { reservations } = world(t, { ledger }), bytes = signed();
+  const closed = await reservations.closeSigned(await reservations.bindSigned(await approved(reservations), bytes));
+  const old = await reservations.recordClosingBlock(closed, { number: 113, hash: 'a'.repeat(64) }, '1.0.0-rc.33');
+  const build = '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a';
+  const block = { number: 129, hash: 'b'.repeat(64) };
+  for (const id of ['1.0.0-rc.35', build.slice(0, -1), '1.0.0-rc.33']) {
+    await rejectCode(reservations.recordClosingBlock(old, block, id), 'signer_reservation_invalid');
+  }
+  await rejectCode(reservations.recordClosingBlock(old, { ...block, number: 112 }, build), 'signer_reservation_invalid');
+  const next = await reservations.recordClosingBlock(old, block, build);
+  assert.deepEqual(next.active.signed.closed, { block, build });
+  assert.equal(next.active.signed.txHash, bytes.txHash);
+  assert.equal(next.active.approvalId, old.active.approvalId);
+  await rejectCode(reservations.retireNeverExecuted(next, { status: 'never-executed', txHash: bytes.txHash,
+    projectionText: bytes.projectionText, numberUsedBy: null, build: '1.0.0-rc.33' }), 'signer_execution_unproven');
+  assert.deepEqual((await reservations.current(signer)).active, next.active);
+  assert.deepEqual(ledger.settled, []);
+});

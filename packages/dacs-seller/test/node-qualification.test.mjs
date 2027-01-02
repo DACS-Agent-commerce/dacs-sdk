@@ -55,6 +55,15 @@ const evidenceAt = (observedAt, changes = {}) => ({ ...shippedBuildEvidence({ en
 // The scripted node's getNetworkInfo answer (its forks and chain id, which the wallet also reads) reporting `version`.
 const networkInfo = (version) => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false },
   ...(version === OTHER_KNOWN_VERSION ? { referenceBlockRoom10: { activated: true } } : {}) }, chainId: 1, nodeVersion: { version } });
+// The same answer with exactly `count` JSON values, filled up with planned forks as the node lists them (four values each).
+const valuesOf = (value) => 1 + (value !== null && typeof value === 'object' ? Object.values(value).reduce((sum, member) => sum + valuesOf(member), 0) : 0);
+function networkInfoOf(version, count) {
+  const info = networkInfo(version);
+  for (let n = 0; count - valuesOf(info) >= 4; n += 1) info.forks[`TEST-planned-${n}`] = { activationHeight: null, activated: false, currentHeight: 646 };
+  for (let n = 0; valuesOf(info) < count; n += 1) info.nodeVersion[`TEST-member-${n}`] = null;
+  assert.equal(valuesOf(info), count);
+  return info;
+}
 const nodeVersionReply = (node, version) => replyTo(node, 'getNetworkInfo', () => jsonResponse(ok(networkInfo(version))));
 const shippedEntry = () => ({ ...QUALIFIED_NODE_BUILDS[0], qualifiedOperations: [...QUALIFIED_NODE_BUILDS[0].qualifiedOperations] });
 
@@ -160,6 +169,13 @@ test('the shipped reviewed build entry with current verified evidence for the se
   assert.equal(evidenceReads, 3, 'qualification ran for the signature, the confirmation and the broadcast');
   const reads = world.node.reads, confirm = reads.indexOf('confirmTx'), broadcast = reads.indexOf('broadcastTx');
   assert.ok(reads.slice(0, confirm).includes('getNetworkInfo') && reads.slice(confirm, broadcast).includes('getNetworkInfo'), reads.join());
+});
+
+test('without a profile the 261 values a 1.0.0-rc.35 node answers are read and the write is sent', async (t) => {
+  const world = await gatedWorld(t);
+  replyTo(world.node, 'getNetworkInfo', () => jsonResponse(ok(networkInfoOf(QUALIFIED_NODE_BUILDS[0].reportedVersion, 261))));
+  assert.equal((await anchorEvidence(world)).status, 'submitted');
+  assert.deepEqual(world.effects(), { signatures: 1, transmissions: 2 });
 });
 
 test('same chain and same reported version but another artifactSha256 is deployment_unqualified with signer and publication calls 0', async (t) => {
@@ -378,7 +394,7 @@ test('the eight-key evidence at exactly 13 values, depth 3 and four operation en
 });
 
 // A getNetworkInfo answer of `values` values (the answer object counted), nested to `depth` and with one list of `entries`.
-function networkInfoAt({ values = 256, depth = 8, entries = 64 } = {}) {
+function networkInfoAt({ values = 320, depth = 8, entries = 64 } = {}) {
   let deep = 0;
   for (let level = depth; level > 2; level -= 1) deep = { [`level${level}`]: deep };
   const answer = { ...networkInfo(RECORDED_REVIEWED_BUILD.reportedVersion), list: Array(entries).fill(0), deep };
@@ -388,9 +404,9 @@ function networkInfoAt({ values = 256, depth = 8, entries = 64 } = {}) {
   return answer;
 }
 
-test('a getNetworkInfo answer at exactly 256 values, depth 8 and 64 list entries passes; 257 values, depth 9 or 65 entries each fail with the matching bounded-resolution limit cause before any signature', async (t) => {
+test('a getNetworkInfo answer at exactly 320 values, depth 8 and 64 list entries passes; 321 values, depth 9 or 65 entries each fail with the matching bounded-resolution limit cause before any signature', async (t) => {
   const world = await gatedWorld(t);
-  for (const [label, shape, cause] of [['257 values', { values: 257 }, /value limit/], ['depth 9', { depth: 9 }, /depth limit/], ['65 entries', { entries: 65 }, /list limit/]]) {
+  for (const [label, shape, cause] of [['321 values', { values: 321 }, /value limit/], ['depth 9', { depth: 9 }, /depth limit/], ['65 entries', { entries: 65 }, /list limit/]]) {
     replyTo(world.node, 'getNetworkInfo', () => jsonResponse(ok(networkInfoAt(shape))));
     const refusal = qualificationRefusal(await refusalOf(anchorEvidence(world, label.replaceAll(' ', '-'))));
     assert.equal(refusal?.details, 'node_build_unverified', label);

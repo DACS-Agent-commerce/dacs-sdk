@@ -103,7 +103,8 @@ for (const missingHeight of [false, true]) test(missingHeight
     // A closing block can be saved after the number was used. The missing search height still prevents release.
     w.control.notFound = NOT_FOUND.bare;
     await w.over();
-    const closing = { block: { number: 12, hash: w.node.blockHash(12) }, build: '1.0.0-rc.33' };
+    const closing = { block: { number: 12, hash: w.node.blockHash(12) }, build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a',
+      forks: { l2psSettlement: 0, referenceBlockRoom10: true } };
     const { connectionId } = await w.world.session.transport.observeBinding();
     assert.notEqual(connectionId, before[0].networkBinding.connectionId);
     await held('after its window without a body search height', before.map(row => ({
@@ -187,8 +188,22 @@ test('a replacement is signed only right after the chain proved again that the l
     'an unreadable block': [block(20, () => reply(503, 'TEST-unavailable')), /the node did not answer getBlockByNumber/],
     'a block that does not follow the one before it': [block(20, () => shownBlock(20, { previousHash: 'c'.repeat(64), ordered_transactions: [] })), /block 20 does not follow its predecessor/],
     'a block that lists the write': [block(20, () => shownBlock(20, { previousHash: w.node.blockHash(19), ordered_transactions: [lost.hash] })), /block 20 lists/],
-    'another closing block': [block(12, () => jsonResponse(ok({ number: 12, status: 'confirmed', hash: 'd'.repeat(64), content: { ordered_transactions: [] } }))), /the saved closing block 12 cannot be verified/],
-    'a node of another build at the end': [answers('getTxByHash', () => { w.node.room10 = false; }), /the node build changed during the proof/],
+    'another closing block': [block(12, () => jsonResponse(ok({ number: 12, status: 'confirmed', hash: 'd'.repeat(64), content: { previousHash: w.node.blockHash(11), ordered_transactions: [] } }))), /the saved closing block 12 cannot be verified/],
+    'a closing block that names no predecessor': [block(12, () => shownBlock(12, { ordered_transactions: [] })), /block 12 cannot be read/],
+    'a node of another build at the end': [() => {
+      let changed = false;
+      w.node.reply = async (row) => {
+        const call = row.body?.params?.[0];
+        if (call?.message === 'getTxByHash') changed = true;
+        const answer = await base(row);
+        if (changed && call?.message === 'getNetworkInfo') {
+          const body = await answer.json();
+          body.response.nodeVersion = { ...body.response.nodeVersion, version: '1.0.0-rc.33' };
+          return jsonResponse(body);
+        }
+        return answer;
+      };
+    }, /the closing build changed/],
     'a head below the end': [() => { w.node.head -= 1; }, /can be decided once block 28 is confirmed/],
     'a process that ends between two reads': [block(20, () => { throw new TypeError('TEST the process ended'); }), /can never run/],
   };

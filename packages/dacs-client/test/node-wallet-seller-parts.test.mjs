@@ -20,7 +20,7 @@ const refused = error => error.code === 'profile_not_admitted';
 const ACTIVE = ['rpc', 'walletBinding', 'recoverStorageWrite', 'cancelNativeTransfer', 'withWalletNonceLock'];
 // Written independently of Object.keys or the implementation's wrapper configuration.
 const PASSIVE = ['pins', 'transportBinding', 'journal', 'settlementPublication', 'deliveryPublication', 'demoArtifactPublication',
-  'readRpc', 'observeBinding', 'chainReader', 'nativeTransferClaimed', 'nativeTransferCancelled', 'nativeTransferRefused',
+  'readRpc', 'observeBinding', 'checkRoute', 'chainReader', 'nativeTransferClaimed', 'nativeTransferCancelled', 'nativeTransferRefused',
   'nativeNonceConsumer', 'isWalletIdle', 'profile', 'onPurchaseStep', 'onStorageWriteResend', 'reserveRpcAuth', 'close'];
 const PHASES = ['bind', 'signature', 'release', 'broadcast', 'TEST-unknown'];
 async function seller(t, options = {}) {

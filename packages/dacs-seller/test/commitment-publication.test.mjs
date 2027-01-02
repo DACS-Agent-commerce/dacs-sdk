@@ -19,7 +19,7 @@ test('publication reuses the number of a closed replacement while the wallet sti
   const included = new Set();
   source.observeBinding = async () => {};
   source.binding = async ({ hash }) => ({ disposition: included.has(hash) ? 'included' : 'pending' });
-  const { use, over } = provableEnds(w);
+  const { use, over } = provableEnds(w, { identifyUsed: true });
   controls.reader.read = async (address) => {
     const { input } = [...journal.rows.values()].find((row) => row.input?.logicalAddress === address);
     return { status: 'present', artifact: input.artifact, receipt: { contentHash: input.receiptContentHash, transactionRef: { value: 'a'.repeat(64) } }, demosEvidence: {} };

@@ -4,8 +4,8 @@ import { sha256Hex } from '@kynesyslabs/dacs';
 import { bindCommitmentWindow } from '../src/devnet-demo/commitment-window.mjs';
 import { createRetainedCreateRecovery } from '../src/devnet-demo/retained-create-recovery.mjs';
 import { createNeverSignedProof } from '../src/devnet-demo/never-signed-line.mjs';
-import { WINDOW_BUILD } from './helpers/asked-line-world.mjs';
-import { address, claim, confirmedLine, endedUnused, json, keepConfirmation, kind, lane, ok, order, pins, proveApprovalEnd, shop, wallet } from './helpers/commitment-close-world.mjs';
+import { windowNetworkInfo, WINDOW_BUILD } from './helpers/asked-line-world.mjs';
+import { address, claim, confirmedLine, endedUnused, json, keepConfirmation, kind, lane, ok, order, pins, proveApprovalEnd, shop, useNumber, wallet } from './helpers/commitment-close-world.mjs';
 
 for (const stopAt of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
   test(`the next order completes at the same number ${stopAt ? 'after reopening at save ' + stopAt : 'after the proof'}`, async t => {
@@ -47,6 +47,7 @@ for (const [name, change] of Object.entries({
   const s = shop(), sweep = s.open();
   await sweep();
   Object.assign(s.node, { head: 116 }, change);
+  if (change.number) useNumber(s.node, 97);
   await sweep();
   assert.equal(s.held().state, 'held');
   assert.equal(s.released(), false);
@@ -109,7 +110,8 @@ for (const listed of [false, true]) {
   }
 }
 
-test('a confirmation-only approval uses the asked-line proof until its commitment is closed', async () => {
+for (const legacy of [false, true]) test(legacy ? 'an rc.33 confirmation-only approval stays held' :
+  'a confirmation-only approval uses the asked-line proof until its commitment is closed', async () => {
   const { key, tx, line, journal } = confirmedLine(), intent = {};
   const path = import.meta.filename, stateLock = { held: () => true, path };
   const artifactJournal = { get: async (name) => { assert.equal(name, key); return intent; } };
@@ -121,7 +123,7 @@ test('a confirmation-only approval uses the asked-line proof until its commitmen
       const { message, data } = JSON.parse(options.body).params[0];
       if (message === 'getAddressNonce') return json(ok(0));
       if (message === 'getLastBlockNumber') return json(ok(head));
-      if (message === 'getNetworkInfo') return json(ok({ nodeVersion: { version: '1.0.0-rc.33' }, forks: { referenceBlockRoom10: { activated: true } } }));
+      if (message === 'getNetworkInfo') return json(ok(legacy ? { ...windowNetworkInfo(), nodeVersion: { version: '1.0.0-rc.33' } } : windowNetworkInfo()));
       if (message === 'getTransactionStatus') {
         assert.equal(data.hash, tx.hash);
         return json({ result: 404, response: { state: 'unknown', checkedThroughBlock: head }, extra: { reason: 'not_found' }, require_reply: false });
@@ -139,6 +141,7 @@ test('a confirmation-only approval uses the asked-line proof until its commitmen
   line.closingBlock = (await prove(line, path, [])).closingBlock;
   assert.equal(line.closingBlock?.number, 110);
   head = 126;
+  if (legacy) return assert.notEqual((await prove(line, path, [])).reason, 'never-executed');
   assert.equal((await prove(line, path, [])).reason, 'never-executed');
   intent.commitmentClose = { hash: tx.hash, nonce: 1 };
   const before = calls;
@@ -199,7 +202,7 @@ test('an approval proven never to run stays free when another write uses its num
   const s = shop();
   keepConfirmation(s);
   s.node.neverRuns = true;
-  s.node.number = 1;
+  useNumber(s.node, 97);
   await s.open()();
   assert.equal(s.ended(), undefined);
   s.node.head = 117;
@@ -207,7 +210,8 @@ test('an approval proven never to run stays free when another write uses its num
   assert.equal(s.held().state, 'free');
   assert.deepEqual(s.saved, Array(4).fill(s.first.key));
   assert.equal(s.node.calls.includes('getAddressNonce'), true, 'the complete window proof reads the account number');
-  assert.equal(s.node.calls.filter(message => message === 'getAddressNonce').length, 4);
+  // Both complete proofs, before and under the lock, ask it three times: first, inside the window proof and last.
+  assert.equal(s.node.calls.filter(message => message === 'getAddressNonce').length, 6);
 });
 
 test('the commitment stays held until its own proof arrives', async () => {
@@ -425,6 +429,7 @@ for (const [name, change] of Object.entries({
   const s = shop(0, true);
   await s.open()();
   Object.assign(s.node, { head: 117 }, change);
+  if (change.number) useNumber(s.node, 97);
   await s.open()();
   assert.equal(s.released(), false);
   assert.equal(s.held().state, 'held');
@@ -815,7 +820,7 @@ test('a sent commitment needs its own full window after another transaction used
   let time = 0;
   const s = shop(0, true), sweep = s.open(() => time);
   await sweep();
-  s.node.number = 1;
+  useNumber(s.node, 100);
   await sweep();
   assert.match(s.held().write.reason, /waiting for confirmed blocks\. Needs block 117\. Current block 100\.$/);
   time += 120_000;
@@ -857,7 +862,7 @@ for (const end of ['numberUsedBy']) {
     let time = 0;
     const sweep = s.open(() => time);
     await sweep();
-    s.node.number = 1;
+    useNumber(s.node, 97);
     s.node.neverRuns = true;
     assert.equal(s.ended(), undefined);
     s.node.head = 116;

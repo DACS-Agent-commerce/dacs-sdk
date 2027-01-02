@@ -315,7 +315,7 @@ export async function openRejectionWorld({ close, beforeReply }) {
   });
   preparePaidPurchase({ node, sellerClaim, buyerClaim: buyerIdentity.claim });
   const startWork = privateDirectory(directory, 'start');
-  const startLoader = cliFixtureLoader({ app, work: startWork, allowedPorts: [nodePort], nodeCa: node.caFile, fixtureRecord });
+  const startLoader = cliFixtureLoader({ app, work: startWork, allowedPorts: [nodePort], nodeCa: node.caFile, fixtureRecord, windowDeployment: true });
   const seller = await startDispositionChild({ unitText: installedUnitText(app), app, work: startWork, dataDirectory, loader: startLoader });
   close('seller', () => seller.close());
   const route = { url: `http://${startConfig.config.listener.host}:${startConfig.config.listener.port}`, publicOrigin: startConfig.config.publicOrigin };

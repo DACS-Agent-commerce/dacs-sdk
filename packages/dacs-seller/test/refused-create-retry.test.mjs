@@ -9,7 +9,7 @@ import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durabl
 import {finalityCommitmentAddress, sha256Hex} from '@kynesyslabs/dacs';
 import { proveCreateEnded } from '../src/devnet-demo/create-end-proof.mjs';
 import {recoveryFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
-import {countTries,provableEnds} from './helpers/transport-tries.mjs';
+import {countTries,provableEnds,reviewedBuild} from './helpers/transport-tries.mjs';
 import {isDeadRefusedCreate} from '../src/dacs/native-dem-delivery-consumer.mjs';
 
 test('the CREATE proof deadline holds the write even when the binding reader ignores cancellation', async t => {
@@ -21,7 +21,7 @@ test('the CREATE proof deadline holds the write even when the binding reader ign
   const row = { hash, storageWriteReferenceBlock: 1, closing: { build: '1.0.0-rc.33', block: 12 } };
   let binding, finish, calls = 0;
   const source = {
-    pins: {}, journal,
+    pins: {}, journal, checkRoute: async () => 'late',
     observeBinding: limits => new Promise(resolve => { binding = limits; finish = resolve; }),
     readRpc: async () => { calls++; },
   };
@@ -70,7 +70,7 @@ async function refusedWorld(outcomes,{resendLands=false,restamped=false}={}){
  w.source.binding=async({hash})=>({disposition:included.has(hash)?'included':'pending'});
  // A resend that lands uses its account number.
  w.source.recoverStorageWrite=async({signedTransaction})=>{resends.push(structuredClone(signedTransaction));if(resendLands){included.add(signedTransaction.hash);w.controls.nonce=signedTransaction.content.nonce;}};
- const tries=countTries(w.source),{use,over}=provableEnds(w);
+ const tries=countTries(w.source),{use,over}=provableEnds(w,{identifyUsed:true});
  w.controls.reader.read=async address=>{
   const row=[...w.journal.rows.values()].find(r=>r.input?.logicalAddress===address);
   return {status:'present',artifact:row.input.artifact,receipt:{contentHash:row.input.receiptContentHash,transactionRef:{value:'a'.repeat(64)}},demosEvidence:{}};
@@ -527,7 +527,7 @@ for(const [label,[answer,missing]] of Object.entries(NOT_PROVEN_AGAIN))test(`a r
 const failedRecord=(w,parts={})=>(message,data)=>{
  const {hash,content,signature}=w.signed[0],own=data?.hash===hash,answer=response=>({result:200,response,require_reply:false,extra:null});
  const always={activated:true,activationHeight:0};
- if(message==='getNetworkInfo')return answer({nodeVersion:{version:'1.0.0-rc.33'},forks:{referenceBlockRoom10:always,...(parts.fork===false?{}:{nonceEnforcement:always})}});
+ if(message==='getNetworkInfo')return answer({nodeVersion:reviewedBuild,forks:{l2psSettlement:always,l2psGate:always,referenceBlockRoom10:always,...(parts.fork===false?{}:{nonceEnforcement:always})}});
  if(own&&message==='getTransactionStatus')return answer({state:parts.state??'failed',blockNumber:5});
  if(own&&message==='getTxByHash')return answer({hash,content,signature:parts.signature??signature,status:parts.body??'failed',blockNumber:5});
  if(message==='getBlockByNumber'&&data.blockNumber===5)return answer({number:5,status:'confirmed',hash:'5'.padStart(64,'b'),content:{previousHash:'4'.padStart(64,'b'),ordered_transactions:parts.listed===false?[]:[hash]}});
@@ -539,10 +539,25 @@ for(const [label,parts] of [['its status is not failed',{state:'included'}],['it
   await w.over();w.controls.proofRead=failedRecord(w,parts);
   for(let i=0;i<2;i++)await assert.rejects(w.publish(w.open(),JOBS[0]),{code:'indeterminate',message:/stays held and nothing was signed$/});
   assert.equal(w.captured.length,1);
-  w.controls.proofRead=failedRecord(w);
+  const blocks=[], read=failedRecord(w);
+  w.controls.proofRead=(message,data)=>{
+   if(message==='getBlockByNumber')blocks.push(data.blockNumber);
+   return read(message,data);
+  };
+  if(parts.fork===false){
+   const {hash}=w.signed[0], resends=w.resends.length;
+   await assert.rejects(w.publish(w.open(),JOBS[0]),{
+    code:'indeterminate',
+    message:`the chain does not prove that the CREATE ${hash} can never run (the saved seller scan belongs to a different proof context); it stays held and nothing was signed`,
+   });
+   assert.deepEqual(blocks,[]);
+   assert.deepEqual([w.signed.length,w.captured.length,w.resends.length],[1,1,resends]);
+  }
   assert.equal((await w.publish(w.open(),JOBS[0])).status,'present');
+  if(parts.fork===false)assert.equal(blocks[0],w.signed[0].content.reference_block);
   assert.equal((await w.publish(w.open(),JOBS[0])).status,'present');
   assert.deepEqual(requestedNonces(w),[1,1],'the failed CREATE gave its number back');
+  assert.equal(w.signed.length,2);
  });
 test('a resent refused CREATE is replaced once when the chain proves it over, at the next nonce when another transaction used its own',async()=>{
  const w=await resentRefusedWorld();
@@ -572,4 +587,15 @@ test('a refused CREATE whose resend never went out is released by the same proof
  assert.equal(isDeadRefusedCreate(await w.open().readRetained(w.input(JOBS[0]),allowResend())),false,'nor does the transaction that used it');
  await w.over();
  assert.equal(isDeadRefusedCreate(await w.open().readRetained(w.input(JOBS[0]),allowResend())),true);
+});
+
+test('an rc.33 closing mark cannot authorize another CREATE signature', async () => {
+ const w=await refusedWorld(['refused','accepted']);
+ w.controls.legacyProof=true;
+ await w.publish(w.open(),JOBS[0]);w.use(1);
+ await w.over();
+ const sent=w.resends.length;
+ await assert.rejects(w.publish(w.open(),JOBS[0]),{code:'indeterminate',
+  message:`the chain does not prove that the CREATE ${w.signed[0].hash} can never run (only the reviewed clean rc.35 build can prove the end of a write); it stays held and nothing was signed`});
+ assert.deepEqual([w.captured.length,w.signed.length,w.resends.length],[1,1,sent]);
 });

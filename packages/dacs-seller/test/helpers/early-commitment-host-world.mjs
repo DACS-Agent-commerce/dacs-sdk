@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './order-deployment.mjs';
 // Unshipped fixture: the kit's commitment fixture started through `startSellerHost`, for the early commitment route
 // (`commitments/signature`). It counts what the host does that matters to that route: the seller's commitment signatures, the
 // commitment writes handed to the artifact anchor, its readbacks, the buyer Agreement reads, the factory runs and the closes of what
@@ -67,7 +68,7 @@ export async function earlyHostWorld(t) {
     for (const directory of directories) await rm(directory, { recursive: true, force: true });
   });
   const start = async ({ dataDirectory: directory = dataDirectory, ...members } = {}) => {
-    const host = await startSellerHost({ dataDirectory: directory, buildCapabilities: buildWith(members) });
+    const host = await onWindowDeployment(startSellerHost, { dataDirectory: directory, buildCapabilities: buildWith(members) });
     hosts.push(host);
     return host;
   };

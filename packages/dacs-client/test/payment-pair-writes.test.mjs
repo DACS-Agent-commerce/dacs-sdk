@@ -25,7 +25,8 @@ test('an existing finished lane and absent intent are compared together at payme
     },
   };
   await saveBroadcastRows(view, intent, lane, start, expected);
-  assert.deepEqual(calls, [[lane, intent, start, expected]]);
+  // The fifth value is the check before the commit. This save has none.
+  assert.deepEqual(calls, [[lane, intent, start, expected, undefined]]);
   assert.deepEqual([...rows.values()], [start, start]);
 });
 

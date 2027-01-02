@@ -463,8 +463,10 @@ for (const fault of ['waiting', 'changed status', 'short search', 'missing block
 }
 
 for (const [name, number] of [['its own number', 1], ['a number that changes', null], ['no number', undefined]]) {
-  test(`an accepted payment is released on its full proof when the node answers ${name}, and the number is not read`, async t => {
+  test(`an accepted payment is ${number === undefined ? 'held' : 'released'} on its full proof when the node answers ${name}, and the number is read once`, async t => {
     const { w, tx } = await acceptedPayment(t);
+    // A used number names its transaction in block 101, inside the signed window.
+    if (number === 1) w.chain.spend();
     const { reply } = w.chain;
     let numbers = 0;
     w.chain.reply = (message, data) => {
@@ -473,11 +475,14 @@ for (const [name, number] of [['its own number', 1], ['a number that changes', n
       if (number === undefined) throw new Error('TEST-unavailable');
       return { result: 200, response: number ?? (numbers > 2 ? 1 : 0), require_reply: false, extra: null };
     };
-    w.chain.later(11);
+    w.chain.later(111 - w.chain.head);
     assert.deepEqual(await w.read(tx), PENDING(tx));
     w.chain.later(16);
-    assert.deepEqual(await w.read(tx), RELEASED(tx));
-    assert.equal(numbers, 0);
+    assert.deepEqual(await w.read(tx), number === undefined ? PENDING(tx) : RELEASED(tx));
+    assert.equal(numbers, 1);
+    if (number !== undefined) return;
+    assert.deepEqual(await stages(w), ['broadcast-accepted', 'broadcast-accepted']);
+    assert.deepEqual([w.chain.confirms.length, w.chain.broadcasts.length], [1, 1]);
   });
 }
 
@@ -515,7 +520,9 @@ for (const earlier of ['observed', 'failed', 'closed']) {
     } else if (earlier === 'failed') {
       w.chain.later(1);
       w.chain.record(first, 'failed');
-      assert.deepEqual(await w.read(first, { failedNonceFence: 0 }), RELEASED(first));
+      // The failed payment uses its number, so the next one signs number 2.
+      w.chain.number = 1;
+      assert.deepEqual(await w.read(first, { failedNonceFence: 0 }), { ...PENDING(first), disposition: 'failed', resolved: true, usedByFailure: true });
     } else {
       w.chain.later(11);
       assert.deepEqual(await w.read(first), PENDING(first));

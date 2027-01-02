@@ -6,17 +6,27 @@ import { ordersForReview } from './helpers/order-review.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './helpers/wire-client-fixture.mjs';
-import { networkInfoBeforeNonceFork, networkInfoWithoutHashRule } from './helpers/network-info.mjs';
+import * as networkInfos from './helpers/network-info.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 
 const standIns = installRetainedReadbackStandIns();
-const { retainedLaneWorld, transferContent, NOW } = await import('./helpers/retained-native-lane-world.mjs');
+const { retainedLaneWorld: openLaneWorld, transferContent, NOW } = await import('./helpers/retained-native-lane-world.mjs');
 const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transactions.mjs');
 const { withTransaction } = await import('../src/dacs/transfer-record.mjs');
 const { decideWalletRelease, paymentToClose } = await import('../src/devnet-demo/issued-readback.mjs');
 const { rejectedPaymentReport } = await import('../src/devnet-demo/rejected-payment-report.mjs');
 
 const B = 'b2'.repeat(32), OTHER_KEY = `0x${'d4'.repeat(32)}`, OTHER_PRICE_OS = '3000000000';
+// The node of this file is the clean build of 1.0.0-rc.35 and names both fork facts, active from block 0. A case can still take one rule away.
+const ACTIVE = { activated: true, activationHeight: 0, currentHeight: 3 };
+const reviewed = (info) => ({ ...info, nodeVersion: { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false },
+  forks: { l2psSettlement: ACTIVE, l2psGate: ACTIVE, ...info.forks } });
+const networkInfoBeforeNonceFork = () => reviewed(networkInfos.networkInfoBeforeNonceFork()), networkInfoWithoutHashRule = () => reviewed(networkInfos.networkInfoWithoutHashRule());
+async function retainedLaneWorld(...options) {
+  const w = await openLaneWorld(...options);
+  w.networkInfo = reviewed(w.networkInfo);
+  return w;
+}
 const code = (expected) => (error) => error?.code === expected;
 const verify = (w, p, txHash) => w.service.verifyDeal({ accountId: w.accountId, operationId: p.operationId, ...(txHash ? { txHash } : {}) });
 const cancel = (w, p) => w.service.cancel({ accountId: w.accountId, operationId: p.operationId });
@@ -529,6 +539,7 @@ test('a saved failure accounts for a kept payment only with its own cancellation
   const result = await w.native.source.binding({ phase: 'readback', address: w.wallet.address, hash: own.hash, failedNonceFence: p.createNonce });
   assert.equal(result.usedByFailure, true);
   await w.restart();
+  const failedStatus = w.native.statusAnswer;
   w.native.statusAnswer = { state: 'unknown' };
   w.chain.observePurchaseTransfer = async () => ({ status: 'unavailable' });
   const key = `devnet/native-transfer/${own.hash}`, saved = await w.durable.get(key);
@@ -541,6 +552,10 @@ test('a saved failure accounts for a kept payment only with its own cancellation
   await w.durable.put(key, { ...saved, failure: { ...saved.failure, usedByFailure: false } });
   assert.equal((await cancel(w, p)).cancelled, false);
   await w.durable.put(key, saved);
+  // A node that no longer names the failed block contradicts the saved failure.
+  assert.equal((await cancel(w, p)).cancelled, false);
+  assert.deepEqual([times(w, p, 'cancelled'), times(w, earlier, 'cancelled'), w.sends()], [0, 1, 0]);
+  w.native.statusAnswer = failedStatus;
   assert.equal((await cancel(w, p)).cancelled, true);
   assert.deepEqual([times(w, p, 'cancelled'), times(w, earlier, 'cancelled'), w.sends()], [1, 1, 0]);
 });

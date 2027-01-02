@@ -5,7 +5,7 @@
 // Each earlier CREATE is checked by hash. A record found on chain is restored as the live one.
 // The reads share one time budget per claim and are repeated before signing.
 import { sha256Hex } from '@kynesyslabs/dacs';
-import { windowVersion } from '@kynesyslabs/dacs/substrate';
+import { savedWindowBuild } from '@kynesyslabs/dacs/substrate';
 import { createPaymentAdmissions } from './payment-create-admission.mjs';
 import { ASK_LEASE_MARGIN_MS, keptBytesAskWindow } from './payment-ask-turns.mjs';
 
@@ -57,7 +57,7 @@ export function createReplacements({ db, table, now, network, readState, readTim
     if (typeof value !== 'string' || value === ENDED) return;
     try {
       const { proof } = JSON.parse(value), { block, build } = proof;
-      if (Number.isSafeInteger(block.number) && block.number >= 0 && TX_HASH.test(block.hash) && windowVersion(build) && value === mark(signed, proof)) return proof;
+      if (Number.isSafeInteger(block.number) && block.number >= 0 && TX_HASH.test(block.hash) && savedWindowBuild(build) && value === mark(signed, proof)) return proof;
     } catch { /* An unreadable mark needs a fresh proof. */ }
   }
   // Validate while reading. Only the writer consuming this observation may persist it.

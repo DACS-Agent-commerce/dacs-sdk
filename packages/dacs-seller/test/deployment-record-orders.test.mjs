@@ -9,6 +9,7 @@ import Database from 'better-sqlite3';
 import { PAST_LEASE_MS, resumeHostWorld, resumeJob } from './helpers/seller-resume-host-world.mjs';
 import { buyer } from './helpers/protocol-fixture.mjs';
 import { ENDPOINT, privateDataDirectory, T0 } from './helpers/seller-node-wallet-world.mjs';
+import { onPackagedDeployment } from './helpers/order-deployment.mjs';
 import { shippedBuildEvidence } from './helpers/shipped-build-evidence.mjs';
 
 const { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS: PATHS } = await import('@kynesyslabs/dacs/wire');
@@ -205,4 +206,19 @@ test('the CLI factory supplies the last order time for its published listing', a
   let cutoff;
   await world.start({ afterFactory: (result) => { cutoff = result.newOrdersUntil; } });
   assert.equal(cutoff, T0 + RECORD_MS - MARGIN_MS - world.listing.terms.deadlineSecAfterCommit * 1000);
+});
+
+test('after restart on the packaged build a previously committed order still receives its delivery once', async t => {
+  const r = await resumeHostWorld(t);
+  assert.equal((await r.commit(A)).body.status, 'committed');
+  const { txHash } = await r.world.payShared([{ jobId: A }]);
+  await onPackagedDeployment(() => r.restart());
+  const before = challengeActivity(r, B);
+  const fresh = await r.world.driver.http.challenge(B);
+  assert.deepEqual([fresh.status, fresh.body.error, fresh.signed], [503, 'seller_not_ready', false]);
+  assert.deepEqual(challengeActivity(r, B), before);
+  const pay = () => r.send(PATHS.payments, A, { jobId: A, txHash, payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE });
+  const paid = await pay();
+  assert.deepEqual([paid.status, paid.body.delivery.status], [200, 'delivered']);
+  assert.equal(r.broadcasts(A, deliverableAddress(A)).length, 1);
 });

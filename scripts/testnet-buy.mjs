@@ -267,7 +267,7 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
     if (error?.code === 'unresolved_payment') io.stdout.write(`${error.message}\n`);
     throw error;
   };
-  const guard = () => acquirePaymentGuard({ stateDir, keystore: values.keystore, intent }).catch(showBlocked);
+  const guard = (unpaidId) => acquirePaymentGuard({ stateDir, keystore: values.keystore, intent, unpaidId }).catch(showBlocked);
   let buyer = null, seller = null, paymentGuard = null, runLock = null;
   try {
     // Refuse new directories before creation. For an existing store first identify paid recovery, which cannot pay.
@@ -343,7 +343,7 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
       late = windowState.remainingMs <= 0 && PAID_STATUSES.has(resumeOp.status);
       tokenWindowEnd = late ? clock.now() + TOKEN_WINDOW_MS : windowState.tokenWindowEnd;
       if (windowState.remainingMs <= 0 && !late) {
-        io.stdout.write(`${formatTokenWindowElapsedMessage({ status: resumeOp.status })}\n`);
+        io.stdout.write(`${formatTokenWindowElapsedMessage({ status: resumeOp.status, preparedAt: resumeOp.terms.preparedAt, id: resumeOp.id, stateDir, keystore: values.keystore, wallet })}\n`);
         record.step('readback', 'incomplete', 'token_window_elapsed');
         latch.stop('unknown-outcome');
         record.stop = { reason: 'unknown-outcome', code: 'token_window_elapsed' };
@@ -352,10 +352,10 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
     }
 
     const isPaidResume = resumingExisting && PAID_STATUSES.has(resumeOp.status);
-    if (!isPaidResume && !paymentGuard) paymentGuard = await guard();
+    if (!isPaidResume && !paymentGuard) paymentGuard = await guard(resumeOp?.id);
     const passphrase = await readPassphrase({ input: io.stdin, output: io.stdout, latch });
     stopIfLatched(latch, 'seller-start');
-    const approval = createTerminalApproval({ input: io.stdin, output: io.stdout, latch });
+    const approval = createTerminalApproval({ input: io.stdin, output: io.screen, latch });
     buyer = await atStep('seller-start', () => composeTestnetBuyer({ stateDir, mode, rpcUrl: values.rpc,
       transportAuthority: values['transport-authority'], keystorePath: values.keystore, passphrase, buyerAddress: values['buyer-address'],
       feeCeilingOs: values['fee-ceiling-os'], latch, approval, clock, now: wallNow, fetchImpl, directoryOrigin: values['directory-origin'],
@@ -460,6 +460,14 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
   }
 }
 
+// What the saved status and this run's own steps prove about an order whose run did not end as complete.
+function savedOrderMessage(saved, { steps }) {
+  if (saved?.status === 'settled_verified') return "The order saved here is paid, but this run did not finish confirming its delivery. Don't start a new one.";
+  if (paymentPending(saved?.status)) return "A payment for the order saved here may be on its way. Don't start a new one.";
+  const unsent = saved && steps.some(s => s.step === 'prepare' && s.outcome === 'ok') && !steps.some(s => /^payment-(handoff|report)$/.test(s.step) || (s.step === 'agreement-submit' && s.outcome !== 'ok'));
+  return unsent ? "No payment was sent for the order saved here. Don't start a new one." : "An order is saved here. It may already be signed or paid. Don't start a new one.";
+}
+
 async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNow, enrollment }) {
   const stateDir = values['state-dir'];
   await openReadbackStateRoot(stateDir);
@@ -481,7 +489,7 @@ async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNo
       inProgress = isPurchaseInProgress(retained.operation.status);
     } else if (!latch.stopped()) {
       const saved = readSavedPurchaseMeta(stateDir);
-      io.stdout.write(`${formatTokenWindowElapsedMessage({ status: saved?.status })}\n`);
+      io.stdout.write(`${formatTokenWindowElapsedMessage({ ...saved, id: opened.operationId, stateDir, keystore: values.keystore, wallet: values['buyer-address'] })}\n`);
     }
     const rows = await readbackPurchase({ service: opened.service, accountId: opened.accountId, operationId: opened.operationId,
       token: opened.token, clock, tokenWindowEnd: latch.stopped() ? clock.now() : opened.tokenWindowEnd });
@@ -512,7 +520,8 @@ async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNo
  */
 export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalThis.fetch, spawnImpl = spawn }) {
   const wallNow = io.now ?? Date.now;
-  const input = io.stdin ?? process.stdin, output = io.stdout ?? process.stdout, errorOutput = io.stderr ?? process.stderr;
+  const input = io.stdin ?? process.stdin, screen = io.stdout ?? process.stdout, errorOutput = io.stderr ?? process.stderr;
+  const output = { isTTY: screen.isTTY, told: false, write(text) { this.told ||= /pay again|new purchase|continues this purchase|To order anew|Purchase complete/.test(text); return screen.write(text); } };
   let parsed;
   try {
     parsed = parseOptions(argv);
@@ -555,7 +564,7 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
   const runValues = { ...values, policy };
   try {
     try {
-      if (command === 'buy') await runBuy({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, spawnImpl, latch, record, wallNow, enrollment });
+      if (command === 'buy') await runBuy({ values: runValues, io: { stdin: input, stdout: output, screen }, clock, fetchImpl, spawnImpl, latch, record, wallNow, enrollment });
       else await runReadback({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, latch, record, wallNow, enrollment });
     } catch (error) {
       if (command === 'readback' && error?.code === 'buyer_readback_window_invalid') {
@@ -564,15 +573,18 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
       } else refusalRecord(record, error?.step ?? (command === 'buy' ? 'seller-start' : 'readback'), error, latch);
     }
     await finishRecord(handle, record, wallNow);
-    if (record.stop?.code === 'agreement_commit_pending') output.write(`${AGREEMENT_COMMIT_PENDING_MESSAGE}\n`);
+    if (record.stop?.code === 'agreement_commit_pending') output.write(`${record.pendingMessage ?? AGREEMENT_COMMIT_PENDING_MESSAGE}\n`);
     if (record.stop?.code === 'purchase_suspended') output.write(`${PURCHASE_SUSPENDED_MESSAGE}\n`);
     if (!record.success && record.stop?.code !== undefined) writeErrorCode(errorOutput, record.stop.code);
+    if (record.success && record.steps.some(s => s.step === 'verify-deal-poll' && s.outcome === 'ok' && s.code === 'authenticated_deliverable')) output.write("Purchase complete: the payment is on the chain and the delivery was received and checked. In the result file, 'payment_only' and 'status unknown' describe only the repeated payment reading, not the delivery.\n");
     return record.success ? 0 : RUN_REFUSAL_EXIT;
   } finally {
     disarm();
     process.off?.('SIGINT', stopRequested);
     process.off?.('SIGTERM', stopRequested);
     await handle.close().catch(() => {});
+    const saved = command === 'buy' && !output.told ? readSavedPurchaseMeta(values['state-dir']) : undefined;
+    if (saved || (saved === null && record.purchaseId)) output.write(`${savedOrderMessage(saved, record)}\n`);
   }
 }
 

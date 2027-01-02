@@ -83,14 +83,18 @@ export interface DemosWriteJournalRecord {
   confirmedReference?: number | null;
   /** Saved under the wallet lease before checking the complete execution window. */
   closingBlock?: { number: number; hash: string };
-  /** Exact node version observed at closing. Older records have none. */
+  /** Durable closing ID, including the reviewed commit where required. */
   closingBuild?: string;
+  /** Stable endpoint, chain and profile digest. No connection handle or URL. */
+  closingRoute?: string;
   /** Last checked block before the closing block, with any listing in the checked range. */
   proofProgress?: {
     number: number;
     hash: string;
     listed: number | null;
     listedHash?: string;
+    /** A renewed close carries the old constraints but gives no credit for the prefix. */
+    rescan?: true;
     head: number;
     build: string;
     binding: string;
@@ -125,8 +129,10 @@ export interface DemosWriteJournalLease {
   readonly generation: number;
   readonly snapshot: Readonly<DemosWriteJournalSnapshot>;
   /** Replace or append one record while retaining the wallet fence. */
-  put(record: DemosWriteJournalRecord): Promise<void>;
-  /** Fail if another generation has superseded this worker. */
+  put(record: DemosWriteJournalRecord, beforePublish?: () => Promise<void>): Promise<void>;
+  /**
+   * Fail if another generation has superseded this worker.
+   */
   assertCurrent(): Promise<void>;
   /** Idempotently release the exclusive wallet lease. */
   release(): Promise<void>;
@@ -191,7 +197,7 @@ export function createInMemoryDemosWriteJournal(): DemosWriteJournal {
         get snapshot() {
           return structuredClone(current);
         },
-        async put(record) {
+        async put(record, beforePublish) {
           const operation = putTail.then(async () => {
             await assertCurrent();
             if (record.generation !== generation) {
@@ -203,6 +209,10 @@ export function createInMemoryDemosWriteJournal(): DemosWriteJournal {
               .filter((candidate) => candidate.writeId !== record.writeId)
               .map(cloneRecord);
             records.push(cloneRecord(record));
+            if (beforePublish) {
+              await beforePublish();
+              await assertCurrent();
+            }
             current = { ...current, records };
             states.set(encoded, current);
           });

@@ -56,11 +56,10 @@ import { nativeWalletLaneKey } from './devnet-native-transport.mjs';
 import { unprovenCreate } from './create-end.mjs';
 import { planCreate } from './evidence-create-plan.mjs';
 import { keepsUnsentNumber } from './native-dispatch-history.mjs';
-import { hasKeys } from './payload-helpers.mjs';
 import { refuse, isObject, isText, isWholeDem, isHeight, sameJson, createQueue, checkedInput, claimEvidenceLane, keptNumber } from './payment-evidence-intake.mjs';
 import { referenceBlockWindow } from './reference-block-window.mjs';
 import { createEvidenceReadback, NOT_EXECUTED, READBACK_UNVERIFIED } from './payment-evidence-readback.mjs';
-import { createPaymentEvidenceRpc, RETAINED_INVALID } from './payment-evidence-rpc.mjs';
+import { createPaymentEvidenceRpc, parseRetainedShape, RETAINED_INVALID } from './payment-evidence-rpc.mjs';
 import { EXECUTION_WINDOW_BLOCKS } from './storage-write-fate.mjs';
 
 const OPERATION = 'payment-evidence';
@@ -314,26 +313,15 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     }
   }
 
-  // The retained text as a storage CREATE of this signer: its JSON shape, hash and operation fields.
-  function parseRetainedShape({ signedTransaction, txHash }) {
-    let tx;
-    try { tx = JSON.parse(signedTransaction); } catch (cause) { throw refuse(RETAINED_INVALID, cause); }
-    const content = tx?.content;
-    const valid = hasKeys(tx, ['hash', 'content', 'signature']) && hasKeys(tx.signature, ['type', 'data']) && tx.hash === txHash && tx.signature.type === 'ed25519'
-      && isObject(content) && sha256Hex(JSON.stringify(content)) === txHash
-      && content.from === signer && content.type === 'storageProgram' && content.data?.[0] === 'storageProgram' && content.data[1]?.operation === 'CREATE_STORAGE_PROGRAM';
-    if (!valid) throw refuse(RETAINED_INVALID);
-    return tx;
-  }
   // The retained text verified against the one signature domain that applies to it.
   function parseRetained(retained, domain, blockNumber) {
-    const tx = parseRetainedShape(retained);
+    const tx = parseRetainedShape(retained, signer);
     if (!verifyTransactionSignature({ address: signer, hash: retained.txHash, signature: tx.signature.data, domain, blockNumber })) throw refuse(RETAINED_INVALID);
     return tx;
   }
   const reservationDomain = held => { try { return signatureDomainFromSavedRecord(held.active.signed.signatureDomain); } catch (cause) { throw refuse(RETAINED_INVALID, cause); } };
   // The retained text in the form its reservation keeps. Without one only its shape and hash; an execution then finds the form from its signature.
-  const parseKept = (retained, held) => (held !== null ? parseRetained(retained, reservationDomain(held)) : parseRetainedShape(retained));
+  const parseKept = (retained, held) => (held !== null ? parseRetained(retained, reservationDomain(held)) : parseRetainedShape(retained, signer));
   // The reservation that holds the signed bytes of this hash, or null when none does. Other text under that hash is refused.
   async function reservationHolding({ signedTransaction, txHash }) {
     const held = await reservations.current(signer), signed = held?.active?.signed;
@@ -381,12 +369,13 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   // reports the hash unknown and the ledger shows the authorization was not spent (`assertNotSpent`), and the reservation
   // stores the replacement's id before anything is sent. A manual authorization has no id and is checked again; it also reads the
   // chain for the held bytes before every broadcast. With `ask` false nothing is prepared, and null means nothing is open.
-  async function replayApproval(held, tx, signal, { ask = true } = {}) {
+  // `drop` keeps for the whole attempt whether a read saw the bytes dropped with a reason.
+  async function replayApproval(held, tx, signal, { ask = true, drop }) {
     const { approvalId, approvalIntent: requestText } = held.active;
     try {
       const reopened = approvalId === null ? null : await reopenApproval(approvalId, requestText, signal);
       if (reopened !== null) return reopened;
-      await assertReplayAllowed(held, tx, signal);
+      await assertReplayAllowed(held, tx, signal, drop);
       if (approvalId !== null) await assertNotSpent({ ledgerId: approvalId, requestText }, signal);
       const binding = await replacementApproval(requestText, signal, ask);
       return binding === null && !ask ? null : await renewedBinding(held, binding);
@@ -408,14 +397,15 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   // reservation (the stored id is settled spent again, which the ledger treats as a repeat) and refuses.
   // A manual grant has no ledger id. For a marked send, check the exact drop and absence through the head before
   // reusing that grant or asking again. Replay checks these again after confirmation and just before dispatch.
-  async function assertReplayAllowed(held, tx, signal) {
+  async function assertReplayAllowed(held, tx, signal, drop) {
     try { await endIfExecuted({ txHash: tx.hash }, signal); } catch (cause) {
       if (cause?.code === NOT_EXECUTED) return;
       const { approvalId, signed, unsentHash, finalDispatch } = held.active;
       if (cause?.code === READBACK_UNVERIFIED && cause.droppedHash === tx.hash && approvalId === null
         && unsentHash === undefined && finalDispatch === undefined && isHeight(signed.referenceBlock)) {
         const { head, bounded } = await resendWindow(tx, held, signal);
-        await requireAbsence(tx, head, bounded, signal);
+        const withReason = await requireAbsence(tx, head, bounded, signal);
+        drop.withReason ||= withReason || cause.droppedWithReason;
         return;
       }
       throw cause;
@@ -451,9 +441,10 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     signal.throwIfAborted();
     const held = await replayReservation(retained);
     const tx = parseRetained(retained, reservationDomain(held));
+    const drop = attempt?.drop ?? { withReason: false };
     activeSends.set(tx.hash, (activeSends.get(tx.hash) ?? 0) + 1);
     try {
-      const binding = attempt ? await heldSendApproval(held, attempt, signal) : await replayApproval(held, tx, signal);
+      const binding = attempt ? await heldSendApproval(held, attempt, signal) : await replayApproval(held, tx, signal, { drop });
       assertApprovalCovers(binding.requestText, tx.content);
       // The confirmation reaches the approval, so it is asked only of a node whose chain is the pinned one.
       await observer.observe({ signal });
@@ -467,7 +458,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       signal.throwIfAborted();
       if (hold && hold.revision() === null) throw refuse('approval_required', new Error('the approval held for this send is no longer current; nothing was sent'));
       let dispatch;
-      if (held.active.unsentHash !== tx.hash) dispatch = await requireResend(tx, held, validity.response.data.reference_block, signal);
+      if (held.active.unsentHash !== tx.hash) dispatch = await requireResend(tx, held, validity.response.data.reference_block, signal, drop.withReason);
       else if (afterRefusal) {
         // On a bounded build this first send after refusal is final. Save the hash before dispatch,
         // under the same reservation lock as the reference block. Only its own proof can end it.
@@ -488,7 +479,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     if (held.active.unsentHash !== before.active.unsentHash) throw refuse(RETAINED_INVALID);
     await reservations.noteReferenceBlockLocked(held, referenceBlock, finalDispatch);
   }
-  function dispatchHeld(retained, validity, signal, hold, { checkHead, finalDispatch } = {}, before) {
+  function dispatchHeld(retained, validity, signal, hold, { checkHead, finalDispatch, requireFinal } = {}, before) {
     return trackNetworkWrite(network, rigSelection, async () => {
       await assertRigNodeCurrent(signal);
       let refusedAtBarrier = false;
@@ -501,7 +492,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       return withSendLocks(async () => {
         if (await sendableReservation(retained) === null) throw refuse(RETAINED_INVALID);
         signal.throwIfAborted(); network.assertWrite();
-        const mark = () => noteReferenceBlock(retained, before, validity.response.data.reference_block, finalDispatch);
+        const mark = () => noteReferenceBlock(retained, before, validity.response.data.reference_block, finalDispatch || Boolean(requireFinal?.()));
         const dispatch = { finalCheck, checkHead, mark, attempted: false };
         try {
           const answer = await execute('broadcastTx', validity, retained, signal, dispatch);
@@ -734,11 +725,12 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   // Makes the kept bytes' authorization current before the pass: every step that asks nobody runs in the queue, and only a
   // replacement's `prepare` runs outside it, right after the checks run again. Signs and sends nothing.
   async function approveSend(retained, signal) {
+    const drop = { withReason: false };
     const { held, tx, open } = await inQueue(signal, async () => {
       const holding = await sendableReservation(retained);
       if (holding === null) throw refuse(RETAINED_INVALID);
       const parsed = parseRetained(retained, reservationDomain(holding));
-      return { held: holding, tx: parsed, open: await replayApproval(holding, parsed, signal, { ask: false }) };
+      return { held: holding, tx: parsed, open: await replayApproval(holding, parsed, signal, { ask: false, drop }) };
     });
     let binding = open;
     if (binding === null) {
@@ -747,7 +739,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     }
     signal.throwIfAborted();
     assertApprovalCovers(binding.requestText, tx.content);
-    const attempt = { kind: 'send', txHash: retained.txHash, binding };
+    const attempt = { kind: 'send', txHash: retained.txHash, binding, drop };
     liveAttempts.add(attempt);
     return { approval: createApprovalHold({ requestText: binding.requestText, attempt, stopped,
       revocationGeneration: () => approval.revocationGeneration(), settle: releaseAttempt }) };

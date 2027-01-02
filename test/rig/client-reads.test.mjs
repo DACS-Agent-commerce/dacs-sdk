@@ -37,6 +37,7 @@ import { readPaymentForCancel } from '../../packages/dacs-client/src/dacs/paymen
 import { lastRunBlock } from '../../packages/dacs-client/src/wallet/reference-block-window.mjs';
 import { retireSignedCreate } from '../../packages/dacs-client/src/wallet/signed-create-retirement.mjs';
 import { nativePaymentContent, signedTransaction } from '../helpers/node-transaction-answer.mjs';
+import { RC35_COMMIT, RC35_VERSION } from '../helpers/rc35-node-answer.mjs';
 import { createEphemeralWallet } from '../../packages/dacs-client/test/fixtures/wallet.mjs';
 import { FIXTURE_LISTING, boundTerms, retainedAnswerFixture } from '../../packages/dacs-client/test/helpers/retained-answer-fixture.mjs';
 
@@ -205,16 +206,17 @@ test('a retained bare CREATE reaches readback after activation and an incomplete
     };
     const config = { source, plan: { ...plan, authorizedTransaction: signed, authorizationMessage: hash }, journal,
       records: [], request: { matches: () => true }, walletKey: 'anchor', namesAddress: () => false };
+    const rc35 = `${RC35_VERSION}@${RC35_COMMIT}`, forks = { l2psSettlement: 0, referenceBlockRoom10: true };
     const close = (number, build) => journal.set('devnet/native-transfer/' + hash, {
-      ...intent, stage: 'failed', closing: { build, block: { number, hash: 'a'.repeat(64) } }, failure: { blockNumber: number, nonceFence: 0 },
+      ...intent, stage: 'failed', closing: { build, forks, block: { number, hash: 'a'.repeat(64) } }, failure: { blockNumber: number, nonceFence: 0 },
     });
-    for (const [number, build] of [[499, '1.0.0-rc.33'], [9999, 'unknown']]) {
+    for (const [number, build] of [[499, rc35], [9999, 'unknown']]) {
       close(number, build);
       await assert.rejects(retireSignedCreate(config), { code: 'agreement_handoff_issued' });
     }
     assert.deepEqual(reads, [['readback', hash], ['readback', hash]]);
     const expected = { reason: 'signed-create-ended', proof: { hash, nonce: 1, neverExecuted: true } };
-    close(lastRunBlock(499), '1.0.0-rc.33');
+    close(lastRunBlock(499), rc35);
     assert.deepEqual((await retireSignedCreate(config)).retirement, expected);
 
     const pinned = signedTransaction(signed.content, signHex, signatureDomainPrefix(rig.signatureChainId));

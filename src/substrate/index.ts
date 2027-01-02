@@ -67,6 +67,7 @@ export {
 export {
   decodeDemosCommittedInclusion,
   decodeDemosUnknownTransactionStatus,
+  isDemosDroppedThrough,
   withoutDemosFailureText,
   type DemosCommittedInclusion,
   type DemosUnknownTransactionStatus,
@@ -88,7 +89,9 @@ export { readOwnerPrograms, resolveOwnedStorageProgram } from "./storageProgramL
 
 export { DemosChainIdentityError, type DemosChainIdentity } from "./demosChainIdentity.js";
 export { onStorageWriteChain } from "./storageWriteFateBlocks.js";
-export { closingVersion, knownNode, windowVersion } from "./knownNodes.js";
+export { canReclose, closingVersion, knownNode, savedNodeVersion, savedWindowBuild, windowVersion } from "./knownNodes.js";
+export { closingForks, type ClosingForks } from "./storageWriteForks.js";
+export { bindProofRoute, PROOF_CONNECTION_CHANGED, progressRoute, qualifiedWindowBuild, type ProofConnection } from "./operatorRoute.js";
 export {
   EXECUTION_WINDOW_BLOCKS,
   FATE_UNPROVEN,

@@ -23,6 +23,8 @@ import { proveWriteFailure } from "../../src/substrate/demosWriteFailure.js";
 import { createTestEd25519Signer, type TestEd25519Signer } from "../helpers/ed25519-test-signer.js";
 import { fundDemosWallet } from "../helpers/funded-demos-wallet.js";
 import { nodeBroadcastAnswer, nodeTransactionAnswer, unprovedReferenceBlocks } from "../helpers/node-transaction-answer.mjs";
+// @ts-expect-error plain JavaScript without declarations
+import { rc35NetworkInfo } from "../helpers/rc35-node-answer.mjs";
 
 const walletSigners = new Map<string, TestEd25519Signer>();
 function nextWallet(): string {
@@ -2377,11 +2379,9 @@ describe("DemosAdapter.anchorAndWait", () => {
     const read = async (init: RequestInit) => {
       const { message, data } = JSON.parse(String(init.body)).params[0];
       if (message === "getLastBlockNumber") return ok(head);
-      if (message === "getNetworkInfo") return ok({
-        nodeVersion: { version: "1.0.0-rc.33" }, forks: {
-          referenceBlockRoom10: { activated: true }, nonceEnforcement: { activated: true, activationHeight: 0 },
-        },
-      });
+      if (message === "getNetworkInfo") return ok(rc35NetworkInfo({ currentHeight: head }));
+      if (message === "getAddressNonce") return ok(nonce - 1);
+      if (message === "getTransactionHistory") return { ...ok(null), result: 503 };
       if (message === "getTransactionStatus") return {
         result: 404, response: { state: "unknown", checkedThroughBlock: head }, extra: { reason: "not_found" }, require_reply: false,
       };
@@ -2394,7 +2394,8 @@ describe("DemosAdapter.anchorAndWait", () => {
         previousHash: blockHash(number - 1), ordered_transactions: [],
       } });
     };
-    const prove = () => proveWriteFailure(lease, lease.snapshot.records[0]!, read, async () => "test-chain");
+    const prove = () => proveWriteFailure(lease, lease.snapshot.records[0]!, read, async () => "test-chain",
+      { endpoint: "https://node.invalid", connectionId: "scripted", chainIdentity: "test-chain" }, () => expect(lease.key.chainIdentity).toBe("test-chain"));
     await expect(prove()).rejects.toThrow(/after closing block 111/);
     head = 127;
     await prove();

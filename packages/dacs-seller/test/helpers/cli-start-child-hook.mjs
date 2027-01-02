@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './order-deployment.mjs';
 // Unshipped preload for a `dacs-seller start` child that runs from a test copy of the package (cli-start-child.mjs). Loaded with
 // --import, it admits the copy's operation guard and the client's purchase actions, pins the clock (pinned-deployment-clock.mjs)
 // and points a few of the copy's own imports at recording stand-ins, each of which calls the real export. The host listens on a
@@ -128,7 +129,7 @@ const recorders = {
   // With a signature hold, start's timed wait for committed work also times the late part of the drain period.
   startSellerHost: (real) => async (options) => {
     record({ event: 'startSellerHost', dataDirectory: options.dataDirectory });
-    const host = await real(options);
+    const host = await onWindowDeployment(real, options);
     if (!SIGNATURE_HOLDS.includes(hold)) return host;
     const idle = (waiting) => {
       setTimeout(enterLateDrain, waiting.deadlineMs - PASS_LEAD_MS).unref();

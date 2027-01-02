@@ -58,7 +58,7 @@ async function acceptedWithoutAnswer(t) {
   const w = await retainedLaneWorld(t, standIns, { fileBacked: true, pinVersion: BOUND_PIN_VERSION });
   const issue = createNonce => w.issue('TEST-payment-' + createNonce, { createNonce, deadline: NOW + 1_800_000 });
   const first = await issue(1), { address } = w.wallet;
-  const chain = createReferenceBlockNode({ address, notFoundMode: '404' });
+  const chain = createReferenceBlockNode({ address, notFoundMode: '404', reviewed: true });
   chain.number = 1;
   const connectionId = `TEST-missing-answer-${++connections}`;
   const blocks = new Set(), relays = [], signed = [];
@@ -126,7 +126,7 @@ async function acceptedWithoutAnswer(t) {
   for (const row of await rows()) {
     assert.equal(row.hash, hash);
     assert.equal(row.closing.block.number, 111);
-    assert.equal(row.closing.build, '1.0.0-rc.33');
+    assert.equal(row.closing.build, '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a');
   }
   chain.later(15);
   await pending();

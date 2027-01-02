@@ -70,6 +70,7 @@ export const SPLIT_FILES = { seller: ["seller-delivery-resume.test.mjs", "seller
 //   A split file has no whole-file weight; its tests are in TEST_WEIGHTS.
 export const WEIGHTS = {
   seller: {
+    "held-context-challenge.test.mjs": 4.8,
     "abandoned-purchase.test.mjs": 1,
     "admission-docs.test.mjs": 0.5,
     "agent-construction.test.mjs": 5.9,
@@ -262,6 +263,7 @@ export const WEIGHTS = {
     "native-retry-seam.test.mjs": 0.9,
     "negotiate-phase-after-readback.test.mjs": 3.2,
     "never-signed-line.test.mjs": 0.5,
+    "never-signed-offline.test.mjs": 3.5,
     "new-text.test.mjs": 5,
     "no-network-trap.test.mjs": 0.9,
     "node-authority-reader.test.mjs": 0.6,
@@ -476,6 +478,7 @@ export const WEIGHTS = {
     "unpaid-commitment.test.mjs": 876,
     "unpaid-history.test.mjs": 6,
     "unpaid-line-retirement.test.mjs": 8,
+    "unpaid-payment-blocks.test.mjs": 12,
     "unpaid-recovery-rows.test.mjs": 2.5,
     "verified-payment-review.test.mjs": 19.1,
     "unsigned-commitment-save.test.mjs": 3.5,

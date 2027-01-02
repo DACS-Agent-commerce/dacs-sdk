@@ -1,6 +1,7 @@
 // When the same bytes of a lost CREATE of the seller go out again, and when they do not: the growing gap between two tries, what the
 // node must answer first, and one sender at a time. The real transport, boundary and durable journal run against a scripted TEST node
 // that takes a write and forgets it; the clock is the test's. No network, chain or funds.
+import { nodeDrop } from '../../../test/helpers/dropped-status.mjs';
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -9,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { SAFETY_MARGIN_BLOCKS } from '@kynesyslabs/dacs/substrate';
 import { ARTIFACT_SEPARATORS, contentHash, logicalToStorageProgramName, paymentEvidenceAddress, signComponentArtifact } from '@kynesyslabs/dacs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
 import { STORAGE_WRITE_SUBMISSION_PROFILE } from '../src/devnet-demo/storage-write-recovery.mjs';
@@ -506,7 +508,7 @@ test('a kept broadcast-started CREATE reconfirmed at a higher block saves that b
   let requests = 0;
   const stamps = { next: () => NOW + c.elapsedMs + (requests += 1) };
   const c = await boundedCreateWorld(t, { reopenGrants: { consume: grants.consume }, stamps }), { wallet } = c.world;
-  const chain = createReferenceBlockNode({ head: 5, room10: true, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex });
+  const chain = createReferenceBlockNode({ reviewed: true, head: 5, room10: true, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex });
   chain.reply = (message, data) => message === 'getBlockByNumber' && data.blockNumber === 0
     ? envelope(200, { number: 0, status: 'confirmed', hash: 'c'.repeat(64), content: { ordered_transactions: [] } }, null) : undefined;
   c.answer = (message, call) => (['confirmTx', 'broadcastTx'].includes(message) ? undefined : chain.handle({ method: 'nodeCall', params: [call] }));
@@ -626,7 +628,7 @@ test('one slot left for two broadcast rows preserves every earlier row and sends
 for (const withheld of [true, false]) {
   test(`payment evidence ${withheld ? 'withheld before broadcast ends on proof' : 'accepted for broadcast stays held on absence'}`, async t => {
     const c = await boundedCreateWorld(t), { wallet } = c.world;
-    const chain = createReferenceBlockNode({ head: 100, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex });
+    const chain = createReferenceBlockNode({ reviewed: true, head: 100, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex });
     chain.reply = (message, data) => message === 'getBlockByNumber' && data.blockNumber === 0
       ? envelope(200, { number: 0, status: 'confirmed', hash: 'c'.repeat(64), content: { ordered_transactions: [] } }, null) : undefined;
     c.answer = (_message, call) => chain.handle({ method: 'nodeCall', params: [call] });
@@ -910,3 +912,82 @@ for (const [cut, last] of [
     assert.deepEqual(c.calls, { confirmTx: last === 'dispatch-unknown' ? 1 : 2, broadcastTx: 1 });
   });
 }
+
+test('a five-member dropped Deliverable enforces the safety margin, allows one send per try mark, and never signs again', async t => {
+  const dropWorld = async (head = REFERENCE) => {
+    const c = await boundedCreateWorld(t);
+    const tx = signedDeliverable(c.world), lease = await c.world.lease();
+    const content = signedCreateContent(tx.content, { referenceBlock: REFERENCE });
+    const signed = { ...tx, ...signedTransaction(content, c.world.wallet.signHex) };
+    c.referenceBlock = REFERENCE;
+    c.nodeHook = message => { if (message === 'broadcastTx') throw new Error('TEST-lost-answer'); };
+    await assert.rejects(c.world.broadcast(lease, await c.world.confirm(signed), signed.hash), error => error.cause?.message === 'TEST-lost-answer');
+    c.nodeHook = null;
+    const node = { head };
+    c.answer = message => {
+      if (message === 'getNetworkInfo') return envelope(200, releaseNetworkInfo(), null);
+      if (message === 'getLastBlockNumber') return envelope(200, node.head, null);
+      if (message === 'getAddressNonce') return envelope(200, 0, null);
+      if (message === 'getTransactionStatus') return envelope(200, nodeDrop(node.head), '');
+      if (message === 'getTxByHash') return envelope(404, null, { reason: 'not_found', checkedThroughBlock: node.head });
+    };
+    c.elapsedMs = GAP;
+    return { c, signed, node };
+  };
+  // At end - SAFETY_MARGIN_BLOCKS (5 + 11 - 5 = 11), five-member drop is refused; repeated drop leaves rows open and signs nothing.
+  {
+    const { c, signed } = await dropWorld(LAST - SAFETY_MARGIN_BLOCKS);
+    const origSign = c.world.wallet.signHex.bind(c.world.wallet);
+    const signTx = t.mock.method(c.world.wallet, 'signHex');
+    const recoverOnly = () => c.world.capability.recoverStorageWrite({ signedTransaction: signed, signRpc: async m => origSign(m) }).then(r => r.reason);
+    const before = await rowsOf(c.journal, c.world, signed);
+    assert.equal(await recoverOnly(), 'write_not_clearly_unknown');
+    assert.equal(await recoverOnly(), 'write_not_clearly_unknown');
+    assert.deepEqual(await rowsOf(c.journal, c.world, signed), before);
+    assert.equal(signTx.mock.callCount(), 0);
+    assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+    // Old form is unchanged at the exact same height.
+    const valid = c.answer;
+    c.answer = message => message === 'getTransactionStatus' ? envelope(200, { state: 'dropped' }, '') : valid(message);
+    assert.equal(await recoverOnly(), 'sent_again');
+    assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 });
+    assert.equal(signTx.mock.callCount(), 0);
+  }
+  // If head advances into the margin during confirmTx, the last check before broadcastTx refuses to send.
+  {
+    const { c, signed, node } = await dropWorld(LAST - SAFETY_MARGIN_BLOCKS - 1);
+    c.nodeHook = message => { if (message === 'confirmTx') node.head = LAST - SAFETY_MARGIN_BLOCKS; };
+    assert.equal(await reasonOf(c.world, signed), 'not_sent_again');
+    assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 1 });
+  }
+  // Once per mark: crash after saving storageWriteTries blocks immediate retry across restart; failed confirmation consumes mark too.
+  {
+    const { c, signed } = await dropWorld(REFERENCE);
+    const origSign = c.world.wallet.signHex.bind(c.world.wallet);
+    const signTx = t.mock.method(c.world.wallet, 'signHex');
+    const recoverOnly = () => c.world.capability.recoverStorageWrite({ signedTransaction: signed, signRpc: async m => origSign(m) }).then(r => r.reason);
+    c.putFault = (_key, value) => { if (value.storageWriteTries?.count === 1) c.stopped = true; return false; };
+    assert.equal(await recoverOnly(), 'not_sent_again');
+    c.stopped = false;
+    c.putFault = null;
+    c.restart();
+    assert.equal(await recoverOnly(), 'resend_not_due');
+    assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+    assert.equal(signTx.mock.callCount(), 0);
+    assert.equal((await c.journal.get(intentKey(signed))).closing, undefined);
+    // Failed confirmation after delay elapsed consumes the next mark.
+    c.elapsedMs += 2 * GAP;
+    c.answer = (message) => {
+      if (message === 'confirmTx') return confirmation(signed, { valid: false });
+      if (message === 'getNetworkInfo') return envelope(200, releaseNetworkInfo(), null);
+      if (message === 'getLastBlockNumber') return envelope(200, REFERENCE, null);
+      if (message === 'getAddressNonce') return envelope(200, 0, null);
+      if (message === 'getTransactionStatus') return envelope(200, nodeDrop(REFERENCE), '');
+      if (message === 'getTxByHash') return envelope(404, null, { reason: 'not_found', checkedThroughBlock: REFERENCE });
+    };
+    assert.equal(await recoverOnly(), 'resend_not_confirmed');
+    assert.equal(await recoverOnly(), 'resend_not_due');
+    assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 1 });
+    assert.equal(signTx.mock.callCount(), 0);
+  }
+});

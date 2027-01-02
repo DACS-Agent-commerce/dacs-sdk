@@ -172,7 +172,7 @@ test('after exit at the first row write, another order takes the number only on 
     { env, encoding: 'utf8', timeout: 30000 });
   assert.equal(child.status, 73, child.stderr);
 
-  const chain = evidenceChain();
+  const chain = evidenceChain({ reviewed: true });
   journal = openDurableWalletJournal({ path, mode: 'open' });
   w = createWorld({ journal, pins, storageProgram: () => null, answer: (message, call) => message === 'getBlockByNumber' && call.data.blockNumber === 0
     ? undefined : chain.handle({ method: 'nodeCall', params: [call] }) });

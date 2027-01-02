@@ -79,16 +79,17 @@ test('directory-hint enforces exact rig directoryOrigins and forbids writes in r
   }, silentErr());
 });
 
-test('deployment qualification enforces 256 unselected vs 320 under rig and refuses build or chain drift', async (t) => {
-  // 1. Unselected: 256 values passes, 257 values is refused.
+test('deployment qualification reads 320 values with and without a rig profile and refuses build or chain drift', async (t) => {
+  // 1. Unselected: 320 values passes, 321 values is refused.
   const tp1Build = QUALIFIED_NODE_BUILDS[0];
   const tp1RecordBytes = readFileSync(new URL('../vectors/testnet-records/deployment-record.json', import.meta.url));
   const tp1Payload = JSON.parse(tp1RecordBytes.toString('utf8')).payload;
   const tp1Clock = { now: () => tp1Payload.observedAt + 1000 };
   const tp1ReadEvidence = createVerifiedDeploymentEvidenceReader({ recordBytes: tp1RecordBytes, evidenceMaxAgeMs: 2_592_000_000, clock: tp1Clock });
 
-  const makeTp1Inputs = async (infoValues) => {
-    const info = makeNetworkInfoWithValues({ chainId: 1, nodeVersion: { version: tp1Build.reportedVersion }, forks: { osDenomination: { activated: true } } }, infoValues);
+  const rc35 = { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false, artifactSha256: '3'.repeat(64) };
+  const makeTp1Inputs = async (infoValues, nodeVersion = { version: tp1Build.reportedVersion }) => {
+    const info = makeNetworkInfoWithValues({ chainId: 1, nodeVersion, forks: { osDenomination: { activated: true } } }, infoValues);
     const fakeFetch = async (_url, opts) => {
       const { message, data } = JSON.parse(opts.body).params[0];
       let body;
@@ -104,13 +105,17 @@ test('deployment qualification enforces 256 unselected vs 320 under rig and refu
     return { binding, currentLocal, observer, readDeploymentEvidence: tp1ReadEvidence, source, clock: tp1Clock };
   };
 
-  const obs256 = await readQualificationObservation(await makeTp1Inputs(256));
-  assert.equal(obs256.reportedVersion, tp1Build.reportedVersion);
-  const tp1Inputs257 = await makeTp1Inputs(257);
-  await assert.rejects(() => readQualificationObservation(tp1Inputs257), (err) => err.code === 'deployment_unqualified' && err.details === 'node_build_unverified');
+  const unselectedObs320 = await readQualificationObservation(await makeTp1Inputs(320));
+  assert.equal(unselectedObs320.reportedVersion, tp1Build.reportedVersion);
+  const tp1Inputs321 = await makeTp1Inputs(321);
+  await assert.rejects(() => readQualificationObservation(tp1Inputs321), (err) => err.code === 'deployment_unqualified' && err.details === 'node_build_unverified');
+
+  const unlisted = await makeTp1Inputs(261, rc35);
+  await assert.rejects(() => readQualificationObservation(unlisted),
+    err => err.code === 'deployment_unqualified' && err.details === 'node_build_drift' && /another version than the reviewed build/.test(err.message));
 
   // 2. Under a rig profile: 320 values passes, 321 refused; commit/dirty/chainId 1 drift refused; recovery forbids write.
-  const node = await fakeHttpsRigNode(t);
+  const node = await fakeHttpsRigNode(t, {}, rc35);
   const other = await fakeNode(t, { sellerOrigins: ['http://127.0.0.1:8797'] });
 
   let savedObs320, savedPayload, savedClock;
@@ -146,6 +151,24 @@ test('deployment qualification enforces 256 unselected vs 320 under rig and refu
     const obs320 = await readQualificationObservation({ binding, currentLocal, observer, readDeploymentEvidence, source, clock });
     assert.equal(obs320.commit, rig.deployment.payload.commit);
     savedObs320 = obs320;
+
+    assert.equal(obs320.commit, rc35.commit);
+    assert.equal(obs320.artifactSha256, rc35.artifactSha256);
+    let artifactReads = 0;
+    node.setHandler((message, _data, res) => {
+      if (message !== 'getNetworkInfo') return false;
+      res.setHeader('content-type', 'application/json');
+      const response = ++artifactReads === 1 ? node.info : { ...node.info, nodeVersion: { ...rc35, artifactSha256: '4'.repeat(64) } };
+      res.end(JSON.stringify({ result: 200, response, require_reply: false, extra: '' }));
+      return true;
+    });
+    await assert.rejects(() => readQualificationObservation({ binding, currentLocal, observer, readDeploymentEvidence, source, clock }),
+      err => err.code === 'deployment_unqualified' && err.details === 'node_build_drift');
+
+    assert.equal(artifactReads, 2);
+    // A mismatch on the very first answer must also fail the connection check.
+    await assert.rejects(() => readQualificationObservation({ binding, currentLocal, observer, readDeploymentEvidence, source, clock }),
+      err => err.code === 'deployment_unqualified' && err.details === 'node_build_unavailable');
 
     // 321 values refused under rig.
     const info321 = makeNetworkInfoWithValues(node.info, 321);

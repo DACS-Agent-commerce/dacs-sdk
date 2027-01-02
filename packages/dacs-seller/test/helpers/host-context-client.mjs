@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './order-deployment.mjs';
 // Unshipped fixture: a buyer that reaches a started seller host over loopback HTTP, and a context provider capability with every callback
 // the host needs. The buyer signs the challenge and the context request through the wire, delegated to a session key, or itself with `direct`.
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -64,7 +65,7 @@ export async function contextHostFixture(t, { publicEndpoint = FIXTURE_ENDPOINT,
   for (const key of ['durableDirectory', 'commitOnSignature', 'vetMode', 'challengeLedger']) delete config[key];
   const hosts = [];
   const start = async ({ dataDirectory: directory = dataDirectory, ...changes } = {}) => {
-    const host = await startHost({ dataDirectory: directory, buildCapabilities: async (lease) => ({ ...config, ...paymentEvidenceFor(lease), artifactAnchor: nativeArtifactAnchor,
+    const host = await onWindowDeployment(startHost, { dataDirectory: directory, buildCapabilities: async (lease) => ({ ...config, ...paymentEvidenceFor(lease), artifactAnchor: nativeArtifactAnchor,
       ...hostAuthority(), demDeliveryContext: contextCapability(), listener: proxyListener(),
       ...(isSellerWalletSession(changes.walletSession) ? { newOrdersUntil: config.listing.validity.notAfter } : {}), ...changes }) });
     hosts.push(host);

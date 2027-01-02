@@ -191,7 +191,8 @@ const copy=Uint8Array.from;
 t.mock.method(Uint8Array,'from',function(value,...args){const result=Reflect.apply(copy,this,[value,...args]);if(value instanceof Uint8Array && value.length===keyLength)copies.push(result);return result;});
 const key=mnemonicBytes(); const s=await api.createNodeWalletSession({admission:w.admission,owner:w.owner,journal:w.journal(),key,approve:async()=>true,clock:w.clock,...finalization});
 assert.ok(key.every(v=>v===0)); s.wallet.lock(); t.after(()=>s.close());
-for(const options of [{},{admission:w.admission,owner:{}}]){const key=mnemonicBytes();await assert.rejects(api.createNodeWalletSession({...options,key}));assert.ok(key.every(v=>v===0));}
+// The pins and the route are checked before the key is copied. The last of these fails right after the copy.
+for(const options of [{},{admission:w.admission,owner:{}},{admission:w.admission,owner:w.owner,journal:w.journal(),clock:w.clock,...finalization,qualify(){}}]){const key=mnemonicBytes();await assert.rejects(api.createNodeWalletSession({...options,key}));assert.ok(key.every(v=>v===0));}
 const {Demos}=await (await import('../src/wallet/node-demos-loading.mjs')).loadNodeDemos();
 const failure=new Error('TEST-connect-import-failed');t.mock.method(Demos.prototype,'connectWallet',async()=>{throw failure;});
 const failedKey=mnemonicBytes();await assert.rejects(api.createNodeWalletSession({admission:w.admission,owner:w.owner,journal:w.journal(),key:failedKey,clock:w.clock,...finalization}),error=>error===failure);
@@ -229,11 +230,15 @@ test('a failed SDK load zeroes key before any wallet or journal is constructed',
   import {writeFileSync} from 'node:fs';
   import {registerHooks} from 'node:module';
   const api=await import(${JSON.stringify(new URL('../src/wallet/node-wallet-session.mjs',import.meta.url).href)});
+  const {LOCAL,bindFixture}=await import(${JSON.stringify(new URL('./fixtures/tp1-authority-reader.mjs',import.meta.url).href)});
+  const key=new Uint8Array(JSON.parse(process.argv[2]));let opens=0;
+  // The pins and the route are checked before the SDK is loaded, so the owner and its binding are real.
+  const owner=api.createNodeTransportOwner({endpoint:LOCAL.endpoint,transportAuthority:LOCAL.transportAuthority,fetchImpl(){opens++;throw new Error('TEST-no-request');}});
+  const {binding}=await bindFixture({local:owner.currentLocal()});
   const failure=new Error('TEST-load-refused');
   registerHooks({resolve(specifier,context,next){if(specifier==='@kynesyslabs/demosdk/websdk')throw failure;return next(specifier,context);}});
-  const key=new Uint8Array(JSON.parse(process.argv[2]));let opens=0;
   const journal={get(){opens++;},put(){opens++;},withWalletLock(){opens++;},entries(){opens++;}};
-  try{await api.createNodeWalletSession({admission:{binding:{},currentLocal:()=>({})},journal,key});}
+  try{await api.createNodeWalletSession({admission:{binding,currentLocal:owner.currentLocal},owner,journal,key});}
   catch(error){writeFileSync('result.json',JSON.stringify({same:error===failure,zero:key.every(v=>v===0),opens}));}
  `,[serialized]);
  assert.equal(child.status,0,child.stderr);assert.equal(child.stdout,'');

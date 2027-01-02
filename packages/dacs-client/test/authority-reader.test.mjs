@@ -499,6 +499,16 @@ test('the client composition builds in stages with the production reader and the
   }
 });
 
+test('a composition whose connection is another one at the route check is refused before the key is opened', async t => {
+  const w = await compositionWorld(t);
+  w.owner.loseRoute();
+  await assert.rejects(w.build(), error => causesOf(error).some(cause => cause.message === 'The proof connection changed'));
+  assert.equal(w.composition, undefined, 'no effect capability');
+  assert.ok(w.key.every(byte => byte === 0), 'the key is consumed');
+  assert.deepEqual(w.touched, [], 'the journal is untouched');
+  assert.deepEqual([w.node.confirms.length, w.node.broadcasts.length], [0, 0]);
+});
+
 // The recorded TP-1 node replies: the four-field block-zero error, then blocks one and two; the string "0" read gets the recorded genesis.
 const OBSERVATIONS = new URL('../../../conformance/', import.meta.url);
 const recordedBody = file => JSON.parse(JSON.parse(readFileSync(new URL(file, OBSERVATIONS))).body);

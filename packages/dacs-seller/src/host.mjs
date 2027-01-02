@@ -104,7 +104,8 @@ import { createDelegatedSessionRoutes } from './dacs/seller-delegated-sessions.m
 import { createSellerEndpointProof } from './dacs/seller-endpoint-proof.mjs';
 import { SellerTransportError, createSellerTransportStore, sellerStoreInternals } from './dacs/seller-transport-auth.mjs';
 import { createWireContext } from './dacs/seller-wire-requests.mjs';
-import { createVerifiedDeploymentEvidenceReader, lastNewOrderAt, readPackagedDeploymentRecord } from './devnet-demo/deployment-qualification.mjs';
+import { readOrderDeployment } from './devnet-demo/deployment-qualification.mjs';
+import { orderReadiness, orderWindowOf, refuseUnprovenWindow } from './dacs/order-window.mjs';
 import { operatorBuyerAccessConfig } from './devnet-demo/buyer-access.mjs';
 import { DURABLE_SYNC } from './devnet-demo/durable-file.mjs';
 import { watchUnpaidCommitments } from './devnet-demo/unpaid-commitment.mjs';
@@ -177,16 +178,11 @@ const vetAddressEvidence = (anchor, kitCleanup) => (row) => Promise.all([row.vet
 // Verify the record at observation so the host can reopen existing orders on any clock.
 // The order clock and the buyer's generatedAt must both respect the earlier cutoff.
 async function lastOrderFor(listing, value) {
-  if (listing.pricing?.price?.currency !== 'DEM') return newOrdersUntilOption(value);
+  if (listing.pricing?.price?.currency !== 'DEM') return { newOrdersUntil: newOrdersUntilOption(value), windowProven: false };
   const deadlineSecAfterCommit = listing.terms?.deadlineSecAfterCommit;
   if (!Number.isSafeInteger(deadlineSecAfterCommit) || deadlineSecAfterCommit < 0) throw new TypeError('a DEM Listing needs a deadline in seconds');
-  const limit = await lastNewOrderAt({ deadlineSecAfterCommit, readDeploymentEvidence: async ({ signal }) => {
-    const recordBytes = await readPackagedDeploymentRecord({ signal });
-    const recordTime = () => JSON.parse(Buffer.from(recordBytes).toString('utf8')).payload.observedAt;
-    const read = createVerifiedDeploymentEvidenceReader({ recordBytes, evidenceMaxAgeMs: 2_592_000_000, clock: { now: recordTime } });
-    return read({ signal });
-  } });
-  return newOrdersUntilOption(value, limit);
+  const { build, limit } = await readOrderDeployment({ deadlineSecAfterCommit });
+  return { newOrdersUntil: newOrdersUntilOption(value, limit), windowProven: orderWindowOf(build) };
 }
 
 
@@ -328,7 +324,7 @@ function admitListener(listener, listing) {
 // The host takes a new purchase only while none of its readiness causes holds, and its admission transaction, signed routes and
 // discovery document all read that one answer: `draining` (drain() or close() has begun), `kill_present`, `journal_unavailable` (the journal
 // directory is gone, replaced or unreadable), `kit_admission_cleanup_pending`, `kit_journal_accounting_mismatch`, `kit_capacity_drain`,
-// `deployment_record_ending` (the time is past the last new order time) and `kit_operation_guard_off`. A new purchase is refused `seller_not_ready` while one holds.
+// `deployment_record_ending` (the time is past the last new order time), `execution_window_unproven` and `kit_operation_guard_off`. A new purchase is refused `seller_not_ready` while one holds.
 // The host serves the signed discovery document, cached and signed again when readiness changes, and the unsigned `/health`,
 // `/ready` and `/status` routes, which report that readiness and its causes.
 // While `<dataDirectory>/KILL` exists (any entry, or one the host cannot inspect) every effect refuses `seller_stopped`;
@@ -395,7 +391,8 @@ export async function startSellerHost(options) {
     // The wire accepts the Listing of a continuing request only as its own admission returned it: admitted once per start.
     const signedListing = admitWireArtifact(Buffer.from(JSON.stringify(listing), 'utf8'));
     const listenerPolicy = admitListener(listener, listing);
-    const newOrdersUntil = await startup.step('deploymentRecord', lastOrderFor(signedListing, admitted.newOrdersUntil));
+    const { newOrdersUntil, windowProven } = await startup.step('deploymentRecord', lastOrderFor(signedListing, admitted.newOrdersUntil));
+    const orderRefusal = windowProven ? null : refuseUnprovenWindow;
     if (!Number.isSafeInteger(maxRecords) || maxRecords < 1) throw new TypeError('maxRecords must be a positive integer');
     if (!Number.isSafeInteger(maxReservationUnits) || maxReservationUnits < 1) throw new TypeError('maxReservationUnits must be a positive integer');
     if ((observeDemosTransfer !== undefined && typeof observeDemosTransfer !== 'function') || typeof now !== 'function') throw new TypeError('now and any supplied observeDemosTransfer must be functions');
@@ -577,10 +574,9 @@ export async function startSellerHost(options) {
       hasRestoredDelivery: agent.hasRestoredDelivery,
       recordReview: payment => recordPaymentToCheck({ directory: join(durableDirectory, PAYMENTS_TO_CHECK_DIRECTORY), ...payment, at: now() }),
       inspectPayment: jobId => inspectWireOperation(journal, { jobId, seller: sellerClaim, path: DACS_SELLER_HTTP_PATHS.payments }) }));
-    // The host's one readiness: the admission transaction, the wire context and the context route all read `hostReady`. The providers
-    // read `admission`, made just below; nothing asks before the routes are mounted. KILL and the process stop flag (`isStopped`) also
+    // The providers read `admission`, made just below; nothing asks before the routes are mounted. KILL and the process stop flag (`isStopped`) also
     // refuse effects `seller_stopped` at their own checks; an ordinary close only holds readiness.
-    const readiness = createHostReadiness({
+    const workReadiness = createHostReadiness({
       draining: () => phases.phase() !== 'running',
       kill_present: () => killState(dataDirectory).present,
       journal_unavailable: () => journalState.current().usable !== true,
@@ -591,9 +587,12 @@ export async function startSellerHost(options) {
       deployment_record_ending: () => !(now() <= newOrdersUntil),
       kit_operation_guard_off: () => !kitOperationAdmitted(),
     });
-    const hostReady = () => readiness.current().ready;
+    // A stored begin still needs its internal challenge. Keep the order gate out of continuing work.
+    const readiness = orderReadiness(workReadiness, windowProven);
+    const hostReady = () => workReadiness.current().ready;
+    const contextReady = delegatedKey === null ? () => readiness.current().ready : hostReady;
     const admission = createContextAdmissionTransaction({ store, policy: NO_HOLD_POLICY, capacity, effectEvidence: vetAddressEvidence(cleanupReads.anchor, cleanupReader !== null), inspectContextOutcome: contextOperationView(journal, sellerClaim),
-      completeWire: (effect, outcome) => completeWireEffect(journal, effect, outcome), now, ready: hostReady, stopped: isStopped, deadlines: { policyMs: CONTEXT_POLICY_DEADLINE_MS } });
+      completeWire: (effect, outcome) => completeWireEffect(journal, effect, outcome), now, ready: contextReady, stopped: isStopped, deadlines: { policyMs: CONTEXT_POLICY_DEADLINE_MS } });
     admissionRecord = (jobId) => admission.admissionRecord(jobId);
     unpaid = productionPort && reconciliation.ready && contextSessionState === null
       ? watchUnpaidCommitments({ agent, admissionRecord, db: sellerStoreInternals(store).db, journal, seller: sellerClaim,
@@ -629,8 +628,8 @@ export async function startSellerHost(options) {
     // The route binds the provider's retained-scope reader once, as it is built, before any request or provider work.
     const explicitResume = createExplicitResume({ wire, ledger: resumeProofs });
     const contextRoute = createWireSellerContextRoute({ listing, wire, store, ledger: store.challenges, admissionTransaction: admission, coordinator: reservations, capacity, provider, assertBuyerAccess,
-      knownJob: null, ready: hostReady, stopped: isStopped, now, monotonicNow: () => performance.now(), trackContextWork: contextWork.track, explicitResume, newOrdersUntil });
-    const context = { ...createSellerContextRoute({ listing, now, assertBuyerAccess, newOrdersUntil }), ...contextRoute };
+      knownJob: null, ready: contextReady, stopped: isStopped, now, monotonicNow: () => performance.now(), trackContextWork: contextWork.track, explicitResume, newOrdersUntil });
+    const context = { ...createSellerContextRoute({ listing, now, assertBuyerAccess, newOrdersUntil }), ...contextRoute, orderRefusal };
     // A purchase whose session already ended gives its unspent units back before anything is served, unless its job holds a recorded
     // payment and has neither a completed payments answer nor a verified delivery: that job's paid retry still needs its session and
     // allocation. The store itself keeps the units of a committed order until its delivery or the full proof that nothing was paid.
@@ -683,6 +682,7 @@ export async function startSellerHost(options) {
     // state, buyer-copy and context routes. Its internal requests are signed only under its own endpoint proof: the discovery document it
     // serves, verified against its Listing, with the same custody handle and lease the command path holds.
     const endpointProof = custody === null ? null : createSellerEndpointProof({ wire, listing, publicEndpoint: listing.seller.publicEndpoint,
+      heldSessions: windowProven ? null : sessionStore,
       readDiscovery: () => discovery.serve(), handle: custody.internals, hostLease: custody.hostLease });
     // The context and effect rows, each effect row joined with the Agreement gates of its label, join the command path and its handlers.
     let delegatedCommands = null, releaseOpenUnits;

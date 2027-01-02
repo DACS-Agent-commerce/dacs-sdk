@@ -20,13 +20,13 @@ test('normal driver handoff registers, signs, sends and settles one payment', as
 });
 
 test('a later order on the same wallet can actually pay after the first timed-out call is proven ended', async t => {
-  const prior = await driverPayment(t);
+  const prior = await driverPayment(t, 'after-key', undefined, { rc35: true });
   await prior.restart();
   assert.equal(await prior.cancel(FIRST - 1), false);
   assert.equal(await prior.cancel(FIRST), false);
   assert.equal(await prior.cancel(END), true);
   await prior.restart();
-  const next = await driverPayment(t, 'normal', prior);
+  const next = await driverPayment(t, 'normal', prior, { rc35: true });
   assert.notEqual(next.operationId, prior.operationId);
   assert.equal(next.current().terms.buyer.wallet, prior.current().terms.buyer.wallet);
   assertPaid(next, next.record);

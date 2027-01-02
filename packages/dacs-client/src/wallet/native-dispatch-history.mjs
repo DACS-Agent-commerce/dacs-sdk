@@ -2,9 +2,9 @@
 // classifyDispatchHistory is also exported from the package's `./wallet/effect-history` entry.
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { knownNode, windowVersion } from '@kynesyslabs/dacs/substrate';
+import { savedNodeVersion, savedWindowBuild } from '@kynesyslabs/dacs/substrate';
 import { canonicalize } from '@kynesyslabs/dacs/canonical';
-import { unprovenCreate } from './create-end.mjs';
+import { savedForks, unprovenCreate } from './create-end.mjs';
 import { createEffectHistory, operationMetadata } from './effect-history.mjs';
 
 /** Whether a lane or intent record was finished by the broadcast's last check, before anything was sent. Never throws. */
@@ -21,7 +21,7 @@ export const withheldBroadcast = (record) => withheldRow(record) && record.closi
 export function validClosing(closing) {
   if (closing === undefined) return true;
   const block = closing?.block;
-  return block === null || (windowVersion(closing?.build) && Number.isSafeInteger(block?.number) && block.number >= 0
+  return block === null || (savedWindowBuild(closing?.build) && Number.isSafeInteger(block?.number) && block.number >= 0
     && typeof block.hash === 'string' && /^[0-9a-f]{64}$/.test(block.hash));
 }
 
@@ -58,7 +58,7 @@ export function interruptedClose(lane, intent, pins, nonce) {
  * (`supersededByHash`) proves nothing: null.
  */
 export function closedEnd(record) {
-  if (record?.stage !== 'failed' || record.closing === undefined || !validClosing(record.closing)) return null;
+  if (record?.stage !== 'failed' || !savedForks(record.closing) || !validClosing(record.closing)) return null;
   const { supersededByHash, nonceFence, blockNumber, usedByFailure } = record.failure ?? {};
   if (record.signedTransaction?.content?.type === 'native') {
     const block = record.closing?.block;
@@ -144,7 +144,7 @@ export function unansweredConfirmation(records) {
     && records.every(r => r.passId === 'p1' && r.confirmation === undefined && sameOperation(r, signed));
 }
 export function unansweredClose(closing, last) {
-  return knownNode(closing?.build)?.paymentCountsFromSignedHeight === true && validClosing(closing)
+  return savedNodeVersion(closing?.build)?.version === '1.0.0-rc.35' && validClosing(closing)
     && Number.isSafeInteger(closing.head) && closing.head >= last && (closing.block === null || closing.block.number >= closing.head);
 }
 // The old intent-first refusal could stop before its history append. An open

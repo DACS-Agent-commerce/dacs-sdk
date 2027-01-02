@@ -27,7 +27,7 @@ const PAYEE = '0x' + '2'.repeat(64);
 const AMOUNT_OS = '2500000000';
 const PHASE_REFUSED = 'keyless_source_phase_refused';
 const OWNER_MEMBERS = ['currentLocal', 'getContext', 'acquireConnectionFence', 'fetchImpl'];
-const SOURCE_MEMBERS = ['binding', 'cancelNativeTransfer', 'chainReader', 'close', 'isWalletIdle', 'journal', 'nativeNonceConsumer', 'nativeTransferCancelled',
+const SOURCE_MEMBERS = ['binding', 'cancelNativeTransfer', 'chainReader', 'checkRoute', 'close', 'isWalletIdle', 'journal', 'nativeNonceConsumer', 'nativeTransferCancelled',
   'nativeTransferClaimed', 'nativeTransferRefused', 'observeBinding', 'pins', 'readRpc', 'transportBinding'];
 const PIN_FIELDS = ['chainIdentity', 'endpoint', 'network', 'pinVersion', 'transportAuthority'];
 const JSON_TYPE = { 'content-type': 'application/json' };

@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './order-deployment.mjs';
 // Unshipped test world for purchases through `dacs-seller start`'s capability factory: a data directory `init` made with the
 // fixture mnemonic, its seller.json complete for start, the seller's adopted stage 5 on the CLI fixture node, and a buyer that
 // drives jobs over loopback HTTP to a host startSellerHost runs with the real createSellerCapabilityFactory.
@@ -338,7 +339,7 @@ export async function purchaseWorld(t, { config: change = (config) => config, on
       ...(network?.evidence ?? { railAuthority: steward.railAuthority(), readDeploymentEvidence: deployment?.readDeploymentEvidence ?? shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } }) }),
       enrollmentSourceFactory: createSellerEnrollmentSource, fetchImpl: node.fetch });
     let result = null, requestAdmissionCompensation = null;
-    const host = await startSellerHost({ dataDirectory, buildCapabilities: async (lease) => {
+    const host = await onWindowDeployment(startSellerHost, { dataDirectory, buildCapabilities: async (lease) => {
       result = await build(lease);
       await afterFactory(result);
       // The fixture reader has no expiry. Use the same order period as the session host fixture.

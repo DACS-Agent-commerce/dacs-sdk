@@ -247,7 +247,7 @@ async function firstOrder(w, replaced, bound) {
   }, { recordStoppedBeforePass: () => {} });
   w.source.binding = async () => ({ disposition: 'pending' });
   if (replaced) recordCommitmentApprovals(w);
-  const { use, over } = provableEnds(w);
+  const { use, over } = provableEnds(w, { identifyUsed: true });
   w.controls.request = async ({ transaction }) => {
     const intent = (await w.journal.entries()).find(([key]) => key.startsWith('demo/artifact/'))[1];
     assert.deepEqual(intent.signatureDomain, { activated: bound, chainId: bound ? 42 : null });

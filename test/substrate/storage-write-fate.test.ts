@@ -1,3 +1,5 @@
+import { endpoint, signedProfile as profile } from "../helpers/operator-route.js";
+import { activeRig } from "../../src/wire/rig.js";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import * as root from "../../src/index.js";
@@ -25,11 +27,11 @@ const CREATE = {
   metadata: { logicalAddress: "TEST-address" },
 };
 const ROOM10_INFO = {
-  nodeVersion: { version: "1.0.0-rc.33" },
+  nodeVersion: { version: "1.0.0-rc.35", commit: "6efbaae1d337adc89009955b59585dc25bee568a", dirty: false },
   forks: {
     osDenomination: { activated: true },
     signatureDomain: { activated: false },
-    referenceBlockRoom10: { activated: true },
+    l2psSettlement: { activated: true, activationHeight: 0 }, referenceBlockRoom10: { activated: true },
     nonceEnforcement: { activated: true, activationHeight: 0 },
   },
 };
@@ -261,12 +263,12 @@ describe("shared storage-write fate proof module", () => {
         });
       }
       // The write, then its number, then the head: a node that is behind at either is still behind at the head.
-      expect(node.asked.slice(-(proven ? 5 : 4))).toEqual([
+      expect(node.asked.slice(-(proven ? 6 : 4))).toEqual([
         "getTransactionStatus",
         "getTxByHash",
         "getAddressNonce",
         "getLastBlockNumber",
-        ...(proven ? ["getNetworkInfo"] : []),
+        ...(proven ? ["getNetworkInfo", "getTransactionHistory"] : []),
       ]);
     }
   });
@@ -327,12 +329,24 @@ describe("shared storage-write fate proof module", () => {
     }
   });
 
-  it("proves a write with its reference block from every block up to the end, and never asks for the account number", async () => {
+  it("proves a write with its reference block from every block up to the end, and asks for the account number once", async () => {
+    // The proof asks for the number once, to find a contradiction. Where the number is used, the node shows the other transaction in block 104.
+    const other = { hash: OTHER, status: "confirmed", blockNumber: 104, content: { type: "native", from: ADDRESS, from_ed25519_address: ADDRESS,
+      nonce: NONCE, gcr_edits: [{ type: "nonce", operation: "add", account: ADDRESS, amount: 1 }] } };
+    const usedByOther = { listed: { 104: [OTHER] }, replies: {
+      getTransactionHistory: () => envelope(200, [other]),
+      getTransactionStatus: ({ hash }: Record<string, unknown>) => hash === OTHER ? envelope(200, { state: "included", blockNumber: 104 }) : undefined,
+      getTxByHash: ({ hash }: Record<string, unknown>) => hash === OTHER ? envelope(200, other) : undefined,
+    } };
     for (const numbers of [[NONCE - 1], [NONCE], [null]]) {
-      const node = scriptedNode({ numbers });
-      await expect(proveOwn(node)).resolves.toEqual(NEVER);
-      expect(node.blocksRead).toEqual(through(REFERENCE, END));
-      expect(node.asked).not.toContain("getAddressNonce");
+      const used = numbers[0] === NONCE;
+      const node = scriptedNode({ numbers, ...(used ? usedByOther : {}) });
+      // An account number that cannot be read keeps the write held, after the same reads.
+      if (numbers[0] === null) {
+        await expect(proveOwn(node)).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN, cause: { message: "the account number cannot be read" } });
+      } else await expect(proveOwn(node), String(numbers[0])).resolves.toEqual(NEVER);
+      expect(node.blocksRead).toEqual([...through(REFERENCE, END), ...(used ? [104] : [])]);
+      expect(node.asked.filter((message) => message === "getAddressNonce")).toHaveLength(1);
       await expect(proveOwn(scriptedNode({ numbers, head: END - 1 }))).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
       await expect(proveOwn(scriptedNode({ numbers }), { closingBlock: null })).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
     }
@@ -636,3 +650,116 @@ it("checks a contradictory history again with a new prover after restart", async
   expect(node.asked.filter(message => message === "getTransactionHistory")).toHaveLength(2);
   expect(node.asked).not.toContain("getAddressNonce");
 });
+
+describe("signed deployment for a purchase or a storage record", () => {
+  const newOwner = () => Object.freeze({ endpoint, connectionId: crypto.randomUUID() });
+  const chainIdentity = PINS.chainIdentity;
+  const facts = async () => {
+    const { commit, dirty } = activeRig()!.deployment.payload;
+    return { ...ROOM10_INFO, nodeVersion: { ...ROOM10_INFO.nodeVersion, commit, dirty } };
+  };
+  const refusal = { code: substrate.FATE_UNPROVEN };
+
+  for (const kind of ["purchase", "record"]) {
+    it(`admits the ordinary ${kind} route and reads every block on its closing proof`, () => signedProfile(chainIdentity, async () => {
+      const local = newOwner();
+      const owner = substrate.bindProofRoute(() => local, chainIdentity, facts);
+      const node = scriptedNode({ connections: [local.connectionId], networkInfos: [await facts()] });
+      expect(await owner.checkRoute({ chainIdentity })).toBe(local.connectionId);
+      const proof = await proveOwn(node, {
+        fresh: true, buyerPayment: kind === "purchase", sellerWrite: kind === "record",
+        reads: { ...node.reads, endpoint, checkRoute: info => owner.checkRoute({ chainIdentity }, info) },
+      });
+      expect(proof).toEqual(NEVER);
+      expect(node.blocksRead).toEqual(through(REFERENCE, END));
+      expect(await owner.checkRoute({ chainIdentity })).toBe(local.connectionId);
+    }));
+  }
+
+  it("needs no operator input or additional node read without a profile", async () => {
+    const local = newOwner();
+    const network = vi.fn(async () => ROOM10_INFO);
+    const owner = substrate.bindProofRoute(() => local, chainIdentity, network);
+    expect(await owner.checkRoute({ chainIdentity })).toBe(local.connectionId);
+    expect(network).not.toHaveBeenCalled();
+    const node = scriptedNode();
+    expect(await proveOwn(node)).toEqual(NEVER);
+    expect(node.blocksRead).toEqual(through(REFERENCE, END));
+  });
+
+  it("rejects a dirty, contradictory or incomplete node build before key use", () =>
+    signedProfile(chainIdentity, async () => {
+      for (const patch of [{ dirty: true }, { commit: "a".repeat(40) }, { version: null }, { commitShort: "" }]) {
+        const local = newOwner();
+        const owner = substrate.bindProofRoute(() => local, chainIdentity, async () =>
+          ({ ...ROOM10_INFO, nodeVersion: { ...(await facts()).nodeVersion, ...patch } }));
+        await expect(owner.checkRoute({ chainIdentity })).rejects.toThrow();
+      }
+    }));
+
+  it("admits the version block of the node image under a profile that names the same clean build", () => {
+    // Printed by the node program in its image; getNetworkInfo returns this object unchanged as nodeVersion.
+    const nodeVersion = { name: "demos-node-software", version: "1.0.0-rc.35", commit: "6efbaae1d337adc89009955b59585dc25bee568a",
+      commitShort: "6efbaae", commitMessage: null, branch: null, dirty: false, builtAt: null };
+    return signedProfile(chainIdentity, async rig => {
+      const fork = { activationHeight: 0, activated: true, currentHeight: 646 };
+      const info = { forks: { osDenomination: fork, signatureDomain: fork, web2ProofBinding: fork, referenceBlockRoom10: fork },
+        forkScheduleDigest: "ab".repeat(32), chainId: rig.chain.chainId, nodeVersion };
+      const local = { ...newOwner(), chainIdentity };
+      expect(substrate.qualifiedWindowBuild(info, local)).toMatch(/^[0-9a-f]{64}$/);
+      expect(await substrate.bindProofRoute(() => local, chainIdentity, async () => info).checkRoute({ chainIdentity }))
+        .toBe(local.connectionId);
+      for (const patch of [{ commit: undefined }, { commit: null }, { commit: "6efbaae" }, { commit: "a".repeat(40) },
+        { dirty: undefined }, { dirty: null }, { dirty: "false" }, { dirty: true }, { version: "1.0.0-rc.33" }, { commitShort: "6efbaaf" }]) {
+        expect(() => substrate.qualifiedWindowBuild({ ...info, nodeVersion: { ...nodeVersion, ...patch } }, local)).toThrow();
+      }
+    }, undefined, { commit: nodeVersion.commit, reportedVersion: nodeVersion.version });
+  });
+
+  it("rejects a replaced connection with identical answers even just before the save", () =>
+    signedProfile(chainIdentity, async () => {
+      const local = newOwner();
+      let live = local;
+      const owner = substrate.bindProofRoute(() => live, chainIdentity, facts);
+      await owner.checkRoute({ chainIdentity });
+      const node = scriptedNode({ connections: [local.connectionId], networkInfos: [await facts()] });
+      await proveOwn(node, { buyerPayment: true, reads: { ...node.reads, endpoint } });
+      live = { ...local };
+      await expect(owner.checkRoute({ chainIdentity })).rejects.toThrow();
+      live = local;
+      await expect(owner.checkRoute({ chainIdentity })).rejects.toThrow();
+    }));
+
+  it("rejects a different signed profile for the same endpoint and chain", async () => {
+    let owner!: ReturnType<typeof substrate.bindProofRoute>;
+    await signedProfile(chainIdentity, async () => {
+      const local = newOwner();
+      owner = substrate.bindProofRoute(() => local, chainIdentity, facts);
+      await owner.checkRoute({ chainIdentity });
+    });
+    await signedProfile(chainIdentity, async () => {
+      await expect(owner.checkRoute({ chainIdentity })).rejects.toThrow();
+    });
+  });
+
+  it("rejects an answer change between the block scan and closing observations", () =>
+    signedProfile(chainIdentity, async () => {
+      const info = await facts();
+      const node = scriptedNode({ connections: [newOwner().connectionId], networkInfos: [info] });
+      await expect(proveOwn(node, { reads: { ...node.reads, endpoint,
+        call: async (message, data) => message === "getNetworkInfo" && node.blocksRead.length
+          ? envelope(200, { ...info, nodeVersion: { ...info.nodeVersion, dirty: true } })
+          : node.reads.call(message, data),
+      } })).rejects.toMatchObject(refusal);
+      expect(node.blocksRead.length).toBeGreaterThan(0);
+    }));
+});
+
+it("keeps the identical window held on rc.33", async () => {
+  const node = scriptedNode({ networkInfos: [{ ...ROOM10_INFO, nodeVersion: { version: "1.0.0-rc.33" } }] });
+  await expect(proveOwn(node)).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+});
+
+function signedProfile(...[genesis, run, select, build]: Parameters<typeof profile>) {
+  return profile(genesis, run, select, build ?? { reportedVersion: "1.0.0-rc.35", commit: "6efbaae1d337adc89009955b59585dc25bee568a" });
+}

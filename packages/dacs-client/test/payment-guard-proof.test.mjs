@@ -60,7 +60,8 @@ async function guardedPayment(t) {
   return { w, ops, service, source, journal, purchases, coords, input, guard, current, operationId };
 }
 
-const BUILD = '1.0.0-rc.33', REFERENCE = 1, NEVER_RAN = { numberUsedBy: null, sameLogicalAddress: false };
+const COMMIT = '6efbaae1d337adc89009955b59585dc25bee568a', BUILD = '1.0.0-rc.35@' + COMMIT, FORKS = { l2psSettlement: 0, referenceBlockRoom10: true };
+const REFERENCE = 1, NEVER_RAN = { numberUsedBy: null, sameLogicalAddress: false };
 const FIRST = REFERENCE + EXECUTION_WINDOW_BLOCKS, END = FIRST + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS;
 
 function emptyChain(w, source) {
@@ -70,7 +71,8 @@ function emptyChain(w, source) {
   w.readNode = (message, data) => {
     if (message === 'getAddressNonce') return ok(w.chainNonce);
     if (message === 'getLastBlockNumber') return ok(w.head);
-    if (message === 'getNetworkInfo') return ok({ ...w.networkInfo, nodeVersion: { version: w.build }, forks: { ...w.networkInfo.forks, referenceBlockRoom10: { activated: true } } });
+    if (message === 'getNetworkInfo') return ok({ ...w.networkInfo, nodeVersion: w.build === BUILD ? { version: '1.0.0-rc.35', commit: COMMIT, dirty: false } : { version: w.build },
+      forks: { ...w.networkInfo.forks, l2psSettlement: { activated: true, activationHeight: 0 }, referenceBlockRoom10: { activated: true } } });
     // The first block carries the chain identity and stays the fixture's own.
     if (message === 'getBlockByNumber' && data.blockNumber > 0) return ok({ ...block(data.blockNumber, []), validation_data: { chainIdentity: source.pins.chainIdentity } });
     if (message === 'getTransactionHistory') return ok([]);
@@ -109,12 +111,12 @@ test('a cancel after the payment key was called waits for the proof of its own b
     assert.notEqual(p.current().status, 'cancelled');
   }
   assert.equal(await cancel(END), true);
-  assert.deepEqual([p.current().status, await row()], ['cancelled', { ...called, closing: { ...closing, proof: NEVER_RAN } }]);
+  assert.deepEqual([p.current().status, await row()], ['cancelled', { ...called, closing: { ...closing, proof: NEVER_RAN, forks: FORKS } }]);
   assert.equal((await p.send()).error.code, 'paid_approval_used');
   assert.deepEqual([p.calls(), p.w.sends()], [1, 0]);
 });
 
-const closingAt = change => ({ build: BUILD, block: { number: FIRST, hash: blockHash(FIRST) }, proof: NEVER_RAN, ...change });
+const closingAt = change => ({ build: BUILD, block: { number: FIRST, hash: blockHash(FIRST) }, proof: NEVER_RAN, forks: FORKS, ...change });
 for (const [name, change] of [
   ['names no hash and reference block', ({ operationId, createHash, requestHash, nonce, stage }) => ({ operationId, createHash, requestHash, nonce, stage })],
   ['names only its stage', ({ stage }) => ({ stage })],

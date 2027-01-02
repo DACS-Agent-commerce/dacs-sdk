@@ -19,7 +19,7 @@ const OTHER = 'a'.repeat(64);
 async function confirmedPayment(t, permission, fault) {
   const wallet = createEphemeralWallet(), signatures = [], relays = [], reads = [], substitutions = [];
   const connectionId = 'TEST-row16-' + randomUUID();
-  const chain = createReferenceBlockNode({ address: wallet.address, signHex: wallet.signHex, head: REFERENCE, notFoundMode: '404' });
+  const chain = createReferenceBlockNode({ reviewed: true, address: wallet.address, signHex: wallet.signHex, head: REFERENCE, notFoundMode: '404' });
   const w = await retainedLaneWorld(t, standIns, {
     fileBacked: true, pinVersion: BOUND_PIN_VERSION,
     buyerWallet: { ...wallet, signHex(message) { signatures.push(message); return wallet.signHex(message); } },

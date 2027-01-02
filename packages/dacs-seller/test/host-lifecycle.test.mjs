@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './helpers/order-deployment.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs, {chmodSync} from 'node:fs';
@@ -33,7 +34,7 @@ async function fixture(t,{wrap=agent=>agent,publicEndpoint=FIXTURE_ENDPOINT}={})
  // which opens the wallet-session port and the payment-evidence journal under the lease.
  api.setTestWrapper(wrap);const options={...withoutPaymentEvidence(config),artifactAnchor:nativeArtifactAnchor,listener:proxyListener()},hosts=[];
  const optionsFor=({dataDirectory:directory=dataDirectory,...changes}={})=>({dataDirectory:directory,buildCapabilities:async lease=>({...options,...paymentEvidenceFor(lease),...hostAuthority(),...changes})});
- const start=async(changes={})=>{const h=await api.startSellerHost(optionsFor(changes));hosts.push(h);return h;};
+ const start=async(changes={})=>{const h=await onWindowDeployment(api.startSellerHost, optionsFor(changes));hosts.push(h);return h;};
  t.after(async()=>{await chmod(dataDirectory,0o700);for(const h of hosts)await h.close().catch(()=>{});await rm(dataDirectory,{recursive:true,force:true});});
  const client=(host,request)=>signedBuyerClient({url:host.url,authentication:wireAuthentication({buyer:{claim:buyer.claim,sign:buyer.signBytes},seller:{claim:seller.claim,sign:seller.signBytes},listingPin:host.listingPin,clock:()=>NOW},()=>request.proposal.plan.agreementHash),timeoutMs:60000,fetchImpl:fetchAsHost()});
  return{...f,start,options,dataDirectory,client,setKeepAliveTimeout:api.setTestKeepAliveTimeout,setReadbackTimeout:api.setTestReadbackTimeout,artifactView:api.lastArtifactView};

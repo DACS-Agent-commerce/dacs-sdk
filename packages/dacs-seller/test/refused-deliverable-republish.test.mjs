@@ -30,7 +30,7 @@ async function refusedDeliverable({now}={}){
  w.source.observeBinding=async()=>{};
  w.source.binding=async({hash})=>({disposition:included.has(hash)?'included':'pending'});
  w.source.recoverStorageWrite=async({signedTransaction})=>{resends.push(signedTransaction.hash);};
- const {use,over}=provableEnds(w);
+ const {use,over}=provableEnds(w,{identifyUsed:true});
  w.controls.reader.read=async()=>({status:'present',artifact:report,receipt:{contentHash:receiptContentHash,transactionRef:{value:'a'.repeat(64)},writer:w.seller},demosEvidence:{}});
  w.controls.reader.verifyReceipt=async()=> 'valid';
  w.controls.request=async request=>{
