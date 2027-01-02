@@ -992,6 +992,22 @@ A verified `seller_stopped` answer (class `suspended`) durably records `state.pr
 | any other signed 4xx (not 408 or 429) with an `error` code | `definite` |
 | a TLS failure before the request left | `not-sent` |
 
+## Buyer price talks
+
+A price talk lets a buyer and a seller agree on a price inside the Listing's
+price band before payment. It needs a Listing with a price band and an
+installed relay. The wire format matches the node's message format.
+
+Price talks are switched off in this version (`BUYER_TALKS` is `false`, and the
+installed relay list is empty). Fixed-price purchases still work as before.
+
+When you run `scripts/testnet-buy.mjs talk`, it stops before opening the wallet
+and prints:
+
+`Price talks are switched off in this version. A fixed price can still be bought. Nothing was started.`
+
+At a terminal, `scripts/testnet-buy.mjs talk` takes `--seller-enrollment-file <absolute file>`, the same owner-approved file as `buy`. The chosen seller must be in it.
+
 ## Factory integration
 
 Supply application inputs through host, including a synchronous operations-store factory; the package ships one, with the approval challenges and a local account (see Shipped host adapters). On a fresh database, apply the schema, construct the purchase store first, then prepare all statements (reads as well as writes). Existing databases need application-owned migrations preserving the schema constraints. Use the same connection for operation and coordinate writes.

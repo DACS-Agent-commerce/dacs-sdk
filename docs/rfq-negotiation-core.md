@@ -72,7 +72,7 @@ Each body holds `rfqBodyVersion: "1"` and exactly the fields below.
 | counter | the same price fields | standing proposal number |
 | accept | `acceptedSequence`, the standing proposal number | the same number |
 | reject | `reason` from `price`, `quantity`, `listing-terms`, `unspecified` | standing proposal number |
-| abort | `reason` from `withdrawn`, `timeout`, `channel-failure`, `invalid-message`, `unspecified` | omitted |
+| abort | `reason` from `withdrawn`, `timeout`, `channel-failure`, `invalid-message`, `unspecified` | last peer turn when answering it, otherwise omitted |
 
 The amount is a positive decimal string with at most 18 integer and nine
 fractional digits, no redundant leading zeros and no trailing fractional zeros.
@@ -92,8 +92,8 @@ private transcript below; a negotiation doesn't use them.
 `advanceRfqSession()` takes the state, the received bytes, the receipt time on
 this side's own clock and the messages this side has already saved. It reads the
 message with the two members of the session. Each main claim holds its own key,
-so claim and key always come from one checked source. Then it checks in this
-order, and the first check that fails decides:
+so claim and key always come from one checked source. For local requests and
+received messages, these rules distinguish refusal from a counted peer turn.
 
 1. A message that was saved before returns `repeated: true` and changes nothing,
    also after the end.
@@ -107,15 +107,24 @@ order, and the first check that fails decides:
    accept. It uses no turn.
 7. After an accept: `talk_accepted`. Another member's turn: `turn_not_yours`.
 8. The first message is an `offer` and no later one is: `turn_type`.
-9. A supplied `refs.repliesTo` must name the standing proposal (`turn_reply`).
+9. A local reply must name its target in `refs.repliesTo` (`turn_reply`).
 10. An offer or counter stays inside the inclusive, half-up Listing band:
     `price_range`. The acceptance must name the standing proposal by sequence
     (`price_mismatch`), even when two proposals have the same price.
 
-Only offers and counters use a turn. At `maxTurns` the last proposal stays open
-for acceptance, rejection or abort. A further valid proposal from the peer
+A valid offer or counter uses a turn. A received counter with a missing or
+wrong reply target uses a turn and clears the standing proposal. A received
+accept that misses the target uses a turn and increments `failedAccepts`
+without changing the expected sender. An exact accept requires both
+`acceptedSequence` and `refs.repliesTo` to name the standing proposal.
+
+A verified invalid peer turn can end the talk with outcome `wrong`. An invalid
+peer turn is one whose message or reply breaks the protocol rules. The
+lifecycle keeps it in `wrongMessage` and preserves any matching delivery
+proof. A duplicate cannot cause another stop. At `maxTurns` the last standing
+proposal stays open for acceptance, rejection or abort. A further counted turn
 increments `turnCount` to `maxTurns + 1` and ends the talk as `max-turns`
-without a standing proposal or agreed terms. An accept
+without a standing proposal or agreed terms. An exact accept
 fills `agreed` with the standing price and the number and hash of the accept. It signs
 and sends nothing, and the time limit runs again from there.
 
@@ -166,10 +175,10 @@ and a summary to show. Its second argument is `{ jobId, resumed }`. `resumed` is
 `true` when `resumeOutbox()` shows a draft that was saved earlier, for example
 before a restart. The price rules may have changed since then, so the signer must
 ask them again and throw if they no longer allow this message. Then nothing is
-signed or sent, and the draft waits until it is asked for again or replaced.
-The lifecycle checks the full proposal against the
-Listing before extracting its price. It checks the local message form before
-signing and verifies the signature against this side's own key.
+signed or sent, and the draft waits until it is asked for again or replaced. The
+lifecycle checks the full proposal against the Listing before extracting its
+price. It checks the local message form before signing and verifies the signature
+against this side's own key.
 Once all proposal turns are used, a local counter is refused with `negotiation.turn_last`. The record
 holds every accepted message as its exact bytes with its number and hash.
 
@@ -186,8 +195,8 @@ A message of this side goes through these steps, each saved before the next:
 3. Once its receipt is confirmed, a proposal counts and every message enters
    the transcript. An answer that names the message confirms it too. If the
    other side refuses it, it uses no turn, its number stays used, and the talk
-   goes on. Only the seller's own abort is different: it ends the seller's talk
-   even if the buyer refuses it.
+   goes on. An explicit refusal of the seller's own abort ends the seller's
+   talk. Its outbox still records the refusal.
 
 While a message waits for its receipt, nothing else is signed except an abort;
 other requests get `negotiation.turn_not_yours`. The next number is one above the
@@ -196,7 +205,15 @@ number plus 100, so a message that crosses it has a lower number and is still
 saved. If no number is left, nothing is sent, the result carries a sentence
 without a code, and the talk ends by its time.
 
-The time limit needs no message. `open()` for a saved talk, `getStatus()`,
+When the host supplies durable submission times, it replays delivery proofs
+with `applySavedProof()` after opening and before resuming the outbox. The
+receipt must identify the pending packet and fall inside its delivery window.
+A saved legacy talk with implicit replies (an older record without explicit
+`refs.repliesTo` links) permits only stopping or expiry. An archived talk (a
+completed older record kept for expiry checks) permits expiry only. See
+`src/negotiate/rfqLifecycleRecord.ts` for the record schema.
+
+The time limit needs no message. An ordinary reopen, `getStatus()`,
 `receive()`, `resumeOutbox()` and every request end and save a talk whose time is over before they do anything
 else. The SDK starts no timer. To end idle talks, have the host call
 `sweepOverdueRfqTalks(storeOptions, nowMs)` for each local filesystem store.
@@ -204,7 +221,7 @@ Run it at startup and periodically. It returns the number of endings it saved (`
 (`unreadable`). It skips damaged records and can run again after an interruption.
 
 Each side uses its own clock. For an incoming turn, the time starts when the
-message is saved. For an outgoing turn, it starts when the message is queued
+message is saved. For an outgoing turn it starts at first submission when known, otherwise at the later of queue time and the previous wait,
 and restarts when receipt is confirmed. An answer that the buyer's side
 finds up to 30 seconds after the limit is on time, so that the host can read once
 more at the limit. The time of a step is never earlier than the last saved time:
@@ -278,7 +295,11 @@ Agreement. `startAgreement()` works it out from the saved talk and
 `generatedAt`, and signs it only if its content hash is
 `approvedAgreementHash`. Otherwise the result is
 `negotiation.agreement_not_approved` and the signer isn't called. No message,
-repeat or restart makes this signature.
+repeat or restart makes this signature. The buyer checks the proposal size
+before signing and checks the signed packet including its identifier. For a
+variable-width signature the buyer first saves `proposalPending`. If its
+outcome is unknown, the buyer waits. A saved proposal failure prevents another
+signature and send.
 
 The seller uses the same factory with `role: "seller"`, its own store, its own
 signers and `mayCosign(agreed)`, the seller's own decision to sign at the agreed
@@ -297,11 +318,12 @@ price. For the buyer's Agreement proposal the client goes in this order:
    nothing is signed or sent. The result is `indeterminate` with the code
    `negotiation.seller_deciding`. To ask again, pass the saved
    `record.agreementProposal.packet` to `receive()`. The first arrival time
-   stays the same. To decline, call `sendAbort()`. A buyer that has signed refuses
-   the abort, but the seller's talk is over and its side signs no Agreement for
-   it any more, also after a restart. The buyer learns this from the answer to its
-   proposal when it calls `resumeOutbox()`.
-5. It signs, checks both signatures, saves its contribution and sends it.
+   stays the same. To decline, call `sendAbort()`. An authenticated seller
+   abort can end the buyer's wait for a second signature. It cannot undo
+   an Agreement that already carries both signatures.
+5. It signs, checks both signatures and rechecks the saved state and clock.
+   The seller saves its contribution in the outbox with zero attempts. The
+   host must confirm closure and binding before releasing that response.
 
 `rejected` ends the purchase for the buyer, so `receive()` gives it only for a
 proven refusal: other terms, a signature that was checked and is wrong, an ended
@@ -314,8 +336,9 @@ A negotiation has one Agreement: another proposal gets
 `negotiation.talk_accepted`. Each side reads the talk and its time again after
 its signature. If the talk has ended meanwhile, the signature is neither saved
 nor sent. Once it is saved, neither an abort nor the time limit ends the talk.
-With both signatures saved, a refused packet ends nothing either: it stays
-`indeterminate`, and `resumeOutbox()` asks again. The seller's signature also
+With both signatures saved, a refused packet cannot end the Agreement.
+A peer abort received while the buyer has only its own contribution ends
+the wait, preserving the signed proposal. The seller's signature also
 confirms the buyer's proposal, which is then not sent again.
 
 `generatedAt` comes from the buyer's clock. The buyer's side makes it at or after
@@ -324,7 +347,7 @@ clock, so the seller's side takes a `generatedAt` up to 10 minutes before that
 time. Each side also needs it within 10 minutes of its own clock. The seller's
 side compares it with `arrivedAt`, so a person may take longer to decide. The seller's yes comes too late when the Listing has run
 out, when the time for the delivery that counts from `generatedAt` is over, or
-when the time limit of the talk since the accept is over. The proposal then gets
+when the review window from first arrival is over. The proposal then gets
 `negotiation.turn_late` with the reason, before and after the seller's decision
 and once more after the signature.
 
@@ -335,21 +358,22 @@ Each step or sweep checks whether the buyer's wait for the seller's signature is
 | The seller's signature arrives before the buyer's wait is over | `agreement.finalized` |
 | The seller is still deciding | the proposal stays `indeterminate`, and `resumeOutbox()` asks again |
 | The seller refuses, or says yes too late | `failure` of class `transport` with the delivery refusal sentence, if the transport returns the seller's `rejected` as `rejected` |
-| No answer, or a refusal that doesn't arrive | `failure` of class `timeout`, once the time limit since the accept and the 30 seconds of the last read are over |
+| A verified seller abort before the second signature | `failure` of class `aborted`, retaining the signed proposal |
+| No answer, or a refusal that doesn't arrive | `failure` of class `timeout` after the proposal wait and the 30 seconds of the last read |
 
-Each side counts this time limit from the time at which it saved the accept
-itself. A seller that saved it more than 30 seconds after the buyer can still
+The buyer counts from queueing the proposal. The seller counts from its
+first arrival. A seller that received it more than 30 seconds later can still
 sign in time by its own record while the buyer's wait is already over. The
 seller's record then holds `agreement.finalized` and the buyer's a `failure` of
 class `timeout`.
 
-With a `failure`, the talk stays `accepted` and the buyer's signature stays in the
+When this wait times out, the talk stays `accepted` and the buyer's signature stays in the
 record, because the seller may hold it. Nothing is sent any more, and a later
 signature of the seller gets `negotiation.turn_late`. The buyer can open a
 negotiation for a new job at any time.
 
-Both roles end with the same finalized Agreement; the buyer-side orchestrator
-then passes it and the exact accepted checkpoint to `commitRfqAgreement()`.
+When both roles hold the same finalized Agreement, the buyer-side orchestrator
+passes it and the exact accepted checkpoint to `commitRfqAgreement()`.
 
 For a single-host production process, create the role-local authenticated
 filesystem store before constructing the lifecycle client:
@@ -438,12 +462,12 @@ const committed = await commitRfqAgreement(
 
 `prepareRfqTranscript()` re-verifies the complete ordered private message set,
 member turns, proposal bounds, exact acceptance and final-message hook against
-the accepted session and signed Agreement. Supply one message per proposal
+the accepted session and signed Agreement. Supply every counted turn, including failed accepts,
 and the final acceptance. Each proposal body contains just `rfqBodyVersion`
 and `price`. The verifier receives the complete signed message, the same fields
 without `signature`, and their CH-8 hash. This includes
 `canonicalChannelMessageVersion: "1"`, any empty `refs` and signed extensions.
-A supplied reply number must identify the preceding proposal.
+Replay checks each signed reply against its target and reconstructs the standing price.
 
 `planRfqTranscriptDisclosure()` repeats verification and applies the Listing policy and permits encrypted publication only when
 every member's injected consent verifier returns `pass`. The default `none`

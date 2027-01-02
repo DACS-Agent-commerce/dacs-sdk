@@ -188,7 +188,7 @@ A signed transaction names a block of its network, its reference block. No reque
 
 ### Steps for the operator
 
-`scripts/rig/testnet-buy.mjs` takes the profile, its SHA-256 and then the ordinary arguments of `scripts/testnet-buy.mjs`. It runs `buy` and `readback` inside `withRigProfile`. Before the driver starts it checks that the selected profile has the named hash, that the file still holds that profile, that `--rpc` is one of its RPC origins and, for `buy`, that `seller.json` names a profile file with the same content. A refusal here exits with code 2 and creates, asks, signs and sends nothing. The driver checks the seller's profile again directly before it starts the seller.
+`scripts/rig/testnet-buy.mjs` takes the profile, its SHA-256 and then the ordinary arguments of `scripts/testnet-buy.mjs`. It runs `buy` and `readback` inside `withRigProfile`. Before the driver starts it checks that the selected profile has the named hash, that the file still holds that profile, that `--rpc` is one of its RPC origins and, for `buy`, that `seller.json` names a profile file with the same content. A refusal here exits with code 2 and creates, asks, signs and sends nothing. The driver checks the seller's profile again directly before it starts the seller. `talk` and `limits` run inside the same scope and take their addresses from the client config file: each must be listed in the profile for its own use, and `trustedNode` must name the profile's chain and its attestation key. Price talks stay switched off in this version.
 
 Run every command from the repository root, in one terminal. Use a wallet that holds only coins of this private network.
 

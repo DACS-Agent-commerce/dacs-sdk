@@ -299,7 +299,7 @@ with both features. Keep the pins and test results private. Stop at any failed c
    node's start time. Use a separate machine with enough disk space, a synchronized
    clock, direct DNS, a TLS certificate and Docker Compose. Obtain the approved
    testnet release, pinned image, network files, hashes, chain ID and peers.
-   Give the relay a fresh identity. Never enroll it as a validator or give it stake.
+   Give the relay a fresh identity.
 2. In a separate node checkout copy `.env.example` to `.env` with mode 0600. Set a
    fresh database password, leave Compose profiles off and set the following values.
 
@@ -349,8 +349,7 @@ with both features. Keep the pins and test results private. Stop at any failed c
 6. Wait for `ready: true`, connected peers and an advancing height caught up with
    the trusted node. Record the fresh bare public key. At the independent trusted
    RPC root require `getNetworkInfo` to show the expected chain and matching fork
-   heights, an inactive `l2psGate` and a readable `l2psSettlement`. For the relay
-   key require `getValidatorInfo` to return `null` and `getStakedAmount` to return `"0"`.
+   heights, an inactive `l2psGate` and a readable `l2psSettlement`.
 7. Run `./scripts/l2ps-create-subnet.sh dacs-p2-testnet --container demos-node_p2relay --rpc http://127.0.0.1:54550`.
    It writes the subnet files and restarts the node. Leave the keys there. Recheck
    health, identity and sync. Confirm port 3106 in the messaging logs. Locally POST
@@ -379,10 +378,10 @@ with both features. Keep the pins and test results private. Stop at any failed c
 9. Verify the sole published RPC port again. From outside the permitted network
    require `dacs-seller relay-check --data-dir /var/lib/dacs-seller` to pass,
    including the signed hello and explicit refusal on 54550 at every address.
-   A timeout is inconclusive. The result covers one outside view at one time and
-   cannot predict later stake. Repeat after any restart or deployment change.
+   A timeout is inconclusive. The result covers one outside view at one time.
+   Repeat after any restart or deployment change.
    Before any talk, save the results of a private relay trial without a wallet
-   or payment. Verify the approved node passes, a validator, wrong key and stopped
+   or payment. Verify the approved node passes, a wrong key and stopped
    relay are refused, and stopping the relay closes an open connection. Then have
    a second operator verify a test talk across machines with matching pins and
    both signed openings. Compare the original node's start time.
@@ -576,6 +575,9 @@ const capabilities = ({ lease, journal, deliveryJournal, artifactAnchor, walletS
   now,                   // optional () -> epoch milliseconds; default Date.now
   newOrdersUntil,        // last order time in epoch milliseconds, required with createSellerWalletSession
                          // For DEM, the host caps it at the deployment record end minus the order deadline and 26 hours.
+  // negotiation: optional, leave it out. The private price talk settings (see "Private price talk settings and recovery").
+  //   This kit has no installed relay, so talks are off and the group is refused. negotiationNode, negotiationApprover
+  //   and negotiationPorts are optional too, and are used only together with negotiation.
   observeDemosTransfer, // optional compatibility option; native intake uses nativePaymentEvidence's observer
   afterPaymentObservation, // optional async ({ jobId, txHash, observation }), default none: a payment claim waits
                          // for it after its transfer observation and before its settlement claim; one that
@@ -2587,6 +2589,52 @@ A Listing never takes the room kept for open orders (see [Room in the wallet jou
 for the Listing and a resend of it beside theirs, the command refuses `seller_wallet_journal_full` before it asks for approval of the
 CREATE; nothing of the CREATE is signed or sent, so run it again once there is room. It refuses `seller_not_ready` when the open
 orders stored in the data directory cannot be read; `doctor` names the cause.
+
+### Price range in seller.json
+
+Price talks are switched off in this version. A talk needs a relay from the
+installed list (`installedRelays`), which is empty. Fixed-price Listings do not
+use a relay. The wire format matches the node's message format.
+
+In `seller.json`, a negotiable Listing replaces `listing.priceDem` with
+`listing.band`. Do not set both. `listing.deadlineSecAfterCommit` is required
+as a positive whole number.
+
+```json
+{
+  "listing": {
+    "listingId": "text",
+    "displayName": "Seller",
+    "title": "A report",
+    "description": "Report text",
+    "category": "test.text",
+    "tags": ["text"],
+    "band": {
+      "bandCenter": { "amount": "2.5", "currency": "DEM" },
+      "minPct": 20,
+      "maxPct": 10,
+      "maxTurns": 4,
+      "timeoutSec": 300,
+      "rfqInitiator": "buyer"
+    },
+    "deadlineSecAfterCommit": 21600
+  }
+}
+```
+
+The `band` fields match `packages/dacs-seller/src/cli/config.mjs` and
+`packages/dacs-seller/test/helpers/range-listing.mjs`:
+
+- `bandCenter` (required): `{ "amount": "<DEM string>", "currency": "DEM" }`.
+  `amount` uses up to 18 whole digits and no trailing zeros after the decimal
+  point.
+- `minPct` and `maxPct` (required): percentages below and above `bandCenter`.
+  Each number must keep its exact decimal value in JSON. With `2.5`, `20` and
+  `10`, the inclusive band runs from `2` to `2.8` DEM (rounded half-up at the
+  center's precision).
+- `maxTurns` (required): whole number from `2` to `4`.
+- `timeoutSec` (optional, default `600`): whole number from `60` to `14400`.
+- `rfqInitiator` (optional, default `"buyer"`): only `"buyer"` is accepted.
 
 ### Private price talk settings and recovery
 

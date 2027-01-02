@@ -33,7 +33,7 @@ agent-commerce-demo  the worked example (consumes dacs-sdk)
 
 ## MVP scope (v0.1)
 
-Self-declared identity (+ one verified claim) · fixed-price negotiation · **x402**, **direct ERC-20**, provider-injected **AP2 safety-core**, and provider-injected **Solana SPL safety-core** settlement · one delivery type · attestation bundle + reputation. AP2 also has an optional provider-test reference integration that is never enabled implicitly. Cross-chain settlement, bundled live Solana wallet/RPC integration, and dispute execution (DACS-X) remain deferred. A complete live RFQ/L2PS phase handler remains deferred. Transport-neutral sealed-envelope and RFQ policy cores are available separately.
+Self-declared identity (+ one verified claim) · fixed-price negotiation · **x402**, **direct ERC-20**, provider-injected **AP2 safety-core**, and provider-injected **Solana SPL safety-core** settlement · one delivery type · attestation bundle + reputation. AP2 also has an optional provider-test reference integration that is never enabled implicitly. Cross-chain settlement, bundled live Solana wallet/RPC integration, and dispute execution (DACS-X) remain deferred. A complete live RFQ/L2PS phase handler remains deferred. Price talks are switched off in this release (`BUYER_TALKS` is `false`, the installed relay list is empty, and the wire format matches the node's message format). Transport-neutral sealed-envelope and RFQ policy cores are available separately.
 
 ## What's implemented
 
@@ -142,7 +142,8 @@ role-separated replay-safe transport outboxes, detached buyer/seller
 co-signatures, finalized SR-2 commitment, complete private-transcript
 reverification, and fail-closed Listing disclosure policy. It does not invent
 the still-undefined Demos signature or encrypted transcript wires and is not yet
-a complete live Demos L2PS phase handler; see the
+a complete live Demos L2PS phase handler (no price talk has run over a live
+node; the wire format matches the node's message format); see the
 [RFQ negotiation core guide](./docs/rfq-negotiation-core.md) for that boundary
 and the upstream signature-format dependency.
 
