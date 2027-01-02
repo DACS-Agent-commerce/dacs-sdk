@@ -9,13 +9,15 @@
 // continuation needs (its TP-1 phases and deliverable, validity window and
 // deadline) is read from the Listing itself, never from a host's statement of
 // it, and the Agreement's terms are checked against it by the SDK's own
-// DACS-3 §8.5.2 verifier (validateFixedPriceAgreementBinding). The three are
+// DACS-3 §8.5.2 verifier for the selected pattern. The three are
 // external DACS documents (CORE CF-5): each is given as its exact received
 // bytes, admitted here, or as a value the wire's own admission returned
 // (admitWireArtifact, or part of an admitted request or response body). The
-// result commitFixedPriceAgreement returned, the copy a seller sends its
+// result of either commitment gate, the copy a seller sends its
 // buyer, or one read again after a restart are checked the same way, from
 // bytes. Nothing marks a value as verified, so there is nothing to forge.
+import { TP1_COMMIT_PHASE } from "./listingProfile.js";
+export { TP1_COMMIT_PHASE } from "./listingProfile.js";
 import { types } from "node:util";
 
 import { ARTIFACT_SEPARATORS } from "../artifacts/registry.js";
@@ -27,13 +29,17 @@ import { contentHash } from "../canonical/hash.js";
 import { DacsError } from "../errors.js";
 import { canonicalDemosAgentPublicKey } from "../identity/demos.js";
 import { carriesClaim, sameCanonicalClaimIdentity } from "../identity/claimReference.js";
-import { validateFixedPriceAgreementBinding, type AnchoredFinalityCommitment } from "../negotiate/commitment.js";
+import { validateFixedPriceAgreementBinding, validateRfqAgreementBinding, type AnchoredFinalityCommitment } from "../negotiate/commitment.js";
+import { fallbackPermission } from "./rfqSelection.js";
+import { validateRfqProposal } from "../negotiate/rfq.js";
+import { isRfqAmount } from "../negotiate/rfqAmount.js";
+import { amountOs, classifyPurchase } from "./negotiatedListing.js";
 import { isCanonicalJobId } from "../negotiate/jobId.js";
 import { assertTp1Binding, type Tp1Binding } from "./profile.js";
 import { DACS_SELLER_HTTP_LIMITS } from "./routes.js";
 import {
   readOrderJson, cloneJson, fail, hasKeys, isAdmittedValue, isClaim, isHash, isListingPin, isRecord, isUint, ownedArtifact, ownedBytes,
-  sameCanonical, verifyEd25519, type JsonRecord, type ListingPin,
+  ownedOrNothing, sameCanonical, verifyEd25519, type JsonRecord, type ListingPin,
 } from "./validate.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
 
@@ -59,9 +65,6 @@ function admittedInput(value: unknown, code: string): unknown {
   }
   return isAdmittedValue(value) ? value : fail(code, 500, "ARTIFACT-NOT-ADMITTED");
 }
-
-/** DACS-3 §8.5.2 check 9: the only commit phase TP-1 continues, and the Agreement type it requires. */
-export const TP1_COMMIT_PHASE = "commit-payee-bound-agreement";
 
 /** CORE §B.7 `dacs-finality-commitment:v1:` (src/negotiate/commitment.ts FINALITY_COMMITMENT_SEPARATOR; test/wire/continuation.test.ts pins it). */
 export const FINALITY_COMMITMENT_DOMAIN = "dacs-finality-commitment:v1:";
@@ -96,6 +99,8 @@ export interface CommitmentScope {
   binding: Tp1Binding;
   /** The job, Agreement hash and buyer from the authenticated request, never derived from the record. */
   request: { jobId: string; agreementHash: string; buyer: string };
+  /** From the authenticated seller response, separate from the page projection. */
+  sellerReceipt?: { agreementHash: string; reservedMaximumOs: string };
 }
 
 const ANCHORED = ["record", "nativeAddress", "anchorTxRef", "anchorReceipt"];
@@ -110,6 +115,7 @@ const listingInvalid = (): never => fail("continuation_listing_invalid", 500);
 
 /** The Listing facts a continuation is checked against (the SDK gate's AgreementBinding and Listing validity). */
 interface CommittedListing {
+  pattern: "fixed-price" | "rfq";
   /** The admitted Listing itself, for the SDK's DACS-3 §8.5.2 verifier. */
   listing: Listing;
   notBefore: number;
@@ -163,8 +169,7 @@ function assertListingSignature(listing: Listing): void {
  * by the Agreement both parties signed and the record the seller signed over
  * that hash, and its own signature is verified (assertListingSignature). Its
  * seller must be `seller`. Its pipeline must select one
- * fixed-price commitment, as the SDK gate's does: exactly one negotiate phase,
- * `negotiate-fixed-price`, directly followed by the only commit phase. That
+ * commitment: exactly one matching negotiate phase directly followed by the only commit phase. That
  * phase selects the Agreement type before any signature is read (DACS-3
  * §8.5.2 check 9, CA-5, CA-7): TP-1 continues only `commit-payee-bound-agreement`
  * (`continuation_phase_unsupported` otherwise). Its other phases must be
@@ -174,7 +179,7 @@ function assertListingSignature(listing: Listing): void {
  * order with no additional phases (detail `PIPELINE`). That delivery
  * validates a `storage-program` deliverable (DACS-4 §9.6.1 step 1), so the
  * Listing's DeliverableSpec must be one (`continuation_listing_invalid`,
- * detail `DELIVERABLE-KIND`); its pricing must be fixed, in DEM (detail
+ * detail `DELIVERABLE-KIND`); its pricing must be in DEM (detail
  * `TP1-PRICING`). It must carry a positive `deadlineSecAfterCommit` and not
  * be auto-accept, as the gate requires. Anything else is
  * `continuation_listing_invalid`.
@@ -187,6 +192,15 @@ function committedListing(value: unknown, scope: CommitmentScope): CommittedList
   if (!sameCanonicalClaimIdentity(listing.seller.identity.presentedBy, scope.seller)) listingInvalid();
   assertListingSignature(listing);
   const kinds = listing.pipeline.map((phase) => phase.kind as string);
+  if (listing.pricing.kind === "negotiable" && kinds[0] === "negotiate-rfq") {
+    if (kinds.length !== 4 || kinds[1] !== TP1_COMMIT_PHASE || kinds[2] !== TP1_PAY_PHASE ||
+        kinds[3] !== TP1_DELIVERY_PHASE) fail("continuation_phase_unsupported", 500);
+    const selection = classifyPurchase({ disposition: "verified", listing, pin });
+    if ("ok" in selection || selection.kind !== "rfq") return listingInvalid();
+    const { notBefore, notAfter } = listing.validity;
+    if (!isUint(notBefore) || (notAfter !== undefined && !isUint(notAfter))) listingInvalid();
+    return { pattern: "rfq", listing, notBefore, notAfter, deadlineMs: listing.terms.deadlineSecAfterCommit! * 1000 };
+  }
   const negotiate = kinds.flatMap((kind, i) => (kind.startsWith("negotiate-") ? [i] : []));
   const commits = kinds.flatMap((kind, i) => (kind.startsWith("commit-") ? [i] : []));
   if (negotiate.length !== 1 || kinds[negotiate[0]!] !== "negotiate-fixed-price" || commits.length !== 1 || commits[0] !== negotiate[0]! + 1 ||
@@ -201,14 +215,14 @@ function committedListing(value: unknown, scope: CommitmentScope): CommittedList
   if (!isUint(seconds) || seconds <= 0 || !Number.isSafeInteger(seconds * 1000) || listing.terms.acceptanceModel === "auto-accept") listingInvalid();
   const { notBefore, notAfter } = listing.validity;
   if (!isUint(notBefore) || (notAfter !== undefined && !isUint(notAfter))) listingInvalid();
-  return { listing, notBefore, notAfter, deadlineMs: (seconds as number) * 1000 };
+  return { pattern: "fixed-price", listing, notBefore, notAfter, deadlineMs: (seconds as number) * 1000 };
 }
 
 /**
  * DACS-3 §8.5.2 checks 1-9 for the committed Agreement against the pinned
  * Listing, at the receipt time: the SDK's own post-finality verifier
- * (validateFixedPriceAgreementBinding, the one seller payment intake runs).
- * It checks currency, the exact listed price, a recognized pricing kind, the
+ * for the pattern selected by the Listing.
+ * It checks currency, the fixed price or negotiated band, the pricing kind, the
  * rail as a complete `acceptedRails` reference bound by the pay phase, the
  * deliverable's type, hash and schemaUrl, the pattern, the Agreement type
  * the commit phase selects, the parties against the Listing seller, and
@@ -221,7 +235,8 @@ function committedListing(value: unknown, scope: CommitmentScope): CommittedList
 function assertListingTerms(agreement: JsonRecord, listing: Listing, committedAt: number): void {
   const pin = { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing as unknown as JsonRecord) };
   try {
-    validateFixedPriceAgreementBinding({
+    const validate = listing.pricing.kind === "negotiable" ? validateRfqAgreementBinding : validateFixedPriceAgreementBinding;
+    validate({
       agreement: cloneJson(agreement) as unknown as AgreementArtifact, verifiedListing: { disposition: "verified", listing: cloneJson(listing), pin }, committedAt,
     });
   } catch (error) {
@@ -230,10 +245,20 @@ function assertListingTerms(agreement: JsonRecord, listing: Listing, committedAt
   }
 }
 
+function sellerPayee(claim: unknown): string {
+  const key = canonicalDemosAgentPublicKey(claim);
+  return key === null ? agreementInvalid() : "0x" + Buffer.from(key).toString("hex");
+}
+
+function payablePrice(price: unknown): boolean {
+  return hasKeys(price, ["amount", "currency"]) && price.currency === "DEM" &&
+    isRfqAmount(price.amount) && amountOs(price.amount) !== undefined;
+}
+
 /**
  * CA-7: the Agreement the record commits is one both parties signed. The
  * Listing's `commit-payee-bound-agreement` phase (checked first) requires an exact DACS-3
- * §8.5 PayeeBoundAgreementDocument, here derived from fixed price, carrying
+ * §8.5 PayeeBoundAgreementDocument carrying
  * that one discriminator (detail `DISCRIMINATOR` for another beside it); a plain or
  * identity-bound document is the off-diagonal pairing and is refused. TP-1 has no
  * `pay-alternative` phase, so `terms.priorPaymentDispositionRef` is refused (detail
@@ -248,7 +273,7 @@ function assertListingTerms(agreement: JsonRecord, listing: Listing, committedAt
  */
 function assertCommittedAgreement(value: unknown, record: JsonRecord): { agreement: JsonRecord; generatedAt: unknown; deadline: unknown } {
   const agreement = ownedArtifact(admittedInput(value, "continuation_agreement_invalid"), "continuation_agreement_invalid", 500) as JsonRecord;
-  if (!isPayeeBoundAgreementDocument(agreement) || agreement.derivedFromPattern !== "fixed-price") agreementInvalid();
+  if (!isPayeeBoundAgreementDocument(agreement) || agreement.derivedFromPattern !== record.pattern) agreementInvalid();
   // DACS-3 §8.5: exactly one supported discriminator; the validator rules out only the plain one. §8.5.2 check 10:
   // no `priorPaymentDispositionRef` unless the Listing has a `pay-alternative` phase, and TP-1 has none.
   if (OTHER_DISCRIMINATORS.some((name) => name in agreement)) fail("continuation_agreement_invalid", 500, "DISCRIMINATOR");
@@ -260,6 +285,17 @@ function assertCommittedAgreement(value: unknown, record: JsonRecord): { agreeme
   const recordParties = record.parties as unknown[];
   if (!sameCanonicalClaimIdentity(claims[0], recordParties[0]) || !sameCanonicalClaimIdentity(claims[1], recordParties[1])) agreementInvalid();
   const signatures = agreement.signatures as JsonRecord[];
+  if (record.pattern === "rfq") {
+    const terms = agreement.terms as JsonRecord;
+    const channel = agreement.derivedFromChannel;
+    if (parties.length !== 2 || parties[0]?.role !== "buyer" || parties[1]?.role !== "seller" ||
+        signatures.length !== 2 || signatures.some((s, i) => s.party !== claims[i]) ||
+        !hasKeys(channel, ["subnet", "lastMessageHash"]) || !isHash(channel.subnet) || !isHash(channel.lastMessageHash) ||
+        !hasKeys(terms, ["deliverable", "price", "rail", "deadline", "payoutBindings"]) ||
+        !sameCanonical(terms.rail, { railId: "demos-native:DEM", railVersion: 1 }) ||
+        !sameCanonical(terms.payoutBindings, [{ railId: "demos-native:DEM", phaseIndex: 2, payeeAddress: sellerPayee(claims[1]) }]) ||
+        !payablePrice(terms.price)) agreementInvalid();
+  }
   for (const claim of claims as string[]) {
     const found = signatures.filter((s) => sameCanonicalClaimIdentity(s.party, claim));
     const key = canonicalDemosAgentPublicKey(claim);
@@ -279,7 +315,7 @@ function assertCommittedAgreement(value: unknown, record: JsonRecord): { agreeme
  * bytes, or a value the wire admitted; anything else, or bytes admission
  * refuses, is the code below with the admission's detail.
  * Accepted: exactly the anchored members, or a finality result as
- * commitFixedPriceAgreement returns it, whose stated address, Agreement hash
+ * either commitment gate returns it, whose stated address, Agreement hash
  * and time must equal what the evidence gives. A legacy record, a receipt that
  * is not a CORE §5.1 AnchorReceipt or a transaction reference that is not a
  * ChainTxRef, a pending or unestablished receipt, a record for another job,
@@ -302,6 +338,33 @@ function assertCommittedAgreement(value: unknown, record: JsonRecord): { agreeme
  * match the approved TP-1 chain; no request identity is inferred from evidence.
  */
 export async function commitmentReceiptTime(value: unknown, agreement: unknown, listing: unknown, reader: unknown, scope: CommitmentScope): Promise<number> {
+  return verifyCommitment(value, listing, reader, scope, { agreement });
+}
+
+/** Only the server holding an authenticated five-field adoption uses this path. */
+export function projectedCommitmentReceiptTime(value: unknown, projection: unknown, listing: unknown, reader: unknown, scope: CommitmentScope): Promise<number> {
+  return verifyCommitment(value, listing, reader, scope, { projection });
+}
+
+function projectedTerms(value: unknown, record: JsonRecord, terms: CommittedListing, seller: string) {
+  const saved = ownedArtifact(value, "continuation_agreement_invalid", 500);
+  const { pricing } = terms.listing;
+  if (pricing.kind !== "negotiable" || !hasKeys(saved, ["jobId", "agreementHash", "price", "payee", "deadline"]) ||
+      saved.jobId !== record.jobId || saved.agreementHash !== record.agreementHash || saved.payee !== sellerPayee(seller) ||
+      !isUint(saved.deadline) || !payablePrice(saved.price)) return agreementInvalid();
+  if (record.pattern === "fixed-price" && !sameCanonical(saved.price, pricing.bandCenter)) return agreementInvalid();
+  try {
+    validateRfqProposal({ rfqProposalVersion: "1", price: saved.price }, pricing);
+  } catch (error) {
+    return fail("continuation_agreement_invalid", 500, "LISTING-TERMS", error);
+  }
+  const generatedAt = saved.deadline - terms.deadlineMs;
+  if (generatedAt < terms.notBefore) return agreementInvalid();
+  return { agreement: undefined, generatedAt, deadline: saved.deadline };
+}
+
+async function verifyCommitment(value: unknown, listing: unknown, reader: unknown, scope: CommitmentScope,
+  source: { agreement: unknown } | { projection: unknown }): Promise<number> {
   if (typeof reader !== "function" || types.isProxy(reader)) fail("commitment_reader_required", 500);
   const binding = scope.binding;
   await assertTp1Binding(binding, binding?.local);
@@ -315,16 +378,22 @@ export async function commitmentReceiptTime(value: unknown, agreement: unknown, 
   const stated = hasKeys(c, RESULT);
   if (!stated && !hasKeys(c, ANCHORED)) invalid();
   const record = c.record as JsonRecord;
-  if (!isReadableFinalityCommitmentRecord(record) || record.pattern !== "fixed-price" || !isUint(record.createdAt) ||
+  const projectedRange = "projection" in source && terms.pattern === "rfq" &&
+    fallbackPermission(terms.listing as unknown as JsonRecord) === true;
+  const sellerReceipt = ownedOrNothing(scope.sellerReceipt);
+  if (projectedRange && (!isRecord(sellerReceipt) || !Object.hasOwn(sellerReceipt, "agreementHash") ||
+      sellerReceipt.agreementHash !== scope.request.agreementHash)) return invalid();
+  if (!isReadableFinalityCommitmentRecord(record) ||
+      (record.pattern !== terms.pattern && !(projectedRange && record.pattern === "fixed-price")) || !isUint(record.createdAt) ||
       !isCanonicalJobId(record.jobId) || !isHash(record.agreementHash) || !isListingPin(record.listingRef) ||
-      !Array.isArray(record.parties) || record.parties.length !== 2) invalid();
+      !Array.isArray(record.parties) || record.parties.length !== 2) return invalid();
   const jobId = record.jobId as string;
   const want = scope.request;
   if (!want || !isCanonicalJobId(want.jobId) || !isHash(want.agreementHash) || !isClaim(want.buyer) ||
       jobId !== want.jobId || record.agreementHash !== want.agreementHash || !sameCanonical(record.listingRef, scope.listingPin) ||
       !sameCanonicalClaimIdentity((record.parties as unknown[])[0], want.buyer) || !sameCanonicalClaimIdentity((record.parties as unknown[])[1], scope.seller)) invalid();
   // TP-1's orchestrator is the seller (G3): only its key signs the job's commitment.
-  const signature = record.signature as JsonRecord;
+  const signature = record.signature;
   if (!hasKeys(signature, ["algorithm", "signer", "value"]) || signature.algorithm !== "ed25519" || !sameCanonicalClaimIdentity(signature.signer, scope.seller) ||
       typeof signature.value !== "string" || !SIGNATURE.test(signature.value) ||
       Buffer.from(signature.value, "base64url").toString("base64url") !== signature.value) invalid();
@@ -332,7 +401,9 @@ export async function commitmentReceiptTime(value: unknown, agreement: unknown, 
   const sellerKey = canonicalDemosAgentPublicKey(scope.seller);
   if (!input.ok || sellerKey === null || !verifyEd25519(input.value.bytes, Buffer.from(signature.value as string, "base64url"), Buffer.from(sellerKey).toString("hex"))) return invalid();
   // CA-6 says who committed; CA-7 that both parties agreed to what was committed.
-  const { agreement: committed, generatedAt, deadline } = assertCommittedAgreement(agreement, record);
+  const { agreement: committed, generatedAt, deadline } = "agreement" in source
+    ? assertCommittedAgreement(source.agreement, record)
+    : projectedTerms(source.projection, record, terms, scope.seller);
   const receipt = c.anchorReceipt as JsonRecord;
   const blockRef = isRecord(receipt) ? receipt.blockRef : undefined;
   const logicalAddress = `dacs3:commit:${jobId}`;
@@ -348,14 +419,18 @@ export async function commitmentReceiptTime(value: unknown, agreement: unknown, 
       c.committedAt !== committedAt || typeof c.resumed !== "boolean")) invalid();
   // The record holds the Agreement's hash, so the Agreement existed before it. No clock is compared with
   // the block's time: the reader below asks the chain whether that block is final.
-  if (!isUint(generatedAt)) invalid();
+  if (!isUint(generatedAt)) return invalid();
+  if (terms.pattern === "rfq" && (record.createdAt < generatedAt || deadline !== generatedAt + terms.deadlineMs ||
+      !sameCanonicalClaimIdentity(receipt.writer, scope.seller) || receipt.transactionRef.kind !== "demos-storage-program" ||
+      c.anchorTxRef.kind !== "storage-program" || c.anchorTxRef.address !== c.nativeAddress ||
+      c.anchorTxRef.writeTxHash !== receipt.transactionRef.value)) invalid();
   // DACS-3 §8.5.2 :659-661: checks 5 and 6 re-evaluated at the receipt time (the gate's validateAuthoritativeTime).
   // The deadline is the Agreement's settle-by time: one committed after it is refused, as seller payment intake refuses it.
   const limit = committedAt + terms.deadlineMs;
   if (committedAt < terms.notBefore || (terms.notAfter !== undefined && terms.notAfter < committedAt) ||
       !isUint(deadline) || !Number.isSafeInteger(limit) || deadline > limit || committedAt > deadline) invalid();
   // DACS-3 §8.5.2 checks 1-9: the terms both parties signed must be the pinned Listing's, by the SDK's own verifier.
-  assertListingTerms(committed, terms.listing, committedAt);
+  if (committed) assertListingTerms(committed, terms.listing, committedAt);
   const anchored: WireAnchoredCommitment = deepFreeze(cloneJson({ record, nativeAddress: c.nativeAddress, anchorTxRef: c.anchorTxRef, anchorReceipt: receipt }));
   const verdict = await (reader as CommitmentReceiptReader)(anchored, Object.freeze({ chainIdentity, substrate: TP1_RECEIPT_SUBSTRATE }));
   if (verdict === "valid") return committedAt;

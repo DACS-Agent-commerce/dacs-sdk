@@ -297,11 +297,11 @@ export interface RequestCheck {
   /**
    * Required on every signed route: the job, Agreement hash and parties the
    * host retained before this request (for an initial proposal, the admitted
-   * draft's hash and parties; for the context route, the exact context-scope
+   * draft's hash and parties; for context and entry, the exact context-scope
    * hash). Each must equal the signed jobId, agreementHash, buyer and seller
    * exactly, before any delegation scope, reservation or return. Omitted or
    * malformed is refused. The proposals, commitments and commitment signature
-   * routes take a WireRetainedStage. Pre-Agreement context takes the four
+   * routes take a WireRetainedStage. Context and entry take the four
    * members plus host-owned `accepted`; every other route takes exactly four.
    */
   retained: WireRetainedAgreement | WireRetainedStage;
@@ -353,12 +353,12 @@ export interface RequestCheck {
    * `continuation_phase_unsupported` (500). It must be TP-1's Listing: one
    * `pay-dem` phase and one `deliver-storage-program` phase
    * (`continuation_phase_unsupported`), a `storage-program` deliverable and
-   * fixed DEM pricing (`continuation_listing_invalid`).
+   * fixed or negotiable DEM pricing matching the negotiation phase (`continuation_listing_invalid`).
    */
   signedListing?: unknown;
   /**
    * Required on every route that starts or commits a purchase (proposals,
-   * commitments, commitment signature, and both pre-Agreement routes through
+   * commitments, commitment signature, and the pre-Agreement routes through
    * `admitPreAgreementRequest`): whether this seller accepts new purchases
    * now, from its own current state (the `ready` it would
    * publish). A buyer's endpoint proof can still say `ready: true` for up to
@@ -367,7 +367,7 @@ export interface RequestCheck {
    * a committed purchase and do not read it. While it is false, the proposals,
    * commitments and commitment signature routes are still admitted when
    * `retained.allocated` is true, or when the journal already holds the
-   * route's operation under this request's binding; the context route when
+   * route's operation under this request's binding; context and entry when
    * `retained.accepted` is true.
    */
   ready?: boolean;
@@ -388,20 +388,20 @@ export interface WireRetainedStage extends WireRetainedAgreement {
 }
 
 const RETAINED_MEMBERS = ["jobId", "agreementHash", "buyer", "seller"];
+const usesContextScope = (path: string): boolean => path === DACS_SELLER_HTTP_PATHS.context || path === DACS_SELLER_HTTP_PATHS.entry;
 
-/** The members the host retains for a route: the stage routes add `allocated`, the context route `accepted`. */
+/** The members the host retains for a route: stage routes add `allocated`, context and entry add `accepted`. */
 function retainedMembers(path: string): string[] {
   if (isStageRoute(path)) return [...RETAINED_MEMBERS, "allocated"];
-  return path === DACS_SELLER_HTTP_PATHS.context ? [...RETAINED_MEMBERS, "accepted"] : RETAINED_MEMBERS;
+  return usesContextScope(path) ? [...RETAINED_MEMBERS, "accepted"] : RETAINED_MEMBERS;
 }
 
 /** The retained record's exact members for a route, each well-formed: anything else is `seller_retained_agreement_required` (500). */
 function assertRetainedShape(path: string, retained: JsonRecord | undefined): asserts retained is JsonRecord {
   const stage = isStageRoute(path);
-  const context = path === DACS_SELLER_HTTP_PATHS.context;
   if (!hasKeys(retained, retainedMembers(path)) || !isCanonicalJobId(retained.jobId) || !isHash(retained.agreementHash) ||
       !isClaim(retained.buyer) || !isClaim(retained.seller) || (stage && typeof retained.allocated !== "boolean") ||
-      (context && typeof retained.accepted !== "boolean")) fail("seller_retained_agreement_required", 500);
+      (usesContextScope(path) && typeof retained.accepted !== "boolean")) fail("seller_retained_agreement_required", 500);
 }
 
 /**
@@ -424,13 +424,13 @@ const PRE_AGREEMENT_CHECK_FIELDS = [...CHECK_FIELDS.filter((field) => !AGREEMENT
  * What `admitPreAgreementRequest` needs: `RequestCheck` without the Agreement
  * evidence (artifacts, commitment, agreement, receipt reader, signed Listing),
  * plus the `route` the host is serving, which must be the request's path. The
- * challenge route takes the four retained members; the context route takes
+ * challenge route takes the four retained members. Context and entry take
  * them plus the host's own `accepted`: whether its admission of this scope may
  * continue while the seller is not ready. `accepted` is never taken from the
  * request, and any other member set is refused.
  */
 export type PreAgreementCheck = Omit<RequestCheck, "artifacts" | "commitment" | "agreement" | "readCommitmentReceipt" | "signedListing" | "retained"> & {
-  route: "contextChallenge" | "context";
+  route: "contextChallenge" | "context" | "entry";
   retained: WireRetainedAgreement & { accepted?: boolean };
 };
 
@@ -442,7 +442,7 @@ export interface AdmittedPreAgreementRequest {
   /** When the admitted delegation expires; `null` on a direct request, which carries none. */
   readonly delegationExpiresAt: number | null;
   /**
-   * Context route only: the reservation in the request journal, made when it is
+   * Context and entry reserve in the request journal when this function is
    * called, after the host's accounting. It re-checks current authority, then
    * the request's expiry, then the delegation's (time counted from the check's
    * start), and resolves as `CheckedWireRequest.reserve` does. Admission itself
@@ -590,7 +590,7 @@ async function requestAdmissionPrefix(envelope: OpenedEnvelope<WireRequestPayloa
   await assertTp1Binding(c.binding, c.local);
   if (typeof envelope !== "object" || envelope === null || openedBinding(opened, envelope) !== c.binding ||
       envelope.payload?.kind !== "request") fail("peer_request_unverified", 500);
-  // A pre-Agreement route issues a nonce no Agreement covers: it is admitted only by admitPreAgreementRequest.
+  // Only pre-Agreement admission checks the retained scope for these routes.
   if (!preAgreement && isPreAgreementRoute(envelope.payload.path)) fail("wire_route_requires_preagreement", 500);
   // openWireEnvelope checked the kept tuple and the request's own; the tuple kept now is checked again.
   if (c.purchaseProfile !== null) await assertPurchaseProfile(c.purchaseProfile, c.binding, 500);
@@ -630,7 +630,8 @@ interface RequestAdmissionPrefix {
   startedAt: number;
 }
 
-const isPreAgreementRouteName = (route: unknown): route is PreAgreementCheck["route"] => route === "contextChallenge" || route === "context";
+const isPreAgreementRouteName = (route: unknown): route is PreAgreementCheck["route"] =>
+  route === "contextChallenge" || route === "context" || route === "entry";
 
 /** Re-admit the authenticated delegation copy before either admission path verifies it. */
 function readmittedDelegation(delegation: SellerSessionDelegation): unknown {
@@ -669,6 +670,7 @@ async function admitWireRequest(envelope: OpenedEnvelope<WireRequestPayload>, ch
     const deadline = (artifact.terms as JsonRecord | undefined)?.deadline;
     if (!isUint(deadline)) fail("peer_delegation_deadline", 409);
     await verifySellerSessionDelegation(admittedDelegation, { ...scope, deadline: deadline as number });
+    if (artifact.derivedFromPattern === "rfq" && delegation.payload.expiresAt === deadline) fail("peer_delegation_deadline", 409);
   }
   await verifySellerSessionDelegation(admittedDelegation, scope);
   if (c.now < delegation.payload.expiresAt && request.expiresAt <= delegation.payload.expiresAt) {
@@ -697,21 +699,20 @@ async function admitPreAgreementDelegation({ c, request, delegation, listingPin 
   return expiresAt;
 }
 
-/** New work needs `ready`; on the context route the host's `accepted` also lets a retained admission continue while it is false. */
+/** The host's retained acceptance lets context and entry continue while draining. */
 function admitPreAgreementReadiness(request: WireRequestPayload, c: RequestCheck, retained: JsonRecord): void {
-  const context = request.path === DACS_SELLER_HTTP_PATHS.context;
   if (typeof c.ready !== "boolean") fail("seller_readiness_required", 500);
-  if (!c.ready && !(context && retained.accepted === true)) fail("seller_not_ready", 503);
+  if (!c.ready && !(usesContextScope(request.path) && retained.accepted === true)) fail("seller_not_ready", 503);
 }
 
 /**
- * Admit a challenge or context request before any Agreement exists (K2): the
+ * Admit a challenge, context or negotiation entry request. Apply the
  * same binding, exchange, Listing and retained checks as `checkWireRequest`,
  * then the delegation it carries (live, in scope, outliving the request; direct
- * requests carry none unless `requireDelegation` is set), the context route's
- * journal handle, then readiness. Admission writes nothing and never reads
- * back under an expired delegation. On the context route `reserve()` makes the
- * journal reservation after the host's accounting.
+ * requests carry none unless `requireDelegation` is set), the entry body,
+ * the journal handle for effects, then readiness. Admission writes nothing
+ * and never reads back under an expired delegation. Call `reserve()` after
+ * the host's accounting.
  * @throws the first failing step's refusal (`wire_input_invalid` for a `route`
  * that is not the request's path); a verifier failure keeps its own code and cause.
  */
@@ -719,10 +720,13 @@ export async function admitPreAgreementRequest(envelope: OpenedEnvelope<WireRequ
   const prefix = await requestAdmissionPrefix(envelope, check, "preAgreement");
   const { c, request, retained, body, startedAt } = prefix;
   const delegationExpiresAt = await admitPreAgreementDelegation(prefix);
-  const store = request.path === DACS_SELLER_HTTP_PATHS.context ? journalStore(c.requestJournal) : null;
+  const entry = request.path === DACS_SELLER_HTTP_PATHS.entry;
+  if (entry && (!hasKeys(body, ["jobId"]) || body.jobId !== request.jobId)) fail("bad_request", 400);
+  const store = usesContextScope(request.path) ? journalStore(c.requestJournal) : null;
   admitPreAgreementReadiness(request, c, retained);
   if (store === null) return Object.freeze({ route: "contextChallenge", body, delegationExpiresAt });
   const { reserve, authorize } = deferredReservation(request, c, store, delegationExpiresAt, startedAt);
+  if (entry) return Object.freeze({ route: "entry" as const, body, delegationExpiresAt, reserve });
   const context = { route: "context" as const, body, delegationExpiresAt, reserve };
   if (!c.requireDelegation || delegationExpiresAt === null || retained.accepted !== true || !Object.hasOwn(request.profile, "modules")) {
     return Object.freeze(context);

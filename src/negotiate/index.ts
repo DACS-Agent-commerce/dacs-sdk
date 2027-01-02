@@ -57,7 +57,9 @@ export {
   openRfqSession, advanceRfqSession,
   type OpenRfqSessionResult, type AdvanceRfqSessionResult,
 } from "./rfqSession.js";
+export { directAgreement } from "./directAgreement.js";
 export {
+  deriveProposedRfqAgreement,
   deriveRfqAgreement,
   signRfqAgreement,
   type RfqAgreementInput,
@@ -83,6 +85,8 @@ export {
   durableRfqLifecycleBindingHash,
   durableRfqLifecycleRecordViolation,
   durableRfqLifecycleTransitionViolation,
+  deadlineOf,
+  needsInvalidStop,
   rfqLifecyclePacketId,
   type DurableRfqLifecycleRole,
   type DurableRfqAgreementAuthority,
@@ -102,6 +106,7 @@ export {
   type DurableRfqRecordWrite,
   type DurableRfqLifecycleStore,
   type RfqLifecycleTransportResult,
+  type SavedProof,
   type DurableRfqLifecycleTransport,
   type RfqChannelMessageSigner,
   type DurableRfqLifecycleResult,

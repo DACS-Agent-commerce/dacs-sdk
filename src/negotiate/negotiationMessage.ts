@@ -1,3 +1,4 @@
+import { phaseOneWire } from "../wire/revision.js";
 /**
  * One signed message of a price negotiation, in the version-1 channel form of
  * DACS-3 §8.3.3 (CH-7, CH-8), with a versioned RFQ body.
@@ -27,7 +28,7 @@ const MAX_MESSAGE_BYTES = 4096;
 const ED25519_VALUE_LENGTH = 86;
 
 const REJECT_REASONS = ["price", "quantity", "listing-terms", "unspecified"] as const;
-const ABORT_REASONS = ["withdrawn", "timeout", "channel-failure", "invalid-message", "unspecified"] as const;
+export const ABORT_REASONS = ["withdrawn", "timeout", "channel-failure", "invalid-message", "unspecified"] as const;
 
 export interface NegotiationPrice {
   readonly amount: string;
@@ -60,9 +61,10 @@ type KnownMessage = NegotiationContents & {
   readonly sentAt: number;
 };
 
-/** Locally authored replies always name the proposal. */
+/** Locally authored replies name the answered turn. */
 export type UnsignedNegotiationMessage = KnownMessage & (
-  | { readonly type: "offer" | "abort"; readonly refs?: undefined }
+  | { readonly type: "offer"; readonly refs?: undefined }
+  | { readonly type: "abort"; readonly refs?: Reply }
   | { readonly type: "counter" | "accept" | "reject"; readonly refs: Reply }
 );
 
@@ -175,11 +177,12 @@ const OUTER_FIELDS = {
   refs: optional(object({ repliesTo: integer({ min: 1 }) })),
 };
 const UNSIGNED_MESSAGE = object({ canonicalChannelMessageVersion: literal("1"), ...OUTER_FIELDS });
+const RECEIVED_REFS = optional(object({ repliesTo: optional(integer({ min: 1 })) }));
 /** Open, because an unknown outer field is no reason to refuse a message (CORE SIG-5). */
 const RECEIVED_MESSAGE = object({
   ...OUTER_FIELDS,
   canonicalChannelMessageVersion: literal("1"),
-  refs: optional(object({ repliesTo: optional(integer({ min: 1 })) })),
+  refs: RECEIVED_REFS,
   signature: object({
     signatureVersion: literal("1"),
     signer: CLAIM,
@@ -214,8 +217,7 @@ function knownFields(
 ): KnownMessage | null {
   if (!is<unknown>(CONTENTS[type], body)) return null;
   const repliesTo = refs?.repliesTo;
-  if (repliesTo !== undefined &&
-      (type === "offer" || (type === "accept" && (body as AcceptBody).acceptedSequence !== repliesTo))) return null;
+  if (repliesTo !== undefined && type === "offer") return null;
   return {
     canonicalChannelMessageVersion: "1", channelId, sequence, sender, sentAt, type, body,
     ...(repliesTo === undefined ? {} : { refs }),
@@ -236,6 +238,10 @@ function summarize({ type, body, refs }: KnownMessage): NegotiationSummary {
  * one copy of the fields. Throws {@link NegotiationMessageError}.
  */
 export function buildNegotiationMessage(fields: UnsignedNegotiationMessage): NegotiationDraft {
+  return buildMessage(fields, !phaseOneWire);
+}
+
+export function buildMessage(fields: UnsignedNegotiationMessage, ordinary: boolean): NegotiationDraft {
   let text: string;
   try {
     text = canonicalize(fields);
@@ -247,7 +253,12 @@ export function buildNegotiationMessage(fields: UnsignedNegotiationMessage): Neg
     throw new NegotiationMessageError("negotiation.message_shape");
   }
   if (!is(MESSAGE_TYPE, copy.type)) throw new NegotiationMessageError("negotiation.message_type");
-  if (!knownFields(copy, copy.type) || (copy.type === "offer" || copy.type === "abort") !== (copy.refs === undefined)) {
+  if (
+    !knownFields(copy, copy.type) ||
+    ((copy.type === "offer" || (ordinary && copy.type === "abort")) && copy.refs !== undefined) ||
+    ((copy.type === "counter" || copy.type === "accept" || copy.type === "reject") && copy.refs === undefined) ||
+    (copy.type === "accept" && (copy.body as AcceptBody).acceptedSequence !== copy.refs?.repliesTo)
+  ) {
     throw new NegotiationMessageError("negotiation.message_body");
   }
   const message = copy as UnsignedNegotiationMessage;
@@ -269,14 +280,20 @@ export function attachNegotiationSignature(
   signature: NegotiationSignature,
   author: NegotiationMember,
 ): Uint8Array {
-  const { message } = buildNegotiationMessage(unsigned);
+  return attachSignature(unsigned, signature, author, !phaseOneWire);
+}
+
+export function attachSignature(
+  unsigned: UnsignedNegotiationMessage, signature: NegotiationSignature, author: NegotiationMember, ordinary: boolean,
+): Uint8Array {
+  const { message } = buildMessage(unsigned, ordinary);
   let bytes: Uint8Array;
   try {
     bytes = new TextEncoder().encode(canonicalize({ ...message, signature }));
   } catch {
     throw new NegotiationMessageError("negotiation.message_shape");
   }
-  const result = readMessage(bytes, message.channelId, [author]);
+  const result = readMessage(bytes, message.channelId, [author], ordinary);
   if (result.decision !== "pass") throw new NegotiationMessageError(result.code);
   return bytes;
 }
@@ -291,7 +308,7 @@ export function readNegotiationMessage(
   channelId: string,
   members: readonly [NegotiationMember, NegotiationMember],
 ): NegotiationReadResult {
-  return readMessage(bytes, channelId, members);
+  return readMessage(bytes, channelId, members, !phaseOneWire);
 }
 
 export function refuse(code: NegotiationMessageCode): NegotiationRefusal {
@@ -315,6 +332,20 @@ export function readNegotiationEnvelope(
   channelId: string,
   members: readonly NegotiationMember[],
 ): NegotiationEnvelopeReadResult {
+  return readEnvelope(bytes, channelId, members, false);
+}
+
+/** An authenticated incoming stop still ends the talk when its reference cannot be used. */
+export function readIncomingTurn(bytes: Uint8Array, channelId: string, members: readonly NegotiationMember[]) {
+  return readEnvelope(bytes, channelId, members, true);
+}
+
+function readEnvelope(
+  bytes: Uint8Array,
+  channelId: string,
+  members: readonly NegotiationMember[],
+  incoming: boolean,
+): NegotiationEnvelopeReadResult & { readonly refs?: "unreadable" } {
   let received: unknown;
   try {
     received = admitRawJson(bytes, { maxBytes: MAX_MESSAGE_BYTES });
@@ -325,12 +356,15 @@ export function readNegotiationEnvelope(
   if (!isRecord(received)) return refuse("negotiation.message_shape");
   if (!Object.hasOwn(received, "canonicalChannelMessageVersion")) return refuse("negotiation.message_old_form");
   if (received.canonicalChannelMessageVersion !== "1") return refuse("negotiation.message_version");
-  if (!is(RECEIVED_MESSAGE, received) ||
-      (received.signature.algorithm === "ed25519" && received.signature.value.length !== ED25519_VALUE_LENGTH)) {
+  const unreadable = incoming && received.type === "abort" && !is(RECEIVED_REFS, received.refs);
+  const fields = unreadable ? { ...received } : received;
+  if (unreadable) delete fields.refs;
+  if (!is(RECEIVED_MESSAGE, fields) ||
+      (fields.signature.algorithm === "ed25519" && fields.signature.value.length !== ED25519_VALUE_LENGTH)) {
     return refuse("negotiation.message_shape");
   }
   // CH-8 omits `signature` alone; every other received field stays in the hash.
-  const { signature, ...unsigned } = received;
+  const { signature, ...unsigned } = fields;
   if (unsigned.channelId !== channelId) return refuse("negotiation.message_other_talk");
   const authors = members.filter((member) => sameCanonicalClaimIdentity(member.claim, unsigned.sender));
   const author = authors[0];
@@ -340,18 +374,19 @@ export function readNegotiationEnvelope(
   if (author.keyType && signature.algorithm !== author.keyType) return refuse("negotiation.message_algorithm");
   const key = readableKey(author);
   if (key === null) return refuse("negotiation.message_key_unavailable");
-  const messageHash = sha256Hex(canonicalize(unsigned));
+  const messageHash = sha256Hex(canonicalize(unreadable ? { ...unsigned, refs: received.refs } : unsigned));
   const signed = signedBytes(CHANNEL_MESSAGE_SEPARATOR, messageHash);
   if (!ed25519Verify(signed, Buffer.from(signature.value, "base64url"), key)) {
     return refuse("negotiation.message_signature");
   }
-  return deepFreeze({ decision: "pass", unsigned, signature, messageHash });
+  return deepFreeze({ decision: "pass", unsigned, signature, messageHash, ...(unreadable && { refs: "unreadable" as const }) });
 }
 
-function readMessage(
+export function readMessage(
   bytes: Uint8Array,
   channelId: string,
   members: readonly NegotiationMember[],
+  ordinary = true,
 ): NegotiationReadResult {
   const envelope = readNegotiationEnvelope(bytes, channelId, members);
   if (envelope.decision !== "pass") return envelope;
@@ -359,6 +394,7 @@ function readMessage(
   if (!is(MESSAGE_TYPE, unsigned.type)) return refuse("negotiation.message_type");
   if (!repliesToEarlier(unsigned)) return refuse("negotiation.message_shape");
   const known = knownFields(unsigned, unsigned.type);
-  if (known === null) return refuse("negotiation.message_body");
+  if (known === null || (ordinary && known.type === "accept" && known.refs &&
+      known.refs.repliesTo !== known.body.acceptedSequence)) return refuse("negotiation.message_body");
   return deepFreeze({ decision: "pass", message: { ...known, signature }, messageHash, summary: summarize(known) });
 }

@@ -1,3 +1,4 @@
+import { phaseOneWire } from "../../src/wire/revision.js";
 // Shared by the negotiation tests: two parties with fixed test keys, one Listing with the range 7 to 11, one opening.
 import { vi } from "vitest";
 
@@ -153,8 +154,32 @@ export function message(
 
 type ClientOptions = DurableRfqLifecycleClientOptions<NegotiationSignature>;
 
+/** Timestamp simulated delivery on the same clock as the clients. */
+export function networkAt(nowMs: (sender: string) => number) {
+  const network = createInMemoryRfqLifecycleNetwork<NegotiationSignature>();
+  const { publish, reconcile } = network.transport;
+  const times = new Map<string, number>();
+  network.transport.publish = async (packet) => {
+    const result = await publish(packet);
+    if (packet.kind !== "turn" || !("verifiedAt" in result)) return result;
+    if (!times.has(packet.packetId)) {
+      // The simulated sender's clock includes its saved draft time after a wall clock change.
+      const draft = JSON.parse(Buffer.from(packet.message, "base64url").toString("utf8")) as { sentAt: number };
+      times.set(packet.packetId, Math.max(draft.sentAt, nowMs(packet.sender)));
+    }
+    return { ...result, verifiedAt: times.get(packet.packetId)! };
+  };
+  network.transport.reconcile = async (packet) => {
+    const result = await reconcile(packet);
+    return "verifiedAt" in result ? { ...result, verifiedAt: times.get(packet.packetId)! } : result;
+  };
+  return network;
+}
+
+
 /** A buyer and a seller, each with its own store, on one in-memory network, with the same talk open on both sides. */
-export async function openTalk({ parameters = {}, offered = listing(parameters), input = openInput(offered), nowMs = () => NOW, ...changes }: {
+export async function openTalk({ hosted = phaseOneWire, parameters = {}, offered = listing(parameters), input = openInput(offered), nowMs = () => NOW, ...changes }: {
+  hosted?: boolean;
   parameters?: Record<string, unknown>;
   offered?: Listing;
   input?: OpenDurableRfqLifecycleInput;
@@ -162,7 +187,7 @@ export async function openTalk({ parameters = {}, offered = listing(parameters),
   buyer?: Partial<ClientOptions>;
   seller?: Partial<ClientOptions>;
 } = {}) {
-  const network = createInMemoryRfqLifecycleNetwork<NegotiationSignature>();
+  const network = networkAt((sender) => (changes[sender === buyer.claim ? "buyer" : "seller"]?.nowMs ?? nowMs)());
   async function side(role: DurableRfqLifecycleRole, self: Party) {
     const signMessage = vi.fn<ClientOptions["signChannelMessage"]>(channelSigner(self));
     const signAgreement = vi.fn(self.sign);
@@ -179,6 +204,25 @@ export async function openTalk({ parameters = {}, offered = listing(parameters),
       nowMs,
       ...changes[role],
     };
+    if (hosted && !("numberFloor" in options)) {
+      const first = new Map<string, number>();
+      const transport = options.transport;
+      options.transport = {
+        publish(packet) {
+          if (packet.kind === "turn" && !first.has(packet.packetId)) {
+            const { sentAt } = JSON.parse(Buffer.from(packet.message, "base64url").toString());
+            first.set(packet.packetId, Math.max(sentAt, options.nowMs()));
+          }
+          return transport.publish(packet);
+        },
+        reconcile: packet => transport.reconcile(packet),
+      };
+      options.numberFloor = () => 0;
+      options.firstSubmitted = id => first.get(id) ?? null;
+      options.firstArrival = () => options.nowMs();
+      options.mayConfirmReply = () => options.nowMs() <= Math.max(...first.values()) +
+        ((parameters.timeoutSec as number | undefined) ?? 900) * 1000;
+    }
     const client = createDurableRfqLifecycleClient(options);
     const opened = await client.open(input);
     if (opened.status !== "ready") throw new Error(opened.status);

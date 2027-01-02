@@ -111,8 +111,10 @@ export interface RfqSessionState {
   lastSequence: number;
   /** CH-8 hash of the last accepted message. */
   lastMessageHash?: string;
-  /** Counts proposals, including the first proposal beyond the limit. */
+  /** Counts turns, including failed counters/accepts and the first turn beyond the limit. */
   turnCount: number;
+  /** Counts received accepts that did not count as an agreement (absent when 0). */
+  failedAccepts?: number;
   status: RfqSessionStatus;
   standingProposal?: RfqStandingProposal;
   /** The price of the accept and the accept itself, exactly while the status is `accepted`. */
@@ -623,7 +625,7 @@ export function validateStoredState(value: RfqSessionState): boolean {
         "turnCount",
         "status",
       ],
-      ["lastMessageHash", "standingProposal", "agreed", "terminalReason"],
+      ["lastMessageHash", "standingProposal", "agreed", "terminalReason", "failedAccepts"],
     )
   ) {
     return false;
@@ -694,32 +696,63 @@ export function validateStoredState(value: RfqSessionState): boolean {
   ) {
     return false;
   }
-  const { status, turnCount, lastSequence, terminalReason, standingProposal: standing } = value;
-  if (status !== "accepted" && value.agreed !== undefined) return false;
-  const first = value[value.initiator].primaryClaim;
-  const excess = status === "max-turns";
-  const invalid = status === "aborted" && terminalReason === "The negotiation stopped because a message was invalid.";
-  const proposals = excess || invalid ? turnCount - 1 : turnCount;
-  const expected = proposals % 2 === 0 ? first : otherMember(value, first);
-  if (value.expectedSender !== expected) return false;
-  const matchesTerminal = (reason: string | undefined, expected: string): boolean =>
-    reason === expected || reason === nothingHappened(expected);
-  if (excess || invalid) {
-    return standing === undefined && turnCount > 0 && (excess
-      ? turnCount === value.maxTurns + 1 && matchesTerminal(terminalReason, "No more turns.")
-      : turnCount <= value.maxTurns);
-  }
-  if (turnCount === 0) {
-    if (standing !== undefined) return false;
-  } else if (
-    !validStandingProposal(standing, value) ||
-    standing.sequence < turnCount ||
-    standing.proposer !== otherMember(value, expected)
+  if (
+    value.failedAccepts !== undefined &&
+    (!Number.isSafeInteger(value.failedAccepts) ||
+      value.failedAccepts < 1 ||
+      value.failedAccepts > value.turnCount)
   ) {
     return false;
   }
+  const { status, turnCount, lastSequence, terminalReason, standingProposal: standing } = value;
+  const failedAccepts = value.failedAccepts ?? 0;
+  if (status !== "accepted" && value.agreed !== undefined) return false;
+  const first = value[value.initiator].primaryClaim;
+  const excess = status === "max-turns";
+  const invalid = status === "aborted" && (terminalReason === "The negotiation stopped because a message was invalid." ||
+    terminalReason === nothingHappened("The negotiation stopped because a message was invalid."));
+  const matchesTerminal = (reason: string | undefined, expected: string): boolean =>
+    reason === expected || reason === nothingHappened(expected);
+  if (excess) {
+    // The last turn did not change sender. It may itself be a failed accept.
+    const before = turnCount - 1 - failedAccepts;
+    const matchesBefore = (count: number) => count > 0 &&
+      value.expectedSender === (count % 2 === 0 ? first : otherMember(value, first));
+    return (
+      (matchesBefore(before) || (failedAccepts > 0 && matchesBefore(before + 1))) &&
+      standing === undefined &&
+      turnCount === value.maxTurns + 1 &&
+      matchesTerminal(terminalReason, "No more turns.")
+    );
+  }
+  const proposals = (invalid ? turnCount - 1 : turnCount) - failedAccepts;
+  if (proposals < 0 || (proposals === 0 && failedAccepts > 0)) return false;
+  const expected = proposals % 2 === 0 ? first : otherMember(value, first);
+  if (value.expectedSender !== expected) return false;
+  if (invalid) {
+    return standing === undefined && turnCount > 0 && turnCount <= value.maxTurns;
+  }
+  if (proposals === 0) {
+    if (standing !== undefined) return false;
+  } else if (standing === undefined) {
+    // Only a counter can remove the standing offer without ending the talk.
+    if (proposals < 2) return false;
+  } else {
+    if (
+      !validStandingProposal(standing, value) ||
+      standing.sequence < proposals ||
+      standing.sequence > lastSequence ||
+      standing.proposer !== otherMember(value, expected)
+    ) {
+      return false;
+    }
+  }
   const proposalSequence = standing?.sequence ?? 0;
-  if (status === "open") return terminalReason === undefined && lastSequence === proposalSequence;
+  if (status === "open") {
+    if (terminalReason !== undefined) return false;
+    if (standing === undefined) return proposals > 0 || lastSequence === 0;
+    return failedAccepts === 0 ? lastSequence === standing.sequence : lastSequence >= standing.sequence;
+  }
   if (status === "accepted") {
     return (
       standing !== undefined &&
@@ -735,7 +768,7 @@ export function validateStoredState(value: RfqSessionState): boolean {
     );
   }
   if (status === "timed-out") {
-    return matchesTerminal(terminalReason, "No answer in time.") && (standing !== undefined || lastSequence === 0);
+    return matchesTerminal(terminalReason, "No answer in time.") && (standing !== undefined || proposals > 0 || lastSequence === 0);
   }
   if (lastSequence <= proposalSequence) return false;
   return status === "rejected"

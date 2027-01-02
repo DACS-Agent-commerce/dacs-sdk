@@ -1,8 +1,6 @@
 // dacs-seller-http/v1 route table.
 //
-// The seven routes, commit-on-signature and the context route are the buyer
-// plugins' (taken from the plugin implementation; test/wire/wire.test.ts pins
-// them here); the context challenge route and discovery are new.
+// The signed routes include the context challenge and negotiation entry.
 // The five session routes' requests carry no signed envelope header: the
 // table lists them so the buyer's connector admits them, and the seller's
 // session handlers authenticate each request themselves.
@@ -38,6 +36,7 @@ export const DACS_SELLER_HTTP_PATHS = Object.freeze({
   state: "/dacs/v1/agreements/state",
   context: "/dacs/v1/agreements/context",
   contextChallenge: "/dacs/v1/agreements/context/challenge",
+  ...(phaseOneWire ? { entry: "/dacs/v1/negotiations/entry" as const } : {}),
   commitments: "/dacs/v1/commitments",
   commitmentSignature: "/dacs/v1/commitments/signature",
   payments: "/dacs/v1/payments",
@@ -46,7 +45,7 @@ export const DACS_SELLER_HTTP_PATHS = Object.freeze({
   bundleBuyerCopy: "/dacs/v1/bundles/buyer-copy",
 } as const);
 
-export type DacsSellerHttpPath = (typeof DACS_SELLER_HTTP_PATHS)[keyof typeof DACS_SELLER_HTTP_PATHS];
+export type DacsSellerHttpPath = NonNullable<(typeof DACS_SELLER_HTTP_PATHS)[keyof typeof DACS_SELLER_HTTP_PATHS]>;
 
 /**
  * The seller's delegated session routes: a session claim (`begin`), the
@@ -110,6 +109,7 @@ export const DACS_SELLER_HTTP_ROUTES: readonly DacsSellerHttpRoute[] = Object.fr
   route(DACS_SELLER_HTTP_PATHS.commitmentSignature, "effect", "commit-on-signature"),
   route(DACS_SELLER_HTTP_PATHS.context, "effect", "context-route"),
   route(DACS_SELLER_HTTP_PATHS.contextChallenge, "read", "context-route"),
+  ...(DACS_SELLER_HTTP_PATHS.entry ? [route(DACS_SELLER_HTTP_PATHS.entry, "effect", "context-route")] : []),
   Object.freeze({ path: DACS_SELLER_DISCOVERY_PATH, method: "GET", auth: "discovery", effect: "read", option: null }),
   sessionRoute(DACS_SELLER_SESSION_PATHS.begin),
   sessionRoute(DACS_SELLER_SESSION_PATHS.bootstrap),
@@ -124,20 +124,21 @@ export function findDacsSellerHttpRoute(method: string, target: string): DacsSel
   return DACS_SELLER_HTTP_ROUTES.find((r) => r.method === method && r.path === target) ?? null;
 }
 
-const PRE_AGREEMENT_PATHS: readonly string[] = Object.freeze([DACS_SELLER_HTTP_PATHS.contextChallenge, DACS_SELLER_HTTP_PATHS.context]);
+const PRE_AGREEMENT_PATHS: readonly string[] = Object.freeze([
+  DACS_SELLER_HTTP_PATHS.contextChallenge, DACS_SELLER_HTTP_PATHS.context,
+  ...(DACS_SELLER_HTTP_PATHS.entry ? [DACS_SELLER_HTTP_PATHS.entry] : []),
+]);
 
 /**
- * Whether a route is used before any Agreement exists. Its request issues or
- * consumes a seller nonce, so `checkWireRequest` and `authorizeWireRequest`
- * refuse it (only `admitPreAgreementRequest` admits it) and it is never
- * answered as readback.
+ * Only `admitPreAgreementRequest` admits these routes. They use scope
+ * hashes before any Agreement exists and never allow readback.
  */
 export const isPreAgreementRoute = (path: string): boolean => PRE_AGREEMENT_PATHS.includes(path);
 
 /**
  * Whether a signed route is a readback route: answered as readback, including
- * under an expired delegation. A pre-Agreement route has `effect: "read"` (no
- * journal operation) and is still never one.
+ * under an expired delegation. The context challenge has no journal operation
+ * and still requires live authority.
  */
 export const isReadRoute = (path: string): boolean =>
   !isPreAgreementRoute(path) && DACS_SELLER_HTTP_ROUTES.some((r) => r.path === path && r.auth === "signed" && r.effect === "read");

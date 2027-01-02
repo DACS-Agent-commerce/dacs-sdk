@@ -56,7 +56,6 @@ src/negotiate/commitment.ts hasExactKeys
 src/negotiate/commitment.ts isRecord
 src/negotiate/durableFixedPriceExchange.ts exactKeys
 src/negotiate/durableFixedPriceExchange.ts isRecord
-src/negotiate/durableRfqLifecycle.ts exactKeys
 src/negotiate/durableRfqLifecycle.ts isRecord
 src/negotiate/durableRfqLifecycleStoreFs.ts exactKeys
 src/negotiate/durableRfqLifecycleStoreFs.ts plainRecord
@@ -102,4 +101,4 @@ src/substrate/demosHistory.ts isRecord
 src/substrate/demosWriteEvidence.ts isRecord
 src/substrate/demosWriteEvidence.ts nonEmpty
 src/substrate/demosWriteJournalFs.ts nonEmpty
-src/wire/validate.ts isRecord
+src/wire/fields.ts isRecord

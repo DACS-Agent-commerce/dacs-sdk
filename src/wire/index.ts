@@ -129,6 +129,7 @@ export {
 } from "./discovery.js";
 export {
   admitWireArtifact,
+  projectedCommitmentReceiptTime,
   MAX_WIRE_ARTIFACT_BYTES,
   TP1_COMMIT_PHASE,
   type CommitmentReceiptReader,
@@ -159,6 +160,11 @@ export {
   type RelayConnection, type RelayAction, type RelayResult, type RelayCode,
   type Relay, type InstalledRelay, type RelayConfig, type RelayResponse, type RelayReport,
 } from "./talkRelay.js";
+export { createTalkFrames, type FrameJob } from "./talkFrames.js";
+export { seal, unseal, type TalkLock, type IncomingBox } from "./talkBox.js";
+export { readEntry } from "./talkEntry.js";
+export { readReceipt } from "./talkProof.js";
+export { readIncomingTurn } from "../negotiate/negotiationMessage.js";
 export {
   classifyPurchase,
   inspectListingTerms,

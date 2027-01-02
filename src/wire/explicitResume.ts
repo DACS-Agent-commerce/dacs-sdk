@@ -16,7 +16,7 @@ import type { SellerSessionDelegationPayload } from "./delegation.js";
 import { wireRequestHash, type WireRequestPayload } from "./envelope.js";
 import { assertPeerProfile, assertPurchaseProfile, assertTp1Authority, assertTp1Binding, isTp1WireProfile, type Tp1Binding, type Tp1WireProfile } from "./profile.js";
 import { phaseOneWire } from "./revision.js";
-import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_ROUTES } from "./routes.js";
+import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_ROUTES } from "./routes.js";
 import {
   admitWireJson, claimKey, cloneJson, envelopeSignatureBytes, fail, hasKeys, isClaim, isHash, isListingPin, isUint, NONCE, ownedArtifact, ownedConfig,
   ownedFields, sameCanonical, verifyEd25519, WireError, type JsonRecord, type ListingPin, type WireSigner,
@@ -60,7 +60,9 @@ export interface ExplicitCreateResumePayload {
 }
 
 const FIELDS = ["version", "kind", "buyer", "seller", "listingPin", "jobId", "path", "agreementHash", "requestHash", "nonce", "expiresAt", "profile", "operationId", "lane", "hash"];
-const CREATE_LANES: ReadonlySet<string> = new Set(DACS_SELLER_HTTP_ROUTES.filter((r) => r.auth === "signed" && r.effect === "effect").map((r) => r.path));
+const CREATE_LANES: ReadonlySet<string> = new Set(DACS_SELLER_HTTP_ROUTES
+  .filter((r) => r.auth === "signed" && r.effect === "effect" && r.path !== DACS_SELLER_HTTP_PATHS.entry)
+  .map((r) => r.path));
 const isNonEmptyString = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 
 function isResumePayload(p: unknown): p is ExplicitCreateResumePayload {

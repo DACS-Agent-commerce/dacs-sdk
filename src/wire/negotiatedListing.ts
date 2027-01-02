@@ -4,13 +4,13 @@ import { baseUnits } from "../canonical/decimal.js";
 import { contentHash } from "../canonical/hash.js";
 import { sameCanonicalClaimIdentity } from "../identity/claimReference.js";
 import { canonicalDemosAgentPublicKey } from "../identity/demos.js";
-import { integer, is, literal, object, optional } from "../internal/schema.js";
+import { integer, is, object, optional, refine } from "../internal/schema.js";
 import type { VerifiedListingInput } from "../negotiate/fixedPrice.js";
 import { deriveRfqPriceBand, validateRfqProposal } from "../negotiate/rfq.js";
+import { TP1_COMMIT_PHASE, isPublicEndpoint } from "./listingProfile.js";
 import { isRfqAmount } from "../negotiate/rfqAmount.js";
-import { TP1_COMMIT_PHASE } from "./commitment.js";
-import { isPublicEndpoint } from "./discovery.js";
-import { hasKeys, isListingPin, isRecord, ownedOrNothing } from "./validate.js";
+import { checkListPriceChoice, fallbackPermission, LIST_PRICE_ENABLED, RFQ_INITIATOR, type ListPriceChoice } from "./rfqSelection.js";
+import { hasKeys, isListingPin, isRecord, ownedOrNothing } from "./fields.js";
 
 const reasons = {
   verification: ["listing", "The Listing could not be verified."],
@@ -30,13 +30,15 @@ type Selection =
   | { kind: "fixed" }
   | { kind: "rfq"; range: { lower: string; upper: string }; initiator: "buyer"; maxTurns: number; timeoutSec: number };
 type Result = Selection | { ok: false; code: Code };
+type PurchaseResult = Result | { ok: false; code: "denied" | "changed" }
+  | (Extract<Selection, { kind: "rfq" }> & { choice: ListPriceChoice });
 
 const RAIL = "demos-native:DEM";
 const RFQ_PARAMETERS = object({
   maxTurns: integer({ min: 2, max: 4 }),
   timeoutSec: integer({ min: 60, max: 14_400 }),
-  rfqInitiator: optional(literal("buyer")),
-  fixedPriceFallback: optional(literal(false)),
+  rfqInitiator: optional(RFQ_INITIATOR),
+  fixedPriceFallback: optional(refine(value => value === false || (LIST_PRICE_ENABLED && value === true))),
 });
 
 function fixedSupported(listing: ListingDraft, pricing: Extract<PricingSpec, { kind: "fixed" }>): boolean {
@@ -126,8 +128,8 @@ function inspect(listing: ListingDraft): Selection | Reason {
   if (!is(RFQ_PARAMETERS, first.parameters)) return "turns";
   const range = priceRange(pricing);
   if (typeof range === "string") return range;
-  const { maxTurns, timeoutSec } = first.parameters;
-  return { kind: "rfq", range, initiator: "buyer", maxTurns, timeoutSec };
+  const { maxTurns, timeoutSec, rfqInitiator = "buyer" } = first.parameters;
+  return { kind: "rfq", range, initiator: rfqInitiator, maxTurns, timeoutSec };
 }
 
 /** Product terms only. Drafts do not establish seller authority or freshness. */
@@ -137,16 +139,23 @@ export function inspectListingTerms(listing: ListingDraft): Result {
 }
 
 /** Select from the current reader's verified Listing and its exact pin. */
-export function classifyPurchase(verifiedListing: VerifiedListingInput, choice?: unknown): Result {
+export function classifyPurchase(verifiedListing: VerifiedListingInput, choice?: unknown): PurchaseResult {
   const input = ownedOrNothing(verifiedListing);
   if (!isRecord(input) || input.disposition !== "verified") return { ok: false, code: "listing" };
   const { listing, pin } = input;
-  if (!isRecord(listing) || !isListing(listing) || !isListingPin(pin) ||
+  if (!isRecord(listing) || !isListingPin(pin) ||
+      !isRecord(listing.signature) || !isRecord(listing.seller) || !isRecord(listing.seller.identity) ||
       !sameCanonicalClaimIdentity(listing.signature.signer, listing.seller.identity.presentedBy) ||
       pin.listingId !== listing.listingId || pin.version !== listing.listingVersion ||
       pin.contentHash !== contentHash(listing)) return { ok: false, code: "listing" };
-  if (choice !== undefined) return { ok: false, code: "invalid" };
-  return inspectListingTerms(listing);
+  const permission = fallbackPermission(listing);
+  if (permission === "invalid") return { ok: false, code: "invalid" };
+  if (!isListing(listing)) return { ok: false, code: "listing" };
+  const selection = inspectListingTerms(listing);
+  if (choice === undefined || !("kind" in selection)) return selection;
+  if (selection.kind !== "rfq" || listing.pricing.kind !== "negotiable") return { ok: false, code: "invalid" };
+  const checked = checkListPriceChoice(choice, pin, permission ? listing.pricing.bandCenter.amount : undefined);
+  return typeof checked === "string" ? { ok: false, code: checked } : { ...selection, choice: checked };
 }
 
 /** Local wording for the selection result, without quoting seller-provided text. */

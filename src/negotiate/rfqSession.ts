@@ -1,6 +1,8 @@
 import { types as nodeTypes } from "node:util";
 
+import { phaseOneWire } from "../wire/revision.js";
 import type { VerificationDecision } from "../artifacts/types.js";
+import { canonicalize } from "../canonical/jcs.js";
 import { snapshotCanonicalJson, snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
 import { sameCanonicalClaimIdentity } from "../identity/claimReference.js";
 import { parseDemosAgentClaimReference } from "../identity/demos.js";
@@ -8,15 +10,15 @@ import { deepFreeze } from "../internal/deepFreeze.js";
 import type { ChannelMessageAdmissionFailure } from "./channel.js";
 import { negotiationChannelId } from "./negotiationId.js";
 import {
-  readNegotiationMessage,
+  readNegotiationEnvelope,
+  readMessage,
   type NegotiationMember,
-  type NegotiationMessage,
   type NegotiationRefusal,
-  type UnsignedNegotiationMessage,
 } from "./negotiationMessage.js";
 import {
   nothingHappened,
   refuseTurn,
+  refuseTurnUnderRules,
   type NegotiationTurnCode,
   type NegotiationTurnRefusal,
 } from "./negotiationRefusals.js";
@@ -29,6 +31,8 @@ import {
   type OpenRfqSessionInput,
   type RfqChannelReservation,
   type RfqSessionPartyBinding,
+  type RfqProposalBody,
+  type RfqAcceptBody,
   type RfqSessionState,
   type RfqSessionStatus,
 } from "./rfq.js";
@@ -38,9 +42,14 @@ export type OpenRfqSessionResult =
   | NegotiationTurnRefusal
   | ChannelMessageAdmissionFailure;
 
-/** `repeated`: the message was saved before and changes nothing. A late message brings the ended `state` to save. */
+/** Only an exact processed number and hash can repeat. */
 export type AdvanceRfqSessionResult =
-  | { decision: "pass"; state: Readonly<RfqSessionState>; repeated: boolean }
+  | {
+      decision: "pass";
+      state: Readonly<RfqSessionState>;
+      repeated: boolean;
+      outcome?: "applied" | "wrong" | "ignored" | "conflict";
+    }
   | (NegotiationTurnRefusal & { state?: Readonly<RfqSessionState> })
   | (NegotiationRefusal & { reason: string })
   | (ChannelMessageAdmissionFailure & { code?: undefined });
@@ -169,7 +178,7 @@ export function negotiationMembers(
   return [member(buyer), member(seller)];
 }
 
-function ended(
+export function ended(
   state: Readonly<RfqSessionState>,
   status: Exclude<RfqSessionStatus, "open" | "accepted">,
   sentence: string,
@@ -193,15 +202,62 @@ export function closeIfOverdue(
     : state;
 }
 
+/** Fields used after envelope and body validation, including in transcript replay. */
+export type RfqTurn = {
+  sender: string;
+  sequence: number;
+  refs?: { repliesTo?: number } | undefined;
+} & (
+  | { type: "offer" | "counter"; body: RfqProposalBody }
+  | { type: "accept"; body: RfqAcceptBody }
+  | { type: "reject" }
+  | { type: "abort" }
+);
+
+export function replyTarget(state: Readonly<RfqSessionState>): number {
+  return state.standingProposal?.sequence ?? state.lastSequence;
+}
+
+export function startRfqReplay(session: Readonly<RfqSessionState>): RfqSessionState {
+  const { rfqSessionVersion, jobId, listingPin, channelId, buyer, seller, pricing,
+    initiator, maxTurns, timeoutMs, startedAt } = session;
+  return {
+    rfqSessionVersion, jobId, listingPin, channelId, buyer, seller, pricing, initiator, maxTurns,
+    timeoutMs, startedAt, status: "open", turnCount: 0, lastSequence: 0,
+    expectedSender: session[initiator].primaryClaim, awaitingSince: startedAt,
+  };
+}
+
+export function replayMatchesSession(
+  replay: Readonly<RfqSessionState>,
+  session: Readonly<RfqSessionState>,
+): boolean {
+  // A timeout is a local clock decision and has no numbered message.
+  return (session.status === "timed-out"
+    ? replay.status === "open" || replay.status === "accepted"
+    : replay.status === session.status) &&
+    replay.turnCount === session.turnCount && replay.failedAccepts === session.failedAccepts &&
+    replay.expectedSender === session.expectedSender &&
+    replay.lastSequence === session.lastSequence && replay.lastMessageHash === session.lastMessageHash &&
+    canonicalize(replay.standingProposal ?? null) === canonicalize(session.standingProposal ?? null);
+}
+
+function acceptsStanding(state: Readonly<RfqSessionState>, message: RfqTurn): boolean {
+  const sequence = state.standingProposal?.sequence;
+  return message.type === "accept" && sequence !== undefined &&
+    message.refs?.repliesTo === sequence && message.body.acceptedSequence === sequence;
+}
+
 /**
  * Why a message doesn't fit the state, or null. The first check that fails
  * decides. The same checks run before this side signs a message of its own.
  */
 export function turnRefusal(
   state: Readonly<RfqSessionState>,
-  message: UnsignedNegotiationMessage | NegotiationMessage,
+  message: RfqTurn,
   agreementSigned: boolean,
   origin: "local" | "peer" = "local",
+  ordinary = !phaseOneWire,
 ): NegotiationTurnCode | null {
   if (state.status !== "open" && state.status !== "accepted") return "negotiation.talk_ended";
   if (agreementSigned) return "negotiation.talk_accepted";
@@ -210,10 +266,17 @@ export function turnRefusal(
   if (state.status === "accepted") return "negotiation.talk_accepted";
   if (!sameCanonicalClaimIdentity(message.sender, state.expectedSender)) return "negotiation.turn_not_yours";
   if ((message.type === "offer") !== (state.turnCount === 0)) return "negotiation.turn_type";
-  if (message.refs !== undefined && message.refs.repliesTo !== state.lastSequence) return "negotiation.turn_reply";
+  if (ordinary) {
+    if (message.refs !== undefined && message.refs.repliesTo !== state.lastSequence) return "negotiation.turn_reply";
+    if (message.type === "accept") {
+      return message.body.acceptedSequence === state.standingProposal?.sequence ? null : "negotiation.price_mismatch";
+    }
+  } else if (message.type !== "offer" && message.refs?.repliesTo !== replyTarget(state)) {
+    return origin === "local" ? "negotiation.turn_reply" : null;
+  }
   if (message.type === "reject") return null;
   if (message.type === "accept") {
-    return message.body.acceptedSequence === state.standingProposal?.sequence ? null : "negotiation.price_mismatch";
+    return origin === "peer" || acceptsStanding(state, message) ? null : "negotiation.price_mismatch";
   }
   const { price } = message.body;
   try {
@@ -227,45 +290,66 @@ export function turnRefusal(
 /** The state after a message that {@link turnRefusal} let pass, saved at `savedAt`. */
 export function applyRfqTurn(
   state: Readonly<RfqSessionState>,
-  message: UnsignedNegotiationMessage | NegotiationMessage,
+  message: RfqTurn,
   messageHash: string,
   savedAt: number,
+  ordinary = !phaseOneWire,
 ): Readonly<RfqSessionState> {
   const { sequence } = message;
   const sender = sameCanonicalClaimIdentity(message.sender, state.buyer.primaryClaim) ? "Buyer" : "Seller";
-  const next = { ...state, lastSequence: sequence, lastMessageHash: messageHash };
+  const next: RfqSessionState = { ...state, lastSequence: sequence, lastMessageHash: messageHash };
   if (message.type === "abort") return ended(next, "aborted", `${sender} ended the negotiation.`);
   if (message.type === "reject") return ended(next, "rejected", `${sender} declined.`);
-  next.awaitingSince = Math.max(state.awaitingSince, savedAt);
-  if (message.type === "accept") {
+  const awaitingSince = Math.max(state.awaitingSince, savedAt);
+  if (ordinary) next.awaitingSince = awaitingSince;
+  if (ordinary ? message.type === "accept" : acceptsStanding(state, message)) {
     const { price } = state.standingProposal!;
-    return deepFreeze({ ...next, status: "accepted", agreed: { ...price, sequence, messageHash } });
+    return deepFreeze({ ...next, awaitingSince, status: "accepted", agreed: { ...price, sequence, messageHash } });
   }
   next.turnCount += 1;
+  if (message.type === "accept") next.failedAccepts = (state.failedAccepts ?? 0) + 1;
   if (next.turnCount > state.maxTurns) {
     delete next.standingProposal;
     return ended(next, "max-turns", "No more turns.");
   }
-  const { price } = message.body;
+  next.awaitingSince = awaitingSince;
+  if (message.type === "accept") return deepFreeze(next);
   const proposer = state.expectedSender;
-  next.standingProposal = { rfqProposalVersion: "1", price, sequence, proposer };
+  if (!ordinary && message.type === "counter" && message.refs?.repliesTo !== replyTarget(state)) {
+    delete next.standingProposal;
+  } else {
+    next.standingProposal = { rfqProposalVersion: "1", price: message.body.price, sequence, proposer };
+  }
   return deepFreeze({ ...next, expectedSender: otherMember(state, proposer) });
 }
 
-/**
- * Apply one received message. `receivedAt` is this side's own clock; the
- * sender's `sentAt` decides nothing. `saved` holds the messages this side has
- * already saved, and `agreementSigned` says whether its own signature on the
- * Agreement is among them. `deadline` replaces the time limit of the state. A
- * refusal changes nothing, except that a late message brings the `timed-out`
- * state to save.
- */
+type Processed = { sequence: number; messageHash: string };
+
+/** Processed history excludes reservations and messages still waiting for proof. */
+export function processedSequence(state: Readonly<RfqSessionState>, saved: readonly Processed[]): number {
+  return saved.reduce((highest, entry) => Math.max(highest, entry.sequence), state.lastSequence);
+}
+
+/** A local final stops session processing. Only the host can establish closure. */
 export async function advanceRfqSession(
   callerState: RfqSessionState,
   candidateMessage: Uint8Array,
   receivedAt: number,
-  saved: readonly { sequence: number; messageHash: string }[] = [],
-  agreementSigned = false,
+  saved: readonly Processed[] = [],
+  finalized = false,
+  deadline?: number,
+): Promise<AdvanceRfqSessionResult> {
+  return advanceSession(!phaseOneWire, callerState, candidateMessage, receivedAt, saved, finalized, deadline);
+}
+
+/** Durable callers use the rules fixed when their record was opened. */
+export async function advanceSession(
+  ordinary: boolean,
+  callerState: RfqSessionState,
+  candidateMessage: Uint8Array,
+  receivedAt: number,
+  saved: readonly Processed[] = [],
+  finalized = false,
   deadline?: number,
 ): Promise<AdvanceRfqSessionResult> {
   let state: RfqSessionState;
@@ -280,7 +364,8 @@ export async function advanceRfqSession(
       "RFQ session state or trusted receipt time is inconsistent",
     );
   }
-  const read = readNegotiationMessage(candidateMessage, state.channelId, negotiationMembers(state));
+  if (!ordinary) return classifyTurn(state, inspectTurn(state, candidateMessage), receivedAt, saved, finalized, deadline);
+  const read = readMessage(candidateMessage, state.channelId, negotiationMembers(state), true);
   if (read.decision !== "pass") {
     return { ...read, reason: `negotiation message refused: ${read.code}` };
   }
@@ -289,17 +374,71 @@ export async function advanceRfqSession(
     return { decision: "pass", state: deepFreeze(state), repeated: true };
   }
   if (saved.some((earlier) => earlier.sequence === message.sequence)) {
-    return refuseTurn("negotiation.number_conflict");
+    return refuseTurnUnderRules("negotiation.number_conflict", true);
   }
-  const current = agreementSigned ? state : closeIfOverdue(state, receivedAt, deadline);
+  const current = finalized ? state : closeIfOverdue(state, receivedAt, deadline);
   if (current.status === "timed-out") {
     return { ...refuseTurn("negotiation.turn_late"), state: deepFreeze(current) };
   }
-  const code = turnRefusal(state, message, agreementSigned, "peer");
+  const code = turnRefusal(state, message, finalized, "peer", true);
   if (code !== null) return refuseTurn(code);
   return {
     decision: "pass",
-    state: applyRfqTurn(state, message, messageHash, receivedAt),
+    state: applyRfqTurn(state, message, messageHash, receivedAt, true),
     repeated: false,
+  };
+}
+
+export function inspectTurn(state: RfqSessionState, candidateMessage: Uint8Array) {
+  const members = negotiationMembers(state);
+  const read = readMessage(candidateMessage, state.channelId, members, false);
+  // A malformed pattern can still carry an authenticated number and hash.
+  const envelope = read.decision === "pass" ? read : readNegotiationEnvelope(candidateMessage, state.channelId, members);
+  return { read, envelope };
+}
+
+/** Shared with authenticated checkpoint replay. The caller validates the session and time. */
+export function classifyTurn(
+  state: RfqSessionState, { read, envelope }: ReturnType<typeof inspectTurn>, receivedAt: number,
+  saved: readonly Processed[] = [], finalized = false, deadline?: number,
+): AdvanceRfqSessionResult {
+  if (envelope.decision !== "pass") {
+    return { ...envelope, reason: `negotiation message refused: ${envelope.code}` };
+  }
+  const { sequence, type, sender } = "unsigned" in envelope ? envelope.unsigned : envelope.message;
+  const { messageHash } = envelope;
+  const unchanged = (outcome: "ignored" | "conflict", repeated = false) =>
+    ({ decision: "pass", state: deepFreeze(state), repeated, outcome } as const);
+  if (finalized) return unchanged("ignored");
+  if ((sequence === state.lastSequence && messageHash === state.lastMessageHash) ||
+      saved.some((entry) => entry.sequence === sequence && entry.messageHash === messageHash)) {
+    return unchanged("ignored", true);
+  }
+  if (state.status !== "open" && state.status !== "accepted") return unchanged("ignored");
+  if (sequence <= processedSequence(state, saved)) return unchanged("conflict");
+  const current = closeIfOverdue(state, receivedAt, deadline);
+  if (current.status === "timed-out") {
+    return { ...refuseTurn("negotiation.turn_late"), state: deepFreeze(current) };
+  }
+  if (state.status === "accepted" && type !== "abort") return unchanged("ignored");
+  const endpoint = { ...state, lastSequence: sequence, lastMessageHash: messageHash };
+  if (type === "abort" || type === "reject") {
+    const actor = sameCanonicalClaimIdentity(sender, state.buyer.primaryClaim) ? "Buyer" : "Seller";
+    const terminal = type === "abort" ? ended(endpoint, "aborted", `${actor} ended the negotiation.`)
+      : ended(endpoint, "rejected", `${actor} declined.`);
+    return { decision: "pass", state: terminal, repeated: false, outcome: "applied" };
+  }
+  if (read.decision !== "pass" || turnRefusal(state, read.message, false, "peer", false) !== null) {
+    delete endpoint.standingProposal;
+    const excess = ++endpoint.turnCount > state.maxTurns;
+    const failure = excess ? ended(endpoint, "max-turns", "No more turns.")
+      : ended(endpoint, "aborted", "The negotiation stopped because a message was invalid.");
+    return { decision: "pass", state: failure, repeated: false, outcome: "wrong" };
+  }
+  return {
+    decision: "pass",
+    state: applyRfqTurn(state, read.message, messageHash, receivedAt, false),
+    repeated: false,
+    outcome: "applied",
   };
 }

@@ -25,10 +25,9 @@ export async function talk(options: Parameters<typeof openTalk>[0] = {}) {
       const fate = fates[role].shift() ?? "arrives";
       sent[role].push(packet.kind === "turn" ? packet.message : packet.kind);
       if (fate === "refused") return { disposition: "rejected", reason: "the other side refused it" };
-      if (fate !== "never arrives") await network.transport.publish(packet);
-      return fate === "arrives"
-        ? { disposition: "acknowledged" }
-        : { disposition: "indeterminate", reason: "no answer" };
+      if (fate === "arrives") return network.transport.publish(packet);
+      if (fate === "answer lost") await network.transport.publish(packet);
+      return { disposition: "indeterminate", reason: "no answer" };
     },
     reconcile: (packet) => network.transport.reconcile(packet),
   });
@@ -71,7 +70,9 @@ export async function directTalk(options: Parameters<typeof openTalk>[0] = {}) {
   const connection = (to: "buyer" | "seller"): DurableRfqLifecycleTransport<NegotiationSignature> => {
     const hand: DurableRfqLifecycleTransport<NegotiationSignature>["publish"] = async (packet) => {
       const result = await opened[to].client.receive(packet);
-      if (!("reason" in result)) return { disposition: "acknowledged" };
+      if (!("reason" in result)) return packet.kind === "turn"
+        ? { disposition: "acknowledged", verifiedAt: at[to === "seller" ? "buyer" : "seller"] }
+        : { disposition: "acknowledged" };
       return { disposition: result.status === "rejected" ? "rejected" : "indeterminate", reason: result.reason };
     };
     return { publish: hand, reconcile: hand };

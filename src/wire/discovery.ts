@@ -7,7 +7,8 @@
 // byte for byte. This stops a Listing from aiming buyer traffic at a server its
 // seller does not control. The document carries the TP-1 profile and states
 // the TP-1 restrictions as its capabilities.
-import { activeRig } from "../internal/rig-context.js";
+import { isPublicEndpoint } from "./listingProfile.js";
+export { isPublicEndpoint } from "./listingProfile.js";
 import { types } from "node:util";
 import { snapshotWireJsonRead } from "../canonical/snapshot.js";
 import { isCanonicalJobId } from "../negotiate/jobId.js";
@@ -48,33 +49,6 @@ const FIELDS = ["format", "profile", "seller", "publicEndpoint", "transport", "l
 const MAX_LISTINGS = 32;
 /** Clock skew tolerated on issuedAt. */
 const ISSUED_SKEW_MS = 60_000;
-
-/**
- * An HTTPS origin: `https://` and an authority, then at most one `/`, with no
- * credentials, path, query or fragment. A request goes to the origin followed
- * by the signed route path, and discovery to its `/.well-known/dacs-seller.json`
- * (RFC 8615), so a path would leave two buyers forming different URLs.
- * Compared byte for byte, never normalized. Before parsing, the spellings the
- * URL parser would repair into another URL are refused: a backslash, a tab or
- * line break anywhere, and a trailing space or control character. Otherwise
- * the parser repairs spellings such as `https:host` or `https:\\host` that a
- * browser resolves against its own page. Spellings it only normalizes (letter
- * case, a default port) are accepted as written; byte equality with the
- * Listing's endpoint is what binds them.
- */
-export function isPublicEndpoint(value: unknown): value is string {
-  if (typeof value !== "string" || value.length === 0 || value.length > 2048) return false;
-  const rig = activeRig();
-  if (rig) return rig.sellerOrigins.includes(value);
-  if (!/^https:\/\/[^/\\]/.test(value) || /[\\\t\n\r]/.test(value) || value.charCodeAt(value.length - 1) <= 0x20) return false;
-  if (!/^https:\/\/[^/]+\/?$/.test(value)) return false;
-  try {
-    const url = new URL(value);
-    return url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash && !value.includes("#") && !value.includes("?");
-  } catch {
-    return false;
-  }
-}
 
 function payloadValid(p: unknown): p is DiscoveryPayload {
   return hasKeys(p, FIELDS) && p.format === DACS_SELLER_DISCOVERY_FORMAT && isTp1WireProfile(p.profile) && isClaim(p.seller) &&
@@ -235,8 +209,9 @@ export const isCommittedRoute = (path: string): boolean => isContinuingRoute(pat
 const STAGE_PATHS: readonly string[] = Object.freeze([DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.commitmentSignature]);
 export const isStageRoute = (path: string): boolean => listHas(STAGE_PATHS, path);
 
-/** Only a delegated session can continue a challenge for a purchase it already began. */
-const CONTINUATION_PATHS: readonly string[] = Object.freeze([DACS_SELLER_HTTP_PATHS.contextChallenge, DACS_SELLER_HTTP_PATHS.context, ...STAGE_PATHS]);
+/** The routes a continuation capability can be minted for: the stages, the context route that opens a purchase, the challenge of a purchase that a delegated session already began, and a talked order's entry where it is served. */
+const CONTINUATION_PATHS: readonly string[] = Object.freeze([DACS_SELLER_HTTP_PATHS.contextChallenge, DACS_SELLER_HTTP_PATHS.context,
+  ...(DACS_SELLER_HTTP_PATHS.entry ? [DACS_SELLER_HTTP_PATHS.entry] : []), ...STAGE_PATHS]);
 const CONTINUATION_SCOPE = ["seller", "publicEndpoint", "listingPin", "buyer", "jobId", "path", "bodyHash", "kind"];
 const CHALLENGE_SCOPE = [...CONTINUATION_SCOPE, "sessionClaim"];
 

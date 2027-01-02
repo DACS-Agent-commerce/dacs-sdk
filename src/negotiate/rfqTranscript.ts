@@ -1,3 +1,4 @@
+import { phaseOneWire } from "../wire/revision.js";
 import { types as nodeTypes } from "node:util";
 
 import type {
@@ -17,10 +18,13 @@ import {
   isSafeTime,
   rfqSessionCheckpointHash,
   validateRfqProposal,
-  type RfqAcceptBody,
   type RfqSessionState,
   type RfqTurnBody,
 } from "./rfq.js";
+import { isRfqAmount } from "./rfqAmount.js";
+import {
+  applyRfqTurn, replayMatchesSession, startRfqReplay, turnRefusal, type RfqTurn,
+} from "./rfqSession.js";
 import type { VerifiedListingInput } from "./fixedPrice.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
 
@@ -160,38 +164,43 @@ function agreementBindsSession(
   );
 }
 
-function acceptSequence(body: unknown): number | undefined {
-  if (
-    body === null ||
-    typeof body !== "object" ||
-    Array.isArray(body) ||
-    nodeTypes.isProxy(body)
-  ) {
-    return undefined;
-  }
-  const candidate = body as Partial<RfqAcceptBody> & DataRecord;
-  if (
-    Object.keys(candidate).length !== 2 ||
-    candidate.rfqBodyVersion !== "1" ||
-    !Number.isSafeInteger(candidate.acceptedSequence) ||
-    (candidate.acceptedSequence ?? 0) < 1
-  ) {
-    return undefined;
-  }
-  return candidate.acceptedSequence;
-}
-
 function originalFields<TSignature>(message: TranscriptMessage<TSignature>) {
   const { signature: _signature, ...unsignedEnvelope } = message;
   return { message, unsignedEnvelope, envelopeHash: sha256Hex(canonicalize(unsignedEnvelope)) };
 }
 
-function validReply(refs: unknown, standing: number | undefined): boolean {
-  if (refs === undefined) return true;
-  if (!isRecord(refs)) return false;
-  const keys = Object.keys(refs);
-  return keys.length === 0 ||
-    (keys.length === 1 && keys[0] === "repliesTo" && standing !== undefined && refs.repliesTo === standing);
+function transcriptTurn(message: TranscriptUnsigned, session: RfqSessionState): RfqTurn | undefined {
+  const { type, body, sequence, sender } = message;
+  let { refs } = message;
+  if (refs !== undefined) {
+    if (!isRecord(refs) || Object.keys(refs).some((name) => name !== "repliesTo")) return;
+    const target = refs.repliesTo;
+    if (!phaseOneWire) {
+      if (Object.keys(refs).length === 0) refs = undefined;
+      else if (target === undefined) return;
+    }
+    if (target !== undefined &&
+      (type === "offer" || !Number.isSafeInteger(target) || target < 1 || target >= sequence)) return;
+  }
+  if (!isRecord(message.body) || body.rfqBodyVersion !== "1" || Object.keys(body).length !== 2) return;
+  if (type === "accept" && "acceptedSequence" in body &&
+    Number.isSafeInteger(body.acceptedSequence) && body.acceptedSequence > 0) {
+    return { type, body, sequence, sender, refs };
+  }
+  if ((type !== "offer" && type !== "counter") ||
+      !("price" in body) || (!phaseOneWire && !Object.hasOwn(body, "price"))) return;
+  if (!phaseOneWire) return { type, body, sequence, sender, refs };
+  if (!isRecord(body.price)) return;
+  const { pricing } = session;
+  // Even a counter with no terms needs a well-formed price on the wire.
+  if (pricing.kind === "negotiable" && pricing.bandCenter.currency === "DEM") {
+    if (body.price.currency !== "DEM" || Object.keys(body.price).length !== 2 || !isRfqAmount(body.price.amount)) return;
+  }
+  return { type, body, sequence, sender, refs };
+}
+
+function invalidTurn(reason: string): RfqTranscriptTurnFailure {
+  return { decision: "fail", code: "rfq.transcript_invalid", reason };
 }
 
 function canonicalString(value: unknown): boolean {
@@ -312,86 +321,52 @@ export async function prepareRfqTranscript<TSignature = unknown>(
     };
   }
 
-  let priorSequence = 0;
-  let expectedSender =
-    session.initiator === "buyer"
-      ? session.buyer.primaryClaim
-      : session.seller.primaryClaim;
-  let standingSequence: number | undefined;
-  let standingProposal: RfqSessionState["standingProposal"];
-  let lastHash: string | undefined;
-  for (let index = 0; index < input.messages.length; index += 1) {
-    const message = input.messages[index]!;
-    const admitted = await verifyTurn(message, session.channelId, priorSequence, verifySignature);
+  let replay = startRfqReplay(session);
+  for (const [index, message] of input.messages.entries()) {
+    const admitted = await verifyTurn(message, session.channelId, replay.lastSequence, verifySignature);
     if (admitted.decision !== "pass") return admitted;
-    if (message.sender !== expectedSender) {
-      return {
-        decision: "fail",
-        reason: "RFQ transcript member turn order is invalid",
-      };
-    }
     const final = index === input.messages.length - 1;
-    try {
-      if (!final) {
-        const expectedType = index === 0 ? "offer" : "counter";
-        if (message.type !== expectedType) {
-          throw new DacsError("RFQ transcript proposal type is invalid", {
-            code: "rfq.transcript_invalid",
-          });
-        }
-        const body = message.body as unknown as DataRecord;
-        if (
-          !isRecord(body) ||
-          body.rfqBodyVersion !== "1" ||
-          !Object.hasOwn(body, "price") ||
-          Object.keys(body).length !== 2 ||
-          !validReply(message.refs, standingSequence)
-        ) {
-          throw new DacsError("RFQ transcript proposal body is malformed", {
-            code: "rfq.transcript_invalid",
-          });
-        }
-        const proposal = validateRfqProposal({ rfqProposalVersion: "1", price: body.price }, session.pricing);
-        standingSequence = message.sequence;
-        standingProposal = {
-          ...proposal,
-          sequence: message.sequence,
-          proposer: message.sender,
-        };
-      } else if (
-        message.type !== "accept" ||
-        standingSequence === undefined ||
-        !validReply(message.refs, standingSequence) ||
-        acceptSequence(message.body) !== standingSequence
-      ) {
-        throw new DacsError("RFQ transcript acceptance is not exact", {
-          code: "rfq.transcript_invalid",
-        });
+    if (!phaseOneWire) {
+      if (message.sender !== replay.expectedSender) {
+        return { decision: "fail", reason: "RFQ transcript member turn order is invalid" };
       }
-    } catch (cause) {
-      if (cause instanceof DacsError) {
-        const code = cause.code;
-        return {
-          decision: "fail",
-          reason: cause.message,
-          ...(code !== undefined && isDacsErrorCode(code) ? { code } : {}),
-        };
+      if (!final && message.type !== (index === 0 ? "offer" : "counter")) {
+        return invalidTurn("RFQ transcript proposal type is invalid");
       }
-      return { decision: "fail", reason: "RFQ transcript turn is malformed" };
     }
-    priorSequence = message.sequence;
-    lastHash = admitted.envelopeHash;
-    expectedSender =
-      message.sender === session.buyer.primaryClaim
-        ? session.seller.primaryClaim
-        : session.buyer.primaryClaim;
+    const turn = transcriptTurn(message, session);
+    const invalidAcceptance = "RFQ transcript acceptance is not exact";
+    const invalidProposal = "RFQ transcript proposal body is malformed";
+    if (final && message.type !== "accept") return invalidTurn(invalidAcceptance);
+    if (!turn) return invalidTurn(message.type === "accept" ? invalidAcceptance : invalidProposal);
+    const code = turnRefusal(replay, turn, false, "peer", !phaseOneWire);
+    if (code === "negotiation.turn_not_yours") {
+      return { decision: "fail", reason: "RFQ transcript member turn order is invalid" };
+    }
+    if (code === "negotiation.turn_type") return invalidTurn("RFQ transcript proposal type is invalid");
+    if (!phaseOneWire && !final && code === "negotiation.price_range" && (turn.type === "offer" || turn.type === "counter")) {
+      try {
+        validateRfqProposal({ rfqProposalVersion: "1", price: turn.body.price }, session.pricing);
+      } catch (cause) {
+        if (cause instanceof DacsError) {
+          const code = cause.code;
+          return {
+            decision: "fail",
+            reason: cause.message,
+            ...(code !== undefined && isDacsErrorCode(code) ? { code } : {}),
+          };
+        }
+        return { decision: "fail", reason: "RFQ transcript turn is malformed" };
+      }
+    }
+    if (code !== null) return invalidTurn(message.type === "accept" ? invalidAcceptance : invalidProposal);
+    replay = applyRfqTurn(replay, turn, admitted.envelopeHash, session.startedAt, !phaseOneWire);
+    if (turn.sequence === session.standingProposal?.sequence && !replay.standingProposal) {
+      return invalidTurn(invalidProposal);
+    }
+    if ((replay.status === "accepted") !== final) return invalidTurn(invalidAcceptance);
   }
-  if (
-    priorSequence !== session.lastSequence ||
-    standingSequence !== session.standingProposal?.sequence ||
-    !exact(standingProposal, session.standingProposal) ||
-    lastHash !== session.lastMessageHash
-  ) {
+  if (!replayMatchesSession(replay, session)) {
     return {
       decision: "fail",
       reason: "RFQ transcript endpoint differs from the accepted checkpoint",

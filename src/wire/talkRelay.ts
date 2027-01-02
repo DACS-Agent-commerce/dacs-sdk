@@ -4,13 +4,10 @@ import { deepFreeze } from "../internal/deepFreeze.js";
 import { bytesToHex, hexBytes } from "../internal/hexBytes.js";
 import { activeRig } from "../internal/rig-context.js";
 import { selectedNodeEndpoint, TP1_APPROVED_IDENTITY_RECORD } from "./profile.js";
-import { hasKeys, isHash, isRecord, isUint, ownedFields } from "./validate.js";
+import { hasKeys, isHash, isRecord, isUint } from "./validate.js";
 
-export interface Relay {
-  readonly origin: string;
-  readonly nodeKey: string;
-  readonly l2psUid: "dacs-p2-testnet";
-}
+import { fields, parseRelay, type Relay } from "./relayAddress.js";
+export { parseRelay, type Relay } from "./relayAddress.js";
 
 export interface InstalledRelay {
   readonly chainIdentity: string;
@@ -19,24 +16,6 @@ export interface InstalledRelay {
 }
 
 export const installedRelays: readonly InstalledRelay[] = deepFreeze([]);
-
-const fields = ["origin", "nodeKey", "l2psUid"] as const;
-
-export function parseRelay(value: unknown): Relay | null {
-  try {
-    if (!hasKeys(value, fields)) return null;
-    const { origin, nodeKey, l2psUid } = ownedFields(value, fields);
-    if (typeof origin !== "string" || !isHash(nodeKey) || l2psUid !== "dacs-p2-testnet") return null;
-    const match = /^wss:\/\/([a-z0-9.-]{1,253})(?::([1-9][0-9]{0,4}))?$/.exec(origin);
-    if (!match || new URL(origin).origin !== origin) return null;
-    const host = match[1]!;
-    if (/^[0-9.]+$/.test(host) ||
-        !host.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return null;
-    return Object.freeze({ origin, nodeKey, l2psUid });
-  } catch {
-    return null;
-  }
-}
 
 function supportedNode(version: string): boolean {
   if (!/^\d+\.\d+\.\d+$/.test(version)) return false;
@@ -107,8 +86,6 @@ export interface RelayReport {
   checkedAt: number | null;
   gate: boolean | null;
   settlement: boolean | null;
-  validator: boolean | null;
-  stake: string | null;
 }
 
 const freshness = 60_000;
@@ -219,9 +196,8 @@ function unwrap(answer: unknown): unknown {
 }
 
 async function query(scope: Scope, total: number, message: string): Promise<unknown> {
-  const data = message === "getNetworkInfo" ? {} : { address: scope.pin.relay.nodeKey };
   const body = JSON.stringify({ method: "nodeCall", params: [
-    { type: "nodeCall", message, sender: null, receiver: null, timestamp: null, data, extra: "" },
+    { type: "nodeCall", message, sender: null, receiver: null, timestamp: null, data: {}, extra: "" },
   ] });
   const end = Math.min(total, current(scope) + 10_000);
   try {
@@ -311,15 +287,8 @@ async function inspect(scope: Scope, report: RelayReport): Promise<void> {
   report.gate = gate.activated;
   report.settlement = settlement.activated;
   if (gate.activated) refuse("relay");
-  const validator = await query(scope, total, "getValidatorInfo");
-  if (current(scope) >= total) refuse();
-  report.validator = validator === null ? false : isRecord(validator) ? true : null;
-  const stake = await query(scope, total, "getStakedAmount");
   const now = current(scope);
-  if (typeof stake === "string" && /^(0|[1-9][0-9]*)$/.test(stake)) report.stake = stake;
-  if (report.validator || (report.stake !== null && report.stake !== "0")) refuse("relay");
-  if (now >= total || now - tip.progress >= freshness ||
-      report.validator !== false || report.stake !== "0") refuse();
+  if (now >= total || now - tip.progress >= freshness) refuse();
 }
 
 // One installation, one ordered sequence of observations across checks and reconnects.
@@ -327,7 +296,7 @@ let queue = Promise.resolve();
 
 export async function checkRelay(config: RelayConfig, signal: AbortSignal): Promise<Readonly<RelayReport>> {
   const report: RelayReport = { status: "unknown", reason: "unknown", origin: null, nodeKey: null, l2psUid: null,
-    chainId: null, height: null, checkedAt: null, gate: null, settlement: null, validator: null, stake: null };
+    chainId: null, height: null, checkedAt: null, gate: null, settlement: null };
   try {
     const now = time(config, signal);
     const pin = installation(config);
@@ -371,6 +340,7 @@ export interface RelayAction<T> {
 export interface RelayConnection {
   readonly socket: WebSocket;
   readonly session: string;
+  readonly closeCode?: RelayCode;
   guard<T>(signal: AbortSignal, action: RelayAction<T>): Promise<RelayResult<T>>;
   close(): void;
 }
@@ -387,7 +357,8 @@ async function verifyHello(data: unknown, relay: Relay, challenge: string, live:
   if (!hasKeys(frame, ["type", "payload", "timestamp"]) || frame.type !== "hello" || !isUint(frame.timestamp) ||
       !hasKeys(frame.payload, ["nodeKey", "session", "proofDomain", "signature"])) refuse("hello");
   const { nodeKey, session, proofDomain, signature } = frame.payload;
-  if (nodeKey !== relay.nodeKey || !isHash(session) || proofDomain !== "l2ps-im:v2" ||
+  // The node writes its own key with 0x, here and in every text that is signed.
+  if (nodeKey !== "0x" + relay.nodeKey || !isHash(session) || proofDomain !== "l2ps-im:v2" ||
       !hasKeys(signature, ["type", "data"]) || signature.type !== "ed25519" ||
       typeof signature.data !== "string" || !/^[0-9a-f]{128}$/.test(signature.data)) refuse("hello");
   const raw = hexBytes(relay.nodeKey).slice();
@@ -544,7 +515,7 @@ export async function connectRelay(config: RelayConfig, signal: AbortSignal,
     if (at >= end) refuse("hello");
     if (!fresh(checkedAt, at)) refuse();
     const guard = guardFrames(scope, checkedAt, live, close);
-    return { ok: true, value: Object.freeze({ socket, session, guard, close: lost }) };
+    return { ok: true, value: Object.freeze({ socket, session, guard, close: lost, get closeCode() { return closed; } }) };
   } catch (error) {
     close(reason(error));
     return { ok: false, code: closed ?? "unknown" };
