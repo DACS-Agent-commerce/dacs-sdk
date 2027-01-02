@@ -1,4 +1,6 @@
 import { hasWriteFailureProof } from "../../src/substrate/demosWriteFailure.js";
+// @ts-expect-error plain JavaScript without declarations
+import { rc35NetworkInfo } from "../helpers/rc35-node-answer.mjs";
 import { endpoint, signedProfile as profile } from "../helpers/operator-route.js";
 import { activeRig } from "../../src/wire/rig.js";
 import assert from "node:assert/strict";
@@ -8,7 +10,7 @@ import { TransactionPostNotSentError } from "../../src/rails/demosClient.js";
 import { AnchorWaitError } from "../../src/substrate/AnchorWaitError.js";
 import { DemosAdapter } from "../../src/substrate/DemosAdapter.js";
 import { demosSignedTransactionProofHash } from "../../src/substrate/demosWriteEvidence.js";
-import { createInMemoryDemosWriteJournal, type DemosWriteJournalRecord } from "../../src/substrate/demosWriteJournal.js";
+import { createInMemoryDemosWriteJournal, type DemosWriteJournalLease, type DemosWriteJournalRecord } from "../../src/substrate/demosWriteJournal.js";
 
 vi.mock("@kynesyslabs/demosdk/websdk", () => ({
   Demos: class {
@@ -74,9 +76,8 @@ async function setup(wallet = key.wallet, rpc = "https://node.invalid") {
     requestBoundedJson: async (_url: string, init: RequestInit) => {
       const { message, data } = JSON.parse(String(init.body)).params[0];
       node.onRead(message);
-      if (message === "getNetworkInfo") return ok({ nodeVersion: { version: node.version, ...(!deployment && { commit: node.commit, dirty: node.dirty }), ...node.build }, forks: {
-        l2psGate: { activated: true, activationHeight: 0 }, referenceBlockRoom10: { activated: node.forkActive }, nonceEnforcement: { activated: node.enforcement, activationHeight: node.activation },
-      } });
+      if (message === "getNetworkInfo") return ok({ nodeVersion: { version: node.version, ...(!deployment && { commit: node.commit, dirty: node.dirty }), ...node.build }, forks: rc35NetworkInfo({
+        currentHeight: node.head, room10: node.forkActive, forks: { nonceEnforcement: { activated: node.enforcement, activationHeight: node.activation } } }).forks });
       if (message === "getAddressNonce") return ok(2);
       if (message === "getTransactionHistory") return { ...ok(null), result: 503 };
       if (message === "getLastBlockNumber") return ok(node.head);
@@ -383,7 +384,7 @@ it("reads the whole window again after an upgrade over an older checkpoint", asy
   // A complete rescan in one pass ends it and starts at the first block.
   const legacy = await restored(olderCheckpoint(current));
   await adapter.reconcileWalletJournal(legacy);
-  assert.deepEqual(node.blocks, [119, ...Array.from({ length: 117 }, (_, i) => 100 + i)]);
+  assert.deepEqual(node.blocks, Array.from({ length: 117 }, (_, i) => 100 + i));
   assert.equal(legacy.snapshot.records[0]?.failureProof?.kind, "never-executed");
   await legacy.release();
 
@@ -432,6 +433,14 @@ async function interruptedScan(forkActive = true) {
   assert.equal(hasWriteFailureProof(saved, key.chainIdentity), false);
   node.blocks = [];
   node.gap = -1;
+  return { ...context, saved };
+}
+
+/** The same interrupted scan with its row as rc.33 wrote it: closed there and read through block 119. */
+async function interruptedOnRc33() {
+  const context = await interruptedScan();
+  const saved = olderCheckpoint({ ...context.saved, closingBuild: "1.0.0-rc.33" });
+  await context.lease.put(saved);
   return { ...context, saved };
 }
 
@@ -488,10 +497,18 @@ it("starts over after the fork and resumes only the new checked range after rest
 });
 
 it.each(["route", "build"])("restarts at 100 on another %s even with the same genesis and node version", async change => {
-  const { lease } = await interruptedScan();
+  const { lease, saved } = await interruptedScan();
   const replacement = await setup(key.wallet, change === "route" ? "https://other.invalid/private" : undefined);
   replacement.node.head = 216;
-  if (change === "build") replacement.node.commit = "new-build";
+  if (change === "build") {
+    // Another commit proves no end. The reviewed commit in another build does, after every block again.
+    replacement.node.commit = "new-build";
+    await assert.rejects(replacement.adapter.reconcileWalletJournal(lease), { ...held, message: /needs a known node build/ });
+    assert.deepEqual(replacement.node.blocks, []);
+    assert.deepEqual(lease.snapshot.records[0], saved);
+    replacement.node.commit = reviewed.commit;
+    replacement.node.build.builtAt = "another build";
+  }
   await replacement.adapter.reconcileWalletJournal(lease);
   assert.deepEqual(replacement.node.blocks, Array.from({ length: 117 }, (_, i) => 100 + i));
   assert.ok(hasWriteFailureProof(lease.snapshot.records[0]!, key.chainIdentity));
@@ -812,7 +829,7 @@ it.each([
 });
 
 it("replaces a known close under its lease and waits for a new margin even after restart", async () => {
-  const { node, journal, lease, recover, saved } = await interruptedScan();
+  const { node, journal, lease, recover, saved } = await interruptedOnRc33();
   Object.assign(node, reviewed);
   await assert.rejects(recover(), held);
   const next = lease.snapshot.records[0]!;
@@ -851,6 +868,7 @@ it("holds across a change during the scan, then starts over from the signed heig
   const { node, lease, recover } = await setup();
   await lease.put(record(lease.generation));
   await assert.rejects(recover(), held);
+  await lease.put({ ...lease.snapshot.records[0]!, closingBuild: "1.0.0-rc.33" });
   node.head = 127;
   node.onRead = message => {
     if (message === "getBlockByNumber" && node.blocks.includes(105)) Object.assign(node, reviewed);
@@ -860,7 +878,7 @@ it("holds across a change during the scan, then starts over from the signed heig
   assert.equal(lease.snapshot.records[0]?.failureProof, undefined);
   node.blocks = [];
   await assert.rejects(recover(), held);
-  assert.deepEqual(node.blocks, [127]);
+  assert.deepEqual(node.blocks, []);
   assert.equal(lease.snapshot.records[0]?.closingBuild, reviewedId);
   assert.equal(lease.snapshot.records[0]?.failureProof, undefined);
   node.head = 143;
@@ -915,11 +933,22 @@ for (const missing of [["commit"], ["dirty"], ["commit", "dirty"]]) {
 
   it(`closes an ordinary write without ${missing.join(" and ")}`, async () => {
     const { lease, recover, node } = await setup();
-    Object.assign(node.build, { commit: "ab".repeat(20), dirty: false });
+    const unflagged = missing.join() === "dirty";
+    Object.assign(node.build, { commit: unflagged ? reviewed.commit : "ab".repeat(20), dirty: false });
     for (const field of missing) delete node.build[field];
-    await lease.put(record(lease.generation));
+    if (unflagged) node.dirty = undefined;
+    const kept = record(lease.generation);
+    await lease.put(kept);
     await assert.rejects(recover(), held);
     node.head += 16;
+    if (unflagged) {
+      // Without the flag the reviewed commit is not shown to be a clean build, so the write stays held and no window is closed.
+      await assert.rejects(recover(), { ...held, message: /needs a known node build/ });
+      assert.deepEqual(lease.snapshot.records, [kept]);
+      assert.deepEqual([node.blocks, node.posts], [[], 0]);
+      await lease.release();
+      return;
+    }
     await recover();
     assert.equal(lease.snapshot.records[0]?.failureProof?.kind, "never-executed");
     assert.equal(node.posts, 0);
@@ -972,12 +1001,12 @@ it("rechecks the signed node answer inside journal publication", () => signedPro
   await lease.release();
 }));
 
-async function interruptedWrite(rpc?: string) {
+async function interruptedWrite(rpc?: string, close = 200) {
   const { lease, recover, node, journal } = await setup(key.wallet, rpc);
   await lease.put(record(lease.generation));
-  node.head = 200;
+  node.head = close;
   await assert.rejects(recover(), held);
-  node.head = 216;
+  node.head = close + 16;
   node.gap = 135;
   await assert.rejects(recover(), held);
   const saved = lease.snapshot.records[0]!;
@@ -988,14 +1017,30 @@ async function interruptedWrite(rpc?: string) {
   return { journal, saved };
 }
 
-async function finishWrite(journal: ReturnType<typeof createInMemoryDemosWriteJournal>, from: number, rpc?: string, legacy = false) {
+/** A close from rc.33 is not proven on: at head 216 rc.35 saves its own close there and the write stays held. */
+async function closeAgain(adapter: DemosAdapter, node: Awaited<ReturnType<typeof setup>>["node"], lease: DemosWriteJournalLease) {
+  Object.assign(node, { head: 216, blocks: [] });
+  await assert.rejects(adapter.reconcileWalletJournal(lease, 1_000, { pollMs: 1 }), { ...held, message: /after closing block 216/ });
+  const row = lease.snapshot.records[0]!;
+  assert.deepEqual([row.failureProof, row.closingBuild, row.closingBlock], [undefined, reviewedId, { number: 216, hash: blockHash(216) }]);
+  assert.deepEqual(node.blocks, [216]);
+  node.blocks = [];
+}
+
+async function finishWrite(journal: ReturnType<typeof createInMemoryDemosWriteJournal>, from: number, rpc?: string, head = 216, closedOnRc33 = false) {
   const { adapter, node, lease } = await setup(key.wallet, rpc);
   await lease.release();
   const next = await journal.acquire(key);
-  node.head = 216;
+  if (closedOnRc33) {
+    await closeAgain(adapter, node, next);
+    node.head = head - 1;
+    await assert.rejects(adapter.reconcileWalletJournal(next), { ...held, message: new RegExp("once block " + head + " is confirmed") });
+    assert.equal(next.snapshot.records[0]?.failureProof, undefined);
+    node.blocks = [];
+  }
+  node.head = head;
   await adapter.reconcileWalletJournal(next);
-  const suffix = Array.from({ length: 217 - from }, (_, i) => i + from);
-  assert.deepEqual(node.blocks, legacy ? [from, ...Array.from({ length: from - 100 }, (_, i) => 100 + i), ...suffix] : suffix);
+  assert.deepEqual(node.blocks, Array.from({ length: head + 1 - from }, (_, i) => i + from));
   assert.equal(next.snapshot.records[0]?.proofProgress, undefined);
   assert.equal(next.snapshot.records[0]?.failureProof?.kind, "never-executed");
   assert.equal(node.posts, 0);
@@ -1016,7 +1061,7 @@ it("resumes the e796241c journal prefix without a closingRoute", async () => {
       hash: blockHash(119), listed: null, binding: "294984486ad0eb510574ea5c780ca9212abe163dc02cc4ba05fcf46e506bb103" },
   });
   await lease.release();
-  await finishWrite(journal, 119, undefined, true);
+  await finishWrite(journal, 100, undefined, 232, true);
 });
 
 it("keeps an e796241c row held through an interrupted reread and gives its saved range no credit", async () => {
@@ -1029,7 +1074,7 @@ it("keeps an e796241c row held through an interrupted reread and gives its saved
   for (let attempt = 0; attempt < 2; attempt++) {
     node.blocks = [];
     await assert.rejects(recover(), held);
-    assert.deepEqual(node.blocks.slice(0, 2), [119, 100]);
+    assert.deepEqual(node.blocks.slice(0, 2), [100, 101]);
     const row = lease.snapshot.records[0]!;
     assert.equal(row.failureProof, undefined);
     assert.deepEqual([row.closingBlock, row.closingBuild], [saved.closingBlock, saved.closingBuild]);
@@ -1037,14 +1082,14 @@ it("keeps an e796241c row held through an interrupted reread and gives its saved
   node.gap = -1;
   node.blocks = [];
   await recover();
-  assert.deepEqual(node.blocks, [119, ...Array.from({ length: 117 }, (_, i) => 100 + i)]);
+  assert.deepEqual(node.blocks, Array.from({ length: 117 }, (_, i) => 100 + i));
   assert.ok(hasWriteFailureProof(lease.snapshot.records[0]!, key.chainIdentity));
   assert.equal(node.posts, 0);
   await lease.release();
 });
 
 it("ends a write whose node changed inside its closing window, then settles the wallet's next payment there", async () => {
-  const { adapter, node, lease, recover } = await interruptedScan();
+  const { adapter, node, lease, recover } = await interruptedOnRc33();
   Object.assign(node, reviewed);
   await assert.rejects(recover(), held);
   node.head = 231;
@@ -1106,12 +1151,13 @@ it.each([
     await lease.release();
     return journal;
   };
-  await finishWrite(await keep(interrupted), 100, rpc);
-  await finishWrite(await keep(generation => ({ ...saved(generation), stage: "broadcast-intent" })), 100, rpc);
+  await finishWrite(await keep(interrupted), 100, rpc, 232, true);
+  await finishWrite(await keep(generation => ({ ...saved(generation), stage: "broadcast-intent" })), 100, rpc, 232, true);
 
   // An interruption of that one repeated scan is resumed. The range is not read from its start each time.
   const again = await keep(interrupted), first = await setup(key.wallet, rpc), lease = await again.acquire(key);
-  Object.assign(first.node, { head: 216, gap: 135 });
+  await closeAgain(first.adapter, first.node, lease);
+  Object.assign(first.node, { head: 232, gap: 135 });
   await assert.rejects(first.adapter.reconcileWalletJournal(lease, 1_000, { pollMs: 1 }), held);
   assert.equal(first.node.blocks[0], 100);
   assert.equal(first.node.posts, 0);
@@ -1120,18 +1166,19 @@ it.each([
   const progress = lease.snapshot.records[0]?.proofProgress;
   await first.lease.release();
   await lease.release();
-  await finishWrite(again, 119, rpc);
-  assert.deepEqual(progress, (await interruptedWrite(rpc)).saved.proofProgress);
+  await finishWrite(again, 119, rpc, 232);
+  assert.deepEqual(progress, (await interruptedWrite(rpc, 216)).saved.proofProgress);
 
   const longer = await keep(interrupted), resumed = await longer.acquire(key);
-  Object.assign(first.node, { blocks: [], gap: 155 });
+  await closeAgain(first.adapter, first.node, resumed);
+  Object.assign(first.node, { head: 232, gap: 155 });
   await assert.rejects(first.adapter.reconcileWalletJournal(resumed, 1_000, { pollMs: 1 }), held);
   assert.equal(first.node.blocks[0], 100);
   assert.equal(first.node.posts, 0);
   assert.equal(resumed.snapshot.records[0]?.failureProof, undefined);
   assert.equal(resumed.snapshot.records[0]?.proofProgress?.number, 139);
   await resumed.release();
-  await finishWrite(longer, 139, rpc);
+  await finishWrite(longer, 139, rpc, 232);
 
   // A finished end stays finished, with no block read and no new save.
   const ended = await keep(generation => ({ ...saved(generation), failureProof: { kind: "never-executed", binding: proofBinding } }));
@@ -1157,7 +1204,7 @@ it("rereads the whole range after the signed profile changes on the same endpoin
 
 it.each(["listing", "boundary", "interrupted", "consistent"])(
   "carries an intact prefix across a new closing build and restart (%s)", async mode => {
-    const { journal, node, lease, recover, saved } = await interruptedScan();
+    const { journal, node, lease, recover, saved } = await interruptedOnRc33();
     Object.assign(node, reviewed);
     await assert.rejects(recover(), held);
     const renewed = lease.snapshot.records[0]!;
@@ -1175,13 +1222,35 @@ it.each(["listing", "boundary", "interrupted", "consistent"])(
     if (mode === "listing") fresh.node.listed = 105;
     if (mode === "boundary") fresh.node.changed = saved.proofProgress!.number;
     if (mode === "interrupted") fresh.node.gap = 135;
-    const reread = fresh.adapter.reconcileWalletJournal(resumed);
-    if (mode === "consistent") {
-      await reread;
-      assert.ok(hasWriteFailureProof(resumed.snapshot.records[0]!, key.chainIdentity));
-    } else {
-      await assert.rejects(reread, held);
-      assert.deepEqual(resumed.snapshot.records[0], renewed);
+    const savedAt = renewed.updatedAt + 1_000;
+    const clock = mode === "interrupted" ? vi.spyOn(Date, "now").mockReturnValue(savedAt) : undefined;
+    try {
+      const reread = fresh.adapter.reconcileWalletJournal(resumed);
+      if (mode === "consistent") {
+        await reread;
+        assert.ok(hasWriteFailureProof(resumed.snapshot.records[0]!, key.chainIdentity));
+      } else {
+        await assert.rejects(reread, held);
+        const row = resumed.snapshot.records[0]!;
+        assert.equal(row.failureProof, undefined);
+        // The interrupted read saves the part it checked again, now as read on this build. Nothing else of the row changes.
+        if (mode === "interrupted") {
+          const { build } = (await interruptedWrite()).saved.proofProgress!;
+          const prefix = { build, head: 232, number: 119, hash: blockHash(119), listed: null };
+          const writeBinding = sha256Hex(canonicalize({
+            kind: "never-executed", chain: key.chainIdentity, writeId: renewed.writeId, owner: renewed.owner, nonce: renewed.nonce,
+            txRef: renewed.txRef, signed: renewed.signedTransaction, digest: renewed.signedTransactionHash,
+            build: renewed.closingBuild ?? null, ...(renewed.closingRoute === undefined ? {} : { route: renewed.closingRoute }),
+            reference: renewed.confirmedReference ?? null, closing: renewed.closingBlock ?? null,
+          }));
+          const binding = sha256Hex(canonicalize({ writeBinding, prefix }));
+          assert.deepEqual(row, { ...renewed, generation: renewed.generation + 1, updatedAt: savedAt,
+            proofProgress: { ...prefix, binding } });
+          assert.notEqual(binding, renewed.proofProgress!.binding);
+        } else assert.deepEqual(row, renewed);
+      }
+    } finally {
+      clock?.mockRestore();
     }
     assert.equal(fresh.node.blocks[0], 100);
     assert.equal(node.posts + fresh.node.posts, 0);
@@ -1278,7 +1347,11 @@ it("keeps the original bytes if publishing the repeated checkpoint fails", async
 it("starts from the first block after another build change following a repeated save", async () => {
   const { node, lease, attempt } = await checkpointRetry(199);
   const repeated = await attempt(201, 100, 216, [199]);
+  // Another commit proves no end, so no block is read there. The reviewed commit in another build starts from the first block.
   node.commit = "next-build";
+  const refused = await attempt(105, 100, 99, []);
+  assert.equal(JSON.stringify(refused), JSON.stringify(repeated));
+  Object.assign(node, { commit: reviewed.commit, build: { builtAt: "another build" } });
   const row = await attempt(105, 100, 120, []);
   assert.equal(JSON.stringify(row), JSON.stringify(repeated));
   await lease.release();

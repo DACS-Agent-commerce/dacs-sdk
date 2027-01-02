@@ -263,12 +263,12 @@ describe("shared storage-write fate proof module", () => {
         });
       }
       // The write, then its number, then the head: a node that is behind at either is still behind at the head.
-      expect(node.asked.slice(-(proven ? 5 : 4))).toEqual([
+      expect(node.asked.slice(-(proven ? 6 : 4))).toEqual([
         "getTransactionStatus",
         "getTxByHash",
         "getAddressNonce",
         "getLastBlockNumber",
-        ...(proven ? ["getNetworkInfo"] : []),
+        ...(proven ? ["getNetworkInfo", "getTransactionHistory"] : []),
       ]);
     }
   });
@@ -329,12 +329,24 @@ describe("shared storage-write fate proof module", () => {
     }
   });
 
-  it("proves a write with its reference block from every block up to the end, and never asks for the account number", async () => {
+  it("proves a write with its reference block from every block up to the end, and asks for the account number once", async () => {
+    // The proof asks for the number once, to find a contradiction. Where the number is used, the node shows the other transaction in block 104.
+    const other = { hash: OTHER, status: "confirmed", blockNumber: 104, content: { type: "native", from: ADDRESS, from_ed25519_address: ADDRESS,
+      nonce: NONCE, gcr_edits: [{ type: "nonce", operation: "add", account: ADDRESS, amount: 1 }] } };
+    const usedByOther = { listed: { 104: [OTHER] }, replies: {
+      getTransactionHistory: () => envelope(200, [other]),
+      getTransactionStatus: ({ hash }: Record<string, unknown>) => hash === OTHER ? envelope(200, { state: "included", blockNumber: 104 }) : undefined,
+      getTxByHash: ({ hash }: Record<string, unknown>) => hash === OTHER ? envelope(200, other) : undefined,
+    } };
     for (const numbers of [[NONCE - 1], [NONCE], [null]]) {
-      const node = scriptedNode({ numbers });
-      await expect(proveOwn(node)).resolves.toEqual(NEVER);
-      expect(node.blocksRead).toEqual(through(REFERENCE, END));
-      expect(node.asked).not.toContain("getAddressNonce");
+      const used = numbers[0] === NONCE;
+      const node = scriptedNode({ numbers, ...(used ? usedByOther : {}) });
+      // An account number that cannot be read keeps the write held, after the same reads.
+      if (numbers[0] === null) {
+        await expect(proveOwn(node)).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN, cause: { message: "the account number cannot be read" } });
+      } else await expect(proveOwn(node), String(numbers[0])).resolves.toEqual(NEVER);
+      expect(node.blocksRead).toEqual([...through(REFERENCE, END), ...(used ? [104] : [])]);
+      expect(node.asked.filter((message) => message === "getAddressNonce")).toHaveLength(1);
       await expect(proveOwn(scriptedNode({ numbers, head: END - 1 }))).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
       await expect(proveOwn(scriptedNode({ numbers }), { closingBlock: null })).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
     }

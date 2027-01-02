@@ -328,12 +328,12 @@ it("finishes on the second 45 second call at two seconds per read and starts fre
   for (const reader of [prove, restarted]) {
     const second = attempt(reader, { budget: 45_000 });
     assert.deepEqual(await second.result, proof);
-    assert.deepEqual(second.counts(), [20, 20, 20]);
+    assert.deepEqual(second.counts(), [21, 21, 21]);
     assert.deepEqual(second.hashes, [target, target]);
   }
   const uninterrupted = attempt(await freshProof());
   assert.deepEqual(await uninterrupted.result, proof);
-  assert.deepEqual(uninterrupted.counts(), [37, 37, 37]);
+  assert.deepEqual(uninterrupted.counts(), [38, 38, 38]);
 });
 
 it("uses the verified part of a batch when the interval ends during its reads", async () => {
@@ -512,10 +512,11 @@ it("fits serial replies within each request and resumes an interrupted signed wi
   // The minimum and calls describe the ordinary scan with all five margin
   // blocks fresh. Only an interrupted signed scan can use the shorter retry.
   const cases = [
-    { budget: 45_000, input: {}, before: 0, after: 0, minimum: 15, calls: [1, 2, Infinity], resumed: [1, 2, 5], boundary: { delay: 2_999, expected: 4 } },
-    { budget: 30_000, input: {}, before: 0, after: 0, minimum: 15, calls: [2, Infinity, Infinity], resumed: [2, 5, 7], boundary: { delay: 1_999, expected: 4 } },
+    { budget: 45_000, input: {}, before: 0, after: 0, minimum: 15, calls: [1, 2, Infinity], resumed: [1, 2, 5], boundary: { delay: 2_999, expected: 5 } },
+    { budget: 30_000, input: {}, before: 0, after: 0, minimum: 15, calls: [2, Infinity, Infinity], resumed: [2, 5, 8], boundary: { delay: 1_999, expected: 5 } },
     // Three identity reads and status precede the proof. The address and head follow.
-    { budget: 45_000, input: {}, before: 4, after: 2, minimum: 15, calls: [1, 3, Infinity], resumed: [1, 3, 6] },
+    // Known limit: at 3,000 ms per read the last reads no longer fit in one request, so the write stays held.
+    { budget: 45_000, input: {}, before: 4, after: 2, minimum: 15, calls: [1, 3, Infinity], resumed: [1, 3, Infinity] },
     // A seller line checks identity, account and head before the unused-number proof.
     { budget: 30_000, input: { signedReference: undefined, hash: null }, before: 5, after: 0, minimum: 13, calls: [1, Infinity, Infinity] },
     { budget: 30_000, input: { signedReference: undefined }, before: 0, after: 0, minimum: 15, calls: [1, Infinity, Infinity] },
@@ -532,7 +533,7 @@ it("fits serial replies within each request and resumes an interrupted signed wi
       const cold = await attempt(await freshProof(), { input }).result;
       assert.deepEqual(cold, proof);
       let finished = Infinity;
-      for (let call = 1; call <= 7; call++) {
+      for (let call = 1; call <= 8; call++) {
         const run = attempt(prove, { input, delay, budget: budget - before * delay });
         try {
           assert.deepEqual(await run.result, cold);
@@ -562,7 +563,7 @@ it("reconnects an interrupted margin only for the same proof, through an identic
   assert.deepEqual(await retry.result, proof);
   assert.deepEqual(retry.blocks, [end]);
   assert.deepEqual(retry.answered, ["getNetworkInfo", "getLastBlockNumber", "getBlockByNumber",
-    "getTransactionStatus", "getTxByHash", "getLastBlockNumber", "getNetworkInfo", "getTransactionHistory"]);
+    "getTransactionStatus", "getTxByHash", "getLastBlockNumber", "getTransactionHistory", "getAddressNonce", "getNetworkInfo"]);
   const next = attempt(prove);
   assert.deepEqual(await next.result, proof);
   assert.deepEqual(next.blocks, [reference, closing, ...through(end - 5, end)]);
@@ -692,10 +693,10 @@ it("finishes alternating purchases and repeats each proof with fresh checks", as
     const cold = await attempt(await freshProof(), write).result;
     const second = attempt(prove, { ...write, budget: 45_000 });
     assert.deepEqual(await second.result, cold);
-    assert.deepEqual(second.counts(), [20, 20, 20]);
+    assert.deepEqual(second.counts(), [21, 21, 21]);
     const repeat = attempt(prove, { ...write, budget: 45_000 });
     assert.deepEqual(await repeat.result, cold);
-    assert.deepEqual(repeat.counts(), [15, 15, 15]);
+    assert.deepEqual(repeat.counts(), [16, 16, 16]);
     assert.deepEqual(repeat.hashes, [write.input.hash, write.input.hash]);
   }
 });
@@ -707,7 +708,7 @@ it("combines verified ranges from overlapping reads in either completion order",
   for (const write of [earlier, {}]) {
     const run = attempt(prove, { ...write, budget: 45_000 });
     assert.deepEqual(await run.result, await attempt(await freshProof(), write).result);
-    assert.deepEqual(run.counts(), [20, 20, 20]);
+    assert.deepEqual(run.counts(), [21, 21, 21]);
   }
 });
 
@@ -1048,6 +1049,12 @@ it("resumes a timed out locked scan with a new opaque handle and verifies its bo
     assert.deepEqual(stopped.blocks, [], change);
     saved = undefined;
     const next = await again();
+    if (change === "build") {
+      // Another commit proves no end, whatever was saved.
+      await assert.rejects(next.result, { ...held, cause: new Error("only the reviewed clean rc.35 build can prove the end of a write") });
+      assert.deepEqual(next.blocks, [], change);
+      continue;
+    }
     assert.deepEqual(await next.result, proof, change);
     assert.deepEqual(next.blocks, full, change);
   }
