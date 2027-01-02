@@ -3,15 +3,17 @@
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS, completeWireEffect, inspectWireOperation } from '@kynesyslabs/dacs/wire';
+import { contentHash, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS, completeWireEffect, inspectWireOperation, wireOperationBinding, wireRequestHash } from '@kynesyslabs/dacs/wire';
+import { journalStore, reserveEffect } from '../../../dist/wire/journal.js';
 import { createAbandonedPurchaseState } from '../src/dacs/abandoned-purchase.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from '../src/dacs/seller-capacity-defaults.mjs';
 import { createPurchaseCapacity, SLOT_UNITS } from '../src/dacs/seller-purchase-capacity.mjs';
-import { createReservationCoordinator } from '../src/dacs/seller-reservation-accounting.mjs';
+import { createReservationCoordinator, requestNonceKey } from '../src/dacs/seller-reservation-accounting.mjs';
 import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { nativePaymentWorld } from './helpers/native-payment-wire-fixture.mjs';
-import { accountingFixture, BUYER, CONTEXT, JOB, JOB2, PAYMENTS, PIN, PROPOSALS, SELLER, T0 } from './helpers/reservation-accounting-fixture.mjs';
+import { accountingFixture, BUYER, CONTEXT, JOB, JOB2, OTHER, PAYMENTS, PIN, PROPOSALS, SELLER, T0 } from './helpers/reservation-accounting-fixture.mjs';
+import { PUBLIC_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
 const HOUR = 3_600_000;
 const COMMITMENTS = '/dacs/v1/commitments';
@@ -380,4 +382,98 @@ test('the coordinator requires the commitment to remain available after wire ver
   await assert.rejects(reserve(false), { code: 'context_session_terminal', status: 409 });
   assert.deepEqual([f.rows(), f.nonces(), f.payments()], [[], [], []]);
   assert.equal((await reserve(true)).state, 'new');
+});
+
+/**
+ * JOB on a store bound to `kind`, committed unless `commit` is false. The seller's records show its delivery. `payment` builds a payment
+ * request that reserves in the wire journal; `retire` ends the session and gives the place back after a restart, with the payment
+ * operation `none` (never asked) or `ended` (asked, with no answer).
+ */
+async function pricedOrder(t, kind, { commit = true } = {}) {
+  let ended = false;
+  const f = await accountingFixture(t, { contextSessionState: ({ jobId }) => (ended && jobId === JOB ? 'finalised' : null),
+    retainsCommitmentWork: () => true, keepsPurchase: () => true,
+    wireOperationView: target => ({ ...inspectWireOperation(f.journal, target), delivered: target.path === PAYMENTS }) });
+  const agreement = { jobId: JOB, listingRef: PIN, derivedFromPattern: kind === 'rfq' ? 'rfq' : 'fixed-price',
+    parties: [{ role: 'buyer', primaryClaim: BUYER.claim }, { role: 'seller', primaryClaim: SELLER.claim }],
+    signatures: [BUYER, SELLER].map(({ claim, signBytes }) => ({ party: claim, algorithm: 'ed25519', value: signBytes(Buffer.from('TEST agreement')).toString('base64url') })) };
+  const agreementHash = contentHash(agreement), scopeHash = sha256Hex('context scope');
+  const internals = () => sellerStoreInternals(f.store());
+  const bind = () => f.store().bind({ seller: SELLER.claim, listingPin: PIN, kind, ...(kind === 'rfq' && { notAfter: T0 + 24 * HOUR }),
+    transportAgreementOf: jobId => (jobId === JOB ? agreement : null), boundAgreementHashOf: jobId => (jobId === JOB ? agreementHash : null) });
+  const answered = async (input) => completeWireEffect(f.journal, await f.reserve(input), { status: 200, text: '{"status":"done"}' });
+  bind();
+  if (kind === 'rfq') {
+    internals().transaction(() => internals().keepPurchaseProfileWithin(JOB, PUBLIC_PROFILE));
+    await answered(await f.admitContext(f.payload({ path: CONTEXT, agreementHash: scopeHash })));
+    f.db.prepare("INSERT INTO kit_context_admissions VALUES (?, ?, ?, 'settled', 1, ?)").run(JOB, BUYER.claim, T0, JSON.stringify({
+      jobId: JOB, buyer: BUYER.claim, seller: SELLER.claim, listingPin: PIN, state: 'settled', contextOutcome: 'success', contextScopeHash: scopeHash }));
+  } else await answered(await f.admit(f.payload({ agreementHash })));
+  if (commit) await answered(await f.admit(f.payload({ path: COMMITMENTS, agreementHash })));
+  const payment = ({ retained = true, ...change } = {}) => {
+    const payload = f.payload({ path: PAYMENTS, agreementHash, ...change }), input = f.args(payload);
+    return { ...input, checked: { ...input.checked, retainsCommitment: () => retained,
+      reserve: async () => reserveEffect(journalStore(f.journal), { key: requestNonceKey(payload), binding: wireOperationBinding(payload),
+        requestHash: wireRequestHash(payload), seller: payload.seller, jobId: payload.jobId, path: PAYMENTS }) } };
+  };
+  return { f, payment,
+    retire: async (operation) => {
+      if (operation === 'ended') completeWireEffect(f.journal, await f.reserve(payment()), null);
+      ended = true; f.setTime(f.now() + 2 * HOUR);
+      f.reopen(); bind();
+      internals().transaction(() => internals().retireSlotsWithin(f.now()));
+      assert.deepEqual(f.db.prepare('SELECT job, job_retired FROM kit_slot_retirements').all(), [{ job: JOB, job_retired: 1 }]);
+      assert.deepEqual(f.jobRows(), []);
+    },
+    /** Every table of the store and every file of the journal. */
+    contents: () => ({ files: f.files(), tables: f.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all()
+      .map(({ name }) => [name, f.db.prepare(`SELECT * FROM "${name}"`).all()]) }) };
+}
+
+for (const [kind, price] of [['fixed', 'fixed price'], ['rfq', 'price range']]) for (const operation of ['none', 'ended']) {
+  test(`a delivered order with a ${price} that gave up its place takes its payment once and answers it (payment operation ${operation})`, async (t) => {
+    const w = await pricedOrder(t, kind);
+    await w.retire(operation);
+    const input = w.payment(), effect = await w.f.reserve(input);
+    assert.equal(effect.state, operation === 'none' ? 'new' : 'recover');
+    completeWireEffect(w.f.journal, effect, DELIVERED);
+    const before = w.contents();
+    await assert.rejects(w.f.reserve(input), { code: 'peer_request_replayed', status: 409 });
+    assert.deepEqual(w.contents(), before);
+    const again = await w.f.reserve(w.payment()), operations = files => files.filter(name => !name.startsWith('k-'));
+    assert.deepEqual([again.state, again.outcome], ['completed', DELIVERED]);
+    assert.deepEqual(operations(w.f.files()), operations(before.files), 'a later report starts no further attempt');
+    assert.deepEqual(w.f.jobRows(), [], 'the order takes no new place');
+  });
+
+  test(`an order with a ${price} that gave up its place refuses a payment that is not its own (payment operation ${operation})`, async (t) => {
+    const w = await pricedOrder(t, kind);
+    await w.retire(operation);
+    const before = w.contents();
+    for (const [name, change, code] of [
+      ['another buyer', { buyer: OTHER.claim }, 'peer_job_conflict'],
+      ['another Agreement', { agreementHash: sha256Hex('another agreement') }, 'peer_job_conflict'],
+      ['another profile', { profile: { ...PUBLIC_PROFILE, id: 'TEST-other-profile' } }, 'context_job_closed'],
+      ['no commitment held', { retained: false }, 'context_job_closed'],
+    ]) {
+      await assert.rejects(w.f.reserve(w.payment(change)), { code, status: 409 }, name);
+      assert.deepEqual(w.contents(), before, name);
+    }
+  });
+}
+
+test('a price range refuses a payment for an unknown job, an uncommitted order and an order that did not give up its place', async (t) => {
+  const unknown = { code: 'peer_unknown_job', status: 404 };
+  const refuses = async (w, change) => {
+    const before = w.contents();
+    await assert.rejects(w.f.reserve(w.payment(change)), unknown);
+    assert.deepEqual(w.contents(), before);
+  };
+  const retired = await pricedOrder(t, 'rfq');
+  await retired.retire('ended');
+  await refuses(retired, { jobId: JOB2 });
+  await refuses(await pricedOrder(t, 'rfq', { commit: false }));
+  const open = await pricedOrder(t, 'rfq');
+  assert.equal(open.f.db.prepare('DELETE FROM peer_jobs WHERE job = ?').run(JOB).changes, 1);
+  await refuses(open);
 });

@@ -20,7 +20,8 @@ const { createSellerDurableState } = await import('../../src/dacs/seller-durable
 export const NEXT = JOB.slice(0, -1) + 'B';
 const wallet = key => ({ ...key, signWallet: bytes => '0x' + key.signBytes(Buffer.from(bytes)).toString('hex') });
 
-export async function readySeller(t, { journal = false, evidence = true } = {}) {
+// `prepare(f)` can change the fixture's config, its Listing included, before anything is opened.
+export async function readySeller(t, { journal = false, evidence = true, prepare = null } = {}) {
   const f = await commitmentFixture(t, { vetMode: 'counterparty',
     recoveryProfile: RECOVERY_PROFILE, deferPaymentEvidence: true });
   const dir = f.dir;
@@ -79,7 +80,8 @@ export async function readySeller(t, { journal = false, evidence = true } = {}) 
     reconcilePaymentEvidence: payments.reconcilePaymentEvidence,
     twoSided: () => ({ beforeSigning() {}, commitmentStart: () => ({ height: 0 }), finalResultFrom: 'not-active', listed: async () => true }),
   });
-  const state = await createSellerDurableState({ dir, integritySigner: f.config.signer, listingPin: listingPin(f.listing) });
+  await prepare?.(f);
+  const state = await createSellerDurableState({ dir, integritySigner: f.config.signer, listingPin: listingPin(f.config.listing) });
   t.after(() => state.close());
   let agent = await f.open();
   async function purchase(jobId = JOB, ordinary = false) {
@@ -108,7 +110,7 @@ export async function readySeller(t, { journal = false, evidence = true } = {}) 
     assert.deepEqual(sends, signatures);
   }
   return {
-    dir, state, node, local: f.local, purchase, checkCreates, get agent() { return agent; },
+    f, dir, state, node, local: f.local, purchase, checkCreates, get agent() { return agent; },
     async restart(overrides) { agent.close(); agent = await f.open(overrides); },
     async ordinaryPurchase() {
       const firstAgreement = f.controls.agreement;

@@ -49,7 +49,7 @@ export async function installPaidWorldSeams({ mock }) {
 
   const protocol = client('protocol-purchases');
   const purchases = await import(protocol);
-  mock.module(protocol, { namedExports: { ...purchases, createProtocolPurchases(options) {
+  const hooked = create => options => {
     if (!options.passiveOnly && seams.omitProtocolOption) {
       options = { ...options, dacsProtocol: { ...options.dacsProtocol } };
       if (seams.omitProtocolOption === 'buyerAccess') delete options.buyerAccess;
@@ -59,8 +59,11 @@ export async function installPaidWorldSeams({ mock }) {
     const slot = readers.get(options.dacsProtocol?.sellerTransport);
     if (slot && !seams.endpointOnly) slot.reader = fixtureApproval({ db: options.db, binding: options.admission.binding });
     seams.protocolOptions.push(options);
-    return purchases.createProtocolPurchases(options);
-  } } });
+    return create(options);
+  };
+  // The client's index takes the public factory; both names get the same stand-in around the real one.
+  mock.module(protocol, { namedExports: { ...purchases, createProtocolPurchases: hooked(purchases.createProtocolPurchases),
+    createPublicProtocolPurchases: hooked(purchases.createPublicProtocolPurchases) } });
   const receiptModule = '@kynesyslabs/dacs-client/dacs/sr2-receipts';
   const receipts = await import(receiptModule);
   mock.module(receiptModule, { namedExports: { ...receipts, createAuthenticatedReceiptReader(options) {

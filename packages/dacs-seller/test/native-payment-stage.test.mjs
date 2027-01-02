@@ -29,6 +29,8 @@ import { twoSidedProfile } from '../src/dacs/session-admission.mjs';
 import { heldNativeEvidence } from '../src/dacs/payment-evidence-refusal.mjs';
 import { deliveryCheck, deliveryCheckRefused } from '../src/dacs/seller-payment-resume.mjs';
 import { isEvidenceMissing } from '../src/dacs/seller-unsigned-step.mjs';
+import { isRangeOrder } from '../src/dacs/negotiation/range-payment.mjs';
+import { watchPaymentRecord } from '../src/dacs/payment-record-wait.mjs';
 import { missingDeliveryRecords, retainedPaymentStore } from '../src/dacs/payment-phase.mjs';
 
 // Run the payment functions with counted capabilities. Keep the reads at their agent boundaries
@@ -66,7 +68,7 @@ function paymentWorld(commitOnSignature, order = savedOrder(purchaseChecks({ buy
   const session = { jobId: JOB, commitment: { record: 'commitment' }, agreementAnchor: {}, agreement: 'agreement', nativeEvidenceWork: work,
     deliverySentReport: { settlementId: intake.settlementId }, deliveryReady: { fulfilmentId: 'one', contentHash: 'report' } };
   const ports = {
-    heldNativeEvidence, isEvidenceMissing, twoSidedOrder: orderReader(order),
+    heldNativeEvidence, isEvidenceMissing, isRangeOrder, twoSidedOrder: orderReader(order),
     recordWait: null, // The host gives one in the counterparty Vet mode only (host.mjs); this payment has all its records.
     allowWork: async (state, action) => {
       assert.equal(state, session);
@@ -128,6 +130,48 @@ test('a late two-sided checkpoint missing both payment records tries only passiv
     assert.equal(await advance({ session, ...request, requestedEvidence: NATIVE_PAYMENT_EVIDENCE }), recovered);
     session.deliveryWalletJournal = 'wallet';
   }
+});
+
+// The first report of a payment whose record is saved and sent before the delivery. The record is in a block `blockMs` after it was sent, by
+// the clock that only the injected pause moves.
+function recordFirstWorld(pattern, blockMs) {
+  const events = [], sleeps = [];
+  let time = 0, sentAt = null;
+  const session = { jobId: JOB, commitment: { record: { jobId: JOB, pattern } }, agreementAnchor: {}, agreement: { derivedFromPattern: pattern } };
+  const ports = {
+    heldNativeEvidence, isEvidenceMissing, isRangeOrder, watchPaymentRecord, twoSidedOrder: () => true,
+    recordWait: { sleep: async ms => { sleeps.push(ms); time += ms; return true; } }, heldFor: () => () => true,
+    commitOnSignature: false, NATIVE_PAYMENT_EVIDENCE, nativeEvidence: {}, deliveryContext: {}, nativeDelivery: {}, nativeDeliverySubstrate: 'fixture', deliveryEvidenceEnabled: false,
+    SellerAgentError: class extends Error {}, paymentTxHash: hash => hash, contentHash: value => JSON.stringify(value), canonicalize: JSON.stringify, sha256Hex: value => value,
+    ownFinish: { getStore: () => undefined }, resumeAdmission: { getStore: () => undefined }, deliverableJournal: null,
+    commit: async () => {}, updatePaymentsToCheck: async () => {}, allowWork: async () => {}, persist() {}, recordAnchorError: (_work, error) => { throw error; },
+    isPendingPaymentAnswer: answer => answer.status === 'held', rangeDeliveryHold: async () => null, recoverNativeDeliveryBinding: async () => ({ status: 'none' }),
+    paymentRecheck: () => ({ refused: false }), withDeliveryCheck: (_check, run) => run(), nativeDeliveryBinding: () => ({}),
+    startNativePaymentEvidence: async ({ hash, payerPayingKey }) => ({ work: session.nativeEvidenceWork = { txHash: hash, payerPayingKey, deliveryFirst: false, anchorOutcome: 'not-sent',
+      agreementHash: JSON.stringify(session.agreement), commitmentHash: JSON.stringify(session.commitment.record), intake: { permitId: 'permit' } } }),
+    ensureNativePaymentEvidence: async (_session, work) => { events.push('record sent'); sentAt = time; work.anchorOutcome = 'sent'; },
+    readNativeEvidenceWork: async () => sentAt !== null && time >= sentAt + blockMs ? { disposition: 'present', signedProjection: {}, receipt: {} } : { disposition: 'absent', reason: 'TEST not in a block' },
+    runSdkDeliveryReady: async () => {
+      events.push('delivered');
+      return { status: 'delivery-ready', ready: { finalisation: {}, result: { fulfilmentId: 'one', artifact: { anchoredValue: 'report' }, evidence: {}, anchorReceipt: {} } } };
+    },
+    checkPersistedNativeDelivery: async () => ({ ready: session.deliveryReady, reread: { receipt: {} }, problem: null }),
+    finishDeliveryEvidence: (_session, _work, _report, delivery) => ({ status: 'payment-evidenced', delivery }),
+  };
+  const submit = compileFunction(paymentFunctions + '\nreturn submitNativePaymentEvidence;', Object.keys(ports))(...Object.values(ports));
+  return { events, sleeps, ask: () => submit({ session, jobId: JOB, txHash: 'tx', payerPayingKey: 'buyer', requestedEvidence: NATIVE_PAYMENT_EVIDENCE }) };
+}
+
+test('an order with a price talk is delivered by its first report though its payment record enters a block 10 s after it was sent', async () => {
+  const w = recordFirstWorld('rfq', 10_000), answer = await w.ask();
+  assert.equal(answer.delivery?.status, 'delivery-ready', answer.reason);
+  assert.deepEqual([w.events, w.sleeps], [['record sent', 'delivered'], [10_000]]);
+  assert.equal((await w.ask()).delivery.fulfilmentId, answer.delivery.fulfilmentId);
+  assert.deepEqual([w.events, w.sleeps], [['record sent', 'delivered'], [10_000]]);
+  // Without a price talk, an order saved record first looks once and waits for the next report, as before.
+  const fixed = recordFirstWorld('fixed-price', 10_000);
+  assert.equal((await fixed.ask()).status, 'held');
+  assert.deepEqual([fixed.events, fixed.sleeps], [['record sent'], []]);
 });
 
 test('the ordinary last answer reads the commitment, payment and delivery once in order', async () => {
@@ -215,7 +259,7 @@ function deliveryWorld({ paid = true, twoSided = true, checks, refuseClaim = fal
     },
     deliveryContext: {}, fulfilmentStore: {}, agreementTerms: () => ({}), deliveryReports: () => ({ currentReport: () => ({ value: 'ready' }), deliveryBinding: () => ({}) }),
     signedFixtureRef: () => ({}), recordPhase() {}, fulfilmentAgreement: () => ({ commitment: {} }),
-    fulfilmentListing: () => ({}), fulfilmentAuditSource: () => ({}), listing: {}, protocolSupport: () => ({ phases: {} }),
+    fulfilmentListing: () => ({}), fulfilmentAuditSource: () => ({}), listing: {}, negotiationMode: null, protocolSupport: () => ({ phases: {} }),
     vetMode: twoSided ? 'counterparty' : 'tp1-g3-orchestrator', receiptStore: {}, claim: seller.claim,
     finishingEvidenceOnly: () => false, acceptsPresenceOnlyForSession: () => false, now: () => NOW, deliverableJournal: null,
     canonicalize: JSON.stringify, sha256Hex: () => 'hash', heldFor: () => null,

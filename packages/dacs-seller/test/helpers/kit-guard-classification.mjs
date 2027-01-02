@@ -33,7 +33,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/directory-hint.mjs': { effect: { postDirectoryHint: ['postDirectoryHint'] }, pure: [] },
   'src/cli/listing-create-history.mjs': { effect: {}, pure: ['retainedCreateAction'] },
   'src/cli/listing-history-scan.mjs': { effect: {}, pure: ['createListingHistoryScanner', 'scanListingHistory'] },
-  'src/cli/listing-publication-record.mjs': { effect: {}, pure: ['isListingBody', 'listingRefusal', 'publishListingStage', 'readListingPublication', 'syncListingStages', 'validateListingStageRecord'] },
+  'src/cli/listing-publication-record.mjs': { effect: {}, pure: ['isListingBody', 'listingRefusal', 'publishListingStage', 'readListingPublication', 'syncListingStages', 'unsignedListingIdentity', 'validateListingStageRecord'] },
   'src/cli/listing-publish.mjs': { effect: { runListingPublish: ['runListingPublish'] }, pure: ['assertTp1ListingTerms'] },
   // The opener builds the port (guarded at construction) and the publisher; every signature and send it makes runs in a pass of
   // the guarded effect boundary. Its returned members are classified in RETURNED_CLASSIFICATION.
@@ -43,7 +43,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   // One read-only TLS connection to a public origin; it signs and writes nothing.
   'src/cli/public-tls.mjs': { effect: {}, pure: ['withAdmittedTlsConnection'] },
   'src/cli/held-write-report.mjs': { effect: {}, pure: ['keptCreatesIn', 'readHeldWrite'] },
-  'src/cli/report-limits.mjs': { effect: {}, pure: ['filesystemCause', 'readBoundedDirectory', 'readBoundedFile'] },
+  'src/cli/report-limits.mjs': { effect: {}, pure: ['escapeRawControls', 'filesystemCause', 'readBoundedDirectory', 'readBoundedFile'] },
   'src/cli/status.mjs': { effect: {}, pure: ['domainLinks', 'paymentReviewLines', 'runStatus'] },
   // The retained Listing CREATE is sent only inside a pass of the guarded effect boundary, and the start's capability factory checks
   // the guard and builds the guarded port; the other pieces read or build values.
@@ -132,6 +132,63 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/payment-evidence-wallet-journal.mjs': { effect: { createPaymentEvidenceWalletJournal: ['anchorEvidence', 'reconcilePaymentEvidence', 'ensureEvidence'], createSignedCreateJournal: ['anchorEvidence', 'reconcilePaymentEvidence', 'ensureEvidence', 'guardedCreate'] }, pure: ['evidenceResendCheck', 'isPaymentEvidenceWalletJournalPair', 'paymentEvidenceWalletJournalOf'] },
   // The first paid report is kept in the seller's own session record; nothing is signed or sent.
   'src/dacs/paid-report.mjs': { effect: {}, pure: ['paidReport', 'rejectDraft'] },
+  'src/cli/talk-approvals.mjs': { effect: {}, pure: ['requestTalkAction', 'talkReport'] },
+  'src/cli/talk-requests.mjs': { effect: {}, pure: ['outdatedTalkActions', 'parseTalkAction', 'pendingTalkAction', 'publishTalkAction', 'readStop', 'stopRequested'] },
+  'src/dacs/negotiation/clock.mjs': { effect: {}, pure: ['clockTime', 'entryEnd', 'inTime', 'jobTime', 'safeTime', 'schedule', 'sellerWindow', 'time', 'withinWindow'] },
+  'src/dacs/negotiation/commitment-checks.mjs': { effect: {}, pure: ['buildFinalizedSession', 'buildRfqCommitmentPhase', 'buildRfqCommitmentResponse', 'buildRfqNegotiatePhase', 'checkCommitmentClock', 'checkCommitmentPublishGates', 'classifyCommitmentLookup', 'rfqSellerReceiptOf'] },
+  'src/dacs/negotiation/commitment.mjs': { effect: {}, pure: ['createTalkCommitment'] },
+  'src/dacs/negotiation/agreement-view.mjs': { effect: {}, pure: ['agreementView', 'overSavedTalk'] },
+  'src/dacs/negotiation/commitment-ports.mjs': { effect: {}, pure: ['openTalkCommitment'] },
+  'src/dacs/negotiation/delivery-checks.mjs': { effect: {}, pure: ['checkCommitmentChainBinding', 'checkStopForPaidDelivery'] },
+  'src/dacs/negotiation/range-payment.mjs': { effect: {}, pure: ['createRangePaymentCheck', 'isRangeOrder'] },
+  'src/dacs/negotiation/private-delivery.mjs': { effect: {}, pure: ['buildTalkDeliverableReport', 'buildTalkDeliveryBinding', 'createPrivateDeal', 'publicDeliveryProblem'] },
+  'src/dacs/negotiation/order.mjs': { effect: {}, pure: ['buildFourHooks', 'checkClosureEligibility', 'classifyInput', 'evaluateProposalSkew', 'highestProcessedOf', 'numberFloorOf', 'openChannelSeed', 'parseTurnPacket', 'recordContradiction', 'recordProcessed', 'turnMessageHash'] },
+  'src/dacs/negotiation/purchase-checks.mjs': { effect: {}, pure: ['buildAdoptedSessionPatch', 'buildSessionRecord', 'checkSellerEnds', 'classifyCommitCutoff', 'hasRequiredPublishState', 'matchesPointer', 'proposalArrivalOf', 'talkBlocker', 'validateBoundResult', 'validateCapabilityRow', 'validateCommitmentRequest'] },
+  'src/dacs/negotiation/purchase.mjs': { effect: {}, pure: ['createTalkPurchase'] },
+  'src/dacs/negotiation/closed-deal.mjs': { effect: {}, pure: ['acceptedPresentation', 'awaitsRequest', 'createClosedDeal'] },
+  // The kept Agreement of a talk is the agent's own session record. Nothing is signed or sent.
+  'src/dacs/seller-range-record.mjs': { effect: {}, pure: ['createRangeRecord'] },
+  'src/dacs/negotiation/recovery-checks.mjs': { effect: {}, pure: ['canPruneEntrySecret', 'classifyDurablePoint', 'classifyRepeatedProposal', 'detectPreClosureBlocker', 'findTimelyProof', 'orderStaged', 'repairMarkers', 'validateSavedPair'] },
+  'src/dacs/negotiation/recovery.mjs': { effect: { recoverTalkJob: ['talkRecovery'] }, pure: [] },
+  'src/dacs/negotiation/scheduler.mjs': { effect: {}, pure: ['createTalkScheduler'] },
+  'src/dacs/negotiation.mjs': { effect: {}, pure: ['createSellerTalk'] },
+  'src/dacs/negotiation/loop.mjs': { effect: { runTalks: ['talkLoop'] }, pure: [] },
+  'src/dacs/negotiation/worker.mjs': { effect: { runTalks: ['talkLoop'] }, pure: ['createTalkWorker'] },
+  'src/dacs/negotiation/wait-end.mjs': { effect: {}, pure: ['isAbortPacket', 'nextStep', 'owedItems', 'ownTurnLimit', 'pendingTurnsOf', 'stopDeadline', 'timelyProof', 'waitEnd'] },
+  'src/dacs/negotiation/proven-end.mjs': { effect: {}, pure: ['provenEnd'] },
+  'src/dacs/negotiation/last-receipt.mjs': { effect: {}, pure: ['lastReceipt', 'lastStop'] },
+  'src/dacs/negotiation/talked-readback.mjs': { effect: {}, pure: ['insideTalkedReadback', 'withTalkedReadback'] },
+  'src/dacs/negotiation/store.mjs': { effect: {}, pure: ['advances', 'createTalkStore', 'readTalkSnapshot', 'validTalk'] },
+  'src/dacs/negotiation/talk-schema.mjs': { effect: {}, pure: [
+    'bindingAdvances', 'hasLaterFacts', 'hasOpeningValue', 'hasSignedOpening', 'intentAdvances', 'needsDecision', 'savedProposal', 'savedTalkShape',
+    'submissionsAdvance', 'validSecrets', 'validTalkShape',
+  ] },
+  'src/dacs/negotiation/snapshot.mjs': { effect: {}, pure: ['savedLifecycle', 'snapshotFile'] },
+  'src/dacs/negotiation/view.mjs': { effect: {}, pure: ['question', 'talkView'] },
+  'src/dacs/negotiation/decisions.mjs': { effect: { review: ['talkDecision'], sendAnswer: ['talkDecision'], sendStop: ['talkDecision'] }, pure: ['mayCosign', 'maySignAnswer'] },
+  'src/dacs/negotiation/policy.mjs': { effect: {}, pure: ['acceptedOffer', 'acceptedOpening', 'checkSellerOpening', 'checkTurn', 'isOpenQuestion', 'offerReview', 'sentence'] },
+  'src/dacs/negotiation/admission.mjs': { effect: {}, pure: ['admissionFor', 'withLaterFacts'] },
+  'src/dacs/negotiation/check-ports.mjs': { effect: {}, pure: ['createTalkCheckPorts'] },
+  'src/dacs/negotiation/host.mjs': { effect: {}, pure: ['sellerNegotiation', 'openSellerNegotiation'] },
+  'src/dacs/negotiation/first-request.mjs': { effect: {}, pure: ['createFirstRequest'] },
+  'src/dacs/negotiation/answering.mjs': { effect: {}, pure: ['createTalkAnswers'] },
+  // Checks saved records and signatures. It signs, sends and saves nothing.
+  'src/dacs/negotiation/agreement-step.mjs': { effect: {}, pure: ['agreementTalk', 'createAgreementReader', 'endEvidence', 'signedByClaim', 'verifyAgreementContribution', 'verifySavedAgreement'] },
+  'src/dacs/negotiation/connection.mjs': { effect: {}, pure: ['contextOf', 'createTalkConnection', 'followStore', 'hash', 'keyOf', 'member', 'signatureOf'] },
+  'src/dacs/negotiation/authority.mjs': { effect: {}, pure: ['createSellerAuthority'] },
+  // Building the two readers reads nothing; see RETURNED_CLASSIFICATION.
+  'src/dacs/negotiation/place-ports.mjs': { effect: {}, pure: ['createTalkPlacePorts'] },
+  'src/dacs/negotiation/entry.mjs': { effect: { handleEntry: ['reserveCoordinated', 'effectBoundary'], runEntry: ['effectBoundary'] }, pure: ['admitEntry'] },
+  'src/dacs/negotiation/signing-target.mjs': { effect: {}, pure: ['signingTarget'] },
+  'src/dacs/negotiation/reservations.mjs': { effect: {}, pure: ['createTalkReservations'] },
+  'src/dacs/seller-range-scope.mjs': { effect: {}, pure: ['matchesRange', 'rangeEndAllowed', 'sellerRangeEnd', 'sellerRangeScope'] },
+  'src/dacs/seller-range-rows.mjs': { effect: {}, pure: ['rangeChallengeFits', 'scopedRowReader'] },
+  'src/dacs/seller-entry-command.mjs': { effect: {}, pure: ['assertEntryRow', 'replayEntry'] },
+  'src/dacs/seller-command-sql.mjs': { effect: {}, pure: ['requireAbortedContext'] },
+  // runEntry calls the talk host's entry, which reaches what handleEntry reaches.
+  'src/dacs/negotiation/http-steps.mjs': { effect: { runEntry: ['reserveCoordinated', 'effectBoundary'] }, pure: ['dealOutcome'] },
+  // startTalk only starts the guarded runtime of openSellerNegotiation; see RETURNED_CLASSIFICATION.
+  'src/dacs/negotiation/host-parts.mjs': { effect: {}, pure: ['hostCommandRows', 'hostTalkParts', 'startTalk'] },
   // The admission check and the marker of a kept Deliverable CREATE read and write journal rows; they sign and send nothing.
   'src/dacs/payment-create-admission.mjs': { effect: {}, pure: ['createPaymentAdmissions'] },
   'src/dacs/payment-create-markers.mjs': { effect: {}, pure: ['admittedScope', 'assertMarkerBound', 'createPaymentCreateMarkers', 'refusedBeforeSend', 'unresolvedSend'] },
@@ -199,7 +256,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   // Building the delegated command reads and signs nothing; it runs inside the guarded HTTP handler.
   'src/dacs/seller-delegated-command.mjs': { effect: {}, pure: ['createDelegatedCommand', 'keptPaymentCommands', 'mergedCommandRows', 'withSignedCreateTexts'] },
   // Building the proof signs nothing; its returned signer reaches the custody handle's guarded signature.
-  'src/dacs/seller-endpoint-proof.mjs': { effect: {}, pure: ['createSellerEndpointProof'] },
+  'src/dacs/seller-endpoint-proof.mjs': { effect: {}, pure: ['createSellerEndpointProof', 'ownListingDecision'] },
   // Building the context command rows reads nothing; their handlers run the Base context routes through the command mount.
   'src/dacs/seller-delegated-context.mjs': { effect: {}, pure: ['createContextCommandRows'] },
   // Building the effect command rows reads nothing; their handlers run the Base effect routes through the command mount.
@@ -369,6 +426,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/seller-runtime.mjs': { effect: {}, pure: ['runtimeSupported'] },
   'src/util/bounded-resolution.mjs': { effect: {  }, pure: ['boundedResolutionValue', 'isResolverDeadline', 'resolveWithDeadline'] },
   'src/util/combining.mjs': { effect: {  }, pure: ['assertCombiningMarkLimit', 'assertNewText'] },
+  'src/util/deferred-store.mjs': { effect: {  }, pure: ['deferredStore'] },
   'src/util/http.mjs': { effect: {  }, pure: ['OutboundError', 'fetchBoundedJson'] },
   'src/util/immutable-readbacks.mjs': { effect: {  }, pure: ['createImmutableReadbacks'] },
   'src/util/plain-values.mjs': { effect: {  }, pure: ['deepFreeze', 'isRecord'] },
@@ -390,6 +448,16 @@ const PROVIDER_CALLS = ['agreementContextProvider.resolveBuyer', 'agreementConte
 // the client package's purchase hold, which its effect boundary, wallet factory and transport facade check at every pass, request
 // and active transport call, and the artifact anchor's resend, which a read makes only while the kit guard admits.
 export const OTHER_GUARDS = Object.freeze({
+  sellerTalk: [['src/dacs/negotiation.mjs', "if (!kitOperationAdmitted()) return refuse('kit_operation_guard_off');"]],
+  talkDecision: [['src/dacs/negotiation/decisions.mjs', "if (!kitOperationAdmitted()) return { ok: false, code: 'kit_operation_guard_off' };"]],
+  talkRecovery: [['src/dacs/negotiation/recovery.mjs', "if (!kitOperationAdmitted()) return refuse('kit_operation_guard_off');"]],
+  talkLoop: [['src/dacs/negotiation/loop.mjs', "if (!kitOperationAdmitted()) return refuse('kit_operation_guard_off');"]],
+  talkScheduler: [['src/dacs/negotiation/scheduler.mjs', "if (!kitOperationAdmitted()) return refuse('kit_operation_guard_off');"]],
+  talkWorker: [['src/dacs/negotiation/worker.mjs', "if (!kitOperationAdmitted()) return refuse('kit_operation_guard_off');"]],
+  talkConnection: [['src/dacs/negotiation/connection.mjs', 'const connected = () => kitOperationAdmitted() &&'],
+    ['src/dacs/negotiation/connection.mjs', 'const opened = kitOperationAdmitted() &&']],
+  talkPurchase: [['src/dacs/negotiation/purchase.mjs', "if (!kitOperationAdmitted()) return refuse('kit_operation_guard_off');"]],
+  talkCommitment: [['src/dacs/negotiation/commitment.mjs', "if (!kitOperationAdmitted()) return refuse('kit_operation_guard_off');"]],
   clientPurchaseHold: [['../dacs-client/src/wallet/effect-boundary.mjs', 'assertPurchaseActionsAdmitted();'],
     ['../dacs-client/src/wallet/node-wallet-session.mjs', 'assertAdmitted: assertPurchaseActionsAdmitted']],
   'artifactAnchor.resend': [['src/devnet-demo/retained-create-recovery.mjs', 'if (!kitOperationAdmitted()) {']],
@@ -473,7 +541,7 @@ const EVIDENCE_JOURNAL = { role: [], effect: { clearHeldWrite: JOURNAL_WRITE, an
   pure: ['close', 'readSignedProjection'] };
 const DELIVERABLE_JOURNAL = { role: [], effect: { clearHeldWrite: JOURNAL_WRITE, submitAuthorized: ['guardedCreate'], resume: ['guardedCreate'] },
   pure: ['close', 'readSignedProjection', 'readWithheldCreateScope', 'requireWithheldCreateScope', 'withheldMarkerOf'] };
-const LEDGER_LOCAL = ['accept', 'acceptWithin', 'attempt', 'closeLostValidations', 'importAccepted', 'jobBinding', 'recordFailed', 'recordFailedWithin', 'retained', 'retainedForSession'];
+const LEDGER_LOCAL = ['accept', 'acceptedForEntry', 'acceptWithin', 'attempt', 'closeLostValidations', 'importAccepted', 'jobBinding', 'recordFailed', 'recordFailedWithin', 'retained', 'retainedForSession'];
 const AGENT_EFFECTS = ['agreementState', 'bundleRequest', 'commit', 'commitOnSignature', 'countersign', 'receiveProposal', 'reconcileTransport', 'resume', 'submitDelegatedPayment', 'submitLatePayment', 'submitPayment'];
 const EFFECT_ROUTE_PATHS = ['/dacs/v1/agreements/proposals', '/dacs/v1/bundles/countersignature', '/dacs/v1/bundles/request', '/dacs/v1/commitments', '/dacs/v1/commitments/signature', '/dacs/v1/payments'];
 const PARTY_VET_STORE = { role: [], effect: {}, pure: ['close', 'entries', 'read', 'update', 'usage'] };
@@ -483,6 +551,42 @@ const CONNECTION_PAIR = { role: [], effect: {}, pure: ['connectionAuthority', 'a
 const CHAIN_READER_MEMBERS = ['observePayment', 'readCommitmentReceipt', 'sessionAdmission.admit', 'sessionAdmission.resolveVetRecord', 'sessionAdmission.readVetAnchorReceipt',
   'sessionAdmission.verifyVetAnchorReceipt', 'sessionAdmission.readRevocationSurfaces', 'sessionAdmission.readRevocationMarker'];
 export const RETURNED_CLASSIFICATION = Object.freeze({
+  'src/dacs/negotiation/host.mjs#openSellerNegotiation': { role: [],
+    effect: { 'runtime.entry': ['sellerTalk'], 'runtime.act': ['sellerTalk'], 'runtime.resume': ['sellerTalk'], 'runtime.start': ['sellerTalk'],
+      'runtime.wake': ['talkLoop'], 'runtime.push': ['talkLoop'], commitTalk: ['talkCommitment'], commitDeal: ['talkCommitment'], firstRequest: ['talkPurchase'] },
+    pure: ['runtime.status', 'runtime.running', 'runtime.stop', 'runtime.socketState', 'places.reserve', 'places.reserveTalk',
+      'places.sweep', 'places.sessionState', 'jobs', 'admit', 'talkAllowed', 'payment.liveBinding', 'payment.readKill', 'payment.readTalk'] },
+  // Only reads and compares. The agent signs and sends behind it.
+  'src/dacs/negotiation/range-payment.mjs#createRangePaymentCheck': { role: [], effect: {}, pure: ['current', 'verified'] },
+  'src/dacs/negotiation/first-request.mjs#createFirstRequest': { role: [], effect: { firstRequest: ['talkPurchase'] }, pure: [] },
+  'src/dacs/negotiation/answering.mjs#createTalkAnswers': { role: [], effect: { connectSocket: ['talkConnection'], processJob: ['talkWorker', 'talkConnection', 'talkPurchase', 'effectBoundary'], act: ['talkDecision'], resume: ['talkLoop'] },
+      pure: ['resolveAgreement', 'authorize', 'current', 'now', 'owes', 'read'] },
+  'src/dacs/negotiation/connection.mjs#createTalkConnection': { role: [], effect: { connectSocket: ['talkConnection'], scan: ['talkConnection'], join: ['effectBoundary'], reply: ['talkConnection'], send: ['talkConnection'], sendBox: ['talkConnection'] },
+      pure: ['leave', 'ready', 'rescan', 'sealBox', 'socketOf', 'takeInputs'] },
+  'src/dacs/negotiation/closed-deal.mjs#createClosedDeal': { role: [], effect: { run: ['talkPurchase', 'talkConnection'] }, pure: ['resolve'] },
+  'src/dacs/seller-range-record.mjs#createRangeRecord': { role: [], effect: {}, pure: ['boundAgreementHashOf', 'readAdoptedSession', 'retainTalkAgreement', 'saveAdoptedSession', 'saveFinalizedSession', 'saveTalkBinding'] },
+  'src/dacs/negotiation/authority.mjs#createSellerAuthority': { role: [], effect: { maySellerSign: ['effectBoundary'] }, pure: ['admit', 'reserveAgreement', 'talkAllowed', 'terminalAllowed'] },
+  'src/dacs/negotiation/agreement-step.mjs#createAgreementReader': { role: [], effect: {}, pure: ['decide', 'proposalBytes', 'receive', 'waiting'] },
+  // Readers of saved records and proved checks.
+  'src/dacs/negotiation/place-ports.mjs#createTalkPlacePorts': { role: [], effect: {}, pure: ['inspect', 'readBinding'] },
+  'src/dacs/negotiation/check-ports.mjs#createTalkCheckPorts': { role: [], effect: {},
+    pure: ['current', 'ownList.read', 'readEnds', 'readPayment', 'readSavedRequest', 'refresh', 'renew'] },
+  'src/dacs/negotiation/reservations.mjs#createTalkReservations': { role: [], effect: {}, pure: ['reserve', 'reserveTalk', 'sessionState', 'sweep'] },
+  'src/dacs/negotiation/store.mjs#createTalkStore': { role: [], effect: {}, pure: [
+    'lifecycle.load', 'lifecycle.create', 'lifecycle.compareAndSwap', 'talk.load', 'talk.create', 'talk.compareAndSwap',
+    'talk.withCapacity', 'talk.withJob', 'talk.inventory', 'talk.directoryOf', 'talk.reportPlace',
+  ] },
+  'src/dacs/negotiation/scheduler.mjs#createTalkScheduler': { role: [], effect: { check: ['talkScheduler'], retry: ['talkScheduler'] }, pure: ['cancel'] },
+  'src/dacs/negotiation/worker.mjs#createTalkWorker': { role: [], effect: { open: ['talkWorker'], ingest: ['talkWorker'], markClosed: ['talkWorker'], retryRound: ['talkWorker'] }, pure: ['hooks'] },
+  'src/dacs/negotiation/loop.mjs#runTalks': { role: [], effect: { wake: ['talkLoop'], push: ['talkLoop'] }, pure: ['stop', 'done', 'socketState', 'queueSize'] },
+  'src/dacs/negotiation/worker.mjs#runTalks': { role: [], effect: { wake: ['talkLoop'], push: ['talkLoop'] }, pure: ['stop', 'done', 'socketState', 'queueSize'] },
+  'src/dacs/negotiation.mjs#createSellerTalk': { role: [], effect: { entry: ['sellerTalk'], act: ['sellerTalk'], resume: ['sellerTalk'], start: ['sellerTalk'], wake: ['talkLoop'], push: ['talkLoop'] }, pure: ['status', 'running', 'stop', 'socketState'] },
+  'src/dacs/negotiation/order.mjs#buildFourHooks': { role: [], effect: {}, pure: ['numberFloor', 'mayConfirmReply', 'firstArrival', 'firstSubmitted'] },
+  'src/dacs/negotiation/purchase.mjs#createTalkPurchase': { role: [], effect: { publishComplete: ['talkPurchase'], handleRepeatProposal: ['talkPurchase'], adoptOnCommitmentRequest: ['talkPurchase'], closeExpired: ['talkPurchase'] }, pure: [] },
+  'src/dacs/negotiation/commitment.mjs#createTalkCommitment': { role: [], effect: { commitTalk: ['talkCommitment'] }, pure: [] },
+  'src/dacs/negotiation/commitment-ports.mjs#openTalkCommitment': { role: [], effect: { commitTalk: ['talkCommitment'] }, pure: [] },
+  // Job-local bookkeeping and passive receipt reads. The journal cannot sign or send.
+  'src/dacs/negotiation/private-delivery.mjs#createPrivateDeal': { role: [], effect: {}, pure: ['boundAgreementHashOf', 'resolve'] },
   'src/devnet-demo/seller-wallet-session.mjs#createSellerWalletSession.finalize()': sessionRow(),
   'src/devnet-demo/seller-node-wallet.mjs#createSellerNodeWallet': walletRow(),
   [EVIDENCE_PASS_KEY]: { role: [], effect: evidenceEffects('paymentEvidence'), pure: EVIDENCE_READS },
@@ -572,10 +676,11 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-completion-records.mjs#createCompletionRecords': { role: [], effect: {}, pure: ['complete', 'reservationRow'] },
   'src/dacs/accounting-reconciliation.mjs#createAccountingReconciler': { role: [], effect: {}, pure: ['reconcileStartup'] },
   'src/dacs/seller-challenge-ledger.mjs#createSellerChallengeLedger': { role: [], effect: { issue: ['issue'] }, pure: LEDGER_LOCAL },
-  'src/dacs/seller-delegated-keys.mjs#openDelegatedCustody': { role: [], effect: { 'internals.signDelegatedRequest': ['sellerDelegatedKey.sign'] },
+  // `withRequestCheck` runs the signature it is given, with one more check before it; that signature is the guarded one.
+  'src/dacs/seller-delegated-keys.mjs#openDelegatedCustody': { role: [], effect: { 'internals.signDelegatedRequest': ['sellerDelegatedKey.sign'], 'internals.withRequestCheck': ['sellerDelegatedKey.sign'] },
     pure: ['hostLease.assertCurrent', ...prefixed('internals', ['assertLease', 'now', 'open', 'readSession', 'registerSchema', 'reportRetirement', 'seal', 'transaction']),
       ...prefixed('sessions', ['begin', 'reports', 'state', 'sweep'])] },
-  'src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyInternals': { role: [], effect: { signDelegatedRequest: ['sellerDelegatedKey.sign'] },
+  'src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyInternals': { role: [], effect: { signDelegatedRequest: ['sellerDelegatedKey.sign'], withRequestCheck: ['sellerDelegatedKey.sign'] },
     pure: ['assertLease', 'now', 'open', 'readSession', 'registerSchema', 'reportRetirement', 'seal', 'transaction'] },
   'src/dacs/seller-delegated-keys.mjs#copyDelegatedKey': { role: [], effect: {}, pure: ['zero'] },
   'src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyProbe': { role: [], effect: {}, pure: ['keyCopyZeroed'] },
@@ -638,7 +743,8 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
       'withJob', ...prefixed('fencedStore', ['acquireLease', 'bindHash', 'bindSessionAuthorization', 'claimCheckpoint', 'create', 'list', 'load', 'renewLease', 'transition']),
       ...prefixed('receiptStore', ['claim', 'consumePermit', 'inspectPermit'])] },
   'src/dacs/seller-agent.mjs#createSellerAgent': { role: [], effect: Object.fromEntries(AGENT_EFFECTS.map((name) => [name, ['effectBoundary', 'signOnce', 'anchor']])),
-    pure: ['admitSessionPresentation', 'assertAuthenticatedPayment', 'assertSettlementCredit', 'close', 'confirmBuyerCopy', 'continuationEvidenceOf', 'deliveryStateOf', 'durableSessionOf', 'durableSessions', 'hasRestoredDelivery',
+    pure: ['assertListingNotRevoked', 'profileGate.allow', 'profileGate.checkPeer', 'profileGate.enable', 'profileGate.verify', 'readPayment',
+      'admitSessionPresentation', 'assertAuthenticatedPayment', 'assertSettlementCredit', 'close', 'confirmBuyerCopy', 'continuationEvidenceOf', 'deliveryStateOf', 'durableSessionOf', 'durableSessions', 'hasRestoredDelivery',
       'finalityCommitmentAddress', 'firstDiagnostic', 'holdsRecordedPayment', 'keepPaymentToCheck', 'latePaymentReports', 'openDeliveryProblem', 'openPaymentProblem', 'paymentInfo', 'paymentWithheldNeverInvoked', 'readCommitment', 'reconcile', 'releaseStaleLocks', 'retainedAgreementDeadline', 'retainsCommitmentWork', 'retainsPaymentClaim', 'retainsPaymentWork',
       'resumeHint', 'retainedPaymentCreate', 'retainsProposalWork', 'retainsUnfinishedWork', 'revalidateCompletedAnswer', 'settlementJob', 'stageOf', 'transportAgreementOf',
       // It answers at once for an ordinary order. For a two-sided order it reads the saved Vet pair again under the job's lock, which
@@ -697,7 +803,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/cli/seller-enrollment-source.mjs#createSellerEnrollmentSource': { role: [], effect: {}, pure: ['close', 'entriesFor'] },
   // The factory's build opens the guarded wallet-session port; nothing it builds signs or sends by itself.
   'src/cli/seller-composition.mjs#createSellerCapabilityFactory': { role: [], effect: { '()': ['createSellerWalletSession'] }, pure: [] },
-  'src/cli/seller-approvers.mjs#createSellerApprovers': { role: [], effect: {}, pure: ['approve', 'bindFinalizedAdmission', 'bindSourceBinding', 'stop'] },
+  'src/cli/seller-approvers.mjs#createSellerApprovers': { role: [], effect: {}, pure: ['approve', 'bindFinalizedAdmission', 'bindSourceBinding', 'stop', 'talk.bind', 'talk.ready'] },
   'src/devnet-demo/testnet-listing-admission.mjs#createTestnetListingAdmissionLog': { role: [], effect: {}, pure: ['append'] },
   'src/devnet-demo/testnet-listing-admission.mjs#createTestnetListingAdmission': { role: [], effect: {}, pure: ['()'] },
   'src/cli/service-producer.mjs#loadServiceProducer': { role: [], effect: {}, pure: ['()'] },
@@ -769,6 +875,8 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
 // The exports named like constructors (create, open, take, compose, late) that return only data or a registered-capability
 // descriptor, so they have no row. kit-operation-guard.test.mjs builds each and checks it hands out no function.
 export const NO_CAPABILITY = Object.freeze({
+  // Only the channel ID and the two opening nonces.
+  'src/dacs/negotiation/order.mjs': ['openChannelSeed'],
   // A frozen { source, authority } descriptor; its callbacks are reached through the registry.
   'src/dacs/dem-delivery-context-consumer.mjs': ['createDemDeliveryContext'],
   // A frozen { source, authority } descriptor; its submit is reached through the registry and checks the guard there.
@@ -798,4 +906,4 @@ export const ALSO_CONSTRUCTORS = Object.freeze(['evidenceConfirmation', 'resumeC
   'sellerRecordsPurchaseResolver', 'signatureCommitmentAnchor', 'storageWriteRpcSigner', 'startSellerHost', 'contextOperationView', 'completedContextOutcome', 'savedEvaluationFor',
   'sellerStoreInternals', 'admissionTransactionInternals', 'admissionRecordReader', 'loadKeyFile', 'deliverableJournalFor', 'paymentEvidenceWalletJournalOf', 'acquireSellerBackupLock', 'acquireSellerStateLock', 'wireJournalState',
   'buildSessionCapabilities', 'loadServiceProducer', 'currentCreateOperation', 'copyDelegatedKey', 'sellerDelegatedKeyInternals', 'sellerDelegatedKeyProbe',
-  'sellerSessionStore', 'sellerCapabilityStore', 'keptPaymentCommands', 'boundedArtifactReads', 'directedPairReader', 'sellerPairReader', 'sellerRecordProof']);
+  'sellerSessionStore', 'sellerCapabilityStore', 'keptPaymentCommands', 'boundedArtifactReads', 'directedPairReader', 'sellerPairReader', 'sellerRecordProof', 'buildFourHooks', 'runTalks']);

@@ -70,7 +70,7 @@ const LIVE = { assertStillLive() {} };
 const MUTATION = /^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i;
 const guard = await import('../src/kit-operation-guard.mjs');
 
-function world(t, { limits = {}, makeLedger = createSellerChallengeLedger, authorize = () => LIVE } = {}) {
+function world(t, { limits = {}, negotiated = false, makeLedger = createSellerChallengeLedger, authorize = () => LIVE } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'challenge-ledger-'));
   const path = join(directory, 'store.sqlite');
   const control = { now: T0, fault: null, sessionState: () => null, sessionFault: null, ready: true, stopped: false, ports: 0, countReads: 0, counts: { contextRecords: 0, starts: 0, buyerStarts: 0 } };
@@ -99,7 +99,7 @@ function world(t, { limits = {}, makeLedger = createSellerChallengeLedger, autho
       }
     };
     const ledger = makeLedger({
-      db, transaction, generation, limits, now: () => control.now,
+      db, transaction, generation, limits, now: () => control.now, isNegotiated: () => negotiated,
       // The ledger is handed the store's observation adapter, which has already read a throw, a Promise or a non-string as unknown
       // (the adapter itself is tested in purchase-capacity.test.mjs), so this double answers a string or null.
       sessionState: ({ jobId }) => {
@@ -668,6 +668,35 @@ cardTest('T24', (t) => {
   assert.deepEqual(results.find(({ kind }) => kind === 'refused'), refused('context_attempt_pending', 503));
   const owners = w.rows().filter((row) => row.state === 'attempted').map((row) => row.owner);
   assert.deepEqual(owners.map((text) => JSON.parse(text)), [results.find(({ kind }) => kind === 'validate').owner]);
+});
+
+test('only negotiated entry can use the exact accepted two-time presentation after restart', t => {
+  for (const negotiated of [false, true]) {
+    const w = world(t, { negotiated });
+    const { nonce, owner } = w.attempted();
+    const input = w.input(nonce);
+    const record = w.record(nonce);
+    assert.equal(w.ledger.acceptedForEntry(input), false);
+    if (negotiated) refusal(() => w.ledger.accept(owner, nonce, record), 'context_challenge_attempt_invalid');
+    delete record.firstAdmission.generatedAt;
+    if (!negotiated) {
+      refusal(() => w.ledger.accept(owner, nonce, record), 'context_challenge_attempt_invalid');
+      assert.equal(w.ledger.accept(owner, nonce, w.record(nonce)), true);
+      assert.equal(w.ledger.acceptedForEntry(input), false);
+      continue;
+    }
+    const late = structuredClone(record);
+    late.firstAdmission.checkedAt = late.firstAdmission.challengeExpiresAt;
+    refusal(() => w.ledger.accept(owner, nonce, late), 'context_challenge_attempt_invalid');
+    assert.equal(w.ledger.accept(owner, nonce, record), true);
+    w.reopen('generation-two');
+    assert.deepEqual(w.attempt(nonce), { kind: 'continuation', accepted: record });
+    assert.equal(w.ledger.acceptedForEntry(input), true);
+    for (const [field, value] of Object.entries({ nonce: hash('other'), buyer: OTHER, jobId: job('two'),
+      presentationHash: hash('different'), challengeScopeHash: SECOND_SCOPE })) {
+      assert.equal(w.ledger.acceptedForEntry({ ...input, [field]: value }), false, field);
+    }
+  }
 });
 
 cardTest('T25', (t) => {
@@ -1422,6 +1451,20 @@ test('an open challenge is not replaced, and an expired one only by its own buye
   w.control.now = second.expiresAt;
   for (const scope of [SCOPE, SECOND_SCOPE]) quietRefusal(w, () => w.issue('one', BUYER, scope), 'context_challenge_expired');
   assert.equal(w.rows().length, 2);
+});
+
+test('a price range keeps one open challenge per job and a refused first answer uses it up', (t) => {
+  const w = world(t, { negotiated: true }), first = w.issue();
+  w.control.now = first.expiresAt - 1;
+  assert.deepEqual(w.quiet(() => w.issue()), first);
+  for (const [buyer, scope] of [[BUYER, SECOND_SCOPE], [OTHER, SCOPE], [OTHER, SECOND_SCOPE]]) quietRefusal(w, () => w.issue('one', buyer, scope), 'context_challenge_mismatch');
+  w.control.now = first.expiresAt;
+  quietRefusal(w, () => w.issue(), 'context_challenge_expired');
+  const second = w.issue('one', BUYER, SECOND_SCOPE);
+  assert.notEqual(second.sessionNonce, first.sessionNonce);
+  w.control.ready = false;
+  assert.deepEqual(w.attempt(second.sessionNonce, { challengeScopeHash: SECOND_SCOPE }), refused('seller_not_ready', 503));
+  assert.equal(w.ledger.retained(second.sessionNonce).state, 'failed');
 });
 
 test('an answer to a replaced challenge is late even when the clock is set back', (t) => {

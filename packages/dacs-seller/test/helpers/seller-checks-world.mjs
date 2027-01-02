@@ -52,7 +52,7 @@ export function world(dataDirectory, overrides = {}, parties = { seller, buyer }
   bindSellerProvider(context, { chain: { genesisHash }, chosen: ['domain:one.example', 'domain:two.example', 'domain:three.example', 'domain:four.example'],
     readIdentity: async () => state.record, nodeSource: {}, recordProof: { finalResultFrom: 'not-active' },
     provider: { bindCounterparty(inputs) { state.provider = inputs; } }, ...overrides.provider });
-  const wire = wireTwoSidedHost({ context, db, store, dataDirectory, seller, listing: {}, profile: overrides.profile ?? {}, admission: () => admission, agent: {},
+  const wire = wireTwoSidedHost({ context, db, store, dataDirectory, seller, listing: overrides.listing ?? {}, profile: overrides.profile ?? {}, admission: () => admission, agent: {},
     stopped: () => false, signal: stop.signal, now: () => state.now, track: work.track, log: text => log.push(text) }, parts);
   const ownList = createOwnListStore({ db });
   const route = wire.bind();

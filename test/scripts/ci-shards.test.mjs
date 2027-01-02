@@ -234,7 +234,7 @@ test("the seller runner refuses a shard count other than the planned one before 
   assert.doesNotMatch(child.stdout, /^TAP version/m);
 });
 
-test("this checkout: the plan has every unit shard on both legs and all eight kit-client shards only on node 22", () => {
+test("this checkout: the plan has every unit shard on both legs and all nine kit-client shards only on node 22", () => {
   for (const event of EVENTS) {
     const unit = plan(event).filter((entry) => entry.suite === "unit");
     assert.deepEqual(unit.map((entry) => `${entry["node-version"]} ${entry.part} ${entry.shard}`),
@@ -245,7 +245,7 @@ test("this checkout: the plan has every unit shard on both legs and all eight ki
   }
 });
 
-test("the eight kit-client shards cover the harness glob once, as whole files within budget", () => {
+test("the nine kit-client shards cover the harness glob once, as whole files within budget", () => {
   const files = kitClientFiles();
   assert.deepEqual(files, readdirSync(join(repoRoot, "test/kit-client")).filter((file) => file.endsWith(".test.mjs")).sort());
   assert.deepEqual(SPLIT_FILES["kit-client"], []);

@@ -6,13 +6,18 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { acquirePaymentGuard, finishPaidResume } from '../../scripts/testnet-buy/resume.mjs';
 
-test('only the verified paid resume can retire its matching handoff across state parents', async t => {
+// A delivered price talk names its native terms and keeps its Listing; a fixed price has neither.
+const orders = {
+  'a fixed price': [{}, {}],
+  'a price talk': [{ protocol: { substrate: 'source-pinned-native-rfq' } }, { listing: { pricing: { kind: 'negotiable' } } }],
+};
+for (const [name, [talkTerms, talkState]] of Object.entries(orders)) test(`only the verified paid resume of ${name} can retire its matching handoff across state parents`, async t => {
   const root = await mkdtemp(join(tmpdir(), 'resume-guard-'));
   const stateDir = join(root, 'first'), home = join(root, 'home'), other = join(root, 'other');
   t.after(() => rm(root, { force: true, recursive: true }));
   for (const dir of [stateDir, home, other]) await mkdir(dir);
   const keystore = join(home, 'unused');
-  const terms = { buyer: { wallet: '0x' + 'a'.repeat(64) }, seller: { claim: 'seller' }, listing: { listingId: 'item' } };
+  const terms = { buyer: { wallet: '0x' + 'a'.repeat(64) }, seller: { claim: 'seller' }, listing: { listingId: 'item' }, ...talkTerms };
   const intent = { terms, accountId: 'local:' + terms.buyer.wallet };
   const retained = { ...intent, id: 'first', status: 'payment_uncertain' };
   const start = dir => acquirePaymentGuard({ stateDir: dir, keystore, intent });
@@ -29,7 +34,7 @@ test('only the verified paid resume can retire its matching handoff across state
     store.prepare("INSERT INTO operations VALUES (?, ?, 'purchase', 'settled_verified', '{}', ?)").run(
       retained.id, intent.accountId, JSON.stringify(terms));
     assert.equal(await finish(), false);
-    store.prepare('UPDATE operations SET state = ?').run(JSON.stringify({ protocol: { stage: 'delivered' } }));
+    store.prepare('UPDATE operations SET state = ?').run(JSON.stringify({ protocol: { stage: 'delivered', ...talkState } }));
     for (const change of [{ success: false }, { purchaseId: 'another' }, { readback: [] },
       { readback: [...record.readback, { result: 'incomplete' }] }]) {
       assert.equal(await finish({ record: { ...record, ...change } }), false);

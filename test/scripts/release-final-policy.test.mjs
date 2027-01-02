@@ -20,6 +20,7 @@ const CLIENT_EXPORTS = [
   ".", "./wallet/durable-journal", "./node-wallet", "./substrate/demos", "./purchase/evidence-recorder", "./rpc-endpoint",
   "./purchase/wallet-bridge", "./wallet/effect-history", "./wallet/devnet-delivery-transport", "./dacs/sr2-receipts",
   "./listing/read-only", "./effect-sources", "./host/verified-enrollment-reader", "./host/buyer-protocol-inputs",
+  "./host/buyer-talk",
 ];
 const CLIENT_TARGETS = {
   "./purchase/evidence-recorder": "./src/passive-evidence-recorder.mjs",

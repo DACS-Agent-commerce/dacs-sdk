@@ -105,7 +105,7 @@ test('single network record file is re-exported by check.mjs and checked strictl
   assert.deepEqual(PAGE_NETWORK, {
     format: PAGE_NETWORK_FORMAT, name: NETWORK, chainIdentity: TP1_APPROVED_CHAIN_IDENTITY, profileHash: 'public', nodeEndpoint: null,
   });
-  const files = ['public/ingress/network.mjs', 'public/ingress/check.mjs', 'public/portal-intent/intent.mjs', 'util/deep-freeze.mjs'];
+  const files = ['public/ingress/network.mjs', 'public/ingress/check.mjs', 'public/portal-intent/intent.mjs', 'util/deep-freeze.mjs', 'util/clock-skew.mjs'];
   const readRepo = path => readFileSync(join(PUBLIC_DIR, path), 'utf8');
   assert.deepEqual(await checkPackedPageNetwork(files, readRepo), PAGE_NETWORK);
   await assert.rejects(checkPackedPageNetwork(['public/ingress/check.mjs'], readRepo), /page_network_count: expected 1, found 0/);
@@ -168,7 +168,7 @@ test('writer creates separate own-network folder, refuses denied chains even if 
     format: PAGE_NETWORK_FORMAT, name: NETWORK, chainIdentity: rig.chain.genesisHash, profileHash: rig.hash, nodeEndpoint: `${node.options.rpc}/`,
   });
   await assert.rejects(checkPackedPageNetwork(
-    ['public/ingress/network.mjs', 'public/ingress/check.mjs', 'public/portal-intent/intent.mjs', 'util/deep-freeze.mjs'],
+    ['public/ingress/network.mjs', 'public/ingress/check.mjs', 'public/portal-intent/intent.mjs', 'util/deep-freeze.mjs', 'util/clock-skew.mjs'],
     p => readFileSync(join(outDir, p), 'utf8'),
   ), /page_network_not_public/);
   const refusedChains = [TP1_APPROVED_CHAIN_IDENTITY, ...TP1_REFUSED_CHAIN_IDENTITIES, ...TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES];
@@ -257,7 +257,7 @@ test('server-start comparison detects changed endpoint, hash, chain, missing, un
   writeFileSync(recPath, `// top\n${original}`);
   assert.throws(() => assertPageFolderMatchesRig({ pageDir, rig }), /own_page_record_invalid/);
   writeFileSync(recPath, original);
-  for (const rel of ['public/ingress/check.mjs', 'public/portal-intent/intent.mjs', 'util/deep-freeze.mjs']) {
+  for (const rel of ['public/ingress/check.mjs', 'public/portal-intent/intent.mjs', 'util/deep-freeze.mjs', 'util/clock-skew.mjs']) {
     const filePath = join(pageDir, rel);
     const saved = readFileSync(filePath);
     const altered = Buffer.from(saved);

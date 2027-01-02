@@ -111,10 +111,11 @@ async function startDelegated(world) {
 
 async function chainListing(world) {
   const { listing, reference } = await assertSellerChainHandoff(world, world.node);
-  const { price, payee } = purchaseSupport(listing);
+  const support = purchaseSupport(listing, listing?.pricing?.kind === 'negotiable' ? 'rfq' : undefined);
+  assert.equal(support.supported, true, support.reasons.join('; '));
   return { transactable: true, listingId: listing.listingId, version: listing.listingVersion, seller: world.signer.claim,
     contentHash: contentHash(listing), anchor: { kind: 'storage-program', locator: reference.nativeAddress },
-    listing, price, payee, checks: [], evidence: {} };
+    listing, ...(Object.hasOwn(support, 'price') ? { price: support.price } : {}), payee: support.payee, checks: [], evidence: {} };
 }
 
 function transport(world) {
@@ -215,7 +216,7 @@ async function openBuyer(t, world) {
  * `receiptFeeCeilings` replaces what the seller reserves for fees; the buyer refuses to pay a fee above that reservation.
  * With `network` (own-network-world.mjs) both parties run on that private network, and the caller has set the clock to T0.
  */
-export async function createPaidWorld(t, { seams, refused = false, receiptFeeCeilings, network = null, sellerApproval, onSigned }) {
+export async function createPaidWorld(t, { seams, refused = false, receiptFeeCeilings, network = null, sellerApproval, onSigned, onInnerSign }) {
   const root = await mkdtemp(join(tmpdir(), 'paid-world-'));
   t.after(() => rm(root, { force: true, recursive: true }));
   // The default keystore and seller fixtures use the same mnemonic. A buyer cannot buy from itself.
@@ -230,7 +231,7 @@ export async function createPaidWorld(t, { seams, refused = false, receiptFeeCei
     }
   } finally { privateKey.fill(0); }
   const nativeSignatures = [], signedTransactions = [];
-  const world = await purchaseWorld(t, { network,
+  const world = await purchaseWorld(t, { network, onInnerSign,
     config: (config) => ({ ...config, ...network?.config, delegatedSessions: { encryptionKeyPath: join(config.dataDirectory, SELLER_SESSION_KEY_FILE) },
       ...(receiptFeeCeilings && { receiptFeeCeilings }), ...(sellerApproval && { sellerApproval }) }),
     onSigned(tx) {

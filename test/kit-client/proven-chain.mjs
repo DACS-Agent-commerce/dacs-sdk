@@ -238,6 +238,8 @@ export function createProvenChain({
   // Height startHeight is the trusted checkpoint; startHeight + 1 is its initial state commitment anchor.
   appendBlock({ orderedTransactions: [], storageRoot: currentTree.root, isStart: true });
   appendBlock({ orderedTransactions: [], storageRoot: currentTree.root });
+  // The tree whose root the head block holds. It differs from currentTree while the head itself holds a write.
+  let committedTree = currentTree;
 
   function canApply(tx) {
     const { type, data, from, to } = tx.content;
@@ -269,6 +271,7 @@ export function createProvenChain({
   }
 
   function appendCommit() {
+    committedTree = currentTree;
     for (let i = 0; i < STATE_COMMIT_OFFSET_BLOCKS; i += 1) {
       appendBlock({ orderedTransactions: [], storageRoot: currentTree.root });
     }
@@ -282,6 +285,7 @@ export function createProvenChain({
     // Reserve execution and its state commitment before changing the tree.
     requireRoom(startHeight + blocks.length + STATE_COMMIT_OFFSET_BLOCKS);
     const storageRoot = currentTree.root;
+    committedTree = currentTree;
     const number = blocks.at(-1).number + 1;
     const orderedTransactions = transactions.map(tx => execute(tx, number, failed));
     appendBlock({ orderedTransactions, storageRoot });
@@ -345,7 +349,7 @@ export function createProvenChain({
     const anchorBlock = blocks.at(-1);
     const stateBlock = blocks.at(-1 - STATE_COMMIT_OFFSET_BLOCKS);
     return {
-      proofs: storageAddresses.map(address => currentTree.entryFor(address)),
+      proofs: storageAddresses.map(address => committedTree.entryFor(address)),
       asOfBlock: stateBlock.number,
       anchor: { number: anchorBlock.number, hash: anchorBlock.hash },
       anchorParent: { number: stateBlock.number, hash: stateBlock.hash },
@@ -517,7 +521,8 @@ const seedChain = createProvenChain();
 export const PROVEN_NETWORK_START_BLOCK = seedChain.startBlock;
 // Simulated only. After the empty checkpoint and anchor, every execution
 // has its result recorded in the next block (getTransactionStatus).
-const finalResultFrom = PROVEN_NETWORK_START_BLOCK.height + 2;
+// Measurement only: 600 blocks later, so that an hour of blocks every 10 s stays before it.
+const finalResultFrom = PROVEN_NETWORK_START_BLOCK.height + 2 + 600;
 // The simulated clock bounds of whole-purchase-release.mjs.
 const policy = Object.freeze({ versions: PHASE1_POLICY.active, jobIds: 'JID-1', sellerRequirement: { requirementVersion: '1', required: [] },
   maxClockError: 17, maxFutureSkewMs: 21, signing: PROVEN_NETWORK_SIGNING, maxEncodedWriteBytes: 65_536, finalResultFrom });

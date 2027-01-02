@@ -79,16 +79,17 @@ test('a presentation check judges the captured copy even if the caller mutates t
   const otherSig = Buffer.from(ed25519Sign(signedBytes('dacs-bundle-presentation:v1:', hash), otherKey)).toString('base64url');
 
   const mutateAfterHash = (mutate, run) => {
-    const original = JSON.stringify;
+    const original = TextEncoder.prototype.encode;
     let mutated = false;
-    JSON.stringify = function (...args) {
-      if (!mutated && new Error().stack.includes('identityBundleHash')) {
+    TextEncoder.prototype.encode = function (text) {
+      const bytes = original.call(this, text);
+      if (!mutated && text === `dacs-bundle-presentation:v1:${hash}`) {
         mutated = true;
         mutate();
       }
-      return original.apply(this, args);
+      return bytes;
     };
-    try { return { result: run(), mutated }; } finally { JSON.stringify = original; }
+    try { return { result: run(), mutated }; } finally { TextEncoder.prototype.encode = original; }
   };
 
   const swappedPresenter = structuredClone(validBundle);

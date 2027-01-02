@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { ARTIFACT_SEPARATORS, canonicalize, compositeVerificationAddress, contentHash, identityBundleHash, deriveFixedPriceAgreement, signComponentArtifact, sha256Hex } from '@kynesyslabs/dacs';
-import { createDemDeliveryContext, resolveDemDeliverySellerContext, releaseDemDeliveryContext, demDeliveryContextUsage } from '../src/dacs/dem-delivery-context-consumer.mjs';
+import { ARTIFACT_SEPARATORS, canonicalize, compositeVerificationAddress, contentHash, identityBundleHash, deriveFixedPriceAgreement, deriveRfqAgreement, signComponentArtifact, sha256Hex } from '@kynesyslabs/dacs';
+import { createDemDeliveryContext, resolveDemDeliverySellerContext, resolveRetainedFinal, releaseDemDeliveryContext, demDeliveryContextUsage } from '../src/dacs/dem-delivery-context-consumer.mjs';
 import { createNativeDemDeliveryCapability, nativeDemDeliveryConfig, submitNativeDemDelivery, reconcileNativeDemDelivery, readNativeDemDelivery, verifyNativeDemDeliveryReceipt, provenUnsignedAbsence, isProvenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
 import { vetRecordProblem } from '../src/dacs/session-admission.mjs';
 import { fixtureIdentityBundle } from './fixtures/listings.mjs';
@@ -202,3 +202,65 @@ test('serialization and restart convey no context/native capability or absence p
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, JSON.stringify([c, native, proof])], { encoding: 'utf8' });
   assert.equal(child.status, 0, child.stderr);
 });
+
+async function retainedRfqFixture(awaitingSince) {
+  const f = await signedFixture();
+  const pricing = { kind: 'negotiable', bandCenter: { amount: '2.5', currency: 'DEM' }, minPct: 20, maxPct: 10 };
+  const listing = {
+    ...f.listing,
+    pricing,
+    pipeline: [
+      { kind: 'negotiate-rfq', parameters: { maxTurns: 4, timeoutSec: 600, rfqInitiator: 'buyer' } },
+      ...f.listing.pipeline.slice(1),
+    ],
+  };
+  const pin = { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) };
+  const verifiedListing = { disposition: 'verified', listing, pin };
+  const input = {
+    jobId: JOB,
+    verifiedListing,
+    buyer: f.input.buyer,
+    seller: f.input.seller,
+    selectedRail: f.input.selectedRail,
+    payoutBindings: f.input.payoutBindings.map(entry => ({ ...entry, phaseIndex: 2 })),
+  };
+  const channelId = sha256Hex('retained-rfq-channel');
+  const price = { amount: '2.3', currency: 'DEM' };
+  const lastMessageHash = sha256Hex(JSON.stringify([channelId, '2.3', 'accept', 2]));
+  const session = {
+    rfqSessionVersion: '1', status: 'accepted', jobId: JOB, channelId, listingPin: pin,
+    buyer: { primaryClaim: buyer.claim, vetRecordRef: input.buyer.vetRecordRef, bundleHash: identityBundleHash(input.buyer.identityBundle) },
+    seller: { primaryClaim: seller.claim, vetRecordRef: input.seller.vetRecordRef, bundleHash: identityBundleHash(input.seller.identityBundle) },
+    pricing, initiator: 'buyer', maxTurns: 4, timeoutMs: 600_000,
+    startedAt: NOW - 1000, awaitingSince: NOW - 1, expectedSender: buyer.claim,
+    turnCount: 2, lastSequence: 3, lastMessageHash,
+    standingProposal: { rfqProposalVersion: '1', price, proposer: seller.claim, sequence: 2 },
+    agreed: { ...price, sequence: 3, messageHash: lastMessageHash },
+  };
+  const draft = deriveRfqAgreement({ ...input, session, generatedAt: NOW });
+  const agreementHash = contentHash(draft);
+  const agreement = {
+    ...draft,
+    signatures: [buyer, seller].map(wallet => ({
+      party: wallet.claim, algorithm: 'ed25519',
+      value: wallet.signBytes(Buffer.from(agreementHash)).toString('base64url'),
+    })),
+  };
+  const sellerSession = { ...session, awaitingSince };
+  const privateDeal = {
+    boundAgreementHashOf: async id => (id === JOB ? agreementHash : null),
+    resolve: async (id, hash) => (id === JOB && hash === agreementHash
+      ? { ok: true, value: { agreement, agreementHash, rfqSession: sellerSession } }
+      : { ok: false, code: 'missing' }),
+  };
+  return { input, agreement, privateDeal };
+}
+
+for (const [offset, expected] of [[60_000, true], [600_000, true], [600_001, false]]) {
+  test(`resolveRetainedFinal ${expected ? 'accepts' : 'refuses'} seller awaitingSince at generatedAt + ${offset} ms`, async () => {
+    const { input, agreement, privateDeal } = await retainedRfqFixture(NOW + offset);
+    const resolved = await resolveRetainedFinal(input, privateDeal);
+    if (expected) assert.deepEqual(resolved, agreement);
+    else assert.equal(resolved, null);
+  });
+}

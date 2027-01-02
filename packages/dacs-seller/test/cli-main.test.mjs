@@ -48,6 +48,7 @@ test('--help alone prints usage and exits 0 without a --data-dir, and --help bes
   const { output, io } = captured();
   assert.equal(await main(['--help'], io), 0);
   assert.match(output.stdout, /Usage: dacs-seller/);
+  assert.doesNotMatch(output.stdout, /approvals talk/);
   assert.equal(output.stderr, '');
   assert.equal(await main(['--help', '--data-dir', '/TEST-seller'], captured().io), 2);
 });
@@ -153,4 +154,10 @@ test('directory validation preserves filesystem refusal causes', async () => {
   const { parseCliArguments } = await load();
   const dataDirectory = new URL(import.meta.url).pathname;
   await assert.rejects(parseCliArguments(['init', '--data-dir', dataDirectory + '/child']), error => error.cause?.code === 'ENOTDIR');
+});
+
+test('closed approvals reject talk before reading seller files', async () => {
+  const { runApprovals } = await import('../src/cli/approvals.mjs');
+  await assert.rejects(runApprovals({ operands: ['talk', '01M5YKPJG0248H248H248H248H', 'stop'] }),
+    { code: 'cli_usage', message: /^approvals takes list/ });
 });

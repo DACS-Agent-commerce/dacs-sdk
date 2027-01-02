@@ -45,7 +45,9 @@ export function useNumber(node, block, tx = otherWrite()) {
 }
 
 // A stop follows a durable write, so reopening sees precisely its saved prefix.
-export function shop(stopAt = 0, sent = false, reference = 89) {
+// `sessionOf` is the seller's saved order of a job, a fixed price unless a test gives another one.
+const fixedPrice = (jobId) => ({ agreementHash: sha256Hex(jobId), agreement: { terms: { deadline: 100_000 } } });
+export function shop(stopAt = 0, sent = false, reference = 89, sessionOf = fixedPrice) {
   const first = order('01J8N4YV7YVYQ4DB7M8T000001', kind, 1, reference);
   const { key, tx, intent, entry, transfer, hash } = first;
   const issued = { hash, signedTransaction: tx, nonce: 1, stage: sent ? 'broadcast-accepted' : 'broadcast-started' };
@@ -121,7 +123,7 @@ export function shop(stopAt = 0, sent = false, reference = 89) {
     } };
     const approve = { releaseUnsent: async () => { if (!released) { released = true; save('approval'); node.afterApproval?.(); } } };
     const session = { transport, artifactJournal, address };
-    bindCommitmentWindow(artifactJournal, (jobId) => ({ agreementHash: sha256Hex(jobId), agreement: { terms: { deadline: 100_000 } } }), () => node.now);
+    bindCommitmentWindow(artifactJournal, sessionOf, () => node.now);
     trackCommitments({ session, claim, chain, stateLock: { held: () => !stopped }, withheldReopen, approve,
       authenticate: async (row, projection) => { node.onAuthenticate?.(); assert.deepEqual(projection, tx); return { request: row.input, neverRuns: node.neverRuns }; } }, retryNow);
     ended = () => expiredAgreement(artifactJournal, intent.input.artifact.jobId);

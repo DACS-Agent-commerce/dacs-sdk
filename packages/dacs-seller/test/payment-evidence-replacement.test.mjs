@@ -1135,3 +1135,18 @@ test('a missing record on an unbounded build stays held past the saved wait and 
     assert.deepEqual(s.counts(), { signatures: 1, sends: 1, records: 0, deliveries: 0 });
   }
 });
+
+test('ended CREATE with inconclusive readback returns null to the original journal reader', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { createReplacements } = await import('../src/dacs/payment-evidence-replacements.mjs');
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec("CREATE TABLE journal_meta (key TEXT, value TEXT); CREATE TABLE attempts (tx_hash TEXT, nonce INTEGER, signed_transaction TEXT, logical_address TEXT, superseded_at INTEGER)");
+  db.exec("INSERT INTO attempts VALUES ('prior', 1, 'saved', 'address', 2); INSERT INTO journal_meta VALUES ('never-executed:prior', 'number-unused')");
+  let state = 'unknown';
+  const reader = createReplacements({ db, table: 'attempts', readState: async () => ({ state }) });
+  assert.equal(await reader.bytesToReadBack('address'), null);
+  await assert.rejects(reader.bytesToReadBack('address', undefined, true), { code: 'wallet_journal_conflict' });
+  state = 'applied';
+  assert.equal(await reader.bytesToReadBack('address'), 'saved');
+});

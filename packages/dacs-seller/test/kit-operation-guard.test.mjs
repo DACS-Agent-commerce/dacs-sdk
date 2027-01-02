@@ -111,6 +111,44 @@ test('while the guard is off, every directly reachable effect entry of the packe
   assert.notEqual(answer.readable.anchorRead, GUARD_CODE, 'the artifact anchor stays readable');
 });
 
+// These entry points return a guard refusal. Check each release path with the switch held.
+async function checkedRefusals() {
+  const guard = await import('../src/kit-operation-guard.mjs');
+  const setGuard = Reflect.get(guard, LOADER_SETTER);
+  const fail = () => assert.fail('guarded operation ran');
+  const host = { account: 'test', nodeKey: 'n', subnet: 'test', connectSocket: fail, listJobs: fail,
+    processJob: fail, now: fail, setTimer: fail, clearTimer: fail, onError: fail };
+  /** @type {[string, string, string[]][]} */
+  const sites = [
+    ['src/dacs/negotiation/decisions.mjs', 'talkDecision', ['review', 'sendAnswer', 'sendStop']],
+    ['src/dacs/negotiation/recovery.mjs', 'talkRecovery', ['recoverTalkJob']],
+    ['src/dacs/negotiation/loop.mjs', 'talkLoop', ['runTalks']],
+    ['src/dacs/negotiation/worker.mjs', 'talkLoop', ['runTalks']],
+  ];
+  const checked = new Set();
+  const initial = guard.KIT_OPERATION_GUARD;
+  setGuard('off');
+  try {
+    for (const [file, guard, names] of sites) {
+      const module = await import(pathToFileURL(join(packageDirectory, file)).href);
+      for (const [source, check] of OTHER_GUARDS[guard]) assert.ok(sourceOf(source).includes(check), guard);
+      for (const name of names) {
+        assert.deepEqual(EXPORT_CLASSIFICATION[file].effect[name], [guard]);
+        assert.deepEqual(await module[name](host), { ok: false, code: GUARD_CODE }, name);
+        checked.add(file + '#' + name);
+      }
+    }
+  } finally { setGuard(initial); }
+  return checked;
+}
+
+test('report escaping and local talk approvals are classified as non-signing, non-sending helpers', () => {
+  assert.ok(EXPORT_CLASSIFICATION['src/cli/report-limits.mjs'].pure.includes('escapeRawControls'));
+  const approvals = EXPORT_CLASSIFICATION['src/cli/talk-approvals.mjs'];
+  assert.ok(approvals.pure.includes('requestTalkAction'));
+  assert.ok(approvals.pure.includes('talkReport'));
+});
+
 test('every function exported by a shipped module is classified as an effect entry or as pure, and an unclassified export fails', async () => {
   const modules = sourceFiles().filter((file) => !NOT_SHIPPED.includes(file));
   const everyExport = new Set();
@@ -128,8 +166,9 @@ test('every function exported by a shipped module is classified as an effect ent
   assert.deepEqual(classificationDrift(['guarded', 'forgotten'], { effect: { guarded: [] }, pure: ['gone'] }), { unclassified: ['forgotten'], stale: ['gone'] });
 
   const named = new Set(Object.values(GUARD_SITES).flat());
+  const refusals = await checkedRefusals();
   for (const [file, row] of Object.entries(EXPORT_CLASSIFICATION)) for (const [name, reached] of Object.entries(row.effect)) {
-    for (const entry of reached) assert.ok(named.has(entry), `${file} ${name} reaches ${entry}, which no module guards`);
+    for (const entry of reached) assert.ok(named.has(entry) || refusals.has(file + '#' + name), `${file} ${name} reaches ${entry}, which no module guards`);
   }
   for (const [file, entries] of Object.entries(GUARD_SITES)) {
     const source = sourceOf(file);

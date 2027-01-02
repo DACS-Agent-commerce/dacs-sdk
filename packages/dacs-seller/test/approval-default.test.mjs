@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { contentHash } from '@kynesyslabs/dacs';
 import { address, artifactAuthority, buyer, deliveredHashFor, JOBS, PAYMENT_TX_REF, pin, requestFor, seller, sourceBinding, T0 } from './helpers/d5-policy-fixtures.mjs';
 
 const { createExactOperatorApproval, createSellerContextAdmission, sellerApprovalSettings, SELLER_POLICY_DEFAULTS, SELLER_POLICY_MAX_WRITES } = await import('../src/devnet-demo/operator-approval.mjs');
@@ -119,6 +120,37 @@ test('a failed seller approver construction closes the approval channel it opene
   assert.equal(opened[1].channel.endSignal.aborted, false, 'and keeps it open');
   await approvers.stop();
   assert.equal(approvers.approve.endSignal.aborted, true, 'and its stop closes it');
+});
+
+test('the CLI infers RFQ from the listing and requires positive authority before and after commitment', async (t) => {
+  const { claim, address: walletAddress } = fixtureSeller, jobId = JOBS[0], calls = [];
+  const listing = fixtureListing(fixtureSeller, { now: T0,
+    pricing: { kind: 'negotiable', bandCenter: { currency: 'DEM', amount: '2.5' }, minPct: 20, maxPct: 12 },
+    pipeline: [{ kind: 'negotiate-rfq', parameters: { maxTurns: 4, timeoutSec: 300, rfqInitiator: 'buyer' } },
+      { kind: 'commit-payee-bound-agreement' }, { kind: 'pay-dem', parameters: { rail: 'demos-native:DEM' } },
+      { kind: 'deliver-storage-program' }] });
+  const listingRef = { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) };
+  const agreement = { jobId, listingRef, derivedFromPattern: 'rfq', terms: { price: { currency: 'DEM', amount: '2.3' } },
+    parties: [{ role: 'buyer', primaryClaim: buyer }, { role: 'seller', primaryClaim: claim }] };
+  const agreementHash = contentHash(agreement), session = { jobId, agreementHash, buyerBundle: { presentedBy: buyer } };
+  const request = () => requestFor({ artifactKind: 'FinalityCommitmentRecord', job: jobId, writer: claim, walletAddress,
+    artifact: { listingRef, agreementHash, pattern: 'rfq', parties: [buyer, claim], signature: { algorithm: 'ed25519', signer: claim, value: 'A'.repeat(86) } } });
+  const approvers = await createSellerApprovers({ config: { sellerApproval: { mode: 'policy' } }, dataDirectory: privateDirectory(t),
+    claim, listing, artifactAuthority, manualApprovalSignal: new AbortController().signal, now: () => T0,
+    openChannel: async () => ({ authorize: () => { calls.push('manual'); return false; }, close() {} }),
+    sellerSessions: { durableSessionOf: () => session }, buyerAccess: createOperatorBuyerAccess({ openBuyerAccess: true }),
+    resolveLocalAgreement: () => { calls.push('local'); return { agreement, agreementHash, chainIdentity: sourceBinding.chainIdentity }; },
+    talkAllowed: () => { calls.push('talk'); return false; },
+    verifyCommitment: () => { calls.push('verify'); return { valid: 'true', chainIdentity: sourceBinding.chainIdentity }; },
+    observePayment: () => { calls.push('observe'); } });
+  try {
+    approvers.bindSourceBinding(sourceBinding);
+    assert.equal(await approvers.approve(request()), false);
+    assert.deepEqual(calls.splice(0), ['local', 'talk']);
+    Object.assign(session, { agreement, commitment: { record: { pattern: 'rfq' } } });
+    assert.equal(await approvers.approve(request()), false);
+    assert.deepEqual(calls, ['local', 'verify']);
+  } finally { await approvers.stop(); }
 });
 
 test('a failed seller approver construction in manual mode closes its channel and keeps the original error', async (t) => {

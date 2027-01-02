@@ -5,7 +5,8 @@ import { runInNewContext } from 'node:vm';
 
 // Exercise the private pass builder without opening a buyer or reading the driver's input descriptors.
 const driver = readFileSync(new URL('../../scripts/qualification-client-driver.mjs', import.meta.url), 'utf8');
-const definitions = driver.slice(driver.indexOf('const PASSPHRASE_CHILD_FD'), driver.indexOf('async function dispose('));
+const definitions = driver.slice(driver.indexOf('const PASSPHRASE_CHILD_FD'), driver.indexOf('async function dispose('))
+  .replace(/^export (?=function readClientConfig\()/m, '');
 const paidAdapters = runInNewContext(definitions + '\npaidAdapters', {
   passContext: () => ({}), createPaidSendAuthorizer: () => async () => ({}),
   canonicalize: JSON.stringify, sha256Hex: () => 'payload',

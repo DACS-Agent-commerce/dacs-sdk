@@ -6,13 +6,13 @@ import assert from 'node:assert/strict';
 import { contentHash, fixedPriceAgreementLogicalAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { demosNetworkBindingId, DEVNET_DELIVERY_POLICY, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES } from '@kynesyslabs/dacs-client/node-wallet';
 import { commitmentFixture } from './helpers/commitment-fixture.mjs';
-import { buyer, JOB, NOW, seller } from './helpers/protocol-fixture.mjs';
+import { buyer, JOB, NOW, seller as sellerWallet } from './helpers/protocol-fixture.mjs';
 import { fixtureRef, fixtureTxRef } from './helpers/local-anchor-fixture.mjs';
-import { address, artifactAuthority, deliveredHashFor, requestFor, sourceBinding } from './helpers/d5-policy-fixtures.mjs';
+import { address, artifactAuthority, buyer as policyBuyer, deliveredHashFor, JOBS, PAYMENT_TX_REF, pin, requestFor, seller, sourceBinding } from './helpers/d5-policy-fixtures.mjs';
 
 const { sellerRecordsPurchaseResolver } = await import('../src/devnet-demo/seller-purchase-source.mjs');
 const { createOperatorBuyerAccess, keepPaidJobs } = await import('../src/devnet-demo/buyer-access.mjs');
-const { policyRefusal, SELLER_POLICY_DEFAULTS } = await import('../src/devnet-demo/operator-approval.mjs');
+const { policyRefusal, SELLER_POLICY_DEFAULTS, stillAuthorizedToSign } = await import('../src/devnet-demo/operator-approval.mjs');
 
 const SETTLEMENT_PUBLICATION = Object.freeze({ policy: 'dacs-native-settlement-publication/v1', artifactKind: 'SettlementEvidence', phase: 'pay-dem',
   railId: 'demos-native:DEM', phaseIndex: 2, authority: 'TEST-buyer-settlement' });
@@ -170,7 +170,7 @@ test('the shipped seller purchase resolver validates each independently mutated 
 // The agent accepts a payment only once its commitment is finalized, so before then the absence of a payment is authoritative.
 // The resolver over a buyer outside closed access: `paid` is what the seller's saved records say, `disposition` what the chain reading says.
 function outsideResolver(sessionOf, paid, disposition) {
-  const access = createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: seller.claim, buyerForJob: () => buyer.address });
+  const access = createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: sellerWallet.claim, buyerForJob: () => buyer.address });
   keepPaidJobs(access, () => paid);
   const reads = { count: 0 }, paymentTxRef = { kind: 'demos', txHash: 'a'.repeat(64), blockNumber: 7 };
   const resolve = sellerRecordsPurchaseResolver({ sessionOf, buyerAccess: () => access, now: () => NOW, observePayment: (query) => {
@@ -228,4 +228,96 @@ test('the policy holds, not refuses, a pre-payment commit write for a pre-commit
   const commit = requestFor({ artifactKind: 'FinalityCommitmentRecord', job: JOB, writer: p.seller, artifact: { agreementHash: p.agreementHash,
     listingRef: p.listingPin, parties: [p.buyer, p.seller], signature: { algorithm: 'ed25519', signer: p.seller, value: 'A'.repeat(86) } } });
   assert.equal(await policyRefusal(commit, policy, SELLER_POLICY_DEFAULTS), 'cancellation-unknown');
+});
+
+// The same seller records and policy inputs on both paths. Only the fixed order has a signed CREATE.
+function purchaseCase(pattern) {
+  const jobId = JOBS[0], calls = [];
+  const agreement = { jobId, derivedFromPattern: pattern, listingRef: pin, terms: { price: { currency: 'DEM', amount: '2.3' } },
+    parties: [{ role: 'buyer', primaryClaim: policyBuyer }, { role: 'seller', primaryClaim: seller }] };
+  const agreementHash = contentHash(agreement), { network, chainIdentity } = sourceBinding;
+  const session = { jobId, buyerBundle: { presentedBy: policyBuyer }, agreementHash };
+  if (pattern === 'fixed-price') {
+    session.agreement = agreement;
+    session.commitment = { record: { pattern } };
+    session.agreementSignedProjection = { content: { network, chainIdentity, data: ['storageProgram', { metadata: { networkBinding: sourceBinding } }] } };
+  }
+  const options = {
+    sessionOf: id => { calls.push(['session', id]); return session; },
+    buyerAccess: () => ({ allowsWallet: wallet => { calls.push(['buyer', wallet]); return true; } }),
+    now: () => { calls.push('clock'); return NOW; },
+    observePayment: query => { calls.push(['observe', query]); return { ...query, disposition: 'verified', paymentTxRef: PAYMENT_TX_REF }; },
+    resolveLocalAgreement: () => { calls.push('local'); return { agreement, agreementHash, chainIdentity }; },
+    liveBinding: () => { calls.push('binding'); return sourceBinding; },
+    talkAllowed: () => { calls.push('talk'); return true; },
+    verifyCommitment: () => { calls.push('verify'); return { valid: true, chainIdentity }; },
+  };
+  const policy = { address, seller, sourceBinding, artifactAuthority, listingPin: () => pin, resolvePurchase: sellerRecordsPurchaseResolver(options) };
+  const request = requestFor({ artifactKind: 'FinalityCommitmentRecord', job: jobId, artifact: { pattern, agreementHash } });
+  return { jobId, agreement, agreementHash, session, options, calls, policy, request };
+}
+
+test('fixed-price approval keeps its projection, read sequence and refusal with RFQ hooks present', async () => {
+  const { jobId, agreement, agreementHash, calls, policy, request } = purchaseCase('fixed-price');
+  // Captured before price talks, with this fixture. Check both the observer input and the complete answer.
+  const reads = [['session', jobId], ['buyer', '0x' + '1'.repeat(64)], 'clock',
+    ['observe', { jobId, agreementHash, agreement, observedAt: NOW, fresh: true }], 'clock'];
+  assert.deepEqual(await policy.resolvePurchase(jobId), {
+    jobId, seller, buyer: policyBuyer, listingPin: pin, sourceBinding, verifiedAgreementBinding: sourceBinding,
+    agreementHash, amountOs: '2300000000', paymentObserved: true, paymentTxRef: PAYMENT_TX_REF, prePaymentOpen: null,
+  });
+  assert.deepEqual(calls.splice(0), reads);
+  assert.equal(await policyRefusal(request, policy, SELLER_POLICY_DEFAULTS), 'payment-already-observed');
+  assert.deepEqual(calls, reads);
+});
+
+test('a matching RFQ reaches the cancellation hold only with current talk authority on the live chain', async () => {
+  const { jobId, options, calls, policy, request } = purchaseCase('rfq');
+  policy.purchaseKind = 'rfq';
+  assert.equal(await policyRefusal(request, policy, SELLER_POLICY_DEFAULTS), 'cancellation-unknown');
+  assert.deepEqual(calls, [['session', jobId], 'local', ['buyer', '0x' + '1'.repeat(64)], 'binding', 'talk']);
+  for (const talkAllowed of [() => false, () => 'true', () => { throw new Error('unreadable'); }]) {
+    policy.resolvePurchase = sellerRecordsPurchaseResolver({ ...options, talkAllowed });
+    assert.equal(await stillAuthorizedToSign(request, policy, true), 'purchase');
+  }
+});
+
+test('a fixed CREATE mixed with an RFQ record stops before any authority lookup', async () => {
+  const { jobId, session, agreementHash, policy, calls } = purchaseCase('fixed-price');
+  session.commitment.record.pattern = 'rfq';
+  assert.deepEqual(await policy.resolvePurchase(jobId), {
+    jobId, seller: null, buyer: null, listingPin: null, sourceBinding: null, verifiedAgreementBinding: null,
+    agreementHash, amountOs: null, paymentObserved: null, paymentTxRef: null, prePaymentOpen: null,
+  });
+  assert.deepEqual(calls, [['session', jobId]]);
+});
+
+test('a missing local Agreement after adoption refuses even a previously held vet write as time advances', async () => {
+  const { jobId, options, policy, calls } = purchaseCase('rfq');
+  const vet = requestFor({ artifactKind: 'CompositeVerificationRecord', job: jobId });
+  let at = NOW;
+  for (const resolveLocalAgreement of [() => null, () => ({}), () => { throw new Error('unreadable'); }]) {
+    policy.resolvePurchase = sellerRecordsPurchaseResolver({ ...options, resolveLocalAgreement, now: () => at });
+    assert.equal(await policyRefusal(vet, policy, SELLER_POLICY_DEFAULTS), 'purchase');
+    at += 86_400_000;
+    assert.equal(await stillAuthorizedToSign(vet, policy, true), 'purchase');
+  }
+  assert.deepEqual(calls, Array(6).fill(['session', jobId]));
+});
+
+test('a fixed two-sided proposal has no purchase before the draft, while an unresolved range stays held', async () => {
+  const session = { jobId: JOB, stage: 'proposed', proposal: null, buyerBundle: {}, buyerBundleHash: sha256Hex('buyer'), twoSidedProfile: true };
+  const { resolve, reads } = observedResolver(() => session);
+  assert.equal(await resolve(JOB), null);
+  session.agreementSignatureKey = 'signature:' + sha256Hex('draft');
+  session.agreementSignatureProposalHash = sha256Hex('proposal');
+  session.railPinSigned = true;
+  assert.equal(await resolve(JOB), null);
+  const range = { jobId: JOB, stage: 'proposed', agreementHash: sha256Hex('range') };
+  // A seller with price talks passes their readers. Without them the resolver is that of a fixed price.
+  const held = sellerRecordsPurchaseResolver({ sessionOf: () => range, buyerAccess: () => ({ allowsWallet: () => true }), now: () => NOW,
+    observePayment: () => assert.fail('no payment is read'), resolveLocalAgreement: async () => null });
+  assert.equal((await held(JOB)).paymentObserved, null);
+  assert.equal(await observedResolver(() => range).resolve(JOB), null);
+  assert.equal(reads.count, 0);
 });

@@ -43,6 +43,8 @@ import { createExplicitResume } from '../../src/dacs/explicit-resume.mjs';
 import { createHostOwnership } from '../../src/dacs/host-ownership.mjs';
 import { startSellerHost } from '../../src/host.mjs';
 import { createHostEffectGate } from '../../src/host-effect-gate.mjs';
+import { world as schedulerWorld } from './negotiation-scheduler.mjs';
+import { initial } from './negotiation-store.mjs';
 import { createOwnedWork } from '../../src/host-owned-work.mjs';
 import { createHostPhases } from '../../src/host-phases.mjs';
 import { createResumeProofLedger } from '../../src/dacs/resume-proof-ledger.mjs';
@@ -85,6 +87,27 @@ import { createOpenPaymentPass } from '../../src/dacs/seller-open-payments.mjs';
 import { createPaymentDispatch } from '../../src/dacs/seller-payment-dispatch.mjs';
 import { createPlannedAgreementReader } from '../../src/dacs/seller-planned-agreement.mjs';
 import { createPurchaseCapacity } from '../../src/dacs/seller-purchase-capacity.mjs';
+import { createAgreementReader } from '../../src/dacs/negotiation/agreement-step.mjs';
+import { createTalkAnswers } from '../../src/dacs/negotiation/answering.mjs';
+import { createTalkConnection } from '../../src/dacs/negotiation/connection.mjs';
+import { createSellerAuthority } from '../../src/dacs/negotiation/authority.mjs';
+import { buildFourHooks, openChannelSeed } from '../../src/dacs/negotiation/order.mjs';
+import { createTalkPlacePorts } from '../../src/dacs/negotiation/place-ports.mjs';
+import { createTalkReservations } from '../../src/dacs/negotiation/reservations.mjs';
+import { createTalkStore } from '../../src/dacs/negotiation/store.mjs';
+import { createTalkPurchase } from '../../src/dacs/negotiation/purchase.mjs';
+import { createClosedDeal } from '../../src/dacs/negotiation/closed-deal.mjs';
+import { createRangeRecord } from '../../src/dacs/seller-range-record.mjs';
+import { createTalkCommitment } from '../../src/dacs/negotiation/commitment.mjs';
+import { openTalkCommitment } from '../../src/dacs/negotiation/commitment-ports.mjs';
+import { createRangePaymentCheck } from '../../src/dacs/negotiation/range-payment.mjs';
+import { createPrivateDeal } from '../../src/dacs/negotiation/private-delivery.mjs';
+import { createTalkCheckPorts } from '../../src/dacs/negotiation/check-ports.mjs';
+import { createFirstRequest } from '../../src/dacs/negotiation/first-request.mjs';
+import { openSellerNegotiation } from '../../src/dacs/negotiation/host.mjs';
+import { createSellerTalk } from '../../src/dacs/negotiation.mjs';
+import { runTalks as runLoop } from '../../src/dacs/negotiation/loop.mjs';
+import { createTalkWorker, runTalks } from '../../src/dacs/negotiation/worker.mjs';
 import { createStartShare } from '../../src/dacs/seller-start-share.mjs';
 import { createLiveAttemptGate, createReservationAccounting } from '../../src/dacs/seller-reservation-accounting.mjs';
 import { createJobLook, createRequestPlaces } from '../../src/dacs/seller-request-places.mjs';
@@ -172,6 +195,13 @@ const startConfig = (dataDirectory) => parseSellerConfig(Buffer.from(JSON.string
 export function capabilityBuilders(t) {
   const signer = { claim: seller.claim, sign: seller.signBytes };
   const directory = () => privateDirectory(t);
+  const loop = run => {
+    const value = run({ account: 'test', nodeKey: 'n', subnet: 'test', socketPool: new Map(),
+      connectSocket: async () => ({ ok: false }), listJobs: async () => [], processJob: never('process'),
+      now: () => 0, setTimer: () => 1, clearTimer: () => {}, onError: () => {} }).value;
+    t.after(() => value.stop());
+    return value;
+  };
   const onClose = (value) => { t.after(() => value.close?.()); return value; };
   const delegatedStore = () => onClose(createSellerTransportStore({ path: join(directory(), 'transport.sqlite'), delegatedKeys: true }));
   const delegatedCustody = (store = delegatedStore()) => openDelegatedCustody({
@@ -353,6 +383,50 @@ export function capabilityBuilders(t) {
     ['src/dacs/signature-domain.mjs#createSignatureDomainLatch', () => createSignatureDomainLatch()],
     ['src/dacs/host-ownership.mjs#createHostOwnership', () => createHostOwnership({ release: never('release') })],
     ['src/host-effect-gate.mjs#createHostEffectGate', () => createHostEffectGate(never('the stop check'))],
+    ['src/dacs/negotiation/scheduler.mjs#createTalkScheduler', () => schedulerWorld().start()],
+    ['src/dacs/negotiation/purchase.mjs#createTalkPurchase', () => {
+      const fn = never('purchase dependency');
+      return createTalkPurchase({ talk: { withJob: fn, load: fn, compareAndSwap: fn }, lifecycle: { load: fn },
+        directAgreement: fn, agent: { retainTalkAgreement: fn, transportAgreementOf: fn, saveAdoptedSession: fn, readAdoptedSession: fn },
+        capabilityStore: { readCapabilityJob: fn, bindDelegatedAgreement: fn }, acquireLease: fn, readEnds: fn,
+        readAcceptedPresentation: fn, readValuesDigest: fn, readAuthority: fn, readStop: fn, readPurchaseStop: fn,
+        talkAllowed: fn, authorized: fn, verifyFinal: fn, verifyEndEvidence: fn, verifyTurn: fn, inspect: fn,
+        releasePlace: fn, sendComplete: fn, wall: fn, elapsed: fn, startWall: 0 }).value;
+    }],
+    ['src/dacs/negotiation/commitment.mjs#createTalkCommitment', () => {
+      const fn = never('commitment dependency');
+      return createTalkCommitment({ talk: { withJob: fn, load: fn, compareAndSwap: fn }, lifecycle: { load: fn },
+        directAgreement: fn, agent: { readAdoptedSession: fn, saveFinalizedSession: fn },
+        provider: { readSource: fn, verifyAnchorReceipt: fn, submit: fn }, signBytes: fn, readListing: fn,
+        readEnds: fn, readStop: fn, readPurchaseStop: fn, talkAllowed: fn, readJournal: fn,
+        readPublishGates: fn, approveWrite: fn, readCeilings: fn, readNonce: fn, wall: fn, elapsed: fn, startWall: 0 }).value;
+    }],
+    ['src/dacs/negotiation/commitment-ports.mjs#openTalkCommitment', () => openTalkCommitment({})],
+    ['src/dacs/negotiation/range-payment.mjs#createRangePaymentCheck', () => createRangePaymentCheck({ ports: never('payment ports') })],
+    ['src/dacs/negotiation/private-delivery.mjs#createPrivateDeal', () => {
+      const fn = never('private deal dependency');
+      return createPrivateDeal({ boundAgreementHashOf: fn, resolveAgreement: fn });
+    }],
+    ['src/dacs/negotiation/order.mjs#buildFourHooks', () => buildFourHooks({ jobId: initial().jobId,
+      getRow: never('row'), getRecord: never('record'), verifyFirstRead: never('first read') })],
+    ['src/dacs/negotiation/order.mjs#openChannelSeed', () => openChannelSeed({ binding: { ...initial().binding, listingPin: { listingId: 'quote', version: 1, contentHash: 'c'.repeat(64) } } },
+      { role: 'buyer' }, { role: 'seller' })],
+    ['src/dacs/negotiation.mjs#createSellerTalk', () => {
+      const fn = never('talk dependency');
+      return createSellerTalk({ account: 'test', nodeKey: 'n', subnet: 'test', talk: { load: fn, withJob: fn },
+        lifecycle: { load: fn }, entry: fn, act: fn, resume: fn, connectSocket: fn, listJobs: fn, processJob: fn,
+        now: fn, setTimer: fn, clearTimer: fn, onError: fn }).value;
+    }],
+    ['src/dacs/negotiation/worker.mjs#runTalks', () => loop(runTalks)],
+    ['src/dacs/negotiation/loop.mjs#runTalks', () => loop(runLoop)],
+    ['src/dacs/negotiation/worker.mjs#createTalkWorker', () => {
+      const fn = never('worker dependency');
+      return createTalkWorker({ talk: { load: fn, compareAndSwap: fn, withJob: fn }, lifecycle: { load: fn },
+        relay: { join: fn, received: fn }, directAgreement: fn, createLifecycleClient: fn, talkAllowed: fn,
+        maySellerSign: fn, verifyOpening: fn, verifyReceipt: fn, verifyTurn: fn, verifyAgreementContribution: fn,
+        mayCosign: fn, deadlineOf: fn, now: fn, wall: fn, elapsed: fn, startWall: 0, setTimer: fn, clearTimer: fn,
+        onError: fn }).value;
+    }],
     ['src/host-owned-work.mjs#createOwnedWork', () => createOwnedWork()],
     ['src/host-phases.mjs#createHostPhases', () => createHostPhases({ dataDirectory: '/never', gate: createHostEffectGate(never('the stop check')), writers: createOwnedWork() })],
     ['src/dacs/compensation-proof.mjs#createContextEffectEvidence', () => createContextEffectEvidence({ readRetained: async () => ({ status: 'absent' }) })],
@@ -361,6 +435,37 @@ export function capabilityBuilders(t) {
       pinVersion: TEST_BINDING.profile.pinVersion })],
     ['src/dacs/effect-boundary.mjs#createEffectBoundary', () => testEffectBoundary().effectBoundary],
     ['src/dacs/effect-history.mjs#createEffectHistory', () => createEffectHistory({ dataDirectory: directory() })],
+    ['src/dacs/negotiation/host.mjs#openSellerNegotiation', () => openSellerNegotiation({
+      lease: { dataDirectory: directory(), manualApprovalSignal: new AbortController().signal },
+      config: { relay: { nodeKey: 'n', l2psUid: 'test' } },
+      wire: { range: {}, now: Date.now, signer: { claim: seller.claim }, binding: { profile: {} } },
+    })],
+    ['src/dacs/negotiation/first-request.mjs#createFirstRequest', () => createFirstRequest({})],
+    ['src/dacs/negotiation/answering.mjs#createTalkAnswers', () => {
+      const fn = never('answer dependency'), store = () => ({ load: fn, create: fn, compareAndSwap: fn });
+      return createTalkAnswers({ account: 'a'.repeat(64), relay: {}, settings: {}, wall: Date.now, ports: {}, talk: { ...store(), withJob: fn }, lifecycle: store(),
+        authority: fn, runtime: fn, stopped: fn, signal: new AbortController().signal });
+    }],
+    ['src/dacs/negotiation/connection.mjs#createTalkConnection', () => {
+      const fn = never('connection dependency');
+      return createTalkConnection({ account: 'a'.repeat(64), relay: {}, wall: fn, now: fn, talk: {}, rows: new Map(), sign: fn, allowed: fn, push: fn, wake: fn, signal: new AbortController().signal });
+    }],
+    ['src/dacs/negotiation/agreement-step.mjs#createAgreementReader', () => {
+      const fn = never('agreement dependency');
+      return createAgreementReader({ talk: { load: fn }, lifecycle: { load: fn }, now: fn, talkAllowed: fn, readAuthority: fn, readEnds: fn });
+    }],
+    ['src/dacs/negotiation/closed-deal.mjs#createClosedDeal', () => createClosedDeal({ clock: {} })],
+    ['src/dacs/seller-range-record.mjs#createRangeRecord', () => createRangeRecord({})],
+    ['src/dacs/negotiation/authority.mjs#createSellerAuthority', () => createSellerAuthority()],
+    ['src/dacs/negotiation/check-ports.mjs#createTalkCheckPorts', () => createTalkCheckPorts({
+      talk: {}, read: never('read'), wire: { signer, store: {} },
+      facts: { checks: never('checks'), listing: {}, agent: { readPayment: never('readPayment') } } })],
+    ['src/dacs/negotiation/place-ports.mjs#createTalkPlacePorts', () => {
+      const fn = never('place reader');
+      return createTalkPlacePorts({ account: 'a'.repeat(64), seller: seller.claim, now: fn, readSession: fn, admissionRecord: fn, records: {}, lifecycle: { load: fn } });
+    }],
+    ['src/dacs/negotiation/reservations.mjs#createTalkReservations', () => createTalkReservations(() => null)],
+    ['src/dacs/negotiation/store.mjs#createTalkStore', () => createTalkStore({ dataDirectory: directory() })],
     ['src/dacs/explicit-resume.mjs#createExplicitResume', () => createExplicitResume({ wire: { binding: TEST_BINDING, local: () => TEST_CONNECTION, now: () => 0 }, ledger: { claim: never('claim') } })],
     ['src/dacs/resume-proof-ledger.mjs#createResumeProofLedger', () => createResumeProofLedger({ dataDirectory: directory() })],
     ['src/dacs/operation-suspension.mjs#createOperationSuspensions', () => createOperationSuspensions({ dataDirectory: directory(), now: () => 0 })],

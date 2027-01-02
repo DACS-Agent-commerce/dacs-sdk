@@ -185,7 +185,7 @@ export async function spyTransactionSignatures(mocker, onSigned = () => {}, { on
     cryptoSpied = true;
     const sdkCrypto = Object.getPrototypeOf(demos.crypto), innerSign = sdkCrypto.sign;
     mocker.method(sdkCrypto, 'sign', function spyInnerSign(...signArgs) {
-      onInnerSign({ inTransaction: inTransaction > 0 });
+      onInnerSign({ inTransaction: inTransaction > 0, message: signArgs[1] });
       return Reflect.apply(innerSign, this, signArgs);
     });
   };

@@ -1,0 +1,38 @@
+{
+  "rules": {
+    "center": "10",
+    "minPct": 30,
+    "maxPct": 10,
+    "offer": "8",
+    "accepted": "9",
+    "top": "9.5",
+    "pricing": {
+      "kind": "negotiable",
+      "bandCenter": {
+        "amount": "10",
+        "currency": "DEM"
+      },
+      "minPct": 30,
+      "maxPct": 10
+    },
+    "range": {
+      "lower": "7",
+      "upper": "11"
+    },
+    "counter": "9",
+    "settings": {
+      "answerMode": "rules",
+      "lowestPrice": "8.5",
+      "aimPrice": "9"
+    }
+  },
+  "purchase": {
+    "center": "2.5",
+    "minPct": 20,
+    "maxPct": 10,
+    "offer": "2.1",
+    "accepted": "2.3",
+    "top": "2.4",
+    "amountOs": "2300000000"
+  }
+}

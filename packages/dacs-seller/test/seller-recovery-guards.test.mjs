@@ -12,6 +12,8 @@ import { rebuildListingDraft } from '../src/dacs/listing.mjs';
 import { createSellerTransportStore } from '../src/dacs/seller-transport-auth.mjs';
 
 const agent = new URL('../src/dacs/seller-agent.mjs', import.meta.url);
+// The product's own refusal of a talk's session, which commit() asks first.
+const rangeRefusal = source => source.slice(source.indexOf('  const assertNotRange = '), source.indexOf('  // ---- DACS-3: proposal -> seller contribution ----'));
 
 test('a closed job continuation checks the actual payment transaction before entering its route', async () => {
   const { createReservationAccounting } = await privateModule(new URL('../src/dacs/seller-reservation-accounting.mjs', import.meta.url), [],
@@ -84,6 +86,7 @@ test('a two-sided retained commitment checks the requested action before proceed
       const readBuyerAgreement = async () => ({ agreement: {} }), contentHash = () => session.agreementHash;
       const readFacts = async jobId => ({ saved: true, jobSaved: true, payment: { started: { jobId }, proof: null } });
       const api = { retainsCommitmentWork: () => true };
+      ${rangeRefusal(source)}
       ${source.slice(source.indexOf('  async function commit('), source.indexOf('  async function anchorOnce('))}
       return commit({ jobId: session.jobId }, options);
     }
@@ -135,6 +138,7 @@ test('early readback of an existing commitment still awaits the connection check
       const fixedPriceAgreementLogicalAddress = () => 'address', fixtureRef = () => ({}), contentHash = () => session.agreementHash;
       const BARE_HASH_DOMAIN = {}, readSignatureNetworkInfo = null, contributionVerifier = {}, persist = () => { throw Error('unexpected save'); };
       const verifySignatureAgreement = async agreement => agreement, verifyAgreementCreateAuthorization = () => {};
+      ${rangeRefusal(source)}
       ${source.slice(source.indexOf('  async function commit('), source.indexOf('  async function anchorOnce('))}
       return commit({ jobId: session.jobId }, { signatureAgreement: {} });
     }
@@ -192,6 +196,7 @@ test('a read-only retry sends the withheld commitment CREATE of an ordinary orde
       const checkDeliverableBeforeResume = async () => {}, commitmentCreatePass = () => ({}), scheduleCommittedDeliverableDiagnostic = () => {};
       const stop = new Error('TEST the readback'), resumeWithheldCreate = async () => { resumed.push(1); throw stop; };
       const commitFixedPriceAgreement = async () => { throw stop; }, listing = {}, pin = {}, commitmentSession = () => { throw stop; };
+      ${rangeRefusal(source)}
       ${source.slice(source.indexOf('  async function commit('), source.indexOf('  async function anchorOnce('))}
       return commit({ jobId: session.jobId }, { readbackOnly: true });
     }

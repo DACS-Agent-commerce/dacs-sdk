@@ -348,7 +348,7 @@ test('loopback admits two requests of each ended order alongside eight strangers
   const [ended, other, ...open] = openCodes(w.custody, 5).map((code) => ({ ...code, delegation: { payload: { jobId: code.jobId } } }));
   for (const { jobId } of [ended, other, ...open]) saveTwoSidedOrder(db, jobId, now());
   db.prepare('UPDATE seller_delegated_capabilities SET expiresAt = ?, agreementHash = ? WHERE jobId IN (?, ?)').run(now(), sha256Hex('agreement'), ended.jobId, other.jobId);
-  const { jobOf } = createDelegatedSessionRoutes({ listing: LISTING, internals, now, maxStartsPerHour: 12, capabilityStore: w.capabilities });
+  const { jobOf } = createDelegatedSessionRoutes({ listing: LISTING, wire: w.wire, internals, now, maxStartsPerHour: 12, capabilityStore: w.capabilities });
   const held = [], release = Promise.withResolvers();
   let arrived = 0, group;
   const handlers = { [path]: async ({ body }) => {

@@ -159,6 +159,19 @@ test('without a release for its network a new buy says so before it asks anythin
   assert.deepEqual(cmd.errors, [`two_sided_release_missing: ${NO_RELEASE}\n`]);
 });
 
+test('talk gets the same two-sided settings as buy, and the same refusal without a release', async t => {
+  const cmd = setup(t);
+  let bought, settings;
+  compose = async options => { bought = options; throw Object.assign(new Error('stop before keys'), { code: 'test_end' }); };
+  const talk = mock.module(new URL('../../scripts/testnet-buy/talk.mjs', import.meta.url).href, { namedExports: { runTalk: async ({ release: given }) => { settings = await given?.(); return 0; } } });
+  t.after(() => talk.restore());
+  await runWith(t, cmd, release);
+  assert.ok(bought?.twoSided, cmd.errors.join(''));
+  await runWith(t, { ...setup(t), argv: ['talk'] }, release);
+  assert.deepEqual(settings, bought.twoSided);
+  await assert.rejects(runWith(t, { ...setup(t), argv: ['talk'] }, null), { code: 'two_sided_release_missing', message: NO_RELEASE });
+});
+
 test('a release without a measured time limit is refused before the passphrase too, because no option of this command can supply it', async t => {
   compose = async () => assert.fail('no buyer without its time limits');
   for (const change of [{ paymentInclusionMarginMs: undefined }, { paymentInclusionMarginMs: 0 }, { paymentInclusionMarginMs: 420_000 },

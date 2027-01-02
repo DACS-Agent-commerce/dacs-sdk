@@ -29,7 +29,7 @@ import { createDemDeliveryContext } from '../src/dacs/dem-delivery-context-consu
 import { journalStore, reserveEffect } from '../../../dist/wire/journal.js';
 import { completeWireEffect } from '@kynesyslabs/dacs/wire';
 import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
-import { KIT_TP1_VET_MODE } from '../src/host.mjs';
+import { KIT_TP1_VET_MODE } from './helpers/seller-vet-mode.mjs';
 import { createNativeDemDeliveryCapability, deadRefusedCreate, isDeadRefusedCreate, provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
 import { createNativePaymentEvidenceConsumer, NATIVE_PAYMENT_EVIDENCE } from '../src/dacs/native-payment-evidence-consumer.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, DEMOS_SR2_FIXTURE_CHAIN_IDENTITY } from '../src/dacs/demos-sr2-adapter.mjs';
@@ -54,6 +54,9 @@ import { sdkRegeneratesSignedCreate } from './helpers/payment-evidence-wallet-sd
 import { hostJobCapacityTests } from './helpers/host-job-capacity-cases.mjs';
 import { demToOs, identityFor } from './helpers/party-identity.mjs';
 import { contestSettlement, refusedForAnotherOrder } from './helpers/settlement-contest.mjs';
+import { createTalkStore } from '../src/dacs/negotiation/store.mjs';
+import { binding as talkBinding, request as talkRequest } from './helpers/negotiation-places.mjs';
+import { initial as initialTalk } from './helpers/negotiation-store.mjs';
 
 // A paid order that has healed reaches delivery: the seller prepares and sends
 // its Deliverable exactly once, and every native refresh reads it back.
@@ -1855,6 +1858,29 @@ test('a crash during a first claim that keeps nothing does not bind the job to i
 
 // The README composes the evidence consumer with only the journal's anchor;
 // the agent reads the signed CREATE's public projection from that journal.
+for (const [position, place] of [['first', 0], ['last', 2]]) {
+  test(`a damaged saved talk ${position} in reading order: the ordinary paid order is delivered exactly once`, async (t) => {
+    const w = await world(t);
+    const { talk } = await createTalkStore({ dataDirectory: w.dataDirectory });
+    const folders = [];
+    for (const index of [1, 2, 3]) {
+      const scope = talkRequest(index);
+      const row = { ...initialTalk(), jobId: scope.jobId, binding: { ...initialTalk().binding, ...talkBinding(scope) } };
+      assert.equal((await talk.create(row)).status, 'created');
+      folders.push(join(w.dataDirectory, 'seller', 'negotiation', core.sha256Hex('seller\0' + scope.jobId)));
+    }
+    const damaged = join(folders.sort()[place], 'talk.json');
+    writeFileSync(damaged, '{"body":');
+    await w.restart();
+    const p = await w.purchase(), tx = p.pay();
+    const answer = await p.claim(tx);
+    assert.equal(answer.status, 'payment-evidenced', shown(answer));
+    assertDeliveryStage(answer, w);
+    await w.restart();
+    assertDeliveryStage(await p.claim(tx), w);
+    assert.equal(readFileSync(damaged, 'utf8'), '{"body":', 'the damaged talk stays as it was');
+  });
+}
 test('a consumer composed as the README shows, without a projection reader, takes a paid order to delivery: the agent reads the projection from the wallet journal', async (t) => {
   const w = await world(t, { projectionReader: false });
   const p = await w.purchase(), tx = p.pay();

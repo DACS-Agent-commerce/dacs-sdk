@@ -150,6 +150,12 @@ if (process.argv[2] === 'sender') {
     const journal = {};
     bindCommitmentWindow(journal, () => ({ ...session(), agreementHash: 'another-agreement' }), () => 1);
     assert.throws(commitmentWindow(journal, artifact).check, { code: 'not-authorized' });
+    // The deal of a talk keeps its deadline with the adopted price until the commitment is saved.
+    const { agreementHash } = session(), adopted = { deadline: 100_000 };
+    bindCommitmentWindow(journal, () => ({ agreementHash, rangeDeal: { agreementHash, adopted } }), () => 1);
+    assert.equal(commitmentWindow(journal, artifact).check(), true);
+    bindCommitmentWindow(journal, () => ({ rangeDeal: { agreementHash, adopted } }), () => 1);
+    assert.throws(commitmentWindow(journal, artifact).check, { code: 'not-authorized' }, 'a deal that is not adopted has no window');
   });
 
   test('a missing intent, unreadable store or different Agreement authorizes no dispatch', async () => {

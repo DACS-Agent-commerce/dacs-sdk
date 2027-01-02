@@ -63,7 +63,7 @@ async function registry(seller, jobId) {
   return { store, leaseToken: granted.lease, inCode };
 }
 
-export async function world(t, { jobId = defaultJob, lostRecord = false, sellerFails = false, pending = false, ordinary = false, identityOnly = false, protocolFactory = createProtocolPurchases, sellerClockOffsetMs = 0 } = {}) {
+export async function world(t, { jobId = defaultJob, lostRecord = false, sellerFails = false, pending = false, ordinary = false, identityOnly = false, protocolFactory = createProtocolPurchases, sellerClockOffsetMs = 0, sellerClaims, receiptFor = receipt } = {}) {
   setPurchaseAdmission('testnet-tp1');
   const path = mkdtempSync(join(tmpdir(), 'buyer-step-')), file = join(path, 'buyer.sqlite');
   const buyer = createEphemeralWallet(), seller = createEphemeralWallet(), accountId = 'local:' + buyer.address;
@@ -155,20 +155,21 @@ export async function world(t, { jobId = defaultJob, lostRecord = false, sellerF
     const twoSidedVet = createTwoSidedVet({ ...twoSidedPorts, registry: async () => pin, clock: () => ({ now: now(), uncertainty: w.uncertainty ?? 0 }),
       signatures: { resolvePublicKey: ({ signer }) => dacs.publicKeyFromRaw(Buffer.from(signer.split(':').at(-1), 'hex')),
         verify: ({ signedBytes, signature, publicKey }) => dacs.ed25519Verify(signedBytes, Buffer.from(signature.value, 'base64url'), publicKey) },
-      write: async ({ record, lastCheck }) => { lastCheck(); w.localWrites = (w.localWrites ?? 0) + 1; w.local = record; return lostRecord ? null : receipt(record); },
-      records: { fetch: async (job, pendingRecord) => {
+      write: async ({ record, lastCheck }) => { lastCheck(); w.localWrites = (w.localWrites ?? 0) + 1; w.local = record; return lostRecord ? null : receiptFor(record, w); },
+      records: { gone: async (...asked) => w.gone ? w.gone(...asked) : false, fetch: async (job, pendingRecord) => {
+        if (w.fetchRecords) return w.fetchRecords(job, pendingRecord);
         if (pendingRecord) w.recovering = pendingRecord;
         w.reads++; w.onRead?.(w.reads);
         if (w.unreadable) throw Error('unreadable');
         return { ended: w.ended, copies: w.arrivals ?? [], receiptOf: async record => {
           w.onReceipt?.();
-          return w.missingReceipt || lostRecord && !w.included ? null : { from: w.receiptSource ?? 'chain', receipt: receipt(w.receiptRecord ?? record) };
+          return w.missingReceipt || lostRecord && !w.included ? null : { from: w.receiptSource ?? 'chain', receipt: await receiptFor(w.receiptRecord ?? record, w) };
         } };
       } },
       replies: async ({ presentation, operation, signedRecord }) => {
         const request = body => ({ connection: 'test', sender: () => seller.claim, bytes: Buffer.from(JSON.stringify({ jobId, ...body })) });
         const { challenge } = await presentation.issue(request({ buyer: buyer.claim, seller: seller.claim, idempotencyKey: operation.state.protocol.contextAcceptance.requestId }));
-        const identity = buildUnsignedIdentityBundle({ address: seller.address, presentedAt: now() + sellerClockOffsetMs, sessionNonce: challenge.sessionNonce });
+        const identity = buildUnsignedIdentityBundle({ address: seller.address, presentedAt: now() + sellerClockOffsetMs, sessionNonce: challenge.sessionNonce, claims: sellerClaims });
         const identityBundle = attachIdentityPresentation(identity, seller.signHex(identity.message));
         const answer = await presentation.receive(request({ identityBundle }));
         assert.equal(answer.refusal, null);

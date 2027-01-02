@@ -533,7 +533,7 @@ caseTest("fee totals include gas and three exact components with a guard for num
 caseTest("the driver reads closed inputs once and imports only installed public entries", async t => {
   const source = text(join(await consumerCopy(t), file));
   const paths = [...source.matchAll(/from "([^"]+)"/g)].map(match => match[1]).filter(name => !name.startsWith("node:"));
-  assert.deepEqual(paths.sort(), ["@kynesyslabs/dacs", "@kynesyslabs/dacs/wire", ...["", "/host/verified-enrollment-reader",
+  assert.deepEqual(paths.sort(), ["@kynesyslabs/dacs", "@kynesyslabs/dacs/rig", "@kynesyslabs/dacs/wire", ...["", "/host/verified-enrollment-reader",
     "/node-wallet", "/wallet/devnet-delivery-transport", "/wallet/durable-journal", "/substrate/demos", "/dacs/sr2-receipts", "/host/buyer-protocol-inputs"]
     .map(path => "@kynesyslabs/dacs-client" + path)].sort());
   assert.doesNotMatch(source, /approvalPolicy|createPublicSellerClient|approval\(|sessionSignerFor|agreementContext|process\.env/);

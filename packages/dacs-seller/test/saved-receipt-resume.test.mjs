@@ -30,6 +30,7 @@ const { withDeliveryCheck } = await import('../src/dacs/seller-payment-resume.mj
 const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
 const { sellerDiagnostic, writeDiagnosticLine } = await import('../src/seller-diagnostics.mjs');
 const { default: paymentReviewCodes } = await import('../src/dacs/payment-evidence-review-codes.mjs');
+const { isRangeOrder } = await import('../src/dacs/negotiation/range-payment.mjs');
 hook.deregister();
 
 // As in native-payment-stage, run the agent functions with counted capabilities.
@@ -93,6 +94,8 @@ async function world(t, enabled) {
     const dependencies = {
       // These orders read no Vet record.
       runVetStep: run => run(), commitOnSignature: false,
+      // A fixed price: the seller has no talk mode, and the agent's own check says that no order here is a talk's.
+      negotiationMode: undefined, isRangeOrder,
       recordPaymentPhase(session, _work, receipt) { session.phaseResults = [{ result: receipt ? { anchorReceipt: receipt, attestationRef: {} } : {} }]; },
       // The recovery of a paid delivery reads the SDK checkpoint and both wallet journals. None of these can write.
       missingDeliveryRecords, hasEveryPaymentRecord, withDeliveryCheck, isPendingPaymentAnswer: answer => answer?.status === 'held',
