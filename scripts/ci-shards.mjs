@@ -70,6 +70,7 @@ export const SPLIT_FILES = { seller: ["seller-delivery-resume.test.mjs", "seller
 //   A split file has no whole-file weight; its tests are in TEST_WEIGHTS.
 export const WEIGHTS = {
   seller: {
+    "closing-build-names-proof.test.mjs": 2.5,
     "held-context-challenge.test.mjs": 4.8,
     "ingress-cli.test.mjs": 11,
     "ingress-directory-hint.test.mjs": 2,
@@ -170,6 +171,7 @@ export const WEIGHTS = {
     "listing-as-phase-zero.test.mjs": 3,
     "listing-without-nonce-two-sided.test.mjs": 5,
     "locked-window-progress.test.mjs": 13.2,
+    "unpaid-returned-no-blocks-proof.test.mjs": 2.5,
     "unsigned-commitment-end.test.mjs": 2,
     "commitment-receipt-budget.test.mjs": 3.8,
     "commitment-recovery-two-sided.test.mjs": 32,

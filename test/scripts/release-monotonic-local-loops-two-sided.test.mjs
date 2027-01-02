@@ -80,7 +80,7 @@ for (const jump of [-60_000, 60_000]) {
       DACS_SELLER_HTTP_LIMITS: { maxResponseBodyBytes: 10_000 }, SELLER_HTTP_MAX_CONCURRENT: 8, wireAuthenticator: () => ({}),
       createRequestPlaces(input, ErrorType) { options = input; return createRequestPlaces(input, ErrorType); },
       createPaymentAskTurns, ASK_PLACE_KEPT_MS: 300_000, TP1_PROFILE_REVISION: 'TP-1',
-      createRefusalDiagnostics: () => () => null, DACS_SELLER_HTTP_PATHS: {}, DELEGATED_COMMANDS_PATH: '/commands',
+      createRefusalDiagnostics: () => () => null, DACS_SELLER_HTTP_PATHS: {}, DACS_SELLER_DISCOVERY_PATH: '/.well-known/dacs-seller.json', DELEGATED_COMMANDS_PATH: '/commands',
       SINGLE_VALUE_HEADERS: [], SellerTransportError: class extends Error {}, WireError: class extends Error {}, DispatchedAnswer: class {},
     });
     const claim = 'seller';
