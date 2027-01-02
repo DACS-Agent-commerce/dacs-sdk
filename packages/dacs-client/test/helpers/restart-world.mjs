@@ -13,6 +13,10 @@ import { openDatabase, createOperationStore, transaction, isUniqueViolation } fr
 import { createCoordinateStore } from '../../src/dacs/wallet-transactions.mjs';
 import { memoryAnchorJournal } from './dacs-storage-anchor-wallet-fixture.mjs';
 import { openDurableWalletJournal } from '../../src/wallet/durable-journal.mjs';
+import { createDevnetAgreementTransport } from '../../src/wallet/devnet-native-transport.mjs';
+import { readOnlyBoundary } from './read-only-boundary.mjs';
+import { scriptedNode } from './completed-purchase-node.mjs';
+import { rc35NetworkInfo } from '../../../../test/helpers/rc35-node-answer.mjs';
 import { journalHolders, registerDurableJournal, registerWalletBinding } from '../../src/wallet/journal-identity.mjs';
 import { readers, createProtocolPurchases, OFFLINE_AGREEMENT_PROFILE, requirePaymentTime } from './restart-readers.mjs';
 import { claimForAddress } from '../../src/signatures.mjs';
@@ -49,6 +53,17 @@ function restartJournal(path, instance = 'second') {
   registerDurableJournal(journal, { maxKeyBytes: 500, walletEntries: (direct, scoped) =>
     store.snapshot().filter(([key]) => key.startsWith(direct) || key.startsWith(scoped)) });
   return journal;
+}
+// The buyer's node source for the question right before a two-sided payment: a scripted node on the approved chain that names the forks and
+// the build of the real 1.0.0-rc.35.
+function rc35Source(journal, now) {
+  const context = { network, endpoint: local.endpoint, transportAuthority: local.transportAuthority, connectionId: journal.instance };
+  const node = scriptedNode({ now });
+  node.intercept = ({ body }) => (body?.params[0].message === 'getNetworkInfo'
+    ? Response.json({ result: 200, response: rc35NetworkInfo({ currentHeight: node.blockHeight() }), require_reply: false, extra: null }) : null);
+  return createDevnetAgreementTransport({ boundary: readOnlyBoundary, journal, now, fetchImpl: node.fetch,
+    expected: { network, chainIdentity, pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion, ...local },
+    transportOwner: { getContext: () => ({ ...context }), acquireConnectionFence: async () => ({ context: { ...context }, release() {} }) } });
 }
 export const agreement = () => {
   const remove = { type: 'balance', operation: 'remove', account: wallet, amount: '1' };
@@ -88,7 +103,7 @@ export function world(path, options = {}) {
       return row;
     } }, coordinates: { ...coordinates, get(id) { fail('coordinates'); return coordinates.get(id); } } };
   const protocol = createProtocolPurchases({ ...shared, admission: { binding }, buyerAccess: { assertWallet() { fail('access'); } },
-    dacsProtocol: { walletAgreement: { journal, bridgeFor() { throw new Error('unexpected write'); } },
+    dacsProtocol: { walletAgreement: { journal, ...(options.rc35Node && { sourceCapability: rc35Source(journal, now) }), bridgeFor() { throw new Error('unexpected write'); } },
       ...(options.relay && { signedLane() { throw new Error('unexpected relay read'); }, closePayment() { throw new Error('unexpected close'); } }) } });
   readers.set(protocol, {
     provenUnpaid: createProvenUnpaid({ db, journal, now, claimsKey: () => 'TEST-claims' }),
@@ -184,7 +199,7 @@ export function world(path, options = {}) {
 export function approvedPayment(t, { twoSided = false, paymentInclusionMarginMs, paymentDeadlineMs = 3600_000 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'TEST-payment-window-'));
   const journal = openDurableWalletJournal({ path: join(directory, 'wallet.sqlite'), mode: 'create' });
-  const clock = { twoSided, paymentInclusionMarginMs, paymentDeadlineMs, journal };
+  const clock = { twoSided, rc35Node: twoSided, paymentInclusionMarginMs, paymentDeadlineMs, journal };
   const w = world(join(directory, 'buyer.sqlite'), clock);
   t.after(() => { w.close(); journal.close(); rmSync(directory, { recursive: true, force: true }); });
   const request = w.seed('payment', null);

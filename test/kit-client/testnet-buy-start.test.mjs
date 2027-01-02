@@ -50,6 +50,12 @@ function setup(t) {
   const io = { stdin, stdout: { isTTY: true, write: chunk => out.push(chunk) }, stderr: { write: chunk => errors.push(chunk) }, now: () => 1793102400000 };
   return { argv, io, out, errors, state, policy, clock: { now: () => 1, setTimer: () => 1, clearTimer() {} } };
 }
+// What the command does before it saves a folder's first order: it makes the payment note beside the wallet file.
+async function firstStart(t, cmd, terms) {
+  const { acquirePaymentGuard } = await import('../../scripts/testnet-buy/resume.mjs');
+  const clockNow = t.mock.method(Date, 'now', () => cmd.io.now() - 60_000);
+  try { (await acquirePaymentGuard({ stateDir: cmd.state, keystore: join(cmd.state, '..', 'unused'), intent: { accountId, terms } })).release(); } finally { clockNow.mock.restore(); }
+}
 test('normal buy with no private options sends the installed check to the buyer and prints the retained kind', async t => {
   const cmd = setup(t);
   const { openDatabase } = await import('../../packages/dacs-client/test/helpers/purchase-integrity-database.mjs');
@@ -116,6 +122,7 @@ test('a resumed ordinary purchase still selects the ordinary buyer in the switch
   await openPurchasePolicy({ stateDir: cmd.state, mode: 'buy', policy: validatePurchasePolicy(JSON.parse(readFileSync(cmd.policy))) });
   const { contentHash } = await import('@kynesyslabs/dacs');
   p.db.prepare('UPDATE operations SET terms=?,terms_hash=? WHERE id=?').run(JSON.stringify(saved.terms), contentHash(saved.terms), saved.id);
+  await firstStart(t, cmd, saved.terms);
   p.db.prepare('VACUUM INTO ?').run(join(cmd.state, 'purchases.sqlite'));
   let resumed;
   compose = async options => { resumed = options; throw Object.assign(new Error('stop before keys'), { code: 'test_end' }); };
@@ -138,8 +145,8 @@ async function runWith(t, cmd, entry) {
   return { exit, asked, files: readdirSync(join(cmd.state, '..')).sort() };
 }
 
-// A saved open order of this command in its state directory, of the given kind and status.
-async function savedOrder(t, cmd, { partyCheck, status }) {
+// A saved open order of this command in its state directory, of the given kind and status. `note` also makes the payment note of its first start.
+async function savedOrder(t, cmd, { partyCheck, status, note = false }) {
   const { p } = await order(t), { terms, id } = p.get();
   terms.preparedAt = new Date(cmd.io.now()).toISOString();
   if (partyCheck) terms.protocol.partyCheck = partyCheck;
@@ -148,6 +155,7 @@ async function savedOrder(t, cmd, { partyCheck, status }) {
   await openPurchasePolicy({ stateDir: cmd.state, mode: 'buy', policy: validatePurchasePolicy(JSON.parse(readFileSync(cmd.policy))) });
   const { contentHash } = await import('@kynesyslabs/dacs');
   p.db.prepare('UPDATE operations SET terms=?,terms_hash=?,status=? WHERE id=?').run(JSON.stringify(terms), contentHash(terms), status, id);
+  if (note) await firstStart(t, cmd, terms);
   p.db.prepare('VACUUM INTO ?').run(join(cmd.state, 'purchases.sqlite'));
 }
 
@@ -172,7 +180,7 @@ test('a release without a measured time limit is refused before the passphrase t
 test('a saved two-sided order takes the check of the release again, and without one stops before the passphrase and the payment lock', async t => {
   for (const status of ['agreement_pending', 'payment_handoff']) {
     const withRelease = setup(t);
-    await savedOrder(t, withRelease, { partyCheck: 'two-sided', status });
+    await savedOrder(t, withRelease, { partyCheck: 'two-sided', status, note: true });
     let resumed;
     compose = async options => { resumed = options; throw Object.assign(new Error('stop before keys'), { code: 'test_end' }); };
     await runWith(t, withRelease, release);
@@ -218,7 +226,7 @@ test('without a release a saved two-sided order with an unclear payment says not
 
 test('a saved ordinary order needs no release and stays ordinary', async t => {
   const cmd = setup(t);
-  await savedOrder(t, cmd, { status: 'agreement_pending' });
+  await savedOrder(t, cmd, { status: 'agreement_pending', note: true });
   let resumed;
   compose = async options => { resumed = options; throw Object.assign(new Error('stop before keys'), { code: 'test_end' }); };
   assert.equal((await runWith(t, cmd, null)).asked, 1);

@@ -13,6 +13,7 @@ import { FIXTURE_RECEIPT_LIMITS, setPurchaseAdmission } from './wire-client-fixt
 import { withSeller } from './seller-stand-in.mjs';
 import { answerDiscovery } from './discovery-connector-loader.mjs';
 import { nativePaymentContent, signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { rc35NetworkInfo } from '../../../../test/helpers/rc35-node-answer.mjs';
 
 // Everything that loads client or seller source comes after the admission hook and the stored-flow loader above.
 const { openDatabase } = await import('./purchase-integrity-database.mjs');
@@ -414,6 +415,8 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
   const host = await paidDelegatedHostWorld(t, { vettedContext: operatorContext ? 'independent' : 'seller', ...(ownClocks ? { stampedAt: (_kind, at) => at + sellerBehind } : {}), ...paidHost, sourceBinding: paidSide?.sourceBinding ?? null,
     ...(wallet ? { capabilities: (built) => transform(wallet.withJournal(built)) } : {}) });
   native = host.native;
+  // A two-sided payment is handed out only when the node names the active settlement rule, as the real 1.0.0-rc.35 does.
+  if (twoSided || afterCheck) native.node.script.networkInfo ??= rc35NetworkInfo({ currentHeight: native.node.blockHeight() });
   const openedAt = native.clock();
   // A ticking host counts real time from `Date.now`, so that world keeps the real clock.
   if (!paidHost.ticking) t.mock.method(Date, 'now', () => openedAt);
