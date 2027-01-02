@@ -30,11 +30,11 @@ test('buyer finds the unique peer CREATE beyond page one and reauthenticates its
   const order = purchase(first, false), address = order.signed.content.from;
   state.history.unshift(...Array.from({ length: 50 }, (_, i) => unrelated(address, i)));
   await found(restart(), order);
-  assert.deepEqual(state.pages, [[0, 50], [50, 50], [51, 1], [0, 1]].map(([start, limit]) =>
+  assert.deepEqual(state.pages, [[0, 50], [50, 50]].map(([start, limit]) =>
     ({ address, type: 'storageProgram', start, limit })));
 });
 
-test('missing, duplicate, foreign, malformed, conflicting and changing histories hold until the writer proves one CREATE', async () => {
+test('missing, duplicate, foreign, malformed and conflicting histories hold until the writer proves one CREATE, and nothing after its page is read', async () => {
   const { state, purchase, restart } = buyerNode();
   const order = purchase(first, false), ports = restart(), row = state.row;
   const changed = structuredClone(row);
@@ -47,10 +47,15 @@ test('missing, duplicate, foreign, malformed, conflicting and changing histories
     await held(ports, order);
   }
   const changedHead = { ...row, hash: sha256Hex('newest') };
-  for (const page of [() => null, () => { throw new Error('unreadable'); }, () => Array(51).fill(row),
-    ({ start }) => start ? [row] : [row], ({ start, limit }) => start ? [] : limit === 1 ? [changedHead] : [row]]) {
+  for (const page of [() => null, () => { throw new Error('unreadable'); }, () => Array(51).fill(row)]) {
     state.page = page;
     await held(ports, order);
+  }
+  for (const page of [({ start }) => start ? [row] : [row], ({ start, limit }) => start ? [] : limit === 1 ? [changedHead] : [row]]) {
+    state.page = page;
+    const before = state.pages.length;
+    await found(ports, order);
+    assert.deepEqual(state.pages.slice(before).map(({ start, limit }) => [start, limit]), [[0, 50]]);
   }
   delete state.page;
   state.history = [row];
@@ -67,14 +72,14 @@ test('missing, duplicate, foreign, malformed, conflicting and changing histories
   await found(ports, later);
 });
 
-test('an old CREATE beyond the bound or unproven on chain remains unreadable', async () => {
+test('an old CREATE behind 2000 other rows is found, and one unproven on chain remains unreadable', async () => {
   const { state, purchase, restart } = buyerNode();
   const order = purchase(first, false), ports = restart();
   state.page = ({ start, limit }) => start === 2000 ? [state.row]
     : Array.from({ length: limit }, (_, i) => unrelated(state.row.content.from, start + i));
-  await held(ports, order);
+  await found(ports, order);
   assert.equal(state.pages.length, 41);
-  assert.deepEqual(state.pages.at(-1), { address: state.row.content.from, type: 'storageProgram', start: 2000, limit: 1 });
+  assert.deepEqual(state.pages.at(-1), { address: state.row.content.from, type: 'storageProgram', start: 2000, limit: 50 });
   delete state.page;
   const { row, native, block, status } = state;
   for (const bad of [{ status: { state: 'unknown' } }, { row: { ...row, hash: sha256Hex('wrong') } },
