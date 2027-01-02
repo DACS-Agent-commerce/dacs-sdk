@@ -50,6 +50,12 @@ function acquireWithin(acquire, timeoutMs, setTimer, clearTimer, releaseFailed) 
  * re-enables itself, and only a new fence (a restart) recovers.
  * `capability` is `{ connectionGeneration, localDigest }` as recorded at acquisition.
  *
+ * `retryRelease(capability)` repeats only the cleanup of a capability that is
+ * already released, after an earlier release failed. It never revives the
+ * capability: concurrent calls share one attempt, a failed attempt may be
+ * retried, a successful one is remembered, and any other capability rejects
+ * `tp1_fence_not_owned`.
+ *
  * `replaceConnection(replace)` acquires the fence like an effect, awaits
  * `replace()`, and increments `connectionGeneration` even if `replace` threw.
  */
@@ -84,7 +90,19 @@ export function createEffectFence({ acquire, currentLocal, setTimer = setTimeout
   async function releaseOwned(capability) {
     const owner = owners.get(capability);
     owner.released = true;
-    await owner.held.release();
+    return releaseHeld(capability);
+  }
+
+  // Only cleanup may be retried after a release failure. The capability remains
+  // revoked, concurrent calls share one attempt, and success is remembered.
+  function releaseHeld(capability) {
+    const owner = owners.get(capability);
+    if (!owner?.released) return Promise.reject(notOwned());
+    if (!owner.releasePending) {
+      owner.releasePending = Promise.resolve().then(() => owner.held.release());
+      owner.releasePending.catch(() => { owner.releasePending = null; });
+    }
+    return owner.releasePending;
   }
 
   async function withFence(operationId, work, { capability } = {}) {
@@ -104,6 +122,7 @@ export function createEffectFence({ acquire, currentLocal, setTimer = setTimeout
   const replacementOperation = Symbol('connection replacement');
   return {
     withFence,
+    retryRelease: releaseHeld,
     get connectionGeneration() { return connectionGeneration; },
     replaceConnection: (replace) => withFence(replacementOperation, async () => {
       try { return await replace(); } finally { connectionGeneration += 1; }

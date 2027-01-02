@@ -209,6 +209,7 @@ function createKeyedQueue() {
  * - `holdFence(operation)`: runs the checks before a pass, acquires the fence once, runs
  *   them again under it and resolves `{ run(work), release() }`. The fence stays held until
  *   `release()`, which resolves once it is let go (and rejects with the release failure).
+ *   A repeat after a release failure retries only cleanup; it never restores `run`.
  *   Passes made inside `run(work)` for the same operation id reuse the fence; another id is
  *   refused `tp1_fence_not_owned`. A refusal or a fence timeout rejects with its own code and
  *   holds nothing. Callers whose steps do not share one async context (the wallet's
@@ -383,7 +384,7 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
     await precheck(read, operation);
     let release;
     const ended = new Promise((resolve) => { release = resolve; });
-    let holding;
+    let holding, releaseFailed = false;
     const frame = await new Promise((resolve, reject) => {
       holding = fence.withFence(operation.operationId, async (capability) => {
         const held = { operationId: operation.operationId, capability };
@@ -392,11 +393,14 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
         resolve({ ...held, inFence: new AsyncResource('dacs-held-fence') });
         await ended;
       });
-      holding.catch(reject);
+      holding.catch(error => { releaseFailed = true; reject(error); });
     });
     return {
       run: (work) => operations.run(frame, work),
-      release: () => { release(); return holding; },
+      release: () => {
+        release();
+        return releaseFailed && typeof fence.retryRelease === 'function' ? fence.retryRelease(frame.capability) : holding;
+      },
     };
   }
 
