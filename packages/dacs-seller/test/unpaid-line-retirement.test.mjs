@@ -118,6 +118,192 @@ test('the slot return and its request index commit together', t => {
   }
 });
 
+for (const failures of [1, 2]) for (const full of [false, true]) {
+  test(`challenge issue with ${failures} failed order retirements and ${full ? 'no' : 'a'} free context slot`, t => {
+    const jobs = [jobId, otherJob].slice(0, failures);
+    const freshJob = '01M5YKPJG06CSK6CSK6CSK6CSK';
+    const { db, store } = fixture(t, undefined, {
+      jobs, maxContextRecords: failures + (full ? 0 : 1),
+      contextSessionState: ({ jobId: job }) => jobs.includes(job) ? 'aborted-by-self' : null,
+    });
+    const { closeUnpaidOrder } = sellerStoreInternals(store);
+    closeUnpaidOrder(id => ({ jobId: id, seller, proof: sha256Hex('proof ' + id), proven: () => true }));
+    db.exec("CREATE TRIGGER stop_line AFTER INSERT ON kit_unpaid_order_lines BEGIN SELECT RAISE(ABORT, 'TEST retirement write fault'); END");
+    const issue = () => store.challenges.issue({ jobId: freshJob, buyer: 'did:demos:agent:' + 'a'.repeat(64) }, sha256Hex('scope'));
+    if (full) assert.throws(issue, /TEST retirement write fault/);
+    else assert.match(issue().sessionNonce, /^[0-9a-f]{64}$/);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM kit_challenges').get().n, full ? 0 : 1);
+    assert.deepEqual(jobs.map(job => store.jobSlotReleased(job)), jobs.map(() => false));
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM kit_unpaid_order_lines').get().n, 0);
+  });
+}
+
+for (const maxChallenges of [1, 2]) test(`failed retirements cannot exceed the ledger's ${maxChallenges} challenge rows`, t => {
+  const jobs = [jobId, otherJob];
+  const { db, store } = fixture(t, undefined, {
+    jobs, maxChallenges, maxContextRecords: 10,
+    contextSessionState: ({ jobId: job }) => jobs.includes(job) ? 'aborted-by-self' : null,
+  });
+  sellerStoreInternals(store).closeUnpaidOrder(id => ({ jobId: id, seller, proof: sha256Hex('proof ' + id), proven: () => true }));
+  db.exec(`CREATE TRIGGER stop_line AFTER INSERT ON kit_unpaid_order_lines BEGIN
+    SELECT CASE WHEN NEW.jobId = '${jobId}' THEN RAISE(ABORT, 'TEST first retirement fault')
+      ELSE RAISE(ABORT, 'TEST second retirement fault') END; END`);
+  const issue = index => store.challenges.issue({ jobId: '01M5YKPJG06CSK6CSK6CSK6CSK', buyer: 'did:demos:agent:' + 'a'.repeat(64) }, sha256Hex('scope ' + index));
+  for (let index = 0; index < maxChallenges; index++) assert.match(issue(index).sessionNonce, /^[0-9a-f]{64}$/);
+  assert.throws(() => issue(maxChallenges), /TEST first retirement fault/);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM kit_challenges').get().n, maxChallenges);
+  assert.deepEqual(jobs.map(job => store.jobSlotReleased(job)), [false, false]);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM kit_unpaid_order_lines').get().n, 0);
+});
+
+// What the store writes to stderr while `fn` runs, as lines.
+function stderrOf(fn) {
+  const chunks = [], write = process.stderr.write;
+  process.stderr.write = chunk => { chunks.push(String(chunk)); return true; };
+  try { fn(); } finally { process.stderr.write = write; }
+  return chunks.join('').split('\n').filter(Boolean);
+}
+const FAULT = /cleanup failed and was not returned to the caller/;
+
+test('a retirement fault that a new challenge does not return is shown once per job, and the challenge is still issued', t => {
+  const freshJob = '01M5YKPJG06CSK6CSK6CSK6CSK';
+  const jobs = [jobId, otherJob];
+  const { db, store } = fixture(t, undefined, {
+    jobs, maxContextRecords: 10,
+    contextSessionState: ({ jobId: job }) => jobs.includes(job) ? 'aborted-by-self' : null,
+  });
+  sellerStoreInternals(store).closeUnpaidOrder(id => ({ jobId: id, seller, proof: sha256Hex('proof ' + id), proven: () => true }));
+  const trigger = (first, second) => db.exec(`CREATE TRIGGER stop_line AFTER INSERT ON kit_unpaid_order_lines BEGIN
+    SELECT CASE WHEN NEW.jobId = '${jobId}' THEN RAISE(ABORT, '${first}') ELSE RAISE(ABORT, '${second}') END; END`);
+  trigger('TEST first retirement fault', 'TEST second retirement fault');
+  const issue = index => store.challenges.issue({ jobId: freshJob, buyer: 'did:demos:agent:' + 'a'.repeat(64) }, sha256Hex('scope ' + index));
+  let issued = [];
+  const first = stderrOf(() => { issued.push(issue(0)); });
+  assert.match(issued[0].sessionNonce, /^[0-9a-f]{64}$/);
+  const shown = first.filter(line => FAULT.test(line));
+  assert.equal(shown.length, 2);
+  assert.match(shown[0], new RegExp(`^Seller order "${jobId}" ${FAULT.source}: \\S+ .*TEST first retirement fault$`));
+  assert.match(shown[1], new RegExp(`^Seller order "${otherJob}" ${FAULT.source}: \\S+ .*TEST second retirement fault$`));
+  // Once per job: the same fault again, and a different error of the same job, print nothing more.
+  db.exec('DROP TRIGGER stop_line');
+  trigger('TEST changed retirement fault', 'TEST changed retirement fault');
+  issued = [];
+  const again = stderrOf(() => { issued.push(issue(1)); });
+  assert.match(issued[0].sessionNonce, /^[0-9a-f]{64}$/);
+  assert.equal(again.filter(line => FAULT.test(line)).length, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM kit_challenges').get().n, 2);
+  assert.deepEqual(jobs.map(job => store.jobSlotReleased(job)), [false, false]);
+});
+
+test('a fault that the full ledger returns is not also shown, and the other faults are', t => {
+  const jobs = [jobId, otherJob];
+  const { db, store } = fixture(t, undefined, {
+    jobs, maxContextRecords: 2,
+    contextSessionState: ({ jobId: job }) => jobs.includes(job) ? 'aborted-by-self' : null,
+  });
+  sellerStoreInternals(store).closeUnpaidOrder(id => ({ jobId: id, seller, proof: sha256Hex('proof ' + id), proven: () => true }));
+  db.exec(`CREATE TRIGGER stop_line AFTER INSERT ON kit_unpaid_order_lines BEGIN
+    SELECT CASE WHEN NEW.jobId = '${jobId}' THEN RAISE(ABORT, 'TEST first retirement fault')
+      ELSE RAISE(ABORT, 'TEST second retirement fault') END; END`);
+  const lines = stderrOf(() => assert.throws(() => store.challenges.issue({ jobId: '01M5YKPJG06CSK6CSK6CSK6CSK',
+    buyer: 'did:demos:agent:' + 'a'.repeat(64) }, sha256Hex('scope')), /TEST first retirement fault/));
+  const shown = lines.filter(line => FAULT.test(line));
+  assert.equal(shown.length, 1);
+  assert.match(shown[0], /TEST second retirement fault/);
+  assert.doesNotMatch(lines.join('\n'), /TEST first retirement fault/);
+});
+
+test('the printed error is one line of limited length without control characters', t => {
+  const { db, store } = fixture(t, undefined, { maxContextRecords: 10, contextSessionState: ({ jobId: job }) => job === jobId ? 'aborted-by-self' : null });
+  sellerStoreInternals(store).closeUnpaidOrder(id => ({ jobId: id, seller, proof: sha256Hex('proof ' + id), proven: () => true }));
+  db.exec(`CREATE TRIGGER stop_line AFTER INSERT ON kit_unpaid_order_lines BEGIN
+    SELECT RAISE(ABORT, 'TEST long
+fault ${'x'.repeat(600)}'); END`);
+  const lines = stderrOf(() => store.challenges.issue({ jobId: '01M5YKPJG06CSK6CSK6CSK6CSK', buyer: 'did:demos:agent:' + 'a'.repeat(64) }, sha256Hex('scope')));
+  const shown = lines.filter(line => FAULT.test(line));
+  assert.equal(shown.length, 1);
+  assert.ok(shown[0].length < 500, `line is ${shown[0].length} characters`);
+  assert.match(shown[0], /TEST long fault x+$/);
+  assert.doesNotMatch(shown[0], /[^\x20-\x7e]/);
+});
+
+// Two failed retirements (one line write fails for both orders) and a store that can still issue; `options` and `setup` vary the store.
+function faultedStore(t, options = {}, setup = () => {}) {
+  const jobs = [jobId, otherJob];
+  const { db, store } = fixture(t, undefined, {
+    jobs, maxContextRecords: 10, contextSessionState: ({ jobId: job }) => jobs.includes(job) ? 'aborted-by-self' : null, ...options,
+  });
+  sellerStoreInternals(store).closeUnpaidOrder(id => ({ jobId: id, seller, proof: sha256Hex('proof ' + id), proven: () => true }));
+  setup(db);
+  db.exec(`CREATE TRIGGER stop_line AFTER INSERT ON kit_unpaid_order_lines BEGIN
+    SELECT CASE WHEN NEW.jobId = '${jobId}' THEN RAISE(ABORT, 'TEST first retirement fault')
+      ELSE RAISE(ABORT, 'TEST second retirement fault') END; END`);
+  const issue = index => store.challenges.issue({ jobId: '01M5YKPJG06CSK6CSK6CSK6CSK', buyer: 'did:demos:agent:' + 'a'.repeat(64) }, sha256Hex('scope ' + index));
+  return { db, store, jobs, issue };
+}
+// What `fn` does while the write of the fault line throws (other writes are taken and dropped); the original write is always restored.
+function withBrokenStderr(fn) {
+  const write = process.stderr.write;
+  process.stderr.write = chunk => { if (FAULT.test(String(chunk))) throw new Error('TEST stderr write failed'); return true; };
+  try { return fn(); } finally { process.stderr.write = write; }
+}
+// A challenge row of another job inside the rolling hour, so that the next issue is refused for the hourly limit (not for capacity).
+const otherChallenge = db => db.prepare("INSERT INTO kit_challenges (nonce, jobId, buyer, challengeScopeHash, issuedAt, expiresAt, state) VALUES (?, ?, ?, ?, ?, ?, 'issued')")
+  .run('f'.repeat(64), '01M5YKPJG0ZZZZZZZZZZZZZZZZ', 'did:demos:agent:' + 'b'.repeat(64), sha256Hex('other scope'), now(), now() + 600_000);
+const hourlyLimit = { contextStartLimits: { maxStartsPerHour: 1, maxStartsPerBuyerPerHour: 10 } };
+
+test('a failing write of the fault line does not replace an issued challenge, and the report is tried again next time', t => {
+  const { db, store, jobs, issue } = faultedStore(t);
+  const issued = withBrokenStderr(() => issue(0));
+  assert.match(issued.sessionNonce, /^[0-9a-f]{64}$/);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM kit_challenges WHERE nonce = ?').get(issued.sessionNonce).n, 1);
+  assert.deepEqual(jobs.map(job => store.jobSlotReleased(job)), [false, false]);
+  // The failed write did not mark the jobs as shown: the next issue prints both.
+  const again = stderrOf(() => { assert.match(issue(1).sessionNonce, /^[0-9a-f]{64}$/); });
+  assert.equal(again.filter(line => FAULT.test(line)).length, 2);
+});
+
+test('a failing write of the fault line does not replace a refusal that is not about capacity', t => {
+  const { db, issue } = faultedStore(t, hourlyLimit, otherChallenge);
+  assert.throws(() => withBrokenStderr(() => issue(0)), error => error.code === 'context_challenge_limit');
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM kit_challenges').get().n, 1);
+});
+
+test('a refusal that is not about capacity reaches the caller, and the retirement faults are shown', t => {
+  const { issue } = faultedStore(t, hourlyLimit, otherChallenge);
+  const lines = stderrOf(() => assert.throws(() => issue(0), error => error.code === 'context_challenge_limit'));
+  const shown = lines.filter(line => FAULT.test(line));
+  assert.equal(shown.length, 2);
+  assert.match(shown[0], /TEST first retirement fault$/);
+  assert.match(shown[1], /TEST second retirement fault$/);
+});
+
+test('nothing is shown about faults when no retirement fails', t => {
+  const { store } = fixture(t, undefined, { maxContextRecords: 10, contextSessionState: ({ jobId: job }) => job === jobId ? 'aborted-by-self' : null });
+  sellerStoreInternals(store).closeUnpaidOrder(id => ({ jobId: id, seller, proof: sha256Hex('proof ' + id), proven: () => true }));
+  const issue = index => store.challenges.issue({ jobId: '01M5YKPJG06CSK6CSK6CSK6CSK', buyer: 'did:demos:agent:' + 'a'.repeat(64) }, sha256Hex('scope ' + index));
+  const lines = stderrOf(() => { assert.match(issue(0).sessionNonce, /^[0-9a-f]{64}$/); });
+  assert.equal(store.jobSlotReleased(jobId), true);
+  assert.equal(lines.filter(line => FAULT.test(line)).length, 0);
+  // A store with no order reader has no retirement to fail.
+  const { store: plain } = fixture(t, undefined, { maxContextRecords: 10, contextSessionState: () => null });
+  const quiet = stderrOf(() => { plain.challenges.issue({ jobId: '01M5YKPJG06CSK6CSK6CSK6CSK', buyer: 'did:demos:agent:' + 'a'.repeat(64) }, sha256Hex('scope')); });
+  assert.equal(quiet.length, 0);
+});
+
+test('slot retirement visits another order before reporting a failed line write', t => {
+  const { db, store } = fixture(t, target => target.jobId === otherJob && target.path === paths.payments
+    ? { state: 'completed' } : answered(target), { jobs: [jobId, otherJob] });
+  const { closeUnpaidOrder, retireSlots } = sellerStoreInternals(store);
+  closeUnpaidOrder(id => id === jobId ? { jobId: id, seller, proof: sha256Hex('proof'), proven: () => true } : undefined);
+  db.exec(`CREATE TRIGGER stop_line AFTER INSERT ON kit_unpaid_order_lines
+    BEGIN SELECT RAISE(ABORT, 'TEST retirement write fault'); END`);
+  assert.throws(() => retireSlots(now()), /TEST retirement write fault/);
+  assert.equal(store.jobSlotReleased(jobId), false);
+  assert.equal(store.jobSlotReleased(otherJob), true);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM peer_jobs').get().n, 1);
+});
+
 test('a later proof check leaves the records of an already retired place intact', t => {
   const { db, store, prove, retire, state } = fixture(t);
   prove(() => false);
@@ -457,6 +643,33 @@ function refusedReport(db, source, { buyer, seller, agreementHash, profile, bind
 test('the watcher rechecks the exact saved proof and order in the retirement transaction', t => watchOrder(t));
 test('a saved delegated rejection allows the full unpaid review and retains its nonce', t => watchOrder(t, 'delegated'));
 test('an ended direct payment report requires its saved rejection and the unpaid proof', t => watchOrder(t, 'direct'));
+
+for (const deferred of [false, true]) test(`a returned order retries its failed dispatch read${deferred ? ' after open orders' : ''}`, async () => {
+  const { watchUnpaidCommitments } = await import('../src/devnet-demo/unpaid-commitment.mjs');
+  const seller = 'did:demos:agent:' + 'a'.repeat(64);
+  const key = 'demo/artifact/returned-order';
+  const row = { input: { artifact: { jobId: 'returned-order' } }, unpaidClose: { digest: 'saved-proof' }, signedProjection: { content: 'saved' } };
+  const db = { prepare: () => ({ get: () => ({ retired: 1 }) }) };
+  let reads = 0, filed;
+  const failure = new Error('TEST dispatch read failed');
+  const transport = { pins: { network: 'testnet', chainIdentity: 'b'.repeat(64) }, journal: { async get() {
+    if (++reads === 1) throw failure;
+    return { state: 'observed' };
+  } } };
+  const watch = watchUnpaidCommitments({ db, seller, held: () => assert.fail('observed dispatch needs no proof review') });
+  const turn = deferred ? { afterOrders: callback => { filed = callback; } } : {};
+  const check = async () => {
+    filed = undefined;
+    watch.begin();
+    await watch.check({ key, row, transport }, turn);
+    if (filed) await filed();
+  };
+  await assert.rejects(check, error => error === failure);
+  await check();
+  assert.equal(reads, 2);
+  await check();
+  assert.equal(reads, 2, 'a successful observed dispatch is not read again');
+});
 
 async function watchOrder(t, source) {
   const { scriptedChain, WINDOW_BUILD } = await import('./helpers/asked-line-world.mjs');
