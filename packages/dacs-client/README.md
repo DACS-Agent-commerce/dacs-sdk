@@ -324,7 +324,7 @@ A failed payment uses its own nonce on some nodes. That counts as proven only wh
 
 On `1.0.0-rc.33` and the reviewed `1.0.0-rc.35` build, a failed payment uses its nonce once that fork is active. The SDK recognizes rc.35 only when `nodeVersion.commit` is `6efbaae1d337adc89009955b59585dc25bee568a` and `nodeVersion.dirty` is `false`. A `0.9.8` node never reports a payment as failed, so there a failed payment stays unresolved and its wallet held.
 
-When a held write moves between the two known builds with the same window, recovery records a new confirmed closing block at the current height. The reservation stays held while the proof starts again from the signed reference block and covers the new closing block plus 11 blocks and a 5-block margin. An unknown build cannot replace the closing block or complete this proof.
+When a held write moves between the two known builds with the same window, recovery records a new confirmed closing block at the current height. The reservation stays held while the proof starts again from the signed reference block and covers the new closing block plus 11 blocks and a 5-block margin. An unknown build cannot replace the closing block or complete this proof. Only the reviewed clean `1.0.0-rc.35` build completes it. On `1.0.0-rc.33` the write stays held.
 
 A saved storage write scan still constrains recovery after a change of endpoint, build or fork rules. Recovery reads the range again from the signed height and checks the previous boundary and any listing, including its hash when saved. A lower head or a disagreement keeps the write held.
 

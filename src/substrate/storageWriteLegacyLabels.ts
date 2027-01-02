@@ -1,7 +1,7 @@
 import { isRecord } from "../internal/isRecord.js";
 
 /**
- * Reconstruct the two original e796241c labels only for verifying a legacy
+ * Reconstruct the two original labels only for verifying a legacy
  * anchor. Neither label grants prefix credit on this connection. `names` are
  * the forks the labels name, in their order; `null` for any other build.
  */

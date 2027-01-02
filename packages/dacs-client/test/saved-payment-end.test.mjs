@@ -188,6 +188,7 @@ for (const used of [true, false]) {
 
 const body = (request, status) => ({ ...structuredClone(request.tx ?? request), status, blockNumber: 105 });
 for (const [label, says] of Object.entries({
+  'dropped with a confirmed body': request => message => json(message === 'getTransactionStatus' ? { state: 'dropped' } : body(request, 'confirmed')),
   'dropped with a block': () => message => (message === 'getTransactionStatus' ? json({ state: 'dropped', blockNumber: 105 }) : undefined),
   pending: () => message => (message === 'getTransactionStatus' ? json({ state: 'pending' }) : undefined),
   'failed without a block': () => message => (message === 'getTransactionStatus' ? json({ state: 'failed' }) : undefined),
@@ -215,6 +216,19 @@ for (const [label, says] of Object.entries({
   w.says = undefined;
   assert.equal((await world.read()).resolved, true);
   assert.equal(await world.text(), text);
+});
+
+test('case f: a saved end of a payment that never ran stays while the node says dropped and its hash lookup fails', async t => {
+  const world = await neverRan(t), { w } = world;
+  await world.save();
+  const text = await world.text();
+  let lookups = 0;
+  w.unlisted = true;
+  w.says = message => (message === 'getTransactionStatus' ? json({ state: 'dropped' }) : (lookups++, json(null, 500)));
+  const answer = await world.read();
+  assert.deepEqual([answer.disposition, answer.resolved, answer.noResend, lookups], ['failed', true, true, 1]);
+  assert.equal(await world.text(), text);
+  assert.equal(w.sends(), 0);
 });
 
 // A drop agrees with the saved end only in one of the two forms that the node really sends, in the exact envelope.
