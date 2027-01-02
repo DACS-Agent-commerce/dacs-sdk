@@ -3,7 +3,7 @@
 // runs here, the rail authority is made for the run, and the command's config file, session key file, abort queue and drain period are
 // not used.
 import { readFileSync, realpathSync } from "node:fs";
-import { createRequire } from "node:module";
+import { createRequire, register } from "node:module";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -21,7 +21,7 @@ async function readLaunchRecord(endpoint, { signal } = {}) {
   return JSON.parse(text);
 }
 
-async function startKit({ dataDirectory, seller, launch, railAuthority, seamUrl, sessionKey }, closers) {
+async function startKit({ dataDirectory, seller, launch, railAuthority, seamUrl, orderUrl, sessionKey }, closers) {
   // The reviewed SDK load must come before the first seller call that imports the SDK.
   await (await import(loadingUrl)).loadNodeDemos();
   const { openFixtureDeploymentAdmission } = await import(seamUrl);
@@ -50,9 +50,13 @@ async function startKit({ dataDirectory, seller, launch, railAuthority, seamUrl,
         observeIdentity: hook.observeIdentity, reader, logicalAddress, listing, reference, signedProjection, endpoint, stdout: process.stdout, now: Date.now }) };
     } };
   };
+  // New orders need a deployment whose node build has a proven execution window. The packaged record names none, so only the host's read of
+  // the order deployment gets that build; it is registered before the host is first imported.
+  register(new URL("./order-deployment-hook.mjs", orderUrl));
+  const { onWindowDeployment } = await import(orderUrl);
   const { startSellerHost } = await import("@kynesyslabs/dacs-seller");
   const encryptionKey = Buffer.from(sessionKey, "hex");
-  try { return await startSellerHost({ dataDirectory, buildCapabilities, delegatedSessions: { encryptionKey } }); }
+  try { return await onWindowDeployment(startSellerHost, { dataDirectory, buildCapabilities, delegatedSessions: { encryptionKey } }); }
   finally { encryptionKey.fill(0); }
 }
 
