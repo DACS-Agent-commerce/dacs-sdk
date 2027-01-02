@@ -469,8 +469,8 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
         // failed start whose job holds a withheld Vet keeps it too: only an explicit resume may still send that Vet, until the sweep.
         const withheld = !isResumeAnswer(error) && !resume.used() && await keepsWithheldVet(request.jobId);
         // A start whose Vet write may have left with no known outcome keeps its attempt for the same request, until the proof that the write
-        // can never land ends it as a failed start.
-        const open = openStarts.has(request.jobId) || (failedProviders.has(error) && error.cause?.vetWriteUnknown === true);
+        // can never land ends it as a failed start. A start that a failed read stopped before anything was signed keeps it too.
+        const open = openStarts.has(request.jobId) || (failedProviders.has(error) && (error.cause?.vetWriteUnknown === true || error.cause?.vetReadFailed === true));
         const ends = failedProviders.has(error) && !withheld && (open ? error.vetWriteRefused === true : !recovering);
         if (ends) await endFailedStart(request.jobId);
         else if (open) keepStart(request, capability);
