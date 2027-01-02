@@ -9,10 +9,14 @@ const { nativePayloadDigest } = await import('../../src/wallet/payload-helpers.m
 const { nativeWalletLaneKey } = await import('../../src/wallet/devnet-native-transport.mjs');
 
 export const sha = value => createHash('sha256').update(value).digest('hex');
-export async function relayFixture(t) {
+export async function relayFixture(t, { releaseFence } = {}) {
   setPurchaseAdmission('testnet-tp1');
   const node = scriptedNode();
-  const owner = api.createNodeTransportOwner({ endpoint:'https://rpc.example.invalid/', transportAuthority:'vector-authority', fetchImpl:node.fetch });
+  const actualOwner = api.createNodeTransportOwner({ endpoint:'https://rpc.example.invalid/', transportAuthority:'vector-authority', fetchImpl:node.fetch });
+  const owner = releaseFence ? { ...actualOwner, async acquireConnectionFence(...args) {
+    const fence = await actualOwner.acquireConnectionFence(...args);
+    return { ...fence, release: () => releaseFence(() => fence.release()) };
+  } } : actualOwner;
   const binding = await bindTp1Profile({ record, local:owner.currentLocal(), readAuthority:createAuthorityFixture().read });
   const rows = new Map(), locks = new Set();
   const journal = {

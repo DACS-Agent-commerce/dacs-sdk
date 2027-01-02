@@ -1046,6 +1046,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const key = lane(address), claims = claimsKey(address), proven = {};
     let committing = false;
     try {
+      if (!l.returnProven) {
       const result = await journal.withWalletLock(key, () => journal.withWalletLock(claims, async () => {
         const records = await createEffectHistory({ journal }).readLane({ lane:key });
         const row = await journal.get(key);
@@ -1076,6 +1077,11 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         return proven;
       }));
       if (result !== proven || !committing) return result?.ended === false ? result : unreadable;
+      // Both durable cleanup and the locks have completed. This private lease
+      // now owns only its original fence; retries must not read or rewrite claims.
+      l.returnProven = true;
+      }
+      committing = l.returning = true;
       l.releasing = true;
       await l.fence.release();
       clearTimeout(l.expiryTimer);
@@ -1087,7 +1093,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       return { ended:true };
     } catch (error) {
       return !committing && ['journal-busy','journal-reentrant'].includes(error?.code) ? heldLease('lane-busy') : unreadable;
-    } finally { if (committing) l.returning = false; }
+    } finally { if (committing) { l.returning = false; l.releasing = false; } }
   }
   // The SDK's RPC authentication: the sender's ed25519 signature over
   // sha256("ed25519:<address>:<timestamp>"). It proves control of the key, and
