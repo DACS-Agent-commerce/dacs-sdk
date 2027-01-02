@@ -14,6 +14,8 @@ import { checkAndReserve } from "./checkAndReserve.js";
 // Another worker's step, run once just before this process next links an operation entry (o-…) into the
 // journal: the gap between a check and the publish that acts on it. Unset, link() is the real one.
 const race = vi.hoisted(() => ({ beforeLink: undefined as (() => void) | undefined }));
+// While set, removing a journal's temporary file (tmp-…) throws it.
+const removal = vi.hoisted(() => ({ fault: undefined as Error | undefined }));
 vi.mock("node:fs", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs")>();
   const linkSync: typeof fs.linkSync = (existing, target) => {
@@ -21,7 +23,11 @@ vi.mock("node:fs", async (importOriginal) => {
     if (step !== undefined && /\/o-[^/]*$/.test(String(target))) { race.beforeLink = undefined; step(); }
     fs.linkSync(existing, target);
   };
-  return { ...fs, default: { ...fs, linkSync }, linkSync };
+  const unlinkSync: typeof fs.unlinkSync = (path) => {
+    if (removal.fault !== undefined && /\/tmp-[^/]*$/.test(String(path))) throw removal.fault;
+    fs.unlinkSync(path);
+  };
+  return { ...fs, default: { ...fs, linkSync, unlinkSync }, linkSync, unlinkSync };
 });
 
 const { testJournals, openJournal } = journalFixture(wire);
@@ -238,7 +244,7 @@ describe("the durable journal across a restart and concurrent workers", () => {
 });
 
 describe("the durable journal ends each attempt once: by its outcome, or by the request that recovers it", { timeout: JOURNAL_TEST_TIMEOUT_MS }, () => {
-  afterEach(() => { race.beforeLink = undefined; });
+  afterEach(() => { race.beforeLink = undefined; removal.fault = undefined; });
   const settle = <T>(f: () => T): { value?: T; error?: string } => {
     try { return { value: f() }; } catch (error) { if (error instanceof wire.WireError) return { error: error.code }; throw error; }
   };
@@ -303,6 +309,16 @@ describe("the durable journal ends each attempt once: by its outcome, or by the 
       expect(recovered).toEqual({ value: expect.objectContaining({ state: "completed", outcome }) });
     }
     expect(at(b)).toMatchObject({ state: "completed", outcome: paid });
+  });
+
+  it("throws the failure of a write, with a failed removal of its temporary file attached, and that removal's error when only it fails", async () => {
+    const { a, first } = (await lapsed());
+    const failed = new Error("link failed"), cleanup = new Error("unlink failed");
+    removal.fault = cleanup;
+    race.beforeLink = () => { throw failed; };
+    expect(() => wire.completeWireEffect(a, first, paid)).toThrowError(failed);
+    expect((failed as { cleanupError?: unknown }).cleanupError).toBe(cleanup);
+    expect(() => wire.completeWireEffect(a, first, paid)).toThrowError(cleanup);
   });
 
   it("refuses an end entry the journal did not write as a corrupt store, never as an ended attempt", async () => {

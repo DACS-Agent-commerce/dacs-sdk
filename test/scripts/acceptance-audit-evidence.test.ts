@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { auditLock, auditReport, npmAuditReport, type AuditFinding } from "./npm-audit-fixtures.js";
 const modulePath = "../../scripts/registry-container-disposition.mjs";
-const { expectedAuditExitCode, registryAuditPolicy, summaryAudit } = await import(modulePath);
+const { MAX_TOTAL_ADVISORY_EDGES, auditAdvisories, expectedAuditExitCode, registryAuditPolicy, summaryAudit } = await import(modulePath);
 const repoRoot = resolve(import.meta.dirname, "../..");
 const baseline = JSON.parse(readFileSync(join(repoRoot, "scripts/registry-container-audit-baseline.json"), "utf8"));
 const roots: string[] = [];
@@ -304,6 +304,20 @@ describe("npm audit report admission", () => {
       metadata: { vulnerabilities: { ...counts, high: 1, total: 1 } }, vulnerabilities }, auditLock(vulnerabilities));
     expect(result.status).not.toBe(0);
     expect(existsSync(output)).toBe(false);
+  });
+
+  it("caps the advisory edges of the whole report, not only those of each package", () => {
+    const full = Math.floor(MAX_TOTAL_ADVISORY_EDGES / 1000);
+    const via = Array.from({ length: 1000 }, () => "root");
+    const graph = (last: number) => {
+      const vulnerabilities: Record<string, AuditFinding> = { root: { severity: "high", isDirect: false, via: [advisory("root", "high")] } };
+      for (let index = 0; index < full; index++) {
+        vulnerabilities[`p${index}`] = { severity: "high", isDirect: false, via: index === 0 ? via.slice(0, last) : via };
+      }
+      return auditReport(vulnerabilities);
+    };
+    expect(auditAdvisories(graph(999))).toHaveLength(1);
+    expect(() => auditAdvisories(graph(1000))).toThrow(`npm audit advisory graph exceeds ${MAX_TOTAL_ADVISORY_EDGES} edges`);
   });
 
   it.each([{ ...counts, total: -1 }, { ...counts, total: 0.5 }, { ...counts, low: undefined }, { ...counts, high: 1 }])(

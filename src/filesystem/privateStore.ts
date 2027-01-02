@@ -282,7 +282,11 @@ function assertOwnerAndMode(
   const ownerIsCurrent = metadata.uid === currentUid;
   const ownerIsSystem = metadata.uid === 0;
   if ((finalOwnedComponent && !ownerIsCurrent) || (!ownerIsCurrent && !ownerIsSystem)) {
-    throw filesystemError(label, `path component has an unsafe owner: ${path}`);
+    const allowed = finalOwnedComponent ? `uid ${currentUid} (this process)` : `root or uid ${currentUid} (this process)`;
+    throw filesystemError(
+      label,
+      `path component has an unsafe owner: ${path} is owned by uid ${metadata.uid}, but only ${allowed} may own it`,
+    );
   }
   if ((metadata.mode & WRITE_ACCESS_MASK) !== 0) {
     // A root-owned sticky directory (normally /tmp or /var/tmp) protects entries

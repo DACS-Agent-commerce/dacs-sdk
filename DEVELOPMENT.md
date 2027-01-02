@@ -22,6 +22,7 @@ prerequisites in [`CONTRIBUTING.md`](./CONTRIBUTING.md#prerequisites).
 |---|---|
 | `npm run typecheck` | `tsc --noEmit` over `src` + `test` |
 | `npm run build` | emit ESM + types to `dist/` (`tsconfig.build.json`) |
+| `npm run host:build`, `npm run generator:build` | emit `packages/dacs-node/dist` and `packages/create-dacs-agent/dist`, which `npm run build` does not; some tests load them and fail with `ERR_MODULE_NOT_FOUND` without them |
 | `npm test` | vitest — unit tests + the conformance harness |
 | `npm run test:live` | funded two-agent live e2e, see [`docs/live-e2e.md`](docs/live-e2e.md) (gated on a funded node + creds; skipped otherwise) |
 | `npm run conformance:sync` | sync the §14 vectors from `DACS-Standard` at the pinned ref |

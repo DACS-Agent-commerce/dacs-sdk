@@ -12,7 +12,7 @@ import {
   DEFAULT_TEST_WEIGHT, EVENTS, SHARDS, SHARD_BUDGET_MINUTES, SPLIT_FILES, TEST_WEIGHTS, WEIGHTS, assign, assignUnits, checkPartition,
   checkPlan, checkWeights, clientDir, clientFiles, kitClientDir, kitClientFiles, plan, sellerDir, sellerFiles, splitTests, unitDir, unitFiles,
 } from "../../scripts/ci-shards.mjs";
-import { exactPattern, listTests, runSome } from "../../scripts/ci-test-names.mjs";
+import { allExcept, exactPattern, listTests, runSome } from "../../scripts/ci-test-names.mjs";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -44,11 +44,13 @@ test("listTests refuses files it cannot list exactly", (t) => {
     "skip.test.mjs": "import { test } from 'node:test'; test('a', () => {}); test.skip('b', () => {});",
     "describe.test.mjs": "import { describe, test } from 'node:test'; describe('d', () => test('a', () => {}));",
     "name.test.mjs": "import { test } from 'node:test'; test(() => {});",
+    "empty-name.test.mjs": "import { test } from 'node:test'; test('', () => {});",
+    "root-name.test.mjs": "import { test } from 'node:test'; test('<root>', () => {});",
     "mock.test.mjs": "import test, { mock } from 'node:test'; test('a', () => mock.fn());",
     "default-skip.test.mjs": "import test from 'node:test'; test('a', () => {}); test.skip('b', () => {});",
     "default-describe.test.mjs": "import test from 'node:test'; test.describe('d', () => test('a', () => {}));",
   });
-  for (const file of ["skip.test.mjs", "describe.test.mjs", "name.test.mjs", "mock.test.mjs", "default-skip.test.mjs", "default-describe.test.mjs"]) {
+  for (const file of ["skip.test.mjs", "describe.test.mjs", "name.test.mjs", "empty-name.test.mjs", "root-name.test.mjs", "mock.test.mjs", "default-skip.test.mjs", "default-describe.test.mjs"]) {
     assert.throws(() => listTests(file, dir), /ci-test-names: loading .* failed/, file);
   }
 });
@@ -64,9 +66,17 @@ test("listTests lists a file that default-imports node:test, and runSome runs pa
 test("exactPattern matches only its own name", () => {
   for (const name of SAMPLE_NAMES) {
     const re = new RegExp(exactPattern(name));
-    assert.ok(re.test(name), name);
-    for (const other of SAMPLE_NAMES) if (other !== name) assert.ok(!re.test(other), `${name} vs ${other}`);
+    for (const other of [...SAMPLE_NAMES, `${name} `, `a ${name}`]) assert.equal(re.test(other), other === name, `${name} vs ${other}`);
   }
+});
+
+test("allExcept matches every name but the given ones and node's root", () => {
+  for (const name of SAMPLE_NAMES) {
+    const re = new RegExp(allExcept([name]));
+    assert.ok(!re.test(name) && !re.test("<root>") && !re.test(""), name);
+    for (const other of [...SAMPLE_NAMES, `${name} `, `a ${name}`, `${name}\n`, "<anonymous>"]) if (other !== name) assert.ok(re.test(other), `${name} vs ${other}`);
+  }
+  assert.ok(new RegExp(allExcept([])).test("any"));
 });
 
 test("runSome runs exactly the given tests and says so", (t) => {
@@ -87,6 +97,47 @@ test("runSome reports a test the listing missed, and a given test that does not 
   const absent = runSome("a.test.mjs", [...SAMPLE_NAMES, "delta"], ["alpha (one)", "delta"], { cwd: dir });
   assert.match(absent.wrong, /given but not run: delta/);
 });
+
+// Node's own root has this name, so a pattern that leaves out the one leaves out the other.
+test("runSome refuses a file with a test named <root>, also when the caller's lists miss it", (t) => {
+  const dir = scratch(t, { "a.test.mjs": "import { test } from 'node:test'; test('<root>', () => { throw new Error('root body ran'); }); test('plain', () => {});" });
+  for (const [all, given] of [[["plain"], ["plain"]], [["<root>", "plain"], ["plain"]], [["<root>", "plain"], ["<root>"]]]) {
+    assert.throws(() => runSome("a.test.mjs", all, given, { cwd: dir }), /loading a\.test\.mjs failed .*a test is named "<root>"/);
+  }
+});
+
+// Each way to register a subtest called "check" next to a top-level test of that name.
+for (const [label, imports, subtest] of [
+  ["t.test", "{ test }", "t.test('check', body)"],
+  ["the named import", "{ test }", "test('check', body)"],
+  ["the default import", "test", "test('check', body)"],
+  ["a callback only", "{ test }", "t.test(body)"],
+  ["options and a callback", "{ test }", "t.test({}, body)"],
+  ["an empty name", "{ test }", "t.test('', body)"],
+  ["a subtest of a subtest", "{ test }", "t.test('own step', (t) => t.test('check', body))"],
+]) {
+  test(`runSome never hides a subtest with the name of a test it leaves out: ${label}`, (t) => {
+    const file = (body) => [
+      `import ${imports} from 'node:test';`,
+      "test('check', () => { throw new Error('left out'); });",
+      `test('collides', async (t) => { const body = function check() { ${body} }; await ${subtest}; });`,
+      "test('plain', (t) => { if (t.name !== 'plain') throw new Error('context changed'); });",
+    ].join("\n");
+    const dir = scratch(t, { "fails.test.mjs": file("throw new Error('body ran');"), "passes.test.mjs": file("") });
+    const names = listTests("fails.test.mjs", dir);
+    assert.deepEqual(names, ["check", "collides", "plain"]);
+    const fails = runSome("fails.test.mjs", names, ["collides"], { cwd: dir });
+    assert.equal(fails.result.status, 1, fails.result.stdout + fails.result.stderr);
+    assert.match(fails.result.stdout, /body ran/);
+    assert.doesNotMatch(fails.result.stdout, /left out/);
+    // A subtest that passes is refused as well, by the count.
+    const passes = runSome("passes.test.mjs", names, ["collides"], { cwd: dir });
+    assert.match(passes.wrong, /TAP says # tests [23], subtests included/);
+    const plain = runSome("fails.test.mjs", names, ["plain"], { cwd: dir });
+    assert.equal(plain.result.status, 0, plain.result.stdout + plain.result.stderr);
+    assert.equal(plain.wrong, null);
+  });
+}
 
 test("assignUnits puts every whole file and every test of a split file in exactly one shard", () => {
   const files = ["a.test.mjs", "big.test.mjs", "c.test.mjs"];

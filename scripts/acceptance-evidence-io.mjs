@@ -30,9 +30,13 @@ export function readBoundedFile(path, { noFollow = false } = {}) {
   try {
     const stat = fstatSync(descriptor);
     if (!stat.isFile()) throw new Error("evidence must be a regular file");
-    const bytes = Buffer.alloc(EVIDENCE_MAX_BYTES + 1);
-    let length = 0, count;
-    while (length < bytes.length && (count = readSync(descriptor, bytes, length, bytes.length - length, null)) > 0) length += count;
+    // The file's own size plus one byte finds its end; a file that grew meanwhile gets the whole budget. With the
+    // whole budget for each of many small files, a process on Node 24.24.0 sometimes never ended.
+    let bytes = Buffer.alloc(Math.min(stat.size, EVIDENCE_MAX_BYTES) + 1), length = 0, count;
+    while (length <= EVIDENCE_MAX_BYTES && (count = readSync(descriptor, bytes, length, bytes.length - length, null)) > 0) {
+      length += count;
+      if (length === bytes.length && length <= EVIDENCE_MAX_BYTES) bytes = Buffer.concat([bytes], EVIDENCE_MAX_BYTES + 1);
+    }
     if (length > EVIDENCE_MAX_BYTES) throw new Error("evidence byte limit exceeded");
     return { bytes: bytes.subarray(0, length), mode: stat.mode & 0o777 };
   } catch (error) { throw namingFile(path, error); }

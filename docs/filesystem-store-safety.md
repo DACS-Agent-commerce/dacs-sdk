@@ -7,7 +7,10 @@ On POSIX hosts the boundary:
   application-controlled symbolic links;
 - requires the configured root and persisted files to be owned by the current
   user, permits only root-owned system ancestors, and rejects group/world
-  writable components (except a root-owned sticky scratch ancestor);
+  writable components (except a root-owned sticky scratch ancestor). In a
+  rootless container `/` can show an unmapped owner such as uid 65534, and every
+  store is then refused: map the owner of `/` to root in the container, or run
+  where `/` is owned by root or by the current user;
 - rejects known network/distributed filesystem types and common consumer-sync
   directory locations;
 - opens directories and files without following the endpoint, and compares

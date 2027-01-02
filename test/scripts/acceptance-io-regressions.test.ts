@@ -7,7 +7,7 @@ const modulePath = "../../scripts/registry-container-disposition.mjs";
 const { classifyAcceptanceFailure } = await import(modulePath);
 const ioModulePath = "../../scripts/acceptance-evidence-io.mjs";
 const { EVIDENCE_MAX_BYTES, EVIDENCE_MAX_LINE_BYTES, EVIDENCE_MAX_LINES, atomicWriteJson, boundedEvidenceText, evidenceLines,
-  readEvidence, readRequiredEvidence } = await import(ioModulePath);
+  readBoundedFile, readEvidence, readRequiredEvidence } = await import(ioModulePath);
 const repoRoot = resolve(import.meta.dirname, "../..");
 const fixture = (name: string) => readFileSync(join(repoRoot, "test/scripts/fixtures/acceptance-transport", name), "utf8");
 const cli = (...args: string[]) => spawnSync(process.execPath, ["scripts/registry-container-disposition.mjs", ...args],
@@ -101,6 +101,15 @@ describe("evidence read boundaries", () => {
     expect(readEvidence(path)).toHaveLength(EVIDENCE_MAX_BYTES);
     truncateSync(path, EVIDENCE_MAX_BYTES + 1);
     expect(() => readEvidence(path)).toThrow("evidence byte limit exceeded");
+  });
+  it("reserves memory for a file's own size, not for the whole budget", () => {
+    const path = join(scratchRoot("dacs-small-evidence-"), "small.json"); writeFileSync(path, "{}");
+    const { bytes } = readBoundedFile(path);
+    expect(bytes.toString()).toBe("{}"); expect(bytes.buffer.byteLength).toBeLessThan(EVIDENCE_MAX_BYTES);
+  });
+  // The kernel gives these files the size 0, as if they had grown after they were opened.
+  it.runIf(process.platform === "linux")("reads a file that holds more than its size said", () => {
+    expect(readBoundedFile("/proc/version").bytes.toString()).toBe(readFileSync("/proc/version", "utf8"));
   });
   it("refuses a directory, a device and a FIFO without blocking", () => {
     expect(() => readEvidence(scratchRoot("dacs-read-"))).toThrow("evidence must be a regular file");
