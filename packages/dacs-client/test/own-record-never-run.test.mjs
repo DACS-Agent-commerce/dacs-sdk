@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { signedCreateContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
+import { rc35UnknownStatus, rc35UnknownTransaction } from '../../../test/helpers/rc35-node-answer.mjs';
 import { createReferenceBlockNode } from '../../../test/helpers/reference-block-node.mjs';
 import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
 import { JOB_IDS } from './helpers/native-create-world.mjs';
@@ -15,7 +16,16 @@ import { createReopenGrants } from '../src/wallet/withheld-reopen-grants.mjs';
 
 const sha = value => createHash('sha256').update(value).digest('hex');
 const GAP = 10 * 60_000, HEAD = 100;
-const closing = number => ({ build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', block: { number, hash: sha(`TEST-block-${number}`) } });
+const closing = number => ({ build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', block: { number, hash: sha(`TEST-block-${number}`) }, forks: { l2psSettlement: 0, referenceBlockRoom10: true } });
+// The chain without the reviewed build reports 1.0.0-rc.33. It names both fork facts here, so that only its build changes later.
+function nameSettlement(c) {
+  const answer = c.answer;
+  c.answer = async (message, call) => {
+    const reply = await answer(message, call);
+    if (call.message === 'getNetworkInfo') reply.response.forks.l2psSettlement = { activated: true, activationHeight: 0 };
+    return reply;
+  };
+}
 
 // The demo transport over the rule-enforcing node at block 100, and one commitment record sent under that block, which no block took.
 async function sentRecord(t, { chain: options = {}, referenceBlock = HEAD, world = {} } = {}) {
@@ -32,6 +42,13 @@ async function sentRecord(t, { chain: options = {}, referenceBlock = HEAD, world
   const rows = async () => [await c.journal.get(`devnet/native-transfer/${tx.hash}`), await c.journal.get(c.world.laneKey)];
   return { c, chain, tx, rows, read: () => c.world.readback(tx.hash) };
 }
+/** The node no longer names `tx`: its status and body are unknown through the head. */
+function forgets(chain, tx) {
+  const reply = chain.reply;
+  chain.reply = (message, data) => (data?.hash === tx.hash && message === 'getTransactionStatus' ? rc35UnknownStatus(chain.head)
+    : data?.hash === tx.hash && message === 'getTxByHash' ? rc35UnknownTransaction(chain.head) : reply(message, data));
+}
+const held = tx => ({ disposition: 'pending', hash: tx.hash, nonce: 1, noResend: true, referenceBlock: HEAD, tries: { count: 0, nextAt: null } });
 const over = tx => ({ disposition: 'failed', hash: tx.hash, nonce: 1, noResend: true, resolved: true, neverExecuted: true });
 
 for (const notFoundMode of ['400', '404']) {
@@ -124,10 +141,15 @@ test('a record the node lists as expired is over the same way, and is held as fa
   const w = await sentRecord(t), { chain, tx } = w;
   chain.later(11);
   assert.deepEqual(chain.makeBlock([tx.hash]).failed, [tx.hash]);
-  const held = await w.read();
-  assert.deepEqual([held.disposition, held.resolved, held.failure.code], ['failed', false, 'TX_EXPIRED_REFERENCE_BLOCK_OUT_OF_RANGE']);
+  const listed = await w.read();
+  assert.deepEqual([listed.disposition, listed.resolved, listed.failure.code], ['failed', false, 'TX_EXPIRED_REFERENCE_BLOCK_OUT_OF_RANGE']);
   chain.later(16);
   assert.deepEqual(await w.read(), over(tx));
+  const ended = await w.rows();
+  for (const row of ended) assert.equal(row.stage, 'failed');
+  assert.deepEqual(await w.read(), held(tx), 'the node still names the record as failed');
+  assert.deepEqual(await w.rows(), ended);
+  forgets(chain, tx);
   assert.deepEqual(await w.read(), over(tx));
 });
 
@@ -217,10 +239,11 @@ test('a CREATE is over by its own blocks, whether its number is used before or a
     const w = await sentRecord(t), { chain, tx } = w, reply = chain.reply;
     let other = before ? chain.spend() : null;
     const asked = [];
+    let down = true;
     chain.reply = (message, data) => {
       if (message === 'getAddressNonce' || message === 'getTransactionHistory' || (other && data?.hash === other)) {
         asked.push(message);
-        return { result: 500, response: 'TEST-error', require_reply: false, extra: null };
+        if (down) return { result: 500, response: 'TEST-error', require_reply: false, extra: null };
       }
       return reply(message, data);
     };
@@ -229,12 +252,17 @@ test('a CREATE is over by its own blocks, whether its number is used before or a
     chain.later(15);
     assert.equal((await w.read()).disposition, 'pending');
     for (const row of await w.rows()) assert.deepEqual([row.stage, row.closing], ['broadcast-accepted', closing(111)]);
+    assert.deepEqual(asked, []);
+    const before127 = await w.rows();
     chain.later(1);
+    assert.deepEqual(await w.read(), held(tx), 'the number and its user cannot be read');
+    assert.deepEqual([await w.rows(), asked.splice(0)], [before127, ['getTransactionHistory', 'getAddressNonce']]);
+    down = false;
     assert.deepEqual(await w.read(), over(tx));
     other ??= chain.spend();
     assert.deepEqual(await w.read(), over(tx));
     for (const row of await w.rows()) assert.deepEqual(row.failure, { blockNumber: 111, nonceFence: 0 });
-    assert.deepEqual(asked, ['getTransactionHistory']);
+    assert.deepEqual(asked, ['getTransactionHistory', 'getAddressNonce', ...(before ? ['getTransactionStatus', 'getTxByHash'] : [])]);
   }
 });
 
@@ -403,10 +431,11 @@ for (const state of ['unlisted', 'changed during the block read', 'without a win
   });
 }
 
-async function interruptedEnd(w) {
+// The next block lists the record as failed, or no block ever takes it.
+async function interruptedEnd(w, { listed = true } = {}) {
   const { c, chain, tx, read, rows } = w;
   chain.later(11);
-  assert.deepEqual(chain.makeBlock([tx]).failed, [tx.hash]);
+  assert.deepEqual(chain.makeBlock(listed ? [tx] : []).failed, listed ? [tx.hash] : []);
   if (w.retirement) await assert.rejects(read(), { code: 'agreement_handoff_issued' });
   else await read();
   chain.later(16);
@@ -441,35 +470,45 @@ for (const state of ['included', 'failed']) {
 }
 
 test('failed seller CREATE readback finishes the lane save after restart', async t => {
-  const w = await sentRecord(t), { intent } = await interruptedEnd(w);
-  assert.deepEqual(await w.read(), over(w.tx));
-  assert.deepEqual(await w.rows(), [intent, intent]);
+  for (const listed of [true, false]) {
+    const w = await sentRecord(t), { intent, lane } = await interruptedEnd(w, { listed });
+    // While the node still names the record as failed, its saved end is held and the lane stays as it was.
+    assert.deepEqual(await w.read(), listed ? held(w.tx) : over(w.tx));
+    // A record no block took is proven again over the connection of the restarted process, which both rows then name.
+    const { connectionId } = (await w.c.world.capability.observeBinding()), finished = { ...intent, networkBinding: { ...intent.networkBinding, connectionId } };
+    assert.deepEqual(await w.rows(), listed ? [intent, lane] : [finished, finished]);
+    assert.deepEqual(w.c.calls, { confirmTx: 1, broadcastTx: 1 });
+  }
 });
 
 test('failed Agreement CREATE retirement finishes the lane save after restart', async t => {
-  const c = await boundedCreateWorld(t), { wallet } = c.world;
-  const chain = createReferenceBlockNode({ reviewed: true, head: HEAD, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex });
-  chain.reply = (message, data) => message === 'getBlockByNumber' && data.blockNumber === 0
-    ? { result: 200, response: { number: 0, status: 'confirmed', hash: 'c'.repeat(64), content: { ordered_transactions: [] } }, require_reply: false, extra: null } : undefined;
-  c.answer = (_message, call) => chain.handle({ method: 'nodeCall', params: [call] });
-  const { content } = await c.world.makeCreate(JOB_IDS[0], 1);
-  const { metadata, storageAddress, data } = content.data[1];
-  delete metadata.artifactBinding;
-  metadata.artifactKind = 'Agreement';
-  const tx = signedTransaction(signedCreateContent(content, { referenceBlock: HEAD }), wallet.signHex);
-  await c.world.retain(tx, 'broadcast-accepted', { tries: null });
-  const rows = async () => [await c.journal.get(`devnet/native-transfer/${tx.hash}`), await c.journal.get(c.world.laneKey)];
-  const read = async () => {
-    const { networkBinding: pins } = (await rows())[0];
-    const source = { ...c.world.capability, journal: c.transportJournal, pins, observeBinding: async () => pins,
-      readRpc: (_path, body) => chain.handle(body) };
-    return retireSignedCreate({ source, journal: c.journal, walletKey: 'test/anchor', records: [],
-      plan: { owner: wallet.address, nonce: 1, logicalAddress: metadata.logicalAddress, nativeAddress: storageAddress, artifact: data },
-      namesAddress: signed => signed?.hash === tx.hash, request: { matches: value => JSON.stringify(value) === JSON.stringify(tx.content) } });
-  };
-  const { intent } = await interruptedEnd({ c, chain, tx, read, rows, retirement: true });
-  assert.deepEqual((await read()).retirement.proof, { hash: tx.hash, nonce: 1, neverExecuted: true });
-  assert.deepEqual(await rows(), [intent, intent]);
+  for (const listed of [true, false]) {
+    const c = await boundedCreateWorld(t), { wallet } = c.world;
+    const chain = createReferenceBlockNode({ reviewed: true, head: HEAD, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex });
+    chain.reply = (message, data) => message === 'getBlockByNumber' && data.blockNumber === 0
+      ? { result: 200, response: { number: 0, status: 'confirmed', hash: 'c'.repeat(64), content: { ordered_transactions: [] } }, require_reply: false, extra: null } : undefined;
+    c.answer = (_message, call) => chain.handle({ method: 'nodeCall', params: [call] });
+    const { content } = await c.world.makeCreate(JOB_IDS[0], 1);
+    const { metadata, storageAddress, data } = content.data[1];
+    delete metadata.artifactBinding;
+    metadata.artifactKind = 'Agreement';
+    const tx = signedTransaction(signedCreateContent(content, { referenceBlock: HEAD }), wallet.signHex);
+    await c.world.retain(tx, 'broadcast-accepted', { tries: null });
+    const rows = async () => [await c.journal.get(`devnet/native-transfer/${tx.hash}`), await c.journal.get(c.world.laneKey)];
+    const read = async () => {
+      const { networkBinding: pins } = (await rows())[0];
+      const source = { ...c.world.capability, journal: c.transportJournal, pins, observeBinding: async () => pins,
+        readRpc: (_path, body) => chain.handle(body) };
+      return retireSignedCreate({ source, journal: c.journal, walletKey: 'test/anchor', records: [],
+        plan: { owner: wallet.address, nonce: 1, logicalAddress: metadata.logicalAddress, nativeAddress: storageAddress, artifact: data },
+        namesAddress: signed => signed?.hash === tx.hash, request: { matches: value => JSON.stringify(value) === JSON.stringify(tx.content) } });
+    };
+    const { intent, lane } = await interruptedEnd({ c, chain, tx, read, rows, retirement: true }, { listed });
+    // While the node still names the CREATE as failed, its saved end is held and the lane stays as it was.
+    if (listed) await assert.rejects(read(), { code: 'agreement_handoff_issued' });
+    else assert.deepEqual((await read()).retirement.proof, { hash: tx.hash, nonce: 1, neverExecuted: true });
+    assert.deepEqual(await rows(), listed ? [intent, lane] : [intent, intent]);
+  }
 });
 
 test('failed CREATE readback requires the intent proof for this number', async t => {
@@ -529,6 +568,7 @@ test('unknown CREATE readback after restart requires the intent proof for this n
 
 test('both retained copies reclose on the reviewed build before a restarted proof', async t => {
   const { c, chain, tx, read, rows } = await sentRecord(t, { chain: { reviewed: false } });
+  nameSettlement(c);
   // sentRecord already asserted one confirmation and one broadcast. Counts span restarts.
   const before = { ...c.calls };
   const noNewSends = () => assert.deepEqual({
@@ -543,7 +583,7 @@ test('both retained copies reclose on the reviewed build before a restarted proo
     const reply = await answer(message, call);
     if (call.message === 'getNetworkInfo') {
       reply.response.nodeVersion = { version: '1.0.0-rc.35', commit, dirty: false };
-      reply.response.forks.l2psGate = { activated: true, activationHeight: 0 };
+      reply.response.forks.l2psGate = reply.response.forks.l2psSettlement = { activated: true, activationHeight: 0 };
     }
     return reply;
   };
@@ -568,6 +608,7 @@ for (const cut of ['before either row', 'after the lane', 'after both rows', 'af
       if (stop) throw Object.assign(new Error('TEST-stop'), { code: 'journal-error' });
     } });
     const { c, chain, tx, read, rows } = await sentRecord(t, { world: { wrap }, chain: { reviewed: false } });
+    nameSettlement(c);
     chain.later(11);
     assert.equal((await read()).disposition, 'pending');
     const answer = c.answer, commit = '6efbaae1d337adc89009955b59585dc25bee568a';
@@ -576,7 +617,7 @@ for (const cut of ['before either row', 'after the lane', 'after both rows', 'af
       const reply = await answer(message, call);
       if (call.message === 'getNetworkInfo') {
       reply.response.nodeVersion = { version: '1.0.0-rc.35', commit, dirty: false };
-      reply.response.forks.l2psGate = { activated: true, activationHeight: 0 };
+      reply.response.forks.l2psGate = reply.response.forks.l2psSettlement = { activated: true, activationHeight: 0 };
     }
       return reply;
     };

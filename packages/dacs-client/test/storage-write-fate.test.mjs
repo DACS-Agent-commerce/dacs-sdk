@@ -1,6 +1,7 @@
 // The proof that a signed write can never be executed: what the chain must show for its exact hash, and that every missing, unclear or
 // changed part of it proves nothing. The reads are scripted; there is no network, chain or funds.
 import assert from 'node:assert/strict';
+import { rc35NetworkInfo } from '../../../test/helpers/rc35-node-answer.mjs';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { proveNeverExecuted as proveStorageWriteNeverExecuted } from '@kynesyslabs/dacs/substrate';
@@ -14,7 +15,7 @@ const HASH = 'a1'.repeat(32), OTHER = 'b2'.repeat(32), ADDRESS = `0x${'c'.repeat
 const CLOSING_BLOCK = { number: CLOSING, hash: CLOSING_HASH };
 const PINS = { network: 'demos-testnet', chainIdentity: 'd'.repeat(64) };
 const CREATE = { storageAddress: `stor-${'1'.repeat(40)}`, programName: 'TEST-program', metadata: { logicalAddress: 'TEST-address' } };
-const ROOM10_INFO = { nodeVersion: { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false }, forks: { l2psGate: { activated: true, activationHeight: 0 }, osDenomination: { activated: true }, signatureDomain: { activated: false }, referenceBlockRoom10: { activated: true }, nonceEnforcement: { activated: true, activationHeight: 0 } } };
+const ROOM10_INFO = rc35NetworkInfo();
 const envelope = (result, response, extra = null) => ({ result, response, require_reply: false, extra });
 
 const heightHash = number => number.toString(16).padStart(64, '0');
@@ -54,10 +55,14 @@ const NEVER = { numberUsedBy: null, sameLogicalAddress: false };
 const failedAt = (blockNumber, state) => ({ own: { status: envelope(200, { state, blockNumber }), body: envelope(200, { hash: HASH, status: 'failed', blockNumber }) }, listed: { [blockNumber]: [HASH] } });
 const confirmedAt = blockNumber => ({ own: { status: envelope(200, { state: 'included', blockNumber }), body: envelope(200, { hash: HASH, status: 'confirmed', blockNumber }) }, listed: { [blockNumber]: [HASH] } });
 const historyPage = { address: ADDRESS, type: 'all', start: 0, limit: 10 };
+// The last questions of a proof that read everything, and of one that its history page stopped.
+const COMPLETE = ['getLastBlockNumber', 'getTransactionHistory', 'getAddressNonce', 'getNetworkInfo'];
+const ABSENT_IN_HISTORY = ['getTxByHash', 'getLastBlockNumber', 'getTransactionHistory'], LISTED_IN_HISTORY = ['getBlockByNumber', 'getLastBlockNumber', 'getTransactionHistory'];
 function checkReads({ asked, pages }, expected, name) {
-  assert.deepEqual(asked.filter(message => ['getAddressNonce', 'history'].includes(message)), [], name);
+  const last = expected === true ? COMPLETE : expected || [];
+  assert.deepEqual(asked.filter(message => ['getAddressNonce', 'history'].includes(message)), last.filter(message => message === 'getAddressNonce'), name);
   assert.deepEqual(pages, expected ? [historyPage] : [], name);
-  if (expected) assert.deepEqual(asked.slice(-3), ['getLastBlockNumber', 'getNetworkInfo', 'getTransactionHistory'], name);
+  if (expected) assert.deepEqual(asked.slice(-last.length), last, name);
 }
 const contradiction = error => error.code === FATE_UNPROVEN && causeText(error).includes(
   'the node contradicts itself: its history names ' + HASH + ', but its status, body and blocks do not show that it ran');
@@ -151,17 +156,23 @@ test('a node answer recorded for an expired write, included by its status and fa
   for (const head of [74027, 74028]) await assert.rejects(prove(at(head), write), { code: FATE_UNPROVEN });
 });
 
-test('another transaction at its number neither ends a write nor keeps one held, and neither the number nor its user is asked for', async () => {
+test('another transaction at its number neither ends a write nor keeps one held once the number and its user are read, and an unreadable number holds it', async () => {
   const early = node(used({ head: 1 }));
   await assert.rejects(prove(early), error => error.code === FATE_UNPROVEN && /once block 116 is confirmed; the chain is at 1/.test(causeText(error)));
   await assert.rejects(prove(node(used()), { closingBlock: null }), { code: FATE_UNPROVEN });
   await assert.rejects(prove(node(used({ networkInfo: { ...ROOM10_INFO, forks: {} } }))), { code: FATE_UNPROVEN });
   await assert.rejects(prove(node(used({ own: { status: envelope(200, { state: 'pending' }), body: envelope(400, 'error') } }))), { code: FATE_UNPROVEN }, 'the write is pending');
-  for (const [name, change] of Object.entries({ 'used by another transaction': used(), 'unreadable': { numbers: [null] }, 'used while the proof runs': { numbers: [NONCE - 1, NONCE] },
-    'used by nobody the history shows': { numbers: [NONCE] } })) {
+  const nobody = { numbers: [NONCE] }, unnamed = node(nobody), short = node({ ...nobody, head: END - 1 });
+  await assert.rejects(prove(unnamed), error => error.code === FATE_UNPROVEN && /the account number was used without an identified transaction/.test(causeText(error)), 'used by nobody the history shows');
+  checkReads(unnamed, ['getLastBlockNumber', 'getTransactionHistory', 'getAddressNonce'], 'used by nobody the history shows');
+  await assert.rejects(prove(short), { code: FATE_UNPROVEN }, 'used by nobody the history shows');
+  checkReads(short, false, 'used by nobody the history shows');
+  const numberRead = COMPLETE.slice(0, -1), userRead = [...numberRead, 'getTransactionStatus', 'getTxByHash', 'getBlockByNumber', 'getNetworkInfo'];
+  for (const [name, change, questions] of [['used by another transaction', used(), userRead], ['unreadable', { numbers: [null] }, numberRead], ['used while the proof runs', { numbers: [NONCE - 1, NONCE] }, true]]) {
     const over = node(change);
-    assert.deepEqual(await prove(over), NEVER, name);
-    checkReads(over, true, name);
+    if (name === 'unreadable') await assert.rejects(prove(over), error => error.code === FATE_UNPROVEN && /the account number cannot be read/.test(causeText(error)), name);
+    else assert.deepEqual(await prove(over), NEVER, name);
+    checkReads(over, questions, name);
     const incomplete = node({ ...change, head: END - 1 });
     await assert.rejects(prove(incomplete), { code: FATE_UNPROVEN }, name);
     checkReads(incomplete, false, name);
@@ -173,9 +184,9 @@ test('used by the write itself, by the history, stays held on repeat reads and a
   for (const held of [first, first, node(change)]) {
     held.asked.length = held.pages.length = 0;
     await assert.rejects(prove(held), contradiction);
-    checkReads(held, true);
+    checkReads(held, ABSENT_IN_HISTORY);
   }
-  first.state.history = { status: 'unknown' };
+  first.state.history = { status: 'found', hash: OTHER };
   assert.deepEqual(await prove(first), NEVER);
 });
 
@@ -188,7 +199,7 @@ test('only an explicitly failed history row agrees with a listed failure, and no
     const failed = node({ ...failedAt(103, 'failed'), replies });
     if (row.status === 'failed') assert.deepEqual(await prove(failed), NEVER);
     else await assert.rejects(prove(failed), contradiction);
-    checkReads(failed, true);
+    checkReads(failed, row.status === 'failed' || LISTED_IN_HISTORY);
   }
   const both = [{ hash: HASH, status: 'failed' }, { hash: HASH, status: 'confirmed' }];
   await assert.rejects(prove(node({ ...failedAt(103, 'failed'), replies: { getTransactionHistory: () => envelope(200, both) } })), contradiction);
@@ -210,7 +221,7 @@ test('one unreadable history page leaves the complete window proof intact', asyn
 test('an overlong history page that names the write holds the window proof', async () => {
   const over = node({ replies: { getTransactionHistory: () => envelope(200, Array(historyPage.limit + 1).fill({ hash: HASH })) } });
   await assert.rejects(prove(over), contradiction);
-  checkReads(over, true);
+  checkReads(over, ABSENT_IN_HISTORY);
 });
 
 test('a hanging history read expires even if the reader ignores cancellation', { timeout: 6000 }, async () => {
@@ -273,7 +284,7 @@ test('each missing, unclear or changed part of the proof keeps the write held', 
   for (const [name, change] of Object.entries(HELD)) {
     const held = node(change);
     await assert.rejects(prove(held), error => error.code === FATE_UNPROVEN && error.cause instanceof Error, name);
-    checkReads(held, name === 'the connection changes', name);
+    checkReads(held, ['the connection changes', 'the window fork changes its state'].includes(name), name);
   }
   for (const badClosing of [undefined, null, { number: CLOSING }, { number: CLOSING, hash: 'not-hex' }, { number: -1, hash: CLOSING_HASH }]) {
     await assert.rejects(prove(node(), { closingBlock: badClosing }), { code: FATE_UNPROVEN }, JSON.stringify(badClosing));

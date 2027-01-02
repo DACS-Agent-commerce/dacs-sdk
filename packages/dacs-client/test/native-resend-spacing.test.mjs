@@ -508,7 +508,7 @@ test('a kept broadcast-started CREATE reconfirmed at a higher block saves that b
   let requests = 0;
   const stamps = { next: () => NOW + c.elapsedMs + (requests += 1) };
   const c = await boundedCreateWorld(t, { reopenGrants: { consume: grants.consume }, stamps }), { wallet } = c.world;
-  const chain = createReferenceBlockNode({ head: 5, room10: true, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex });
+  const chain = createReferenceBlockNode({ reviewed: true, head: 5, room10: true, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex });
   chain.reply = (message, data) => message === 'getBlockByNumber' && data.blockNumber === 0
     ? envelope(200, { number: 0, status: 'confirmed', hash: 'c'.repeat(64), content: { ordered_transactions: [] } }, null) : undefined;
   c.answer = (message, call) => (['confirmTx', 'broadcastTx'].includes(message) ? undefined : chain.handle({ method: 'nodeCall', params: [call] }));
@@ -628,7 +628,7 @@ test('one slot left for two broadcast rows preserves every earlier row and sends
 for (const withheld of [true, false]) {
   test(`payment evidence ${withheld ? 'withheld before broadcast ends on proof' : 'accepted for broadcast stays held on absence'}`, async t => {
     const c = await boundedCreateWorld(t), { wallet } = c.world;
-    const chain = createReferenceBlockNode({ head: 100, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex });
+    const chain = createReferenceBlockNode({ reviewed: true, head: 100, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex });
     chain.reply = (message, data) => message === 'getBlockByNumber' && data.blockNumber === 0
       ? envelope(200, { number: 0, status: 'confirmed', hash: 'c'.repeat(64), content: { ordered_transactions: [] } }, null) : undefined;
     c.answer = (_message, call) => chain.handle({ method: 'nodeCall', params: [call] });

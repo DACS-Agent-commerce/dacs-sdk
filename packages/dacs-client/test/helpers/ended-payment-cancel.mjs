@@ -22,7 +22,7 @@ export function checkEndedPayment(label, prepare, usedProof) {
     ['a second confirmation keeps the wallet held across restart', { passes: confirming, restart: true }],
     ['a second signature keeps the wallet held across restart', { passes: signed, restart: true }],
     ['the proven transaction alone releases the wallet', { free: true }],
-    ['a second copy with its own proven end releases the wallet', { passes: confirming, failure: { blockNumber: 7, nonceFence: 1 }, closing: { build: '1.0.0-rc.33', block: { number: 7, hash: 'b'.repeat(64) } }, free: true }],
+    ['a second copy with its own proven end releases the wallet', { passes: confirming, failure: { blockNumber: 7, nonceFence: 1 }, closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { number: 7, hash: 'b'.repeat(64) } }, free: true }],
     ['a second copy waits for its closing block', { passes: confirming, failure: { blockNumber: 7, nonceFence: 1 } }],
     ['a withheld second copy keeps the wallet held', { passes: confirming, failure: { withheld: true } }],
     ['an unreadable history keeps the wallet held', { unreadable: true }],
@@ -110,7 +110,7 @@ export function checkEndedPaymentCopyTable(label, prepare, usedLabel, { usedWith
         }
         await w.durable.put(`devnet/native-transfer/${hash}`, {
           stage: 'failed', hash, nonce: content.nonce, signedTransaction: copy, networkBinding, failure,
-          closing: { build: '1.0.0-rc.33', block: { number: failure.blockNumber, hash: 'b'.repeat(64) } },
+          closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { number: failure.blockNumber, hash: 'b'.repeat(64) } },
         });
       }
       await w.claimRow(p, { expiresInMs: 0 });

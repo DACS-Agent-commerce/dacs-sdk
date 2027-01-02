@@ -23,20 +23,23 @@ const BLOCK = 7, FEE = { network_fee: '1000000000', rpc_fee: '1000000000', addit
 export const LAST_RUN = BLOCK + 11, PROVEN = LAST_RUN + 16;
 const sha = (value) => createHash('sha256').update(value).digest('hex');
 // `lands(hash, content, state)` puts a transaction on the node, which `signHex` signed, `nonce` is the wallet's used number, `head` the last
-// confirmed block, and `down` fails its reads.
+// confirmed block, `networkInfo()` what it says about its build and forks, and `down` fails its reads.
 function createNode(signHex) {
   const known = new Map(), stateOf = (hash) => known.get(hash)?.state;
   // Each world has a node of its own, so its confirmed blocks are read over a connection of its own.
-  const node = { connectionId: `TEST-connection-${randomUUID()}`, nonce: NUMBER - 1, head: BLOCK, down: false, before: async () => {}, calls: [], broadcasts: [], lands: (hash, content, state = 'included') => known.set(hash, { content, state }) };
+  const node = { connectionId: `TEST-connection-${randomUUID()}`, nonce: NUMBER - 1, head: BLOCK, down: false, networkInfo: releaseNetworkInfo, before: async () => {}, calls: [], broadcasts: [], lands: (hash, content, state = 'included') => known.set(hash, { content, state }) };
   const blockHash = number => number === 0 ? IDENTITY : number === BLOCK ? 'd'.repeat(64) : sha(`TEST-block-${number}`);
   const answers = {
     getBlockByNumber: ({ data: { blockNumber } }) => (blockNumber === 0 ? { number: 0, status: 'confirmed', hash: IDENTITY } : blockNumber > node.head ? null
       : { number: blockNumber, status: 'confirmed', hash: blockHash(blockNumber), content: { previousHash: blockHash(blockNumber - 1), ordered_transactions: blockNumber === BLOCK ? [...known.keys()] : [], timestamp: NOW / 1000 } }),
     getAddressNonce: () => node.nonce,
     getLastBlockNumber: () => node.head,
-    getNetworkInfo: () => releaseNetworkInfo(),
+    getNetworkInfo: () => node.networkInfo(),
     getTransactionStatus: ({ data }) => ({ state: stateOf(data.hash) ?? 'unknown', ...(stateOf(data.hash) === 'included' ? { blockNumber: BLOCK } : {}) }),
     getTxByHash: ({ data }) => node.transaction(data.hash),
+    // The wallet's confirmed transactions, newest first: whoever used a number is named here.
+    getTransactionHistory: ({ data }) => [...known.keys()].filter((hash) => stateOf(hash) === 'included' && known.get(hash).content.from === data.address)
+      .reverse().slice(data.start, data.start + data.limit).map(node.transaction),
     confirmTx: ({ data }) => ({ data: { valid: true, gas_operation: null, transaction: data } }),
     broadcastTx: ({ data }) => { node.broadcasts.push(data.response.data.transaction.hash); return {}; },
   };

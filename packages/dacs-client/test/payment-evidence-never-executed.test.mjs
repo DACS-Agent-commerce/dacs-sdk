@@ -304,8 +304,10 @@ test('a write whose number another transaction used stays held until its own blo
   r.chain.reply = () => {};
   assert.deepEqual([await r.state(), await outcome(r.sign('b'))], [PENDING, 'signer_lane_busy'], 'the other transaction ends nothing');
   r.chain.reply = message => (['getAddressNonce', 'getTransactionHistory'].includes(message) ? { result: 503, response: null, require_reply: false, extra: null } : undefined);
-  assert.deepEqual(await throughOwnWindow(r), [PENDING, NEVER], 'neither the account number nor the history is needed');
+  assert.deepEqual(await throughOwnWindow(r), [PENDING, PENDING], 'without the account number and the history nobody knows who used the number');
+  assert.equal((await r.wallet.reservation()).active.signed.txHash, r.kept.txHash);
   r.chain.reply = () => {};
+  assert.deepEqual(await r.state(), NEVER, 'the history names the other transaction in a block of the window');
   assert.deepEqual([(await r.wallet.reservation()).floor <= r.kept.nonce, (await r.sign('a')).nonce], [true, r.kept.nonce + 1], 'the next number is read from the chain');
 });
 
@@ -413,7 +415,8 @@ test('an order whose bytes are kept over the bare hash waits while the present f
 for (const [form, prefix, activationHeight, proves] of [['bare', '', REFERENCE + 2, true], ['bare', '', REFERENCE + 1, false], ['chain-bound', PREFIX, REFERENCE + 1, false], ['chain-bound', PREFIX, REFERENCE + 2, false]]) {
   test(`a bare-hash write stays held when a ${form} payment uses its number ${activationHeight === REFERENCE + 1 ? 'at' : 'one block before'} activation`, async () => {
     const r = await signedOnce({ before: dropped });
-    r.chain.activationHeight = activationHeight;
+    // This chain's block 101 is not that of the chains before it, so it has a connection of its own.
+    Object.assign(r.chain, { activationHeight, connection: `TEST-${form}-${activationHeight}` });
     const other = numberUsed(r, ({ content }) => signedTransaction(content, signText, prefix));
     r.chain.head = OVER;
     assert.equal(await numberProvenBy(r, other), proves ? r.kept.nonce : null);
@@ -1779,7 +1782,7 @@ test('a change to the reviewed build saves a new evidence close without settling
   const old = await closedMark(r.wallet), counts = r.counts();
   const info = await r.chain.handle({ method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] });
   const commit = '6efbaae1d337adc89009955b59585dc25bee568a';
-  info.response.forks.l2psGate = { activated: true, activationHeight: 0 };
+  info.response.forks.l2psGate = info.response.forks.l2psSettlement = { activated: true, activationHeight: 0 };
   info.response.nodeVersion = { version: '1.0.0-rc.35', commit, dirty: true };
   r.chain.reply = message => message === 'getNetworkInfo' ? info : undefined;
   r.chain.head = OVER;

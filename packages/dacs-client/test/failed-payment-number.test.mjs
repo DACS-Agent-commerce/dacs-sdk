@@ -20,11 +20,11 @@ const { retainedLaneWorld } = await import('./helpers/retained-native-lane-world
 
 const HASH = 'b2'.repeat(32), OTHER = 'c3'.repeat(32), PAID_BLOCK = 7;
 const FORK = { activationHeight: 0, activated: true, currentHeight: 100 };
-// A listed transaction never runs again under this fork, which version 1.0.0-rc.33 reports beside the other two.
+// A listed transaction never runs again under this fork, which the reviewed build reports beside the others.
 const listed = (info) => ({ ...info, forks: { ...info.forks, nonceEnforcement: FORK } });
-const node = (version, forks) => ({ ...networkInfo(), nodeVersion: { version }, forks: { ...networkInfo().forks, ...forks } });
-const fork = (change) => node('1.0.0-rc.33', { referenceBlockRoom10: FORK, nonceEnforcement: FORK, nonceIntegrity: { ...FORK, ...change } });
-const rule = (change) => node('1.0.0-rc.33', { referenceBlockRoom10: FORK, nonceIntegrity: FORK, nonceEnforcement: { ...FORK, ...change } });
+const node = (version, forks) => ({ ...networkInfo(), nodeVersion: version === '1.0.0-rc.35' ? { ...scanBuild } : { version }, forks: { ...networkInfo().forks, l2psSettlement: FORK, ...forks } });
+const fork = (change) => node('1.0.0-rc.35', { referenceBlockRoom10: FORK, nonceEnforcement: FORK, nonceIntegrity: { ...FORK, ...change } });
+const rule = (change) => node('1.0.0-rc.35', { referenceBlockRoom10: FORK, nonceIntegrity: FORK, nonceEnforcement: { ...FORK, ...change } });
 const cancel = (w, p) => w.service.cancel({ accountId: w.accountId, operationId: p.operationId });
 
 for (const nonce of [4, 5, 6]) {
@@ -203,12 +203,12 @@ test('a failed payment stays held when the node and the table of versions do not
   for (const [why, info] of [
     ['the fork is inactive', rule({ activated: false })],
     ['the fork is active from a later block on', rule({ activationHeight: PAID_BLOCK + 1 })],
-    ['the fork is not listed', node('1.0.0-rc.33', { referenceBlockRoom10: FORK, nonceIntegrity: FORK })],
+    ['the fork is not listed', node('1.0.0-rc.35', { referenceBlockRoom10: FORK, nonceIntegrity: FORK })],
     ['the fork has no height', rule({ activationHeight: null })],
     ['an unknown version', node('1.0.0-rc.34', { referenceBlockRoom10: FORK, nonceIntegrity: FORK, nonceEnforcement: FORK })],
     ['no version', { ...rule(), nodeVersion: undefined }],
     ['a version that reports no failures', node('0.9.8', { nonceIntegrity: FORK, nonceEnforcement: FORK })],
-    ['a version without its other fork', node('1.0.0-rc.33', { nonceIntegrity: FORK, nonceEnforcement: FORK })],
+    ['a version without its other fork', node('1.0.0-rc.35', { nonceIntegrity: FORK, nonceEnforcement: FORK })],
   ]) {
     const { w, p } = await failedPayment(t);
     w.networkInfo = info;
@@ -219,15 +219,14 @@ test('a failed payment stays held when the node and the table of versions do not
 
 test('a failed payment stays held on rc.33 without l2psSettlement, and nothing is freed', async t => {
   const { w, p } = await failedPayment(t), key = `devnet/native-transfer/${w.failedHash}`, row = await w.durable.get(key);
-  w.networkInfo = fork();
+  w.networkInfo = node('1.0.0-rc.33', { referenceBlockRoom10: FORK, nonceEnforcement: FORK, nonceIntegrity: FORK, l2psSettlement: undefined });
   assert.deepEqual([w.networkInfo.nodeVersion.version, w.networkInfo.forks.l2psSettlement], ['1.0.0-rc.33', undefined]);
   for (const when of ['at once', 'after a restart']) {
     await held(w, p, when);
     assert.deepEqual([await w.durable.get(key), w.sends()], [row, 0], when);
     await w.restart();
   }
-  w.networkInfo = { ...fork(), nodeVersion: { ...scanBuild } };
-  w.networkInfo.forks.l2psSettlement = FORK;
+  w.networkInfo = fork();
   await ends(w, p, 'the reviewed clean build names both fork facts');
 });
 
@@ -238,7 +237,7 @@ test('a failed payment ends whether or not the node says that the failure used i
     ['the number fork is inactive', fork({ activated: false }), false],
     ['the number fork is active from the payment\'s block on', fork({ activationHeight: PAID_BLOCK }), false],
     ['the number fork is active from a later block on', fork({ activationHeight: PAID_BLOCK + 1 }), false],
-    ['the number fork is not listed', node('1.0.0-rc.33', { referenceBlockRoom10: FORK, nonceEnforcement: FORK }), false],
+    ['the number fork is not listed', node('1.0.0-rc.35', { referenceBlockRoom10: FORK, nonceEnforcement: FORK }), false],
     ['the number fork has no height', fork({ activationHeight: null }), false],
   ]) {
     const { w, p } = await failedPayment(t);
@@ -246,7 +245,7 @@ test('a failed payment ends whether or not the node says that the failure used i
     await ends(w, p, why);
     assert.deepEqual([neverAppliesAgain(info, PAID_BLOCK), failureUsesNumber(info, PAID_BLOCK)], [true, uses], why);
   }
-  for (const info of [node('1.0.0-rc.34', { referenceBlockRoom10: FORK, nonceIntegrity: FORK }), { ...fork(), nodeVersion: undefined }, node('0.9.8', { nonceIntegrity: FORK }), node('1.0.0-rc.33', { nonceIntegrity: FORK })]) {
+  for (const info of [node('1.0.0-rc.34', { referenceBlockRoom10: FORK, nonceIntegrity: FORK }), { ...fork(), nodeVersion: undefined }, node('0.9.8', { nonceIntegrity: FORK }), node('1.0.0-rc.35', { nonceIntegrity: FORK })]) {
     assert.equal(failureUsesNumber(info, PAID_BLOCK), false);
   }
   assert.deepEqual([failureUsesNumber(fork({ activationHeight: PAID_BLOCK - 1 }), PAID_BLOCK), failureUsesNumber(fork(), undefined)], [true, false]);
@@ -501,7 +500,7 @@ test('a closed failure whose consumer pays this order keeps the wallet held, whi
   const coords = w.coordinates.get(p.operationId);
   const paying = signDemosTransaction(nativePaymentContent({ from: coords.from, to: coords.target, amount: coords.amountOs, nonce: coords.expectedNonce, timestamp: coords.payload.content.timestamp + 1 }), w.wallet.signHex);
   const key = `devnet/native-transfer/${w.failedHash}`, row = await w.durable.get(key);
-  const closed = { ...row, stage: 'failed', closing: { build: '1.0.0-rc.33', block: { number: PAID_BLOCK, hash: 'a'.repeat(64) } }, failure: { supersededByHash: paying.hash, blockNumber: PAID_BLOCK } };
+  const closed = { ...row, stage: 'failed', closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { number: PAID_BLOCK, hash: 'a'.repeat(64) } }, failure: { supersededByHash: paying.hash, blockNumber: PAID_BLOCK } };
   await w.durable.put(key, closed);
   await w.durable.put(nativeWalletLaneKey(w.native.source.pins, coords.from), closed);
   await w.recordPasses(paying, [['p1', 'signed'], ['p1', 'confirm-started']]);
@@ -526,7 +525,7 @@ test('a closed failure whose consumer pays this order keeps the wallet held, whi
   const otherCoords = other.w.coordinates.get(other.p.operationId);
   const nonPaying = signDemosTransaction(nativePaymentContent({ from: otherCoords.from, to: `0x${'5'.repeat(64)}`, amount: otherCoords.amountOs, nonce: otherCoords.expectedNonce, timestamp: otherCoords.payload.content.timestamp + 1 }), other.w.wallet.signHex);
   const otherKey = `devnet/native-transfer/${other.w.failedHash}`, otherRow = await other.w.durable.get(otherKey);
-  const otherClosed = { ...otherRow, stage: 'failed', closing: { build: '1.0.0-rc.33', block: { number: PAID_BLOCK, hash: 'a'.repeat(64) } }, failure: { supersededByHash: nonPaying.hash, blockNumber: PAID_BLOCK } };
+  const otherClosed = { ...otherRow, stage: 'failed', closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { number: PAID_BLOCK, hash: 'a'.repeat(64) } }, failure: { supersededByHash: nonPaying.hash, blockNumber: PAID_BLOCK } };
   await other.w.durable.put(otherKey, otherClosed);
   await other.w.durable.put(nativeWalletLaneKey(other.w.native.source.pins, otherCoords.from), otherClosed);
   other.w.chainNonce = other.number;
@@ -552,7 +551,7 @@ test('a failed payment whose own row names the transaction that used its number 
     const { w, p, number } = await failedPayment(t, 'TEST-named-user'), coords = w.coordinates.get(p.operationId);
     const user = signDemosTransaction(nativePaymentContent({ from: coords.from, to: pays ? coords.target : `0x${'5'.repeat(64)}`, amount: coords.amountOs, nonce: coords.expectedNonce, timestamp: coords.payload.content.timestamp + 1 }), w.wallet.signHex);
     const keys = [`devnet/native-transfer/${w.failedHash}`, nativeWalletLaneKey(w.native.source.pins, coords.from)], failure = { supersededByHash: user.hash, blockNumber: block };
-    const row = { ...await w.durable.get(keys[0]), stage: 'failed', closing: { build: '1.0.0-rc.33', block: { number: block, hash: 'a'.repeat(64) } }, failure };
+    const row = { ...await w.durable.get(keys[0]), stage: 'failed', closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { number: block, hash: 'a'.repeat(64) } }, failure };
     for (const key of keys) await w.durable.put(key, row);
     if (!used) w.chainNonce = number - 1;
     if (why.endsWith('restart')) await w.restart();
@@ -611,7 +610,7 @@ test('a failed payment can end beside an observed or closed payment at its numbe
     }
     const row = { stage, hash: OTHER, nonce: number, networkBinding, signedTransaction: signed };
     if (stage === 'failed') {
-      row.closing = { build: '1.0.0-rc.33', block: { number: 31, hash: 'd'.repeat(64) } };
+      row.closing = { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { number: 31, hash: 'd'.repeat(64) } };
       row.failure = { blockNumber: 31, nonceFence: number - 1 };
     }
     if (stage === 'different bytes' || stage === 'observed payment') row.stage = 'observed';
@@ -690,12 +689,12 @@ test('a second signed transfer needs its own end, ordered records and matching b
   const content = { type: 'native', from, to, amount: '5', nonce: 2, data: ['native', { nativeOperation: 'send', args: [to, '5'] }] };
   const transaction = { content, hash: sha256Hex(JSON.stringify(content)) }, bytes = Buffer.from(JSON.stringify(transaction)).toString('base64');
   const signed = { pinVersion: pins.pinVersion, artifactHash: sha256Hex(Buffer.from(bytes, 'base64')), passId: 'p1', state: 'signed', operationId: 'TEST-old', bytes }, started = { ...signed, state: 'confirm-started', bytes: undefined };
-  const closing = { build: '1.0.0-rc.33', block: { number: PAID_BLOCK, hash: 'd'.repeat(64) } };
+  const closing = { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { number: PAID_BLOCK, hash: 'd'.repeat(64) } };
   const row = (failure, extra) => [[`devnet/native-transfer/${transaction.hash}`, { stage: 'failed', hash: transaction.hash, nonce: 2, signedTransaction: transaction, networkBinding: pins, failure: { blockNumber: PAID_BLOCK, ...failure }, closing, ...extra }]];
   const check = ({ rows = [], records = [signed, started], record = signed } = {}) => signedTransfersEnded({ records, signed: [{ record, transaction }] }, rows, pins, { from, expectedNonce: 2, reportedTxHash: HASH }, true);
   const other = { ...signed, artifactHash: OTHER };
   assert.deepEqual([check(), check({ rows: row({ nonceFence: 1 }) })], [false, true]);
-  for (const extra of [{ closing: undefined }, { closing: { build: '1.0.0-rc.33', block: { number: PAID_BLOCK } } },
+  for (const extra of [{ closing: undefined }, { closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { number: PAID_BLOCK } } },
     { networkBinding: { ...pins, pinVersion: 'other' } }]) {
     assert.equal(check({ rows: row({ nonceFence: 1 }, extra) }), false);
   }
@@ -708,12 +707,12 @@ test('the look-up of a payment accepts the wallet lane row of a second copy only
   const { findIssuedNativeTransfer } = await import('../src/devnet-demo/issued-readback.mjs');
   const from = `0x${'1'.repeat(64)}`, to = `0x${'2'.repeat(64)}`, pins = { network: 'testnet', chainIdentity: 'a'.repeat(64), pinVersion: 'TEST-pin' };
   const row = (hash, timestamp, more) => ({ stage: 'broadcast-accepted', hash, nonce: 2, networkBinding: pins, signedTransaction: { hash, content: nativePaymentContent({ from, to, amount: '5', nonce: 2, timestamp }) }, ...more });
-  const own = row(HASH, 1), ended = row(OTHER, 2, { stage: 'failed', closing: { build: '1.0.0-rc.33', block: { number: PAID_BLOCK, hash: 'd'.repeat(64) } }, failure: { blockNumber: PAID_BLOCK, nonceFence: 1 } });
+  const own = row(HASH, 1), ended = row(OTHER, 2, { stage: 'failed', closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { number: PAID_BLOCK, hash: 'd'.repeat(64) } }, failure: { blockNumber: PAID_BLOCK, nonceFence: 1 } });
   const find = (lane) => findIssuedNativeTransfer({ operation: { id: 'TEST-purchase' }, coordinates: { from, expectedNonce: 2, reportedTxHash: HASH, payload: { content: own.signedTransaction.content } },
     sourceCapability: { pins, journal: { entries: async () => [[`devnet/native-transfer/${HASH}`, own], [`devnet/native-transfer/${OTHER}`, ended], [nativeWalletLaneKey(pins, from), lane]] } } });
   assert.deepEqual([(await find(ended)).status, (await find(ended)).hash], ['issued', HASH]);
   await assert.rejects(find(row(OTHER, 2)), { code: 'payment_recovery_uncertain' });
-  const closing = { build: '1.0.0-rc.33', block: { ...ended.closing.block, hash: 'e'.repeat(64) } };
+  const closing = { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { ...ended.closing.block, hash: 'e'.repeat(64) } };
   await assert.rejects(find({ ...ended, closing }), { code: 'payment_recovery_uncertain' });
 });
 
@@ -734,7 +733,7 @@ const prepareFailedNonPaying = async (t) => {
   const nonPaying = signDemosTransaction(nativePaymentContent({ from: coords.from, to: `0x${'5'.repeat(64)}`, amount: coords.amountOs, nonce: coords.expectedNonce, timestamp: coords.payload.content.timestamp + 1 }), w.wallet.signHex);
   consumerHash = nonPaying.hash;
   const key = `devnet/native-transfer/${w.failedHash}`, row = await w.durable.get(key);
-  const closed = { ...row, stage: 'failed', closing: { build: '1.0.0-rc.33', block: { number: PAID_BLOCK, hash: 'a'.repeat(64) } }, failure: { supersededByHash: nonPaying.hash, blockNumber: PAID_BLOCK } };
+  const closed = { ...row, stage: 'failed', closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { number: PAID_BLOCK, hash: 'a'.repeat(64) } }, failure: { supersededByHash: nonPaying.hash, blockNumber: PAID_BLOCK } };
   await w.durable.put(key, closed);
   await w.durable.put(nativeWalletLaneKey(w.native.source.pins, coords.from), closed);
   await w.recordPasses(row.signedTransaction, [['p1', 'signed'], ['p1', 'confirm-started']], { operationId: 'TEST-original' });
@@ -769,7 +768,7 @@ test('cancelling a superseded failed payment proves the consumer before the lane
     const nonPaying = signDemosTransaction(nativePaymentContent({ from: coords.from, to: `0x${'5'.repeat(64)}`, amount: coords.amountOs, nonce: coords.expectedNonce, timestamp: coords.payload.content.timestamp + 1 }), w.wallet.signHex);
     consumerHash = nonPaying.hash;
     const key = `devnet/native-transfer/${w.failedHash}`, row = await w.durable.get(key);
-    const closed = { ...row, stage: 'failed', closing: { build: '1.0.0-rc.33', block: { number: PAID_BLOCK, hash: 'a'.repeat(64) } }, failure: { supersededByHash: nonPaying.hash, blockNumber: PAID_BLOCK } };
+    const closed = { ...row, stage: 'failed', closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { number: PAID_BLOCK, hash: 'a'.repeat(64) } }, failure: { supersededByHash: nonPaying.hash, blockNumber: PAID_BLOCK } };
     await w.durable.put(key, closed);
     await w.durable.put(nativeWalletLaneKey(w.native.source.pins, coords.from), closed);
     w.chainNonce = number - 1;
@@ -816,7 +815,7 @@ test('cancelling a superseded failed payment finishes while an open lease holds 
   const nonPaying = signDemosTransaction(nativePaymentContent({ from: coords.from, to: `0x${'5'.repeat(64)}`, amount: coords.amountOs, nonce: coords.expectedNonce, timestamp: coords.payload.content.timestamp + 1 }), w.wallet.signHex);
   consumerHash = nonPaying.hash;
   const key = `devnet/native-transfer/${w.failedHash}`, row = await w.durable.get(key);
-  const closed = { ...row, stage: 'failed', closing: { build: '1.0.0-rc.33', block: { number: PAID_BLOCK, hash: 'a'.repeat(64) } }, failure: { supersededByHash: nonPaying.hash, blockNumber: PAID_BLOCK } };
+  const closed = { ...row, stage: 'failed', closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { number: PAID_BLOCK, hash: 'a'.repeat(64) } }, failure: { supersededByHash: nonPaying.hash, blockNumber: PAID_BLOCK } };
   await w.durable.put(key, closed);
   await w.durable.put(nativeWalletLaneKey(w.native.source.pins, coords.from), closed);
   w.chainNonce = number - 1;
@@ -951,7 +950,7 @@ test('failed payment readback explains a saved closing block without a node buil
 const scanBuild = { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false };
 async function paymentScan(previous, gap, { endpoint = 'https://node.invalid/', chainIdentity = 'cd'.repeat(32), nodeVersion = scanBuild, commit, dirty, credit = 119, budget = Infinity } = {}, locked = false, refused = false) {
   const local = { endpoint, connectionId: crypto.randomUUID() };
-  const info = { nodeVersion: { ...nodeVersion }, forks: { referenceBlockRoom10: FORK, nonceEnforcement: FORK, l2psGate: FORK } };
+  const info = { nodeVersion: { ...nodeVersion }, forks: { l2psSettlement: FORK, referenceBlockRoom10: FORK, nonceEnforcement: FORK, l2psGate: FORK } };
   if (commit !== undefined) Object.assign(info.nodeVersion, { commit, dirty });
   const owner = bindProofRoute(() => local, chainIdentity, async () => info);
   const id = n => n.toString(16).padStart(64, '0');
@@ -1027,20 +1026,21 @@ test('the seller reads the block journal written by e796241c', async () => {
   const saved = JSON.stringify({ checked: { build: 'referenceBlockRoom10:[true,0]:[true,0]', head: 216,
     number: 119, hash: '77'.padStart(64, '0'), listed: null,
     binding: '19d87ad59b80f71e3a505ea85fb0f14d00f2247145fdbefb288590e4f3419866' } });
-  const { blocks } = await paymentScan(saved);
-  // Read the old boundary first and account for every earlier block too.
-  assert.deepEqual(blocks, [119, ...paymentRange(100)]);
-  assert.deepEqual(blocks.slice(20), paymentRange(119));
+  // The journal of an older build holds the payment and is cleared. The next read accounts for every block.
+  const refused = await paymentScan(saved, undefined, {}, false, true);
+  const { blocks } = await paymentScan(refused.saved);
+  assert.deepEqual(blocks, paymentRange(100));
 });
 
 test('the block journal of e796241c gives no credit to a reread that stops before or after its first saved block', async () => {
   const saved = JSON.stringify({ checked: { build: 'referenceBlockRoom10:[true,0]:[true,0]', head: 216,
     number: 119, hash: '77'.padStart(64, '0'), listed: null,
     binding: '19d87ad59b80f71e3a505ea85fb0f14d00f2247145fdbefb288590e4f3419866' } });
-  const early = await paymentScan(saved, 103, { credit: null });
-  assert.deepEqual(early.blocks.slice(0, 2), [119, 100]);
+  const refused = await paymentScan(saved, 103, {}, false, true);
+  const early = await paymentScan(refused.saved, 103, { credit: null });
+  assert.deepEqual(early.blocks.slice(0, 2), [100, 101]);
   const later = await paymentScan(early.saved, 135);
-  assert.deepEqual(later.blocks.slice(0, 2), [119, 100]);
+  assert.deepEqual(later.blocks.slice(0, 2), [100, 101]);
   assert.notEqual(later.saved, saved);
   assert.deepEqual((await paymentScan(later.saved)).blocks, paymentRange(119));
   const advanced = await paymentScan(early.saved, 155, { credit: 139 });
@@ -1089,10 +1089,11 @@ test('the legacy block journal can finish in two short scans at the predecessor 
   const saved = JSON.stringify({ checked: { build: 'referenceBlockRoom10:[true,0]:[true,0]', head: 216,
     number: 199, hash: 'c7'.padStart(64, '0'), listed: null,
     binding: 'd55f1e3e2771432d5f5e18eb6d8886b92a4862a1ec535efc7afb27b190dcc7d2' } });
-  // The legacy anchor is read separately. The first 102 replies reach closing but no margin block.
-  const repeated = await paymentScan(saved, 201, { credit: 199, budget: 102 });
-  assert.deepEqual(repeated.blocks, [199, ...paymentRange(100)]);
-  assert.deepEqual(repeated.saves, [199]);
+  // The legacy journal gives no credit and is cleared. The next 101 replies reach closing but no margin block.
+  const refused = await paymentScan(saved, 201, {}, false, true);
+  const repeated = await paymentScan(refused.saved, 201, { credit: 199, budget: 101 });
+  assert.deepEqual(repeated.blocks, paymentRange(100));
+  assert.deepEqual(repeated.saves, [109, 119, 139, 159, 179, 199]);
   assert.deepEqual(repeated.writes, []);
   const { checked } = JSON.parse(repeated.saved);
   assert.equal(checked.hash, JSON.parse(saved).checked.hash);

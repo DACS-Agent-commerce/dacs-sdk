@@ -241,6 +241,7 @@ const OWN_WALLET_PROOF = { numberUsedBy: null, sameLogicalAddress: false };
 const HELD_CALL = { code: 'agreement_handoff_issued' };
 const BLOCK_SAVED = { ...HELD_CALL, message: /closing block is saved/ };
 // The closing record names the node's build and the hash of the closing block itself.
+const FORKS = { l2psSettlement: 0, referenceBlockRoom10: true };
 const closingAt = (number) => ({ build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', block: { number, hash: number.toString(16).padStart(64, '0') } });
 
 async function ownWalletPurchase(t) {
@@ -298,7 +299,7 @@ test('a wallet that declines its signed CREATE waits for its own closing proof a
   w.node.head += EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS;
   assert.deepEqual(await w.retire(id), { retired: true });
   assert.deepEqual((await w.planOf(id)).retirement, { reason: 'key-call-ended', proof: OWN_WALLET_PROOF });
-  assert.deepEqual(await w.journal.get(key), { ...row, closing: { ...closing, proof: OWN_WALLET_PROOF } });
+  assert.deepEqual(await w.journal.get(key), { ...row, closing: { ...closing, proof: OWN_WALLET_PROOF, forks: FORKS } });
   await checkClosed();
   assert.deepEqual([sign.mock.callCount(), w.wallet.requests, w.node.broadcasts], [1, 1, 0]);
 });
@@ -314,7 +315,7 @@ test('own-wallet closes the exact call, proves non-inclusion after restart and l
   assert.deepEqual(await w.retire(id), { retired: true });
   const ended = { ...plan, stage: 'never-included', retirement: { reason: 'key-call-ended', proof: OWN_WALLET_PROOF } };
   assert.deepEqual(await w.planOf(id), ended);
-  assert.deepEqual((await w.journal.get(key)).closing, { ...closing, proof: OWN_WALLET_PROOF });
+  assert.deepEqual((await w.journal.get(key)).closing, { ...closing, proof: OWN_WALLET_PROOF, forks: FORKS });
   assert.deepEqual(events().map(event => event.reason), ['key-call-ended']);
   w.reopen();
   const calls = w.node.calls.length;
@@ -376,7 +377,7 @@ test('own-wallet retirement resumes a bare mark only through its confirmed block
   await w.journal.put(key, saved);
   w.reopen();
   assert.deepEqual(await w.retire(id), { retired: true });
-  assert.deepEqual((await w.journal.get(key)).closing, { ...saved.closing, proof: OWN_WALLET_PROOF });
+  assert.deepEqual((await w.journal.get(key)).closing, { ...saved.closing, proof: OWN_WALLET_PROOF, forks: FORKS });
   assert.equal((await w.planOf(id)).stage, 'never-included');
   const next = w.purchase();
   await w.submit(next);
@@ -848,9 +849,21 @@ for (const copy of ['call', 'wallet']) {
   });
 }
 
+// Another transfer of the wallet takes the number in the next block, inside the window of the signed CREATE, and one more block follows it.
 async function otherSpend({ w, plan }) {
   w.node.nonce = plan.nonce;
-  return w.node.otherTransfer(w.source, plan);
+  const proof = await w.node.otherTransfer(w.source, plan), shown = w.node.readSpend, { blockHash } = w.node;
+  const at = w.node.head + 1, next = at + 1, { anchorParent: parent, anchor } = proof, [hash] = parent.content.ordered_transactions;
+  w.node.head = next;
+  proof.asOfBlock = at;
+  Object.assign(parent, { number: at, hash: blockHash(at) });
+  Object.assign(parent.content, { number: at, previousHash: blockHash(at - 1) });
+  Object.assign(anchor, { number: next, hash: blockHash(next) });
+  Object.assign(anchor.content, { number: next, previousHash: parent.hash, ordered_transactions: [] });
+  Object.assign(shown({ message: 'getTxByHash', data: { hash } }), { blockNumber: at });
+  Object.assign(shown({ message: 'getTransactionStatus', data: { hash } }), { blockNumber: at, checkedThroughBlock: next, resultCommittedInBlock: next });
+  w.node.readSpend = request => (request?.message === 'getBlockByNumber' ? { [at]: parent, [next]: anchor }[request.data.blockNumber] : shown(request));
+  return proof;
 }
 
 // The chain confirms the last block that can run the signed CREATE, one call saves it as the closing block, and the chain passes its whole window.
@@ -1144,7 +1157,7 @@ test('a second program completes the saved closing window without opening a sign
     return (await Promise.race([message, exit]))[0];
   };
   assert.deepEqual(await reply({ directory: w.directory, journalId: w.journalId, operationId: id, buyerAddress: w.buyer.address,
-    node: { nonce: w.node.nonce, head: w.node.head + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS, searched: true } }), { phase: 'ready' });
+    node: { nonce: w.node.nonce, head: w.node.head + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS, searched: true, reviewed: true } }), { phase: 'ready' });
   assert.deepEqual(await reply('retire'), { retired: true, asked: 0, broadcasts: 0 });
   assert.equal((await w.planOf(id)).stage, 'never-included');
 });
@@ -1477,7 +1490,7 @@ test('retireBlocker refuses when a direct call has no storage address', async t 
   assert.deepEqual(await w.journal.get(key), row);
 });
 
-test('retireSignedCreate checks history for contradictions without reading the account number and enforces early inclusion and delivery checks', async t => {
+test('retireSignedCreate checks history for contradictions, reads the account number and its user once, and enforces early inclusion and delivery checks', async t => {
   // 1. Window before closing: an earlier closing block cannot finish until head passes lastRunBlock.
   {
     const { w, id, intent, record } = await signedStop(t, 'issued');
@@ -1500,9 +1513,9 @@ test('retireSignedCreate checks history for contradictions without reading the a
     assert.equal((await w.journal.get(intent)).stage, 'broadcast-started');
     await passOwnWindow(stopped);
     assert.deepEqual(await w.retire(id), { retired: true });
-    assert.equal(nonceReads, 0);
+    assert.equal(nonceReads, 1);
   }
-  // 3. Check the history page for contradictions without looking up the competing transaction itself.
+  // 3. Check the history page for contradictions, and read the status and body of the transaction that used the number once.
   {
     const stopped = await signedStop(t, 'issued'), { w, id, plan } = stopped;
     const other = await otherSpend(stopped), otherHash = other.anchorParent.content.ordered_transactions[0];
@@ -1521,8 +1534,8 @@ test('retireSignedCreate checks history for contradictions without reading the a
     assert.deepEqual(await w.retire(id), { retired: true });
     assert.equal((await w.planOf(id)).retirement.proof.neverExecuted, true);
     assert.deepEqual(pages, [{ address: plan.owner, type: 'all', start: 0, limit: 10 }]);
-    assert.equal(nonceReads, 0);
-    assert.deepEqual(lookups, []);
+    assert.equal(nonceReads, 1);
+    assert.deepEqual(lookups, ['getTransactionStatus', 'getTxByHash']);
   }
   // 4. early included: a CREATE that is on the chain directs caller to settleRetainedAgreement.
   {
@@ -1668,7 +1681,7 @@ test('a saved key call needs the entire execution window and the matching retain
   const { provedCreateEnd } = await import('../src/wallet/create-end.mjs');
   const { w, id, key, row, plan } = await ownWalletPurchase(t);
   const number = row.referenceBlock + EXECUTION_WINDOW_BLOCKS;
-  const closed = height => ({ ...row, closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', block: { number: height, hash: 'b'.repeat(64) }, proof: OWN_WALLET_PROOF } });
+  const closed = height => ({ ...row, closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', block: { number: height, hash: 'b'.repeat(64) }, proof: OWN_WALLET_PROOF, forks: FORKS } });
   assert.equal(provedCreateEnd(closed(number - 1)), false);
   assert.equal(provedCreateEnd(closed(number)), true);
   await w.journal.put(key, closed(number));
@@ -1684,7 +1697,7 @@ test('a saved key call needs the entire execution window and the matching retain
 test('a saved key call keeps the request hash of its Agreement on every read', async t => {
   const { w, id, key, row, events } = await ownWalletPurchase(t);
   const block = { number: row.referenceBlock + EXECUTION_WINDOW_BLOCKS, hash: 'b'.repeat(64) };
-  const closed = { ...row, closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', block, proof: OWN_WALLET_PROOF } };
+  const closed = { ...row, closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', block, proof: OWN_WALLET_PROOF, forks: FORKS } };
   await w.journal.put(key, closed);
   assert.deepEqual(await w.retire(id), { retired: true });
   const plan = await w.planOf(id);
@@ -1737,7 +1750,7 @@ test('the wallet waits for the signed CREATE’s own result on a saved number ob
 test('the closing proof stays with an identified key call', async () => {
   const { provedCreateEnd } = await import('../src/wallet/create-end.mjs');
   const row = called({ type: 'storageProgram', nonce: 1, reference_block: 5 }, 'c'.repeat(64));
-  row.closing = { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', block: { number: 5 + EXECUTION_WINDOW_BLOCKS, hash: 'b'.repeat(64) }, proof: OWN_WALLET_PROOF };
+  row.closing = { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', block: { number: 5 + EXECUTION_WINDOW_BLOCKS, hash: 'b'.repeat(64) }, proof: OWN_WALLET_PROOF, forks: FORKS };
   assert.equal(provedCreateEnd(row), true);
   for (const change of [{ requestHash: '' }, { requestId: '' }, { requestId: 1 }]) {
     assert.equal(provedCreateEnd({ ...row, ...change }), false);

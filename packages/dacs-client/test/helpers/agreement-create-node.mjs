@@ -1,5 +1,6 @@
 // The scripted node of agreementCreateWorld, also given to the second process of agreement-create-child.mjs.
 import { createHash } from 'node:crypto';
+import { rc35NetworkInfo } from '../../../../test/helpers/rc35-node-answer.mjs';
 
 export const IDENTITY = 'f'.repeat(64), BLOCK_SECONDS = 1_790_000_000;
 const blockHash = number => number === 0 ? IDENTITY : number === 7 ? 'b'.repeat(64) : number.toString(16).padStart(64, '0');
@@ -58,7 +59,8 @@ export function scriptedNode(signer) {
       getTransactionHistory: () => created.filter(tx => tx.content.from === data.address).slice(-10).reverse()
         .map(tx => ({ ...tx, status: node.status, blockNumber: 7 })),
       getLastBlockNumber: () => node.head,
-      getNetworkInfo: () => ({ nodeVersion: node.reviewed && node.version === undefined ? { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false } : { version: node.version ?? '1.0.0-rc.33' },
+      // A test that names a version, or does not choose the reviewed build, keeps the answer of 1.0.0-rc.33 without l2psSettlement.
+      getNetworkInfo: () => (node.reviewed && node.version === undefined ? rc35NetworkInfo({ currentHeight: node.head }) : { nodeVersion: { version: node.version ?? '1.0.0-rc.33' },
         forks: { l2psGate: { activated: true, activationHeight: 0 }, referenceBlockRoom10: { activated: true }, osDenomination: { activationHeight: 0, activated: true, currentHeight: 9 }, signatureDomain: { activationHeight: null, activated: false, currentHeight: 9 } } }),
       searchStoragePrograms: () => (node.indexed ? created : []).filter(({ content }) => content.data[1].programName === data.query).map(({ content }) => ({ storageAddress: content.to, programName: content.data[1].programName })),
       getTransactionStatus: () => (tx ? { state: 'included', blockNumber: 7 } : { state: 'unknown' }),

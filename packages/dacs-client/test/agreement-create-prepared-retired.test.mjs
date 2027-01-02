@@ -307,12 +307,13 @@ test('a signed CREATE that never ran keeps the wallet until its closing block na
     await w.journal.put(key, { ...row, stage: 'failed', failure: { blockNumber: block.number, nonceFence: nonce - 1 }, closing });
     return holdsLane(ended, plan.writer, w.journal, w.source);
   };
-  for (const build of [null, 'unknown', '0.9.8']) assert.equal(await held({ block, build }), true, String(build));
-  assert.equal(await held({ block }), true);
+  const forks = { l2psSettlement: 0, referenceBlockRoom10: true };
+  for (const build of [null, 'unknown', '0.9.8']) assert.equal(await held({ block, build, forks }), true, String(build));
+  assert.equal(await held({ block, forks }), true);
   assert.equal(await held({ block, build: '1.0.0-rc.33' }), true);
   w.node.reviewed = true;
   assert.equal(await held({ block, build: '1.0.0-rc.33' }), true);
-  assert.equal(await held({ block, build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a' }), false);
+  assert.equal(await held({ block, build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks }), false);
 });
 
 test('a prepared request checks the direct call before saving an unfetched outcome', async t => {

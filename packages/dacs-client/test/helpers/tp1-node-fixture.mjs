@@ -21,8 +21,11 @@ export const mnemonicBytes = () => new TextEncoder().encode(entropyToMnemonic(ne
 export const ok = response => ({ result: 200, response, require_reply: false, extra: null });
 /** The scripted node's getNetworkInfo answer, with `forks` over its own fork rows. */
 export function networkInfo({ version, room10, reportedHeight }, forks = {}) {
-  const rows = { osDenomination: { activated: true }, signatureDomain: { activated: false }, ...(room10 === null ? {} : { referenceBlockRoom10: { activated: room10 } }), ...forks };
-  return ok({ forks: Object.fromEntries(Object.entries(rows).map(([name, row]) => [name, { ...row, currentHeight: reportedHeight }])), chainId: 1, nodeVersion: { version } });
+  // The reviewed 1.0.0-rc.35 names its commit and has these forks active from block 0 (test/rig/node-replies-b4f11ef.json).
+  const active = { activated: true, activationHeight: 0 }, reviewed = version === '1.0.0-rc.35';
+  const rows = { osDenomination: { activated: true }, signatureDomain: { activated: false }, ...(room10 === null ? {} : { referenceBlockRoom10: { activated: room10, ...(reviewed && room10 && { activationHeight: 0 }) } }),
+    ...(reviewed && { nonceEnforcement: active, nonceIntegrity: active, l2psSettlement: active, l2psGate: { activated: false, activationHeight: null } }), ...forks };
+  return ok({ forks: Object.fromEntries(Object.entries(rows).map(([name, row]) => [name, { ...row, currentHeight: reportedHeight }])), chainId: 1, nodeVersion: { version, ...(reviewed && { commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false }) } });
 }
 /** One answer of the public testnet node to each of the exact-name search and a block read, recorded once and kept as is. */
 export const recordedReads = JSON.parse(readFileSync(new URL('./tp1-node-recorded-reads.json', import.meta.url), 'utf8'));

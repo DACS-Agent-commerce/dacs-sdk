@@ -179,15 +179,26 @@ test('a payment the wallet replaced itself keeps the lane held when the replacem
   assert.deepEqual([(await second.lane()).failure, transferWrites(second), s.node.broadcasts], [{ blockNumber: LAST_RUN, nonceFence: NUMBER - 1 }, [], []]);
   await assertWalletFree(s, second);
 });
+// What 1.0.0-rc.33 says: it does not name l2psSettlement or l2psGate.
+const olderNetworkInfo = () => {
+  const info = releaseNetworkInfo();
+  delete info.forks.l2psSettlement;
+  delete info.forks.l2psGate;
+  return { ...info, nodeVersion: { version: '1.0.0-rc.33' } };
+};
 const mayBroadcast = (s, lease, tx) => s.one.source.binding({ phase: 'broadcast', address: s.w.wallet.address, leaseId: lease.leaseId, hash: tx.hash });
 for (const upgrade of [true, false]) {
   test(`an older superseded intent with an open lane waits for its own full window when the node ${upgrade ? 'moves to rc.35' : 'stays on rc.33'}`, async t => {
     const s = await overtaken(t), failure = { supersededByHash: OTHER, blockNumber: 5 };
+    s.node.networkInfo = olderNetworkInfo;
     await s.retain(s.p.hash, s.p.content, { stage: 'failed', lane: 'broadcast-accepted', failure });
     const lane = await s.one.lane(), intent = () => s.one.journal.get(intentKey(s.p.hash));
-    const held = async (number, build) => {
+    // The older version also saved its closing block on rc.33, without fork facts.
+    const closingAt = (number, build, forks) => ({ block: { number, hash: sha256Hex(`TEST-block-${number}`) }, build, ...(forks ? { forks } : {}) });
+    await s.one.journal.put(intentKey(s.p.hash), { ...await intent(), closing: closingAt(LAST_RUN, '1.0.0-rc.33') });
+    const held = async (number, build, forks) => {
       const row = await intent();
-      assert.deepEqual(row.closing, { block: { number, hash: sha256Hex(`TEST-block-${number}`) }, build });
+      assert.deepEqual(row.closing, closingAt(number, build, forks));
       assert.deepEqual(row.failure, failure);
       assert.deepEqual(await s.one.lane(), lane);
       await assertOpen(s, s.one, lane);
@@ -204,29 +215,35 @@ for (const upgrade of [true, false]) {
     s.node.fetch = async (url, init) => {
       const { message, data } = JSON.parse(init.body).params[0];
       if (message === 'getBlockByNumber') blocks.add(data.blockNumber);
-      const answer = await fetch(url, init);
-      if (!upgrade || message !== 'getNetworkInfo') return answer;
-      const reply = await answer.json();
-      reply.response.nodeVersion = { version: '1.0.0-rc.35', commit, dirty: false };
-      return Response.json(reply);
+      return fetch(url, init);
     };
+    if (upgrade) s.node.networkInfo = releaseNetworkInfo;
     s.one = await s.open();
     const close = upgrade ? PROVEN : LAST_RUN, build = upgrade ? '1.0.0-rc.35@' + commit : '1.0.0-rc.33';
+    const forks = upgrade ? { l2psSettlement: 0, referenceBlockRoom10: true } : undefined;
     if (upgrade) {
       // The old window is complete. A single read can only renew the intent.
       s.node.head = PROVEN;
       const read = await s.one.source.binding({ phase: 'readback', address: s.w.wallet.address, hash: s.p.hash });
       assert.equal(read.disposition, 'pending');
-      await held(close, build);
+      await held(close, build, forks);
       await s.one.close();
       s.one = await s.open();
     }
     s.node.head = close + 15;
     await s.one.verify(s.earlier);
-    await held(close, build);
+    await held(close, build, forks);
     blocks.clear();
     s.node.head++;
     await s.one.verify(s.earlier);
+    if (!upgrade) {
+      // rc.33 proves no end, however many blocks follow.
+      await held(close, build);
+      s.node.head += 100;
+      await s.one.verify(s.earlier);
+      await held(close, build);
+      return;
+    }
     for (let n = s.p.content.reference_block; n <= s.node.head; n++) assert.ok(blocks.has(n), `missing block ${n}`);
     await assertEndedOnce(s, s.one, { blockNumber: close, nonceFence: NUMBER - 1 });
     assert.deepEqual(await s.one.lane(), await intent());
@@ -721,7 +738,7 @@ test('a failed payment signed before activation ends after restart only with a p
       w.wallet.signHex, signatureDomainPrefix(rig.signatureChainId));
     const block = { number: height - 1, hash: 'a'.repeat(64) };
     const closed = { ...row, stage: 'failed', failure: { supersededByHash: consumer.hash, blockNumber: height },
-      closing: { build: '1.0.0-rc.33', block, failure: { blockNumber: block.number, blockHash: block.hash, nonceFence: 1, usedByFailure: false } } };
+      closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block, failure: { blockNumber: block.number, blockHash: block.hash, nonceFence: 1, usedByFailure: false } } };
     await w.durable.put(intentKey(original.hash), closed);
     await w.durable.put(nativeWalletLaneKey(w.native.source.pins, w.wallet.address), closed);
     w.node.answer(original.hash, { observation: { status: 'unavailable' } });

@@ -32,7 +32,7 @@ async function preparePayment(t, options) {
     return w;
   };
   const p = await w.issue('TEST-reply', { createNonce: 1, deadline: NOW + 1_800_000 });
-  const chain = createReferenceBlockNode({ address: w.wallet.address, signHex: w.wallet.signHex, notFoundMode: '404' });
+  const chain = createReferenceBlockNode({ address: w.wallet.address, signHex: w.wallet.signHex, notFoundMode: '404', reviewed: true });
   chain.number = 1;
   const request = await signPayment(w, p, { change: { reference_block: 100 } });
   return { w, p, chain, request };
@@ -68,7 +68,7 @@ async function issued(t, stage, options = {}, before = async () => {}) {
   const records = await createEffectHistory({ journal: w.durable }).readLane({ lane });
   assert.equal(records.at(-1).state, stage === 'broadcast-started' ? 'dispatch-unknown' : 'dispatch-acknowledged');
   const scope = { operationId: records.at(-1).operationId, lane, hash };
-  return { w, p, request, chain, rows, scope, intent, read: () => w.native.source.binding({ phase: 'readback', address, hash }),
+  return { w, p, request, chain, rows, scope, intent, relay, read: () => w.native.source.binding({ phase: 'readback', address, hash }),
     cancel: () => w.service.cancel({ accountId: w.accountId, operationId: p.operationId }) };
 }
 
@@ -239,7 +239,7 @@ test('a permanently dropped payment waits through restart and every window block
   await held();
   for (const row of await rows()) {
     assert.equal(row.closing.block.number, 111);
-    assert.equal(row.closing.build, '1.0.0-rc.33');
+    assert.equal(row.closing.build, '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a');
   }
   await w.restart();
   chain.later(15);
@@ -307,13 +307,13 @@ async function dropAcrossBuilds(world) {
   return node;
 }
 
-async function endedByDrop(t) {
-  const world = await issued(t, 'broadcast-answered'), { w, p, chain, rows } = world, node = await dropAcrossBuilds(world);
+async function endedByDrop(t, options) {
+  const world = await issued(t, 'broadcast-answered', options), { w, p, chain, rows } = world, node = await dropAcrossBuilds(world);
   chain.later(11);
   assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
   chain.later(16);
   assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
-  assert.ok((await rows()).every(row => row.stage === 'failed' && row.closing.build === '1.0.0-rc.33'));
+  assert.ok((await rows()).every(row => row.stage === 'failed' && row.closing.build === '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a'));
   return { ...world, node };
 }
 
@@ -321,7 +321,7 @@ test('a node change inside the closing window frees no payment, and the new node
   const world = await issued(t, 'broadcast-answered'), { w, p, chain, rows, cancel, request } = world;
   const blocks = reportDrop(world), { reply } = chain, commit = '6efbaae1d337adc89009955b59585dc25bee568a';
   const info = await chain.handle({ method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] });
-  let nodeVersion = info.response.nodeVersion;
+  let nodeVersion = { version: '1.0.0-rc.33' };
   chain.reply = (message, data) => message === 'getNetworkInfo' ? { ...info, response: { ...info.response, nodeVersion } } : reply(message, data);
   const held = async (number, build) => {
     assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
@@ -407,6 +407,31 @@ test('a repeated drop after proof cannot cancel against a conflicting answer for
   assert.deepEqual(lookups, [request.hash]);
   assert.equal(w.history(p).filter(event => event.type === 'cancelled').length, 1);
   assert.equal(w.sends(), 0);
+});
+
+test('after the saved end only a drop without a block leaves the payment cancellable, and nothing is signed or sent', async t => {
+  const wallet = createEphemeralWallet();
+  let signs = 0;
+  const { w, p, request, chain, rows, cancel, relay } = await endedByDrop(t, { ownRpc: false, buyerWallet: { ...wallet, signHex(message) { signs++; return wallet.signHex(message); } } });
+  const saved = await rows(), { reply } = chain;
+  const counts = () => ({ signs, confirms: relay.confirms.length + chain.confirms.length, broadcasts: relay.broadcasts.length + chain.broadcasts.length, transfers: w.sends() });
+  const before = counts();
+  assert.deepEqual([before.confirms, before.broadcasts, before.transfers], [1, 1, 0]);
+  let status;
+  chain.reply = (message, data) => message === 'getTransactionStatus' && data.hash === request.hash ? { extra: null, require_reply: false, ...status } : reply(message, data);
+  for (const answer of [{ state: 'dropped', blockNumber: 108 }, { state: 'dropped', blockNumber: null }, { state: 'included', blockNumber: 108 },
+    { state: 'failed', blockNumber: 108 }, { state: 'pending' }, { state: 'TEST-other' }, null]) {
+    status = { result: 200, response: answer };
+    assert.notEqual((await w.recheck(p).catch(({ code }) => ({ verification: { outcome: code } }))).verification.outcome, 'never_executed', JSON.stringify(answer));
+    assert.notEqual((await cancel().catch(({ code }) => ({ refused: code }))).cancelled, true, JSON.stringify(answer));
+    assert.equal(w.operation(p).status, 'payment_uncertain', JSON.stringify(answer));
+    assert.deepEqual(await rows(), saved, JSON.stringify(answer));
+  }
+  assert.deepEqual(counts(), before);
+  status = { result: 200, response: { state: 'dropped' } };
+  assert.equal((await cancel()).cancelled, true);
+  assert.equal(w.history(p).filter(event => event.type === 'cancelled').length, 1);
+  assert.deepEqual(counts(), before);
 });
 
 test('a proof saved only on the intent still reaches the lane after a build change with the drop repeated', async t => {
@@ -500,7 +525,7 @@ test('a five-member drop carried through the whole never-executed proof holds at
   await held();
   for (const row of await rows()) {
     assert.equal(row.closing.block.number, 111);
-    assert.equal(row.closing.build, '1.0.0-rc.33');
+    assert.equal(row.closing.build, '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a');
   }
   await w.restart();
   chain.later(15);
@@ -1185,7 +1210,7 @@ for (const [kind, stage, end] of [['a withheld', 'broadcast-started', 'dispatch-
     const dispatch = 'p' + (references.length + 1);
     await w.recordPasses(transaction, [...passes, [dispatch, 'signed'], [dispatch, 'dispatch-started'], ...(end ? [[dispatch, end]] : [])]);
     const close = async number => {
-      const closing = { stage, build: '1.0.0-rc.33', block: { number, hash: 'e'.repeat(64) } };
+      const closing = { stage, build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { number, hash: 'e'.repeat(64) } };
       const row = { ...other, closing, failure: { blockNumber: number, nonceFence: other.nonce - 1 } };
       await w.durable.put(intentKey(other), row);
       await w.durable.put(paymentLane(w), row);
@@ -1215,7 +1240,7 @@ test('a completed closing and its withheld dispatch passes confirm the remaining
   const { w, p, own, other } = await paymentPair(t);
   const block = { number: 100, hash: 'e'.repeat(64) };
   const failure = { blockNumber: block.number, nonceFence: other.nonce - 1 };
-  const closed = { ...other, closing: { build: '1.0.0-rc.33', block }, failure };
+  const closed = { ...other, closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block }, failure };
   const hold = async row => {
     await w.durable.put(intentKey(other), row);
     await assert.rejects(w.recheck(p), waitsForRecords(own, other));
@@ -1224,7 +1249,7 @@ test('a completed closing and its withheld dispatch passes confirm the remaining
   await hold(closed);
   await w.recordPasses(other.signedTransaction, withheld);
   await hold({ ...closed, closing: { block: null } });
-  await hold({ ...closed, closing: { build: '1.0.0-rc.33', block: { ...block, hash: '' } } });
+  await hold({ ...closed, closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { ...block, hash: '' } } });
   await hold({ ...closed, failure: other.failure });
   await hold({ ...closed, failure: { ...failure, blockNumber: block.number + 1 } });
   await hold({ ...closed, failure: { ...failure, nonceFence: other.nonce } });
@@ -1379,14 +1404,15 @@ for (const repair of [false, true]) {
 
 for (const included of [false, true]) {
   test(`a rule that becomes active after a payment was sent refuses that connection, and the payment is ${included ? 'read as paid' : 'closed by its proof'} over a new one`, async t => {
-    const rig = await makeRigFixture(t, { rpc: 'https://127.0.0.1:53570', genesisHash: IDENTITY, reportedVersion: '1.0.0-rc.33' });
+    const rig = await makeRigFixture(t, { rpc: 'https://127.0.0.1:53570', genesisHash: IDENTITY, reportedVersion: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a' });
     await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async profile => {
       const { w, p, request, chain } = await preparePayment(t, { profile, pinVersion: profile.record.pinVersion });
       const { hash, tx, address } = request, lane = paymentLane(w), intent = intentKey(request);
       tx.signature.data = w.wallet.signHex(`demos-tx:v1:${profile.signatureChainId}:${hash}`);
       const { commit, dirty, endpoint } = profile.deployment.payload, activationHeight = 118;
       const rule = (height, activated = true) => ({ activationHeight: height, activated, currentHeight: chain.head });
-      const info = () => ({ chainId: profile.signatureChainId, nodeVersion: { version: '1.0.0-rc.33', commit, dirty }, forks: {
+      const info = () => ({ chainId: profile.signatureChainId, nodeVersion: { version: '1.0.0-rc.35', commit, dirty }, forks: {
+        l2psSettlement: rule(0),
         osDenomination: rule(0), nonceEnforcement: rule(0), nonceIntegrity: rule(0), referenceBlockRoom10: rule(0),
         signatureDomain: rule(profile.signatureDomainActivationHeight), laterRule: rule(activationHeight, chain.head >= activationHeight) } });
       const connect = connectionId => {
@@ -1584,7 +1610,7 @@ for (const [intentStage, laneStage, cut] of [
           closing: { block: null, stage: laneStage } };
         if (cut === 'closing block') await w.durable.put(lane, marked);
         const closing = cut === 'closing mark' ? marked.closing
-          : { block: { number: 111, hash: chain.blockHash(111) }, stage: laneStage, build: '1.0.0-rc.33' };
+          : { block: { number: 111, hash: chain.blockHash(111) }, stage: laneStage, build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true } };
         await w.durable.put(intent, { ...marked, closing });
       }
       await w.restart();

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import './helpers/wire-client-fixture.mjs';
-import { releaseNetworkInfo } from './helpers/network-info.mjs';
+import { networkInfoBeforeNonceFork, releaseNetworkInfo } from './helpers/network-info.mjs';
 import { createEphemeralWallet } from './fixtures/wallet.mjs';
 import { createReferenceBlockNode } from '../../../test/helpers/reference-block-node.mjs';
 import { passiveNativeWorld } from './helpers/passive-native-world.mjs';
@@ -23,9 +23,12 @@ const status = response => ({ result: 200, response, require_reply: false, extra
 const row = value => [value?.stage, value?.closing?.block?.number, value?.failure];
 const complete = at => ['failed', at, { blockNumber: at, nonceFence: 1 }];
 
+// Confirmed blocks can be reused on one connection. Each case has its own chain, so each has its own connection.
+let connections = 0;
+
 async function purchase(t, { twice = true, send = true, spend = true, reviewed = true, buyerWallet } = {}) {
   const w = await retainedLaneWorld(t, standIns, { fileBacked: true, pinVersion: BOUND_PIN_VERSION, buyerWallet });
-  const connection = 'TEST-answers';
+  const connection = `TEST-answers-${++connections}`;
   w.native.context.connectionId = connection;
   const p = await w.issue('TEST-payment', { createNonce: 1, deadline: NOW + 1_800_000 });
   const chain = createReferenceBlockNode({ reviewed, address: w.wallet.address, signHex: w.wallet.signHex, notFoundMode: '404' });
@@ -53,8 +56,9 @@ async function purchase(t, { twice = true, send = true, spend = true, reviewed =
     assert.deepEqual(relay.confirms, other ? [other.hash, own.hash] : [own.hash]);
     assert.deepEqual(relay.broadcasts, send ? [own.hash] : []);
   } finally { await relay.transport.close(); }
+  let spent;
   if (spend) {
-    chain.spend();
+    spent = chain.spend();
     w.chainNonce = 2;
   }
   const reads = [];
@@ -108,11 +112,11 @@ async function purchase(t, { twice = true, send = true, spend = true, reviewed =
     assert.deepEqual(await record('same number', 'unresolved_payment'), saved);
     assert.deepEqual(w.history(p).filter(e => ['payment_handoff', 'cancelled'].includes(e.type)).map(e => e.type), ['payment_handoff']);
   }
-  return { w, p, own, other, chain, reads, before, rows, record, check, restart, refused, operation };
+  return { w, p, own, other, spent, chain, reads, before, rows, record, check, restart, refused, operation };
 }
 
 test('one signature starts at 111 and ends at 127 without another hash lookup', async t => {
-  const { own, reads, check, before } = await purchase(t, { twice: false });
+  const { own, spent, reads, check, before } = await purchase(t, { twice: false });
   assert.deepEqual(await check(110, waiting), before);
   const started = await check(111, waiting);
   assert.deepEqual(row(started.reported), ['broadcast-answered', 111, undefined]);
@@ -121,7 +125,8 @@ test('one signature starts at 111 and ends at 127 without another hash lookup', 
   const finished = await check(127, ended);
   assert.deepEqual(row(finished.reported), complete(111));
   assert.deepEqual(finished.lane, finished.reported);
-  assert.deepEqual([...new Set(reads.map(([, hash]) => hash))], [own.hash]);
+  // Besides its own hash, only the transaction that used the account number is looked up.
+  assert.deepEqual([...new Set(reads.map(([, hash]) => hash))], [own.hash, spent]);
 });
 
 for (const mode of ['uninterrupted', 'restart before answer', 'restart during other proof', 'long silence', 'refusals across restart']) {
@@ -287,9 +292,14 @@ async function temporaryFailure(t, send) {
   const signatures = signer.mock.callCount();
   assert.equal((await rows()).reported?.stage, send ? 'broadcast-answered' : undefined);
   chain.record(own.tx, 'failed', failedAt);
+  // The failed payment uses its number. A new branch without the payment takes that back.
+  w.chainNonce = chain.number = own.tx.content.nonce;
   let saved;
   for (const height of [111, 112, 127, 128]) {
-    if (height === 112) chain.reorg(failedAt - 1);
+    if (height === 112) {
+      chain.reorg(failedAt - 1);
+      w.chainNonce = chain.number = own.tx.content.nonce - 1;
+    }
     chain.later(height - chain.head);
     const result = await w.native.source.binding({ phase: 'readback', address: own.address, hash: own.hash, ...fence });
     const current = await record('direct', [result.disposition, result.resolved, result.neverExecuted]);
@@ -297,11 +307,12 @@ async function temporaryFailure(t, send) {
       assert.equal(result.resolved, true);
       assert.equal(current.reported.stage, 'failed');
       assert.deepEqual(current.reported.closing.block, { number: failedAt, hash: chain.blockHash(failedAt) });
-      assert.deepEqual(current.reported.failure, { blockNumber: failedAt, blockHash: chain.blockHash(failedAt), nonceFence: 1, usedByFailure: false });
+      assert.deepEqual(current.reported.failure, { blockNumber: failedAt, blockHash: chain.blockHash(failedAt), nonceFence: 1, usedByFailure: true });
       saved = current;
     }
     assert.equal(result.hash, own.hash);
-    assert.equal(result.disposition, 'failed');
+    // The saved failure stays held while the node no longer names its block.
+    assert.deepEqual([result.disposition, result.resolved], height === 111 ? ['failed', true] : ['pending', undefined]);
     assert.equal(result.noResend, true);
     assert.deepEqual(current, saved);
     assert.deepEqual(await check(height, height === 111 ? 'execution_failed' : waiting), saved);
@@ -324,7 +335,11 @@ for (const form of ['bare', 'full', 'full with matching record']) {
       const blockNumber = 105;
       // Only a recorded failure supplies a body and a listing. The other
       // responses are status-only claims about bytes the relay never sent.
-      if (listed) chain.record(own.tx, 'failed', blockNumber);
+      if (listed) {
+        chain.record(own.tx, 'failed', blockNumber);
+        // The failed payment uses its number.
+        w.chainNonce = chain.number = own.tx.content.nonce;
+      }
       let failing = true;
       chain.reply = (message, data) => {
         if (listed || !failing || message !== 'getTransactionStatus' || data.hash !== own.hash) return;
@@ -396,10 +411,9 @@ async function unbroadcast(t, usedByFailure = false) {
     assert.equal(w.sends(), 0);
     assert.deepEqual(chain.broadcasts, []);
   };
-  if (usedByFailure) {
-    chain.reply = message => message === 'getNetworkInfo' ? status(releaseNetworkInfo()) : undefined;
-    w.chainNonce = chain.number = own.tx.content.nonce;
-  }
+  // Without `usedByFailure` the same node has its number fork inactive, so a failed payment leaves its number free.
+  chain.reply = message => message === 'getNetworkInfo' ? status(usedByFailure ? releaseNetworkInfo() : networkInfoBeforeNonceFork()) : undefined;
+  if (usedByFailure) w.chainNonce = chain.number = own.tx.content.nonce;
   chain.later(111 - chain.head);
   const read = (proof = fence) => w.native.source.binding({
     phase: 'readback', address: own.address, hash: own.hash, ...proof,
@@ -432,7 +446,7 @@ test('unbroadcast proof: a bare failure never starts or completes a closing wind
 
 for (const [when, usedByFailure] of [
   ['before readback', false], ['after saving the end', false],
-  ['none', true], ['after saving the end', true],
+  ['none', true], ['before readback', true], ['after saving the end', true],
 ]) {
   const rule = usedByFailure ? 'failure uses number, ' : '';
   test('unbroadcast proof: ' + rule + 'restart ' + when + ', cancel once and pay the next purchase', async t => {

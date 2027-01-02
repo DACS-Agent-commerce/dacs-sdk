@@ -113,7 +113,7 @@ for (const used of [true, false]) {
       w.wallet.requests, w.node.broadcasts];
     return { w, chain, first, second, settle, state };
   };
-  const freed = ['failed', 'failed', 1, 1, 2, 1], held = ['broadcast-started', 'authorization-issued', 0, 0, 2, 1];
+  const freed = ['failed', 'failed', 1, 1, 2, 1];
 
   test(`a failed CREATE ${kind} is released once beside an earlier ended CREATE, also after a restart`, async t => {
     const { w, first, second, settle, state } = await open(t);
@@ -130,18 +130,13 @@ for (const used of [true, false]) {
     assert.deepEqual([w.wallet.requests, w.node.broadcasts], [3, 2]);
   });
 
-  test(`a failed CREATE ${kind} stays held beside an earlier ended CREATE while one answer about that end is unclear`, async t => {
+  test(`a failed CREATE ${kind} is released once beside an earlier ended CREATE while the answers about that saved end are unclear`, async t => {
     const { w, chain, first, second, settle, state } = await open(t), { hash, content } = first.signed;
-    for (const answer of [
-      ({ message, data }) => (message === 'getTransactionStatus' && data.hash === hash ? { state: 'unknown' } : undefined),
-      ({ message, data }) => (message === 'getBlockByNumber' && data.blockNumber === content.reference_block + 3 ? {} : undefined),
-    ]) {
-      chain.answer = answer;
-      await settle();
-      assert.deepEqual(await state(), held);
-      w.reopen();
-    }
-    chain.answer = undefined;
+    // The end was proven and saved with both fork facts. An answer that is only unclear does not contradict it.
+    assert.deepEqual((await w.journal.get('devnet/native-transfer/' + hash)).closing.forks, { l2psSettlement: 0, referenceBlockRoom10: true });
+    chain.answer = ({ message, data }) => (message === 'getTransactionStatus' && data.hash === hash ? { state: 'unknown' }
+      : message === 'getBlockByNumber' && data.blockNumber === content.reference_block + 3 ? {} : undefined);
+    w.reopen();
     await settle();
     assert.deepEqual(await state(), freed);
     await w.recheck(second.id);

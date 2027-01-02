@@ -7,7 +7,7 @@ import { FATE_UNPROVEN, proveNeverExecuted } from '@kynesyslabs/dacs/substrate';
 const version = '1.0.0-rc.35';
 const clean = { version, commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false };
 const active = (activationHeight = 0) => ({ activated: true, activationHeight });
-const gate = { l2psGate: active(89) };
+const gate = { l2psSettlement: active(88) };
 const hash = 'a1'.repeat(32), other = 'b2'.repeat(32), address = '0x' + 'c'.repeat(64);
 const blockHash = n => n.toString(16).padStart(64, '0');
 const ok = response => ({ result: 200, response, extra: null, require_reply: false });
@@ -61,20 +61,20 @@ for (const [label, nodeVersion] of Object.entries({
 })) {
   test('held build ' + label, () => trial({ nodeVersion }).run(true));
   test('held final build ' + label, () => trial({ endVersion: nodeVersion }).run(true));
-  test('held without hash on ' + label, () => trial({ bare: true, first: { l2psGate: active() }, nodeVersion }).run(true));
+  test('held without hash on ' + label, () => trial({ bare: true, first: { l2psSettlement: active() }, nodeVersion }).run(true));
 }
 for (const [label, first] of Object.entries({
   missing: {}, off: { l2psSettlement: { activated: false }, l2psGate: { activated: false } },
-  invalid: { l2psGate: active('0') }, negative: { l2psSettlement: active(-1) },
-  partial: { l2psSettlement: { activated: true } }, fractional: { l2psGate: active(1.5) },
+  invalid: { l2psSettlement: active('0') }, negative: { l2psSettlement: active(-1) },
+  partial: { l2psSettlement: { activated: true } }, fractional: { l2psSettlement: active(1.5) },
   late: { l2psSettlement: active(90) },
 })) test('held fork ' + label, () => trial({ first }).run(true));
-test('same fork changed height', () => trial({ last: { l2psGate: active(88) } }).run(true));
-test('cannot switch forks', () => trial({ last: { l2psSettlement: active(89) } }).run(true));
+test('same fork changed height', () => trial({ last: { l2psSettlement: active(87) } }).run(true));
+test('cannot switch forks', () => trial({ last: { l2psGate: active(88) } }).run(true));
 test('only settlement active', () => trial({ first: { l2psSettlement: active(88) } }).run(false));
 test('no signed hash still needs a fork', () => trial({ bare: true, first: {} }).run(true));
-test('no hash and stable unused number', () => trial({ bare: true, first: { l2psGate: active() } }).run(false));
-test('no hash cannot use the consumer exception', () => trial({ bare: true, first: { l2psGate: active() }, number: 5, rows: [tx] }).run(true));
+test('no hash and stable unused number', () => trial({ bare: true, first: { l2psSettlement: active() } }).run(false));
+test('no hash cannot use the consumer exception', () => trial({ bare: true, first: { l2psSettlement: active() }, number: 5, rows: [tx] }).run(true));
 
 for (const [label, options] of Object.entries({
   unknown: { number: 5 }, unreadable: { number: null }, missingPage: { number: 6, rows: null },
@@ -94,7 +94,7 @@ for (const [label, options] of Object.entries({
   newer: { rows: Array.from({ length: 10 }, (_, i) => ({ ...tx, hash: blockHash(i), content: { ...tx.content, nonce: i + 6 } })) },
   named: { number: 5, rows: [tx] },
   later: { head: 130, number: 7, rows: [{ ...tx, blockNumber: 122 }], body: { ...tx, blockNumber: 122 } },
-})) test('gate alone allows a complete proof ' + label, async () => {
+})) test('settlement alone allows a complete proof ' + label, async () => {
   const t = trial(options);
   await t.run(false);
   assert.ok(t.calls.indexOf('getAddressNonce') > t.calls.indexOf('getBlockByNumber'));

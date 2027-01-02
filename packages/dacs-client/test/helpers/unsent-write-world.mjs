@@ -15,7 +15,7 @@ const sha = value => createHash('sha256').update(value).digest('hex');
 export async function unsentWriteWorld(t, { chain: options = {}, transport = {}, open: opening = {} } = {}) {
   const w = nativeWorld(t, { bound: await bindFixture(), agreement: true });
   const signHex = text => `0x${w.signedTransfer(1, '1', () => text).signature.data}`;
-  const chain = createReferenceBlockNode({ head: 100, notFoundMode: '404', address: w.address, signHex, ...options });
+  const chain = createReferenceBlockNode({ reviewed: true, head: 100, notFoundMode: '404', address: w.address, signHex, ...options });
   chain.onBroadcast = () => 'held';
   chain.reply = (message, data) => (message === 'getBlockByNumber' && data.blockNumber === 0
     ? { result: 200, response: { number: 0, status: 'confirmed', hash: IDENTITY, content: { ordered_transactions: [] } }, require_reply: false, extra: null } : undefined);

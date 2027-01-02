@@ -166,11 +166,12 @@ for (const missing of [[], ['contentJson'], ['contentJson', 'nonce'], ['contentJ
 });
 
 const BUILD = '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a';
+const FORKS = { l2psSettlement: 0, referenceBlockRoom10: true };
 
 test('a failed CREATE that used its number keeps the node build of that reading', async t => {
   const { w, id, intent } = await failedOrder(t);
   await w.recheck(id);
-  assert.deepEqual((await w.journal.get(intent)).closing, { build: BUILD, block: null });
+  assert.deepEqual((await w.journal.get(intent)).closing, { build: BUILD, block: null, forks: FORKS });
   assert.equal(w.events(id, event).length, 1);
 });
 
@@ -195,9 +196,9 @@ for (const [kept, settles] of [['no end', true], ['the same end', true], ['an en
     w.onPut = undefined;
     assert.ok(image);
     w.reopen(image);
-    const decided = await w.journal.get(intent), { block } = decided.closing, end = { build: BUILD, block, proof: { numberUsedBy: null, sameLogicalAddress: false } };
+    const decided = await w.journal.get(intent), { block } = decided.closing, end = { build: BUILD, block, proof: { numberUsedBy: null, sameLogicalAddress: false }, forks: FORKS };
     assert.deepEqual([decided.stage, await w.journal.get(key)], ['failed', call]);
-    const saved = { 'the same end': end, 'an end without a build': { block, proof: end.proof }, 'an end on another build': { ...end, build: '0.9.8' } }[kept];
+    const saved = { 'the same end': end, 'an end without a build': { block, proof: end.proof, forks: FORKS }, 'an end on another build': { ...end, build: '0.9.8' } }[kept];
     if (saved) await w.journal.put(key, { ...call, closing: saved });
     await w.recheck(id);
     const row = await w.journal.get(key);
@@ -323,7 +324,7 @@ function otherKeyRow(tx) {
   const contentJson = JSON.stringify(content);
   return { stage: 'key-called', requestId: 'earlier', requestHash: '2'.repeat(64), nonce: content.nonce,
     contentJson, hash: sha256Hex(contentJson), referenceBlock: 3,
-    closing: { build: BUILD, block: { number: 18, hash: 'c'.repeat(64) }, proof: { numberUsedBy: null, sameLogicalAddress: false } } };
+    closing: { build: BUILD, block: { number: 18, hash: 'c'.repeat(64) }, proof: { numberUsedBy: null, sameLogicalAddress: false }, forks: FORKS } };
 }
 
 test('a retired key call leaves its number available for failure proof and the next purchase', async t => {
@@ -744,7 +745,7 @@ test('endedCall and createNonceRefusal accept a key-called row without contentJs
   const intent = {
     stage: 'failed', hash, nonce, networkBinding: pins, signedTransaction,
     failure: { blockNumber: 12, blockHash, nonceFence: nonce - 1, usedByFailure: true },
-    closing: { block: null },
+    closing: { block: null, forks: FORKS },
   };
   assert.equal(provedCreateEnd(intent, pins), true);
   const legacy = { stage: 'key-called', requestId: 'r1', requestHash: 'c'.repeat(64), hash, nonce, referenceBlock: 10 };
