@@ -10,22 +10,29 @@ import { createPassiveListingReader } from '../../packages/dacs-seller/src/devne
 import { createTestnetAdmission } from '../../packages/dacs-seller/src/cli/testnet-admission.mjs';
 import { ENROLLMENT_HEIGHT } from '../../packages/dacs-seller/test/helpers/cli-start-world.mjs';
 import { entryFor } from '../../packages/dacs-seller/test/helpers/enrollment-signing.mjs';
+import { rc35NetworkInfo, rc35UnknownStatus, rc35UnknownTransaction } from '../helpers/rc35-node-answer.mjs';
 import { createEarlyChain, EARLY_ENROLLMENT } from './early-chain.mjs';
 import { enrollmentAnswer } from './own-network-world.mjs';
 import { createProvenChain } from './proven-chain.mjs';
 
-export async function paidNetwork(t, { commitResults = false, early = false, sellerDomains = [] } = {}) {
+/**
+ * `deployment` (asked-line-deployment.mjs `windowDeployment(t)`, imported before the seller's modules) makes this node the reviewed build
+ * 1.0.0-rc.35: its version, its forks and its answers for an unknown hash, at that deployment's endpoint and with its evidence. A two-sided
+ * buyer pays only on such a node. Without it the node stays the recorded older build.
+ */
+export async function paidNetwork(t, { commitResults = false, early = false, sellerDomains = [], deployment = null } = {}) {
+  const endpoint = deployment?.endpoint ?? ENDPOINT;
   const enrollmentHeight = early ? EARLY_ENROLLMENT.height : ENROLLMENT_HEIGHT;
   const enrolled = claim => entryFor(claim, 'registry row 41 at block ' + enrollmentHeight);
   t.mock.method(Date, 'now', () => T0);
   let publishedSeller;
-  const evidence = { railAuthority: railSteward().railAuthority(), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: Date.now } }) };
+  const evidence = { railAuthority: railSteward().railAuthority(), readDeploymentEvidence: deployment?.readDeploymentEvidence ?? shippedEvidenceReader({ endpoint, clock: { now: Date.now } }) };
   const network = {
     ...(early && { entryFor: enrolled }),
     // The node's registry while `claim` is asked for.
     registry: claim => [enrolled(claim)],
-    endpoint: ENDPOINT, policyOrigin: 'https://shop.example.com', evidence,
-    config: { receiptFeeCeilings: { payFeeCeilingOs: '18000000000', anchorFeeCeilingOs: '18000000000' } },
+    endpoint, policyOrigin: 'https://shop.example.com', evidence,
+    config: { ...(deployment && { rpcUrl: endpoint }), receiptFeeCeilings: { payFeeCeilingOs: '18000000000', anchorFeeCeilingOs: '18000000000' } },
     install(node) {
       const blockClock = () => Math.floor(Date.now() / 1000);
       const chain = early ? createEarlyChain(blockClock) : createProvenChain({ commitResults, blockClock });
@@ -77,6 +84,11 @@ export async function paidNetwork(t, { commitResults = false, early = false, sel
           if (early || answer.result !== 200) return Response.json(answer, { status: answer.result });
         }
         if (message === 'getChainIdentity') return new Response('', { status: 404 });
+        if (deployment && message === 'getNetworkInfo') return Response.json(ok(rc35NetworkInfo({ currentHeight: chain.head })));
+        if (deployment && data?.hash && !chain.hasTx(data.hash)) {
+          if (message === 'getTransactionStatus') return Response.json(rc35UnknownStatus(chain.head));
+          if (message === 'getTxByHash') return Response.json(rc35UnknownTransaction(chain.head));
+        }
         // Replay counts head reads and runs afterHeadRead. Its head follows the chain.
         if (message === 'getLastBlockNumber') return;
         const height = data?.blockNumber;
@@ -151,14 +163,15 @@ export async function paidNetwork(t, { commitResults = false, early = false, sel
     },
     // The setup used in own-network-world, with the CLI node's identity.
     capabilities(result, published, node) {
-      return { ...result, publishSignedCreates: true, async afterFinalize(hook) {
+      // That deployment's evidence has no expiry, so the order period is the one of cli-start-purchase-world.mjs.
+      return { ...result, ...(deployment && { newOrdersUntil: T0 + 7 * 86_400_000 }), publishSignedCreates: true, async afterFinalize(hook) {
         const members = await result.afterFinalize(hook);
-        const reader = createPassiveListingReader({ endpoint: ENDPOINT, fetchImpl: node.fetch });
+        const reader = createPassiveListingReader({ endpoint, fetchImpl: node.fetch });
         hook.lease.register(() => reader.close());
         const { logicalAddress, listing, reference, signedProjection } = published;
         return { ...members, sessionAdmission: createTestnetAdmission({ sessionAdmission: members.sessionAdmission,
           chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, observeIdentity: hook.observeIdentity, reader,
-          logicalAddress, listing, reference, signedProjection, endpoint: ENDPOINT, stdout: { write: (_line, done) => done() }, now: Date.now }) };
+          logicalAddress, listing, reference, signedProjection, endpoint, stdout: { write: (_line, done) => done() }, now: Date.now }) };
       } };
     },
   };

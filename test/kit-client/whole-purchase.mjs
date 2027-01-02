@@ -30,6 +30,8 @@ const signedVet = process.argv[3] === 'signed-vet';
 const pendingResult = process.argv[3] === 'pending-payment-result';
 
 if (mode === 'counterparty') register('./whole-purchase-mode.mjs', import.meta.url);
+// A two-sided buyer pays only on the reviewed node build. Its deployment is loaded before the seller's modules.
+const { windowDeployment } = mode === 'counterparty' ? await import('../../packages/dacs-seller/test/helpers/asked-line-deployment.mjs') : {};
 // Use the private transport of testnet-buy-network-purchase with the TP-1 fixture node.
 // With network supplied no directory is registered for the revocation stub.
 // The factory observers forward to the real seller and record its start.
@@ -210,7 +212,8 @@ async function purchase(t) {
   const world = await step('seller start', async () => {
     assert.equal(KIT_TP1_VET_MODE, mode === 'counterparty' ? mode : 'tp1-g3-orchestrator');
     // The complete two-sided purchase needs final records, so its simulated blocks commit their results.
-    const network = await paidNetwork(t, { early, commitResults: signedVet || pendingResult || (twoSided && process.argv[3] === undefined), sellerDomains: links?.domains });
+    const network = await paidNetwork(t, { early, commitResults: signedVet || pendingResult || (twoSided && process.argv[3] === undefined), sellerDomains: links?.domains,
+      deployment: windowDeployment?.(t) });
     if (links && twoSided) network.config.ownCredentials = links.chosen;
     if (twoSided) Object.assign(network.config, simulatedClockBounds);
     if (dated) network.domainProof = (await import('./dated-domain.mjs')).domainProof;
