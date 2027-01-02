@@ -73,7 +73,7 @@ export function losingNode(world, { next = 'forgotten', notFound = NOT_FOUND.sea
   const visible = (hash) => node.applied.has(hash) && !control.hidden.has(hash);
   node.reply = async (row) => {
     const call = row.body?.params?.[0];
-    if (call?.message === 'getNetworkInfo' && node.version === '1.0.0-rc.33') {
+    if (call?.message === 'getNetworkInfo' && node.version === '1.0.0-rc.35') {
       return jsonResponse(networkInfo(node, { nonceEnforcement: { activated: true, activationHeight: 0 } }));
     }
     if (call?.extra === 'broadcastTx') {
@@ -98,7 +98,7 @@ export function losingNode(world, { next = 'forgotten', notFound = NOT_FOUND.sea
     if (hash === undefined || visible(hash) || (hash !== unsent && !node.broadcasts.some((transaction) => transaction.hash === hash))) return previous?.(row);
     if (call.message === 'getTransactionStatus') {
       if (waited.delete(hash)) return jsonResponse(envelope(503, 'TEST-unavailable', null));
-      if (node.version === '1.0.0-rc.33') {
+      if (node.version === '1.0.0-rc.35') {
         return jsonResponse(envelope(404, { state: 'unknown', checkedThroughBlock: node.head }, { reason: 'not_found' }));
       }
       return jsonResponse(SHOWN.unknown);

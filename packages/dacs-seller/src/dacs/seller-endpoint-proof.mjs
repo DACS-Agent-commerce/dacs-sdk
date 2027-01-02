@@ -19,7 +19,14 @@ const { state, context, contextChallenge, proposals, commitments, commitmentSign
 // The routes signed with no retained commitment evidence, as a direct buyer signs them.
 const WITHOUT_EVIDENCE = new Set([state, context, contextChallenge]);
 // The routes whose retained work may continue under a not-ready proof, given a continuation capability.
-const CONTINUATION_ROUTES = new Set([context, proposals, commitments, commitmentSignature]);
+const CONTINUATION_ROUTES = new Set([contextChallenge, context, proposals, commitments, commitmentSignature]);
+
+// A challenge always needs the live session's frozen begin. It also covers context until the purchase tuple exists.
+function hasRetainedWork(wire, heldSessions, lease, { path, seller, jobId }, claim) {
+  if (path !== contextChallenge && wire.tuple(jobId) != null) return true;
+  return (path === contextChallenge || path === context) && heldSessions != null && wire.ready()
+    && heldSessions.readFrozenBegin({ seller, jobId, claim, lease }) != null;
+}
 
 const UNAVAILABLE_MESSAGE = 'The seller\'s endpoint proof is not available.';
 const unavailable = (cause) => Object.assign(new SellerTransportError('seller_endpoint_proof_unavailable', 503, { cause }), { message: UNAVAILABLE_MESSAGE });
@@ -44,7 +51,7 @@ const unavailable = (cause) => Object.assign(new SellerTransportError('seller_en
  * `seller_session_stale` and others). Construction throws TypeError for a missing input, a handle without `signDelegatedRequest`,
  * a lease that is not an object, or a Listing the seller cannot sell.
  */
-export function createSellerEndpointProof({ wire, listing, publicEndpoint, readDiscovery, handle, hostLease } = {}) {
+export function createSellerEndpointProof({ wire, listing, publicEndpoint, readDiscovery, handle, hostLease, heldSessions } = {}) {
   if (wire == null || listing == null || typeof publicEndpoint !== 'string' || typeof readDiscovery !== 'function') throw new TypeError('the endpoint proof needs the wire, the Listing, its public endpoint and a discovery source');
   if (typeof handle?.signDelegatedRequest !== 'function') throw new TypeError('the endpoint proof needs the delegated custody handle');
   if (hostLease === null || typeof hostLease !== 'object') throw new TypeError('the endpoint proof needs the host lease');
@@ -82,10 +89,11 @@ export function createSellerEndpointProof({ wire, listing, publicEndpoint, readD
     if (!inWindow(at)) return readProof({ request: call, ...evidenceFor(call) });
     return reusable(at) ? kept : refresh();
   };
-  // A not-ready proof signs a context or stage request of a job whose purchase tuple the wire keeps only with this capability.
-  const continuationOf = (proof, request, retry) => (proof.ready || !CONTINUATION_ROUTES.has(request.path) || wire.tuple(request.jobId) === null ? {} : {
+  const continuationOf = (proof, request, retry, session) => (proof.ready || !CONTINUATION_ROUTES.has(request.path)
+    || !hasRetainedWork(wire, heldSessions, hostLease, request, session.claim) ? {} : {
     continuation: retainedPurchaseContinuation(wire.binding, { seller: request.seller, publicEndpoint, listingPin: request.listingPin, buyer: request.buyer,
-      jobId: request.jobId, path: request.path, bodyHash: request.bodyHash, kind: retry ? 'retry' : 'next-stage' }) });
+      jobId: request.jobId, path: request.path, bodyHash: request.bodyHash, kind: retry ? 'retry' : 'next-stage',
+      ...(request.path === contextChallenge ? { sessionClaim: session.claim } : {}) }) });
 
   const signEnvelope = async ({ request, delegation, session, retry }) => {
     const call = { path: request.path, jobId: request.jobId, agreementHash: request.agreementHash, buyer: request.buyer };
@@ -102,7 +110,7 @@ export function createSellerEndpointProof({ wire, listing, publicEndpoint, readD
         return handle.signDelegatedRequest({ jobId: session.scope.jobId, request, generation: session.generation, lease: hostLease }).signature;
       } };
       const header = await signWireEnvelope(request, { signer, binding: wire.binding, local: wire.local(), purchaseProfile: request.profile, endpointProof,
-        publicEndpoint, now: wire.now(), ...evidenceFor(call), ...continuationOf(endpointProof, request, retry) }, delegation);
+        publicEndpoint, now: wire.now(), ...evidenceFor(call), ...continuationOf(endpointProof, request, retry, session) }, delegation);
       return { header, envelope: JSON.parse(Buffer.from(header, 'base64url').toString('utf8')) };
     } finally { scope?.end(); }
   };

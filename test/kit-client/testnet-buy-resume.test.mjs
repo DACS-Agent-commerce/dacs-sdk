@@ -13,7 +13,7 @@ import { contentHash } from '@kynesyslabs/dacs/canonical';
 import { createSelectionBinder, paidRecovery, sellerCommandsResolver } from '../../scripts/testnet-buy/buyer.mjs';
 import { createRunLatch } from '../../scripts/testnet-buy/limits.mjs';
 import { createRunRecord, resumePurchase } from '../../scripts/testnet-buy/steps.mjs';
-import { HOST_STOP_SUSPENSION_CAUSES, PURCHASE_SUSPENDED_MESSAGE, acquireRunLock, assertNoUnresolvedPayment, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage, formatTokenWindowElapsedMessage } from '../../scripts/testnet-buy/resume.mjs';
+import { HOST_STOP_SUSPENSION_CAUSES, PURCHASE_SUSPENDED_MESSAGE, acquirePaymentGuard, acquireRunLock, assertNoUnresolvedPayment, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage, formatTokenWindowElapsedMessage } from '../../scripts/testnet-buy/resume.mjs';
 
 const ACCOUNT = 'local:TEST-buyer-address';
 const WALLET = 'TEST-buyer-address';
@@ -577,7 +577,7 @@ test('a host-stop suspension that remains set after one resume attempt stops wit
   assert.deepEqual(record.stop, { reason: 'refused', code: 'purchase_suspended' });
 });
 
-test('formatTokenWindowElapsedMessage reports unreadable window, payment state and wallet check without advising readback', () => {
+test('formatTokenWindowElapsedMessage reports unreadable window, payment state and wallet check without advising readback', async (t) => {
   assert.match(formatTokenWindowElapsedMessage({ status: 'payment_handoff' }), /passive command.*Run buy.*same --state-dir.*verified payment/i);
   assert.doesNotMatch(formatTokenWindowElapsedMessage({ status: 'approved' }), /Run buy/i);
   for (const status of ['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'settled_verified', 'payment_failed', 'payment_mismatch', 'superseded']) {
@@ -587,10 +587,17 @@ test('formatTokenWindowElapsedMessage reports unreadable window, payment state a
     assert.match(msg, /wallet's payments/i);
     assert.doesNotMatch(msg, /readback/i);
   }
+  // The note beside the keystore that knows the order and no payment of it.
+  const root = await mkdtemp(join(tmpdir(), 'elapsed-message-')), wallet = '0x' + 'a'.repeat(64), noted = { id: 'order', stateDir: root, keystore: join(root, 'key'), wallet };
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const guard = await acquirePaymentGuard({ ...noted, stateDir: join(root, 'state'), intent: { accountId: `local:${wallet}`, terms: { buyer: { wallet }, seller: { claim: 'seller' }, listing: { listingId: 'item' } } } });
+  guard.reserve('order');
+  guard.release();
   for (const status of ['agreement_pending', 'awaiting_approval', 'approved', 'expired', 'agreement_rejected']) {
-    const msg = formatTokenWindowElapsedMessage({ status });
+    const msg = formatTokenWindowElapsedMessage({ status, ...noted });
     assert.match(msg, /can no longer read/i);
     assert.match(msg, /No payment was handed out/);
+    assert.match(formatTokenWindowElapsedMessage({ status }), /\. It is not known whether anything was paid\. Check the wallet's payments/);
     assert.match(msg, /wallet's payments/i);
     assert.doesNotMatch(msg, /readback/i);
   }

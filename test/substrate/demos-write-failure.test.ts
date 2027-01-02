@@ -11,6 +11,8 @@ import {
   createInMemoryDemosWriteJournal, type DemosWriteJournalLease, type DemosWriteJournalRecord,
 } from "../../src/substrate/demosWriteJournal.js";
 import { createFsDemosWriteJournal } from "../../src/substrate/demosWriteJournalFs.js";
+// @ts-expect-error plain JavaScript without declarations
+import { rc35NetworkInfo } from "../helpers/rc35-node-answer.mjs";
 
 vi.mock("@kynesyslabs/demosdk/websdk", () => ({
   Demos: class {
@@ -32,6 +34,8 @@ const feeBudget = { budgetId: "records", reservedFeeOs: "2", maximumPerWriteFeeO
 const failed = { state: "failed", blockNumber: 104 };
 const body = { ...signed, status: "failed", blockNumber: 104 };
 const held = { code: "demos-write-unresolved" };
+// The failure in block 104 used account number 3 itself, and the history names no other transaction at it.
+const ownNumber = /the account number was used without an identified transaction/;
 const ok = (response: unknown) => ({ result: 200, response, extra: null, require_reply: false });
 
 function saved(generation: number, stage: DemosWriteJournalRecord["stage"]): DemosWriteJournalRecord {
@@ -49,7 +53,8 @@ async function reader() {
   const node = {
     head: 111, status: failed as unknown, proofStatus: ok(failed) as unknown,
     proofBody: ok(body) as unknown, gap: -1, listed: hash, fork: 104,
-    genesis: key.chainIdentity, requested: hash, reads: 0, posts: 0, blocks: [] as number[],
+    // nonceIntegrity is active from block 0, so the failure in block 104 used account number 3.
+    number: 3, genesis: key.chainIdentity, requested: hash, reads: 0, posts: 0, blocks: [] as number[],
   };
   const noPost = async () => { node.posts++; throw new Error("read only"); };
   Object.assign(adapter.raw, {
@@ -76,10 +81,9 @@ async function reader() {
     readGenesisHash: async () => node.genesis,
     requestBoundedJson: async (_url: string, init: RequestInit) => {
       const { message, data } = JSON.parse(String(init.body)).params[0];
-      if (message === "getNetworkInfo") return ok({ nodeVersion: { version: "1.0.0-rc.33" }, forks: {
-        referenceBlockRoom10: { activated: true },
-        nonceEnforcement: { activated: true, activationHeight: node.fork },
-      } });
+      if (message === "getNetworkInfo") return ok(rc35NetworkInfo({
+        currentHeight: node.head, forks: { nonceEnforcement: { activated: true, activationHeight: node.fork } } }));
+      if (message === "getAddressNonce") return ok(node.number);
       if (message === "getTransactionHistory") return { ...ok(null), result: 503 };
       if (message === "getLastBlockNumber") return ok(node.head);
       if (message === "getBlockByNumber") {
@@ -157,7 +161,7 @@ it("saves the transport's proof for a confirmation that never connected", async 
   }
 });
 
-it("resumes from the saved closing block after a stop before saving the decision", async () => {
+it("resumes a write that failed in a block from its saved closing block, and it stays held on rc.35", async () => {
   const journal = createInMemoryDemosWriteJournal();
   const lease = await journal.acquire(key);
   await lease.put(saved(lease.generation, "signed"));
@@ -167,14 +171,10 @@ it("resumes from the saved closing block after a stop before saving the decision
   assert.deepEqual(closed.closingBlock, { number: 111, hash: blockHash(111) });
   assert.equal(closed.stage, "signed");
   node.head = 127;
-  let decisions = 0;
-  lease.put = async (record) => {
-    assert.equal(record.failureProof?.kind, "never-executed");
-    decisions++;
-    throw new Error("stop before save");
-  };
-  await assert.rejects(recover(lease), held);
-  assert.equal(decisions, 1);
+  let saves = 0;
+  lease.put = async () => { saves++; };
+  await assert.rejects(recover(lease), { ...held, message: ownNumber });
+  assert.equal(saves, 0);
   await lease.release();
   const next = await journal.acquire(key);
   assert.deepEqual(next.snapshot.records[0], closed);
@@ -185,25 +185,27 @@ it("resumes from the saved closing block after a stop before saving the decision
   assert.deepEqual(next.snapshot.records[0], closed);
   second.node.gap = -1;
   second.node.blocks = [];
-  await second.recover(next);
+  await assert.rejects(second.recover(next), { ...held, message: ownNumber });
   assert.deepEqual(second.node.blocks, [...Array.from({ length: 28 }, (_, i) => 100 + i), 104, 111]);
-  assert.equal(next.snapshot.records[0]?.stage, "canonical-failed");
-  assert.equal(next.snapshot.records[0]?.failureProof?.kind, "never-executed");
-  assert.deepEqual(next.snapshot.records[0]?.feeBudget, feeBudget);
-  const reads = second.node.reads;
-  await second.recover(next);
-  assert.equal(second.node.reads, reads);
+  assert.deepEqual(next.snapshot.records[0], closed);
+  assert.equal(closed.failureProof, undefined);
+  assert.deepEqual(closed.feeBudget, feeBudget);
   assert.equal(second.node.posts + node.posts, 0);
   await next.release();
 });
 
-it("checks a saved terminal stage without a proof and binds the decision to one write", async () => {
+it("checks a saved terminal stage without a proof, which stays held on rc.35, and binds a decision to one write", async () => {
   const lease = await createInMemoryDemosWriteJournal().acquire(key);
   await lease.put(saved(lease.generation, "canonical-failed"));
   const { node, recover } = await reader();
   await assert.rejects(recover(lease), held);
   assert.equal(lease.snapshot.records[0]?.failureProof, undefined);
   node.head = 127;
+  await assert.rejects(recover(lease), { ...held, message: ownNumber });
+  assert.equal(lease.snapshot.records[0]?.failureProof, undefined);
+  assert.equal(node.posts, 0);
+  // A decision exists only where the failure left its number unused. It covers no other write.
+  node.number = 2;
   await recover(lease);
   const proven = lease.snapshot.records[0]!;
   assert.ok(proven.failureProof);
@@ -214,7 +216,7 @@ it("checks a saved terminal stage without a proof and binds the decision to one 
   await lease.release();
 });
 
-it("waits for the write's full window and a readable matching failure", async () => {
+it("waits for the write's full window and a readable matching failure, and then the write stays held on rc.35", async () => {
   const lease = await createInMemoryDemosWriteJournal().acquire(key);
   const { node, recover } = await reader();
   const record = { ...saved(lease.generation, "broadcast-intent"), confirmedReference: 102 };
@@ -245,18 +247,20 @@ it("waits for the write's full window and a readable matching failure", async ()
   ]) {
     const original = { ...node };
     Object.assign(node, incomplete);
-    await assert.rejects(recover(lease), held);
+    // Each of these holds the write before its account number is looked at.
+    await assert.rejects(recover(lease), (error: Error & { code?: string }) => error.code === held.code && !ownNumber.test(error.message));
     assert.deepEqual(lease.snapshot.records[0], closed);
     assert.equal(node.posts, 0);
     Object.assign(node, original);
   }
-  await recover(lease);
-  assert.equal(lease.snapshot.records[0]?.stage, "canonical-failed");
+  await assert.rejects(recover(lease), { ...held, message: ownNumber });
+  assert.deepEqual(lease.snapshot.records[0], closed);
+  assert.equal(closed.failureProof, undefined);
   assert.equal(node.posts, 0);
   await lease.release();
 });
 
-it("keeps the wallet fenced in a second process and shares the saved decision", async () => {
+it("keeps the wallet fenced in a second process, where the failed write stays held on rc.35", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dacs-write-proof-"));
   const otherProcess = () => execFileSync(process.execPath, ["--input-type=module", "-e", `
     import { createFsDemosWriteJournal } from "./dist/substrate/demosWriteJournalFs.js";
@@ -282,9 +286,10 @@ it("keeps the wallet fenced in a second process and shares the saved decision", 
     assert.equal(otherProcess(), "signed");
     const next = await journal.acquire(key);
     node.head = 127;
-    await recover(next);
+    await assert.rejects(recover(next), { ...held, message: ownNumber });
+    assert.equal(next.snapshot.records[0]?.failureProof, undefined);
     await next.release();
-    assert.equal(otherProcess(), "never-executed");
+    assert.equal(otherProcess(), "signed");
     assert.equal(node.posts, 0);
   } finally {
     await rm(dir, { recursive: true, force: true });

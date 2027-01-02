@@ -1,17 +1,18 @@
+import { canReplaceClosingBuild } from './closing-build.mjs';
 // A retained commitment stays in the artifact journal. Its close belongs to the
 // exact signed CREATE, including after the next job reuses the account number.
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as paths } from '@kynesyslabs/dacs/wire';
-import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS, windowVersion } from '@kynesyslabs/dacs/substrate';
+import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS, savedWindowBuild } from '@kynesyslabs/dacs/substrate';
 import { classifyDispatchHistory, createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { isProvenUnsignedAbsence } from '../dacs/native-dem-delivery-consumer.mjs';
 import { deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
 import { commitmentKey, commitmentWindow } from './commitment-window.mjs';
 import { commitmentSweep } from './commitment-sweep.mjs';
 import { longWindow } from './commitment-blocks.mjs';
-import { closedCommitmentProof } from './never-signed-line.mjs';
+import { checkChainRoute, closedCommitmentProof } from './never-signed-line.mjs';
 import { takeWindow } from './locked-window.mjs';
 import { operationOf, replacementIdOf } from './retained-create-recovery.mjs';
 
@@ -24,6 +25,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
   const { address: owner, transport, artifactJournal: journal } = session;
   const { pins, journal: source } = transport;
   const { network, chainIdentity } = pins;
+  if (chain && !chain.checkRoute) chain = { ...chain, checkRoute: checkChainRoute.bind(null, chain) };
   const lane = nativeWalletLaneKey(pins, owner);
   const history = createEffectHistoryReader(source);
   const listings = new Map();
@@ -90,6 +92,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       return current;
     };
     for (const target of targets) await read(target);
+    await chain.checkRoute();
     requireOwnership();
     await approve.releaseUnsent?.(request, 'never-executed');
     for (const target of targets) {
@@ -98,6 +101,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       // The manual wallet checks each signed history entry against its transfer.
       // A confirmation can leave only history, so keep its proof at that hash too.
       if (!current && (name !== transferKey || transfer != null)) continue;
+      await chain.checkRoute();
       requireOwnership();
       await source.put(name, { stage: 'failed', commitmentClose: row.commitmentClose,
         expiredCommitment: current ?? { hash, signedTransaction: tx } });
@@ -105,11 +109,13 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     for (const [name, wallet] of wallets) {
       await journal.withWalletLock(name, async () => {
         if (!isDeepStrictEqual(await journal.get(name), wallet)) invalid();
+        await chain.checkRoute();
         requireOwnership();
         await journal.put(name, { stage: 'expired', commitmentClose: row.commitmentClose, expiredCommitment: wallet });
       });
     }
     if (!isDeepStrictEqual(row, await journal.get(key))) invalid();
+    await chain.checkRoute();
     requireOwnership();
     const { input, inputHash, transaction, supersedes, commitmentClose, ...evidence } = row;
     await journal.put(key, { stage: 'expired', input, inputHash, transaction, ...(supersedes ? { supersedes } : {}), commitmentClose,
@@ -186,9 +192,12 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       turn?.check();
       if (!isDeepStrictEqual(last, row)) invalid();
       const block = change.closingBlock, saved = row.commitmentClose?.closingBlock;
+      const renew = canReplaceClosingBuild(saved?.build, block?.build);
       if (block && (!block.build || !Number.isSafeInteger(block.number)
-          || (saved && (saved.build !== block.build || !(block.number > saved.number))))) invalid();
-      const prior = replace ? (saved ? { closingBlock: saved } : {}) : row.commitmentClose;
+          || (saved && ((!renew && saved.build !== block.build) || !(block.number > saved.number))))) invalid();
+      // Preserve the transaction identity, never the old checked range or decision.
+      const prior = renew ? { hash: row.commitmentClose.hash, nonce: row.commitmentClose.nonce, reason: 'waiting for confirmed blocks' }
+        : replace ? (saved ? { closingBlock: saved } : {}) : row.commitmentClose;
       row = { ...row, commitmentClose: { ...prior, ...change } };
       await journal.put(key, row);
       if (!isDeepStrictEqual(await journal.get(key), row)) invalid();
@@ -225,7 +234,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       const { closingBlock, nonce, head, needed, sent } = row.commitmentClose;
       if (row.commitmentClose.proven !== true || nonce !== tx.content.nonce || !Number.isSafeInteger(referenceBlock) || referenceBlock < 0
         || !Number.isSafeInteger(closingBlock?.number) || closingBlock.number < referenceBlock + EXECUTION_WINDOW_BLOCKS || !/^[0-9a-f]{64}$/.test(closingBlock.hash)
-        || !windowVersion(String(closingBlock.build).split(' ')[0])
+        || !savedWindowBuild(String(closingBlock.build).split(' ')[0])
         || kept.historyStatus === 'unavailable' || ((kept.confirmationAsked || kept.historyStatus === 'earlier-possible') && sent !== true)
         || !Number.isSafeInteger(needed) || needed !== closingBlock.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS + (sent ? 1 : 0)
         || !Number.isSafeInteger(head) || head < needed) invalid();
@@ -306,6 +315,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       turn.check();
       if (!fresh.proven || row.commitmentClose.nonce !== tx.content.nonce
         || !isDeepStrictEqual(kept, await retained(key, row)) || !(await currentOrder())) return;
+      await chain.checkRoute(turn.signal);
       requireOwnership();
       turn.check();
       if (change) {

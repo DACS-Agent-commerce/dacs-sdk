@@ -1,3 +1,4 @@
+import { windowNetworkInfo } from './asked-line-world.mjs';
 import assert from 'node:assert/strict';
 import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { classifyDispatchHistory, createEffectHistoryReader, nativeWalletLaneKey, isNativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
@@ -9,6 +10,8 @@ import { findHeldWrite } from '../../src/devnet-demo/wallet-lane-hold.mjs';
 import { seller } from './protocol-fixture.mjs';
 import { signedHistory, signedTransaction } from './signed-history.mjs';
 import { confirmationFor, requestFor } from './d5-policy-fixtures.mjs';
+import { nativePaymentContent, nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { rc35IncludedStatus } from '../../../../test/helpers/rc35-node-answer.mjs';
 
 export const pins = { endpoint: 'https://node.invalid', network: 'testnet', chainIdentity: 'a'.repeat(64) };
 export const { address } = seller, claim = 'seller', lane = nativeWalletLaneKey(pins, address);
@@ -16,13 +19,15 @@ export const kind = 'FinalityCommitmentRecord', wallet = 'demo/wallet/first';
 export const ok = (response) => ({ result: 200, response, require_reply: false, extra: null });
 export const json = (value) => Response.json(value);
 
-export function order(jobId, artifactKind = kind, nonce = 1, reference = 99) {
+// `steps` adds the edit by which the node steps the account number when the write runs.
+export function order(jobId, artifactKind = kind, nonce = 1, reference = 99, { steps = false } = {}) {
   const logicalAddress = (artifactKind === kind ? 'dacs3:commit:' : 'dacs4:deliverable:') + jobId, programName = logicalToStorageProgramName(logicalAddress);
   const artifact = { agreementHash: sha256Hex(jobId), jobId };
   const input = { artifact, logicalAddress, artifactKind, writer: claim };
   const metadata = { logicalAddress, artifactKind, artifactBinding: { writer: claim, jobId } };
   const create = { programName, storageAddress: deriveStorageAddress(address, programName, nonce, ''), metadata, data: artifact };
-  const fields = { type: 'storageProgram', network: pins.network, chainIdentity: pins.chainIdentity, from: address, nonce, data: ['storageProgram', create], reference_block: reference };
+  const fields = { type: 'storageProgram', network: pins.network, chainIdentity: pins.chainIdentity, from: address, nonce, data: ['storageProgram', create],
+    ...(steps ? { gcr_edits: [{ type: 'nonce', operation: 'add', account: address, amount: 1, txhash: '', isRollback: false }] } : {}), reference_block: reference };
   const tx = signedTransaction(fields), { hash, content } = tx;
   const key = commitmentKey(content);
   const intent = { stage: 'issued', input, inputHash: sha256Hex(canonicalize(input)), transaction: { content }, signedTransaction: tx, hash };
@@ -30,6 +35,13 @@ export function order(jobId, artifactKind = kind, nonce = 1, reference = 99) {
   const record = { lane, operationId: key, kind: 'create', passId: 'p1', artifactHash };
   const entry = (state) => [`eb/${encodeURIComponent(lane)}/${artifactHash}/p1/${state}`, { ...record, state, ...(state === 'signed' ? { bytes: bytes.toString('base64') } : {}) }];
   return { key, hash, tx, intent, entry, transfer: 'devnet/native-transfer/' + hash };
+}
+
+/** Another transfer of this wallet at account number `nonce`, as the wallet signs it. */
+export const otherWrite = (nonce = 1) => signedTransaction(nativePaymentContent({ from: address, to: `0x${'5'.repeat(64)}`, amount: '1', nonce, timestamp: 7 }));
+/** From now on the node says that `tx` used its account number in the confirmed block `block`: number, history, status, body and block agree. */
+export function useNumber(node, block, tx = otherWrite()) {
+  return Object.assign(node, { number: tx.content.nonce, usedBy: { tx, block } });
 }
 
 // A stop follows a durable write, so reopening sees precisely its saved prefix.
@@ -82,7 +94,9 @@ export function shop(stopAt = 0, sent = false, reference = 89) {
   const chainSource = closeSource(pins, tx, node, () => assert.ok(artifacts.get(key).commitmentClose), () => locked);
   function open(retryNow) {
     const connectionId = crypto.randomUUID();
-    const chain = { source: { ...chainSource, currentLocal: () => ({ connectionId }) }, readQualifiedBuild: async () => ({ commit: node.commit, connectionGeneration: connectionId }) };
+    // As the session's own route check, which answers its connection. A test can let it name another one (`route`) or refuse (`routeLost`).
+    const checkRoute = async () => { if (node.routeLost) throw node.routeLost; return node.route ?? connectionId; };
+    const chain = { checkRoute, source: { ...chainSource, currentLocal: () => ({ connectionId }) }, readQualifiedBuild: async () => ({ commit: node.commit, connectionGeneration: connectionId }) };
     stopped = false;
     const artifactJournal = journal(artifacts);
     const transport = { pins, journal: journal(source), async withWalletNonceLock(scope, work) {
@@ -137,7 +151,7 @@ export function shop(stopAt = 0, sent = false, reference = 89) {
 // Another order's readback proved the sent CREATE never ran and saved its unused-number end. With `lane`, another write at the
 // same number holds the wallet's lane row at that stage; an observed one has used the number.
 export function endedUnused({ stopAt = 0, laneStage = null } = {}) {
-  const s = shop(stopAt, true), { transfer } = s.first, next = order('01J8N4YV7YVYQ4DB7M8T000002', kind, 1);
+  const s = shop(stopAt, true), { transfer } = s.first, next = order('01J8N4YV7YVYQ4DB7M8T000002', kind, 1, 99, { steps: true });
   const endedRow = {
     ...s.source.get(transfer),
     stage: 'failed',
@@ -147,7 +161,8 @@ export function endedUnused({ stopAt = 0, laneStage = null } = {}) {
   };
   s.source.set(transfer, endedRow);
   s.source.set(lane, laneStage ? { hash: next.hash, signedTransaction: next.tx, nonce: 1, stage: laneStage } : endedRow);
-  Object.assign(s.node, { head: 116 }, laneStage === 'observed' ? { number: 1, usedBy: next.hash } : {});
+  s.node.head = 116;
+  if (laneStage === 'observed') useNumber(s.node, 101, next.tx);
   return { s, next };
 }
 
@@ -175,7 +190,7 @@ export function confirmedLine() {
   return { key, line, tx, rows, journal: { entries: async () => rows } };
 }
 
-// Same chain reads for an isolated signed approval and the full wallet world.
+// Same chain reads for an isolated signed approval and the full wallet world. Only `usedBy` (see useNumber) names who used the number.
 export function closeSource(pins, tx, node, checkClose, isLocked) {
   const { hash } = tx;
   return {
@@ -197,18 +212,23 @@ export function closeSource(pins, tx, node, checkClose, isLocked) {
           if (node.missing === data.blockNumber) return json(ok(null));
           if (node.unreadable === data.blockNumber && (!node.onlyLocked || locked)) throw new Error('TEST unreadable block');
           const block = { number: data.blockNumber, status: 'confirmed', hash: sha256Hex(String(data.blockNumber) + (node.fork ?? '')),
-            content: { previousHash: sha256Hex(node.otherParentAt === data.blockNumber ? 'other' : String(data.blockNumber - 1) + (node.fork ?? '')), ordered_transactions: data.blockNumber === node.listedAt ? [hash] : node.entries?.get(data.blockNumber) ?? [] } };
+            content: { previousHash: sha256Hex(node.otherParentAt === data.blockNumber ? 'other' : String(data.blockNumber - 1) + (node.fork ?? '')), ordered_transactions: data.blockNumber === node.listedAt ? [hash] : [...node.entries?.get(data.blockNumber) ?? [], ...(node.usedBy?.block === data.blockNumber ? [node.usedBy.tx.hash] : [])] } };
           node.editBlock?.(block, locked);
           return json(ok(block));
         }
-        case 'getNetworkInfo': return json(ok({ nodeVersion: node.versionInfo ?? { version: '1.0.0-rc.33' }, forks: node.forks ?? (node.known ? { referenceBlockRoom10: { activated: true } } : { referenceBlockRoom20: { activated: true } }) }));
+        case 'getNetworkInfo': return json(ok({ nodeVersion: node.versionInfo ?? windowNetworkInfo().nodeVersion, forks: node.forks ?? (node.known ? windowNetworkInfo().forks : { referenceBlockRoom20: { activated: true } }) }));
+        case 'getTransactionHistory':
+          if (!node.usedBy) throw new Error(message);
+          return json(ok(data.start === 0 ? [nodeTransactionAnswer(node.usedBy.tx, { blockNumber: node.usedBy.block })] : []));
         case 'getTransactionStatus': {
+          if (node.usedBy && data.hash === node.usedBy.tx.hash) return json(rc35IncludedStatus(node.usedBy.block, node.head));
           assert.equal(data.hash, hash);
           const state = node.states?.shift() ?? (node.included ? 'included' : 'unknown');
           return json(state === 'unknown'
             ? { result: 404, response: { state, checkedThroughBlock: node.head }, extra: { reason: 'not_found' }, require_reply: false } : ok({ state }));
         }
         case 'getTxByHash':
+          if (node.usedBy && data.hash === node.usedBy.tx.hash) return json(ok(nodeTransactionAnswer(node.usedBy.tx, { blockNumber: node.usedBy.block })));
           assert.equal(data.hash, hash);
           if (node.failed) return json(ok({ ...tx, status: 'failed', blockNumber: node.listedAt }));
           return json({ result: 404, response: null, extra: { reason: 'not_found', checkedThroughBlock: node.head }, require_reply: false });

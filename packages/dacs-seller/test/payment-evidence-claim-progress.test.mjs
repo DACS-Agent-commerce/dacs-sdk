@@ -23,7 +23,7 @@ if (process.argv[2] === 'stop-at-proof') {
   const [{ directory, head, rows, at, when }] = await once(process, 'message');
   const storage = memoryJournal();
   for (const [key, value] of rows) await storage.put(key, value);
-  const wallet = evidenceAdapter({ chain: evidenceChain({ head }), journal: storage });
+  const wallet = evidenceAdapter({ chain: evidenceChain({ reviewed: true, head }), journal: storage });
   const journal = openEvidenceJournal({ directory, wallet, readTimeoutMs: READ });
   const prepare = Database.prototype.prepare;
   let writes = 0;
@@ -450,14 +450,14 @@ for (const change of ['connection', 'build']) {
 // Three copies hold at 2 s. At 3 s only two copies with the last one ended fit.
 const delays = [400, 800, 1_000, 1_200, 1_400, 2_000, 3_000];
 for (const [copies, ended, old, budgets] of [
-  [2, false, false, [[98], [98], [98], [109], [70, 61], [65, 61], [49, 49, 37, 27]]],
+  [2, false, false, [[99], [99], [99], [76, 61], [71, 61], [66, 79], [49, 49, 38, 27]]],
   [2, true,  false, [[55], [55], [55], [55], [55], [55], [55]]],
-  [3, false, false, [[113], [113], [113], [124], [78, 76], [73, 35, 35], [57, 57, 45, 35]]],
+  [3, false, false, [[114], [114], [114], [84, 76], [79, 76], [74, 53, 35, 35], [57, 57, 46, 35]]],
   [3, true,  false, [[70], [70], [70], [70], [70], [34, 34, 34], [34, 34, 34]]],
-  [2, false, true, [[109], [109], [109], [120], [81, 61], [76, 61], [57, 53, 37, 27]]],
-  [2, true,  true, [[77], [77], [77], [77], [48, 55], [48, 55], [42, 34, 55]]],
-  [3, false, true, [[135], [94, 76], [94, 76], [105, 76], [97, 39, 76], [83, 44, 35, 35], [58, 60, 46, 36, 35]]],
-  [3, true,  true, [[103], [67, 70], [67, 70], [67, 70], [64, 74], [55, 45, 34, 34], [43, 41, 42, 38, 34]]],
+  [2, false, true, [[111], [111], [111], [88, 61], [83, 61], [78, 79], [57, 54, 38, 27]]],
+  [2, true,  true, [[79], [79], [79], [50, 55], [50, 55], [50, 55], [42, 36, 55]]],
+  [3, false, true, [[138], [97, 76], [97, 76], [108, 40, 76], [98, 40, 76], [82, 62, 35, 35], [58, 58, 47, 36, 35]]],
+  [3, true,  true, [[106], [70, 70], [70, 70], [70, 75], [65, 75], [57, 46, 34, 34], [43, 40, 42, 39, 34]]],
 ]) for (const [index, ms] of delays.entries()) {
   test(`${copies} copies, last ${ended ? 'ended' : 'live'}, ${old ? 'legacy' : 'current'} marks, ${ms} ms per read`, async t => {
     const { s, db, hashes, calls, claim } = await order(t, copies, ended, ms);
@@ -472,7 +472,7 @@ for (const [copies, ended, old, budgets] of [
       assert.deepEqual(s.counts(), complete ? counts(copies + 1, 1) : counts(copies));
       assert.ok(measured[5] >= before.length);
       if (held) {
-        const saved = ms === 2_000 ? (old ? [2, 3, 3, 3] : [3, 3, 3])
+        const saved = ms === 2_000 ? (ended ? (old ? [2, 3, 3, 3] : [3, 3, 3]) : [old ? 1 : 2, 3, 3, 3])
           : copies === 2 ? (old ? [0, 1, 2, 2] : [1, 1, 2, 2])
           : old ? (ended ? [0, 2, 2, 3, 3] : [0, 1, 2, 3, 3]) : (ended ? [3, 3, 3] : [2, 2, 3, 3]);
         assert.equal(measured[5], saved[turn]);

@@ -4,12 +4,15 @@
 // - the same module is served a DEM delivery context module whose readback answers present for the world's route caller only;
 // - the seller host's reservation coordinator is wrapped so a test can cut a reservation, as a crash would;
 // - the seller's Agreement-state route handler records each call it runs;
+// - the buyer's payment path reports each Agreement read that does not verify, with its reason, which the product's error leaves out;
 // - the stand-in seller connector runs the client's transmit steps, where the client writes its dispatch rows, as the real one does.
 // Every served module reports to `globalThis[Symbol.for('TEST-composed-recovery')]`, which the world sets.
 const STATE = "globalThis[Symbol.for('TEST-composed-recovery')]";
 const CONTINUATION = '/src/dacs/retained-seller-continuation.mjs';
 const RIG = '/test/helpers/seller-https-rig.mjs';
 const HOST = '/dacs-seller/src/host.mjs';
+const PAYMENT_CONSUMER = '/src/dacs/native-agreement-payment-consumer.mjs';
+const AGREEMENT_READER = './seller-sr2-agreement-consumer.mjs';
 const CONTINUATION_IMPORTS = [['retainedPurchaseContinuation', '@kynesyslabs/dacs/wire'], ['readBackDemDeliveryContext', './dem-delivery-context-consumer.mjs']];
 const SELLER_HTTP = '/dacs-seller/src/dacs/seller-http-routes.mjs';
 const COORDINATOR_CALL = 'createReservationCoordinator({ accounting: store.reservationAccounting';
@@ -46,6 +49,20 @@ export async function resolve(specifier, context, nextResolve) {
           ${STATE}?.commandStarted?.(input.body, started);
           return started;
         } });
+      };`);
+  }
+  if (context.parentURL?.split('?')[0].endsWith(PAYMENT_CONSUMER) && specifier === AGREEMENT_READER) {
+    const real = JSON.stringify((await nextResolve(specifier, context)).url);
+    return served(`export * from ${real};
+      import { createSellerSr2AgreementAnchor as actual } from ${real};
+      export const createSellerSr2AgreementAnchor = (options) => {
+        const anchor = actual(options);
+        const reported = (name) => async (request) => {
+          const started = performance.now(), result = await anchor[name](request);
+          if (result.disposition !== 'present') ${STATE}?.agreementReadFailed?.({ name, ms: Math.round(performance.now() - started), result });
+          return result;
+        };
+        return Object.freeze({ ...anchor, readAgreement: reported('readAgreement'), recheckAgreement: reported('recheckAgreement') });
       };`);
   }
   if (specifier.endsWith(RIG) && context.parentURL?.startsWith('data:')) {
@@ -95,13 +112,17 @@ function replaceOnce(source, text, replacement, where) {
 export async function load(url, context, nextLoad) {
   const loaded = await nextLoad(url, context);
   const path = url.split('?')[0];
-  if (!path.endsWith(HOST) && !path.endsWith(SELLER_HTTP) && !path.endsWith(CONTINUATION)) return loaded;
+  if (!path.endsWith(HOST) && !path.endsWith(SELLER_HTTP) && !path.endsWith(CONTINUATION) && !path.endsWith(PAYMENT_CONSUMER)) return loaded;
   let source = typeof loaded.source === 'string' ? loaded.source : new TextDecoder().decode(loaded.source);
   if (path.endsWith(CONTINUATION)) {
     // The resolve hook serves these two imports; without them it would serve nothing and the stand-ins would never run.
     for (const [name, from] of CONTINUATION_IMPORTS) {
       if (!new RegExp(`import\\s*\\{[^}]*\\b${name}\\b[^}]*\\}\\s*from\\s*'${from}'`).test(source)) throw new Error(`TEST the continuation module no longer imports ${name} from ${from}`);
     }
+    return loaded;
+  }
+  if (path.endsWith(PAYMENT_CONSUMER)) {
+    if (!source.includes(`import { createSellerSr2AgreementAnchor, SELLER_SR2_PUBLIC_PROJECTION } from '${AGREEMENT_READER}'`)) throw new Error('TEST the payment consumer no longer imports its Agreement reader as expected');
     return loaded;
   }
   if (path.endsWith(HOST)) {

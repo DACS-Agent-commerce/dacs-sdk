@@ -3,6 +3,7 @@
 // Only the calls a buyer has are used: recheck, cancel, the next purchase. A payment whose confirmation was answered ends by the
 // whole-window proof. An unanswered one needs the first closing head and a node known to enforce the signed height.
 import { BOUND_PIN_VERSION, NOW, confirmPayment, leasePayment, openPaymentRelay, releasePayment, sendPayment, signPayment } from './helpers/native-payment-relay.mjs';
+import { rc35NetworkInfo } from '../../../test/helpers/rc35-node-answer.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
@@ -64,6 +65,9 @@ async function stopped(t, { stop, states }) {
   w.readNode = async (message, data) => {
     if (message === 'getBlockByNumber' && data.blockNumber === 0) return;
     const answer = await chain.handle({ method: 'nodeCall', params: [{ message, data }] });
+    if (message === 'getNetworkInfo') {
+      answer.response = rc35NetworkInfo({ currentHeight: chain.head });
+    }
     if (message === 'getBlockByNumber' && answer.response) answer.response.content.timestamp = NOW / 1000 + data.blockNumber;
     return Response.json(answer);
   };
@@ -121,10 +125,12 @@ async function stopped(t, { stop, states }) {
 const REFUSED = { refused: 'payment_recovery_uncertain' }, WAITING = { status: 'broadcast_reported', outcome: 'awaiting_inclusion' };
 const ENDED = { status: 'payment_uncertain', outcome: 'never_executed' }, SETTLED = { status: 'settled_verified', outcome: 'verified' };
 
-const BUILD = '1.0.0-rc.33';
+const VERSION = { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false };
+const BUILD = VERSION.version + '@' + VERSION.commit;
 const BLOCKED = { refused: 'invalid_state' };
 const unansweredCases = CASES.filter(({ ends }) => !ends);
 
+const FORKS = { l2psSettlement: 0, referenceBlockRoom10: true };
 test('the first closing head survives both a shorter chain and a later head', async (t) => {
   const s = await stopped(t, CASES[0]), { chain, request, hash, w } = s;
   chain.later(11);
@@ -132,7 +138,7 @@ test('the first closing head survives both a shorter chain and a later head', as
   const head = chain.head;
   assert.deepEqual(await s.recheck(), WAITING);
   const mark = (await s.row()).closing;
-  assert.deepEqual(mark, { head, build: BUILD, block: null });
+  assert.deepEqual(mark, { head, build: BUILD, block: null, forks: FORKS });
   await s.restart();
   chain.head = head - 1; // The same node temporarily reports a shorter prefix.
   assert.deepEqual(await s.recheck(), WAITING);
@@ -174,7 +180,7 @@ for (const entry of unansweredCases) {
       await s.restart();
       chain.later(1);
       await waiting();
-      const mark = { head: CLOSING, build: BUILD, block: null };
+      const mark = { head: CLOSING, build: BUILD, block: null, forks: FORKS };
       assert.deepEqual((await s.row())?.closing, mark);
       await s.restart();
       await s.assertClosed(['outcome_unknown', 'outcome_unknown']);
@@ -256,7 +262,7 @@ for (const [what, edit] of [
   });
 }
 
-for (const version of ['0.9.8', 'unread', null, 'changed']) {
+for (const version of ['1.0.0-rc.33', '0.9.8', 'unread', null, 'changed']) {
   test(`a node version of ${version} cannot prove an unanswered payment`, async (t) => {
     const s = await stopped(t, CASES[0]), { chain, w } = s;
     const { readNode } = w;
@@ -274,7 +280,7 @@ for (const version of ['0.9.8', 'unread', null, 'changed']) {
       count++;
       const info = await result.json();
       if (version === null) return Response.json({ result: 500, response: null });
-      info.response.nodeVersion.version = version === 'changed' ? (count === 1 ? BUILD : '0.9.8') : version;
+      info.response.nodeVersion.version = version === 'changed' ? (count === 1 ? VERSION.version : '0.9.8') : version;
       return Response.json(info);
     };
     assert.notEqual((await s.recheck()).outcome, 'never_executed');
@@ -502,3 +508,93 @@ for (const entry of CASES) {
     });
   }
 }
+
+const historyReads = seen => seen.filter(message => message === 'getTransactionHistory').length;
+
+test('an unanswered end reads the history at its first proof, not at later rechecks or after a restart, and once before the cancel', async t => {
+  const s = await stopped(t, CASES[0]), { w, chain, hash } = s;
+  chain.later(11);
+  await s.recheck();
+  await s.recheck();
+  chain.later(16);
+  const seen = [], read = w.readNode;
+  let conflict = true;
+  w.readNode = async (message, data) => {
+    seen.push(message);
+    if (message === 'getTransactionHistory' && conflict) {
+      return Response.json({ result: 200, require_reply: false, extra: null, response: [{ hash, status: 'confirmed' }] });
+    }
+    return read(message, data);
+  };
+  assert.notEqual((await s.recheck()).outcome, 'never_executed');
+  assert.notEqual((await s.cancel()).cancelled, true);
+  assert.equal(w.sends(), 0);
+  conflict = false;
+  for (let turn = 0; turn < 4; ++turn) {
+    if (turn === 3) await s.restart();
+    seen.length = 0;
+    assert.deepEqual(await s.recheck(), ENDED);
+    const page = seen.indexOf('getTransactionHistory');
+    assert.equal(historyReads(seen), turn === 0 ? 1 : 0);
+    if (turn > 0) { assert.ok(seen.includes('getTransactionStatus')); continue; }
+    for (const name of ['getTransactionStatus', 'getTxByHash', 'getNetworkInfo']) assert.ok(seen.lastIndexOf(name) > page);
+  }
+  conflict = true;
+  assert.notEqual((await s.cancel()).cancelled, true);
+  assert.equal(w.sends(), 0);
+  conflict = false;
+  assert.deepEqual(await s.cancel(), { status: 'cancelled', cancelled: true });
+  assert.deepEqual(await s.cancel(), BLOCKED);
+  assert.equal(w.history(s.p).filter(row => row.type === 'cancelled').length, 1);
+  assert.equal(historyReads(seen), 2, 'one question for each cancel that used the saved end');
+});
+
+test('a saved unanswered end is cancelled once when the history before the cancel is missing or unreadable', async t => {
+  for (const [what, history] of [
+    ['an error', () => Response.json({ result: 500, response: null, extra: null, require_reply: false })],
+    ['no page', () => Response.json({ result: 200, response: null, extra: null, require_reply: false })],
+    ['a page that is no list', () => Response.json({ result: 200, response: { hash: 'TEST-unreadable' }, extra: null, require_reply: false })],
+    ['no answer', () => { throw new Error('TEST-history-unavailable'); }],
+  ]) {
+    const s = await stopped(t, CASES[0]), { w, chain } = s;
+    chain.later(11);
+    await s.recheck();
+    await s.recheck();
+    chain.later(16);
+    assert.deepEqual(await s.recheck(), ENDED, what);
+    const seen = [], read = w.readNode;
+    w.readNode = (message, data) => {
+      seen.push(message);
+      return message === 'getTransactionHistory' ? history() : read(message, data);
+    };
+    assert.deepEqual(await s.cancel(), { status: 'cancelled', cancelled: true }, what);
+    assert.equal(historyReads(seen), 1, what);
+    assert.deepEqual(await s.cancel(), BLOCKED, what);
+    assert.equal(historyReads(seen), 1, what);
+    assert.equal(w.history(s.p).filter(row => row.type === 'cancelled').length, 1, what);
+    assert.equal(w.sends(), 0, what);
+  }
+});
+
+test('inclusion during the history read settles once and cannot authorize cancellation', async t => {
+  const s = await stopped(t, CASES[0]), { w, chain } = s;
+  chain.later(11);
+  await s.recheck();
+  await s.recheck();
+  chain.later(16);
+  const read = w.readNode;
+  let arrived = false;
+  w.readNode = async (message, data) => {
+    const reply = await read(message, data);
+    if (!arrived && message === 'getTransactionHistory') {
+      arrived = true;
+      s.include(SIGNED_AT + 1);
+    }
+    return reply;
+  };
+  assert.notEqual((await s.recheck()).outcome, 'never_executed');
+  assert.equal(arrived, true);
+  assert.notEqual((await s.cancel()).cancelled, true);
+  if (w.operation(s.p).status !== 'settled_verified') assert.deepEqual(await s.recheck(), SETTLED);
+  s.assertPaidOnce();
+});

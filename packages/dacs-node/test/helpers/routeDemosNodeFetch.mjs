@@ -6,5 +6,9 @@ const target = process.env.DACS_TEST_DEMOS_NODE_TARGET;
 const loopbackFetch = globalThis.fetch;
 
 if (target !== undefined) {
-  globalThis.fetch = (input, init) => loopbackFetch(String(input) === DEMOS_NODE_URL ? target : input, init);
+  // The answer names the URL that was asked, as an https node's does.
+  globalThis.fetch = async (input, init) => {
+    if (String(input) !== DEMOS_NODE_URL) return loopbackFetch(input, init);
+    return Object.defineProperty(await loopbackFetch(target, init), "url", { value: DEMOS_NODE_URL });
+  };
 }

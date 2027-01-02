@@ -8,8 +8,10 @@ import { fileURLToPath } from 'node:url';
 const packageDirectory = fileURLToPath(new URL('../../', import.meta.url));
 const probePath = fileURLToPath(new URL('./kit-guard-probe.mjs', import.meta.url));
 const FIXTURE_FILES = ['kit-guard-fixture.mjs', 'kit-guard-fixture-held.mjs'];
-// The preload each probe guard state starts the child with.
-const GUARD_PRELOADS = { held: [new URL('./kit-guard-fixture-held.mjs', import.meta.url).href], admitted: [new URL('./kit-guard-fixture.mjs', import.meta.url).href], shipped: [] };
+// The preload each probe guard state starts the child with. Both guard fixtures bring the order deployment hook of the worlds that take an
+// order; the shipped state gets that hook alone.
+const GUARD_PRELOADS = { held: [new URL('./kit-guard-fixture-held.mjs', import.meta.url).href], admitted: [new URL('./kit-guard-fixture.mjs', import.meta.url).href],
+  shipped: [new URL('./order-deployment-register.mjs', import.meta.url).href] };
 const CLIENT_ADMISSION_PRELOAD = new URL('./kit-guard-client-admitted.mjs', import.meta.url).href;
 const CLIENT_SHIPPED_PRELOAD = new URL('./kit-guard-client-shipped.mjs', import.meta.url).href;
 const PROBE_TIMEOUT_MS = 120000;
@@ -83,7 +85,7 @@ export const SEPARATELY_PROBED_GUARD_ENTRIES = ['sellerDirectedVet', 'twoSidedHo
 
 /**
  * A probe child's NODE_OPTIONS: whatever the runner passed, minus both guard fixture preloads, plus the one `guard` selects:
- * 'held' (switch off), 'admitted' (switch on) or 'shipped' (neither, so the shipped switch decides). Throws TypeError for
+ * 'held' (switch off), 'admitted' (switch on) or 'shipped' (no guard fixture, so the shipped switch decides). Throws TypeError for
  * any other state.
  */
 export function probeNodeOptions(guard) {

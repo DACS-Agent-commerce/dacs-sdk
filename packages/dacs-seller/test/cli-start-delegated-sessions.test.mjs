@@ -302,7 +302,7 @@ test('start with default limits returns committed orders to capacity on complete
   const hour = 3_600_000, mark = 20;
   // Only a build with a last block for a signed write lets the seller close an unpaid order. The seller published its Listing over the
   // same node connection, so the Listing's CREATE records the started session's exact binding.
-  const deployment = windowDeployment(t), build = { version: '1.0.0-rc.33', room10: true };
+  const deployment = windowDeployment(t), build = { version: '1.0.0-rc.35', room10: true };
   const publisher = await purchaseWorld(t, { deployment });
   Object.assign(publisher.node, build);
   const published = await publisher.start(), listingBinding = structuredClone(published.binding);

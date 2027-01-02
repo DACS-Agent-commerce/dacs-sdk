@@ -30,7 +30,7 @@ function checkOptions(options) {
   return expected;
 }
 
-// The host's stop, asked once before the file is opened: it must answer a boolean synchronously.
+// The host's stop must answer a boolean synchronously, including after any admission wait.
 function checkStop(stopped) {
   let isStopped;
   try { isStopped = stopped(); } catch (cause) { fail('stop_check_failed', cause); }
@@ -41,13 +41,13 @@ function checkStop(stopped) {
 }
 
 /**
- * createKeystoreWalletOpener({compose}) returns `open(options)`, which resolves to what `compose` resolves to. Throws TypeError(compose_required)
+ * createKeystoreWalletOpener({compose, beforeRead}) returns `open(options)`, which resolves to what `compose` resolves to. Throws TypeError(compose_required)
  * unless `compose` is a function. `open` runs, in order: the option checks (TypeError naming the option, including for `key` or any pass-rule option),
- * the purchase runtime floor (runtime_unsupported), one synchronous `stopped()` (writes_stopped | stop_check_failed | stop_check_invalid), one read of
+ * the purchase runtime floor (runtime_unsupported), synchronous stop check, optional beforeRead followed by another stop check, one read of
  * the keystore through `readKeystorePhrase`, `compose({...options without keystorePath, passphrase and expectedAddress, key})`, and the composed wallet's
  * address against `expectedAddress` (keystore_address_mismatch, after the composition is closed). The phrase array is zero-filled on every outcome.
  */
-export function createKeystoreWalletOpener({ compose } = {}) {
+export function createKeystoreWalletOpener({ compose, beforeRead } = {}) {
   if (typeof compose !== 'function') throw new TypeError('compose_required');
   return async function openKeystoreWallet(options) {
     const expected = checkOptions(options);
@@ -55,6 +55,10 @@ export function createKeystoreWalletOpener({ compose } = {}) {
     checkStop(options.stopped);
     // The composition's options: everything but the three keystore options, so compose never sees the passphrase.
     const session = Object.fromEntries(Object.entries(options).filter(([name]) => !KEYSTORE_OPTIONS.includes(name)));
+    if (beforeRead) {
+      await beforeRead(session);
+      checkStop(session.stopped);
+    }
     const key = readKeystorePhrase({ path: options.keystorePath, passphrase: options.passphrase });
     try {
       const composition = await compose({ ...session, key });

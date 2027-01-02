@@ -3228,7 +3228,7 @@ async function heldKeyCall(t, p, host) {
   assert.equal(await p.snapshot(), expected);
   const reads = p.w.node.calls.slice(before.nodes).map(call => call.body.params[0]);
   assert.deepEqual(reads.filter(call => call.message !== 'getBlockByNumber' || Number(call.data.blockNumber) !== 0)
-    .map(call => call.message), ['getLastBlockNumber', 'getNetworkInfo', 'getBlockByNumber', 'getNetworkInfo']);
+    .map(call => call.message), ['getNetworkInfo', 'getLastBlockNumber', 'getBlockByNumber', 'getNetworkInfo']);
   assert.deepEqual(p.marks(), { ...before, nodes: before.nodes + reads.length });
 }
 

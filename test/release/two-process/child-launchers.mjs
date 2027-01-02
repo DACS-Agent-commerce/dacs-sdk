@@ -149,7 +149,7 @@ export async function withHarness({ edits = [], answer = () => true, decideHold,
     const holds = answerSellerHolds({ dataDirectory, jobs, decide: decideHold });
     own(async () => { await holds.close(); if (holds.errors.length) throw holds.errors[0]; });
     const env = { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, NODE_NO_WARNINGS: "1", NODE_EXTRA_CA_CERTS: caFile };
-    const kitInput = { dataDirectory, seller: seller.config, launch: node.launch, railAuthority: seller.railAuthority, seamUrl: helper("fixture-deployment-seam.mjs"), sessionKey: randomBytes(32).toString("hex") };
+    const kitInput = { dataDirectory, seller: seller.config, launch: node.launch, railAuthority: seller.railAuthority, seamUrl: helper("fixture-deployment-seam.mjs"), orderUrl: helper("order-deployment.mjs"), sessionKey: randomBytes(32).toString("hex") };
     const envOf = trust => trust ? env : { ...env, NODE_EXTRA_CA_CERTS: undefined };
     let kit, launches = 0;
 

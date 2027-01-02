@@ -124,7 +124,7 @@ test('a permanently dropped payment record is replaced once after closing, resta
   };
   await askAt(closing);
   assert.deepEqual((await seller.wallet.reservation()).active.signed.closed, {
-    block: { number: closing, hash: chain.blockHash(closing) }, build: '1.0.0-rc.33',
+    block: { number: closing, hash: chain.blockHash(closing) }, build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a',
   });
   assert.deepEqual(seller.counts(), held);
   await seller.restart();
@@ -319,7 +319,7 @@ for (const kind of ['Deliverable', 'payment evidence']) for (const restart of [f
     const signatures = () => signed.filter(tx => addressOf(tx) === address);
     const sends = () => r.broadcasts(address);
     const held = { paymentRecords: Number(address === delivery), deliverables: 0 };
-    let lost, missing = null, blocked = false;
+    let lost, endWait = false, missing = null, blocked = false;
     r.answerFirst(row => {
       const confirm = transactionIn(row, 'confirmTx'), sent = transactionIn(row, 'broadcastTx'), call = callOf(row);
       if (addressOf(confirm) === address && confirms.push(confirm) === 1) {
@@ -327,7 +327,14 @@ for (const kind of ['Deliverable', 'payment evidence']) for (const restart of [f
       }
       if (!lost && addressOf(sent) === address) {
         lost = sent;
+        endWait = true;
         return jsonResponse(nodeBroadcastAnswer(sent.hash));
+      }
+      // As lost-write-node.mjs does: fail the first status read after the accepted broadcast so the
+      // transport's 120 s real-time inclusion poll ends at once instead of stalling the test.
+      if (endWait && call?.message === 'getTransactionStatus' && call.data?.hash === lost.hash) {
+        endWait = false;
+        return jsonResponse({ result: 503, response: 'TEST-unavailable', require_reply: false, extra: null });
       }
       if (call?.message === 'getBlockByNumber' && call.data.blockNumber === missing) {
         blocked = true;

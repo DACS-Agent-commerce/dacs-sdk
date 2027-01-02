@@ -36,13 +36,15 @@ const countingStandIn = (realUrl, name, effect, effectsFile) => `import { ${name
 
 // The entry preload of a start child: the pinned clock, the copy's guard served at `initial` (or, with `initial` null, left as
 // shipped), a stand-in for start that writes the refusal it rejects with to `refusalFile`, so the test sees the error the bin
-// prints only as its closed projection, a stand-in for the host's start that listens on a free port of the host's own choosing, and
+// prints only as its closed projection, a stand-in for the host's start that listens on a free port of the host's own choosing and
+// takes the practice deployment (order-deployment.mjs), since a seller on the packaged record is never ready for new orders, and
 // the counting of what start reads and signs: each line of `effectsFile` is one counted call.
 function startChildPreload(kitUrl, initial, refusalFile, effectsFile) {
   const startUrl = JSON.stringify(new URL('src/cli/start.mjs', kitUrl).href), hostUrl = JSON.stringify(new URL('src/host.mjs', kitUrl).href);
   const hostStandIn = `import { startSellerHost as real } from ${hostUrl};\nexport * from ${hostUrl};\n`
     + `import { listeningOnFreePort } from ${JSON.stringify(helperUrl('cli-start-hooks.mjs'))};\n`
-    + 'export const startSellerHost = (options) => real({ ...options, buildCapabilities: async (lease) => listeningOnFreePort(await options.buildCapabilities(lease)) });\n';
+    + `import { onWindowDeployment } from ${JSON.stringify(helperUrl('order-deployment.mjs'))};\n`
+    + 'export const startSellerHost = (options) => onWindowDeployment(real, { ...options, buildCapabilities: async (lease) => listeningOnFreePort(await options.buildCapabilities(lease)) });\n';
   const standIn = `import * as real from ${startUrl};\nexport * from ${startUrl};\nimport { writeFileSync } from 'node:fs';\n`
     + 'export const runStart = (options) => real.runStart(options).catch((error) => {\n'
     + `  writeFileSync(${JSON.stringify(refusalFile)}, JSON.stringify({ name: error.name, code: error.code, entry: error.entry }));\n  throw error;\n});\n`;
@@ -51,7 +53,8 @@ function startChildPreload(kitUrl, initial, refusalFile, effectsFile) {
     `registerKitGuardFixture([${JSON.stringify(new URL('src/kit-operation-guard.mjs', kitUrl).href)}], { initial: ${JSON.stringify(initial)} });`];
   return [`import ${JSON.stringify(helperUrl('pinned-deployment-clock.mjs'))};`,
     `import { redirectImport } from ${JSON.stringify(helperUrl('cli-start-hooks.mjs'))};`,
-    "import { appendFileSync } from 'node:fs';\nimport crypto from 'node:crypto';\nimport { syncBuiltinESMExports } from 'node:module';",
+    "import { appendFileSync } from 'node:fs';\nimport crypto from 'node:crypto';\nimport { register, syncBuiltinESMExports } from 'node:module';",
+    `register(${JSON.stringify(helperUrl('order-deployment-hook.mjs'))});`,
     ...guardFixture,
     redirect('/src/cli/start.mjs', standIn, '/src/cli/main.mjs'),
     redirect('/src/host.mjs', hostStandIn, '/src/cli/start.mjs'),

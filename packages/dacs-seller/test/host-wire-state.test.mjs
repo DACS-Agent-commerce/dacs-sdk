@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './helpers/order-deployment.mjs';
 // P10: the seller host binds the SDK's approved testnet record before it opens
 // anything, opens the wire request journal with a 300 s lease, refuses a data
 // directory from an older kit format, and the transport store keeps each
@@ -107,7 +108,7 @@ const KIT_JOURNAL_LEASE_MS =`);
   // which opens the wallet-session port and the payment-evidence journal under the lease.
   const options = { ...withoutPaymentEvidence(config), artifactAnchor: nativeArtifactAnchor, listener: proxyListener(), now: () => NOW };
   const start = async ({ dataDirectory: directory = dataDirectory, ...changes } = {}) => {
-    const host = await api.startSellerHost({ dataDirectory: directory, buildCapabilities: async (lease) => ({ ...options, ...paymentEvidenceFor(lease), ...hostAuthority(), ...changes }) });
+    const host = await onWindowDeployment(api.startSellerHost, { dataDirectory: directory, buildCapabilities: async (lease) => ({ ...options, ...paymentEvidenceFor(lease), ...hostAuthority(), ...changes }) });
     hosts.push(host);
     return host;
   };

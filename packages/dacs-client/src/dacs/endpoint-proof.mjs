@@ -30,7 +30,7 @@ async function readDiscovery(publicEndpoint) {
   if (response.status !== DISCOVERY_STATUS) throw new WireError('discovery_status_invalid', 503);
   if (mediaType(response.headers['content-type']) !== JSON_MEDIA_TYPE) throw new WireError('discovery_content_type_invalid', 503);
   checkSellerAnswer(response.body, DACS_SELLER_HTTP_LIMITS.maxDiscoveryBytes);
-  return response.body;
+  return { bytes: response.body, orderRefusal: response.headers['dacs-order-refusal'] };
 }
 
 // The checks the wire makes at signing, repeated with no await before the key call: the proof is inside its own window and,
@@ -81,11 +81,11 @@ export async function obtainEndpointProof(options) {
     if (pass) pass.decision = decision;
     return decision;
   };
-  const bytes = await readDiscovery(listing.publicEndpoint);
+  const { bytes, orderRefusal } = await readDiscovery(listing.publicEndpoint);
   const proof = await verifyEndpointProof(bytes, { listing, binding, local, now: now(), readListingEligibility, readCommitmentReceipt, request, commitment, agreement, signedListing });
   const runSign = (work) => passes.run({ decision: null }, work);
   return Object.freeze({
-    proof, readListingEligibility, runSign,
+    proof, orderRefusal, readListingEligibility, runSign,
     guardSigner: (inner, { newPurchase, currentLocal, localDigest }) => ({ claim: inner.claim, sign(...args) {
       assertSignable(proof, passes.getStore(), newPurchase, now());
       assertSameConnection(currentLocal, localDigest);

@@ -250,7 +250,7 @@ for (const confirm of ['silent', 'refuse', 'stopped']) {
     }
     await w.restart();
     assert.equal(w.operation(p).status, confirm === 'stopped' ? 'payment_handoff' : 'payment_uncertain');
-    const chain = createReferenceBlockNode({ address: request.address, signHex: w.wallet.signHex, notFoundMode: '404', head: 111 });
+    const chain = createReferenceBlockNode({ reviewed: true, address: request.address, signHex: w.wallet.signHex, notFoundMode: '404', head: 111 });
     chain.number = 1;
     w.readNode = async (message, data) => {
       if (message === 'getBlockByNumber' && data.blockNumber === 0) return;

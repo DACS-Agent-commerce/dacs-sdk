@@ -15,8 +15,8 @@ const proof = { numberUsedBy: null, sameLogicalAddress: false };
 const held = { code: "storage_write_fate_unproven" };
 const ok = (response: unknown) => ({ result: 200, response, require_reply: false, extra: null });
 const info = {
-  nodeVersion: { version: "1.0.0-rc.33", commit: id(800) },
-  forks: { referenceBlockRoom10: { activated: true }, nonceEnforcement: { activated: true, activationHeight: 0 } },
+  nodeVersion: { version: "1.0.0-rc.35", commit: "6efbaae1d337adc89009955b59585dc25bee568a", dirty: false },
+  forks: { l2psSettlement: { activated: true, activationHeight: 0 }, referenceBlockRoom10: { activated: true }, nonceEnforcement: { activated: true, activationHeight: 0 } },
 };
 const linked = (n: number, transactions: string[] = []) => ({
   number: n, hash: id(n), status: "confirmed",
@@ -111,7 +111,8 @@ function savedWindow() {
   type Row = { checked?: { number: number; hash: string; binding: string } };
   let row: Row | undefined;
   const writes: Row[] = [];
-  const run = (prove: Prove, block?: Scenario["block"]) => attempt(prove, {
+  const run = (prove: Prove, block?: Scenario["block"], connection?: Scenario["connection"]) => attempt(prove, {
+    connection,
     head: 2516, delay: 1, block,
     input: {
       signedReference: 100, closingBlock: { number: 2500, hash: id(2500) },
@@ -327,12 +328,12 @@ it("finishes on the second 45 second call at two seconds per read and starts fre
   for (const reader of [prove, restarted]) {
     const second = attempt(reader, { budget: 45_000 });
     assert.deepEqual(await second.result, proof);
-    assert.deepEqual(second.counts(), [20, 20, 20]);
+    assert.deepEqual(second.counts(), [21, 21, 21]);
     assert.deepEqual(second.hashes, [target, target]);
   }
   const uninterrupted = attempt(await freshProof());
   assert.deepEqual(await uninterrupted.result, proof);
-  assert.deepEqual(uninterrupted.counts(), [37, 37, 37]);
+  assert.deepEqual(uninterrupted.counts(), [38, 38, 38]);
 });
 
 it("uses the verified part of a batch when the interval ends during its reads", async () => {
@@ -511,10 +512,11 @@ it("fits serial replies within each request and resumes an interrupted signed wi
   // The minimum and calls describe the ordinary scan with all five margin
   // blocks fresh. Only an interrupted signed scan can use the shorter retry.
   const cases = [
-    { budget: 45_000, input: {}, before: 0, after: 0, minimum: 15, calls: [1, 2, Infinity], resumed: [1, 2, 5], boundary: { delay: 2_999, expected: 4 } },
-    { budget: 30_000, input: {}, before: 0, after: 0, minimum: 15, calls: [2, Infinity, Infinity], resumed: [2, 5, 7], boundary: { delay: 1_999, expected: 4 } },
+    { budget: 45_000, input: {}, before: 0, after: 0, minimum: 15, calls: [1, 2, Infinity], resumed: [1, 2, 5], boundary: { delay: 2_999, expected: 5 } },
+    { budget: 30_000, input: {}, before: 0, after: 0, minimum: 15, calls: [2, Infinity, Infinity], resumed: [2, 5, 8], boundary: { delay: 1_999, expected: 5 } },
     // Three identity reads and status precede the proof. The address and head follow.
-    { budget: 45_000, input: {}, before: 4, after: 2, minimum: 15, calls: [1, 3, Infinity], resumed: [1, 3, 6] },
+    // Known limit: at 3,000 ms per read the last reads no longer fit in one request, so the write stays held.
+    { budget: 45_000, input: {}, before: 4, after: 2, minimum: 15, calls: [1, 3, Infinity], resumed: [1, 3, Infinity] },
     // A seller line checks identity, account and head before the unused-number proof.
     { budget: 30_000, input: { signedReference: undefined, hash: null }, before: 5, after: 0, minimum: 13, calls: [1, Infinity, Infinity] },
     { budget: 30_000, input: { signedReference: undefined }, before: 0, after: 0, minimum: 15, calls: [1, Infinity, Infinity] },
@@ -531,7 +533,7 @@ it("fits serial replies within each request and resumes an interrupted signed wi
       const cold = await attempt(await freshProof(), { input }).result;
       assert.deepEqual(cold, proof);
       let finished = Infinity;
-      for (let call = 1; call <= 7; call++) {
+      for (let call = 1; call <= 8; call++) {
         const run = attempt(prove, { input, delay, budget: budget - before * delay });
         try {
           assert.deepEqual(await run.result, cold);
@@ -561,7 +563,7 @@ it("reconnects an interrupted margin only for the same proof, through an identic
   assert.deepEqual(await retry.result, proof);
   assert.deepEqual(retry.blocks, [end]);
   assert.deepEqual(retry.answered, ["getNetworkInfo", "getLastBlockNumber", "getBlockByNumber",
-    "getTransactionStatus", "getTxByHash", "getLastBlockNumber", "getNetworkInfo", "getTransactionHistory"]);
+    "getTransactionStatus", "getTxByHash", "getLastBlockNumber", "getTransactionHistory", "getAddressNonce", "getNetworkInfo"]);
   const next = attempt(prove);
   assert.deepEqual(await next.result, proof);
   assert.deepEqual(next.blocks, [reference, closing, ...through(end - 5, end)]);
@@ -691,10 +693,10 @@ it("finishes alternating purchases and repeats each proof with fresh checks", as
     const cold = await attempt(await freshProof(), write).result;
     const second = attempt(prove, { ...write, budget: 45_000 });
     assert.deepEqual(await second.result, cold);
-    assert.deepEqual(second.counts(), [20, 20, 20]);
+    assert.deepEqual(second.counts(), [21, 21, 21]);
     const repeat = attempt(prove, { ...write, budget: 45_000 });
     assert.deepEqual(await repeat.result, cold);
-    assert.deepEqual(repeat.counts(), [15, 15, 15]);
+    assert.deepEqual(repeat.counts(), [16, 16, 16]);
     assert.deepEqual(repeat.hashes, [write.input.hash, write.input.hash]);
   }
 });
@@ -706,7 +708,7 @@ it("combines verified ranges from overlapping reads in either completion order",
   for (const write of [earlier, {}]) {
     const run = attempt(prove, { ...write, budget: 45_000 });
     assert.deepEqual(await run.result, await attempt(await freshProof(), write).result);
-    assert.deepEqual(run.counts(), [20, 20, 20]);
+    assert.deepEqual(run.counts(), [21, 21, 21]);
   }
 });
 
@@ -888,7 +890,7 @@ it("requires a stable chain id, schedule and node build throughout the call", as
   for (const field of ["chainId", "forkScheduleDigest", "name", "commit", "commitShort", "builtAt", "dirty"]) {
     const changed = field === "chainId" || field === "forkScheduleDigest"
       ? { ...info, [field]: id(802) }
-      : { ...info, nodeVersion: { ...info.nodeVersion, [field]: field === "dirty" ? false : id(802) } };
+      : { ...info, nodeVersion: { ...info.nodeVersion, [field]: field === "dirty" ? true : id(802) } };
     await checkDiscard({ networkInfo: (i) => i === 1 ? info : changed });
   }
 });
@@ -994,4 +996,71 @@ it("checks the exact parent and height across separately retained ranges", async
     assert.deepEqual(await next.result, await attempt(await freshProof(), { head }).result);
     assert.deepEqual(next.blocks, full);
   }
+});
+
+
+it("resumes a serialized prefix at its boundary on a new connection", async () => {
+  const cache = savedWindow();
+  const first = cache.run(await freshProof(), n => n === 165 ? null : linked(n));
+  await assert.rejects(first.result, held);
+  const saved = cache.checked();
+  assert.ok(saved && saved.number > 100);
+  const retry = cache.run(await freshProof(), undefined, async () => "another");
+  assert.deepEqual(await retry.result, proof);
+  assert.deepEqual(retry.blocks, through(saved.number, 2516));
+});
+
+it("refuses a connection replacement inside one proof even with identical block answers", async () => {
+  const reads = ["opening", "replacement"];
+  const scan = attempt(await freshProof(), { connection: async () => reads.shift()! });
+  await assert.rejects(scan.result, { ...held, cause: new Error("the connection changed during the proof") });
+  assert.deepEqual(scan.blocks, full);
+});
+
+it("resumes a timed out locked scan with a new opaque handle and verifies its boundary", async () => {
+  let saved: { prefix: { last: { number: number; hash: string } } } | undefined;
+  const timeout = Object.assign(new Error("block timeout"), { kind: "timeout" });
+  const run = async (fail: boolean, chainIdentity = pins.chainIdentity, commit = info.nodeVersion.commit) => {
+    const handle = {};
+    const prove = await freshProof();
+    return attempt(input => prove({ ...input, reads: { ...input.reads, connection: async () => handle } }), {
+      delay: 1, networkInfo: () => ({ ...info, nodeVersion: { ...info.nodeVersion, commit } }), block(n) { if (fail && n === 107) throw timeout; return linked(n); },
+      input: { fresh: true, pins: { ...pins, chainIdentity }, timeoutProgress: {
+        previous: structuredClone(saved), close: { number: closing, hash: id(closing) }, context: "locked",
+        isTimeout: error => error === timeout, async remember() { assert.fail("no listing"); },
+        async save(row) { saved = JSON.parse(JSON.stringify(row)); },
+      } },
+    });
+  };
+  await assert.rejects((await run(true)).result, error => error === timeout);
+  assert.equal(saved?.prefix.last.number, 101);
+  const retry = await run(false);
+  assert.deepEqual(await retry.result, proof);
+  assert.deepEqual(retry.blocks, through(101, end));
+  // A row of another chain or node build, or a damaged one, ends this turn without a result. The caller took the row away
+  // before the scan, so the next turn reads every block from the first and finishes.
+  const row = structuredClone(saved!);
+  for (const change of ["chain", "build", "damage"]) {
+    saved = structuredClone(row);
+    if (change === "damage") saved.prefix.last.hash = id(9);
+    const again = () => run(false, change === "chain" ? id(2) : undefined, change === "build" ? id(801) : undefined);
+    const stopped = await again();
+    await assert.rejects(stopped.result, held, change);
+    assert.deepEqual(stopped.blocks, [], change);
+    saved = undefined;
+    const next = await again();
+    if (change === "build") {
+      // Another commit proves no end, whatever was saved.
+      await assert.rejects(next.result, { ...held, cause: new Error("only the reviewed clean rc.35 build can prove the end of a write") });
+      assert.deepEqual(next.blocks, [], change);
+      continue;
+    }
+    assert.deepEqual(await next.result, proof, change);
+    assert.deepEqual(next.blocks, full, change);
+  }
+});
+
+it("holds an otherwise complete resumed window on rc.33", async () => {
+  const prove = await freshProof();
+  await assert.rejects(attempt(prove, { networkInfo: () => ({ ...info, nodeVersion: { version: "1.0.0-rc.33" } }) }).result, held);
 });

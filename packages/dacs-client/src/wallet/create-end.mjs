@@ -1,4 +1,4 @@
-import { windowVersion } from '@kynesyslabs/dacs/substrate';
+import { savedWindowBuild } from '@kynesyslabs/dacs/substrate';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { lastRunBlock } from './reference-block-window.mjs';
 
@@ -13,6 +13,9 @@ export function destinationOnly(row) {
 }
 
 const confirmed = block => height(block?.number) && hashOf(block.hash);
+
+// An end is final once it was proven and saved with both fork facts. Without them it was never proven completely, so it holds.
+export const savedForks = closing => height(closing?.forks?.l2psSettlement) && typeof closing.forks.referenceBlockRoom10 === 'boolean';
 
 export const provedFailure = ({ failure, nonce }) => height(nonce) && nonce > 0
   && height(failure?.blockNumber) && hashOf(failure.blockHash)
@@ -32,17 +35,18 @@ function matchesStorageWrite(row, pins, signed) {
 export function fullWindow(row, signed) {
   if (Object.hasOwn(row, 'storageWriteReferenceBlock') && !height(row.storageWriteReferenceBlock)) return false;
   const last = lastRunBlock(signed.content.reference_block, row.storageWriteReferenceBlock);
-  return height(last) && windowVersion(row.closing?.build) && confirmed(row.closing?.block) && row.closing.block.number >= last;
+  return height(last) && savedWindowBuild(row.closing?.build) && savedForks(row.closing) && confirmed(row.closing?.block) && row.closing.block.number >= last;
 }
 
 // Key retirement proves only the call whose exact content it retained. A signed
 // write needs its own intent, including the closing block for an unused number.
 export function provedCreateEnd(row, pins, signed = row?.signedTransaction) {
   const { block, proof } = row?.closing ?? {};
+  if (!savedForks(row?.closing)) return false;
   if (pins === undefined && row?.stage === 'key-called') {
     const last = lastRunBlock(row.referenceBlock);
     if (!hashOf(row.requestHash) || typeof row.requestId !== 'string' || !row.requestId
-      || !height(last) || !windowVersion(row.closing?.build) || !confirmed(block) || block.number < last || !height(row.nonce) || !row.nonce
+      || !height(last) || !savedWindowBuild(row.closing?.build) || !confirmed(block) || block.number < last || !height(row.nonce) || !row.nonce
       || typeof row.contentJson !== 'string' || sha256Hex(row.contentJson) !== row.hash
       || proof?.sameLogicalAddress !== false || proof.numberUsedBy !== null) return false;
     try {
@@ -51,7 +55,7 @@ export function provedCreateEnd(row, pins, signed = row?.signedTransaction) {
     } catch { return false; }
   }
   if (!agreement(signed) || !matchesStorageWrite(row, pins, signed) || !provedFailure(row)) return false;
-  if (row.failure.usedByFailure === true) return block === null || (windowVersion(row.closing?.build) && confirmed(block));
+  if (row.failure.usedByFailure === true) return block === null || (savedWindowBuild(row.closing?.build) && confirmed(block));
   return fullWindow(row, signed);
 }
 

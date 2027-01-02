@@ -4,6 +4,8 @@ import { sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
 import { register } from 'node:module';
 register('./helpers/proposal-gate-loader.mjs', import.meta.url);
+// The delegated world starts its seller on the practice deployment, which needs this registration.
+await import('./helpers/practice-deployment.mjs');
 const { delegatedBuyerWorld, plannedPurchase } = await import('./helpers/delegated-buyer-world.mjs');
 
 // Exercise the service's gate independently of the delegated host's transport. The integration tests exercise the

@@ -437,6 +437,7 @@ test('A stays provable when B failed in its own confirmed block and used the num
   const block = { number: 12, status: 'confirmed', hash: '4'.repeat(64), content: { ordered_transactions: [hash] } };
   const reads = {
     journal, pins: connection, binding: connection, kept: true, context: () => connection, recover: () => connection,
+    checkRoute: async () => reads.context().connectionId,
     readStatus: h => h === hash && { state: 'failed', blockNumber: block.number },
     failedInBlock: status => status.state === 'failed' && status.blockNumber === block.number,
     node(message, data) {
@@ -464,7 +465,7 @@ test('A stays provable when B failed in its own confirmed block and used the num
     result: (status, details) => ({ status, ...details }),
   });
   const failure = { blockNumber: block.number, blockHash: block.hash, nonceFence: nonce - 1, usedByFailure: true };
-  assert.deepEqual(rows.get(key).closing, { build: '1.0.0-rc.33', block: null });
+  assert.deepEqual(rows.get(key).closing, { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: null });
   assert.deepEqual(rows.get(key).failure, failure);
   assert.deepEqual(rows.get(b.planKey).failure, failure);
   const saved = structuredClone(rows);
@@ -496,7 +497,7 @@ test('A stays provable when B failed in its own confirmed block and used the num
 
 function signedEnd(b, failed) {
   const { hash } = b.tx, { nonce } = b.plan;
-  const closing = { build: '1.0.0-rc.33', block: { number: 21, hash: '3'.repeat(64) } };
+  const closing = { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { number: 21, hash: '3'.repeat(64) } };
   const failure = { nonceFence: nonce - 1, blockNumber: 21 };
   const intent = { stage: 'failed', hash, nonce, networkBinding: binding, signedTransaction: b.tx, failure, closing };
   const call = { ...b.called };

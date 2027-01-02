@@ -1,3 +1,4 @@
+import { nodeDrop } from '../../../test/helpers/dropped-status.mjs';
 import { BOUND_PIN_VERSION, NOW, confirmPayment, leasePayment, openPaymentRelay, releasePayment, sendPayment, signPayment } from './helpers/native-payment-relay.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -10,9 +11,12 @@ import { createEffectHistory, nativeWalletLaneKey } from '../src/wallet/effect-h
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { checkEndedPayment, checkEndedPaymentCopyTable } from './helpers/ended-payment-cancel.mjs';
 import { createEphemeralWallet } from './fixtures/wallet.mjs';
+import { bindProofRoute } from '@kynesyslabs/dacs/substrate';
+import { withRigProfile } from '@kynesyslabs/dacs/rig';
+import { makeRigFixture, withOperator } from '../../../test/rig/client-profile.mjs';
 
 const standIns = installRetainedReadbackStandIns();
-const { retainedLaneWorld } = await import('./helpers/retained-native-lane-world.mjs');
+const { IDENTITY, retainedLaneWorld } = await import('./helpers/retained-native-lane-world.mjs');
 const { readIssuedRows } = await import('../src/devnet-demo/payment-attribution.mjs');
 const { sellerCommitmentWitness } = await import('../src/dacs/retained-native-lane-proof.mjs');
 
@@ -28,7 +32,7 @@ async function preparePayment(t, options) {
     return w;
   };
   const p = await w.issue('TEST-reply', { createNonce: 1, deadline: NOW + 1_800_000 });
-  const chain = createReferenceBlockNode({ address: w.wallet.address, signHex: w.wallet.signHex, notFoundMode: '404' });
+  const chain = createReferenceBlockNode({ address: w.wallet.address, signHex: w.wallet.signHex, notFoundMode: '404', reviewed: true });
   chain.number = 1;
   const request = await signPayment(w, p, { change: { reference_block: 100 } });
   return { w, p, chain, request };
@@ -64,7 +68,7 @@ async function issued(t, stage, options = {}, before = async () => {}) {
   const records = await createEffectHistory({ journal: w.durable }).readLane({ lane });
   assert.equal(records.at(-1).state, stage === 'broadcast-started' ? 'dispatch-unknown' : 'dispatch-acknowledged');
   const scope = { operationId: records.at(-1).operationId, lane, hash };
-  return { w, p, request, chain, rows, scope, intent, read: () => w.native.source.binding({ phase: 'readback', address, hash }),
+  return { w, p, request, chain, rows, scope, intent, relay, read: () => w.native.source.binding({ phase: 'readback', address, hash }),
     cancel: () => w.service.cancel({ accountId: w.accountId, operationId: p.operationId }) };
 }
 
@@ -81,13 +85,13 @@ async function recheckWorld(t, interrupt, readback = (source, req) => source.bin
   });
   const { address, hash } = request;
   const lane = nativeWalletLaneKey(w.native.source.pins, address), intent = `devnet/native-transfer/${hash}`;
-  const relay = openPaymentRelay({ ...w.durable, async putPaymentPair(wallet, key, value, expected) {
+  const relay = openPaymentRelay({ ...w.durable, async putPaymentPair(wallet, key, value, expected, beforePublish) {
     // Reproduce a legacy journal stop after committing the withheld intent.
     if (stopped && key === intent && value.stage === 'failed') {
       await w.durable.put(key, value);
       throw new Error('TEST-interrupted-lane-save');
     }
-    await w.durable.putPaymentPair(wallet, key, value, expected);
+    await w.durable.putPaymentPair(wallet, key, value, expected, beforePublish);
   } }, { nonce: () => 1, stopped: () => stopped, onWrite(key, value) {
     if (interrupt && key === intent && value.stage === 'broadcast-started') stopped = true;
   } });
@@ -235,7 +239,7 @@ test('a permanently dropped payment waits through restart and every window block
   await held();
   for (const row of await rows()) {
     assert.equal(row.closing.block.number, 111);
-    assert.equal(row.closing.build, '1.0.0-rc.33');
+    assert.equal(row.closing.build, '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a');
   }
   await w.restart();
   chain.later(15);
@@ -303,15 +307,56 @@ async function dropAcrossBuilds(world) {
   return node;
 }
 
-async function endedByDrop(t) {
-  const world = await issued(t, 'broadcast-answered'), { w, p, chain, rows } = world, node = await dropAcrossBuilds(world);
+async function endedByDrop(t, options) {
+  const world = await issued(t, 'broadcast-answered', options), { w, p, chain, rows } = world, node = await dropAcrossBuilds(world);
   chain.later(11);
   assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
   chain.later(16);
   assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
-  assert.ok((await rows()).every(row => row.stage === 'failed' && row.closing.build === '1.0.0-rc.33'));
+  assert.ok((await rows()).every(row => row.stage === 'failed' && row.closing.build === '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a'));
   return { ...world, node };
 }
+
+test('a node change inside the closing window frees no payment, and the new node ends it and takes the next one', async t => {
+  const world = await issued(t, 'broadcast-answered'), { w, p, chain, rows, cancel, request } = world;
+  const blocks = reportDrop(world), { reply } = chain, commit = '6efbaae1d337adc89009955b59585dc25bee568a';
+  const info = await chain.handle({ method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] });
+  let nodeVersion = { version: '1.0.0-rc.33' };
+  chain.reply = (message, data) => message === 'getNetworkInfo' ? { ...info, response: { ...info.response, nodeVersion } } : reply(message, data);
+  const held = async (number, build) => {
+    assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+    for (const row of await rows()) {
+      assert.deepEqual([row.stage, row.closing.block.number, row.closing.build], ['broadcast-answered', number, build]);
+    }
+    await assert.rejects(cancel(), { code: 'invalid_state' });
+    await staysLocal(world);
+  };
+  chain.later(11);
+  await held(111, '1.0.0-rc.33');
+  // The same node comes back as another known build before the old window ends.
+  chain.later(8);
+  nodeVersion = { version: '1.0.0-rc.35', commit, dirty: false };
+  await held(119, '1.0.0-rc.35@' + commit);
+  await w.restart();
+  // Block 127 would have ended the window of the old build.
+  chain.later(15);
+  await held(119, '1.0.0-rc.35@' + commit);
+  blocks.clear();
+  chain.later(1);
+  assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+  for (let height = 100; height <= 135; height++) assert.ok(blocks.has(height), `missing block ${height}`);
+  assert.equal((await cancel()).cancelled, true);
+  assert.equal(w.sends(), 0);
+
+  const next = await signPayment(w, await w.issue('TEST-next', { createNonce: 2 }), { change: { reference_block: chain.head } });
+  assert.notEqual(next.hash, request.hash);
+  const relay = openPaymentRelay(w.durable, { nonce: () => 2 });
+  try {
+    await sendPayment(relay, next);
+    assert.deepEqual(relay.broadcasts, [next.hash]);
+  } finally { await relay.transport.close(); }
+  assert.equal((await w.durable.get(`devnet/native-transfer/${request.hash}`)).stage, 'failed');
+});
 
 for (const version of ['0.9.8', 'TEST-unknown']) {
   test(`a payment ended by its proof is still cancelled when the node moves to build ${version} and repeats the drop`, async t => {
@@ -364,6 +409,31 @@ test('a repeated drop after proof cannot cancel against a conflicting answer for
   assert.equal(w.sends(), 0);
 });
 
+test('after the saved end only a drop without a block leaves the payment cancellable, and nothing is signed or sent', async t => {
+  const wallet = createEphemeralWallet();
+  let signs = 0;
+  const { w, p, request, chain, rows, cancel, relay } = await endedByDrop(t, { ownRpc: false, buyerWallet: { ...wallet, signHex(message) { signs++; return wallet.signHex(message); } } });
+  const saved = await rows(), { reply } = chain;
+  const counts = () => ({ signs, confirms: relay.confirms.length + chain.confirms.length, broadcasts: relay.broadcasts.length + chain.broadcasts.length, transfers: w.sends() });
+  const before = counts();
+  assert.deepEqual([before.confirms, before.broadcasts, before.transfers], [1, 1, 0]);
+  let status;
+  chain.reply = (message, data) => message === 'getTransactionStatus' && data.hash === request.hash ? { extra: null, require_reply: false, ...status } : reply(message, data);
+  for (const answer of [{ state: 'dropped', blockNumber: 108 }, { state: 'dropped', blockNumber: null }, { state: 'included', blockNumber: 108 },
+    { state: 'failed', blockNumber: 108 }, { state: 'pending' }, { state: 'TEST-other' }, null]) {
+    status = { result: 200, response: answer };
+    assert.notEqual((await w.recheck(p).catch(({ code }) => ({ verification: { outcome: code } }))).verification.outcome, 'never_executed', JSON.stringify(answer));
+    assert.notEqual((await cancel().catch(({ code }) => ({ refused: code }))).cancelled, true, JSON.stringify(answer));
+    assert.equal(w.operation(p).status, 'payment_uncertain', JSON.stringify(answer));
+    assert.deepEqual(await rows(), saved, JSON.stringify(answer));
+  }
+  assert.deepEqual(counts(), before);
+  status = { result: 200, response: { state: 'dropped' } };
+  assert.equal((await cancel()).cancelled, true);
+  assert.equal(w.history(p).filter(event => event.type === 'cancelled').length, 1);
+  assert.deepEqual(counts(), before);
+});
+
 test('a proof saved only on the intent still reaches the lane after a build change with the drop repeated', async t => {
   const { w, p, node, rows, scope, cancel } = await endedByDrop(t), [lane, saved] = await rows();
   const open = { ...lane, stage: 'broadcast-answered' };
@@ -404,6 +474,77 @@ test('after a build change a repeated drop holds a payment whose proof is unfini
   await w.durable.put(scope.lane, lane);
   assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
   assert.equal(w.sends() + open.w.sends(), 0);
+});
+
+test('a five-member drop on a buyer payment leaves reservation, purchase, and signature unchanged without full proof', async t => {
+  const { w, p, request, chain, rows, cancel } = await issued(t, 'broadcast-answered');
+  const saved = await rows();
+  chain.reply = (message, data) => {
+    if (message === 'getTransactionStatus' && data.hash === request.hash)
+      return { result: 200, response: nodeDrop(chain.head), extra: null, require_reply: false };
+    if (message === 'getTxByHash' && data.hash === request.hash)
+      return { result: 404, response: null, extra: { reason: 'not_found', checkedThroughBlock: chain.head }, require_reply: false };
+  };
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+    await assert.rejects(cancel(), { code: 'invalid_state' });
+    assert.equal(w.operation(p).status, 'broadcast_reported');
+    assert.deepEqual(await rows(), saved);
+    assert.equal(w.sends(), 0);
+  }
+});
+
+test('a five-member drop carried through the whole never-executed proof holds at every earlier step and frees only at the end', async t => {
+  const world = await issued(t, 'broadcast-answered'), { w, p, chain, rows, cancel, request } = world;
+  const blocks = new Set();
+  let drops = 0, missingBlock = null;
+  chain.reply = (message, data) => {
+    if (message === 'getBlockByNumber') {
+      if (data.blockNumber === missingBlock) return { result: 200, response: null, extra: null, require_reply: false };
+      blocks.add(data.blockNumber);
+    }
+    if (message === 'getTransactionStatus' && data.hash === request.hash) {
+      drops++;
+      return { result: 200, response: nodeDrop(chain.head), extra: null, require_reply: false };
+    }
+    if (message === 'getTxByHash' && data.hash === request.hash)
+      return { result: 404, response: null, extra: { reason: 'not_found', checkedThroughBlock: chain.head }, require_reply: false };
+  };
+  const held = async () => {
+    const { verification } = await w.recheck(p);
+    assert.equal(verification.outcome, 'awaiting_inclusion');
+    assert.match(verification.nextStep, /may have been sent.*do not pay again/i);
+    assert.ok((await rows()).every(row => row.stage === 'broadcast-answered'));
+    await assert.rejects(cancel(), { code: 'invalid_state' });
+    await staysLocal(world);
+  };
+  chain.later(10);
+  await held();
+  assert.ok((await rows()).every(row => row.closing === undefined));
+  chain.later(1);
+  await held();
+  for (const row of await rows()) {
+    assert.equal(row.closing.block.number, 111);
+    assert.equal(row.closing.build, '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a');
+  }
+  await w.restart();
+  chain.later(15);
+  await held();
+  blocks.clear();
+  chain.later(1);
+  missingBlock = 105;
+  await held();
+  missingBlock = null;
+  blocks.clear();
+  assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+  assert.ok(drops > 0);
+  for (let height = 100; height <= 127; height++) assert.ok(blocks.has(height), `missing block ${height}`);
+  assert.ok((await rows()).every(row => row.stage === 'failed' && row.hash === request.hash));
+  assert.equal((await cancel()).cancelled, true);
+  assert.equal(w.history(p).filter(event => event.type === 'cancelled').length, 1);
+  assert.equal(w.sends(), 0);
+  const next = await w.issue('TEST-next', { createNonce: 2 });
+  assert.equal(w.operation(next).status, 'payment_handoff');
 });
 
 test('reading back an ended payment asks for no head, build or body when the drop is repeated', async t => {
@@ -1077,7 +1218,7 @@ for (const [kind, stage, end] of [['a withheld', 'broadcast-started', 'dispatch-
     const dispatch = 'p' + (references.length + 1);
     await w.recordPasses(transaction, [...passes, [dispatch, 'signed'], [dispatch, 'dispatch-started'], ...(end ? [[dispatch, end]] : [])]);
     const close = async number => {
-      const closing = { stage, build: '1.0.0-rc.33', block: { number, hash: 'e'.repeat(64) } };
+      const closing = { stage, build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { number, hash: 'e'.repeat(64) } };
       const row = { ...other, closing, failure: { blockNumber: number, nonceFence: other.nonce - 1 } };
       await w.durable.put(intentKey(other), row);
       await w.durable.put(paymentLane(w), row);
@@ -1107,7 +1248,7 @@ test('a completed closing and its withheld dispatch passes confirm the remaining
   const { w, p, own, other } = await paymentPair(t);
   const block = { number: 100, hash: 'e'.repeat(64) };
   const failure = { blockNumber: block.number, nonceFence: other.nonce - 1 };
-  const closed = { ...other, closing: { build: '1.0.0-rc.33', block }, failure };
+  const closed = { ...other, closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block }, failure };
   const hold = async row => {
     await w.durable.put(intentKey(other), row);
     await assert.rejects(w.recheck(p), waitsForRecords(own, other));
@@ -1116,7 +1257,7 @@ test('a completed closing and its withheld dispatch passes confirm the remaining
   await hold(closed);
   await w.recordPasses(other.signedTransaction, withheld);
   await hold({ ...closed, closing: { block: null } });
-  await hold({ ...closed, closing: { build: '1.0.0-rc.33', block: { ...block, hash: '' } } });
+  await hold({ ...closed, closing: { build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { ...block, hash: '' } } });
   await hold({ ...closed, failure: other.failure });
   await hold({ ...closed, failure: { ...failure, blockNumber: block.number + 1 } });
   await hold({ ...closed, failure: { ...failure, nonceFence: other.nonce } });
@@ -1213,6 +1354,128 @@ test('cancellation reports an unreadable payment history when the observer has n
   assert.equal(w.sends(), 0);
 });
 
+test('a connection change during history read prevents copying a saved closing block to the lane', async t => {
+  const { w, chain, rows, scope, read } = await issued(t, 'broadcast-answered');
+  chain.later(11);
+  assert.equal((await read()).disposition, 'pending');
+  const [, saved] = await rows();
+  assert.equal(saved.closing.block.number, 111);
+  const original = { ...saved, closing: { block: null, stage: saved.stage } };
+  await w.durable.put(scope.lane, original);
+  const { context, journal, writes } = w.native;
+  const { connectionId } = context, { entries } = journal;
+  const before = writes.length;
+  journal.entries = async () => {
+    const history = await entries();
+    context.connectionId = 'TEST-replaced';
+    return history;
+  };
+  assert.equal((await read()).disposition, 'pending');
+  assert.equal(context.connectionId, 'TEST-replaced');
+  assert.equal(writes.length, before);
+  assert.deepEqual(await rows(), [original, saved]);
+  journal.entries = entries;
+  context.connectionId = connectionId;
+  assert.equal((await read()).disposition, 'pending');
+  assert.deepEqual(await rows(), [saved, saved]);
+});
+
+for (const repair of [false, true]) {
+  test(`a changed connection stops the atomic payment ${repair ? 'withheld repair' : 'closing mark'} at publication`, async t => {
+    const { w, p, request, chain } = await preparePayment(t);
+    const { hash, tx, address } = request, lane = paymentLane(w), intent = intentKey(request);
+    const row = { hash, stage: 'broadcast-started', nonce: p.expectedNonce, signedTransaction: tx,
+      networkBinding: await w.native.source.observeBinding() };
+    const kept = repair ? { ...row, stage: 'failed', failure: { withheld: true } } : row;
+    await w.durable.put(lane, row);
+    await w.durable.put(intent, kept);
+    const confirmation = { result: 200, response: { data: { valid: true, transaction: tx, reference_block: 100 } } };
+    await w.recordPasses(tx, sending.map(([pass, state]) => [pass, state, state === 'confirm-acknowledged' ? confirmation : undefined]));
+    readReferenceChain(w, chain);
+    chain.later(11);
+    const { journal, context, source } = w.native;
+    const { putPaymentPair } = journal;
+    let attempts = 0;
+    journal.putPaymentPair = (...args) => {
+      attempts++;
+      context.connectionId = 'TEST-changed-at-publish';
+      return putPaymentPair(...args);
+    };
+    const result = source.binding({ phase: 'readback', address, hash });
+    if (repair) await assert.rejects(result, { code: 'readback_unverified' });
+    else assert.equal((await result).disposition, 'pending');
+    assert.equal(attempts, 1);
+    assert.deepEqual(await w.durable.get(lane), row);
+    assert.deepEqual(await w.durable.get(intent), kept);
+  });
+}
+
+for (const included of [false, true]) {
+  test(`a rule that becomes active after a payment was sent refuses that connection, and the payment is ${included ? 'read as paid' : 'closed by its proof'} over a new one`, async t => {
+    const rig = await makeRigFixture(t, { rpc: 'https://127.0.0.1:53570', genesisHash: IDENTITY, reportedVersion: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a' });
+    await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async profile => {
+      const { w, p, request, chain } = await preparePayment(t, { profile, pinVersion: profile.record.pinVersion });
+      const { hash, tx, address } = request, lane = paymentLane(w), intent = intentKey(request);
+      tx.signature.data = w.wallet.signHex(`demos-tx:v1:${profile.signatureChainId}:${hash}`);
+      const { commit, dirty, endpoint } = profile.deployment.payload, activationHeight = 118;
+      const rule = (height, activated = true) => ({ activationHeight: height, activated, currentHeight: chain.head });
+      const info = () => ({ chainId: profile.signatureChainId, nodeVersion: { version: '1.0.0-rc.35', commit, dirty }, forks: {
+        l2psSettlement: rule(0),
+        osDenomination: rule(0), nonceEnforcement: rule(0), nonceIntegrity: rule(0), referenceBlockRoom10: rule(0),
+        signatureDomain: rule(profile.signatureDomainActivationHeight), laterRule: rule(activationHeight, chain.head >= activationHeight) } });
+      const connect = connectionId => {
+        const local = { endpoint, connectionId };
+        w.native.context.connectionId = connectionId;
+        w.native.checkRoute = bindProofRoute(() => local, IDENTITY, async () => info()).checkRoute;
+      };
+      const envelope = response => ({ result: 200, response, extra: '', require_reply: false });
+      let listed = false;
+      readReferenceChain(w, chain);
+      const { readNode } = w;
+      w.readNode = async (message, data) => {
+        if (message === 'getBlockByNumber' && data.blockNumber === 0) return Response.json(envelope({ number: 0, status: 'confirmed', hash: IDENTITY }));
+        const answer = await (await readNode(message, data)).json();
+        return Response.json(answer.result === 200 ? { ...answer, extra: '' } : answer);
+      };
+      chain.reply = (message, data) => {
+        if (message === 'getNetworkInfo') return envelope(info());
+        if (message === 'getChainIdentity') return envelope(profile.chain);
+        if (message === 'getTransactionStatus' && data.hash === hash) return envelope(!listed ? { state: 'dropped' }
+          : { state: 'included', blockNumber: 108, resultCommittedInBlock: 109, checkedThroughBlock: chain.head });
+      };
+      connect('TEST-before-the-rule');
+      const row = { hash, stage: 'broadcast-accepted', nonce: p.expectedNonce, signedTransaction: tx, networkBinding: await w.native.source.observeBinding() };
+      await w.durable.put(lane, row);
+      await w.durable.put(intent, row);
+      const confirmation = envelope({ data: { valid: true, transaction: tx, reference_block: 100 } });
+      await w.recordPasses(tx, [...sending, ['p2', 'dispatch-acknowledged']].map(([pass, state]) => [pass, state, state === 'confirm-acknowledged' ? confirmation : undefined]));
+      const rows = () => Promise.all([w.durable.get(lane), w.durable.get(intent)]);
+      const read = () => w.native.source.binding({ phase: 'readback', address, hash });
+      chain.later(11);
+      assert.equal((await read()).disposition, 'pending');
+      const saved = await rows();
+      assert.ok(saved.every(one => one.closing.block.number === 111));
+      chain.later(6);
+      assert.equal((await read()).disposition, 'pending', 'only the height moved');
+      chain.later(10);
+      if (included) { listed = true; chain.record(tx, 'confirmed', 108); chain.number = 2; }
+      for (let attempt = 0; attempt < 2; attempt++) await assert.rejects(read(), /signed route changed|proof connection changed/);
+      assert.deepEqual(await rows(), saved);
+      await w.restart();
+      connect('TEST-after-the-rule');
+      const answer = await read();
+      assert.equal(answer.disposition, included ? 'included' : 'failed');
+      if (!included) assert.equal(answer.resolved, true);
+      for (const one of await rows()) {
+        assert.equal(one.stage, included ? 'observed' : 'failed');
+        assert.deepEqual(one.signedTransaction, tx);
+        if (!included) assert.deepEqual(one.failure, { blockNumber: 111, nonceFence: p.expectedNonce - 1 });
+      }
+      assert.equal(w.sends(), 0);
+    }, { write() {} }));
+  });
+}
+
 for (const cut of ['mark', 'block', 'failure']) {
   test(`purchase recheck finishes a retained intent after a stop before the lane save at ${cut}`, async t => {
     const { w, p, request, chain, rows, intent, cancel } = await issued(t, 'broadcast-answered');
@@ -1225,14 +1488,14 @@ for (const cut of ['mark', 'block', 'failure']) {
     }
     const { put, putPaymentPair } = w.native.journal;
     let stopped = false;
-    w.native.journal.putPaymentPair = async (wallet, key, row, expected) => {
+    w.native.journal.putPaymentPair = async (wallet, key, row, expected, beforePublish) => {
       // Reproduce a legacy journal that persisted only the intent at this cut.
       if (!stopped && key === intent && (cut === 'mark' ? row.closing?.block === null : cut === 'block' ? row.closing?.block?.number === 111 : row.stage === 'failed')) {
         await put(key, row);
         stopped = true;
       }
       if (stopped) throw new Error('TEST-stop-after-intent');
-      return putPaymentPair(wallet, key, row, expected);
+      return putPaymentPair(wallet, key, row, expected, beforePublish);
     };
     const interrupted = await w.recheck(p);
     assert.equal(interrupted.verification.outcome, 'awaiting_inclusion');
@@ -1282,6 +1545,46 @@ for (const cut of ['mark', 'block', 'failure']) {
   });
 }
 
+for (const [form, passes] of [
+  ['before the refusal was recorded', () => sending],
+  ['after a second withheld dispatch', () => [...withheld, ['p3', 'signed'], ['p3', 'dispatch-started'], ['p3', 'dispatch-withheld']]],
+]) {
+  for (const restart of [false, true]) {
+    test(`an ordinary payment stopped between its two saves ${form} is repaired ${restart ? 'by a new process on a new connection' : 'on its first connection'}`, async t => {
+      const { w, p, chain, request } = await preparePayment(t);
+      const { hash, tx, address } = request, lane = paymentLane(w), intent = intentKey(request);
+      const row = { hash, stage: 'broadcast-started', nonce: p.expectedNonce, signedTransaction: tx, networkBinding: await w.native.source.observeBinding() };
+      await w.durable.put(lane, row);
+      await w.durable.put(intent, { ...row, stage: 'failed', failure: { withheld: true } });
+      const confirmation = { result: 200, response: { data: { valid: true, transaction: tx, reference_block: 100 } } };
+      await w.recordPasses(tx, passes().map(([pass, state]) => [pass, state, state === 'confirm-acknowledged' ? confirmation : undefined]));
+      const reconnect = async () => {
+        if (!restart) return;
+        const before = w.native.source;
+        await w.restart();
+        assert.notEqual(w.native.source, before);
+        w.native.context.connectionId = `TEST-new-process-${++connections}`;
+      };
+      const rows = () => Promise.all([w.durable.get(lane), w.durable.get(intent)]);
+      await reconnect();
+      assert.equal(w.native.context.connectionId === row.networkBinding.connectionId, !restart);
+      readReferenceChain(w, chain);
+      // No block of the window is confirmed yet, so this read only repairs the pair.
+      assert.equal((await w.native.source.binding({ phase: 'readback', address, hash })).disposition, 'pending');
+      assert.deepEqual(await rows(), [row, row]);
+      await reconnect();
+      chain.later(11);
+      assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+      assert.deepEqual((await rows()).map(saved => saved.closing.block.number), [111, 111]);
+      await reconnect();
+      chain.later(16);
+      assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+      assert.equal((await w.service.cancel({ accountId: w.accountId, operationId: p.operationId })).cancelled, true);
+      assert.equal(w.sends(), 0);
+    });
+  }
+}
+
 for (const [intentStage, laneStage, cut] of [
   ['broadcast-accepted', 'broadcast-started'],
   ['broadcast-answered', 'broadcast-answered'],
@@ -1315,7 +1618,7 @@ for (const [intentStage, laneStage, cut] of [
           closing: { block: null, stage: laneStage } };
         if (cut === 'closing block') await w.durable.put(lane, marked);
         const closing = cut === 'closing mark' ? marked.closing
-          : { block: { number: 111, hash: chain.blockHash(111) }, stage: laneStage, build: '1.0.0-rc.33' };
+          : { block: { number: 111, hash: chain.blockHash(111) }, stage: laneStage, build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true } };
         await w.durable.put(intent, { ...marked, closing });
       }
       await w.restart();

@@ -15,14 +15,15 @@ export function silentStderr() {
 
 // Re-sign fakeNode's profile with an https://127.0.0.1:<port> RPC origin and return a fetchImpl that routes
 // requests for that origin to fakeNode's local HTTP listener.
-export async function fakeHttpsRigNode(t, origins = {}) {
+export async function fakeHttpsRigNode(t, origins = {}, build) {
   const node = await fakeNode(t, origins);
+  if (build) Object.assign(node.info.nodeVersion, build);
   const raw = JSON.parse(readFileSync(node.options.out, 'utf8'));
   const httpsRpc = node.options.rpc.replace(/^http:/, 'https:');
   const operatorKey = createPrivateKey(readFileSync(join(node.options.keys, 'operator.pem')));
   const deployerKey = createPrivateKey(readFileSync(join(node.options.keys, 'deployment.pem')));
 
-  const payload = { ...raw.deployment.payload, endpoint: `${httpsRpc}/` };
+  const payload = { ...raw.deployment.payload, ...(build && { reportedVersion: build.version, commit: build.commit, dirty: build.dirty, artifactSha256: build.artifactSha256 }), endpoint: `${httpsRpc}/` };
   const depSig = { algorithm: 'ed25519', value: sign(null, Buffer.from('dacs-testnet-deployment:v1\n' + canonicalize(payload)), deployerKey).toString('base64url') };
   const body = { ...raw, rpcOrigins: [httpsRpc], deployment: { ...raw.deployment, payload, signature: depSig } };
   delete body.signature;

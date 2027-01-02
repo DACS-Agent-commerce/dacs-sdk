@@ -18,7 +18,7 @@ import { SELLER_APPROVAL_LEDGER_FILE } from '../src/cli/config.mjs';
 import { REPORT_LEDGER_MAX_BYTES } from '../src/cli/report-limits.mjs';
 
 async function listing(t, options = {}) {
-  const w = await lostWorld(t, { options }), chain = createReferenceBlockNode({ address: w.address, expiredMode: 'drop', notFoundMode: '404' });
+  const w = await lostWorld(t, { options }), chain = createReferenceBlockNode({ reviewed: true, address: w.address, expiredMode: 'drop', notFoundMode: '404' });
   const reply = w.node.reply;
   chain.onBroadcast = () => 'held';
   w.node.reply = async row => {
@@ -606,10 +606,20 @@ test('a saved Listing replacement stays held across restart while the spend of i
   assert.deepEqual(w.effects(), [1, 1]);
   const spent = w.spend();
   assert.equal(w.node.nonce, 1);
+  chain.later(1);
+  const blockOf = w.node.blockOf, spentBlock = chain.head;
+  w.node.blockOf = tx => (tx.hash === spent ? spentBlock : blockOf(tx));
   const reply = w.node.reply;
-  w.node.reply = row => {
+  w.node.reply = async row => {
     const call = row.body.params[0];
-    if (call.message === 'getBlockByNumber' && call.data.blockNumber === 1) return undefined;
+    if (call.message === 'getBlockByNumber' && call.data.blockNumber === spentBlock) {
+      const answer = await reply(row);
+      const body = await answer.json();
+      if (!w.control.hidden.has(spent)) {
+        body.response.content.ordered_transactions = [...body.response.content.ordered_transactions, spent];
+      }
+      return Response.json(body);
+    }
     return reply(row);
   };
   await w.world.restart();

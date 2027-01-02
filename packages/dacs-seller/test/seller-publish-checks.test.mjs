@@ -31,7 +31,7 @@ function assertNoRecovery(world, since) {
 // A finalized traced world whose Listing CREATE is left pending, so its one resend is eligible. Resolves the world, its
 // session, the Listing input, the CREATE's hash and the log index after the seeding.
 async function pendingWorld(t) {
-  const node = Object.assign(replayNode(), { version: '1.0.0-rc.33', room10: true });
+  const node = Object.assign(replayNode(), { version: '1.0.0-rc.35', room10: true });
   const opened = await listingWorld(t, { node, options: windowDeployment(t) });
   const seedingSince = opened.world.trace.baseline();
   const { hash } = await seedPendingCreate(opened.world, opened.listing);

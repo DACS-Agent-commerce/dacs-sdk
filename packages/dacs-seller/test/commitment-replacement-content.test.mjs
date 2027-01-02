@@ -550,3 +550,14 @@ test('a declined replacement retains the earlier intent and the operator decisio
   assert.equal((await w.publish()).status, 'rejected');
   assert.deepEqual([w.asked.length, w.keyed.length, w.chain.length], [2, 1, 0]);
 });
+
+test('a used number with no named user keeps the CREATE held', async () => {
+  const w = await replacementWorld();
+  w.controls.proofRead = (message) => (message === 'getTransactionHistory'
+    ? { result: 200, response: [], require_reply: false, extra: null }
+    : undefined);
+  const { error } = await settled(w.publish());
+  assert.equal(error?.code, 'indeterminate');
+  assert.match(error.message, /the account number was used without an identified transaction/);
+  assert.deepEqual([w.asked.length, w.keyed.length, w.chain.length], [0, 0, 0]);
+});

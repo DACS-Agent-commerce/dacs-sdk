@@ -34,11 +34,13 @@ export function servedOrder(content) {
  * answer, and `serve(answer)` may change or replace the whole answer. When `content.from` is another key, the wallet's signature is
  * the answer's `ed25519_signature`. `head` is the last confirmed block, two after BLOCK at first, `status`, `block`, `number`, `ownStatus` and
  * `ownBody` are the node's other replies, `network` its `getNetworkInfo` envelope, `late` the block LATE_BLOCK and `identity` another
- * answer to the chain identity read. `asked(name)` runs before each answer, and `requests` lists the names asked.
+ * answer to the chain identity read. `asked(name)` runs before each answer, and `requests` lists the names asked. With `named` the
+ * account history answers as a real node's does: it lists the other transaction once the account number has reached NUMBER. Without it
+ * the history cannot be read. `history` replaces that answer.
  */
-export function usedNumber(c) {
+export function usedNumber(c, { named = false } = {}) {
   const { address, signHex } = c.world.wallet, requests = [];
-  const node = { address, requests, prefix: '', number: NUMBER, head: BLOCK + 2, status: { state: 'included', blockNumber: BLOCK }, block: null, late: null, identity: null, asked: () => {},
+  const node = { address, requests, named, prefix: '', number: NUMBER, head: BLOCK + 2, status: { state: 'included', blockNumber: BLOCK }, block: null, late: null, identity: null, asked: () => {},
     content: nativePaymentContent({ from: address, to: STRANGER, amount: '1', nonce: NUMBER, timestamp: NOW }), body: {}, serve: (answer) => answer,
     ownStatus: undefined, ownBody: null, network: envelope(200, releaseNetworkInfo(), null),
     signed: () => signedTransaction(node.content, signHex, node.prefix),
@@ -52,7 +54,7 @@ export function usedNumber(c) {
   const answers = {
     getTransactionStatus: ({ hash }) => (own(hash) ? ['status own', node.ownStatus ?? envelope(404, { state: 'unknown', checkedThroughBlock: node.head }, { reason: 'not_found' })] : ['status other', envelope(200, node.status, '')]),
     getTxByHash: ({ hash }) => (own(hash) ? ['body own', node.ownBody ?? notFound(node.head)] : ['body other', envelope(200, body(), null)]),
-    getTransactionHistory: () => ['history', node.history ?? envelope(503, null, null)],
+    getTransactionHistory: () => ['history', node.history ?? (named ? envelope(200, node.number >= NUMBER ? [body()] : [], null) : envelope(503, null, null))],
     getAddressNonce: () => ['number', envelope(200, node.number, null)],
     getLastBlockNumber: () => ['head', envelope(200, node.head, null)],
     getNetworkInfo: () => ['network', node.network],
@@ -103,7 +105,8 @@ export async function assertHeld(c, tx, consumedByHash, message) {
 }
 /**
  * `tx` stays held beside the transaction `node` shows, and while its own blocks are not all confirmed. At PROVEN it is over, in the answer
- * and in both rows. Neither the other transaction nor the account number is read.
+ * and in both rows. Neither the other transaction nor the account number is read; beside a `named` node the last proof asks the number once,
+ * and the other transaction once when the number is used.
  */
 export async function assertReleased(c, tx, node, message) {
   await assertHeld(c, tx, node.hash, message);
@@ -114,5 +117,6 @@ export async function assertReleased(c, tx, node, message) {
   node.head = PROVEN;
   assert.deepEqual(await prove(c, tx, node.hash), released(tx), message);
   for (const row of await rowsOf(c, tx)) assert.deepEqual([row.stage, row.failure, row.signedTransaction.hash], ['failed', OVER, tx.hash], message);
-  assert.deepEqual(node.requests.filter((name) => ['status other', 'body other', 'number'].includes(name)), [], message);
+  const asked = !node.named ? [] : node.number >= NUMBER ? ['number', 'status other', 'body other'] : ['number'];
+  assert.deepEqual(node.requests.filter((name) => ['status other', 'body other', 'number'].includes(name)), asked, message);
 }

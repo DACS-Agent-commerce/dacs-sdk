@@ -2,7 +2,7 @@
 // The full proof also permits shortening observed dispatch histories. Wallet and approval holds are independent.
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
-import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS } from '@kynesyslabs/dacs/substrate';
+import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS, progressRoute } from '@kynesyslabs/dacs/substrate';
 import { DACS_SELLER_HTTP_PATHS as paths, inspectWireOperation, savedOrderKind, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { addressForClaim, normalizeDemosAddress } from '../dacs/demos-claims.mjs';
 import { AMOUNT_MISMATCH, openLateReports, paymentReports, recordLateAbsence } from '../dacs/refused-payment-reports.mjs';
@@ -32,11 +32,11 @@ const assignmentFields = assignments => assignments === undefined ? {} : { assig
 
 /** Whether `proof` is the whole saved proof that the order of `scope` ended without its payment. */
 export function completeUnpaidProof(proof, scope) {
-  const { closingBlock, head, first, last } = proof;
+  const { closingBlock, blocks, head, first, last } = proof;
   return proof.scope === scope && hash(closingBlock?.hash) && count(closingBlock.number)
     && count(head) && head >= closingBlock.number + distance && count(first) && first > 0
     && count(last) && count(closingBlock.account) && last >= closingBlock.account && closingBlock.account >= first
-    && proof.digest === hashOf({ scope, closingBlock, head, first, last, ...assignmentFields(proof.assignments) });
+    && proof.digest === hashOf({ scope, closingBlock, ...(blocks && { blocks }), head, first, last, ...assignmentFields(proof.assignments) });
 }
 
 export function paymentAssignments({ agent, db, seller, profile, inspectOperation, deliveryEvidenceEnabled = true }) {
@@ -152,7 +152,7 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
     const scope = hashOf({ jobId, seller, buyer, agreementHash, agreementAnchor, commitment, deadline, admittedAt: admission.admittedAt });
     const assignments = new Map();
     return { twoSided, assignments, scope, reports, buyer, agreementHash, address, payee, deadline, ref, tx, commitment, jobId, amountOs: terms.price.amountOs,
-      paymentFor: used => paymentFor(used, buyer, assignments) };
+      paymentFor: (used, payer = buyer) => paymentFor(used, payer, assignments) };
   }
 
   // This seller has the money of another amount, so its order ends only once the operator's review list names each such transfer. That
@@ -276,6 +276,7 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
     const save = async change => {
       turn.check();
       return artifacts.withWalletLock(key, async () => {
+        await chain.checkRoute(turn.signal);
         if (!isDeepStrictEqual(row, await artifacts.get(key)) || order(jobId)?.scope !== scope) throw new Error('order changed');
         // The claim can change while waiting for the wallet lock or the journal read.
         const assignments = change.progress?.assignments ?? change.assignments;
@@ -295,30 +296,41 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
     if (saved !== undefined && (saved?.scope !== scope || !count(saved.closingBlock?.time) || saved.closingBlock.time < current.deadline
       || !count(saved.closingBlock.number) || saved.closingBlock.number < tx.blockNumber || !hash(saved.closingBlock.hash)
       || !count(saved.closingBlock.account))) return;
-    const completed = saved?.digest !== undefined ? saved : undefined;
-    if (completed && !completeUnpaidProof(saved, scope)) return;
+    if (saved?.digest !== undefined && !completeUnpaidProof(saved, scope)) return;
+    // A closing that names no blocks read for the payment is proven again in full, unless it has returned its place before.
+    const completed = saved?.digest !== undefined && (saved.blocks || returned) ? saved : undefined;
+    const blocks = assignmentsKept(saved?.blocks?.assignments ?? []) ? saved?.blocks : undefined;
+    const assigned = () => assignmentFields(current.assignments.size ? [...current.assignments] : undefined);
     // Check the saved build even when the history proof was completed before restart.
     {
       const { network, chainIdentity } = pins;
-      const bind = (closingBlock, { first, through, block, below, agreementBlock, assignments }) =>
-        hashOf({ scope, closingBlock, network, chainIdentity, first, through, block, below, agreementBlock, ...assignmentFields(assignments) });
+      const route = progressRoute(pins.endpoint, chainIdentity);
+      const bind = (closingBlock, { first, through, block, below, agreementBlock, assignments, route }) =>
+        hashOf({ scope, closingBlock, network, chainIdentity, first, through, block, below, agreementBlock,
+          ...(route === undefined ? {} : { route }), ...assignmentFields(assignments) });
       // A checkpoint that doesn't name the Agreement's block and whether the lower numbers were read starts again.
-      const kept = saved?.progress, progress = count(kept?.agreementBlock) && typeof kept.below === 'boolean' ? kept : undefined;
+      const kept = saved?.progress;
+      let progress = count(kept?.agreementBlock) && typeof kept.below === 'boolean' ? kept : undefined;
       if (progress !== undefined && (!hash(progress?.digest) || progress.digest !== bind(saved.closingBlock, progress))) return;
       // Carry only the claims used to exclude payments in this saved prefix.
       const { assignments: prior = [] } = completed ?? progress ?? {};
       if (!Array.isArray(prior) || !assignmentsKept(prior)) return;
-      for (const [hash, claim] of prior) current.assignments.set(hash, claim);
+      // Validate the old digest and its claims first. A different or absent
+      // route gets a full history read, without inherited exclusions.
+      if (progress && progress.route !== route) progress = undefined;
+      for (const [hash, claim] of completed || progress ? prior : blocks?.assignments ?? []) current.assignments.set(hash, claim);
       const record = (closingBlock, checked) => {
         if (!checked) {
           current.assignments.clear();
           return save({ closingBlock });
         }
+        checked = { ...checked, route };
         if (current.assignments.size) checked = { ...checked, assignments: [...current.assignments] };
-        if (hash(checked.block.hash)) return save({ closingBlock, progress: { ...checked, digest: bind(closingBlock, checked) } });
+        if (hash(checked.block.hash)) return save({ closingBlock, blocks: row.unpaidClose.blocks, progress: { ...checked, digest: bind(closingBlock, checked) } });
       };
+      const saveBlocks = mark => save({ closingBlock: saved.closingBlock, blocks: { ...mark, ...assigned() } });
       const result = await turn.read(() => closedCommitmentProof({ chain, pins, address: current.address, tx: signed,
-        closingBlock: saved?.closingBlock, save: record, unpaid: { ...current, progress, complete: completed, observeBuild: twoSided ? observeBuild : undefined, remaining: turn.check } }, turn.signal),
+        closingBlock: saved?.closingBlock, save: record, unpaid: { ...current, progress, blocks, saveBlocks, complete: completed, observeBuild: twoSided ? observeBuild : undefined, remaining: turn.check } }, turn.signal),
       () => timedOut.add(jobId));
       turn.check();
       if (result.timedOut) timedOut.add(jobId);
@@ -331,9 +343,9 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
         if (!result.verifiedBuild || !isDeepStrictEqual(row, await artifacts.get(key))) return;
       } else {
         if (!result.proven) return;
-        const { head, first, last } = result, { closingBlock } = row.unpaidClose;
-        if (!assignmentsKept(current.assignments)) return;
-        const proof = { closingBlock, head, first, last, ...assignmentFields(current.assignments.size ? [...current.assignments] : undefined) };
+        const { head, first, last } = result, { closingBlock, blocks } = row.unpaidClose;
+        if (!blocks || !assignmentsKept(current.assignments)) return;
+        const proof = { closingBlock, blocks, head, first, last, ...assigned() };
         await save({ ...proof, digest: hashOf({ scope, ...proof }) });
       }
     }
@@ -356,6 +368,9 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
         turn.check();
         if (!currentProof(entry)) return;
       }
+      await chain.checkRoute(turn.signal);
+      turn.check();
+      if (!currentProof(entry)) return;
       const proof = row.unpaidClose.digest;
       // The store reads the line of a returned two-sided order as its closed commitment. That line never returns a place again.
       const verify = () => !returned && db.inTransaction && proven.get(jobId) === entry && ended(jobId);

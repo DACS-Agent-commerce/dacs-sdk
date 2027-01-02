@@ -15,6 +15,7 @@ import { keepsUnsentNumber } from '../src/wallet/native-dispatch-history.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { address, evidenceAdapter, evidenceChain, evidenceOf, memoryJournal, pins } from './helpers/evidence-write-chain.mjs';
 import { outcome, unsentWriteWorld } from './helpers/unsent-write-world.mjs';
+import { RC35_COMMIT, RC35_VERSION } from '../../../test/helpers/rc35-node-answer.mjs';
 
 const { adapterWorld, evidenceInput, recordOf } = await import('./helpers/payment-evidence-adapter-world.mjs');
 const { inPass } = await import('./helpers/effect-gate-world.mjs');
@@ -38,7 +39,7 @@ async function unsentWorld(t, { row, tx = signedCreate(address), record = {}, la
   let journal = openDurableWalletJournal({ path, mode: 'create' });
   t.after(() => { journal.close(); rmSync(directory, { recursive: true, force: true }); });
   const history = createEffectHistory({ journal }), signed = { ...signedRecord(LANE, tx, pins.pinVersion), ...record };
-  const w = { chain: evidenceChain(), tx,
+  const w = { chain: evidenceChain({ reviewed: true }), tx,
     async sign() {
       await history.append(signed);
       await history.append({ ...signed, state: 'confirm-started' });
@@ -83,7 +84,7 @@ for (const [name, row] of [['was refused at the last check before its send', WIT
 
 test('a closed write keeps its number until its end is saved, and the next evidence then takes that number', async t => {
   const c = await boundedCreateWorld(t, { pins }), { wallet } = c.world;
-  const chain = evidenceChain(), identity = pins.chainIdentity;
+  const chain = evidenceChain({ reviewed: true }), identity = pins.chainIdentity;
   chain.reply = (message, data) => message === 'getBlockByNumber' && data.blockNumber === 0
     ? { result: 200, response: { number: 0, status: 'confirmed', hash: identity, content: { ordered_transactions: [] } }, require_reply: false, extra: null } : undefined;
   c.answer = (_, call) => chain.handle({ method: call.extra ? 'execute' : 'nodeCall', params: [call] });
@@ -102,7 +103,7 @@ test('a closed write keeps its number until its end is saved, and the next evide
   chain.later(11);
   assert.equal((await c.world.readback(tx.hash)).disposition, 'pending');
   const intent = () => c.journal.get('devnet/native-transfer/' + tx.hash);
-  assert.deepEqual((await intent()).closing, { build: '1.0.0-rc.33', block: { number: 111, hash: chain.blockHash(111) } });
+  assert.deepEqual((await intent()).closing, { build: `${RC35_VERSION}@${RC35_COMMIT}`, forks: { l2psSettlement: 0, referenceBlockRoom10: true }, block: { number: 111, hash: chain.blockHash(111) } });
   await assert.rejects(next(), BUSY);
   assert.deepEqual(counts(), [1, 0, 1, 0]);
   chain.later(16);
@@ -188,7 +189,7 @@ test('complete signed bytes on the lane do not stand in for another artifact', a
 });
 
 test('evidence checks closing on both rows under the wallet and reservation locks', async () => {
-  const chain = evidenceChain(), journal = memoryJournal(), locks = new Set(), run = journal.withWalletLock;
+  const chain = evidenceChain({ reviewed: true }), journal = memoryJournal(), locks = new Set(), run = journal.withWalletLock;
   journal.withWalletLock = (key, work) => run(key, async () => {
     locks.add(key);
     try { return await work(); } finally { locks.delete(key); }
@@ -222,7 +223,7 @@ for (const state of ['confirm-unknown', 'signed-held']) {
     if (state === 'confirm-unknown') await history.append({ ...signed, state: 'confirm-started' });
     await history.append({ ...signed, state });
     const key = `devnet/native-transfer/${tx.hash}`;
-    Object.assign(w.node, { head: 111, version: '1.0.0-rc.33', room10: true });
+    Object.assign(w.node, { head: 111, version: RC35_VERSION, room10: true });
     const answered = (result, response) => Response.json({ result, response, extra: null, require_reply: false });
     w.node.intercept = row => {
       const { message, data } = row.body?.params[0] ?? {};

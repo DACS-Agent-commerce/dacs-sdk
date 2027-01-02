@@ -210,11 +210,27 @@ function searchedNotFound(transaction: unknown, throughBlock: number | undefined
     );
 }
 
+// Node rc.33 and rc.35, src/libs/blockchain/chainTypes.ts:41-54.
+const dropReasons = new Set([
+  "expired", "reference_block_expired", "evicted_fee", "evicted_sender_cap",
+  "seat_refused", "nonce_stranded", "refused_for_block",
+]);
+
+/** One node's mempool observation. A caller acting on it must also check the hash lookup and its own window. */
+export function isDemosDroppedThrough(answer: unknown, throughBlock: number): boolean {
+  if (!rpcEnvelope(answer, 200, (extra: unknown) => extra === null || extra === "")) return false;
+  if (hasOwnMembers(answer.response, ["state"]) && answer.response.state === "dropped") return true;
+  if (!hasOwnMembers(answer.response, ["state", "reason", "droppedAtBlock", "droppedAt", "checkedThroughBlock"])) return false;
+  const { state, reason, droppedAtBlock, droppedAt, checkedThroughBlock } = answer.response;
+  return state === "dropped" && typeof reason === "string" && dropReasons.has(reason) &&
+    isNonNegativeBlockNumber(droppedAtBlock) && isNonNegativeBlockNumber(checkedThroughBlock) &&
+    typeof droppedAt === "number" && Number.isSafeInteger(droppedAt) && droppedAt > 0 &&
+    isNonNegativeBlockNumber(throughBlock) && checkedThroughBlock >= throughBlock && checkedThroughBlock >= droppedAtBlock;
+}
+
 /** Paired replies for the same hash. A drop is a node-local observation, never a proof by itself. */
 export function sellerWriteDroppedThrough(status: unknown, transaction: unknown, head: number): boolean {
-  return rpcEnvelope(status, 200, (extra: unknown) => extra === null || extra === "") &&
-    hasOwnMembers(status.response, ["state"]) && status.response.state === "dropped" &&
-    searchedNotFound(transaction, head);
+  return isDemosDroppedThrough(status, head) && searchedNotFound(transaction, head);
 }
 
 // What the two replies about a write lack to show its absence through block `head`, for the reason of a held write.

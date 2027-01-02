@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { closedCommitmentProof, createNeverSignedProof } from '../src/devnet-demo/never-signed-line.mjs';
-import { address, claim, closeSource, confirmedLine, lane, pins } from './helpers/commitment-close-world.mjs';
+import { address, claim, closeSource, confirmedLine, lane, pins, useNumber } from './helpers/commitment-close-world.mjs';
 import { signedHistory, signedTransaction } from './helpers/signed-history.mjs';
 import { confirmationFor, requestFor } from './helpers/d5-policy-fixtures.mjs';
 import { WINDOW_BUILD } from './helpers/asked-line-world.mjs';
@@ -43,6 +43,7 @@ for (const used of [false, true]) test('a signed approval resumes after restart 
   const line = { operationId: 'confirmation-only', walletAsked: true, referenceBlock: 99, request, closingBlock: closing(1800) };
   const rows = signedHistory(tx, { lane, operationId: line.operationId, states: ['signed', 'confirm-started', 'confirm-unknown'] });
   const node = { connection: 'first', head: 1816, number: Number(used), known: true, calls: [], blocks: [] };
+  if (used) useNumber(node, 105);
   const chain = slowChain(t, tx, node, 1000);
   let stored = new Map();
   function open() {

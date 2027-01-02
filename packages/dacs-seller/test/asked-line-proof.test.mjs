@@ -172,11 +172,18 @@ test('a proof whose 30 seconds end before its last check keeps the line held, an
   const seller = await askedLineSeller(t), limit = new AbortController(), { timeout } = AbortSignal;
   seller.chain.include(seller.ownWrite(), REFERENCE_BLOCK);
   const limited = t.mock.method(AbortSignal, 'timeout', (ms) => (ms === 30_000 ? limit.signal : Reflect.apply(timeout, AbortSignal, [ms])));
-  // The proof reads its connection first and last; the time is over at the last one.
-  let reads = 0;
-  Object.defineProperty(seller.chain, 'connectionId', { get: () => { reads += 1; if (reads === 2) limit.abort(new Error('TEST the time is over')); return 'TEST-connection'; } });
+  let at;
+  Object.defineProperty(seller.chain, 'connectionId', { get() {
+    const accounts = seller.chain.reads.filter(message => message === 'getAddressNonce').length;
+    if (accounts === 2 && !limit.signal.aborted) {
+      at = seller.chain.reads.at(-1);
+      limit.abort(new Error('TEST the time is over'));
+    }
+    return 'TEST-connection';
+  } });
   await assertHeld(seller, 'number-used');
-  assert.deepEqual([reads, limit.signal.aborted], [2, true]);
+  assert.deepEqual([at, limit.signal.aborted], ['getAddressNonce', true]);
+  assert.deepEqual(await endsOf(seller), []);
   limited.mock.restore();
   assert.deepEqual(await seller.reconcile(), { released: [], held: [] });
   assert.deepEqual(await endsOf(seller), [{ outcome: 'spent', reason: undefined }]);
@@ -206,10 +213,10 @@ for (const [label, spoil, missing, reason = 'chain-unproven'] of [
   ['the node reports no window and no qualified build', (seller) => { delete seller.chain.forks.referenceBlockRoom10; }, 'the qualified build evidence does not match a known reference block window'],
   ['the qualified build is another one', (seller) => { delete seller.chain.forks.referenceBlockRoom10; seller.chain.build = { commit: 'a'.repeat(40), connectionGeneration: seller.chain.connectionId }; }, 'the qualified build evidence does not match a known reference block window'],
   ['the qualified build was read on another connection', (seller) => { delete seller.chain.forks.referenceBlockRoom10; seller.chain.build = { commit: LEGACY_BUILD, connectionGeneration: 'TEST-another-connection' }; }, 'the qualified build evidence does not match a known reference block window'],
-  ['the qualified build cannot be read', (seller) => { delete seller.chain.forks.referenceBlockRoom10; seller.chain.build = () => { throw lost; }; }, 'the qualified build evidence could not be read'],
+  ['the qualified build cannot be read', (seller) => { delete seller.chain.forks.referenceBlockRoom10; seller.chain.build = () => { throw lost; }; }, READ_FAILED],
   ['the node build changes during the proof', (seller) => {
     seller.chain.build = { commit: LEGACY_BUILD, connectionGeneration: seller.chain.connectionId };
-    reading('getNetworkInfo', { nodeVersion: { version: '0.9.8' }, forks: { osDenomination: { activated: true } }, chainId: 1 }, 2)(seller);
+    reading('getNetworkInfo', { nodeVersion: { version: '0.9.8' }, forks: { osDenomination: { activated: true } }, chainId: 1 }, 3)(seller);
   }, 'the node build changed during the proof'],
   ['the connection changes during the proof', (seller) => { seller.chain.answer = (message) => { if (message === 'getNetworkInfo') seller.chain.connectionId = 'TEST-another-connection'; }; }, 'the connection changed during the proof'],
   ['the node is on another chain', (seller) => { seller.chain.identity = 'c'.repeat(64); }, 'the node is not shown to be on the bound chain'],
@@ -629,10 +636,17 @@ for (const [way, used, prepared] of [['an unused number', false, closedSeller], 
     const closed = await linesOf(seller, CLOSED_FORMAT);
     assert.deepEqual(closed.map(({ closingBlock }) => closingBlock), [{ number: CLOSES_AT, hash: chain.blockHash(CLOSES_AT), build: WINDOW_BUILD }]);
     assert.equal((await seller.line()).outcome, null, 'a stop directly after the save leaves the line open');
-    knownVersion(t, '1.0.0-rc.34');
     const other = /the node reports another build than the one its saved closing block was read on/;
+    const sign = t.mock.method(seller.key, 'signHex'), rpc = t.mock.method(chain.proof.source, 'fetchImpl');
+    // A known build cannot replace a closing block ahead of its head.
+    const reviewed = { version: '1.0.0-rc.35', commit: '6efbaae1d337adc89009955b59585dc25bee568a', dirty: false };
+    chain.head = CLOSES_AT - 1;
+    reading('getNetworkInfo', { ...windowNetworkInfo(), nodeVersion: reviewed })(seller);
+    await assertHeld(seller, used ? 'number-used' : 'chain-unproven');
+    assert.match(told().at(-1).says, other);
+    assert.deepEqual([await endsOf(seller), await linesOf(seller, CLOSED_FORMAT)], [[], closed]);
     for (const [spoil, reason, says] of [
-      [reading('getNetworkInfo', signedBuild('1.0.0-rc.34')), 'chain-unproven', other],
+      [reading('getNetworkInfo', signedBuild('1.0.0-rc.36')), 'chain-unproven', /the node version and reference block window do not match a known build/],
       [reading('getNetworkInfo', signedBuild('1.0.0-rc.33', { activated: false })), 'chain-unproven', other],
       [reading('getNetworkInfo', signedBuild('1.0.0-rc.33', { activated: true, activationHeight: 5 })), 'chain-unproven', other],
       [({ chain: node }) => qualifyLegacy(node), 'wallet-asked', /on this node only a person can close it/i],
@@ -641,11 +655,73 @@ for (const [way, used, prepared] of [['an unused number', false, closedSeller], 
       Object.assign(chain, whole, { head, forks: { ...whole.forks } });
       spoil(seller);
       await assertHeld(seller, used ? 'number-used' : reason);
+      const sends = rpc.mock.calls.filter(({ arguments: [, { body }] }) => ['confirmTx', 'broadcastTx'].includes(JSON.parse(body).params[0].extra));
+      assert.deepEqual({ signatures: sign.mock.callCount(), sends: sends.length }, { signatures: 0, sends: 0 });
       assert.match(told().at(-1).says, says);
       assert.deepEqual([await endsOf(seller), await linesOf(seller, CLOSED_FORMAT)], [[], closed], 'the saved block stays');
     }
     Object.assign(chain, whole, { head: OVER_AT });
     await assertEnds(seller);
+  });
+
+  test(`a line that ends by ${way} waits a full window on rc.34`, async t => {
+    const seller = await prepared(t), { chain } = seller;
+    knownVersion(t, '1.0.0-rc.34');
+    reading('getNetworkInfo', signedBuild('1.0.0-rc.34'))(seller);
+    for (const head of [OVER_AT, OVER_AT + 15]) {
+      chain.head = head;
+      await assertHeld(seller, used ? 'number-used' : 'wallet-asked');
+      assert.deepEqual(await endsOf(seller), []);
+      assert.deepEqual((await linesOf(seller, CLOSED_FORMAT)).map(row => row.closingBlock), [
+        { number: CLOSES_AT, hash: chain.blockHash(CLOSES_AT), build: WINDOW_BUILD },
+        { number: OVER_AT, hash: chain.blockHash(OVER_AT), build: WINDOW_BUILD.replace('rc.33', 'rc.34') },
+      ]);
+    }
+    chain.head++;
+    await assertEnds(seller);
+  });
+
+  // Another reviewed release with the same window rules: the saved block frees nothing there, and a new one needs its own whole window.
+  test(`a line that ends by ${way} ends on another known build only after the whole window of a new closing block, and an unknown build starts none`, async (t) => {
+    const seller = await prepared(t), { chain } = seller, commit = '6efbaae1d337adc89009955b59585dc25bee568a', reason = used ? 'number-used' : 'wallet-asked';
+    const node = { version: '1.0.0-rc.35', commit, dirty: false }, on = (nodeVersion) => { chain.answer = (message) => (message === 'getNetworkInfo' ? { ...windowNetworkInfo(), nodeVersion } : undefined); };
+    const old = { number: CLOSES_AT, hash: chain.blockHash(CLOSES_AT), build: WINDOW_BUILD };
+    const next = { number: OVER_AT, hash: chain.blockHash(OVER_AT), build: WINDOW_BUILD.replace('1.0.0-rc.33', `1.0.0-rc.35@${commit}`) };
+    const held = async (head, because, blocks, label) => {
+      chain.head = head;
+      await assertHeld(seller, because);
+      assert.deepEqual([await endsOf(seller), (await linesOf(seller, CLOSED_FORMAT)).map(({ closingBlock }) => closingBlock)], [[], blocks], label);
+    };
+    const unknown = async (head, blocks) => {
+      for (const info of [{ ...node, version: '1.0.0-rc.36' }, { ...node, commit: 'a'.repeat(40) }, { ...node, dirty: true }, { version: node.version }]) {
+        on(info);
+        await held(head, used ? 'number-used' : 'chain-unproven', blocks, JSON.stringify(info));
+      }
+    };
+    await unknown(OVER_AT, [old]);
+    on(node);
+    await held(OVER_AT, reason, [old, next], 'the end of the old window');
+    chain.answer = () => undefined;
+    await held(OVER_AT, used ? 'number-used' : 'chain-unproven', [old, next], 'the old build again');
+    on(node);
+    await held(OVER_AT + 15, reason, [old, next], 'one block before the end of the new window');
+    await unknown(OVER_AT + 16, [old, next]);
+    on(node);
+    await assertEnds(seller);
+  });
+
+  test(`a route check that names another connection ends no line by ${way} and saves no closing block`, async (t) => {
+    const seller = await prepared(t), closed = await linesOf(seller, CLOSED_FORMAT);
+    seller.chain.route = 'TEST-other-connection';
+    await assertHeld(seller, 'chain-unproven');
+    assert.deepEqual([await endsOf(seller), await linesOf(seller, CLOSED_FORMAT)], [[], closed]);
+    seller.chain.route = undefined;
+    await assertEnds(seller);
+    const open = await askedLineSeller(t);
+    open.chain.head = CLOSES_AT;
+    open.chain.route = 'TEST-other-connection';
+    await assertHeld(open, 'chain-unproven');
+    assert.deepEqual(await linesOf(open, CLOSED_FORMAT), []);
   });
 
   test(`a build that changes during the proof by ${way} ends nothing`, async (t) => {

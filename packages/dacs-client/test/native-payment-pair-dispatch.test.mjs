@@ -170,7 +170,7 @@ for (const fault of ['after-refusal', 'pair-cut']) {
     };
     const start = pair();
     assert.equal(start.stage, 'broadcast-started');
-    const chain = createReferenceBlockNode({ address, notFoundMode: '404' });
+    const chain = createReferenceBlockNode({ reviewed: true, address, notFoundMode: '404' });
     const queried = new Set(), blocks = new Set();
     let known = false;
     async function readNode(message, data) {
@@ -267,7 +267,8 @@ for (const [stage, end] of [['broadcast-started', 'dispatch-withheld'], ['broadc
       if (end) await append(dispatch, end);
       const proven = async number => {
         const row = { hash, nonce: 1, signedTransaction: tx, networkBinding: pins, stage: 'failed',
-          closing: { stage, build: '1.0.0-rc.33', block: { number, hash: 'e'.repeat(64) } }, failure: { blockNumber: number, nonceFence: 0 } };
+          closing: { stage, build: '1.0.0-rc.35@6efbaae1d337adc89009955b59585dc25bee568a', forks: { l2psSettlement: 0, referenceBlockRoom10: true },
+            block: { number, hash: 'e'.repeat(64) } }, failure: { blockNumber: number, nonceFence: 0 } };
         return (await withheldPayments({ rows: [...records], intents: [[intent, row]], laneRow: row }, pins, address)).has(hash);
       };
       for (const number of last === null ? [100] : [4, last - 1]) assert.equal(await proven(number), false, `${references} closed at ${number}`);
@@ -348,7 +349,7 @@ for (const cut of cuts) for (const outcome of ['full window', 'missing block', '
       row.networkBinding.connectionId = 'TEST-other';
       await view.withWalletLock(lane, () => view.put(lane, row));
     }
-    const chain = createReferenceBlockNode({ address, notFoundMode: '404' });
+    const chain = createReferenceBlockNode({ reviewed: true, address, notFoundMode: '404' });
     const blocks = new Set(), queried = new Set();
     const relay = openPaymentRelay(view, { connectionId: `TEST-restart-${++connection}`, async readNode(message, data) {
       if (message === 'getBlockByNumber' && !data.blockNumber) return;
@@ -436,7 +437,7 @@ async function splitRestart(t, fault, cut) {
   await first.transport.close();
   const lane = view.entries().find(([key]) => key.startsWith('devnet/native-wallet/'))[0];
   const intent = 'devnet/native-transfer/' + hash;
-  const chain = createReferenceBlockNode({ address, notFoundMode: '404' });
+  const chain = createReferenceBlockNode({ reviewed: true, address, notFoundMode: '404' });
   const blocks = new Set(), queried = new Set();
   const restart = (outcome, journal = view) => {
     const relay = openPaymentRelay(journal, { connectionId: `TEST-split-${++connection}`, async readNode(message, data) {

@@ -1,6 +1,6 @@
 // Pure read-only rules for when a seller wallet is held by a retained write in its transport or artifact journal.
 // Shared by the artifact anchor's lane reconciliation and the read-only status/publish reports, with no I/O or writes.
-import { windowVersion } from '@kynesyslabs/dacs/substrate';
+import { savedWindowBuild } from '@kynesyslabs/dacs/substrate';
 import { untriedReason } from './retained-create-recovery.mjs';
 
 const HASH = /^[0-9a-f]{64}$/;
@@ -19,7 +19,7 @@ export const isProvenOnChainFailure = (row) => failedAtBlock(row) && row.failure
   && Number.isSafeInteger(row.failure.nonceFence) && row.failure.nonceFence >= 0;
 
 // An earlier release saved a closing block without the node build it was read on. Such a row proves nothing.
-const closedWithoutBuild = (row) => row?.closing?.block != null && !windowVersion(row.closing.build);
+const closedWithoutBuild = (row) => row?.closing?.block != null && !savedWindowBuild(row.closing.build);
 
 /** Whether a transport row holds the transport's final proof, from a closing block with its node build, that this seller CREATE can never run. */
 export function isReleasedRow(row) {
@@ -28,7 +28,7 @@ export function isReleasedRow(row) {
   return content?.type === 'storageProgram' && !!content.data?.[1]?.metadata?.artifactBinding && !!row.storageWriteTries
     && HASH.test(row.hash ?? '') && row.hash === row.signedTransaction.hash && Number.isSafeInteger(row.nonce) && row.nonce > 0
     && content.nonce === row.nonce && isProvenOnChainFailure(row) && row.failure.nonceFence === row.nonce - 1
-    && windowVersion(row.closing?.build) && block?.number === row.failure.blockNumber && HASH.test(block.hash ?? '') && !closedWithoutBuild(row);
+    && savedWindowBuild(row.closing?.build) && block?.number === row.failure.blockNumber && HASH.test(block.hash ?? '') && !closedWithoutBuild(row);
 }
 
 // The exact projection archived by the seller's unused-number proof.
@@ -125,7 +125,7 @@ export function findHeldWrite({ sourceRows, artifactRows, isNativeWalletLaneKey,
       const { hash, nonce } = row.vetClose;
       return { state: 'held', write: { hash, nonce, kind: row.input?.artifactKind, reason: 'Vet cleanup is waiting for its final save.' } };
     }
-    const close = row?.commitmentClose, named = windowVersion(String(close?.closingBlock?.build).split(' ')[0]);
+    const close = row?.commitmentClose, named = savedWindowBuild(String(close?.closingBlock?.build).split(' ')[0]);
     if (!close || (close.resolved && (close.observed || (close.neverRuns && close.proven === true && !close.numberUsedBy && named))) || row.stage === 'expired' || row.stage === 'verified') continue;
     if (close.closingBlock && !named) return { state: 'held', write: { hash: close.hash, kind: row.input.artifactKind, nonce: close.nonce,
       reason: `Commitment deadline reached. Its saved closing block ${close.closingBlock.number} names no known node build, so nothing is proven from it and it is not replaced. Only a person can close it.` } };

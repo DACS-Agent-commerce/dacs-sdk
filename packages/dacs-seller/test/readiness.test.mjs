@@ -2,6 +2,10 @@
 // is anything but `false` holding its cause.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
+import { privateModule } from './helpers/private-module.mjs';
+import { importQualificationWith } from './helpers/qualified-builds-fixture.mjs';
+import { onWindowDeployment } from './helpers/order-deployment.mjs';
 import { createHostReadiness } from '../src/readiness.mjs';
 
 const CAUSES = ['draining', 'kill_present', 'journal_unavailable', 'kit_admission_cleanup_pending', 'kit_journal_accounting_mismatch', 'kit_capacity_drain',
@@ -60,4 +64,49 @@ test('readiness freezes its API and snapshots, orders simultaneous causes, and h
   assert.deepEqual(readiness.current().causes, []);
   assert.equal(reads.kit_admission_cleanup_pending, before + 2);
   for (const cause of CAUSES) assert.equal(reads[cause], reads.draining, `${cause} is read on every call`);
+});
+
+test('the verified deployment controls new orders independently of the clock limit and the node response', async () => {
+  const { lastOrderFor, refuseUnprovenWindow } = await privateModule(new URL('../src/host.mjs', import.meta.url),
+    ['lastOrderFor', 'refuseUnprovenWindow']);
+  const listing = { pricing: { price: { currency: 'DEM' } }, terms: { deadlineSecAfterCommit: 3600 } };
+  const qualification = await import('../src/devnet-demo/deployment-qualification.mjs');
+  const { build, limit } = await qualification.readOrderDeployment(listing.terms);
+  assert.equal(build.reportedVersion, '0.9.8');
+  assert.ok(limit > 0);
+  assert.deepEqual(await lastOrderFor(listing, Number.MAX_SAFE_INTEGER), { newOrdersUntil: limit, windowProven: false });
+  assert.throws(refuseUnprovenWindow, { code: 'seller_not_ready', status: 503, message: /no proven execution window/ });
+  assert.deepEqual(await onWindowDeployment(lastOrderFor, listing, limit - 1), { newOrdersUntil: limit - 1, windowProven: true });
+  assert.deepEqual(await lastOrderFor(listing), { newOrdersUntil: limit, windowProven: false });
+});
+
+test('a verified record with no matching reviewed build gives no order authority', async () => {
+  const qualification = await importQualificationWith({ builds: [] });
+  const { build, limit } = await qualification.readOrderDeployment({ deadlineSecAfterCommit: 3600 });
+  assert.ok(limit > 0);
+  assert.equal(build, undefined);
+});
+
+test('before a purchase tuple exists only the held session can continue its own context while work is ready', async () => {
+  const { hasRetainedWork } = await privateModule(new URL('../src/dacs/seller-endpoint-proof.mjs', import.meta.url), ['hasRetainedWork']);
+  const wire = { tuple: () => null, ready: () => true };
+  const lease = {};
+  const request = { seller: 'TEST-seller', jobId: 'TEST-begun', path: PATHS.context };
+  const sessions = {
+    readFrozenBegin(input) {
+      assert.equal(input.lease, lease);
+      return input.seller === request.seller && input.jobId === request.jobId && input.claim === 'TEST-live' ? { challengeScope: {} } : null;
+    },
+  };
+  const retained = (change = {}, claim = 'TEST-live') => hasRetainedWork(wire, sessions, lease, { ...request, ...change }, claim);
+  assert.equal(retained(), true);
+  assert.equal(retained({ jobId: 'TEST-new' }), false);
+  assert.equal(retained({ seller: 'TEST-other' }), false);
+  assert.equal(retained({}, 'TEST-stale'), false);
+  assert.equal(hasRetainedWork(wire, null, lease, request, 'TEST-live'), false);
+  for (const path of [PATHS.proposals, PATHS.commitments, PATHS.commitmentSignature, PATHS.payments]) assert.equal(retained({ path }), false);
+  wire.ready = () => false;
+  assert.equal(retained(), false, 'a drain still holds the context');
+  wire.tuple = () => ({});
+  assert.equal(retained({ path: PATHS.proposals }), true, 'an accepted purchase retains its stage work');
 });

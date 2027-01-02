@@ -10,6 +10,7 @@ import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync } fro
 import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { admittedPurchaseHoldSource, substitutedQualificationSource } from './cli-fixture-loader-hook.mjs';
+import { windowBuild } from './order-deployment.mjs';
 
 const KIT_GUARD_FIXTURE_URL = new URL('./kit-guard-fixture.mjs', import.meta.url).href;
 const NO_NETWORK_TRAP_URL = new URL('./no-network-trap.mjs', import.meta.url).href;
@@ -42,8 +43,8 @@ function checkedModuleUrl(app, segments, substitute) {
 }
 
 // What the start children's hook substitutes for `fixtureRecord`: the two installed modules' URLs and the record's pins and paths.
-function startSubstitution(app, { digest, publicKeyHex, paths }) {
-  const fixtureRecord = { digest, publicKeyHex, paths };
+function startSubstitution(app, { digest, publicKeyHex, paths }, windowDeployment) {
+  const fixtureRecord = { digest, publicKeyHex, paths, ...(windowDeployment ? { windowBuild } : {}) };
   return { fixtureRecord, qualificationUrl: checkedModuleUrl(app, [...INSTALLED_SELLER, ...INSTALLED_QUALIFICATION], (source) => substitutedQualificationSource(source, fixtureRecord)),
     purchaseHoldUrl: checkedModuleUrl(app, INSTALLED_PURCHASE_HOLD, admittedPurchaseHoldSource) };
 }
@@ -88,7 +89,8 @@ process.on('exit', () => {
  * holds `NODE_OPTIONS` (`--import=<register file>`), `DACS_SELLER_APP` (the consumer root the seller-user child imports
  * from) and, with `nodeCa` (the fixture node's CA file), `NODE_EXTRA_CA_CERTS`. `allowedPorts` are the loopback ports the trap
  * admits. With `fixtureRecord` (makeFixtureDeploymentRecord's result), the installed node-qualification module is served pinned to
- * that record's digest, key and files, and the installed client's purchase hold admitted. `transcript()` returns
+ * that record's digest, key and files, and the installed client's purchase hold admitted; with `windowDeployment` too, the host takes
+ * new orders on the practice deployment (order-deployment.mjs). `transcript()` returns
  * `{ moduleSubstitutions, connections }`, each a list of `{ pid, ... }` records in order. With `sellerClockFile` (a path that does
  * not exist yet), the loader makes that file private holding offset 0, every child's `Date.now` runs that many milliseconds ahead
  * (sellerClockSource), and the result also has `advanceSellerClockBy(ms)`, which moves the offset forward by a positive whole `ms`
@@ -98,9 +100,9 @@ process.on('exit', () => {
  * is not a prepared consumer, and `TEST-cli-fixture-loader:qualification-source:<what>` or
  * `...:purchase-hold-source:declaration` when an installed module cannot take its substitution.
  */
-export function cliFixtureLoader({ app, work, allowedPorts, nodeCa, fixtureRecord, sellerClockFile, wholeSecondClock = false }) {
+export function cliFixtureLoader({ app, work, allowedPorts, nodeCa, fixtureRecord, windowDeployment = false, sellerClockFile, wholeSecondClock = false }) {
   const guardUrl = installedGuardUrl(app);
-  const startHookData = fixtureRecord === undefined ? null : startSubstitution(app, fixtureRecord);
+  const startHookData = fixtureRecord === undefined ? null : startSubstitution(app, fixtureRecord, windowDeployment);
   const transcriptFile = join(work, 'transcript.jsonl'), registerFile = join(work, 'register-cli-fixture.mjs');
   if (sellerClockFile !== undefined) writeFileSync(sellerClockFile, '0', { mode: 0o600, flag: 'wx' });
   writeFileSync(registerFile, registerSource({ guardUrl, transcriptFile, allowedPorts, startHookData, sellerClockFile, wholeSecondClock }));

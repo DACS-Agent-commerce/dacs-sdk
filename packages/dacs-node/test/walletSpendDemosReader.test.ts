@@ -39,8 +39,9 @@ const readerFor = (url: string, timeoutMs?: number) =>
 /** Sends the SDK adapter's own requests for `NODE_URL` to `target`. */
 function routeNodeUrlTo(target: string): void {
   const loopbackFetch = globalThis.fetch;
-  vi.stubGlobal("fetch", (input: string | URL | Request, init?: RequestInit) =>
-    loopbackFetch(String(input) === NODE_URL ? target : input, init));
+  // The answer names the URL that was asked, as an https node's does.
+  vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => String(input) === NODE_URL
+    ? Object.defineProperty(await loopbackFetch(target, init), "url", { value: NODE_URL }) : loopbackFetch(input, init));
 }
 
 async function refusal(promise: Promise<unknown>): Promise<Error> {

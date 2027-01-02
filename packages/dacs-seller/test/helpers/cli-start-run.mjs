@@ -1,3 +1,4 @@
+import { onWindowDeployment } from './order-deployment.mjs';
 // Unshipped test harness: `dacs-seller start` (runStart) in this process over a purchase world (cli-start-purchase-world.mjs), with
 // the world's CLI fixture node as `fetch`, the fixture clock as `Date.now` and the fixture evidence of cli-start-evidence-stand-in.mjs.
 // Importing it registers the factory stand-ins' recorders, the evidence redirect and a recorder of start's startSellerHost call, so
@@ -81,7 +82,7 @@ export const sendStop = () => process.emit('SIGTERM', 'SIGTERM');
 export async function runStartOver(t, world, { identity = fixtureIdentity, stdout = callbackSink(), run = runStart } = {}) {
   useWorldNode(t, world);
   const starts = hostStarts.length;
-  const outcome = run({ dataDirectory: world.dataDirectory, identity, stdout }).then(() => ({ error: null }), (error) => ({ error }));
+  const outcome = onWindowDeployment(run, { dataDirectory: world.dataDirectory, identity, stdout }).then(() => ({ error: null }), (error) => ({ error }));
   let ended = false;
   outcome.then(() => { ended = true; });
   const stop = () => { if (!ended) sendStop(); return outcome; };

@@ -127,7 +127,7 @@ if (process.argv[2] === 'late') {
 async function world(t, hooks = {}) {
   const keys = createEphemeralWallet(), messages = [], relays = [], reads = [];
   const connectionId = 'TEST-confirmed-' + randomUUID();
-  const chain = createReferenceBlockNode({ address: keys.address, signHex: keys.signHex, head: 100, notFoundMode: '404' });
+  const chain = createReferenceBlockNode({ reviewed: true, address: keys.address, signHex: keys.signHex, head: 100, notFoundMode: '404' });
   const w = await retainedLaneWorld(t, standIns, {
     fileBacked: true, pinVersion: BOUND_PIN_VERSION, ownRpc: false,
     buyerWallet: { ...keys, signHex(message) { messages.push(message); return keys.signHex(message); } },

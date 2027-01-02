@@ -70,6 +70,7 @@ export const SPLIT_FILES = { seller: ["seller-delivery-resume.test.mjs", "seller
 //   A split file has no whole-file weight; its tests are in TEST_WEIGHTS.
 export const WEIGHTS = {
   seller: {
+    "held-context-challenge.test.mjs": 4.8,
     "ingress-cli.test.mjs": 11,
     "ingress-directory-hint.test.mjs": 2,
     "ingress-ordinary.test.mjs": 2.5,
@@ -311,6 +312,7 @@ export const WEIGHTS = {
     "negotiation-config.test.mjs": 1.2,
     "negotiation-rules.test.mjs": 1.6,
     "never-signed-line.test.mjs": 0.5,
+    "never-signed-offline.test.mjs": 3.5,
     "new-text.test.mjs": 5,
     "no-network-trap.test.mjs": 0.9,
     "node-authority-reader.test.mjs": 0.6,
@@ -354,6 +356,7 @@ export const WEIGHTS = {
     "ordinary-signature-place.test.mjs": 1,
     "ordinary-vet-immediate.test.mjs": 1,
     "ordinary-vet-release.test.mjs": 1,
+    "own-list-participants.test.mjs": 30,
     "own-list-store.test.mjs": 0.5,
     "own-record-replacement.test.mjs": 46,
     "p1-back-cases.test.mjs": 2,
@@ -545,6 +548,7 @@ export const WEIGHTS = {
     "seller-payment-retry.test.mjs": 13.6,
     "seller-payments-to-check.test.mjs": 20,
     "seller-peer-copy.test.mjs": 1,
+    "seller-peer-create-history.test.mjs": 1,
     "seller-peer-lookup.test.mjs": 1,
     "seller-peer-ordinary.test.mjs": 1,
     "seller-peer-receipt.test.mjs": 6,
@@ -662,6 +666,7 @@ export const WEIGHTS = {
     "unpaid-job-count.test.mjs": 14,
     "unpaid-line-retirement-two-sided.test.mjs": 3,
     "unpaid-line-retirement.test.mjs": 8,
+    "unpaid-payment-blocks.test.mjs": 12,
     "unpaid-recovery-rows.test.mjs": 2.5,
     "unpaid-reservation.test.mjs": 32.2,
     "verified-payment-review.test.mjs": 19.1,
@@ -927,6 +932,8 @@ export const WEIGHTS = {
     "testnet-buy-transfer.test.mjs": 20,
     // An estimate until a complete run is available: 17 purchases, some of them started twice.
     "testnet-buy-world-resume.test.mjs": 120,
+    // An estimate until a complete run is available: nine purchases, five of them complete.
+    "two-sided-own-list.test.mjs": 420,
     "two-sided-whole-context-restart.test.mjs": 52,
     "two-sided-whole-payment-restart.test.mjs": 58,
     "two-sided-whole-purchase.test.mjs": 220,

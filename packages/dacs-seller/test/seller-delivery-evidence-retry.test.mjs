@@ -184,7 +184,7 @@ async function pendingDelivery(t, kind, pending = 1, stopAfterSigning = false) {
   t.after(() => db.close());
   const room = () => db.prepare('SELECT state FROM kit_allocations WHERE jobId = ?').get(w.s.jobId).state;
   const pass = () => w.agent().newPaymentPass()();
-  return { w, writes, approvals, signed, room, pass, controls, ...provableEnds(anchors) };
+  return { w, writes, approvals, signed, room, pass, controls, ...provableEnds(anchors, { identifyUsed: true }) };
 }
 
 for (const kind of ['Deliverable', 'SettlementEvidence']) {
