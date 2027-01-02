@@ -150,7 +150,9 @@ test('the 0.9.8 seller keeps the late evidence of a paid purchase without sendin
 
 test('one transfer settles only its own purchase and the seller retires the other same-price order after proof', async t => {
   const { nodeTransactionAnswer } = await import('../helpers/node-transaction-answer.mjs');
-  const { jsonResponse, ok } = await import('../../packages/dacs-seller/test/helpers/seller-node-wallet-world.mjs');
+  const { jsonResponse, ok, T0 } = await import('../../packages/dacs-seller/test/helpers/seller-node-wallet-world.mjs');
+  const { recordedReads } = await import('../../packages/dacs-client/test/helpers/tp1-node-fixture.mjs');
+  const { TP1_APPROVED_IDENTITY_RECORD } = await import('@kynesyslabs/dacs/wire');
   const { agreementTerms } = await import('../../packages/dacs-seller/src/dacs/purchase-protocol.mjs');
   const every = globalThis.setInterval;
   let sweep;
@@ -215,7 +217,15 @@ test('one transfer settles only its own purchase and the seller retires the othe
       return jsonResponse(ok({ number, status: 'confirmed', hash: node.blockHash(number), validation_data: { simulated: true },
         content: { timestamp: Math.floor(closedAt / 1000), previousHash: node.blockHash(number - 1), ordered_transactions: [] } }));
     }
-    return prior(row);
+    const answer = await prior(row);
+    // The seller reads every block since the Agreement. The default blocks each list every transaction; these list only their own.
+    if (answer || message !== 'getBlockByNumber' || data.blockNumber === 0) return answer;
+    const number = data.blockNumber, { response } = JSON.parse(recordedReads.reads.find(read => read.message === message).rawAnswer);
+    Object.assign(response, { number, hash: node.blockHash(number) });
+    Object.assign(response.content, { timestamp: Math.floor((node.blockAt ?? T0) / 1000),
+      previousHash: number === 1 ? TP1_APPROVED_IDENTITY_RECORD.chainIdentity : node.blockHash(number - 1),
+      ordered_transactions: [...node.applied.values()].filter(tx => node.blockOf(tx) === number).map(tx => tx.hash) });
+    return jsonResponse(ok(response));
   };
   const proof = async () => {
     const entries = await sessionOf(world).artifactJournal.entries();
@@ -228,7 +238,8 @@ test('one transfer settles only its own purchase and the seller retires the othe
   assert.deepEqual([live(), retired()], [1, 0], 'the closing block alone cannot return a place');
   node.head += 16;
   node.reportedHeight = node.head;
-  await sweep();
+  // One sweep reads at most 200 blocks, and the next one goes on from there.
+  for (let read = 0; read < node.head; read += 200) await sweep();
   await sweep();
   assert.match((await proof()).digest, /^[0-9a-f]{64}$/);
   assert.deepEqual([live(), retired()], [0, 1], 'the other order owns this exact settlement');
